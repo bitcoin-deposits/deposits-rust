@@ -5266,6 +5266,183 @@ mod tests {
             .read_persisted_history_prefix("00".repeat(32).as_str(), 4)
             .is_none());
     }
+
+    /// The joined-ledger and operator caches after a history trim. `compact_ledger` caps the
+    /// in-memory history from the FRONT, so a ledger at its retain window that takes N appends
+    /// and a compaction is back at the same LENGTH with N new updates in it. A cache keyed on
+    /// the length (the old key, reproduced here as the negative control) answers from before
+    /// the appends: it misses the QuorumJoin and the DisputeAcquire that arrived across the
+    /// trim. Keyed on the tip (`ScanMark`), both caches see them.
+    #[test]
+    fn caches_keyed_on_the_tip_survive_a_trim_that_keeps_the_length() {
+        use crate::node::ledger_queries::operator_of_cached;
+        use crate::node::main_loop::{JoinedCache, ScanMark};
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::{TlvDecode, TlvEncode};
+
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _retain = RetainEnv::set("10");
+        let temp_dir = TempDir::new().unwrap();
+        // Ten persisted updates, seqs 0..9: the retain window, full.
+        let (handler, arc, ledger_id, op_pk) = compaction_race_fixture(&temp_dir);
+        let us = PublicKey::from_secret_key(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &SecretKey::from_slice(&[0x33u8; 32]).unwrap(),
+        );
+        let joined_id = "e".repeat(64);
+        let op_update = |seq: u64, op: LedgerOperation| SignedLedgerUpdate {
+            message: op.tlv_encode(),
+            message_type: op.message_type(),
+            content_hash: [0xc0 | seq as u8; 32],
+            ..mk_update(op_pk, seq, seq as u8)
+        };
+
+        // The old joined cache: per ledger, the history length it scanned to.
+        #[derive(Default)]
+        struct ByLen {
+            joined: Vec<String>,
+            len: Option<usize>,
+        }
+        fn joins(h: &[SignedLedgerUpdate], out: &mut Vec<String>) {
+            for u in h {
+                if let Ok(LedgerOperation::QuorumJoin { ledger_id, .. }) =
+                    LedgerOperation::tlv_decode(&u.message)
+                {
+                    if !out.contains(&ledger_id) {
+                        out.push(ledger_id);
+                    }
+                }
+            }
+        }
+        let by_len = |c: &mut ByLen, h: &[SignedLedgerUpdate]| -> Vec<String> {
+            if c.len != Some(h.len()) {
+                let from = c.len.unwrap_or(0).min(h.len());
+                joins(&h[from..], &mut c.joined);
+                c.len = Some(h.len());
+            }
+            c.joined.clone()
+        };
+        // The new one, as `get_joined_ledger_ids` drives it (one tracked ledger, ours).
+        let by_tip = |c: &mut JoinedCache, h: &[SignedLedgerUpdate]| -> Vec<String> {
+            if !c.fresh(1, [(ledger_id.clone(), ScanMark::tip(h))]) {
+                let mut next = c.begin_rescan(1);
+                next.scan(c, &ledger_id, h);
+                *c = next;
+            }
+            c.joined.clone().unwrap()
+        };
+        // The old operator cache: (result, length scanned to), scanning past it.
+        let op_by_len = |c: &mut Option<(bool, usize)>, h: &[SignedLedgerUpdate]| -> bool {
+            let from = match *c {
+                Some((r, n)) if r || n == h.len() => return r,
+                Some((_, n)) => n.min(h.len()),
+                None => 0,
+            };
+            let r = h[from..].iter().any(|u| {
+                u.message_type == 55 && matches!(LedgerOperation::tlv_decode(&u.message),
+                    Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if new_custodian == us)
+            });
+            *c = Some((r, h.len()));
+            r
+        };
+
+        let (mut old_j, mut new_j) = (ByLen::default(), JoinedCache::default());
+        let (mut old_o, mut new_o) = (None, None);
+        {
+            let l = arc.read().unwrap();
+            assert_eq!(l.history.len(), 10);
+            assert!(by_len(&mut old_j, &l.history).is_empty());
+            assert!(by_tip(&mut new_j, &l.history).is_empty());
+            assert!(!op_by_len(&mut old_o, &l.history));
+            let e = operator_of_cached(new_o, &l, &us);
+            assert!(!e.0);
+            new_o = Some(e);
+        }
+
+        // Two appends — a QuorumJoin of ours, and an acquire moving custody to us — persisted,
+        // then the compaction that trims the two oldest.
+        arc.write().unwrap().history.push(op_update(
+            10,
+            LedgerOperation::QuorumJoin {
+                operator_id: op_pk,
+                ledger_id: joined_id.clone(),
+                membership_expires: 0,
+            },
+        ));
+        // `is_operator_of_ledger` prefilters on `message_type == 55`, and an acquire the ledger
+        // writes carries `LEDGER_UPDATE` (0x8001), so its acquire branch never fires on a live
+        // ledger (left as it is: making it fire would change which ledgers we act as operator of).
+        // The test is that the CACHE answers what the uncached predicate does, so this update
+        // carries the type the predicate reads.
+        arc.write().unwrap().history.push(SignedLedgerUpdate {
+            message_type: 55,
+            ..op_update(
+                11,
+                LedgerOperation::DisputeAcquire {
+                    new_custodian: us,
+                    claim_txid: [7; 32],
+                    new_reserves_address: "tb1qnew".into(),
+                    confiscation_txid: None,
+                },
+            )
+        });
+        handler.persist_ledger_to_disk(&ledger_id).unwrap();
+        handler.compact_ledger(&ledger_id).unwrap();
+
+        let l = arc.read().unwrap();
+        let seqs: Vec<u64> = l.history.iter().map(|u| u.sequence_number).collect();
+        assert_eq!(seqs, (2..12).collect::<Vec<_>>(), "trimmed from the front");
+        assert_eq!(l.history.len(), 10, "and the length is where it was");
+
+        // The truth, from a full scan.
+        let mut truth = Vec::new();
+        joins(&l.history, &mut truth);
+        assert_eq!(truth, vec![joined_id.clone()]);
+
+        // New keys: both caches see what arrived across the trim.
+        assert_eq!(by_tip(&mut new_j, &l.history), truth, "joined cache keyed on the tip");
+        let e = operator_of_cached(new_o, &l, &us);
+        assert!(e.0, "operator cache keyed on the tip sees the acquire");
+        assert_eq!(e.1, ScanMark::tip(&l.history));
+        // And then hit: the same tip answers from the cache.
+        assert!(new_j.fresh(1, [(ledger_id.clone(), ScanMark::tip(&l.history))]));
+        assert_eq!(operator_of_cached(Some(e), &l, &us), e);
+
+        // Negative control: the length key serves the answers from before the trim.
+        assert!(
+            by_len(&mut old_j, &l.history).is_empty(),
+            "the old joined cache misses the QuorumJoin (stale)"
+        );
+        assert!(
+            !op_by_len(&mut old_o, &l.history),
+            "the old operator cache misses the acquire (stale)"
+        );
+    }
+
+    /// `ScanMark::resume`: past the mark when it is still there unchanged; from the start when
+    /// it was trimmed away, rolled back, or replaced by another update at its sequence.
+    #[test]
+    fn a_scan_resumes_past_its_mark_only_while_the_mark_is_held() {
+        use crate::node::main_loop::ScanMark;
+        let pk = test_pubkey();
+        let h: Vec<SignedLedgerUpdate> = (5..10).map(|s| mk_update(pk, s, s as u8)).collect();
+        let at = |i: usize| ScanMark::tip(&h[..=i]);
+        assert_eq!(ScanMark::resume(None, &h), 0);
+        assert_eq!(ScanMark::resume(at(4), &h), 5, "at the tip: nothing new");
+        assert_eq!(ScanMark::resume(at(1), &h), 2);
+        // Trimmed past: everything held is newer.
+        let trimmed = &h[3..];
+        assert_eq!(ScanMark::resume(at(1), trimmed), 0);
+        assert_eq!(ScanMark::resume(at(3), trimmed), 1);
+        // Rolled back below the mark.
+        assert_eq!(ScanMark::resume(at(4), &h[..3]), 0);
+        // Replaced: same sequence, another update.
+        let mut forked = h.clone();
+        forked[2] = mk_update(pk, 7, 0xee);
+        assert_eq!(ScanMark::resume(at(2), &forked), 0);
+        assert_eq!(ScanMark::resume(at(1), &forked), 2);
+        assert_eq!(ScanMark::resume(at(1), &[]), 0);
+    }
 }
 
 /// The fsync cost per operator update (node::write_ahead), measured: `FSYNC_BENCH_LEDGER=<a .jsonl> FSYNC_BENCH_DIR=<dir

@@ -450,6 +450,7 @@ pub(crate) fn acquires_in(
     fallback: Option<Vault>,
 ) -> Vec<AcquireRef> {
     use deposits_core::messages::LedgerOperation;
+    use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE, QUORUM_BEGIN};
     use deposits_core::TlvDecode;
     let mut sorted: Vec<&deposits_core::SignedLedgerUpdate> = history.iter().collect();
     sorted.sort_by_key(|u| u.sequence_number);
@@ -457,6 +458,11 @@ pub(crate) fn acquires_in(
     let mut out = Vec::new();
     for i in start..sorted.len() {
         let u = sorted[i];
+        // discriminants before a full decode: this and `vault_at` run over a fork's whole
+        // history once it holds an acquire (`cosign_policy::refusal_for`, per cosign)
+        if !op_is(&u.message, DISPUTE_ACQUIRE) {
+            continue;
+        }
         let Ok(LedgerOperation::DisputeAcquire {
             claim_txid,
             new_custodian,
@@ -468,7 +474,7 @@ pub(crate) fn acquires_in(
         let vault = sorted[..i]
             .iter()
             .rev()
-            .filter(|q| q.operator_id != u.operator_id)
+            .filter(|q| q.operator_id != u.operator_id && op_is(&q.message, QUORUM_BEGIN))
             .find_map(|q| qb_vault(&LedgerOperation::tlv_decode(&q.message).ok()?))
             .or_else(|| fallback.clone());
         out.push(AcquireRef {
@@ -484,10 +490,11 @@ pub(crate) fn acquires_in(
 /// The vault of the latest `QuorumBegin` in `history` at or below `seq`.
 pub(crate) fn vault_at(history: &[deposits_core::SignedLedgerUpdate], seq: u64) -> Option<Vault> {
     use deposits_core::messages::LedgerOperation;
+    use deposits_core::vault_spend::{op_is, QUORUM_BEGIN};
     use deposits_core::TlvDecode;
     history
         .iter()
-        .filter(|u| u.sequence_number <= seq)
+        .filter(|u| u.sequence_number <= seq && op_is(&u.message, QUORUM_BEGIN))
         .filter_map(|u| {
             Some((
                 u.sequence_number,

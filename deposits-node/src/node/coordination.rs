@@ -401,14 +401,10 @@ impl Node {
             let ledgers = self.handler.ledgers.lock().unwrap();
             if let Some(arc) = ledgers.get(ledger_id) {
                 let ledger = arc.read().unwrap();
-                let len = ledger.history.len();
-                // history[len-1] is the new update; we piggyback the N entries before it
-                if len >= 2 {
-                    let num = (len - 1).min(MAX_PIGGYBACK);
-                    let prev_updates: Vec<String> = ledger.history[len - 1 - num..len - 1]
-                        .iter()
-                        .map(|u| BASE64.encode(u.tlv_encode()))
-                        .collect();
+                let prev = cosign_piggyback(&ledger.history, update.sequence_number, MAX_PIGGYBACK);
+                if !prev.is_empty() {
+                    let prev_updates: Vec<String> =
+                        prev.iter().map(|u| BASE64.encode(u.tlv_encode())).collect();
                     params["previous_updates"] = serde_json::json!(prev_updates);
                 }
             }
@@ -1022,5 +1018,99 @@ impl Node {
         } else {
             false
         }
+    }
+}
+
+/// The updates a cosign request for the update at sequence `seq` piggybacks: the newest `max` of
+/// `history` below `seq`, ending at its parent (`seq - 1`), oldest first. The cosigner checks
+/// freshness by `next_sequence() >= seq`, i.e. that it holds the parent, so the parent is the one
+/// update it cannot do without.
+///
+/// Chosen by SEQUENCE, not by position: the ledger actor's draft is not in the history while its
+/// cosignatures are collected (it commits after), so the tip IS the parent; on the legacy
+/// `sign_and_broadcast` path the draft was appended first and the tip is the draft itself. The
+/// old `history[len-21..len-1]` assumed the second and dropped the parent on the live path.
+pub(crate) fn cosign_piggyback(
+    history: &[deposits_core::SignedLedgerUpdate],
+    seq: u64,
+    max: usize,
+) -> &[deposits_core::SignedLedgerUpdate] {
+    let end = history.partition_point(|u| u.sequence_number < seq);
+    &history[end.saturating_sub(max)..end]
+}
+
+#[cfg(test)]
+mod piggyback_tests {
+    use super::cosign_piggyback;
+    use deposits_core::SignedLedgerUpdate;
+
+    fn upd(seq: u64) -> SignedLedgerUpdate {
+        use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        SignedLedgerUpdate {
+            message: vec![seq as u8],
+            message_type: 1,
+            operator_id: PublicKey::from_secret_key(
+                &Secp256k1::new(),
+                &SecretKey::from_slice(&[1u8; 32]).unwrap(),
+            ),
+            ledger_id: [0; 32],
+            sequence_number: seq,
+            previous_hash: [0; 32],
+            content_hash: [seq as u8; 32],
+            block_height: 0,
+            block_hash: [0; 32],
+            operator_signature: [0; 64],
+            cosignatures: Vec::new(),
+        }
+    }
+
+    /// A cosigner holding `have` (seqs 0..have) that applies the piggyback in order, as its
+    /// ledger actor does (an update applies only at its next sequence), and then runs the
+    /// freshness check for a request at `seq`: `next_sequence() >= seq`.
+    fn fresh_after(have: u64, piggyback: &[SignedLedgerUpdate], seq: u64) -> bool {
+        let mut next = have;
+        for u in piggyback {
+            if u.sequence_number == next {
+                next += 1;
+            }
+        }
+        next >= seq
+    }
+
+    /// The request for draft seq 30 from an operator whose tip is 29, to a member 15 behind.
+    /// On the actor path the draft is NOT in the history (it commits after its cosignatures), so
+    /// the tip is the parent; the piggyback must end at it. The old positional slice
+    /// (`history[len-21..len-1]`, the negative control here) dropped the tip and left the member
+    /// one short: stale.
+    #[test]
+    fn the_piggyback_ends_at_the_requests_parent() {
+        let actor_path: Vec<SignedLedgerUpdate> = (0..30).map(upd).collect();
+        let p = cosign_piggyback(&actor_path, 30, 20);
+        let seqs: Vec<u64> = p.iter().map(|u| u.sequence_number).collect();
+        assert_eq!(seqs, (10..30).collect::<Vec<_>>());
+        assert!(fresh_after(15, p, 30), "the member catches up to the parent, seq 29");
+
+        // The legacy path appends the draft before asking: same window, the draft not in it.
+        let legacy: Vec<SignedLedgerUpdate> = (0..31).map(upd).collect();
+        assert_eq!(cosign_piggyback(&legacy, 30, 20), p);
+
+        // Negative control: the old slice on the actor path.
+        let len = actor_path.len();
+        let old = &actor_path[len - 1 - 20..len - 1];
+        assert_eq!(old.last().unwrap().sequence_number, 28, "the parent is missing");
+        assert!(!fresh_after(15, old, 30), "one short of the parent: stale");
+
+        // A short history sends what there is; a genesis-only one sends the genesis.
+        assert_eq!(cosign_piggyback(&actor_path[..3], 3, 20).len(), 3);
+        assert_eq!(cosign_piggyback(&actor_path[..1], 1, 20).len(), 1);
+        assert!(cosign_piggyback(&[], 0, 20).is_empty());
+        // A trimmed history (front gone) still ends at the parent.
+        assert_eq!(
+            cosign_piggyback(&actor_path[25..], 30, 20)
+                .iter()
+                .map(|u| u.sequence_number)
+                .collect::<Vec<_>>(),
+            (25..30).collect::<Vec<_>>()
+        );
     }
 }

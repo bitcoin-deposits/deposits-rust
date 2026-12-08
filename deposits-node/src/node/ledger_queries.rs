@@ -3384,9 +3384,7 @@ impl Node {
     /// - The ledger's original operator_key matches our node_id, OR
     /// - A DisputeAcquire operation transferred custody to our node_id.
     ///
-    /// Results are cached by (ledger_id, history_len). Once true, the cache
-    /// entry is permanent. False entries use incremental scanning — only new
-    /// history entries since the last check are scanned for DisputeAcquire.
+    /// Results are cached by (ledger_id, tip scanned up to): see [`operator_of_cached`].
     pub(crate) fn is_operator_of_ledger(&self, ledger_id: &str) -> bool {
         // Single lock: resolve canonical_id + get Arc clone
         let (canonical_id, arc) = {
@@ -3411,58 +3409,26 @@ impl Node {
             }
         };
 
-        let ledger = arc.read().unwrap();
-        let history_len = ledger.history.len();
-
-        // Check cache — determine if we can return early or need incremental scan
-        let scan_from = {
-            let cache = self.operator_of_cache.lock().unwrap();
-            if let Some(&(result, cached_len)) = cache.get(&canonical_id) {
-                if result {
-                    return true; // Permanent: we are the operator
-                }
-                if cached_len == history_len {
-                    return false; // No new entries since last check
-                }
-                // Stale false — only scan new entries [cached_len..]
-                // Cap at history_len in case history was truncated
-                cached_len.min(history_len)
-            } else {
-                0 // First check — full scan needed
-            }
-        };
-
-        // Compute result: full check on first call, incremental on subsequent
-        let result = if scan_from == 0 {
-            // First check: test operator_key, then scan entire history
-            if ledger.operator_key() == self.node_id {
-                true
-            } else {
-                ledger.history.iter().rev().any(|u| {
-                    u.message_type == 55
-                        && deposits_core::messages::LedgerOperation::tlv_decode(&u.message)
-                            .map(|op| matches!(op, deposits_core::messages::LedgerOperation::DisputeAcquire { new_custodian, .. } if new_custodian == self.node_id))
-                            .unwrap_or(false)
-                })
-            }
-        } else {
-            // Incremental: only scan entries [scan_from..] for DisputeAcquire
-            ledger.history[scan_from..].iter().rev().any(|u| {
-                u.message_type == 55
-                    && deposits_core::messages::LedgerOperation::tlv_decode(&u.message)
-                        .map(|op| matches!(op, deposits_core::messages::LedgerOperation::DisputeAcquire { new_custodian, .. } if new_custodian == self.node_id))
-                        .unwrap_or(false)
-            })
-        };
-
-        drop(ledger);
-
-        // Store in cache
-        self.operator_of_cache
+        let cached = self
+            .operator_of_cache
             .lock()
             .unwrap()
-            .insert(canonical_id, (result, history_len));
-        result
+            .get(&canonical_id)
+            .copied();
+        if let Some((true, _)) = cached {
+            return true; // Permanent: we are the operator
+        }
+        let entry = {
+            let ledger = arc.read().unwrap();
+            operator_of_cached(cached, &ledger, &self.node_id)
+        };
+        if cached != Some(entry) {
+            self.operator_of_cache
+                .lock()
+                .unwrap()
+                .insert(canonical_id, entry);
+        }
+        entry.0
     }
 
     // ========================================================================
@@ -3625,4 +3591,40 @@ async fn wait_for_outpoint_confs(
         }
         tokio::time::sleep(poll_interval).await;
     }
+}
+
+/// One `is_operator_of_ledger` answer from its cache entry `cached` (result, the tip of
+/// `ledger`'s history it was scanned up to): whether `node_id` operates `ledger`, by its
+/// operator key or a `DisputeAcquire` naming it custodian, and the entry to cache.
+///
+/// A `true` is permanent. A `false` is re-checked only past the tip it was scanned to, and only
+/// when the tip moved; when that tip is no longer in the history (trimmed from the front by
+/// `cap_history`, or the tail replaced) the history is scanned whole. Keyed on the tip and not on
+/// the history LENGTH: a trim followed by as many appends keeps the length and changes the
+/// contents, and a length key answered `false` without ever reading the appended updates.
+pub(crate) fn operator_of_cached(
+    cached: Option<(bool, Option<super::main_loop::ScanMark>)>,
+    ledger: &deposits_core::Ledger,
+    node_id: &bitcoin::secp256k1::PublicKey,
+) -> (bool, Option<super::main_loop::ScanMark>) {
+    use super::main_loop::ScanMark;
+    use deposits_core::TlvDecode;
+    let tip = ScanMark::tip(&ledger.history);
+    let mark = match cached {
+        Some((true, m)) => return (true, m),
+        Some((false, m)) if m == tip => return (false, m),
+        Some((false, m)) => m,
+        None => None,
+    };
+    let from = ScanMark::resume(mark, &ledger.history);
+    let result = ledger.operator_key() == *node_id
+        || ledger.history[from..].iter().rev().any(|u| {
+            u.message_type == 55
+                && matches!(
+                    deposits_core::messages::LedgerOperation::tlv_decode(&u.message),
+                    Ok(deposits_core::messages::LedgerOperation::DisputeAcquire { new_custodian, .. })
+                        if new_custodian == *node_id
+                )
+        });
+    (result, tip)
 }

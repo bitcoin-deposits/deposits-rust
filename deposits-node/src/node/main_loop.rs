@@ -23,32 +23,81 @@ pub(crate) enum ReimportPage {
 /// page, left any member more than one page behind permanently stranded — the
 /// root of the joined-ledger wedge. Terminating on a stall instead is robust to
 /// whatever the relay's real cap turns out to be.
+/// Where a scan of a ledger's in-memory history stopped: the update that was its tip, by
+/// sequence number and chain hash.
+///
+/// A history's LENGTH does not say whether it changed: `cap_history` / compaction drops updates
+/// from the FRONT, so a trim followed by as many appends leaves the length where it was and the
+/// contents different (a cache keyed on the length then answers from updates it never saw). The
+/// tip does say: an append, a trim-and-append and a replaced tail all move it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScanMark {
+    pub seq: u64,
+    pub chain_hash: [u8; 32],
+}
+
+impl ScanMark {
+    /// The mark of `history`'s tip; `None` for an empty history.
+    pub(crate) fn tip(history: &[deposits_core::SignedLedgerUpdate]) -> Option<ScanMark> {
+        history.last().map(|u| ScanMark {
+            seq: u.sequence_number,
+            chain_hash: u.chain_hash(),
+        })
+    }
+
+    /// The index in `history` of the first update a scan that stopped at `mark` has not seen:
+    /// just past the marked update when it is still there, unchanged. Otherwise 0 (scan it
+    /// whole): no mark, the mark trimmed away (everything held is newer than it), or the marked
+    /// sequence gone or holding a different update (the tail was rolled back or replaced).
+    pub(crate) fn resume(
+        mark: Option<ScanMark>,
+        history: &[deposits_core::SignedLedgerUpdate],
+    ) -> usize {
+        let Some(mark) = mark else { return 0 };
+        let Some(front) = history.first() else { return 0 };
+        // A history is consecutive by sequence, so the mark's slot is one subtraction away; the
+        // search from the tip is only for a history that is not (then the mark is usually near
+        // the end).
+        let slot = mark
+            .seq
+            .checked_sub(front.sequence_number)
+            .and_then(|d| usize::try_from(d).ok())
+            .filter(|&i| history.get(i).is_some_and(|u| u.sequence_number == mark.seq))
+            .or_else(|| history.iter().rposition(|u| u.sequence_number == mark.seq));
+        match slot {
+            Some(i) if history[i].chain_hash() == mark.chain_hash => i + 1,
+            _ => 0,
+        }
+    }
+}
+
 /// The joined-ledger cache (`Node::get_joined_ledger_ids`): the ledger ids named by a
-/// QuorumJoin in a ledger we operate, the history length of each of ours it scanned up to, and
-/// how many ledgers were tracked then.
+/// QuorumJoin in a ledger we operate, the tip of each of ours it scanned up to, and how many
+/// ledgers were tracked then.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct JoinedCache {
     pub joined: Option<Vec<String>>,
-    pub versions: std::collections::HashMap<String, usize>,
+    pub versions: std::collections::HashMap<String, Option<ScanMark>>,
     pub total: Option<usize>,
 }
 
 impl JoinedCache {
     /// Whether the cache still answers: filled, the tracked-ledger count is unchanged, and every
-    /// ledger we operate (`ours`: id and history length) is one it scanned, at the length it
-    /// scanned. The count compared is the TOTAL, not the number of our ledgers: comparing the
+    /// ledger we operate (`ours`: id and the mark of its tip) is one it scanned, up to that same
+    /// tip. The count compared is the TOTAL, not the number of our ledgers: comparing the
     /// two made the cache miss on every call of a node that tracks any ledger it does not
     /// operate (signet ref4: every call rescanned, 4-10 ms, up to 878 ms under lock contention).
+    /// The tip, not the history length: a trimmed history can keep its length and change.
     pub(crate) fn fresh(
         &self,
         ledger_count: usize,
-        ours: impl IntoIterator<Item = (String, usize)>,
+        ours: impl IntoIterator<Item = (String, Option<ScanMark>)>,
     ) -> bool {
         self.joined.is_some()
             && self.total == Some(ledger_count)
             && ours
                 .into_iter()
-                .all(|(id, len)| self.versions.get(&id) == Some(&len))
+                .all(|(id, mark)| self.versions.get(&id) == Some(&mark))
     }
 
     /// The cache a rescan fills: the cached ids (a rescan only adds), no versions yet.
@@ -60,24 +109,19 @@ impl JoinedCache {
         }
     }
 
-    /// Scan our ledger `id`'s `history` past the length `prev` scanned it to (capped in case
-    /// history was truncated), adding each QuorumJoin's ledger id; returns how many entries
-    /// were scanned.
+    /// Scan our ledger `id`'s `history` past the tip `prev` scanned it to ([`ScanMark::resume`]:
+    /// whole when that tip is gone), adding each QuorumJoin's ledger id; returns how many
+    /// entries were scanned.
     pub(crate) fn scan(
         &mut self,
         prev: &JoinedCache,
         id: &str,
         history: &[deposits_core::SignedLedgerUpdate],
     ) -> usize {
-        let prev_len = prev
-            .versions
-            .get(id)
-            .copied()
-            .unwrap_or(0)
-            .min(history.len());
-        self.versions.insert(id.to_string(), history.len());
+        let from = ScanMark::resume(prev.versions.get(id).copied().flatten(), history);
+        self.versions.insert(id.to_string(), ScanMark::tip(history));
         let joined = self.joined.get_or_insert_with(Vec::new);
-        for update in &history[prev_len..] {
+        for update in &history[from..] {
             if update.message_type != deposits_core::messages::consts::QUORUM_JOIN {
                 continue;
             }
@@ -89,7 +133,7 @@ impl JoinedCache {
                 }
             }
         }
-        history.len() - prev_len
+        history.len() - from
     }
 }
 
@@ -310,11 +354,12 @@ impl Node {
             let ledgers = self.handler.ledgers.lock().unwrap();
             // One ledger lock at a time, as before: holding every read guard at once could
             // deadlock against a writer that takes two ledgers' locks.
-            let ours: Vec<(String, usize)> = ledgers
+            let ours: Vec<(String, Option<ScanMark>)> = ledgers
                 .iter()
                 .filter_map(|(lid, arc)| {
                     let l = arc.read().unwrap();
-                    (l.operator_key() == self.node_id).then(|| (lid.clone(), l.history.len()))
+                    (l.operator_key() == self.node_id)
+                        .then(|| (lid.clone(), ScanMark::tip(&l.history)))
                 })
                 .collect();
             if prev.fresh(ledgers.len(), ours) {
@@ -332,11 +377,10 @@ impl Node {
         };
         let elapsed = t0.elapsed();
         if elapsed.as_millis() > 1 || scanned_new > 100 {
-            let total: usize = next.versions.values().sum();
             tracing::info!(
-                "[PROFILE] get_joined_ledger_ids: scanned {} new entries ({} total) in {:?}",
+                "[PROFILE] get_joined_ledger_ids: scanned {} new entries ({} ledgers) in {:?}",
                 scanned_new,
-                total,
+                next.versions.len(),
                 elapsed
             );
         }
@@ -3369,7 +3413,10 @@ mod joined_cache_tests {
         total: usize,
         ours: &[(String, Vec<SignedLedgerUpdate>)],
     ) -> (Vec<String>, usize) {
-        if cache.fresh(total, ours.iter().map(|(id, h)| (id.clone(), h.len()))) {
+        if cache.fresh(
+            total,
+            ours.iter().map(|(id, h)| (id.clone(), super::ScanMark::tip(h))),
+        ) {
             return (cache.joined.clone().unwrap_or_default(), 0);
         }
         let mut next = cache.begin_rescan(total);

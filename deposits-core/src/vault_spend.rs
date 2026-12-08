@@ -28,6 +28,22 @@ use crate::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
 /// in practice.
 const DEFAULT_RULESET: &str = "cltv-offset-v2";
 
+/// `LedgerOperation` discriminant of `QuorumBegin`.
+pub const QUORUM_BEGIN: u8 = 12;
+/// `LedgerOperation` discriminant of `DisputeEnter`.
+pub const DISPUTE_ENTER: u8 = 54;
+/// `LedgerOperation` discriminant of `DisputeAcquire`.
+pub const DISPUTE_ACQUIRE: u8 = 55;
+
+/// Whether the `LedgerOperation` TLV `message` is the operation with `discriminant`, read from
+/// its first record without decoding the rest. A prefilter, exact: a message decodes as that
+/// operation only if it starts `[0x00, 0x01, discriminant]` (the DISCRIMINANT record, type 0, is
+/// first because records are in strictly ascending type order; type and length are minimal
+/// varints; a u8 is exactly one byte), so it rejects nothing a full decode would accept.
+pub fn op_is(message: &[u8], discriminant: u8) -> bool {
+    message.get(..3) == Some(&[0u8, 1, discriminant][..])
+}
+
 /// DEP-03 §Fee ladder: the txids of a `QuorumBegin`'s rungs, rung 0 first; one without
 /// `rotation_rungs` names one, its `new_outpoint_txid`.
 pub fn quorum_begin_rungs(op: &LedgerOperation) -> Vec<[u8; 32]> {
@@ -52,7 +68,7 @@ pub fn quorum_begin_rungs(op: &LedgerOperation) -> Vec<[u8; 32]> {
 /// their anchor); kept for watchers that only need to know a txid is one of the ledger's own.
 pub fn authorised_spend_txids(history: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
     let mut out = Vec::new();
-    for u in history {
+    for u in history.iter().filter(|u| op_is(&u.message, QUORUM_BEGIN)) {
         if let Ok(op @ LedgerOperation::QuorumBegin { spending_txid, .. }) =
             LedgerOperation::tlv_decode(&u.message)
         {

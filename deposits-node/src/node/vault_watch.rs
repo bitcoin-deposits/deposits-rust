@@ -13,7 +13,9 @@ use crate::chain_backend::ScannedSpend;
 use bitcoin::hashes::Hash;
 use bitcoin::OutPoint;
 use deposits_core::messages::LedgerOperation;
-use deposits_core::vault_spend::{authorised_spend_txids, vault_spend_signers};
+use deposits_core::vault_spend::{
+    authorised_spend_txids, op_is, vault_spend_signers, QUORUM_BEGIN,
+};
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
 use std::collections::{HashMap, HashSet};
 
@@ -30,6 +32,7 @@ const VAULT_SCAN_CHUNK: u32 = 50;
 pub(crate) fn current_vault(history: &[SignedLedgerUpdate]) -> Option<(OutPoint, u64)> {
     history
         .iter()
+        .filter(|u| op_is(&u.message, QUORUM_BEGIN))
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::QuorumBegin {
                 new_outpoint_txid,
@@ -53,6 +56,8 @@ pub(crate) fn current_vault(history: &[SignedLedgerUpdate]) -> Option<(OutPoint,
 pub(crate) fn recent_vaults(history: &[SignedLedgerUpdate]) -> Vec<(OutPoint, u64)> {
     let mut qbs: Vec<(u64, Vec<OutPoint>)> = history
         .iter()
+        // discriminant 12 before a full decode: every ledger's whole history, once per block
+        .filter(|u| op_is(&u.message, QUORUM_BEGIN))
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(
                 op @ LedgerOperation::QuorumBegin {
@@ -73,6 +78,47 @@ pub(crate) fn recent_vaults(history: &[SignedLedgerUpdate]) -> Vec<(OutPoint, u6
     qbs.truncate(2);
     qbs.into_iter()
         .flat_map(|(seq, outs)| outs.into_iter().map(move |o| (o, seq)))
+        .collect()
+}
+
+/// The vaults the watch scans for: every replica's [`recent_vaults`], read under each ledger's
+/// read lock, nothing cloned.
+pub(crate) fn watched_vaults(
+    ledgers: &HashMap<String, std::sync::Arc<std::sync::RwLock<deposits_core::Ledger>>>,
+) -> HashSet<OutPoint> {
+    ledgers
+        .values()
+        .flat_map(|arc| {
+            recent_vaults(&arc.read().unwrap().history)
+                .into_iter()
+                .map(|(o, _)| o)
+        })
+        .collect()
+}
+
+/// The histories the judging of `spends` reads: those of the replicas one of whose
+/// [`recent_vaults`] a spend spends, cloned. Every other replica adds nothing to the known
+/// confiscations or to [`find_vault_thefts`] (each only looks at a spend of the replica's own
+/// recent vaults), and neither does a fork-branch replica (both skip them), so judging these
+/// gives what judging every history gave.
+pub(crate) fn spent_histories(
+    ledgers: &HashMap<String, std::sync::Arc<std::sync::RwLock<deposits_core::Ledger>>>,
+    spends: &[ScannedSpend],
+) -> HashMap<String, Vec<SignedLedgerUpdate>> {
+    let spent: HashSet<OutPoint> = spends.iter().map(|s| s.outpoint).collect();
+    if spent.is_empty() {
+        return HashMap::new();
+    }
+    ledgers
+        .iter()
+        .filter(|(id, _)| crate::node::fork_publish::fork_key_last_valid_seq(id).is_none())
+        .filter_map(|(id, arc)| {
+            let l = arc.read().unwrap();
+            recent_vaults(&l.history)
+                .iter()
+                .any(|(o, _)| spent.contains(o))
+                .then(|| (id.clone(), l.history.clone()))
+        })
         .collect()
 }
 
@@ -356,17 +402,11 @@ impl crate::Node {
         let to = to.min(from + VAULT_SCAN_CHUNK - 1);
         let mut hold: Option<u32> = None;
 
-        let histories: HashMap<String, Vec<SignedLedgerUpdate>> = {
+        // Read under the lock, one ledger at a time; nothing is cloned unless a spend touches it.
+        let watched: HashSet<OutPoint> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .iter()
-                .map(|(id, arc)| (id.clone(), arc.read().unwrap().history.clone()))
-                .collect()
+            watched_vaults(&ledgers)
         };
-        let watched: HashSet<OutPoint> = histories
-            .values()
-            .flat_map(|h| recent_vaults(h).into_iter().map(|(o, _)| o))
-            .collect();
         if !watched.is_empty() {
             let scan = {
                 let watched = watched.clone();
@@ -382,6 +422,12 @@ impl crate::Node {
                     return;
                 }
                 Err(_) => return,
+            };
+            // Only the replicas whose vault a spend touches are judged: clone those, so the
+            // judging below can await without the lock.
+            let histories: HashMap<String, Vec<SignedLedgerUpdate>> = {
+                let ledgers = self.handler.ledgers.lock().unwrap();
+                spent_histories(&ledgers, &spends)
             };
             // DEP-06: a spend is a confiscation iff it is the one the rules build from public
             // state; never because we built, signed or saw it.
@@ -1391,6 +1437,263 @@ mod tests {
 
     fn ledgers(rotation_txid: [u8; 32]) -> HashMap<String, Vec<SignedLedgerUpdate>> {
         HashMap::from([(hex::encode(sha(&[2])), history(rotation_txid))])
+    }
+
+    /// The fixture for the prefilter comparisons: `history`'s LedgerOpen and QuorumBegin, then a
+    /// DisputeEnter, filler, a rotating QuorumBegin with rungs, messages that are not
+    /// operations (one starting like a QuorumBegin and truncated, so a decode fails), and a
+    /// DisputeAcquire by another key.
+    fn mixed_history() -> Vec<SignedLedgerUpdate> {
+        let mut h = history([9; 32]);
+        h.push(update(
+            2,
+            &LedgerOperation::DisputeEnter {
+                last_valid_sequence: 1,
+                reason: "quorum_expired".into(),
+                anchor_block_hash: Some([3; 32]),
+                anchor_block_height: Some(6000),
+                fraud_proof_hash: None,
+                fraud_proof: None,
+            },
+        ));
+        h.push(update(3, &LedgerOperation::dispute_yield()));
+        let LedgerOperation::QuorumBegin { .. } =
+            LedgerOperation::tlv_decode(&h[1].message).unwrap()
+        else {
+            panic!()
+        };
+        let mut rotating = LedgerOperation::tlv_decode(&h[1].message).unwrap();
+        if let LedgerOperation::QuorumBegin {
+            rotation_rungs,
+            spending_txid,
+            new_outpoint_vout,
+            ..
+        } = &mut rotating
+        {
+            *rotation_rungs = vec![sha(&[0x51]), sha(&[0x52])];
+            *spending_txid = sha(&[0x53]);
+            *new_outpoint_vout = 1;
+        }
+        h.push(update(4, &rotating));
+        let mut junk = update(5, &LedgerOperation::dispute_yield());
+        junk.message = vec![0, 1, 12, 0xff];
+        h.push(junk);
+        let mut junk = update(6, &LedgerOperation::dispute_yield());
+        junk.message = vec![0xde, 0xad];
+        h.push(junk);
+        let mut acq = update(
+            7,
+            &LedgerOperation::DisputeAcquire {
+                new_custodian: pubkey(3),
+                claim_txid: [0x77; 32],
+                new_reserves_address: "tb1qwin".into(),
+                confiscation_txid: None,
+            },
+        );
+        acq.operator_id = pubkey(3);
+        h.push(acq);
+        h
+    }
+
+    /// The prefiltered readers answer exactly what the full-decode ones did, on the fixture
+    /// and on every prefix of it (so on histories ending at each kind of update).
+    #[test]
+    fn the_prefiltered_readers_answer_as_the_full_decodes_did() {
+        use crate::node::acquire_binding::{acquires_in, vault_at};
+        use crate::node::expiry_watch::{dispute_enter_is_expiry, dispute_enter_reason};
+        // The readers as they were: every update decoded.
+        fn recent_vaults_full(history: &[SignedLedgerUpdate]) -> Vec<(OutPoint, u64)> {
+            let mut qbs: Vec<(u64, Vec<OutPoint>)> = history
+                .iter()
+                .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                    Ok(op @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. }) => Some((
+                        u.sequence_number,
+                        deposits_core::vault_spend::quorum_begin_rungs(&op)
+                            .into_iter()
+                            .map(|t| {
+                                OutPoint::new(bitcoin::Txid::from_byte_array(t), new_outpoint_vout)
+                            })
+                            .collect(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            qbs.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+            qbs.truncate(2);
+            qbs.into_iter()
+                .flat_map(|(seq, outs)| outs.into_iter().map(move |o| (o, seq)))
+                .collect()
+        }
+        fn current_vault_full(history: &[SignedLedgerUpdate]) -> Option<(OutPoint, u64)> {
+            history
+                .iter()
+                .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                    Ok(LedgerOperation::QuorumBegin {
+                        new_outpoint_txid,
+                        new_outpoint_vout,
+                        ..
+                    }) => Some((
+                        OutPoint::new(
+                            bitcoin::Txid::from_byte_array(new_outpoint_txid),
+                            new_outpoint_vout,
+                        ),
+                        u.sequence_number,
+                    )),
+                    _ => None,
+                })
+                .max_by_key(|(_, seq)| *seq)
+        }
+        fn authorised_full(history: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
+            let mut out = Vec::new();
+            for u in history {
+                if let Ok(op @ LedgerOperation::QuorumBegin { spending_txid, .. }) =
+                    LedgerOperation::tlv_decode(&u.message)
+                {
+                    out.push(spending_txid);
+                    out.extend(deposits_core::vault_spend::quorum_begin_rungs(&op));
+                }
+            }
+            out
+        }
+        fn qb_vault(m: &[u8]) -> Option<Vec<OutPoint>> {
+            match LedgerOperation::tlv_decode(m).ok()? {
+                op @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. } => Some(
+                    deposits_core::vault_spend::quorum_begin_rungs(&op)
+                        .into_iter()
+                        .map(|t| OutPoint::new(bitcoin::Txid::from_byte_array(t), new_outpoint_vout))
+                        .collect(),
+                ),
+                _ => None,
+            }
+        }
+        fn vault_at_full(history: &[SignedLedgerUpdate], seq: u64) -> Option<Vec<OutPoint>> {
+            history
+                .iter()
+                .filter(|u| u.sequence_number <= seq)
+                .filter_map(|u| Some((u.sequence_number, qb_vault(&u.message)?)))
+                .max_by_key(|(s, _)| *s)
+                .map(|(_, v)| v)
+        }
+        // acquires_in's (vault, claim, custodian), with the vault searched as it was.
+        fn acquires_full(history: &[SignedLedgerUpdate]) -> Vec<(Option<Vec<OutPoint>>, [u8; 32])> {
+            let mut sorted: Vec<&SignedLedgerUpdate> = history.iter().collect();
+            sorted.sort_by_key(|u| u.sequence_number);
+            let mut out = Vec::new();
+            for i in 0..sorted.len() {
+                let u = sorted[i];
+                let Ok(LedgerOperation::DisputeAcquire { claim_txid, .. }) =
+                    LedgerOperation::tlv_decode(&u.message)
+                else {
+                    continue;
+                };
+                let vault = sorted[..i]
+                    .iter()
+                    .rev()
+                    .filter(|q| q.operator_id != u.operator_id)
+                    .find_map(|q| qb_vault(&q.message));
+                out.push((vault, claim_txid));
+            }
+            out
+        }
+        fn enter_reason_full(history: &[SignedLedgerUpdate]) -> Option<String> {
+            history.iter().rev().find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeEnter { reason, .. }) => Some(reason),
+                _ => None,
+            })
+        }
+
+        let full = mixed_history();
+        let mut found_acquire = false;
+        for n in 0..=full.len() {
+            let h = &full[..n];
+            assert_eq!(recent_vaults(h), recent_vaults_full(h), "recent_vaults at {n}");
+            assert_eq!(current_vault(h), current_vault_full(h), "current_vault at {n}");
+            assert_eq!(authorised_spend_txids(h), authorised_full(h), "authorised at {n}");
+            for seq in 0..9 {
+                assert_eq!(vault_at(h, seq), vault_at_full(h, seq), "vault_at {seq} at {n}");
+            }
+            let got: Vec<_> = acquires_in(h, usize::MAX, None)
+                .into_iter()
+                .map(|a| (a.vault, a.claim))
+                .collect();
+            assert_eq!(got, acquires_full(h), "acquires_in at {n}");
+            found_acquire |= !got.is_empty() && got.iter().all(|(v, _)| v.is_some());
+            assert_eq!(dispute_enter_reason(h), enter_reason_full(h), "reason at {n}");
+            assert_eq!(
+                dispute_enter_is_expiry(h, Some(5000)).is_some(),
+                enter_reason_full(h).is_some(),
+                "is_expiry at {n}"
+            );
+        }
+        // The fixture exercises what it means to: two QuorumBegins (rungs and no rungs), a
+        // truncated QuorumBegin look-alike, an acquire that finds its vault, a DisputeEnter.
+        assert_eq!(recent_vaults(&full).len(), 3);
+        assert_eq!(authorised_spend_txids(&full).len(), 5);
+        assert!(found_acquire);
+        assert_eq!(dispute_enter_reason(&full).as_deref(), Some("quorum_expired"));
+        assert_eq!(dispute_enter_is_expiry(&full, Some(5000)), Some(true));
+    }
+
+    /// The watch's ledger reads: the vaults it scans for are every replica's recent vaults, as
+    /// from cloned histories; and judging only the replicas a spend touches
+    /// (`spent_histories`) finds the same thefts as judging every history did, with replicas
+    /// that are not spent, a fork replica, and an unrelated spend in the mix.
+    #[test]
+    fn judging_only_the_spent_replicas_finds_what_judging_all_did() {
+        use std::sync::{Arc, RwLock};
+        let (_, spend) = cl_theft();
+        let mut other = spend.clone();
+        other.outpoint = OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 0);
+        let spends = vec![spend, other];
+
+        let theft_id = hex::encode(sha(&[2]));
+        let mut quiet = mixed_history();
+        quiet.remove(1); // its vault is the rotating one, which nothing spends
+        let mut all: HashMap<String, Vec<SignedLedgerUpdate>> = HashMap::new();
+        all.insert(theft_id.clone(), history([9; 32]));
+        all.insert(format!("{theft_id}_000001_0123456789abcdef"), history([9; 32]));
+        all.insert("q".repeat(64), quiet);
+        all.insert("e".repeat(64), Vec::new());
+        let ledgers: HashMap<String, Arc<RwLock<deposits_core::Ledger>>> = all
+            .iter()
+            .map(|(k, h)| {
+                let mut l = deposits_core::Ledger::new_as_partner(pubkey(1), String::new(), 0);
+                l.history = h.clone();
+                (k.clone(), Arc::new(RwLock::new(l)))
+            })
+            .collect();
+
+        let watched_before: HashSet<OutPoint> = all
+            .values()
+            .flat_map(|h| recent_vaults(h).into_iter().map(|(o, _)| o))
+            .collect();
+        assert_eq!(watched_vaults(&ledgers), watched_before);
+        assert_eq!(watched_before.len(), 3);
+
+        let subset = spent_histories(&ledgers, &spends);
+        assert_eq!(subset.keys().collect::<Vec<_>>(), vec![&theft_id], "only the spent replica");
+        let show = |t: Vec<VaultTheft>| {
+            let mut v: Vec<String> = t.iter().map(|t| format!("{t:?}")).collect();
+            v.sort();
+            v
+        };
+        for (known, reported) in [
+            (HashSet::new(), HashSet::new()),
+            (
+                HashSet::from([spends[0].tx.compute_txid().to_byte_array()]),
+                HashSet::new(),
+            ),
+            (
+                HashSet::new(),
+                HashSet::from([vault_spend_key(&theft_id, &spends[0].tx)]),
+            ),
+        ] {
+            let before = show(find_vault_thefts(&all, &spends, &known, &reported));
+            let after = show(find_vault_thefts(&subset, &spends, &known, &reported));
+            assert_eq!(before, after);
+        }
+        assert_eq!(show(find_vault_thefts(&subset, &spends, &HashSet::new(), &HashSet::new())).len(), 1);
+        assert!(spent_histories(&ledgers, &[]).is_empty());
     }
 
     #[test]

@@ -580,11 +580,12 @@ pub struct Node {
     pub rotate_before_expiry_days: u32,
 
     /// Cached joined ledger IDs (from QuorumJoin history scan).
-    /// Self-validates by checking history lengths — only rescans when history grows.
+    /// Self-validates by checking each of our ledgers' tips — only rescans when one moves.
     joined_ledger_cache: Mutex<Option<Vec<String>>>,
-    /// History lengths at last cache fill. Used to detect when rescan is needed
-    /// without doing the full O(history_len) scan every cycle.
-    joined_ledger_cache_versions: Mutex<HashMap<String, usize>>,
+    /// The tip (sequence, chain hash) of each of our ledgers at the last cache fill. Used to
+    /// detect when a rescan is needed without the full O(history_len) scan every cycle. Not
+    /// the history length: a trim from the front can keep the length and change the contents.
+    joined_ledger_cache_versions: Mutex<HashMap<String, Option<main_loop::ScanMark>>>,
     /// How many ledgers were tracked at the last cache fill (all of them, not only ours: the
     /// freshness check compared the tracked count against `joined_ledger_cache_versions`, which
     /// holds only the ledgers we operate, so with any joined ledger or fork tracked the cache
@@ -674,10 +675,11 @@ pub struct Node {
     /// Flushed at the end of each request drain batch to reduce write syscalls.
     dirty_ledgers: Mutex<std::collections::HashSet<String>>,
 
-    /// Cache for is_operator_of_ledger: ledger_id → (result, history_len_when_scanned).
+    /// Cache for is_operator_of_ledger: ledger_id → (result, tip it was scanned up to).
     /// Once true (operator found), the result is permanent.
-    /// For false results, we rescan when history grows.
-    operator_of_cache: Mutex<HashMap<String, (bool, usize)>>,
+    /// For false results, we scan what lies past that tip when the tip moves (whole, when the
+    /// tip was trimmed away or replaced: a history's length does not say it is unchanged).
+    operator_of_cache: Mutex<HashMap<String, (bool, Option<main_loop::ScanMark>)>>,
 
     /// Admin identity authorized to send admin-class requests (gift-wrapped
     /// Kind 20101) alongside our own operator key. Set at bootstrap and

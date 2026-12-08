@@ -268,10 +268,13 @@ pub(crate) fn dispute_enter_is_expiry(
     governing_quorum_expiry: Option<u32>,
 ) -> Option<bool> {
     use deposits_core::messages::LedgerOperation;
+    use deposits_core::vault_spend::{op_is, DISPUTE_ENTER};
     use deposits_core::TlvDecode;
     history
         .iter()
         .rev()
+        // discriminant 54 before a full decode (per cosign, over a fork's whole history)
+        .filter(|u| op_is(&u.message, DISPUTE_ENTER))
         .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeEnter {
                 reason,
@@ -291,10 +294,12 @@ pub(crate) fn dispute_enter_is_expiry(
 
 pub(crate) fn dispute_enter_reason(history: &[SignedLedgerUpdate]) -> Option<String> {
     use deposits_core::messages::LedgerOperation;
+    use deposits_core::vault_spend::{op_is, DISPUTE_ENTER};
     use deposits_core::TlvDecode;
     history
         .iter()
         .rev()
+        .filter(|u| op_is(&u.message, DISPUTE_ENTER))
         .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeEnter { reason, .. }) => Some(reason),
             _ => None,

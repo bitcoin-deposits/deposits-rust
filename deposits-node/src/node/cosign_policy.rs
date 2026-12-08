@@ -96,7 +96,12 @@ pub(crate) fn refusal_for(
                 .iter()
                 // discriminant 55 (the first TLV record) before a full decode: per cosign, over
                 // the fork's whole history
-                .filter(|u| u.message.get(..3) == Some(&[0u8, 1, 55][..]))
+                .filter(|u| {
+                    deposits_core::vault_spend::op_is(
+                        &u.message,
+                        deposits_core::vault_spend::DISPUTE_ACQUIRE,
+                    )
+                })
                 .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
                     Ok(LedgerOperation::DisputeAcquire { claim_txid, .. }) => Some(claim_txid),
                     _ => None,
@@ -159,12 +164,14 @@ pub(crate) fn pending_acquires(
         let Ok(l) = arc.read() else { continue };
         let tail = l.history.len().saturating_sub(64);
         if !l.history[tail..].iter().any(|u| {
-            matches!(
-                <deposits_core::messages::LedgerOperation as deposits_core::TlvDecode>::tlv_decode(
-                    &u.message
-                ),
-                Ok(deposits_core::messages::LedgerOperation::DisputeAcquire { .. })
-            )
+            use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE};
+            op_is(&u.message, DISPUTE_ACQUIRE)
+                && matches!(
+                    <deposits_core::messages::LedgerOperation as deposits_core::TlvDecode>::tlv_decode(
+                        &u.message
+                    ),
+                    Ok(deposits_core::messages::LedgerOperation::DisputeAcquire { .. })
+                )
         }) {
             continue;
         }
