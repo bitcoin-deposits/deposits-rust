@@ -236,6 +236,22 @@ impl Node {
         .map_err(|e| format!("credit_deposit: {}", e))
     }
 
+    /// The `op_expiry` this operator signs for its own synthetic ops on `ledger_id`:
+    /// chain tip + margin, clamped by the ledger's recorded `max_op_expiry_blocks`.
+    /// Legacy `u32::MAX` only when the wallet cannot report a tip.
+    pub(crate) fn self_op_expiry(&self, ledger_id: &str) -> u32 {
+        let Ok(tip) = self.wallet.get_block_height() else {
+            return u32::MAX;
+        };
+        let window = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .get(ledger_id)
+                .and_then(|arc| arc.read().unwrap().state.max_op_expiry_blocks)
+        };
+        deposits_core::types::op_expiry_for(tip, window)
+    }
+
     /// Drain an existing buffer deposit via synthetic InvoiceLock +
     /// InvoiceFulfill, signed with the depositor's derived key.
     pub(crate) async fn internal_buffer_drain(
@@ -259,7 +275,7 @@ impl Node {
         let payment_id = sha256::Hash::hash(&preimage).to_byte_array();
 
         let op_nonce = deposits_core::signing::fresh_op_nonce();
-        let op_expiry = u32::MAX;
+        let op_expiry = self.self_op_expiry(&entry.ledger_id);
         let lock_proto = deposits_core::messages::LedgerOperation::InvoiceLock {
             deposit_id,
             amount: amount_msats,

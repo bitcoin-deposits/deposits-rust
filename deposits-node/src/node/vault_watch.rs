@@ -631,22 +631,31 @@ impl crate::Node {
             latest_migration, uncredited_migration_proof, verify_uncredited_migration,
             FraudBroadcast,
         };
-        let histories: Vec<(String, Vec<SignedLedgerUpdate>)> = {
+        // Only the ledgers whose latest rotation migrated and is not yet settled are copied out
+        // (it used to clone every history every pass).
+        let histories: Vec<(
+            String,
+            Vec<SignedLedgerUpdate>,
+            SignedLedgerUpdate,
+            SignedLedgerUpdate,
+        )> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
-                .map(|(id, arc)| (id.clone(), arc.read().unwrap().history.clone()))
+                .filter_map(|(id, arc)| {
+                    let l = arc.read().unwrap();
+                    let (qu, nu) = latest_migration(&l.history)?;
+                    let key = format!("{}:{}", id, qu.sequence_number);
+                    if self.migrations_done.lock().unwrap().contains(&key) {
+                        return None;
+                    }
+                    Some((id.clone(), l.history.clone(), qu, nu))
+                })
                 .collect()
         };
         let tip = self.wallet.get_block_height().unwrap_or(0);
-        for (id, source) in histories {
-            let Some((qu, nu)) = latest_migration(&source) else {
-                continue;
-            };
+        for (id, source, qu, nu) in histories {
             let key = format!("{}:{}", id, qu.sequence_number);
-            if self.migrations_done.lock().unwrap().contains(&key) {
-                continue;
-            }
             let Ok(LedgerOperation::QuorumBegin {
                 new_outpoint_txid, ..
             }) = LedgerOperation::tlv_decode(&qu.message)
@@ -1322,6 +1331,7 @@ mod tests {
                     migration_vout: None,
                     consumed_notice: None,
                     rotation_rungs: vec![],
+                    max_op_expiry_blocks: None,
                     reserves_id: String::new(),
                     spending_txid: rotation_txid,
                     new_outpoint_txid: sha(&[0xf0, 0x0d]),
@@ -1548,6 +1558,7 @@ mod tests {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: None,
             reserves_id: "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr".into(),
             spending_txid: new_txid,
             new_outpoint_txid: new_txid,

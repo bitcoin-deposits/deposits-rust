@@ -112,7 +112,12 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let mut withdrawal_id = [0u8; 32];
     rng.fill_bytes(&mut withdrawal_id);
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry: u32 = u32::MAX; // TODO: chain_tip + margin
+    let transport = NostrTransportBuilder::new(nostr_key)
+        .relay(&config.relays[0])
+        .build()
+        .await?;
+    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
+    let op_expiry: u32 = transport.current_op_expiry().await;
 
     let proto = deposits_core::messages::LedgerOperation::OnchainLock {
         deposit_id,
@@ -140,11 +145,6 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     println!("  Fee: {} sats", fee_sats);
     println!("  To: {}", destination);
     println!();
-
-    let transport = NostrTransportBuilder::new(nostr_key)
-        .relay(&config.relays[0])
-        .build()
-        .await?;
 
     let request_params = serde_json::json!({
         "descriptor": descriptor,
@@ -345,7 +345,13 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
     // when it stages the op, so the witness here authorizes the exact
     // operation that will land in the ledger.
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = u32::MAX; // TODO: tighter window via chain_tip + margin
+    let transport = NostrTransportBuilder::new(nostr_key)
+        .relay(&config.relays[0])
+        .build()
+        .await?;
+
+    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
+    let op_expiry = transport.current_op_expiry().await;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: source_id,
@@ -390,12 +396,6 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("  Timeout:     block {}", timeout_height);
     println!("  Transfer ID: {}", hex::encode(transfer_id));
     println!();
-
-    // Connect to relay
-    let transport = NostrTransportBuilder::new(nostr_key)
-        .relay(&config.relays[0])
-        .build()
-        .await?;
 
     // Set response filter for relay-side #l tag filtering (reduces fan-out)
     transport.set_response_ledger_filter(vec![ledger_id.to_string()]);
@@ -934,7 +934,8 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     rng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = u32::MAX; // TODO: tighter window via chain_tip + margin
+    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
+    let op_expiry = transport.current_op_expiry().await;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: from_deposit_id,
@@ -1526,7 +1527,8 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     };
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry: u32 = u32::MAX; // TODO: chain_tip + margin
+    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
+    let op_expiry = transport.current_op_expiry().await;
     let proto = deposits_core::messages::LedgerOperation::InvoiceLock {
         deposit_id,
         amount: amount_msats,
@@ -2194,7 +2196,8 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     OsRng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = u32::MAX; // TODO: tighter window via chain_tip + margin
+    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
+    let op_expiry = transport.current_op_expiry().await;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: source_id,
@@ -2679,7 +2682,8 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     OsRng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = u32::MAX;
+    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
+    let op_expiry = transport.current_op_expiry().await;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: source_id,
@@ -2868,8 +2872,13 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         hex::encode(pubkey.serialize())
     ));
 
+    let transport = NostrTransportBuilder::new(config.nostr_key()?)
+        .relay(&config.relays[0])
+        .build()
+        .await?;
     let nonce = deposits_core::signing::fresh_op_nonce();
-    let expiry = u32::MAX;
+    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
+    let expiry = transport.current_op_expiry().await;
     let witness = deposits_core::types::DescriptorWitness::new();
     let (action, proto) = if let Some(id_hex) = &cancel {
         let bytes = hex::decode(id_hex)?;
@@ -2908,10 +2917,6 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let signed = deposits_core::signing::sign_op(proto, &secret_key)
         .ok_or("sign_op failed: unsignable variant")?;
-    let transport = NostrTransportBuilder::new(config.nostr_key()?)
-        .relay(&config.relays[0])
-        .build()
-        .await?;
     transport.set_response_ledger_filter(vec![ledger_id.to_string()]);
     let request_id = transport
         .send_ledger_request(

@@ -767,10 +767,14 @@ async fn lightning_send(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     // Sign the dep-17 operation preimage for InvoiceLock. The wallet would
     // normally do this; here the CLI has the private key directly. Pick a
-    // fresh op_nonce and a sentinel op_expiry — same defaults the operator
-    // used before this path was lifted into the wallet.
+    // fresh op_nonce and an op_expiry of chain tip + margin (clamped by the
+    // ledger's recorded window).
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = u32::MAX;
+    let op_expiry = {
+        let lid = super::resolve_to_ledger_id(&node, reserves_id)
+            .unwrap_or_else(|_| reserves_id.to_string());
+        node.self_op_expiry(&lid)
+    };
     let lock_proto = deposits_core::messages::LedgerOperation::InvoiceLock {
         deposit_id,
         amount: amount_msats,

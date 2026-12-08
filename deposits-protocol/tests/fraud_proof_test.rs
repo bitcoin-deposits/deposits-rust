@@ -2385,6 +2385,7 @@ mod quorum_expired_verifier {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: None,
             reserves_id: "rid".into(),
             spending_txid: [0; 32],
             new_outpoint_txid: [0x11; 32],

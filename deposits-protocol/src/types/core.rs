@@ -433,10 +433,126 @@ pub struct Deposit {
     /// forget.
     ///
     /// Storage is bounded by O(ops × expiry-window): for a wallet that picks `expiry =
-    /// current_height + 144`, ops within the most recent ~144 blocks stay tracked. GC
-    /// happens lazily on each conformance check.
+    /// current_height + 144`, ops within the most recent ~144 blocks stay tracked. A
+    /// depositor-signed operation drops its deposit's expired entries as it is applied
+    /// (`LedgerState::apply_in_place`, DEP-17 §nonce and expiry). Entries signed with
+    /// expiry u32::MAX never expire and stay.
     #[serde(default)]
-    pub seen_nonces: std::collections::BTreeSet<(u64, u32)>,
+    pub seen_nonces: SeenNonces,
+}
+
+/// A deposit's accepted `(nonce, expiry)` pairs (DEP-17 §nonce and expiry).
+///
+/// Two persistent ordered sets over the same entries: by `(nonce, expiry)` for the replay
+/// lookup, by `(expiry, nonce)` for dropping expired entries.  Both are `im` sets, so cloning
+/// a deposit (every speculative apply does) shares them instead of copying, and a lookup,
+/// an insert or a removal costs O(log n).
+///
+/// Serialises exactly as the `BTreeSet<(u64, u32)>` it replaced: a sequence of
+/// `[nonce, expiry]` pairs in `(nonce, expiry)` order.  Equality is over the entries.
+#[derive(Clone, Default)]
+pub struct SeenNonces {
+    by_nonce: im::OrdSet<(u64, u32)>,
+    by_expiry: im::OrdSet<(u32, u64)>,
+}
+
+impl SeenNonces {
+    /// An empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `(nonce, expiry)`; false when it was already present.
+    pub fn insert(&mut self, (nonce, expiry): (u64, u32)) -> bool {
+        if self.by_nonce.insert((nonce, expiry)).is_some() {
+            return false;
+        }
+        self.by_expiry.insert((expiry, nonce));
+        true
+    }
+
+    /// Whether exactly `(nonce, expiry)` is recorded.
+    pub fn contains(&self, entry: &(u64, u32)) -> bool {
+        self.by_nonce.contains(entry)
+    }
+
+    /// The number of recorded entries.
+    pub fn len(&self) -> usize {
+        self.by_nonce.len()
+    }
+
+    /// Whether nothing is recorded.
+    pub fn is_empty(&self) -> bool {
+        self.by_nonce.is_empty()
+    }
+
+    /// The entries in `(nonce, expiry)` order.
+    pub fn iter(&self) -> impl Iterator<Item = &(u64, u32)> {
+        self.by_nonce.iter()
+    }
+
+    /// The entries carrying `nonce` whose expiry is at or above `height`: the accepted
+    /// operations a new one with this nonce would replay (DEP-17 §nonce and expiry).
+    pub fn live(&self, nonce: u64, height: u32) -> impl Iterator<Item = &(u64, u32)> {
+        self.by_nonce.range((nonce, height)..=(nonce, u32::MAX))
+    }
+
+    /// Whether `nonce` is live at `height` (see [`live`](Self::live)).
+    pub fn is_live(&self, nonce: u64, height: u32) -> bool {
+        self.live(nonce, height).next().is_some()
+    }
+
+    /// Drop every entry whose expiry is below `height`; returns how many.  No operation
+    /// judged at `height` or above can meet them: the replay rule reads only entries with
+    /// expiry at or above the judged height.
+    pub fn prune_expired(&mut self, height: u32) -> usize {
+        let mut n = 0;
+        while let Some(&(expiry, nonce)) = self.by_expiry.get_min() {
+            if expiry >= height {
+                break;
+            }
+            self.by_expiry.remove(&(expiry, nonce));
+            self.by_nonce.remove(&(nonce, expiry));
+            n += 1;
+        }
+        n
+    }
+}
+
+impl PartialEq for SeenNonces {
+    fn eq(&self, other: &Self) -> bool {
+        self.by_nonce == other.by_nonce
+    }
+}
+impl Eq for SeenNonces {}
+
+impl std::fmt::Debug for SeenNonces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.by_nonce.iter()).finish()
+    }
+}
+
+impl FromIterator<(u64, u32)> for SeenNonces {
+    fn from_iter<I: IntoIterator<Item = (u64, u32)>>(iter: I) -> Self {
+        let mut s = Self::new();
+        for e in iter {
+            s.insert(e);
+        }
+        s
+    }
+}
+
+impl Serialize for SeenNonces {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.by_nonce.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for SeenNonces {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v: Vec<(u64, u32)> = Vec::deserialize(deserializer)?;
+        Ok(v.into_iter().collect())
+    }
 }
 
 impl Deposit {
@@ -461,7 +577,7 @@ impl Deposit {
             opened_at_block: 0,
             last_signed_activity: 0,
             pending_fee_change: None,
-            seen_nonces: std::collections::BTreeSet::new(),
+            seen_nonces: SeenNonces::new(),
         }
     }
 
@@ -914,6 +1030,105 @@ pub fn cosign_post_expiry_policy() -> bool {
     !std::env::var("DEPOSITS_REFUSE_POST_EXPIRY_ROTATION")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+/// DEP-05 §Operation expiry window: what a client adds to the chain tip for a
+/// depositor-signed operation's `expiry` when it has no reason to choose otherwise.
+pub const DEFAULT_OP_EXPIRY_MARGIN: u32 = 144;
+
+/// DEP-05 §Operation expiry window: the `max_op_expiry_blocks` an operator records in a
+/// `QuorumBegin` unless configured otherwise (`DEPOSITS_MAX_OP_EXPIRY_BLOCKS`).
+pub const DEFAULT_MAX_OP_EXPIRY_BLOCKS: u32 = 1008;
+
+/// The `expiry` a client signs at chain tip `tip` under a quorum whose window is
+/// `window`: tip + 144, never past the window (DEP-05 §Operation expiry window).
+pub fn op_expiry_for(tip: u32, window: Option<u32>) -> u32 {
+    let margin = window.map_or(DEFAULT_OP_EXPIRY_MARGIN, |w| {
+        w.min(DEFAULT_OP_EXPIRY_MARGIN)
+    });
+    tip.saturating_add(margin)
+}
+
+/// The window an operator records in the `QuorumBegin`s it builds: `DEPOSITS_MAX_OP_EXPIRY_BLOCKS`,
+/// else [`DEFAULT_MAX_OP_EXPIRY_BLOCKS`].
+pub fn operator_max_op_expiry_blocks() -> u32 {
+    std::env::var("DEPOSITS_MAX_OP_EXPIRY_BLOCKS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_MAX_OP_EXPIRY_BLOCKS)
+}
+
+/// Whether this node cosigns (and, as operator, builds) an operation whose expiry is past the
+/// quorum's window, which DEP-05 permits but does not oblige: false (refuse, the default) unless
+/// `DEPOSITS_COSIGN_BEYOND_EXPIRY_WINDOW` is `1` or `true`.
+pub fn cosign_beyond_expiry_window_policy() -> bool {
+    std::env::var("DEPOSITS_COSIGN_BEYOND_EXPIRY_WINDOW")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// DEP-05 §Operation expiry window: is a member obliged to cosign an otherwise valid
+/// depositor-signed operation with this `expiry`, carried by an update at `height`, under a
+/// quorum whose window is `window`?  Shared vector: `cosign_expiry_window.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CosignExpiry {
+    /// `expiry <= height + window`, or the quorum recorded no window: the member MUST cosign.
+    MustCosign,
+    /// Past the window: the member MAY refuse. Cosigned anyway, the operation conforms.
+    MayRefuse,
+}
+
+impl CosignExpiry {
+    /// The vector's spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MustCosign => "must-cosign",
+            Self::MayRefuse => "may-refuse",
+        }
+    }
+}
+
+/// See [`CosignExpiry`].
+pub fn cosign_expiry_verdict(window: Option<u32>, expiry: u32, height: u32) -> CosignExpiry {
+    match window {
+        Some(w) if u64::from(expiry) > u64::from(height) + u64::from(w) => CosignExpiry::MayRefuse,
+        _ => CosignExpiry::MustCosign,
+    }
+}
+
+/// The `expiry` of a depositor-signed operation (the six DEP-17 §nonce and expiry covers).
+pub fn signed_op_expiry(op: &crate::messages::LedgerOperation) -> Option<u32> {
+    use crate::messages::LedgerOperation as O;
+    match op {
+        O::InvoiceLock { expiry, .. }
+        | O::OnchainLock { expiry, .. }
+        | O::TransferLock { expiry, .. }
+        | O::DepositKeyRotate { expiry, .. }
+        | O::ExitRequest { expiry, .. }
+        | O::ExitCancel { expiry, .. } => Some(*expiry),
+        _ => None,
+    }
+}
+
+/// Why this node will not cosign or build `op` at `height` under `window`: past the quorum's
+/// window and local policy refuses what DEP-05 does not oblige. `None`: no objection.
+pub fn expiry_window_refusal(
+    op: &crate::messages::LedgerOperation,
+    window: Option<u32>,
+    height: u32,
+) -> Option<String> {
+    let expiry = signed_op_expiry(op)?;
+    if cosign_expiry_verdict(window, expiry, height) == CosignExpiry::MayRefuse
+        && !cosign_beyond_expiry_window_policy()
+    {
+        return Some(format!(
+            "operation expiry {} is past the quorum's window: height {} + max_op_expiry_blocks {}",
+            expiry,
+            height,
+            window.unwrap_or(0)
+        ));
+    }
+    None
 }
 
 /// Default compensation payout cadence: 2016 blocks (~2 weeks). Mirrors the
@@ -1557,5 +1772,56 @@ mod fee_assessment_tests {
             fees.calculate_fee(d.balance, fees.frequency_blocks)
         );
         assert!(at_boundary > 0);
+    }
+}
+
+#[cfg(test)]
+mod seen_nonces_tests {
+    use super::SeenNonces;
+    use std::collections::BTreeSet;
+
+    /// Against the `BTreeSet` it replaced: the same entries, the same replay answers at every
+    /// height, the same serialisation, and a prune that drops exactly the expired entries.
+    #[test]
+    fn matches_a_btreeset_reference() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut s = SeenNonces::new();
+        let mut r: BTreeSet<(u64, u32)> = BTreeSet::new();
+        for _ in 0..20_000 {
+            let n = next() % 500;
+            let e = if next() % 10 == 0 {
+                u32::MAX
+            } else {
+                (next() % 3000) as u32
+            };
+            assert_eq!(s.insert((n, e)), r.insert((n, e)));
+        }
+        assert_eq!(s.len(), r.len());
+        assert!(s.iter().eq(r.iter()));
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            serde_json::to_string(&r).unwrap()
+        );
+        let back: SeenNonces = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, s);
+        for _ in 0..5_000 {
+            let n = next() % 520;
+            let h = (next() % 3200) as u32;
+            let want = r.iter().filter(|(a, b)| *a == n && *b >= h).count();
+            assert_eq!(s.live(n, h).count(), want);
+            assert_eq!(s.is_live(n, h), want > 0);
+        }
+        let kept = s.clone();
+        let dropped = s.prune_expired(1500);
+        r.retain(|(_, e)| *e >= 1500);
+        assert!(s.iter().eq(r.iter()));
+        assert_eq!(kept.len() - s.len(), dropped);
+        assert!(kept.len() > s.len(), "the clone is unaffected");
     }
 }

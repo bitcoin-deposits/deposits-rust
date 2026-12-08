@@ -221,6 +221,15 @@ pub fn signing_header_after(
     (height, hash)
 }
 
+/// The updates of `history` carrying sequence `seq`, found by binary search: a ledger's
+/// history is held in sequence order (every append is `tip + 1`; a trimmed history drops a
+/// prefix), so this is O(log H) where a scan was O(H) per call.
+pub fn updates_at_seq(history: &[SignedLedgerUpdate], seq: u64) -> &[SignedLedgerUpdate] {
+    let lo = history.partition_point(|u| u.sequence_number < seq);
+    let hi = lo + history[lo..].partition_point(|u| u.sequence_number <= seq);
+    &history[lo..hi]
+}
+
 /// The deposit a depositor-signed operation is signed for, with its DEP-17 nonce and expiry:
 /// `deposit_id`, or `source_deposit_id` for a `TransferLock`. `None` for operations no
 /// depositor signs.
@@ -335,12 +344,7 @@ impl Ledger {
             .state
             .deposits
             .get(&deposit_id)
-            .map(|d| {
-                d.seen_nonces
-                    .iter()
-                    .filter(|(n, e)| *n == nonce && *e >= height)
-                    .count()
-            })
+            .map(|d| d.seen_nonces.live(nonce, height).count())
             .unwrap_or(0);
         let mut accepted: Vec<(u64, u32, [u8; 32])> = Vec::new();
         let mut original = None;
@@ -1468,6 +1472,19 @@ impl Ledger {
         // wallets sign the dep-17 operation preimage with the nonce/
         // expiry they picked, and this gate fails any op whose witness
         // doesn't satisfy the descriptor at this height.
+        // DEP-05 §Operation expiry window: past the quorum's window a member may refuse, so the
+        // operator does not build it (local policy; within the window it MUST accept).
+        if let Some(why) = deposits_protocol::types::expiry_window_refusal(
+            &operation,
+            self.state.max_op_expiry_blocks,
+            block_height,
+        ) {
+            return Err(DepositsError::ProtocolViolation {
+                violation_type: "expiry_window".to_string(),
+                details: why,
+            });
+        }
+
         let authorizer = crate::dep16::Dep16Authorizer::new();
         let violations = self
             .state
@@ -3279,7 +3296,7 @@ mod tests {
             opened_at_block: 0,
             last_signed_activity: 0,
             pending_fee_change: None,
-            seen_nonces: std::collections::BTreeSet::new(),
+            seen_nonces: Default::default(),
         };
         let dest_deposit = Deposit {
             deposit_id: dest_id,
@@ -3297,7 +3314,7 @@ mod tests {
             opened_at_block: 0,
             last_signed_activity: 0,
             pending_fee_change: None,
-            seen_nonces: std::collections::BTreeSet::new(),
+            seen_nonces: Default::default(),
         };
         ledger.state.deposits.insert(source_id, source_deposit);
         ledger.state.deposits.insert(dest_id, dest_deposit);
@@ -3396,7 +3413,7 @@ mod tests {
             opened_at_block: 0,
             last_signed_activity: 0,
             pending_fee_change: None,
-            seen_nonces: std::collections::BTreeSet::new(),
+            seen_nonces: Default::default(),
         };
         ledger.state.deposits.insert(source_id, source_deposit);
         ledger.state.rebuild_balance_cache(); // direct insert bypasses apply_in_place
@@ -3496,6 +3513,7 @@ mod tests {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: None,
             // (closure body unchanged below; quorum_members wraps each pubkey in
             //  QuorumMemberRef::pubkey_only — see the field assignment.)
             reserves_id: "rid".into(),
@@ -3847,5 +3865,46 @@ mod tests {
                 other
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod updates_at_seq_tests {
+    use super::updates_at_seq;
+
+    #[test]
+    fn finds_the_updates_at_a_sequence() {
+        let pk = bitcoin::secp256k1::PublicKey::from_slice(&[
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ])
+        .unwrap();
+        let mk = |seq: u64, tag: u8| crate::types::SignedLedgerUpdate {
+            message: vec![],
+            message_type: 0,
+            operator_id: pk,
+            ledger_id: [0; 32],
+            sequence_number: seq,
+            previous_hash: [0; 32],
+            content_hash: [tag; 32],
+            block_height: 0,
+            block_hash: [0; 32],
+            operator_signature: [0; 64],
+            cosignatures: vec![],
+        };
+        let h = vec![mk(5, 1), mk(6, 2), mk(6, 3), mk(7, 4)];
+        assert!(updates_at_seq(&h, 4).is_empty());
+        assert_eq!(updates_at_seq(&h, 5).len(), 1);
+        assert_eq!(
+            updates_at_seq(&h, 6)
+                .iter()
+                .map(|u| u.content_hash[0])
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(updates_at_seq(&h, 7)[0].content_hash[0], 4);
+        assert!(updates_at_seq(&h, 8).is_empty());
+        assert!(updates_at_seq(&[], 1).is_empty());
     }
 }

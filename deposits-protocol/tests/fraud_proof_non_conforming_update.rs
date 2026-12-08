@@ -504,6 +504,7 @@ fn ledger_c_prefix() -> Vec<SignedLedgerUpdate> {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: None,
             reserves_id: "bcrt1qreserves".to_string(),
             spending_txid: [0; 32],
             new_outpoint_txid: [1; 32],

@@ -486,6 +486,8 @@ struct Bot {
     /// debited optimistically when we send (refunded if the lock fails).
     balance: AtomicI64,
     timeout_height: AtomicU32,
+    /// Best chain tip seen by the refresher (0 = not yet known).
+    tip_height: AtomicU32,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<ResponseData>>>>,
     cfg_fee_fixed: u64,
     cfg_fee_rate_bps: u64,
@@ -528,6 +530,15 @@ impl Bot {
         }
     }
 
+    /// Signed op expiry: chain tip + margin from the refresher's tip. Falls back
+    /// to the legacy `u32::MAX` only while no tip has been observed yet.
+    fn op_expiry(&self) -> u32 {
+        match self.tip_height.load(Ordering::Relaxed) {
+            0 => u32::MAX,
+            tip => deposits_core::types::op_expiry_for(tip, None),
+        }
+    }
+
     /// Drive a full transfer (lock + complete) to `dest`. Returns Ok on a
     /// committed transfer. The fee is taken from us on top of `amount_msats`.
     /// Transfers are msat-native, so this leg goes sub-sat freely.
@@ -544,7 +555,7 @@ impl Bot {
 
         let timeout_height = self.timeout_height.load(Ordering::Relaxed);
         let op_nonce = deposits_core::signing::fresh_op_nonce();
-        let op_expiry = u32::MAX;
+        let op_expiry = self.op_expiry();
 
         let proto = LedgerOperation::TransferLock {
             transfer_nonce,
@@ -772,7 +783,7 @@ impl Bot {
         // Sign the dep-17 InvoiceLock preimage so the operator can lock our
         // funds against the descriptor (mirrors the wallet's pay_invoice).
         let op_nonce = deposits_core::signing::fresh_op_nonce();
-        let op_expiry = u32::MAX;
+        let op_expiry = self.op_expiry();
         let proto = LedgerOperation::InvoiceLock {
             deposit_id: self.deposit_id,
             amount: amount_msats,
@@ -985,6 +996,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         peers: id.peers,
         balance: AtomicI64::new(cfg.initial_sats as i64 * 1000),
         timeout_height: AtomicU32::new(cfg.timeout_height),
+        tip_height: AtomicU32::new(0),
         pending: Arc::new(Mutex::new(HashMap::new())),
         cfg_fee_fixed: cfg.fee_fixed_msats,
         cfg_fee_rate_bps: cfg.fee_rate_bps,
@@ -1081,10 +1093,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Background timeout-height refresher (auto mode): keep the lock timeout
     // comfortably above the chain tip over a long soak.
-    if cfg.timeout_height == 0 {
+    {
         let bot = bot.clone();
         let cli = cfg.bitcoin_cli.clone();
         let offset = cfg.timeout_offset;
+        let auto_timeout = cfg.timeout_height == 0;
         tokio::spawn(async move {
             loop {
                 let tip = std::process::Command::new("sh")
@@ -1098,7 +1111,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .ok()
                     });
                 if let Some(tip) = tip {
-                    bot.timeout_height.store(tip + offset, Ordering::Relaxed);
+                    bot.tip_height.store(tip, Ordering::Relaxed);
+                    if auto_timeout {
+                        bot.timeout_height.store(tip + offset, Ordering::Relaxed);
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }

@@ -764,6 +764,7 @@ fn build_all_test_ops() -> Vec<(&'static str, LedgerOperation)> {
                 migration_vout: None,
                 consumed_notice: None,
                 rotation_rungs: vec![],
+                max_op_expiry_blocks: None,
                 reserves_id: "bcrt1qtest".into(),
                 spending_txid: h32(),
                 new_outpoint_txid: h32(),

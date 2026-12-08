@@ -61,6 +61,7 @@ fn qb(spending_txid: [u8; 32], expiry: u32, version: &str) -> LedgerOperation {
         migration_vout: None,
         consumed_notice: None,
         rotation_rungs: vec![],
+        max_op_expiry_blocks: None,
         reserves_id: String::new(),
         spending_txid,
         new_outpoint_txid: sha(&[0xf0, 0x0d]),

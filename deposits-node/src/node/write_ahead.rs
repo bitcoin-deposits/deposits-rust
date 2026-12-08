@@ -103,11 +103,12 @@ pub(crate) fn scan_pending(data_dir: &Path) -> Vec<Pending> {
 /// drop it (the ledger does not: never saved, so never published).
 pub(crate) fn pending_held(history: Option<&[SignedLedgerUpdate]>, update: &SignedLedgerUpdate) -> bool {
     history.is_some_and(|h| {
-        h.iter().any(|u| {
-            u.sequence_number == update.sequence_number
-                && u.content_hash == update.content_hash
-                && u.operator_signature == update.operator_signature
-        })
+        deposits_core::ledger::updates_at_seq(h, update.sequence_number)
+            .iter()
+            .any(|u| {
+                u.content_hash == update.content_hash
+                    && u.operator_signature == update.operator_signature
+            })
     })
 }
 
@@ -156,7 +157,7 @@ pub(crate) fn check_restampable(
     if draft.operator_signature != [0u8; 64] {
         return Err(format!("{short} seq {seq}: the draft is already operator-signed; not re-dating it"));
     }
-    if history.iter().any(|u| u.sequence_number == seq) {
+    if !deposits_core::ledger::updates_at_seq(history, seq).is_empty() {
         return Err(format!("{short} seq {seq}: the ledger already records an update there; not re-dating"));
     }
     if pending_dir(data_dir).join(format!("{}_{}.json", key, seq)).exists() {
@@ -271,9 +272,9 @@ impl Node {
     pub(crate) fn own_update_at(&self, key: &str, seq: u64) -> Option<SignedLedgerUpdate> {
         let arc = self.handler.ledgers.lock().unwrap().get(key).cloned()?;
         let l = arc.read().unwrap();
-        l.history
+        deposits_core::ledger::updates_at_seq(&l.history, seq)
             .iter()
-            .find(|u| u.sequence_number == seq && u.operator_id == self.node_id)
+            .find(|u| u.operator_id == self.node_id)
             .cloned()
     }
 }

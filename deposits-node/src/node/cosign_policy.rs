@@ -94,6 +94,9 @@ pub(crate) fn refusal_for(
             let claims: Vec<[u8; 32]> = fork
                 .history
                 .iter()
+                // discriminant 55 (the first TLV record) before a full decode: per cosign, over
+                // the fork's whole history
+                .filter(|u| u.message.get(..3) == Some(&[0u8, 1, 55][..]))
                 .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
                     Ok(LedgerOperation::DisputeAcquire { claim_txid, .. }) => Some(claim_txid),
                     _ => None,

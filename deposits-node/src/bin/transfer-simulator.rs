@@ -1115,6 +1115,17 @@ fn load_deposits(
 
 // ─── Transfer Execution ─────────────────────────────────────────────────────
 
+/// Best chain tip seen by the background refresher (0 = not yet known).
+static CHAIN_TIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn query_chain_tip(bitcoin_cli: &str) -> Option<u32> {
+    let out = std::process::Command::new("sh")
+        .args(["-c", &format!("{} getblockcount", bitcoin_cli)])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 async fn execute_transfer(
     transports: &[Arc<SimTransport>],
     deposits: &[Arc<SimDeposit>],
@@ -1140,7 +1151,11 @@ async fn execute_transfer(
     let fee_msats = work.fee_msats;
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = u32::MAX;
+    // Chain tip + margin; legacy u32::MAX only while no tip has been observed.
+    let op_expiry = match CHAIN_TIP.load(Ordering::Relaxed) {
+        0 => u32::MAX,
+        tip => deposits_core::types::op_expiry_for(tip, None),
+    };
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: sender.deposit_id,
@@ -1994,6 +2009,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let topoff_funding_sats = config.funding_sats;
+
+    // Keep a chain-tip estimate fresh for op_expiry (tip + margin) over long soaks.
+    if let Some(t) = query_chain_tip(&config.bitcoin_cli) {
+        CHAIN_TIP.store(t, Ordering::Relaxed);
+    }
+    {
+        let cli = config.bitcoin_cli.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let cli = cli.clone();
+                if let Ok(Some(t)) =
+                    tokio::task::spawn_blocking(move || query_chain_tip(&cli)).await
+                {
+                    CHAIN_TIP.store(t, Ordering::Relaxed);
+                }
+            }
+        });
+    }
 
     // Resolve timeout_height: 0 → current_block + 500
     if config.timeout_height == 0 {

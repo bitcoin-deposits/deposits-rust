@@ -57,6 +57,7 @@ fn op_of(w: &[&str], refh: &dyn Fn(&str) -> [u8; 32]) -> LedgerOperation {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: None,
             reserves_id: "r".into(),
             spending_txid: [0; 32],
             new_outpoint_txid: opt(w, "tx=").map(txid).unwrap_or([1; 32]),

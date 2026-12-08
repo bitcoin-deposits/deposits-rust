@@ -440,6 +440,11 @@ pub struct LedgerState {
     /// Block height when the current quorum expires (from QuorumBegin).
     #[serde(default)]
     pub quorum_expiry: Option<u32>,
+    /// DEP-05 §Operation expiry window: the active quorum's `max_op_expiry_blocks`
+    /// (QuorumBegin TLV 375); `None` when its QuorumBegin carried none. Cosign policy
+    /// only: no conformance rule reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_op_expiry_blocks: Option<u32>,
     /// Block height at which the active quorum's `QuorumBegin` was
     /// committed. With `quorum_expiry` this gives the full quorum
     /// *duration* (expiry − begin). Stamped from the update envelope on
@@ -843,6 +848,7 @@ impl LedgerState {
             quorum_members: Vec::new(),
             next_quorum_members: Vec::new(),
             quorum_expiry: None,
+            max_op_expiry_blocks: None,
             quorum_begin_block: None,
             quorum_begin_sequence: None,
             quorum_begin_hash: None,
@@ -1208,8 +1214,16 @@ impl LedgerState {
             } => source_deposit_id,
             _ => return,
         };
+        let prune = h > 0 && ruleset_requires_signed_header(&self.active_ruleset_name);
         if let Some(d) = self.deposits.get_mut(id) {
             d.last_signed_activity = h;
+            // DEP-17 §nonce and expiry: drop the entries no later operation can meet.
+            // Judged at this update's height, which every later update's is at or above
+            // (DEP-02 §Block height and hash, a rule of the signed-header rulesets; before
+            // them a height may fall, and an expired entry could still be read).
+            if prune {
+                d.seen_nonces.prune_expired(h);
+            }
         }
     }
 
@@ -1265,6 +1279,7 @@ impl LedgerState {
                 migration_vout,
                 splice_in_outpoint,
                 consumed_notice,
+                max_op_expiry_blocks,
                 ..
             } => {
                 // DEP-20 §8.2: dormancy_outputs must be exactly the spin-outs (pre-state), a
@@ -1477,6 +1492,8 @@ impl LedgerState {
                 next.reserves_amount = *amount;
                 next.collateral_amount = *collateral_amount;
                 next.quorum_expiry = Some(*quorum_expiry);
+                // DEP-05 §Operation expiry window: the seated quorum's, or none.
+                next.max_op_expiry_blocks = *max_op_expiry_blocks;
                 next.active_ruleset_name = chosen_ruleset;
                 next.quorum_members = promoted;
                 next.quorum_state = QuorumState::Active;
@@ -3031,12 +3048,12 @@ impl LedgerState {
         // already accepted. An op is rejected if:
         //   (a) `op.expiry < current_height` — the signature's window has passed
         //       (ExpiryPassed)
-        //   (b) `op.nonce` matches any not-yet-GC'd entry's nonce — replay within
-        //       an unexpired window (NonceReplay)
-        // GC happens lazily here: entries whose expiry is below current_height
-        // can't be replayed anyway (ExpiryPassed would catch them) so they're
-        // dropped before the uniqueness check. On accept, apply() inserts the new
-        // (nonce, expiry) pair into the set.
+        //   (b) `op.nonce` matches an entry whose expiry is at or above
+        //       current_height — replay within an unexpired window (NonceReplay)
+        // Entries whose expiry is below current_height are not consulted (the
+        // earlier signature can't be applied anyway: ExpiryPassed catches it).
+        // On accept, apply() inserts the new (nonce, expiry) pair into the set and
+        // drops the deposit's expired entries (`note_signed_activity`).
         //
         // The check needs the deposit's pre-state because apply() has already
         // inserted into seen_nonces by the time conformance runs; comparing against
@@ -3104,15 +3121,9 @@ impl LedgerState {
                         current_height,
                     });
                 }
-                // (b) Replay check, with lazy GC.
+                // (b) Replay check: a keyed range lookup, O(log n) in the deposit's set.
                 if let Some(prev_deposit) = pre.deposits.get(deposit_id) {
-                    let nonce_replayed =
-                        prev_deposit
-                            .seen_nonces
-                            .iter()
-                            .any(|(seen_nonce, seen_expiry)| {
-                                *seen_expiry >= current_height && *seen_nonce == op_nonce
-                            });
+                    let nonce_replayed = prev_deposit.seen_nonces.is_live(op_nonce, current_height);
                     if nonce_replayed {
                         violations.push(ConformanceViolation::NonceReplay {
                             operation: op_name,

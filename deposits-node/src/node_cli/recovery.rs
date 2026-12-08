@@ -5597,6 +5597,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
         migration_vout: None,
         consumed_notice: None,
         rotation_rungs: vec![],
+        max_op_expiry_blocks: Some(deposits_core::types::operator_max_op_expiry_blocks()),
         reserves_id: new_reserves_address.to_string(),
         spending_txid: txid_bytes,
         new_outpoint_txid: txid_bytes,

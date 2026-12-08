@@ -164,6 +164,7 @@ impl Operator {
         payment_id: [u8; 32],
     ) {
         let op_nonce = deposits_core::signing::fresh_op_nonce();
+        // Test fixture: no chain in this in-memory harness, so there is no tip to sign against; legacy u32::MAX must keep folding.
         let op_expiry = u32::MAX;
         let proto = LedgerOperation::InvoiceLock {
             deposit_id,
@@ -193,6 +194,7 @@ impl Operator {
         preimage: [u8; 32],
     ) {
         let op_nonce = deposits_core::signing::fresh_op_nonce();
+        // Test fixture: no chain in this in-memory harness, so there is no tip to sign against; legacy u32::MAX must keep folding.
         let op_expiry = u32::MAX;
         let lock_proto = LedgerOperation::InvoiceLock {
             deposit_id,
@@ -347,6 +349,7 @@ impl Operator {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: None,
             reserves_id: format!("{}_rotated", self.ledger.state.reserves_key),
             spending_txid: [0x11; 32],
             new_outpoint_txid: [0x22; 32],

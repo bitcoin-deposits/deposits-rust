@@ -687,15 +687,18 @@ impl crate::node::Node {
                 .map(|l| l.read().unwrap().history.clone())
                 .unwrap_or_default()
         };
+        // Dedup by chain hash through a set (was a pairwise scan: quadratic in the history).
+        let mut seen: std::collections::HashSet<[u8; 32]> =
+            updates.iter().map(|h| h.chain_hash()).collect();
         for u in replica {
-            if !updates.iter().any(|h| h.chain_hash() == u.chain_hash()) {
+            if seen.insert(u.chain_hash()) {
                 updates.push(u);
             }
         }
         // DEP-06 §Spend challenge: the dispute updates published as Challenge Answers (Kind
         // 9112) count too, for a judge whose relay view lacks them.
         for u in self.handler.spend_answers_for(ledger_id) {
-            if !updates.iter().any(|h| h.chain_hash() == u.chain_hash()) {
+            if seen.insert(u.chain_hash()) {
                 updates.push(u);
             }
         }

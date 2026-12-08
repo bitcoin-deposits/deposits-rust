@@ -377,6 +377,10 @@ pub enum LedgerOperation {
         /// (rung 0's is `new_outpoint_txid`). Empty: one rung, `new_outpoint_txid`. The new vault
         /// is output 0 of whichever rung confirms.
         rotation_rungs: Vec<[u8; 32]>,
+        /// DEP-05 §Operation expiry window (TLV 375, odd, optional): the most blocks past the
+        /// carrying update's height a depositor-signed operation's `expiry` may reach under this
+        /// quorum. Absent: no window (any expiry), as before the field existed.
+        max_op_expiry_blocks: Option<u32>,
     },
 
     // ========== Settlement (DEP-20) ==========
@@ -1466,6 +1470,7 @@ impl BinaryCodec for LedgerOperation {
                 migration_vout: _,
                 consumed_notice: _,
                 rotation_rungs: _,
+                max_op_expiry_blocks: _,
                 reserves_id,
                 spending_txid,
                 new_outpoint_txid,
@@ -1984,6 +1989,7 @@ impl BinaryCodec for LedgerOperation {
                     migration_vout: None,
                     consumed_notice: None,
                     rotation_rungs: vec![],
+                    max_op_expiry_blocks: None,
                     reserves_id,
                     spending_txid,
                     new_outpoint_txid,

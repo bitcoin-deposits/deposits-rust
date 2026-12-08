@@ -226,10 +226,8 @@ impl LedgerActor {
         // Dedup on (seq, content_hash). Same content at same seq →
         // no-op. Different content at same seq → equivocation
         // evidence; log and refuse to apply.
-        if let Some(existing) = ledger
-            .history
-            .iter()
-            .find(|u| u.sequence_number == update.sequence_number)
+        if let Some(existing) =
+            deposits_core::ledger::updates_at_seq(&ledger.history, update.sequence_number).first()
         {
             if existing.content_hash != update.content_hash {
                 // Only an update the operator actually signed is evidence of

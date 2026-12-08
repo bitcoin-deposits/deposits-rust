@@ -1081,6 +1081,7 @@ async fn execute_transfer_lock(
     hash: &[u8; 32],
     timeout_height: u32,
     bridge_bolt11: Option<&str>,
+    chain_tip: Option<u32>,
 ) -> Result<[u8; 32], Box<dyn std::error::Error + Send + Sync>> {
     let mut rng = OsRng;
     let mut transfer_nonce = [0u8; 32];
@@ -1091,7 +1092,8 @@ async fn execute_transfer_lock(
     let completion_script = format!("sha256({})", hex::encode(hash));
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = u32::MAX;
+    // Chain tip (the LN node's best block) + margin; legacy u32::MAX if unknown.
+    let op_expiry = chain_tip.map_or(u32::MAX, |t| deposits_core::types::op_expiry_for(t, None));
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: source.deposit_id,
@@ -1514,6 +1516,7 @@ async fn run_receive_poll_loop(
             match st {
                 HoldInvoiceState::Open => {}
                 HoldInvoiceState::Accepted { htlc_expiry_height } => {
+                    let chain_tip = tip;
                     let Some(tip) = tip.or(htlc_expiry_height) else {
                         eprintln!(
                             "[POLL] {}... accepted but no LN tip available — deferring lock",
@@ -1558,6 +1561,7 @@ async fn run_receive_poll_loop(
                         &rcv.payment_hash,
                         t_ledger,
                         Some(&rcv.bolt11),
+                        chain_tip,
                     )
                     .await
                     {

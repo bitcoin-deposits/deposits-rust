@@ -333,6 +333,7 @@ impl Node {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: Some(deposits_core::types::operator_max_op_expiry_blocks()),
             reserves_id: taproot_output.address.to_string(),
             spending_txid: *outpoint.txid.as_ref(),
             new_outpoint_txid: *rotate_txid.as_ref(),
@@ -1438,6 +1439,7 @@ impl Node {
             migration_vout: migration.2,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: Some(deposits_core::types::operator_max_op_expiry_blocks()),
             reserves_id: result.address.to_string(),
             spending_txid: txid_bytes,
             new_outpoint_txid: txid_bytes,
@@ -2600,6 +2602,10 @@ impl Node {
                 .filter_map(|(k, arc)| {
                     let l = arc.read().unwrap();
                     l.history.iter().rev().find_map(|u| {
+                        // discriminant 12 (the first TLV record) before a full decode
+                        if u.message.get(..3) != Some(&[0u8, 1, 12][..]) {
+                            return None;
+                        }
                         match deposits_core::LedgerOperation::tlv_decode(&u.message) {
                             Ok(op @ deposits_core::LedgerOperation::QuorumBegin { .. }) => Some((
                                 k.clone(),

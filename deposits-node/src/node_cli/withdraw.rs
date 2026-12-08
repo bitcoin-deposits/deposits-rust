@@ -98,7 +98,6 @@ async fn withdraw_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let mut withdrawal_id = [0u8; 32];
     OsRng.fill_bytes(&mut withdrawal_id);
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry: u32 = u32::MAX; // TODO: chain_tip + margin
 
     let config = parse_config(&config_args)?;
     let mut node = Node::new(config).await?;
@@ -107,6 +106,8 @@ async fn withdraw_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
     // Sync wallet
     node.sync_wallet()?;
+    // Chain tip + margin (clamped by the ledger's recorded window).
+    let op_expiry: u32 = node.self_op_expiry(&ledger_id);
 
     // Compute deposit_id from pubkey and create proto op for signing.
     let descriptor = format!("pk({})", hex::encode(deposit_pubkey.serialize()));
@@ -271,7 +272,7 @@ async fn withdraw_lock(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     // values, so operator and depositor must coordinate them out-of-band before
     // invoking this command).
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry: u32 = u32::MAX;
+    let op_expiry: u32 = node.self_op_expiry(&ledger_id);
     let result = node
         .lock_withdrawal(
             &ledger_id,

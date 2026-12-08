@@ -3391,9 +3391,10 @@ impl DepositsHandler {
             let mut ledger = ledger_arc.write().unwrap();
 
             // Idempotent across periodic retries of the claim task.
-            let already = ledger.history.iter().any(|u| {
-                u.sequence_number == update.sequence_number && u.content_hash == update.content_hash
-            });
+            let already =
+                deposits_core::ledger::updates_at_seq(&ledger.history, update.sequence_number)
+                    .iter()
+                    .any(|u| u.content_hash == update.content_hash);
             if already {
                 return Ok(false);
             }
@@ -4633,6 +4634,7 @@ mod tests {
                 migration_vout: None,
                 consumed_notice: None,
                 rotation_rungs: vec![],
+                max_op_expiry_blocks: None,
                 reserves_id: "tb1qres".to_string(),
                 spending_txid: [0; 32],
                 new_outpoint_txid: [1; 32],

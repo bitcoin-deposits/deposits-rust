@@ -3299,6 +3299,11 @@ pub fn latest_migration(
     use crate::tlv::TlvDecode;
     let mut qb = None;
     for u in source_history.iter().rev() {
+        // Only a QuorumBegin (12) or a DormancyNotice (102) can match: read the discriminant (the
+        // first TLV record, tag 0 length 1, in every canonical encoding) before decoding the rest.
+        if !matches!(u.message.get(..3), Some([0, 1, 12]) | Some([0, 1, 102])) {
+            continue;
+        }
         match (LedgerOperation::tlv_decode(&u.message), &qb) {
             (
                 Ok(LedgerOperation::QuorumBegin {

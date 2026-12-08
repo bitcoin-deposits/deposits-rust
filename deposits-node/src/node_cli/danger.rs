@@ -161,6 +161,7 @@ async fn danger_forge_non_conforming_cosig(
         payment_id: [0xCD; 32],
         sequence_number: next_seq,
         nonce: 1,
+        // Deliberately non-conforming demo op; expiry is irrelevant to the fraud it forges.
         expiry: u32::MAX,
         timeout_height: None,
         fee: None,

@@ -4452,6 +4452,21 @@ impl NostrTransport {
         Ok(Some((price, height)))
     }
 
+    /// The `op_expiry` a client should sign now: the chain tip learned from the
+    /// price-oracle feed plus the default margin (`op_expiry_for(tip, None)`; the
+    /// ledger's own window is not consulted here — the margin is already clamped
+    /// to the 144-block default). Falls back to the legacy `u32::MAX` (which
+    /// still folds) when no publisher has supplied a tip.
+    pub async fn current_op_expiry(&self) -> u32 {
+        match self.fetch_price_and_tip().await {
+            Ok(Some((_, tip))) if tip > 0 => deposits_protocol::types::op_expiry_for(tip, None),
+            _ => {
+                eprintln!("warning: no chain tip available; signing op_expiry = u32::MAX");
+                u32::MAX
+            }
+        }
+    }
+
     /// Find the most recent `QuorumBegin` operation on `ledger_id` and
     /// return its `quorum_expiry` block height. Used by wallets to
     /// refuse opening a deposit on an operator whose quorum has

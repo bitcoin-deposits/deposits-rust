@@ -284,6 +284,7 @@ mod tests {
                 migration_vout: None,
                 consumed_notice: None,
                 rotation_rungs: vec![],
+                max_op_expiry_blocks: None,
                 reserves_id: "bcrt1qtest_rotated".to_string(),
                 spending_txid: [0x11; 32],
                 new_outpoint_txid: [0x22; 32],

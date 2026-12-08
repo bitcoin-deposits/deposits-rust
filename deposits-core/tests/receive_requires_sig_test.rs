@@ -175,7 +175,7 @@ fn deposit_struct_receive_requires_sig_tlv_roundtrip() {
         opened_at_block: 0,
         last_signed_activity: 0,
         pending_fee_change: None,
-        seen_nonces: std::collections::BTreeSet::new(),
+        seen_nonces: Default::default(),
     };
 
     let encoded = deposit.tlv_encode();
@@ -208,7 +208,7 @@ fn deposit_struct_without_flag_field_defaults_false() {
         opened_at_block: 0,
         last_signed_activity: 0,
         pending_fee_change: None,
-        seen_nonces: std::collections::BTreeSet::new(),
+        seen_nonces: Default::default(),
     };
 
     let encoded = deposit.tlv_encode();

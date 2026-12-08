@@ -180,6 +180,7 @@ mod ledger_op_tlv {
     pub const SOURCE_LEDGER_ID: u64 = 354; // DormancyAccept
     pub const UNCREDITED_PROOF: u64 = 356; // ObligationRecord (payment form)
     pub const ROTATION_RUNGS: u64 = 358; // QuorumBegin: repeated txid(32), rung 0 first (DEP-03 §Fee ladder)
+    pub const MAX_OP_EXPIRY_BLOCKS: u64 = 375; // u32, QuorumBegin (odd, optional; DEP-05 §Operation expiry window)
     pub const CHALLENGED_LEDGER_ID: u64 = 360; // QuorumChallenge (DEP-06 §Spend challenge)
     pub const CHALLENGED_TXID: u64 = 362; // QuorumChallenge
     pub const CHALLENGED_ANCHOR: u64 = 364; // QuorumChallenge
@@ -314,6 +315,7 @@ impl TlvEncode for LedgerOperation {
                 migration_vout,
                 consumed_notice,
                 rotation_rungs,
+                max_op_expiry_blocks,
             } => {
                 // Pubkeys: concat of 33-byte compressed pubkeys (existing
                 // shape — kept for backwards compatibility).
@@ -398,6 +400,9 @@ impl TlvEncode for LedgerOperation {
                 }
                 if !rotation_rungs.is_empty() {
                     builder = builder.bytes_field(ROTATION_RUNGS, &rotation_rungs.concat());
+                }
+                if let Some(w) = max_op_expiry_blocks {
+                    builder = builder.u32_field(MAX_OP_EXPIRY_BLOCKS, *w);
                 }
             }
             Self::DepositOpen {
@@ -1143,6 +1148,7 @@ impl TlvDecode for LedgerOperation {
                             })
                         }
                     },
+                    max_op_expiry_blocks: reader.read_u32_opt(MAX_OP_EXPIRY_BLOCKS)?,
                 })
             }
             20 => Ok(Self::DepositOpen {

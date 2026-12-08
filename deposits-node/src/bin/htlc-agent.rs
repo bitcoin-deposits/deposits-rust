@@ -1015,6 +1015,24 @@ fn leg2_completion_script(out_kind: &LockKind) -> String {
     }
 }
 
+/// Current chain tip via the configured `bitcoin-cli` (None if unavailable).
+async fn chain_tip_height(bitcoin_cli: &str) -> Option<u32> {
+    let cli = bitcoin_cli.to_string();
+    tokio::task::spawn_blocking(move || {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("{} getblockcount", cli)])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn execute_transfer_lock(
     transport: &AgentTransport,
     secp: &Secp256k1<secp256k1::All>,
@@ -1024,6 +1042,7 @@ async fn execute_transfer_lock(
     fee_msats: u64,
     out_kind: &LockKind,
     timeout_height: u32,
+    chain_tip: Option<u32>,
 ) -> Result<[u8; 32], Box<dyn std::error::Error + Send + Sync>> {
     let mut rng = OsRng;
     let mut transfer_nonce = [0u8; 32];
@@ -1034,7 +1053,8 @@ async fn execute_transfer_lock(
     let completion_script = leg2_completion_script(out_kind);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = u32::MAX; // TODO: tighter window via chain_tip + margin
+    // Chain tip + margin; legacy u32::MAX only when no tip could be read.
+    let op_expiry = chain_tip.map_or(u32::MAX, |t| deposits_core::types::op_expiry_for(t, None));
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: source.deposit_id,
@@ -2113,6 +2133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // above, so this is the only place this state survives.
                     let route_ptlc = pending.as_ref().and_then(|p| p.ptlc.clone());
 
+                    let chain_tip = chain_tip_height(&config.bitcoin_cli).await;
                     tokio::spawn(async move {
                         match execute_transfer_lock(
                             &transport_c,
@@ -2123,6 +2144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             transfer_fee,
                             &out_kind_for_spawn,
                             outbound_timeout,
+                            chain_tip,
                         )
                         .await
                         {

@@ -1025,7 +1025,7 @@ impl TlvDecode for Deposit {
             // signed op. Phase 5c-followup may add a TLV field for the seen-nonces set
             // (with GC against current_height before serialization to bound size); for
             // now the protocol tracks them in-memory and persists via the snapshot path.
-            seen_nonces: std::collections::BTreeSet::new(),
+            seen_nonces: Default::default(),
         })
     }
 }
@@ -1433,7 +1433,7 @@ mod tests {
             opened_at_block: 100,
             last_signed_activity: 0,
             pending_fee_change: None,
-            seen_nonces: std::collections::BTreeSet::new(),
+            seen_nonces: Default::default(),
         };
         let encoded = original.tlv_encode();
         let decoded = Deposit::tlv_decode(&encoded).unwrap();

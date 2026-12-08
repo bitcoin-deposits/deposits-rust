@@ -848,14 +848,17 @@ impl Node {
             let conflict = {
                 let l = ledger_arc.read().unwrap();
                 if inbound.update.operator_id == l.state.parent_pubkey {
-                    l.history
-                        .iter()
-                        .rev()
-                        .find(|u| updates_equivocate(u, &inbound.update))
-                        .cloned()
-                        .filter(|_| {
-                            inbound_binds_to_ledger(&inbound.update, &l.state.ledger_id, &l.history)
-                        })
+                    deposits_core::ledger::updates_at_seq(
+                        &l.history,
+                        inbound.update.sequence_number,
+                    )
+                    .iter()
+                    .rev()
+                    .find(|u| updates_equivocate(u, &inbound.update))
+                    .cloned()
+                    .filter(|_| {
+                        inbound_binds_to_ledger(&inbound.update, &l.state.ledger_id, &l.history)
+                    })
                 } else {
                     None
                 }
@@ -3414,6 +3417,7 @@ mod fork_point_collateral_tests {
                 migration_vout: None,
                 consumed_notice: None,
                 rotation_rungs: vec![],
+                max_op_expiry_blocks: None,
                 reserves_id: "bcrt1qreserves".to_string(),
                 spending_txid: [0; 32],
                 new_outpoint_txid: [1; 32],

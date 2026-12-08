@@ -1,0 +1,75 @@
+{
+ "_doc": "DEP-05 \u00a7Operation expiry window: is a member obliged to cosign an otherwise valid depositor-signed operation whose `expiry` is carried by an update at `height`, under a quorum whose QuorumBegin recorded `max_op_expiry_blocks` (null: none)? must-cosign: expiry <= height + max_op_expiry_blocks, or no window. may-refuse: past the window, where a member is not obliged (and, cosigned anyway, the operation conforms: nonce_window.json). Policy, never conformance. Shared cl-deposits / deposits-rust / spec vector.",
+ "cases": [
+  {
+   "name": "within the window",
+   "max_op_expiry_blocks": 1008,
+   "expiry": 10144,
+   "height": 10000,
+   "verdict": "must-cosign"
+  },
+  {
+   "name": "exactly at the bound",
+   "max_op_expiry_blocks": 1008,
+   "expiry": 11008,
+   "height": 10000,
+   "verdict": "must-cosign"
+  },
+  {
+   "name": "one past the bound",
+   "max_op_expiry_blocks": 1008,
+   "expiry": 11009,
+   "height": 10000,
+   "verdict": "may-refuse"
+  },
+  {
+   "name": "u32::MAX under a window",
+   "max_op_expiry_blocks": 1008,
+   "expiry": 4294967295,
+   "height": 10000,
+   "verdict": "may-refuse"
+  },
+  {
+   "name": "a legacy quorum with no window: any expiry",
+   "max_op_expiry_blocks": null,
+   "expiry": 4294967295,
+   "height": 10000,
+   "verdict": "must-cosign"
+  },
+  {
+   "name": "a legacy quorum with no window: tip + 144",
+   "max_op_expiry_blocks": null,
+   "expiry": 10144,
+   "height": 10000,
+   "verdict": "must-cosign"
+  },
+  {
+   "name": "a window of zero: expiry at the height",
+   "max_op_expiry_blocks": 0,
+   "expiry": 10000,
+   "height": 10000,
+   "verdict": "must-cosign"
+  },
+  {
+   "name": "a window of zero: one past the height",
+   "max_op_expiry_blocks": 0,
+   "expiry": 10001,
+   "height": 10000,
+   "verdict": "may-refuse"
+  },
+  {
+   "name": "the largest window near the top of u32 does not wrap",
+   "max_op_expiry_blocks": 4294967295,
+   "expiry": 4294967295,
+   "height": 4294967000,
+   "verdict": "must-cosign"
+  },
+  {
+   "name": "an already-expired operation is no window question (the expiry rule rejects it)",
+   "max_op_expiry_blocks": 1008,
+   "expiry": 9999,
+   "height": 10000,
+   "verdict": "must-cosign"
+  }
+ ]
+}

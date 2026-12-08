@@ -72,7 +72,8 @@ async fn submit_transfer_lock(
     OsRng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = u32::MAX; // TODO: tighter window via chain_tip + margin
+    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
+    let op_expiry = transport.current_op_expiry().await;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id,

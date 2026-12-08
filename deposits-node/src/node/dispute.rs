@@ -632,6 +632,7 @@ mod recovery_voter_derivation_tests {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: None,
             reserves_id: "bcrt1q...".to_string(),
             spending_txid: [0; 32],
             new_outpoint_txid: [0; 32],
@@ -3205,10 +3206,20 @@ impl Node {
         use bitcoin::hashes::Hash as _;
         use deposits_core::rotation_order::ReentryVerdict;
         let mut updates: Vec<deposits_core::SignedLedgerUpdate> = history.to_vec();
+        // Dedup by whole-update equality (a fork's update can share `content_hash` with
+        // ours yet differ in signature/cosignatures, and those must both stay), but find
+        // candidates through a `content_hash` index so this is not quadratic.
+        let mut by_hash: std::collections::HashMap<[u8; 32], Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, x) in updates.iter().enumerate() {
+            by_hash.entry(x.content_hash).or_default().push(i);
+        }
         for (k, arc) in self.handler.ledgers.lock().unwrap().iter() {
             if k.starts_with(ledger_id) {
                 for u in arc.read().unwrap().history.iter() {
-                    if !updates.iter().any(|x| x == u) {
+                    let bucket = by_hash.entry(u.content_hash).or_default();
+                    if !bucket.iter().any(|&i| updates[i] == *u) {
+                        bucket.push(updates.len());
                         updates.push(u.clone());
                     }
                 }
@@ -3250,7 +3261,10 @@ impl Node {
             let l = arc.read().unwrap();
             k.starts_with(ledger_id)
                 && super::rearm::is_our_fork(k, &l.state.parent_pubkey, &self.node_id)
-                && l.history.iter().any(|u| u.chain_hash() == tip)
+                // indexed by sequence: the content hash commits to it
+                && deposits_core::ledger::updates_at_seq(&l.history, our_armed.sequence_number)
+                    .iter()
+                    .any(|u| u.chain_hash() == tip)
                 && deposits_core::types::ruleset_yield_evidence(&l.state.active_ruleset_name)
         })
     }
@@ -5363,6 +5377,7 @@ mod recovery_chaining_tests {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: None,
             reserves_id: "bcrt1qrot".to_string(),
             spending_txid: [0; 32],
             new_outpoint_txid: [1; 32],
@@ -6754,7 +6769,12 @@ impl Node {
                     let l = arc.read().unwrap();
                     k.starts_with(ledger_id)
                         && super::rearm::is_our_fork(k, &l.state.parent_pubkey, &self.node_id)
-                        && l.history.iter().any(|u| u.chain_hash() == tip)
+                        && deposits_core::ledger::updates_at_seq(
+                            &l.history,
+                            our_armed.sequence_number,
+                        )
+                        .iter()
+                        .any(|u| u.chain_hash() == tip)
                 })
                 .map(|(k, _)| k.clone())?
         };
@@ -7624,6 +7644,7 @@ mod yield_self_check_tests {
                 migration_vout: None,
                 consumed_notice: None,
                 rotation_rungs: vec![],
+                max_op_expiry_blocks: None,
                 reserves_id: "r".into(),
                 spending_txid: [0; 32],
                 new_outpoint_txid: [1; 32],

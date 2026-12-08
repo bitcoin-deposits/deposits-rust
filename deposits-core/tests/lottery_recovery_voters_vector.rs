@@ -57,6 +57,7 @@ fn qb(members: &[u8]) -> LedgerOperation {
         migration_vout: None,
         consumed_notice: None,
         rotation_rungs: vec![],
+        max_op_expiry_blocks: None,
     }
 }
 

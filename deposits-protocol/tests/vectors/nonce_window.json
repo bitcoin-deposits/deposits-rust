@@ -1,0 +1,483 @@
+{
+ "_doc": "DEP-17 \u00a7nonce and expiry, through the fold: depositor-signed operations on one deposit, applied in order, each judged at its update's `height` against the deposit's accepted (nonce, expiry) pairs before it. Verdicts: accept, replay (NonceReplay: the nonce of an accepted entry whose expiry is at or above the height), expired (ExpiryPassed: the operation's expiry is below the height; reported in preference to replay). The fold records every operation whatever its verdict, and accepts any expiry (4294967295 = u32::MAX, what clients signed before tip + margin). `kept` is the deposit's pairs after the step as both reference implementations keep them: under a ruleset with the signed-header rule they drop the deposit's entries whose expiry is below the height when the deposit signs, and under an earlier one they drop nothing. Dropping is unobservable on a chain whose heights never fall; the last case pins what both do when one falls. A case's `max_op_expiry_blocks`, when present, is the active quorum's window (DEP-05 \u00a7Operation expiry window): cosign policy, which no verdict reads. Shared cl-deposits / deposits-rust / spec vector.",
+ "cases": [
+  {
+   "name": "a replay within the expiry window",
+   "ruleset": "yield-evidence-v9",
+   "steps": [
+    {
+     "nonce": 7,
+     "expiry": 1000,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       1000
+      ]
+     ]
+    },
+    {
+     "nonce": 7,
+     "expiry": 1200,
+     "height": 500,
+     "verdict": "replay",
+     "kept": [
+      [
+       7,
+       1000
+      ],
+      [
+       7,
+       1200
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "an entry whose expiry equals the height is still live",
+   "ruleset": "yield-evidence-v9",
+   "steps": [
+    {
+     "nonce": 7,
+     "expiry": 1000,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       1000
+      ]
+     ]
+    },
+    {
+     "nonce": 7,
+     "expiry": 2000,
+     "height": 1000,
+     "verdict": "replay",
+     "kept": [
+      [
+       7,
+       1000
+      ],
+      [
+       7,
+       2000
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "the nonce reused once the earlier expiry has passed",
+   "ruleset": "yield-evidence-v9",
+   "steps": [
+    {
+     "nonce": 7,
+     "expiry": 1000,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       1000
+      ]
+     ]
+    },
+    {
+     "nonce": 7,
+     "expiry": 2000,
+     "height": 1001,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       2000
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "expired entries are dropped when the deposit next signs",
+   "ruleset": "yield-evidence-v9",
+   "steps": [
+    {
+     "nonce": 1,
+     "expiry": 200,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       1,
+       200
+      ]
+     ]
+    },
+    {
+     "nonce": 2,
+     "expiry": 5000,
+     "height": 150,
+     "verdict": "accept",
+     "kept": [
+      [
+       1,
+       200
+      ],
+      [
+       2,
+       5000
+      ]
+     ]
+    },
+    {
+     "nonce": 3,
+     "expiry": 300,
+     "height": 250,
+     "verdict": "accept",
+     "kept": [
+      [
+       2,
+       5000
+      ],
+      [
+       3,
+       300
+      ]
+     ]
+    },
+    {
+     "nonce": 9,
+     "expiry": 400,
+     "height": 301,
+     "verdict": "accept",
+     "kept": [
+      [
+       2,
+       5000
+      ],
+      [
+       9,
+       400
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "legacy entries with expiry u32::MAX never expire",
+   "ruleset": "yield-evidence-v9",
+   "steps": [
+    {
+     "nonce": 7,
+     "expiry": 4294967295,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       4294967295
+      ]
+     ]
+    },
+    {
+     "nonce": 7,
+     "expiry": 200000,
+     "height": 100000,
+     "verdict": "replay",
+     "kept": [
+      [
+       7,
+       200000
+      ],
+      [
+       7,
+       4294967295
+      ]
+     ]
+    },
+    {
+     "nonce": 8,
+     "expiry": 4294967295,
+     "height": 150000,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       200000
+      ],
+      [
+       7,
+       4294967295
+      ],
+      [
+       8,
+       4294967295
+      ]
+     ]
+    },
+    {
+     "nonce": 7,
+     "expiry": 300000,
+     "height": 250000,
+     "verdict": "replay",
+     "kept": [
+      [
+       7,
+       300000
+      ],
+      [
+       7,
+       4294967295
+      ],
+      [
+       8,
+       4294967295
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "an operation already expired",
+   "ruleset": "yield-evidence-v9",
+   "steps": [
+    {
+     "nonce": 7,
+     "expiry": 90,
+     "height": 100,
+     "verdict": "expired",
+     "kept": []
+    },
+    {
+     "nonce": 7,
+     "expiry": 1000,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       1000
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "expired takes precedence over replay",
+   "ruleset": "yield-evidence-v9",
+   "steps": [
+    {
+     "nonce": 7,
+     "expiry": 4294967295,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       4294967295
+      ]
+     ]
+    },
+    {
+     "nonce": 7,
+     "expiry": 50,
+     "height": 100,
+     "verdict": "expired",
+     "kept": [
+      [
+       7,
+       4294967295
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "the same pair accepted twice is kept once",
+   "ruleset": "yield-evidence-v9",
+   "steps": [
+    {
+     "nonce": 7,
+     "expiry": 1000,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       1000
+      ]
+     ]
+    },
+    {
+     "nonce": 7,
+     "expiry": 1000,
+     "height": 101,
+     "verdict": "replay",
+     "kept": [
+      [
+       7,
+       1000
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "before the signed-header rulesets nothing is dropped",
+   "ruleset": "fee-cap-v3",
+   "steps": [
+    {
+     "nonce": 7,
+     "expiry": 1000,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       1000
+      ]
+     ]
+    },
+    {
+     "nonce": 7,
+     "expiry": 2000,
+     "height": 1001,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       1000
+      ],
+      [
+       7,
+       2000
+      ]
+     ]
+    },
+    {
+     "nonce": 8,
+     "expiry": 1500,
+     "height": 3000,
+     "verdict": "expired",
+     "kept": [
+      [
+       7,
+       1000
+      ],
+      [
+       7,
+       2000
+      ],
+      [
+       8,
+       1500
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "an operation far past the quorum's expiry window, cosigned anyway, conforms",
+   "ruleset": "yield-evidence-v9",
+   "max_op_expiry_blocks": 1008,
+   "steps": [
+    {
+     "nonce": 7,
+     "expiry": 4294967295,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       4294967295
+      ]
+     ]
+    },
+    {
+     "nonce": 8,
+     "expiry": 50000,
+     "height": 200,
+     "verdict": "accept",
+     "kept": [
+      [
+       7,
+       4294967295
+      ],
+      [
+       8,
+       50000
+      ]
+     ]
+    },
+    {
+     "nonce": 7,
+     "expiry": 60000,
+     "height": 300,
+     "verdict": "replay",
+     "kept": [
+      [
+       7,
+       60000
+      ],
+      [
+       7,
+       4294967295
+      ],
+      [
+       8,
+       50000
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a height that falls after a drop (itself a NonConformingUpdate, DEP-02) does not resurrect the dropped entry",
+   "ruleset": "yield-evidence-v9",
+   "steps": [
+    {
+     "nonce": 1,
+     "expiry": 200,
+     "height": 100,
+     "verdict": "accept",
+     "kept": [
+      [
+       1,
+       200
+      ]
+     ]
+    },
+    {
+     "nonce": 2,
+     "expiry": 5000,
+     "height": 250,
+     "verdict": "accept",
+     "kept": [
+      [
+       2,
+       5000
+      ]
+     ]
+    },
+    {
+     "nonce": 1,
+     "expiry": 900,
+     "height": 150,
+     "verdict": "accept",
+     "kept": [
+      [
+       1,
+       900
+      ],
+      [
+       2,
+       5000
+      ]
+     ]
+    }
+   ]
+  }
+ ]
+}

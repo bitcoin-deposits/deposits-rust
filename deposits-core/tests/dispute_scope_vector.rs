@@ -34,6 +34,7 @@ fn op_of(kind: &str, arg: Option<u64>) -> LedgerOperation {
             migration_vout: None,
             consumed_notice: None,
             rotation_rungs: vec![],
+            max_op_expiry_blocks: None,
             reserves_id: "r".into(),
             spending_txid: [0; 32],
             new_outpoint_txid: [1; 32],

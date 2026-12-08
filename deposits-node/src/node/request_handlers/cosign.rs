@@ -414,11 +414,8 @@ impl Node {
             // pass the genuine committed hash here while signing a different
             // cosign_data. `None` = the seq is below our in-memory window.
             let resign_matches = if sequence_number < expected_seq {
-                ledger
-                    .history
-                    .iter()
-                    .rev()
-                    .find(|u| u.sequence_number == sequence_number)
+                deposits_core::ledger::updates_at_seq(&ledger.history, sequence_number)
+                    .last()
                     .map(|u| u.cosign_fields() == fields)
             } else {
                 None
@@ -709,6 +706,21 @@ impl Node {
                         // reads the update's signed block_height (already
                         // bounded to 6 blocks from our tip above), so the
                         // verdict is the one every replica reaches folding it.
+                        // DEP-05 §Operation expiry window: within it we MUST cosign; past
+                        // it we may refuse, and do unless DEPOSITS_COSIGN_BEYOND_EXPIRY_WINDOW.
+                        if let Some(why) = deposits_core::types::expiry_window_refusal(
+                            &operation,
+                            ledger.state.max_op_expiry_blocks,
+                            fields.block_height,
+                        ) {
+                            tracing::info!(
+                                "Cosign declined (expiry window): seq={} op={} {}",
+                                sequence_number,
+                                Self::format_op_short(&operation),
+                                why
+                            );
+                            return (false, None, Some(format!("Cosign refused: {}", why)));
+                        }
                         let violations = ledger.state.check_speculative_at(
                             &operation,
                             &deposits_core::dep16::Dep16Authorizer::new(),
