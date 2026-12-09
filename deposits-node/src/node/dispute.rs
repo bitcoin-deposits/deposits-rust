@@ -2548,15 +2548,15 @@ impl Node {
         // acquire at any sequence, so the claim is not broadcast either (regtest rearm-rust
         // 2026-11-21, ref7 / c8b9b7b1: arm 26, yield 27, a confirmed claim and an acquire
         // computed at 27 and refused there). `node::dispute_tip`.
+        let fork = self.handler.find_our_fork(ledger_id).and_then(|k| {
+            self.handler
+                .ledgers
+                .lock()
+                .unwrap()
+                .get(&k)
+                .map(|arc| arc.read().unwrap().history.clone())
+        });
         let acquire_at = {
-            let fork = self.handler.find_our_fork(ledger_id).and_then(|k| {
-                self.handler
-                    .ledgers
-                    .lock()
-                    .unwrap()
-                    .get(&k)
-                    .map(|arc| arc.read().unwrap().history.clone())
-            });
             super::dispute_tip::acquire_slot(fork.as_deref(), our_armed).map_err(|why| {
                 Error::Protocol(format!(
                     "{}: {}",
@@ -2621,7 +2621,16 @@ impl Node {
             .map_err(|e| Error::Protocol(format!("Invalid pubkey: {}", e)))?;
         let collateral_spk =
             bitcoin::Address::p2wpkh(&our_compressed, self.wallet.network()).script_pubkey();
-        let collateral = match LedgerOperation::tlv_decode(&our_armed.message) {
+        // The declaration of our arm that counts for the round of `our_armed` (`our_round_arm`:
+        // the latest of that round among our first MAX_ARMS), never an earlier round's (DEP-03
+        // §Claim transaction; vector claim_collateral.json).
+        let claim_arm = super::dispute_tip::arm_round(our_armed)
+            .and_then(|r| {
+                fork.as_deref()
+                    .and_then(|h| super::rearm::our_round_arm(h, &our_pubkey, r))
+            })
+            .unwrap_or_else(|| our_armed.clone());
+        let collateral = match LedgerOperation::tlv_decode(&claim_arm.message) {
             Ok(LedgerOperation::DisputeArmed {
                 replacement_collateral: Some(rc),
                 ..
@@ -5626,6 +5635,11 @@ pub(crate) enum CollateralLookup {
 pub(crate) struct PledgeExclusion {
     pub own: Option<bitcoin::OutPoint>,
     pub taken: std::collections::HashSet<bitcoin::OutPoint>,
+    /// What our live arms in OTHER disputes hold: `own` is not kept when it is here (DEP-03: one
+    /// coin, one live DisputeArmed). A yield frees its pledge, another dispute may pledge it, and
+    /// keeping it as `own` in a later round's arm pledged one coin twice (regtest 1209, cl-deposits
+    /// cld364: b18ea614's round-1 pledge, re-pledged to c9009227). Vector `pledge_pick.json`.
+    pub elsewhere: std::collections::HashSet<bitcoin::OutPoint>,
     /// Local policy, not DEP-03: a new coin is pledged only while MORE than this many free
     /// coins cover the need, so the last `reserve` stay for new disputes. 0 for a round-1 arm
     /// (a new dispute's arm may take the last coin: not arming is what dereliction is judged
@@ -5647,7 +5661,7 @@ pub(crate) fn rearm_pledge_reserve() -> usize {
 }
 
 /// The coin to pledge in a `DisputeArmed` (DEP-03 §Replacement collateral declaration): `own`
-/// while it is unspent; else the smallest coin with at least `max(1, min_confs)`
+/// while it is unspent and not held by another dispute (`elsewhere`); else the smallest coin with at least `max(1, min_confs)`
 /// confirmations covering `need` that is not `taken`, ties to the smaller outpoint (as
 /// "txid:vout"); else none. A coin pledged to two disputes is spent by whichever claim lands
 /// first and strands the other: regtest rearm-rust 1119-100553, where ref7's round-2 arm
@@ -5660,7 +5674,7 @@ pub(crate) fn pick_pledge(
     min_confs: u32,
     exclude: &PledgeExclusion,
 ) -> Option<crate::chain_backend::UnspentOutput> {
-    if let Some(own) = exclude.own {
+    if let Some(own) = exclude.own.filter(|o| !exclude.elsewhere.contains(o)) {
         if let Some((u, _)) = utxos.iter().find(|(u, _)| u.outpoint == own) {
             return Some(u.clone());
         }
@@ -6643,6 +6657,11 @@ impl Node {
                     &k[..k.len().min(88)]
                 );
             }
+            // Another dispute's holdings: our own earlier pledge is not kept when it is here.
+            if !k.starts_with(ledger_id) {
+                ex.elsewhere.extend(pledges.iter().copied());
+            }
+            ex.elsewhere.extend(custody);
             ex.taken.extend(pledges);
             ex.taken.extend(custody);
         }
@@ -6976,6 +6995,11 @@ mod pledge_pick_vector {
                     .collect();
                 let (pledges, custody) =
                     fork_holds(&events, f["retired"].as_bool().unwrap(), &others);
+                // A fork not marked `this` is another dispute: what it holds is not kept as own.
+                if !f["this"].as_bool().unwrap_or(false) {
+                    exclude.elsewhere.extend(pledges.iter().copied());
+                    exclude.elsewhere.extend(custody);
+                }
                 exclude.taken.extend(pledges);
                 exclude.taken.extend(custody);
             }
@@ -6994,7 +7018,7 @@ mod pledge_pick_vector {
             );
             n += 1;
         }
-        assert_eq!(n, 21);
+        assert_eq!(n, 25);
     }
 
     /// ref6's own disk (regtest 1121-next4c, ledger 9e23c858…): its fork at seq 12, entered at
@@ -7271,6 +7295,7 @@ mod pledge_pick_vector {
             own: own.map(outpoint),
             taken: taken.iter().map(|t| outpoint(t)).collect(),
             reserve,
+            ..Default::default()
         };
         // Two coins cover 20000: a re-arm with reserve 2 takes neither, a round-1 arm takes one.
         assert_eq!(pick_pledge(&utxos, 20_000, 1, &ex(None, &[], 2)), None);

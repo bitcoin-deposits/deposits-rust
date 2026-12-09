@@ -1,0 +1,188 @@
+{
+ "description": "DEP-03 Claim transaction: input 1 of a lottery claim is the replacement collateral the claimant declared for the round whose lottery it claims. Of the claimant's DisputeArmed updates on its fork (`arms`: sequence `seq`, `round` (TLV 366, 1 when absent), the `pledge` it declares or null), only the first four by sequence count, every round together (DEP-03 Eligibility snapshot, DEP-06 Phase 4); the round's arm is the latest by sequence among those of `round`, and its pledge is the claim's input 1 (`expect`; null: no counted arm of the round, or one declaring none). An earlier round's pledge is never it: a yield freed it (DEP-03 When a pledge is live) and another dispute may have pledged it since, so a round-2 claim built on round 1's pledge is a WinnerCollateralDeviation and spends a coin another claim needs (regtest 1209 rearm, cld364: b18ea614 yielded round 1, its pledge 5cdf9f09:0 was pledged to c9009227, b18ea614's round-2 arm declared 76570e94:1, and its round-2 claim spent 5cdf9f09:0; c9009227's claim was then refused bad-txns-inputs-missingorspent). Shared by cl-deposits (inspect/lottery-test.lisp, round-arm-of) and deposits-rust (rearm.rs, round_arm_of).",
+ "cases": [
+  {
+   "name": "regtest 1209: a round-2 claim spends round 2's pledge",
+   "round": 2,
+   "arms": [
+    {
+     "seq": 14,
+     "round": 1,
+     "pledge": "5cdf9f09377b3891892349e2f4650b7fda76e3978a1e8e4248df43fc1172ec1f:0"
+    },
+    {
+     "seq": 16,
+     "round": 2,
+     "pledge": "76570e94651d912e0da3d16169c5733d34bb1aa7871fc3582978079f5fe1f43d:1"
+    }
+   ],
+   "expect": "76570e94651d912e0da3d16169c5733d34bb1aa7871fc3582978079f5fe1f43d:1"
+  },
+  {
+   "name": "regtest 1209: a round-1 claim spends round 1's pledge",
+   "round": 1,
+   "arms": [
+    {
+     "seq": 14,
+     "round": 1,
+     "pledge": "5cdf9f09377b3891892349e2f4650b7fda76e3978a1e8e4248df43fc1172ec1f:0"
+    },
+    {
+     "seq": 16,
+     "round": 2,
+     "pledge": "76570e94651d912e0da3d16169c5733d34bb1aa7871fc3582978079f5fe1f43d:1"
+    }
+   ],
+   "expect": "5cdf9f09377b3891892349e2f4650b7fda76e3978a1e8e4248df43fc1172ec1f:0"
+  },
+  {
+   "name": "a same-round re-arm replaces the declaration",
+   "round": 1,
+   "arms": [
+    {
+     "seq": 3,
+     "round": 1,
+     "pledge": "aa:0"
+    },
+    {
+     "seq": 5,
+     "round": 1,
+     "pledge": "bb:1"
+    }
+   ],
+   "expect": "bb:1"
+  },
+  {
+   "name": "arms are ordered by sequence, not by listing",
+   "round": 2,
+   "arms": [
+    {
+     "seq": 9,
+     "round": 2,
+     "pledge": "cc:0"
+    },
+    {
+     "seq": 4,
+     "round": 1,
+     "pledge": "aa:0"
+    },
+    {
+     "seq": 7,
+     "round": 2,
+     "pledge": "bb:1"
+    }
+   ],
+   "expect": "cc:0"
+  },
+  {
+   "name": "only the first four arms count, every round together",
+   "round": 2,
+   "arms": [
+    {
+     "seq": 1,
+     "round": 1,
+     "pledge": "aa:0"
+    },
+    {
+     "seq": 2,
+     "round": 1,
+     "pledge": "bb:0"
+    },
+    {
+     "seq": 3,
+     "round": 1,
+     "pledge": "cc:0"
+    },
+    {
+     "seq": 4,
+     "round": 2,
+     "pledge": "dd:0"
+    },
+    {
+     "seq": 5,
+     "round": 2,
+     "pledge": "ee:0"
+    }
+   ],
+   "expect": "dd:0"
+  },
+  {
+   "name": "a round whose arm is past the bound has none",
+   "round": 3,
+   "arms": [
+    {
+     "seq": 1,
+     "round": 1,
+     "pledge": "aa:0"
+    },
+    {
+     "seq": 2,
+     "round": 2,
+     "pledge": "bb:0"
+    },
+    {
+     "seq": 3,
+     "round": 2,
+     "pledge": "cc:0"
+    },
+    {
+     "seq": 4,
+     "round": 2,
+     "pledge": "dd:0"
+    },
+    {
+     "seq": 5,
+     "round": 3,
+     "pledge": "ee:0"
+    }
+   ],
+   "expect": null
+  },
+  {
+   "name": "no arm of the round",
+   "round": 3,
+   "arms": [
+    {
+     "seq": 1,
+     "round": 1,
+     "pledge": "aa:0"
+    },
+    {
+     "seq": 2,
+     "round": 2,
+     "pledge": "bb:0"
+    }
+   ],
+   "expect": null
+  },
+  {
+   "name": "the round's arm declares no collateral",
+   "round": 1,
+   "arms": [
+    {
+     "seq": 1,
+     "round": 1,
+     "pledge": null
+    }
+   ],
+   "expect": null
+  },
+  {
+   "name": "a later round's re-arm may repeat the earlier round's coin",
+   "round": 2,
+   "arms": [
+    {
+     "seq": 1,
+     "round": 1,
+     "pledge": "aa:0"
+    },
+    {
+     "seq": 2,
+     "round": 2,
+     "pledge": "aa:0"
+    }
+   ],
+   "expect": "aa:0"
+  }
+ ]
+}

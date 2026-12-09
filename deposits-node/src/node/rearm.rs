@@ -860,6 +860,57 @@ pub(crate) fn witness_signatures(
         .collect()
 }
 
+/// Of ONE armer's arms, as `(sequence, round, arm)`, the arm that counts for `round`: the latest by
+/// sequence among its first [`super::armers::MAX_ARMS`] (by sequence, every round counted against
+/// the bound) that is of `round`; `None` if none. Its declaration is what a claim of `round`'s
+/// lottery spends as input 1 (DEP-03 §Claim transaction), never an earlier round's: a yield freed
+/// that pledge and another dispute may hold it (regtest 1209, cl-deposits cld364: b18ea614's
+/// round-2 claim spent its round-1 pledge 5cdf9f09:0, which c9009227 had pledged since, and
+/// c9009227's claim was refused bad-txns-inputs-missingorspent). cl's `round-arm-of`; vector
+/// `claim_collateral.json`.
+pub(crate) fn round_arm_of<T: Clone>(arms: &[(u64, u32, T)], round: u32) -> Option<T> {
+    let mut sorted: Vec<&(u64, u32, T)> = arms.iter().collect();
+    sorted.sort_by_key(|(seq, _, _)| *seq);
+    sorted
+        .into_iter()
+        .take(super::armers::MAX_ARMS)
+        .filter(|(_, r, _)| *r == round)
+        .last()
+        .map(|(_, _, a)| a.clone())
+}
+
+/// Our arm for `round` on our fork (`history`): [`round_arm_of`] over our `DisputeArmed`s after our
+/// latest `DisputeEnter` (an earlier dispute's arms on the fork are no arms of this one).
+pub(crate) fn our_round_arm(
+    history: &[deposits_core::SignedLedgerUpdate],
+    me: &bitcoin::secp256k1::PublicKey,
+    round: u32,
+) -> Option<deposits_core::SignedLedgerUpdate> {
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::tlv::TlvDecode;
+    let ours: Vec<(&deposits_core::SignedLedgerUpdate, LedgerOperation)> = history
+        .iter()
+        .filter(|u| u.operator_id == *me)
+        .filter_map(|u| LedgerOperation::tlv_decode(&u.message).ok().map(|o| (u, o)))
+        .collect();
+    let enter = ours
+        .iter()
+        .filter(|(_, o)| matches!(o, LedgerOperation::DisputeEnter { .. }))
+        .map(|(u, _)| u.sequence_number)
+        .max();
+    let arms: Vec<(u64, u32, deposits_core::SignedLedgerUpdate)> = ours
+        .iter()
+        .filter(|(u, _)| enter.map_or(true, |e| u.sequence_number > e))
+        .filter_map(|(u, o)| match o {
+            LedgerOperation::DisputeArmed { rearm_round, .. } => {
+                Some((u.sequence_number, rearm_round.unwrap_or(1), (*u).clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    round_arm_of(&arms, round)
+}
+
 /// Whether `key` is a dispute fork of ours: one we armed (arming sets its `parent_pubkey`)
 /// or one we entered without arming, whose tracking key names us
 /// (`DepositsHandler::fork_tracking_key`). A member that sat out round 1's arms is still a
@@ -1233,6 +1284,8 @@ impl Node {
         use deposits_core::tlv::TlvDecode;
         let pfx = &ledger_id[..16];
         let round = cur.round;
+        // Our arm that counts for this round (`our_round_arm`): its declared collateral is the
+        // claim's input 1 (DEP-03 §Claim transaction; vector claim_collateral.json).
         let our_armed = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let l = ledgers
@@ -1240,16 +1293,7 @@ impl Node {
                 .ok_or("our fork is gone")?
                 .read()
                 .unwrap();
-            l.history
-                .iter()
-                .rev()
-                .find(|u| {
-                    matches!(
-                        LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::DisputeArmed { rearm_round: Some(r), .. }) if r == round
-                    )
-                })
-                .cloned()
+            our_round_arm(&l.history, &self.node_id, round)
                 .ok_or_else(|| format!("no round-{} arm on our fork", round))?
         };
         // DEP-06 "What a yield must say", reason 3: we armed for this round and its lottery (the
@@ -1686,5 +1730,43 @@ mod backoff_tests {
             Some(RearmPass::Idle(_))
         ));
         assert!(rearm_pass_due(None, Instant::now()));
+    }
+}
+
+#[cfg(test)]
+mod claim_collateral_vector {
+    use super::round_arm_of;
+
+    /// `claim_collateral.json` (shared with cl-deposits and the spec): a round's claim spends the
+    /// pledge of the claimant's arm that counts for that round.
+    #[test]
+    fn the_claimed_rounds_pledge_matches_the_shared_vector() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/claim_collateral.json"))
+                .unwrap();
+        let mut n = 0;
+        for c in v["cases"].as_array().unwrap() {
+            let arms: Vec<(u64, u32, Option<String>)> = c["arms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| {
+                    (
+                        a["seq"].as_u64().unwrap(),
+                        a["round"].as_u64().unwrap() as u32,
+                        a["pledge"].as_str().map(str::to_string),
+                    )
+                })
+                .collect();
+            let got = round_arm_of(&arms, c["round"].as_u64().unwrap() as u32).flatten();
+            assert_eq!(
+                got.as_deref(),
+                c["expect"].as_str(),
+                "claim_collateral: {}",
+                c["name"]
+            );
+            n += 1;
+        }
+        assert_eq!(n, 9);
     }
 }
