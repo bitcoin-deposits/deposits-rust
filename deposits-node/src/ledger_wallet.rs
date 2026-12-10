@@ -254,11 +254,13 @@ impl LedgerWallet {
         const SCAN_GAP: usize = 20;
         let client = EsploraBuilder::new(&self.electrum_url).build_blocking();
 
-        let mut wallet = self.inner.lock().unwrap();
-        let request = wallet.start_full_scan();
+        // The wallet lock is not held across the scan's HTTP requests (see
+        // `Wallet::sync`): only to build the request and to apply the update.
+        let request = self.inner.lock().unwrap().start_full_scan();
         let update = client
             .full_scan(request, SCAN_GAP, 5)
             .map_err(|e| Error::Wallet(format!("ledger wallet full_scan: {}", e)))?;
+        let mut wallet = self.inner.lock().unwrap();
         wallet
             .apply_update(update)
             .map_err(|e| Error::Wallet(format!("ledger wallet apply_update: {}", e)))?;

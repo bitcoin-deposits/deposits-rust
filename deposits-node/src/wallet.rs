@@ -33,8 +33,15 @@ use crate::Error;
 
 /// BDK-based wallet for reserves management
 pub struct Wallet {
-    /// The BDK wallet instance
+    /// The BDK wallet instance. Take it with [`Self::lock_inner`], never
+    /// `inner.lock()` directly: that folds in any broadcast recorded while
+    /// the lock was busy.
     inner: Mutex<BdkWallet>,
+
+    /// Transactions broadcast while `inner` was held by someone else, waiting
+    /// to be stamped into BDK's mempool view by the next holder (see
+    /// [`Self::broadcast`]).
+    pending_unconfirmed: Mutex<Vec<(Transaction, u64)>>,
 
     /// Electrum client URL for chain sync
     electrum_url: String,
@@ -153,6 +160,7 @@ impl Wallet {
 
         Ok(Self {
             inner: Mutex::new(wallet),
+            pending_unconfirmed: Mutex::new(Vec::new()),
             electrum_url,
             network,
             operator_pubkey,
@@ -381,7 +389,7 @@ impl Wallet {
 
     /// Get the wallet balance (non-reserves funds)
     pub fn get_wallet_balance(&self) -> Result<u64, Error> {
-        let wallet = self.inner.lock().unwrap();
+        let wallet = self.lock_inner();
         let balance = wallet.balance();
         Ok(balance.total().to_sat())
     }
@@ -405,14 +413,14 @@ impl Wallet {
     /// push to show a stable funding address per node without rolling
     /// it every 30s.
     pub fn peek_unused_address(&self) -> Result<Address, Error> {
-        let mut wallet = self.inner.lock().unwrap();
+        let mut wallet = self.lock_inner();
         let info = wallet.next_unused_address(bdk_wallet::KeychainKind::External);
         Ok(info.address)
     }
 
     /// Get a new receiving address
     pub fn get_new_address(&self) -> Result<Address, Error> {
-        let mut wallet = self.inner.lock().unwrap();
+        let mut wallet = self.lock_inner();
 
         // Reload address index from disk in case another process updated it
         let disk_index = Self::load_address_index(&self.data_dir)?;
@@ -456,14 +464,20 @@ impl Wallet {
         let client = EsploraBuilder::new(&self.electrum_url).build_blocking();
         let height = *self.block_height.lock().unwrap();
 
-        // Sync all wallet script pubkeys
-        let mut wallet = self.inner.lock().unwrap();
-
-        let spks: Vec<ScriptBuf> = wallet
-            .all_unbounded_spk_iters()
-            .into_values()
-            .flat_map(|iter| iter.take(20).map(|(_, spk)| spk))
-            .collect();
+        // The wallet lock is held to read the script pubkeys and to apply the
+        // update, NOT across the HTTP requests between them. Held across them
+        // (as it was), a sync against a slow backend kept every other wallet
+        // caller waiting for minutes — among them `broadcast`, on the claim
+        // path, which then published its DisputeAcquire 8–10 minutes late
+        // (regtest ref7, 2026-12-09 04:03 and 2026-12-10 05:01, 12:31).
+        let spks: Vec<ScriptBuf> = {
+            let wallet = self.lock_inner();
+            wallet
+                .all_unbounded_spk_iters()
+                .into_values()
+                .flat_map(|iter| iter.take(20).map(|(_, spk)| spk))
+                .collect()
+        };
 
         if !spks.is_empty() {
             let request = SyncRequest::builder().spks(spks).build();
@@ -472,13 +486,49 @@ impl Wallet {
                 .sync(request, 5)
                 .map_err(|e| Error::Wallet(format!("Sync failed: {}", e)))?;
 
-            wallet
+            self.lock_inner()
                 .apply_update(update)
                 .map_err(|e| Error::Wallet(format!("Failed to apply update: {}", e)))?;
         }
 
         tracing::info!("Wallet synced at height {}", height);
         Ok(())
+    }
+
+    /// The BDK wallet, with every broadcast recorded while it was busy folded
+    /// into its mempool view first, so a coin selection made under this guard
+    /// never re-picks an input a broadcast already spent.
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, BdkWallet> {
+        let mut wallet = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.drain_pending_into(&mut wallet);
+        wallet
+    }
+
+    fn drain_pending_into(&self, wallet: &mut BdkWallet) {
+        let pending = std::mem::take(&mut *self.pending_unconfirmed.lock().unwrap());
+        if !pending.is_empty() {
+            wallet.apply_unconfirmed_txs(pending);
+        }
+    }
+
+    /// Stamp a broadcast tx into BDK's mempool view without waiting for the
+    /// wallet lock: applied now if the lock is free, otherwise queued for the
+    /// lock's next holder ([`Self::lock_inner`]).
+    fn record_broadcast(&self, tx: &Transaction, last_seen: u64) {
+        self.pending_unconfirmed
+            .lock()
+            .unwrap()
+            .push((tx.clone(), last_seen));
+        let mut wallet = match self.inner.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            // Busy: the holder's successor drains the queue.
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        self.drain_pending_into(&mut wallet);
     }
 
     /// Build a reserves redeem script
@@ -526,18 +576,17 @@ impl Wallet {
         let txid = crate::chain_backend::from_env(&self.electrum_url).broadcast_tx(tx)?;
         tracing::info!("Broadcast tx: {}", txid);
 
-        // Stamp the tx into BDK's mempool view immediately. The lock is
-        // already exclusively held by us (every other wallet caller goes
-        // through this Mutex), so this is contention-free.
+        // Stamp the tx into BDK's mempool view, never waiting for the wallet
+        // lock: the RPC has succeeded, and a caller on the claim path must go
+        // on to publish its DisputeAcquire. A full sync used to hold this lock
+        // across its HTTP requests and this line waited behind it for minutes
+        // (regtest ref7: "Claim TX broadcast" logged 150 µs after a
+        // "Wallet synced", 8–10 minutes after "Broadcast tx").
         let last_seen = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut wallet = self
-            .inner
-            .lock()
-            .map_err(|e| Error::Wallet(format!("BDK wallet mutex poisoned: {}", e)))?;
-        wallet.apply_unconfirmed_txs(std::iter::once((tx.clone(), last_seen)));
+        self.record_broadcast(tx, last_seen);
 
         Ok(txid)
     }
@@ -647,7 +696,7 @@ impl Wallet {
 
         // Build the PSBT (no sign).
         let mut psbt = {
-            let mut wallet = self.inner.lock().unwrap();
+            let mut wallet = self.lock_inner();
             let mut builder = wallet.build_tx();
             builder
                 .add_recipient(
@@ -684,7 +733,7 @@ impl Wallet {
             return Err(Error::Wallet("send_to_many: no recipients".to_string()));
         }
         let psbt = {
-            let mut wallet = self.inner.lock().unwrap();
+            let mut wallet = self.lock_inner();
             let mut builder = wallet.build_tx();
             for (addr, sats) in recipients {
                 let dest = addr
@@ -862,6 +911,7 @@ impl Wallet {
 
         Self {
             inner: Mutex::new(wallet),
+            pending_unconfirmed: Mutex::new(Vec::new()),
             electrum_url: "".to_string(),
             network: Network::Signet,
             operator_pubkey,
@@ -900,4 +950,67 @@ pub struct TaprootReservesCreateResult {
 
     /// The ledger hash committed to in the Taproot tree
     pub ledger_hash: [u8; 32],
+}
+
+#[cfg(test)]
+mod broadcast_lock_tests {
+    use super::*;
+    use bdk_wallet::bitcoin::{absolute, transaction, Sequence, TxIn, Witness};
+
+    fn pays_to_wallet(w: &Wallet) -> Transaction {
+        let addr = w.peek_unused_address().unwrap();
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([7u8; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: addr.script_pubkey(),
+            }],
+        }
+    }
+
+    /// The post-broadcast bookkeeping does not wait for the wallet lock: with
+    /// the lock held (a sync in progress) it returns, and the next holder
+    /// folds the tx in.
+    #[test]
+    fn record_broadcast_never_waits_for_the_wallet_lock() {
+        let dir = std::env::temp_dir().join(format!("n9c-wallet-{}", std::process::id()));
+        let w = Wallet::new_mock(dir);
+        let tx = pays_to_wallet(&w);
+        let txid = tx.compute_txid();
+
+        let held = w.inner.lock().unwrap();
+        // With the old blocking `inner.lock()` this call never returns.
+        w.record_broadcast(&tx, 1);
+        assert!(
+            held.get_tx(txid).is_none(),
+            "applied under someone else's lock"
+        );
+        assert_eq!(w.pending_unconfirmed.lock().unwrap().len(), 1);
+        drop(held);
+
+        assert!(
+            w.lock_inner().get_tx(txid).is_some(),
+            "next holder folds it in"
+        );
+        assert!(w.pending_unconfirmed.lock().unwrap().is_empty());
+    }
+
+    /// With the lock free, the tx is applied at once.
+    #[test]
+    fn record_broadcast_applies_at_once_when_free() {
+        let dir = std::env::temp_dir().join(format!("n9c-wallet-free-{}", std::process::id()));
+        let w = Wallet::new_mock(dir);
+        let tx = pays_to_wallet(&w);
+        let txid = tx.compute_txid();
+        w.record_broadcast(&tx, 1);
+        assert!(w.pending_unconfirmed.lock().unwrap().is_empty());
+        assert!(w.inner.lock().unwrap().get_tx(txid).is_some());
+    }
 }
