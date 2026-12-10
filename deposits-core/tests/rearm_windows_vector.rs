@@ -64,5 +64,5 @@ fn rearm_windows_match_the_shared_vector() {
             "{name}: next window"
         );
     }
-    assert_eq!(cases.len(), 11, "every rearm_windows case ran");
+    assert_eq!(cases.len(), 12, "every rearm_windows case ran");
 }
