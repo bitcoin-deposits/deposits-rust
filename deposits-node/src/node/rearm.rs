@@ -105,10 +105,106 @@ fn lottery_over(
 
 /// Outputs whose spend lies past the chain backend's scan window from where we can start
 /// looking (bitcoind walks at most 4320 blocks): unknown to this node, and asked once.
-fn spend_unknown() -> &'static std::sync::Mutex<std::collections::HashSet<OutPoint>> {
-    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<OutPoint>>> =
-        std::sync::OnceLock::new();
-    SET.get_or_init(Default::default)
+///
+/// Kept on disk ([`SPEND_UNKNOWN_FILE`] in the data dir) once [`load_spend_unknown`] has named
+/// it. In memory only, every restart re-walked 4320 blocks for each old dispute: 20 of them took
+/// about an hour after a restart (regtest, 2026-12-11). cl keeps its equivalent rebuild misses in
+/// `rebuild-misses.sexp` (d390361).
+///
+/// An entry is keyed by everything the answer depends on: the backend (`CHAIN_BACKEND`; only
+/// bitcoind has the window, so an entry is not reused if the node moves to an indexed backend),
+/// the outpoint, and the height the scan started from (a different start scans a different
+/// window). The window is fixed once the tip is past it, and a reorg 4320 blocks deep is not a
+/// case. At most [`SPEND_UNKNOWN_MAX`] entries, oldest dropped first.
+struct SpendUnknown {
+    keys: std::collections::VecDeque<SpendUnknownKey>,
+    set: std::collections::HashSet<SpendUnknownKey>,
+    path: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+struct SpendUnknownKey {
+    backend: String,
+    outpoint: String,
+    from: u32,
+}
+
+/// The scan-miss file, in the node's data dir.
+pub(crate) const SPEND_UNKNOWN_FILE: &str = "rearm-spend-unknown.json";
+
+/// Most scan misses kept: each is one dispute's vault or lottery output, so this is far more
+/// than a node holds, and the file stays a few hundred KB at most.
+const SPEND_UNKNOWN_MAX: usize = 4096;
+
+impl SpendUnknown {
+    fn contains(&self, k: &SpendUnknownKey) -> bool {
+        self.set.contains(k)
+    }
+
+    /// Record `k`; true when it is new (and so worth writing out).
+    fn insert(&mut self, k: SpendUnknownKey) -> bool {
+        if !self.set.insert(k.clone()) {
+            return false;
+        }
+        self.keys.push_back(k);
+        while self.keys.len() > SPEND_UNKNOWN_MAX {
+            if let Some(old) = self.keys.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        let body = serde_json::json!({ "version": 1, "entries": self.keys });
+        let tmp = path.with_extension("json.tmp");
+        let res = std::fs::write(&tmp, body.to_string()).and_then(|_| std::fs::rename(&tmp, path));
+        if let Err(e) = res {
+            tracing::warn!("rearm: could not write {}: {}", path.display(), e);
+        }
+    }
+}
+
+fn spend_unknown() -> &'static std::sync::Mutex<SpendUnknown> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<SpendUnknown>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        std::sync::Mutex::new(SpendUnknown {
+            keys: Default::default(),
+            set: Default::default(),
+            path: None,
+        })
+    })
+}
+
+fn spend_unknown_key(outpoint: &OutPoint, from: u32) -> SpendUnknownKey {
+    SpendUnknownKey {
+        backend: std::env::var("CHAIN_BACKEND").unwrap_or_else(|_| "esplora".to_string()),
+        outpoint: outpoint.to_string(),
+        from,
+    }
+}
+
+/// Load the scan misses kept in `data_dir` and keep later ones there. Called once at startup; a
+/// missing or unreadable file is an empty cache.
+pub(crate) fn load_spend_unknown(data_dir: &std::path::Path) {
+    let path = data_dir.join(SPEND_UNKNOWN_FILE);
+    let loaded: Vec<SpendUnknownKey> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .filter(|v| v.get("version").and_then(|v| v.as_u64()) == Some(1))
+        .and_then(|v| v.get("entries").cloned())
+        .and_then(|e| serde_json::from_value(e).ok())
+        .unwrap_or_default();
+    let mut su = spend_unknown().lock().unwrap();
+    su.path = Some(path);
+    let n = loaded.len();
+    for k in loaded {
+        su.insert(k);
+    }
+    if n > 0 {
+        tracing::info!("rearm: {} scan miss(es) kept from a previous run", n);
+    }
 }
 
 /// Whether a `find_spending_tx` error says the spend is beyond the backend's scan window.
@@ -126,13 +222,19 @@ fn find_spend_or_unknown(
     spk: &bitcoin::Script,
     from: u32,
 ) -> Result<Option<bitcoin::Transaction>, String> {
-    if spend_unknown().lock().unwrap().contains(outpoint) {
+    let key = spend_unknown_key(outpoint, from);
+    if spend_unknown().lock().unwrap().contains(&key) {
         return Ok(None);
     }
     match chain.find_spending_tx(outpoint, spk, from) {
         Ok(t) => Ok(t),
         Err(e) if is_beyond_scan_window(&e.to_string()) => {
-            spend_unknown().lock().unwrap().insert(*outpoint);
+            {
+                let mut su = spend_unknown().lock().unwrap();
+                if su.insert(key) {
+                    su.save();
+                }
+            }
             tracing::warn!(
                 "re-arm {}: the spend of {} is beyond this backend's scan window from {}; \
                  treated as unknown and not looked for again ({})",
@@ -1642,6 +1744,54 @@ mod scan_window_tests {
         assert!(!is_beyond_scan_window(
             "bitcoind RPC error: connection refused"
         ));
+    }
+
+    /// A miss survives a restart (the store is reloaded from the data dir), a different scan
+    /// start is a different question, and the store is bounded.
+    #[test]
+    fn a_miss_is_kept_across_a_restart_and_keyed_by_its_inputs() {
+        use super::{SpendUnknown, SpendUnknownKey, SPEND_UNKNOWN_FILE, SPEND_UNKNOWN_MAX};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SPEND_UNKNOWN_FILE);
+        let key = |op: u32, from: u32| SpendUnknownKey {
+            backend: "bitcoind".into(),
+            outpoint: format!("{}:{}", "ab".repeat(32), op),
+            from,
+        };
+        let mut before = SpendUnknown {
+            keys: Default::default(),
+            set: Default::default(),
+            path: Some(path.clone()),
+        };
+        assert!(before.insert(key(1, 582)));
+        assert!(!before.insert(key(1, 582)), "a repeat is not new");
+        before.save();
+
+        // "Restart": a fresh store reads the file back.
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entries: Vec<SpendUnknownKey> = serde_json::from_value(v["entries"].clone()).unwrap();
+        let mut after = SpendUnknown {
+            keys: Default::default(),
+            set: Default::default(),
+            path: None,
+        };
+        for k in entries {
+            after.insert(k);
+        }
+        assert!(after.contains(&key(1, 582)));
+        assert!(
+            !after.contains(&key(1, 600)),
+            "another start height is asked afresh"
+        );
+        let mut esplora = key(1, 582);
+        esplora.backend = "esplora".into();
+        assert!(!after.contains(&esplora), "another backend is asked afresh");
+
+        for i in 0..(SPEND_UNKNOWN_MAX as u32 + 10) {
+            after.insert(key(1000 + i, 1));
+        }
+        assert_eq!(after.keys.len(), SPEND_UNKNOWN_MAX);
+        assert!(!after.contains(&key(1, 582)), "the oldest went first");
     }
 }
 

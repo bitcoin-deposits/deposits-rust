@@ -178,6 +178,7 @@ impl Node {
 
         // Load existing deposit offers from disk
         let deposit_offers = Self::load_deposit_offers(&config.data_dir)?;
+        super::rearm::load_spend_unknown(&config.data_dir);
 
         // Load existing withdrawals from disk
         let withdrawals = Self::load_withdrawals(&config.data_dir)?;
@@ -382,6 +383,21 @@ impl Node {
     /// Sync the wallet with the blockchain (full — expensive)
     pub fn sync_wallet(&self) -> Result<(), Error> {
         self.wallet.sync()
+    }
+
+    /// A full wallet sync, unless one is already running (`None` then). The startup sync and the
+    /// periodic one both go through here, so a restarting node never runs two at once: the
+    /// startup sync ran unguarded, and against a backend slow enough that it took minutes the
+    /// periodic sync started beside it 60 s later and doubled the node's load on that backend
+    /// (ref7 on the regtest devnet's Esplora shim, 2026-12-11: 7-14 min to "Wallet synced").
+    pub fn sync_wallet_exclusive(&self) -> Option<Result<(), Error>> {
+        use std::sync::atomic::Ordering;
+        if self.wallet_sync_running.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let r = self.sync_wallet();
+        self.wallet_sync_running.store(false, Ordering::Release);
+        Some(r)
     }
 
     /// Per-deposit balance cap (msats). 0 = unlimited. Sourced from

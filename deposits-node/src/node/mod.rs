@@ -718,6 +718,18 @@ impl Node {
     const RELAY_FETCH_MAX_PAGES: u32 = 50;
     /// Per-ledger cooldown between background relay fetches.
     const RELAY_FETCH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Seconds a cosign worker gives one cosign request before abandoning it. It was 3 s, sized
+    /// to a requester that retried every 500 ms; a request may now wait for its prerequisite
+    /// update (500 ms), fetch a missing one from the relay and wait for it to apply (defect 2,
+    /// regtest 2026-12-11), all well inside the 30 s a requester waits (DEP-05
+    /// `cosign_response_seconds`). Requests of one ledger are served in order, so this also
+    /// bounds how long one slow request holds up the next.
+    pub(crate) const COSIGN_WORKER_BUDGET_SECS: u64 = 10;
+
+    /// Most invalid updates a full reimport excludes before it gives up on a ledger: each one is
+    /// a fork branch (or the tail of one) that fails its state transition.
+    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = 16;
     /// Maximum updates re-broadcast per resync request.
     const RESYNC_BATCH_CAP: usize = 500;
 }

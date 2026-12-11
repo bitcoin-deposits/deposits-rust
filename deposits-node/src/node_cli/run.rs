@@ -168,12 +168,13 @@ pub async fn run_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         let node = node.clone();
         tokio::task::spawn_blocking(move || {
             tracing::info!("Syncing wallet (background)...");
-            match node.sync_wallet() {
-                Ok(()) => match node.wallet_balance() {
+            match node.sync_wallet_exclusive() {
+                Some(Ok(())) => match node.wallet_balance() {
                     Ok(balance) => tracing::info!("Wallet synced; balance: {} sats", balance),
                     Err(e) => tracing::warn!("Wallet balance after sync: {}", e),
                 },
-                Err(e) => tracing::warn!("Initial wallet sync failed: {}", e),
+                Some(Err(e)) => tracing::warn!("Initial wallet sync failed: {}", e),
+                None => tracing::info!("Initial wallet sync skipped: a sync is already running"),
             }
         });
     }

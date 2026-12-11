@@ -1008,6 +1008,15 @@ impl Node {
         };
 
         let mut need_full_reimport = existing.is_none();
+        // The local view a full reimport replaces, put back if the reimport fails: dropping it
+        // first and failing left the ledger absent, so every later attempt began from nothing
+        // (local_tip_seq=0) and a ledger we had held at seq 16 was gone until a restart reloaded
+        // it, only to be dropped again (regtest 50b631f0, 2026-11-06 onward).
+        let mut prior = RestorePriorLedger {
+            ledgers: &self.handler.ledgers,
+            ledger_id,
+            prior: None,
+        };
 
         if let Some(ledger_arc) = existing {
             // --- Fast path: existing ledger, incremental update ---
@@ -1103,7 +1112,7 @@ impl Node {
                 // rebuild from genesis, preferring the resolved branch.
                 // The full history is refetched from the relay below, so
                 // the loser converges onto — never loses — the ledger.
-                self.handler.ledgers.lock().unwrap().remove(ledger_id);
+                prior.prior = self.handler.ledgers.lock().unwrap().remove(ledger_id);
                 // The chain from genesis replaces this one: rewrite the file.
                 self.handler.forget_persisted(ledger_id);
                 self.cosign_member_cache.lock().unwrap().remove(ledger_id);
@@ -1159,7 +1168,7 @@ impl Node {
                     local_next_seq,
                 );
                 // Remove the corrupted ledger so the slow path can rebuild
-                self.handler.ledgers.lock().unwrap().remove(ledger_id);
+                prior.prior = self.handler.ledgers.lock().unwrap().remove(ledger_id);
                 // The chain from genesis replaces this one: rewrite the file.
                 self.handler.forget_persisted(ledger_id);
                 self.cosign_member_cache.lock().unwrap().remove(ledger_id);
@@ -1225,84 +1234,61 @@ impl Node {
                 return Err(Error::Protocol("No LedgerOpen in fetched events".into()));
             };
 
-            // Build best chain from genesis
-            let by_prev: std::collections::HashMap<
-                [u8; 32],
-                Vec<&deposits_core::SignedLedgerUpdate>,
-            > = {
-                let mut map = std::collections::HashMap::new();
-                for u in &updates {
-                    map.entry(u.previous_hash).or_insert_with(Vec::new).push(u);
-                }
-                map
-            };
-
-            // Walk links parent→child on the parent's `chain_hash()`
-            // (= SHA256(content_hash || operator_signature)) — the value
-            // held in each `previous_hash` and keyed in `by_prev`. See the
-            // matching walk in `auto_import_joined_ledgers` for why stepping
-            // via `content_hash` stopped at seq 0 under the unified
-            // dispute-recovery chaining convention.
-            let best_chain = {
-                let mut chain: Vec<&deposits_core::SignedLedgerUpdate> = Vec::new();
-                let mut cursor = [0u8; 32];
-                while let Some(children) = by_prev.get(&cursor) {
-                    let next = if children.len() == 1 {
-                        children[0]
+            // The best chain from genesis that VALIDATES. The walk alone prefers the deeper
+            // branch, and the deeper branch past an acquire can be invalid: on 28e7ac27 and
+            // 50b631f0 (regtest) the new custodian's chain forks after its DisputeAcquire into a
+            // QuorumBegin and a run of DepositOpens re-opening deposits that are open ("Deposit
+            // already exists"), and on 2fea4c6b those DepositOpens follow the QuorumBegin. Every
+            // reimport took the invalid branch, failed, and (the local view having been dropped
+            // to make way for it) left the ledger absent, so the next cycle started from nothing
+            // and failed identically: ~200 times an hour per ledger, holding the gap-fill slot.
+            // An update that fails its state transition is excluded and the walk re-run, so the
+            // import takes the valid branch, or the valid prefix of the only one.
+            let mut banned: std::collections::HashSet<[u8; 32]> = Default::default();
+            let mut filtered: Vec<deposits_core::SignedLedgerUpdate>;
+            let ledger_id_bytes: [u8; 32] = hex::decode(ledger_id)
+                .map_err(|e| Error::Protocol(format!("Bad hex: {}", e)))
+                .and_then(|bytes| {
+                    if bytes.len() == 32 {
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&bytes);
+                        Ok(arr)
                     } else {
-                        let mut best_child: Option<&deposits_core::SignedLedgerUpdate> = None;
-                        let mut best_has_acquire = false;
-                        let mut best_depth = 0usize;
-                        for &child in children {
-                            // Walk this branch to its end via chain_hash(),
-                            // recording BOTH its depth AND whether a
-                            // DisputeAcquire appears ANYWHERE on it — not just
-                            // as the immediate child. The DisputeAcquire sits
-                            // several ops past the fork point (after the
-                            // rotation QuorumAddMembers + DisputeArmed), so an
-                            // immediate-child-only check never sees it and the
-                            // resolved branch loses the tiebreak to the stale
-                            // disputed branch.
-                            let branch_is_acquire = |u: &deposits_core::SignedLedgerUpdate| {
-                                LedgerOperation::tlv_decode(&u.message)
-                                    .map(|op| matches!(op, LedgerOperation::DisputeAcquire { .. }))
-                                    .unwrap_or(false)
-                            };
-                            let mut has_acquire = branch_is_acquire(child);
-                            let mut depth = 1usize;
-                            let mut h = child.chain_hash();
-                            while let Some(next_children) = by_prev.get(&h) {
-                                if let Some(first) = next_children.first() {
-                                    if branch_is_acquire(first) {
-                                        has_acquire = true;
-                                    }
-                                    h = first.chain_hash();
-                                    depth += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            let is_better = best_child.is_none()
-                                || (has_acquire && !best_has_acquire)
-                                || (has_acquire == best_has_acquire && depth > best_depth);
-                            if is_better {
-                                best_child = Some(child);
-                                best_has_acquire = has_acquire;
-                                best_depth = depth;
-                            }
-                        }
-                        match best_child {
-                            Some(c) => c,
-                            None => break,
-                        }
-                    };
-                    cursor = next.chain_hash();
-                    chain.push(next);
+                        Err(Error::Protocol("Wrong length".into()))
+                    }
+                })?;
+            let block_height = self.wallet.get_block_height().unwrap_or(0);
+            loop {
+                filtered = best_chain_from_genesis(&updates, &banned);
+                if filtered.is_empty() {
+                    break;
                 }
-                chain
-            };
-            let filtered: Vec<deposits_core::SignedLedgerUpdate> =
-                best_chain.iter().map(|u| (*u).clone()).collect();
+                let probe = LedgerExport::new(
+                    ledger_id_bytes,
+                    genesis_block,
+                    operator_id,
+                    reserves_id.clone(),
+                    filtered.clone(),
+                    block_height,
+                );
+                let Some(bad) = invalid_update_to_exclude(
+                    &filtered,
+                    deposits_core::validation::LedgerConformanceValidator::validate(&probe).err(),
+                ) else {
+                    break;
+                };
+                if banned.len() >= Self::REIMPORT_MAX_EXCLUSIONS {
+                    break;
+                }
+                tracing::info!(
+                    "reimport_joined_ledger {}...: seq {} ({}) fails its state transition; \
+                     re-walking without it",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    bad.sequence_number,
+                    &hex::encode(bad.chain_hash())[..12],
+                );
+                banned.insert(bad.chain_hash());
+            }
 
             if filtered.is_empty() {
                 // Diagnostic: the branch-walk found no chain from the
@@ -1335,20 +1321,6 @@ impl Node {
                 filtered.last().map(|u| u.sequence_number).unwrap_or(0),
             );
 
-            let ledger_id_bytes: [u8; 32] = hex::decode(ledger_id)
-                .map_err(|e| Error::Protocol(format!("Bad hex: {}", e)))
-                .and_then(|bytes| {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&bytes);
-                        Ok(arr)
-                    } else {
-                        Err(Error::Protocol("Wrong length".into()))
-                    }
-                })?;
-
-            let block_height = self.wallet.get_block_height().unwrap_or(0);
-
             let export = LedgerExport::new(
                 ledger_id_bytes,
                 genesis_block,
@@ -1360,6 +1332,7 @@ impl Node {
 
             match self.handler.import_ledger(export) {
                 Ok(_) => {
+                    prior.prior = None; // replaced: keep the import
                     tracing::info!(
                         "Imported new joined ledger {} ({} updates, tip_seq {} from relay)",
                         &ledger_id[..16],
@@ -1602,6 +1575,114 @@ impl Node {
         Ok(self.handler.adopt_owned_updates(ledger_id, all_fetched))
     }
 
+    /// Route requests the background poll found (the subscription missed them) to the same
+    /// per-ledger workers the run loop's drain uses; returns how many were new.
+    fn dispatch_polled_requests(
+        self: &Arc<Self>,
+        requests: Vec<crate::nostr::LedgerRequest>,
+    ) -> usize {
+        let mut poll_processed = 0usize;
+        let mut poll_by_ledger: std::collections::HashMap<
+            String,
+            Vec<crate::nostr::LedgerRequest>,
+        > = std::collections::HashMap::new();
+        for request in requests {
+            let already_processed = {
+                let processed = self.processed_requests.lock().unwrap();
+                if processed.contains(&request.event_id) {
+                    true
+                } else {
+                    self.processed_requests_prev
+                        .lock()
+                        .unwrap()
+                        .contains(&request.event_id)
+                }
+            };
+            if !already_processed {
+                tracing::debug!(
+                    "Request via polling: action={}, event={}...",
+                    request.action,
+                    &request.event_id[..16.min(request.event_id.len())]
+                );
+                self.processed_requests
+                    .lock()
+                    .unwrap()
+                    .insert(request.event_id.clone());
+                poll_by_ledger
+                    .entry(request.ledger_id.clone())
+                    .or_default()
+                    .push(request);
+                poll_processed += 1;
+            }
+        }
+        if !poll_by_ledger.is_empty() {
+            // Dispatch poll requests to workers (non-blocking)
+            for (_lid, reqs) in poll_by_ledger {
+                for req in reqs {
+                    if req.action == "cosign_update"
+                        || req.action == "cosign_offer"
+                        || req.action == "cosign_invoice"
+                    {
+                        // Dispatch to cosign worker
+                        let lid = req.ledger_id.clone();
+                        let mut workers = self.cosign_workers.lock().unwrap();
+                        let tx = workers.entry(lid.clone()).or_insert_with(|| {
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+                                crate::nostr::LedgerRequest,
+                            >();
+                            let node = Arc::clone(self);
+                            let lid_for_task = lid.clone();
+                            tokio::spawn(async move {
+                                while let Some(r) = rx.recv().await {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(
+                                            Self::COSIGN_WORKER_BUDGET_SECS,
+                                        ),
+                                        node.handle_ledger_request(r),
+                                    )
+                                    .await;
+                                }
+                                tracing::info!(
+                                    "Cosign worker (poll) exiting for {}...",
+                                    &lid_for_task[..16.min(lid_for_task.len())]
+                                );
+                            });
+                            tx
+                        });
+                        let _ = tx.send(req);
+                    } else {
+                        // Dispatch to ledger worker
+                        let lid = req.ledger_id.clone();
+                        let mut workers = self.ledger_workers.lock().unwrap();
+                        let tx = workers.entry(lid.clone()).or_insert_with(|| {
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+                                crate::nostr::LedgerRequest,
+                            >();
+                            let node = Arc::clone(self);
+                            let lid_for_task = lid.clone();
+                            tokio::spawn(async move {
+                                while let Some(r) = rx.recv().await {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(5),
+                                        node.handle_ledger_request(r),
+                                    )
+                                    .await;
+                                }
+                                tracing::info!(
+                                    "Per-ledger worker (poll) exiting for {}...",
+                                    &lid_for_task[..16.min(lid_for_task.len())]
+                                );
+                            });
+                            tx
+                        });
+                        let _ = tx.send(req);
+                    }
+                }
+            }
+        }
+        poll_processed
+    }
+
     /// One-shot at startup: for every ledger WE operate, adopt any newer
     /// cosigned seqs the relay holds (local state can regress on restart and
     /// lose updates we'd already published + the quorum cosigned). Without this
@@ -1809,6 +1890,7 @@ impl Node {
 
         // Track last request poll time (fallback for missed subscription events)
         let mut last_poll = tokio::time::Instant::now();
+        let poll_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // Relay-deaf guard: re-issue the global subscription on relay reconnect,
         // plus a slow heartbeat as a backstop for silent REQ drops (where the
@@ -1891,15 +1973,13 @@ impl Node {
             if last_wallet_sync.elapsed() >= wallet_sync_interval {
                 if !self
                     .wallet_sync_running
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    .load(std::sync::atomic::Ordering::Acquire)
                 {
                     let node = Arc::clone(self);
                     tokio::task::spawn_blocking(move || {
-                        if let Err(e) = node.sync_wallet() {
+                        if let Some(Err(e)) = node.sync_wallet_exclusive() {
                             tracing::warn!("Full wallet sync failed: {}", e);
                         }
-                        node.wallet_sync_running
-                            .store(false, std::sync::atomic::Ordering::Release);
                     });
                 }
                 last_wallet_sync = tokio::time::Instant::now();
@@ -2355,10 +2435,16 @@ impl Node {
                     // Try event store first (free, in-memory), then fall back to relay fetch
                     // (one per cycle, 30s cooldown per ledger) for post-restart recovery.
                     {
-                        let stale_ids: Vec<String> = {
+                        let mut stale_ids: Vec<String> = {
                             let mut stale = self.stale_joined_ledgers.lock().unwrap();
                             stale.drain().collect()
                         };
+                        // Healthy ledgers first: one relay fetch a cycle, and a ledger whose
+                        // fetch keeps failing must not be the one that takes it.
+                        {
+                            let failures = relay_fetch_failures().lock().unwrap();
+                            stale_ids.sort_by_key(|id| failures.get(id).copied().unwrap_or(0));
+                        }
 
                         let mut relay_fetched_this_cycle = false;
                         let relay_cooldown = Self::RELAY_FETCH_COOLDOWN;
@@ -2386,9 +2472,16 @@ impl Node {
                             // — one per cycle to avoid blocking the run loop.
                             if !relay_fetched_this_cycle {
                                 let should_fetch = {
+                                    let failed = relay_fetch_failures()
+                                        .lock()
+                                        .unwrap()
+                                        .get(stale_id)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let cooldown = relay_fetch_backoff(relay_cooldown, failed);
                                     let times = self.last_relay_fetch_times.lock().unwrap();
                                     match times.get(stale_id) {
-                                        Some(last) => last.elapsed() >= relay_cooldown,
+                                        Some(last) => last.elapsed() >= cooldown,
                                         None => true,
                                     }
                                 };
@@ -2438,6 +2531,7 @@ impl Node {
                                         .await
                                         {
                                             Err(_) => {
+                                                note_relay_fetch_failure(&stale_id);
                                                 tracing::error!(
                                                     "reimport_joined_ledger timed out for {}...",
                                                     &stale_id[..16.min(stale_id.len())]
@@ -2449,6 +2543,10 @@ impl Node {
                                                     .insert(stale_id.clone());
                                             }
                                             Ok(Ok(())) => {
+                                                relay_fetch_failures()
+                                                    .lock()
+                                                    .unwrap()
+                                                    .remove(&stale_id);
                                                 let new_seq = {
                                                     let ledgers =
                                                         node.handler.ledgers.lock().unwrap();
@@ -2526,9 +2624,13 @@ impl Node {
                                                     metrics::record_gap_fill("chain_break");
                                                     return; // Don't re-queue
                                                 }
+                                                let failed = note_relay_fetch_failure(&stale_id);
                                                 tracing::warn!(
-                                                "Background gap-fill: relay fetch failed for {}...: {}",
-                                                &stale_id[..16.min(stale_id.len())], e,
+                                                "Background gap-fill: relay fetch failed for {}... (failure {}, next try in {:?}): {}",
+                                                &stale_id[..16.min(stale_id.len())],
+                                                failed,
+                                                relay_fetch_backoff(Self::RELAY_FETCH_COOLDOWN, failed),
+                                                e,
                                             );
                                                 metrics::record_gap_fill("relay_failed");
                                                 // Only resync every 5 minutes
@@ -2626,116 +2728,27 @@ impl Node {
             }
 
             // Poll for recent requests — safety net for missed subscription events.
-            // Uses per-ledger parallel dispatch (same as drain_requests).
-            if last_poll.elapsed() >= poll_interval {
-                let poll_start = std::time::Instant::now();
-                let mut poll_processed = 0usize;
-                if let Ok(requests) = self.nostr.fetch_recent_requests(7).await {
-                    let mut poll_by_ledger: std::collections::HashMap<
-                        String,
-                        Vec<crate::nostr::LedgerRequest>,
-                    > = std::collections::HashMap::new();
-                    for request in requests {
-                        let already_processed = {
-                            let processed = self.processed_requests.lock().unwrap();
-                            if processed.contains(&request.event_id) {
-                                true
-                            } else {
-                                self.processed_requests_prev
-                                    .lock()
-                                    .unwrap()
-                                    .contains(&request.event_id)
-                            }
-                        };
-                        if !already_processed {
-                            tracing::debug!(
-                                "Request via polling: action={}, event={}...",
-                                request.action,
-                                &request.event_id[..16.min(request.event_id.len())]
-                            );
-                            self.processed_requests
-                                .lock()
-                                .unwrap()
-                                .insert(request.event_id.clone());
-                            poll_by_ledger
-                                .entry(request.ledger_id.clone())
-                                .or_default()
-                                .push(request);
-                            poll_processed += 1;
-                        }
-                    }
-                    if !poll_by_ledger.is_empty() {
-                        // Dispatch poll requests to workers (non-blocking)
-                        for (_lid, reqs) in poll_by_ledger {
-                            for req in reqs {
-                                if req.action == "cosign_update"
-                                    || req.action == "cosign_offer"
-                                    || req.action == "cosign_invoice"
-                                {
-                                    // Dispatch to cosign worker
-                                    let lid = req.ledger_id.clone();
-                                    let mut workers = self.cosign_workers.lock().unwrap();
-                                    let tx = workers.entry(lid.clone()).or_insert_with(|| {
-                                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
-                                            crate::nostr::LedgerRequest,
-                                        >(
-                                        );
-                                        let node = Arc::clone(self);
-                                        let lid_for_task = lid.clone();
-                                        tokio::spawn(async move {
-                                            while let Some(r) = rx.recv().await {
-                                                let _ = tokio::time::timeout(
-                                                    std::time::Duration::from_secs(3),
-                                                    node.handle_ledger_request(r),
-                                                )
-                                                .await;
-                                            }
-                                            tracing::info!(
-                                                "Cosign worker (poll) exiting for {}...",
-                                                &lid_for_task[..16.min(lid_for_task.len())]
-                                            );
-                                        });
-                                        tx
-                                    });
-                                    let _ = tx.send(req);
-                                } else {
-                                    // Dispatch to ledger worker
-                                    let lid = req.ledger_id.clone();
-                                    let mut workers = self.ledger_workers.lock().unwrap();
-                                    let tx = workers.entry(lid.clone()).or_insert_with(|| {
-                                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
-                                            crate::nostr::LedgerRequest,
-                                        >(
-                                        );
-                                        let node = Arc::clone(self);
-                                        let lid_for_task = lid.clone();
-                                        tokio::spawn(async move {
-                                            while let Some(r) = rx.recv().await {
-                                                let _ = tokio::time::timeout(
-                                                    std::time::Duration::from_secs(5),
-                                                    node.handle_ledger_request(r),
-                                                )
-                                                .await;
-                                            }
-                                            tracing::info!(
-                                                "Per-ledger worker (poll) exiting for {}...",
-                                                &lid_for_task[..16.min(lid_for_task.len())]
-                                            );
-                                        });
-                                        tx
-                                    });
-                                    let _ = tx.send(req);
-                                }
-                            }
-                        }
-                    }
-                }
-                if poll_processed > 0 {
-                    had_requests_last_iteration = true;
-                }
-                self.flush_dirty_ledgers();
-                metrics::record_run_loop_phase("polling", poll_start.elapsed());
+            // OFF the run loop: the fetch is a relay round trip (up to its 5 s timeout), and
+            // inline it stalled every request and cosign reply behind it (ref6, regtest
+            // 2026-12-11: a 5 s stall every ~35 s, 143 of them in two hours, and the cosign
+            // requests that arrived meanwhile dropped as stale). One poll in flight at a time.
+            if last_poll.elapsed() >= poll_interval
+                && !poll_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
                 last_poll = tokio::time::Instant::now();
+                let node = Arc::clone(self);
+                let inflight = Arc::clone(&poll_inflight);
+                tokio::spawn(async move {
+                    let poll_start = std::time::Instant::now();
+                    match node.nostr.fetch_recent_requests(7).await {
+                        Ok(requests) => {
+                            node.dispatch_polled_requests(requests);
+                        }
+                        Err(e) => tracing::debug!("request poll failed: {}", e),
+                    }
+                    metrics::record_run_loop_phase("polling_bg", poll_start.elapsed());
+                    inflight.store(false, std::sync::atomic::Ordering::Release);
+                });
             }
 
             // Process subscription notifications — adaptive timeout:
@@ -2845,7 +2858,9 @@ impl Node {
                             tokio::spawn(async move {
                                 while let Some(req) = rx.recv().await {
                                     let _ = tokio::time::timeout(
-                                        std::time::Duration::from_secs(3),
+                                        std::time::Duration::from_secs(
+                                            Self::COSIGN_WORKER_BUDGET_SECS,
+                                        ),
                                         node.handle_ledger_request(req),
                                     )
                                     .await;
@@ -3079,6 +3094,164 @@ impl Node {
                 tracing::warn!("[SLOW_LOOP] Run loop iteration took {:?}", loop_elapsed);
             }
         }
+    }
+}
+
+/// Consecutive failed background relay fetches per ledger, reset by a success.
+fn relay_fetch_failures() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Count one more failed fetch of `ledger_id`; returns the new count.
+fn note_relay_fetch_failure(ledger_id: &str) -> u32 {
+    let mut m = relay_fetch_failures().lock().unwrap();
+    let n = m.entry(ledger_id.to_string()).or_insert(0);
+    *n = n.saturating_add(1);
+    *n
+}
+
+/// Longest a failing ledger waits between background relay fetches.
+pub(crate) const RELAY_FETCH_MAX_BACKOFF: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
+
+/// How long a ledger whose last `failures` background fetches failed waits before the next:
+/// `base` doubled per failure, at most [`RELAY_FETCH_MAX_BACKOFF`]. A ledger whose import fails
+/// the same way every time (three on ref6, regtest 2026-12-11, ~200 failed reimports an hour
+/// each) then costs a fetch every half hour, not every 30 s, and the cycle's one relay fetch goes
+/// to ledgers that can make progress: ref6 applied seq 6 of b3fe1c56 only at 03:35.
+pub(crate) fn relay_fetch_backoff(base: std::time::Duration, failures: u32) -> std::time::Duration {
+    base.checked_mul(1u32 << failures.min(16))
+        .unwrap_or(RELAY_FETCH_MAX_BACKOFF)
+        .min(RELAY_FETCH_MAX_BACKOFF)
+}
+
+/// Puts a ledger's previous in-memory view back when a reimport that dropped it does not
+/// install a replacement (any return before a successful import). Disarmed by taking `prior`.
+struct RestorePriorLedger<'a> {
+    ledgers: &'a std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<std::sync::RwLock<Ledger>>>,
+    >,
+    ledger_id: &'a str,
+    prior: Option<std::sync::Arc<std::sync::RwLock<Ledger>>>,
+}
+
+impl Drop for RestorePriorLedger<'_> {
+    fn drop(&mut self) {
+        if let Some(prior) = self.prior.take() {
+            let mut ledgers = self.ledgers.lock().unwrap();
+            if !ledgers.contains_key(self.ledger_id) {
+                tracing::warn!(
+                    "reimport of {}... failed; keeping the local view at seq {}",
+                    &self.ledger_id[..16.min(self.ledger_id.len())],
+                    prior.read().unwrap().next_sequence(),
+                );
+                ledgers.insert(self.ledger_id.to_string(), prior);
+            }
+        }
+    }
+}
+
+/// The chain from genesis a full reimport adopts, over `updates` less the ones whose chain hash
+/// is in `banned`: at each fork the branch carrying a `DisputeAcquire` anywhere on it, else the
+/// deeper branch.
+pub(crate) fn best_chain_from_genesis(
+    updates: &[deposits_core::SignedLedgerUpdate],
+    banned: &std::collections::HashSet<[u8; 32]>,
+) -> Vec<deposits_core::SignedLedgerUpdate> {
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvDecode;
+    let updates: Vec<&deposits_core::SignedLedgerUpdate> = updates
+        .iter()
+        .filter(|u| !banned.contains(&u.chain_hash()))
+        .collect();
+    let by_prev: std::collections::HashMap<[u8; 32], Vec<&deposits_core::SignedLedgerUpdate>> = {
+        let mut map = std::collections::HashMap::new();
+        for u in updates.iter().copied() {
+            map.entry(u.previous_hash).or_insert_with(Vec::new).push(u);
+        }
+        map
+    };
+
+    // Walk links parent→child on the parent's `chain_hash()`
+    // (= SHA256(content_hash || operator_signature)) — the value
+    // held in each `previous_hash` and keyed in `by_prev`. See the
+    // matching walk in `auto_import_joined_ledgers` for why stepping
+    // via `content_hash` stopped at seq 0 under the unified
+    // dispute-recovery chaining convention.
+    let best_chain = {
+        let mut chain: Vec<&deposits_core::SignedLedgerUpdate> = Vec::new();
+        let mut cursor = [0u8; 32];
+        while let Some(children) = by_prev.get(&cursor) {
+            let next = if children.len() == 1 {
+                children[0]
+            } else {
+                let mut best_child: Option<&deposits_core::SignedLedgerUpdate> = None;
+                let mut best_has_acquire = false;
+                let mut best_depth = 0usize;
+                for &child in children {
+                    // Walk this branch to its end via chain_hash(),
+                    // recording BOTH its depth AND whether a
+                    // DisputeAcquire appears ANYWHERE on it — not just
+                    // as the immediate child. The DisputeAcquire sits
+                    // several ops past the fork point (after the
+                    // rotation QuorumAddMembers + DisputeArmed), so an
+                    // immediate-child-only check never sees it and the
+                    // resolved branch loses the tiebreak to the stale
+                    // disputed branch.
+                    let branch_is_acquire = |u: &deposits_core::SignedLedgerUpdate| {
+                        LedgerOperation::tlv_decode(&u.message)
+                            .map(|op| matches!(op, LedgerOperation::DisputeAcquire { .. }))
+                            .unwrap_or(false)
+                    };
+                    let mut has_acquire = branch_is_acquire(child);
+                    let mut depth = 1usize;
+                    let mut h = child.chain_hash();
+                    while let Some(next_children) = by_prev.get(&h) {
+                        if let Some(first) = next_children.first() {
+                            if branch_is_acquire(first) {
+                                has_acquire = true;
+                            }
+                            h = first.chain_hash();
+                            depth += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let is_better = best_child.is_none()
+                        || (has_acquire && !best_has_acquire)
+                        || (has_acquire == best_has_acquire && depth > best_depth);
+                    if is_better {
+                        best_child = Some(child);
+                        best_has_acquire = has_acquire;
+                        best_depth = depth;
+                    }
+                }
+                match best_child {
+                    Some(c) => c,
+                    None => break,
+                }
+            };
+            cursor = next.chain_hash();
+            chain.push(next);
+        }
+        chain
+    };
+    best_chain.iter().map(|u| (*u).clone()).collect()
+}
+
+/// The update to exclude from a reimport's chain, given how its validation went: the one at the
+/// sequence whose state transition failed. `None` when it validated or failed otherwise.
+pub(crate) fn invalid_update_to_exclude(
+    chain: &[deposits_core::SignedLedgerUpdate],
+    outcome: Option<deposits_core::validation::ValidationError>,
+) -> Option<&deposits_core::SignedLedgerUpdate> {
+    match outcome? {
+        deposits_core::validation::ValidationError::StateTransitionFailed { sequence, .. } => {
+            chain.iter().find(|u| u.sequence_number == sequence)
+        }
+        _ => None,
     }
 }
 
@@ -3504,5 +3677,121 @@ mod joined_cache_tests {
             let (got, _) = call(&mut c, total, &o);
             assert!(cached.iter().all(|id| got.contains(id)));
         }
+    }
+}
+
+#[cfg(test)]
+mod reimport_branch_tests {
+    use super::{best_chain_from_genesis, invalid_update_to_exclude};
+    use deposits_core::validation::ValidationError;
+    use deposits_core::SignedLedgerUpdate;
+    use std::collections::HashSet;
+
+    fn child(parent: Option<&SignedLedgerUpdate>, tag: u8) -> SignedLedgerUpdate {
+        let key = bitcoin::secp256k1::PublicKey::from_secret_key(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &bitcoin::secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap(),
+        );
+        SignedLedgerUpdate {
+            message: Vec::new(),
+            message_type: 0x8001,
+            operator_id: key,
+            ledger_id: [0u8; 32],
+            sequence_number: parent.map_or(0, |p| p.sequence_number + 1),
+            previous_hash: parent.map_or([0u8; 32], |p| p.chain_hash()),
+            content_hash: [tag; 32],
+            block_height: 0,
+            block_hash: [0u8; 32],
+            operator_signature: [tag; 64],
+            cosignatures: Vec::new(),
+        }
+    }
+
+    fn seqs_and_tags(chain: &[SignedLedgerUpdate]) -> Vec<(u64, u8)> {
+        chain
+            .iter()
+            .map(|u| (u.sequence_number, u.content_hash[0]))
+            .collect()
+    }
+
+    /// 28e7ac27 / 50b631f0 (regtest): past the acquire the chain forks into a one-update branch
+    /// (a QuorumBegin) and a deeper one whose first update fails ("Deposit already exists").
+    /// The walk takes the deeper branch; with that update excluded it takes the other.
+    #[test]
+    fn excluding_the_failing_update_takes_the_valid_sibling() {
+        let g = child(None, 1);
+        let acquire = child(Some(&g), 2);
+        let qb = child(Some(&acquire), 3);
+        let reopen1 = child(Some(&acquire), 4);
+        let reopen2 = child(Some(&reopen1), 5);
+        let all = vec![
+            g.clone(),
+            acquire.clone(),
+            qb.clone(),
+            reopen1.clone(),
+            reopen2,
+        ];
+
+        let first = best_chain_from_genesis(&all, &HashSet::new());
+        assert_eq!(seqs_and_tags(&first), vec![(0, 1), (1, 2), (2, 4), (3, 5)]);
+
+        let failed = ValidationError::StateTransitionFailed {
+            sequence: 2,
+            reason: "Deposit already exists".into(),
+        };
+        let bad = invalid_update_to_exclude(&first, Some(failed)).expect("seq 2 is excluded");
+        assert_eq!(bad.chain_hash(), reopen1.chain_hash());
+
+        let banned: HashSet<[u8; 32]> = [bad.chain_hash()].into_iter().collect();
+        let second = best_chain_from_genesis(&all, &banned);
+        assert_eq!(seqs_and_tags(&second), vec![(0, 1), (1, 2), (2, 3)]);
+    }
+
+    /// 2fea4c6b: no sibling, the invalid run follows the valid QuorumBegin. Excluding its first
+    /// update leaves the valid prefix.
+    #[test]
+    fn excluding_an_invalid_tail_leaves_the_valid_prefix() {
+        let g = child(None, 1);
+        let qb = child(Some(&g), 2);
+        let reopen = child(Some(&qb), 3);
+        let all = vec![g, qb, reopen.clone()];
+        let banned: HashSet<[u8; 32]> = [reopen.chain_hash()].into_iter().collect();
+        assert_eq!(
+            seqs_and_tags(&best_chain_from_genesis(&all, &banned)),
+            vec![(0, 1), (1, 2)]
+        );
+    }
+
+    #[test]
+    fn only_a_state_transition_failure_names_an_update() {
+        let g = child(None, 1);
+        let chain = vec![g];
+        assert!(invalid_update_to_exclude(&chain, None).is_none());
+        assert!(invalid_update_to_exclude(&chain, Some(ValidationError::EmptyLedger)).is_none());
+        let past_end = ValidationError::StateTransitionFailed {
+            sequence: 9,
+            reason: String::new(),
+        };
+        assert!(invalid_update_to_exclude(&chain, Some(past_end)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod relay_backoff_tests {
+    use super::{relay_fetch_backoff, RELAY_FETCH_MAX_BACKOFF};
+    use std::time::Duration;
+
+    #[test]
+    fn a_failing_fetch_backs_off_to_a_bound() {
+        let base = Duration::from_secs(30);
+        assert_eq!(
+            relay_fetch_backoff(base, 0),
+            base,
+            "a healthy ledger keeps the cooldown"
+        );
+        assert_eq!(relay_fetch_backoff(base, 1), Duration::from_secs(60));
+        assert_eq!(relay_fetch_backoff(base, 3), Duration::from_secs(240));
+        assert_eq!(relay_fetch_backoff(base, 6), RELAY_FETCH_MAX_BACKOFF);
+        assert_eq!(relay_fetch_backoff(base, u32::MAX), RELAY_FETCH_MAX_BACKOFF);
     }
 }

@@ -140,10 +140,8 @@ impl Node {
         }
 
         // Record request age (now - created_at) for all incoming requests.
-        // Cosign requests older than 2 seconds are definitely past all retry
-        // windows (3 × 500ms timeout + 200ms sleep = 1.9s max) and can be
-        // discarded immediately. The 2s threshold accounts for second-precision
-        // timestamps and network latency.
+        // A cosign request is dropped only once it is older than the time its requester waits
+        // for an answer (see `cosign_request_expired`).
         let request_age_secs = {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -153,7 +151,7 @@ impl Node {
         };
         metrics::record_request_age(&request.action, request_age_secs);
 
-        if is_cosign_request && request_age_secs >= 2.0 {
+        if is_cosign_request && cosign_request_expired(request_age_secs) {
             metrics::record_cosign_stale_discarded();
             tracing::info!(
                 "DROP stale_cosign: action={}, ledger={}..., age={:.0}s",
@@ -333,7 +331,7 @@ impl Node {
                 }
 
                 let result = self.process_cosign_request(&request).await;
-                if !result.0 {
+                if !result.0 && !cosign_refusal_is_sent(result.2.as_deref()) {
                     tracing::info!(
                         "DROP cosign_failed: action=cosign_update, ledger={}..., error={}",
                         &request.ledger_id[..16.min(request.ledger_id.len())],
@@ -3782,5 +3780,74 @@ mod recent_verified_tests {
             RecentVerified::key(&a),
             RecentVerified::key(&mk(5, &"b".repeat(64)))
         );
+    }
+}
+
+/// Whether a refused `cosign_update` is answered rather than dropped: the "not caught up"
+/// refusal is (DEP-04 §Response Format: `success: false` with an `error`; DEP-03 lets a refusing
+/// cosigner emit a diagnostic). cl's member answers every refusal; a requester that hears a
+/// member is behind stops waiting on it (cl's round settles once every signer has answered)
+/// instead of waiting out `cosign_response_seconds`.
+pub(crate) fn cosign_refusal_is_sent(error: Option<&str>) -> bool {
+    error.is_some_and(|e| e.starts_with(super::request_handlers::cosign::COSIGN_STALE_PREFIX))
+}
+
+/// Whether a cosign request `age_secs` old (now minus its `created_at`, so relay transit and
+/// every queue it sat in on the way, whole seconds) is past answering.
+///
+/// The bound is DEP-05's `cosign_response_seconds` (30): the least time an operator waits for a
+/// round's answers, and the time a member SHOULD answer within. An answer inside it is counted
+/// (cl keeps late cosignatures for the round's retry; our own collector waits the same 30 s).
+/// The old bound, 2 s, was sized to a requester that retried every 500 ms; against a 30 s
+/// requester it threw away answerable requests whenever the run loop or the relay ran a few
+/// seconds behind: ref6 dropped cosign requests at age 4 s behind each 5 s request-poll stall
+/// (regtest, 2026-12-11), and the cl operator waited out its 30 s for an answer that never came.
+pub(crate) fn cosign_request_expired(age_secs: f64) -> bool {
+    age_secs >= super::cosign_rounds::COSIGN_RESPONSE_SECONDS as f64
+}
+
+#[cfg(test)]
+mod cosign_freshness_tests {
+    use super::{cosign_refusal_is_sent, cosign_request_expired};
+    use crate::node::request_handlers::cosign::cosign_relay_catchup_gap;
+
+    #[test]
+    fn a_member_behind_says_so_and_other_refusals_stay_silent() {
+        assert!(cosign_refusal_is_sent(Some("Stale: have seq 6, need 7")));
+        assert!(!cosign_refusal_is_sent(Some("Ledger 1234... deposed: x")));
+        assert!(!cosign_refusal_is_sent(None));
+    }
+
+    #[test]
+    fn a_small_gap_is_closed_from_the_relay_and_a_resync_is_not() {
+        assert!(
+            !cosign_relay_catchup_gap(7, 7),
+            "caught up: nothing to fetch"
+        );
+        assert!(
+            cosign_relay_catchup_gap(6, 7),
+            "have N, need N+1 (ref6's 10k refusals)"
+        );
+        assert!(cosign_relay_catchup_gap(3, 7));
+        assert!(
+            !cosign_relay_catchup_gap(2, 7),
+            "further behind: the background resync's job"
+        );
+        assert!(!cosign_relay_catchup_gap(8, 7));
+    }
+
+    #[test]
+    fn a_request_behind_a_stall_is_still_answered() {
+        // ref6's drops: age 4 s and 11 s behind a stalled run loop.
+        assert!(!cosign_request_expired(0.0));
+        assert!(!cosign_request_expired(4.0));
+        assert!(!cosign_request_expired(11.0));
+        assert!(!cosign_request_expired(29.0));
+    }
+
+    #[test]
+    fn a_request_past_the_requesters_wait_is_dropped() {
+        assert!(cosign_request_expired(30.0));
+        assert!(cosign_request_expired(3600.0));
     }
 }

@@ -271,6 +271,36 @@ pub const KIND_PRICE_ORACLE: u16 = 39101;
 pub const TAG_LEDGER_ID: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::D);
 /// `l` — ledger ID on ephemeral request/response events.
 pub const TAG_LEDGER_REQ: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::L);
+/// Most values one filter's `#l` carries. A REQ is the union of its filters, and one filter
+/// matching any of K tag values is the same set as K filters each matching one, so a set of
+/// ledgers is asked for in filters of this many ids each rather than one filter per ledger.
+///
+/// One filter per ledger put 339 filters in a REQ on ref6 (regtest, 2026-12-11). beacon refuses a
+/// REQ of more than its `max-filters` (100 on the devnet, 20 by default; most relays cap it) with
+/// `CLOSED "invalid: too many filters"`, and nostr-relay-pool's `fetch_events` ignores CLOSED and
+/// waits out its whole timeout. Every 30 s request poll therefore cost 5 s of run loop and
+/// returned nothing. beacon allows 1000 values per tag (`*max-filter-values*`); 256 keeps a REQ
+/// under 20 KB per filter.
+pub const MAX_LEDGER_IDS_PER_FILTER: usize = 256;
+
+/// Filters for events of `kind` tagged `#l` with any of `ledger_ids`, since `since`: one filter
+/// per [`MAX_LEDGER_IDS_PER_FILTER`] ids. Empty when `ledger_ids` is.
+pub fn ledger_req_filters(
+    kind: Kind,
+    ledger_ids: &[String],
+    since: nostr_sdk::Timestamp,
+) -> Vec<Filter> {
+    ledger_ids
+        .chunks(MAX_LEDGER_IDS_PER_FILTER)
+        .map(|ids| {
+            Filter::new()
+                .kind(kind)
+                .custom_tag(TAG_LEDGER_REQ, ids.iter().map(|s| s.as_str()))
+                .since(since)
+        })
+        .collect()
+}
+
 /// `n` — sequence number within a ledger's hash chain.
 pub const TAG_SEQUENCE: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::N);
 /// `t` — operation type discriminant (numeric).
@@ -4812,15 +4842,7 @@ impl NostrTransport {
         let since = Timestamp::now() - since_secs;
         let ledger_ids = self.request_ledger_filter.read().unwrap().clone();
         let filters = if !ledger_ids.is_empty() {
-            ledger_ids
-                .iter()
-                .map(|lid| {
-                    Filter::new()
-                        .kind(Kind::Custom(KIND_LEDGER_REQUEST))
-                        .custom_tag(TAG_LEDGER_REQ, [lid.as_str()])
-                        .since(since)
-                })
-                .collect::<Vec<_>>()
+            ledger_req_filters(Kind::Custom(KIND_LEDGER_REQUEST), &ledger_ids, since)
         } else {
             vec![Filter::new()
                 .kind(Kind::Custom(KIND_LEDGER_REQUEST))
@@ -4866,16 +4888,8 @@ impl NostrTransport {
         let ledger_ids = self.response_ledger_filter.read().unwrap().clone();
 
         let filters = if !ledger_ids.is_empty() {
-            // Per-ledger response filters for relay-side filtering
-            ledger_ids
-                .iter()
-                .map(|lid| {
-                    Filter::new()
-                        .kind(Kind::Custom(KIND_LEDGER_RESPONSE))
-                        .custom_tag(TAG_LEDGER_REQ, [lid.as_str()])
-                        .since(since)
-                })
-                .collect::<Vec<_>>()
+            // Relay-side `#l` filtering, many ledgers per filter (see `ledger_req_filters`).
+            ledger_req_filters(Kind::Custom(KIND_LEDGER_RESPONSE), &ledger_ids, since)
         } else {
             // Global fallback (no filter configured)
             vec![Filter::new()
@@ -6303,5 +6317,53 @@ mod paged_fetch_tests {
             plan_paged_fetch(1, None, 1, 10_000, &mut stalls),
             PagedFetchStep::Stop
         );
+    }
+}
+
+#[cfg(test)]
+mod ledger_req_filter_tests {
+    use super::*;
+
+    fn ids(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{:064x}", i)).collect()
+    }
+
+    /// ref6's 339 ledgers (regtest, 2026-12-11) were 339 filters, past every relay's REQ cap.
+    /// Chunked, they are two filters, and together they still name every ledger exactly once.
+    #[test]
+    fn many_ledgers_fit_in_few_filters_and_lose_none() {
+        let since = nostr_sdk::Timestamp::from(1_000u64);
+        for n in [0usize, 1, 255, 256, 257, 339, 1000] {
+            let want = ids(n);
+            let filters = ledger_req_filters(Kind::Custom(KIND_LEDGER_REQUEST), &want, since);
+            assert_eq!(
+                filters.len(),
+                n.div_ceil(MAX_LEDGER_IDS_PER_FILTER),
+                "n={}",
+                n
+            );
+            assert!(
+                filters.len() <= 20,
+                "n={} would be CLOSED by beacon's default cap",
+                n
+            );
+            let mut got: Vec<String> = Vec::new();
+            for f in &filters {
+                let tags = f
+                    .generic_tags
+                    .get(&TAG_LEDGER_REQ)
+                    .expect("#l on every filter");
+                assert!(tags.len() <= MAX_LEDGER_IDS_PER_FILTER);
+                got.extend(tags.iter().cloned());
+                assert_eq!(f.since, Some(since));
+                assert!(f
+                    .kinds
+                    .as_ref()
+                    .unwrap()
+                    .contains(&Kind::Custom(KIND_LEDGER_REQUEST)));
+            }
+            got.sort();
+            assert_eq!(got, want, "n={}", n);
+        }
     }
 }

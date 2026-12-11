@@ -3,7 +3,113 @@
 
 use super::super::*;
 
+/// The error a cosign refusal carries when we are behind the requested sequence ("not caught
+/// up"). Unlike other refusals it is SENT (inbound.rs): the requester can do nothing about a
+/// policy refusal, but it should know a member is merely behind.
+pub(crate) const COSIGN_STALE_PREFIX: &str = "Stale:";
+
+/// Most updates a cosign request fetches from the relay to catch up before answering. A member
+/// further behind is resyncing, which the background gap-fill does; this is for a member one or
+/// two updates behind the operator (relays reorder, and an update's event can trail the cosign
+/// request for the next one).
+pub(crate) const COSIGN_RELAY_CATCHUP_MAX_GAP: u64 = 4;
+
+/// Milliseconds a cosign request spends fetching and applying those updates, inside the cosign
+/// worker's budget (`Node::COSIGN_WORKER_BUDGET_SECS`).
+const COSIGN_RELAY_CATCHUP_MS: u64 = 4000;
+
+/// Whether a member at `have` (its next sequence) fetches from the relay to answer a cosign
+/// request for `need`.
+pub(crate) fn cosign_relay_catchup_gap(have: u64, need: u64) -> bool {
+    need > have && need - have <= COSIGN_RELAY_CATCHUP_MAX_GAP
+}
+
 impl Node {
+    /// Fetch the updates `[next_sequence, need)` of `ledger_id` from the relay and hand them to
+    /// the ledger's actor (the same validated Inbound path a piggybacked `previous_updates`
+    /// takes), then wait for them to apply. True once the replica's next sequence reaches
+    /// `need`, within [`COSIGN_RELAY_CATCHUP_MS`].
+    pub(crate) async fn cosign_catch_up_from_relay(&self, ledger_id: &str, need: u64) -> bool {
+        let next_seq = || {
+            self.handler
+                .ledgers
+                .lock()
+                .unwrap()
+                .get(ledger_id)
+                .map(|arc| arc.read().unwrap().next_sequence())
+        };
+        let Some(have) = next_seq() else {
+            return false;
+        };
+        if have >= need {
+            return true;
+        }
+        if !cosign_relay_catchup_gap(have, need) {
+            return false;
+        }
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(COSIGN_RELAY_CATCHUP_MS);
+        let mut fetched_any = false;
+        for seq in have..need {
+            let updates = match tokio::time::timeout_at(
+                deadline,
+                self.nostr.fetch_ledger_updates_at_seq(ledger_id, seq),
+            )
+            .await
+            {
+                Ok(Ok(u)) => u,
+                _ => break,
+            };
+            if updates.is_empty() {
+                break;
+            }
+            for update in updates {
+                self.handler.insert_event(&update);
+                self.ensure_actor_for(ledger_id);
+                let delivered = self.ledger_actors.lock().unwrap().get(ledger_id).map(|h| {
+                    h.try_send(super::super::ledger_actor::LedgerEvent::Inbound(Box::new(
+                        update,
+                    )))
+                });
+                fetched_any |= delivered == Some(true);
+            }
+        }
+        if !fetched_any {
+            return false;
+        }
+        self.catch_up_ledger_from_event_store(ledger_id);
+        let wakeup = self
+            .ledger_actors
+            .lock()
+            .unwrap()
+            .get(ledger_id)
+            .map(|h| std::sync::Arc::clone(&h.apply_wakeup));
+        loop {
+            if next_seq().is_some_and(|n| n >= need) {
+                metrics::record_cosign_freshness_recovery("relay");
+                tracing::info!(
+                    "Cosign freshness: caught up {}... from {} to {} from the relay",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    have,
+                    need
+                );
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            match &wakeup {
+                Some(w) => {
+                    tokio::select! {
+                        _ = w.notified() => {}
+                        _ = tokio::time::sleep_until(deadline) => {}
+                    }
+                }
+                None => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+    }
+
     /// Process a co-sign request from an operator.
     ///
     /// When another operator wants to update their ledger where we are a quorum member,
@@ -116,6 +222,27 @@ impl Node {
             }
         }
 
+        // Behind the requested sequence by an update or two: fetch them from the relay now and
+        // answer, as cl's member does (`catch-up-to` before it judges the sequence). Left to the
+        // background gap-fill, the request was dropped with no reply and a cl operator waited
+        // out its whole 30 s round (regtest 2026-12-11: ref6 logged "Cosign stale: have N, need
+        // N+1" 10k times). The event store is tried first; it costs nothing.
+        let behind = |node: &Self| {
+            node.handler
+                .ledgers
+                .lock()
+                .unwrap()
+                .get(&request.ledger_id)
+                .is_some_and(|arc| arc.read().unwrap().next_sequence() < sequence_number)
+        };
+        if behind(self) {
+            self.catch_up_ledger_from_event_store(&request.ledger_id);
+            if behind(self) {
+                self.cosign_catch_up_from_relay(&request.ledger_id, sequence_number)
+                    .await;
+            }
+        }
+
         // Freshness check with event-store recovery.
         //
         // If our ledger history is behind the requested sequence, try to catch up
@@ -172,11 +299,11 @@ impl Node {
                     };
 
                     if still_stale {
-                        // Still behind after event store catch-up + pre-cosign channel drain.
-                        // Queue for background relay fetch; clear the per-ledger cooldown so
-                        // the next reload-loop iteration (2-3s) fires immediately instead of
-                        // waiting up to 30s. The operator will retry (3 attempts × 500ms),
-                        // giving the background fetch time to catch up.
+                        // Still behind after event store + relay catch-up. Queue for background
+                        // relay fetch; clear the per-ledger cooldown so the next reload-loop
+                        // iteration fires immediately, and tell the requester why (below: the
+                        // refusal is sent, DEP-04 §Response Format), so it does not wait for an
+                        // answer that is not coming.
                         metrics::record_cosign_freshness_recovery("stale");
                         metrics::record_pre_cosign_drain(0, false);
                         self.stale_joined_ledgers
@@ -205,8 +332,8 @@ impl Node {
                             false,
                             None,
                             Some(format!(
-                                "Stale: have seq {}, need {}",
-                                current_len, sequence_number
+                                "{} have seq {}, need {}",
+                                COSIGN_STALE_PREFIX, current_len, sequence_number
                             )),
                         );
                     }
