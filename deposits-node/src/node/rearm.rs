@@ -794,6 +794,48 @@ fn next_rearm_pass() -> &'static std::sync::Mutex<HashMap<String, std::time::Ins
         std::sync::OnceLock::new();
     P.get_or_init(Default::default)
 }
+/// When this process first saw each of our forks (the order in which never-passed disputes
+/// are taken: the newest first).
+fn rearm_first_seen() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+/// The dispute a re-arm pass visits next, of `ids` (our forks now), or None once none is due,
+/// which ends the pass (every visit schedules its next pass at least 30 s on).
+///
+/// A dispute already passed over (one with a scheduled `next` pass) is taken before one never
+/// passed over, earliest due first: those are the live rounds, re-checked every 30-60 s, and an
+/// arm window is ~72 blocks.  Of the never-passed, the most recently FIRST SEEN goes first: after
+/// a restart every fork is never-passed, and the old ones are the slow ones (a spend beyond the
+/// backend's scan window is a 4320-block walk); a dispute that begins during that backlog is
+/// the one with a window to make.  Ties by id, so the choice is deterministic.
+pub(crate) fn next_rearm_target(
+    ids: &[String],
+    next: &HashMap<String, std::time::Instant>,
+    first_seen: &HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<String> {
+    let due = ids
+        .iter()
+        .filter(|id| rearm_pass_due(next.get(*id).copied(), now));
+    let passed = due
+        .clone()
+        .filter_map(|id| next.get(id).map(|t| (*t, id)))
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    if let Some((_, id)) = passed {
+        return Some(id.clone());
+    }
+    due.filter(|id| !next.contains_key(*id))
+        .max_by(|a, b| {
+            let sa = first_seen.get(*a).copied().unwrap_or(now);
+            let sb = first_seen.get(*b).copied().unwrap_or(now);
+            sa.cmp(&sb).then_with(|| b.cmp(a))
+        })
+        .cloned()
+}
+
 /// (ledger, round, what): reveals published and yields made, once each.
 fn rearm_done() -> &'static std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>
 {
@@ -953,29 +995,42 @@ impl Node {
         if std::env::var("DEPOSITS_REARM_DRIVE").ok().as_deref() != Some("1") {
             return;
         }
-        // Only our forks under strict-lottery-v8 (read locally: the pass itself fetches the
-        // ledger's whole chain from the relay).
-        let ids: Vec<String> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .iter()
-                .filter(|(k, arc)| {
-                    let l = arc.read().unwrap();
-                    is_our_fork(k, &l.state.parent_pubkey, &self.node_id)
-                        && deposits_core::types::ruleset_strict_lottery(
-                            &l.state.active_ruleset_name,
-                        )
-                })
-                .map(|(k, _)| k[..64].to_string())
-                .collect()
-        };
-        for id in ids {
-            {
-                let next = next_rearm_pass().lock().unwrap();
-                if !rearm_pass_due(next.get(&id).copied(), std::time::Instant::now()) {
-                    continue;
+        // One dispute at a time, re-chosen after each: the forks are re-read before every choice
+        // (a dispute that starts during a pass is seen at once, not at the next pass) and the
+        // choice is NEXT-REARM-TARGET's.  A pass used to walk a list snapshotted at its start, in
+        // ledger order, and a pass over a restarted node's old disputes walks up to 4320 blocks
+        // for each spend it cannot find: regtest rearm-rust 1211-093634, ref7's first pass after
+        // its restart ran 09:45 -> past 10:43, the dispute it was there to drive (268aacd8) began
+        // at 09:55, and its round-2 arm window (10:00 -> 10:12) closed before any pass saw it.
+        loop {
+            // Only our forks under strict-lottery-v8 (read locally: the pass itself fetches the
+            // ledger's whole chain from the relay).
+            let ids: Vec<String> = {
+                let ledgers = self.handler.ledgers.lock().unwrap();
+                ledgers
+                    .iter()
+                    .filter(|(k, arc)| {
+                        let l = arc.read().unwrap();
+                        is_our_fork(k, &l.state.parent_pubkey, &self.node_id)
+                            && deposits_core::types::ruleset_strict_lottery(
+                                &l.state.active_ruleset_name,
+                            )
+                    })
+                    .map(|(k, _)| k[..64].to_string())
+                    .collect()
+            };
+            let now = std::time::Instant::now();
+            let id = {
+                let mut seen = rearm_first_seen().lock().unwrap();
+                for id in &ids {
+                    seen.entry(id.clone()).or_insert(now);
                 }
-            }
+                let next = next_rearm_pass().lock().unwrap();
+                match next_rearm_target(&ids, &next, &seen, now) {
+                    Some(id) => id,
+                    None => break,
+                }
+            };
             // Back off by outcome: 30 s while a round moves, 60 s while nothing is due, 1 h
             // once the dispute has no unclaimed lottery output (claimed, or none yet).
             let wait = match self.drive_rearm(&id).await {
@@ -1007,6 +1062,7 @@ impl Node {
                 id.clone(),
                 std::time::Instant::now() + std::time::Duration::from_secs(wait),
             );
+            self.publish_queued_manifests().await;
         }
     }
 
@@ -1595,12 +1651,13 @@ mod backoff_tests {
     //! pass after the confiscation confirms is due within 60 s and arms (regtest rearm-rust
     //! 1120-160245).
     use super::{
-        rearm_arm_decision, rearm_pass_due, rearm_pass_wait, round1_confiscation, RearmPass,
-        Round1, RoundState,
+        next_rearm_target, rearm_arm_decision, rearm_pass_due, rearm_pass_wait,
+        round1_confiscation, RearmPass, Round1, RoundState,
     };
     use crate::chain_backend::{ChainBackend, UnspentOutput};
     use crate::Error;
     use bitcoin::{OutPoint, Script, Transaction, Txid};
+    use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -1714,6 +1771,52 @@ mod backoff_tests {
         // ... and not while its window is closed, or once armed.
         assert!(matches!(rearm_arm_decision(false, false, 0), Some(RearmPass::Idle(_))));
         assert!(matches!(rearm_arm_decision(true, true, 1), Some(RearmPass::Progress)));
+    }
+
+    /// regtest rearm-rust 1211-093634: a dispute that begins while a pass is walking a restarted
+    /// node's old disputes is the next one visited, and a live round (one already passed over and
+    /// due again) is never queued behind the never-passed backlog.
+    #[test]
+    fn a_dispute_that_begins_mid_pass_is_visited_next() {
+        let t0 = Instant::now();
+        let id = |c: char| c.to_string().repeat(64);
+        let (old_a, old_b, old_c, fresh) = (id('1'), id('2'), id('3'), id('9'));
+        let mut next: HashMap<String, Instant> = HashMap::new();
+        let mut seen: HashMap<String, Instant> = HashMap::new();
+        for o in [&old_a, &old_b, &old_c] {
+            seen.insert(o.clone(), t0);
+        }
+        let mut ids = vec![old_c.clone(), old_a.clone(), old_b.clone()];
+
+        // The restart's backlog: never passed over, all first seen together -> by id.
+        assert_eq!(next_rearm_target(&ids, &next, &seen, t0), Some(old_a.clone()));
+        next.insert(old_a.clone(), t0 + Duration::from_secs(3600)); // ended: an hour
+
+        // While old_a's walk ran, a dispute began: it goes before old_b and old_c.
+        let t1 = t0 + Duration::from_secs(600);
+        ids.push(fresh.clone());
+        seen.insert(fresh.clone(), t1);
+        assert_eq!(next_rearm_target(&ids, &next, &seen, t1), Some(fresh.clone()));
+        next.insert(fresh.clone(), t1 + Duration::from_secs(60)); // idle: window not open
+
+        // Then the backlog, until the fresh dispute is due again: it goes first, every time.
+        let t2 = t1 + Duration::from_secs(10);
+        assert_eq!(next_rearm_target(&ids, &next, &seen, t2), Some(old_b.clone()));
+        next.insert(old_b.clone(), t2 + Duration::from_secs(3600));
+        let t3 = t1 + Duration::from_secs(300); // old_b's walk took minutes
+        assert_eq!(next_rearm_target(&ids, &next, &seen, t3), Some(fresh.clone()));
+        next.insert(fresh.clone(), t3 + Duration::from_secs(30)); // armed: progress
+        assert_eq!(next_rearm_target(&ids, &next, &seen, t3), Some(old_c.clone()));
+        next.insert(old_c.clone(), t3 + Duration::from_secs(3600));
+
+        // Nothing due: the pass ends.
+        assert_eq!(next_rearm_target(&ids, &next, &seen, t3), None);
+        // A fork gone from the ledgers (pruned) is not chosen even when due.
+        let t4 = t3 + Duration::from_secs(7200);
+        ids.retain(|i| *i != old_a);
+        assert_ne!(next_rearm_target(&ids, &next, &seen, t4), Some(old_a.clone()));
+        // Two passed-over disputes due at once: the earlier-due first.
+        assert_eq!(next_rearm_target(&ids, &next, &seen, t4), Some(fresh));
     }
 
     #[test]
