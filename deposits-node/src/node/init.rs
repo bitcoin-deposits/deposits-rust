@@ -450,9 +450,6 @@ impl Node {
     ///
     /// Call this after appending an operation to sign the update before broadcasting.
     pub fn sign_last_update(&self, ledger_id: &str) -> Result<(), Error> {
-        use bitcoin::hashes::{sha256, Hash};
-        use deposits_signer_api::SignContext;
-
         // Get the ledger by ledger_id
         let ledger_arc = self
             .handler
@@ -464,6 +461,21 @@ impl Node {
             .ok_or_else(|| Error::Protocol(format!("Ledger not found: {}", ledger_id)))?;
 
         let mut ledger = ledger_arc.write().unwrap();
+        self.sign_last_update_held(&mut ledger, ledger_id)
+    }
+
+    /// [`Self::sign_last_update`] on a ledger whose write lock the caller
+    /// already holds: append and sign as one step. Appending, dropping the
+    /// lock and then signing let a concurrent appender on the same fork chain
+    /// its update on the unsigned one's `content_hash` and leave it unsigned
+    /// (`sign_last_update` signs only the last).
+    pub(crate) fn sign_last_update_held(
+        &self,
+        ledger: &mut Ledger,
+        ledger_id: &str,
+    ) -> Result<(), Error> {
+        use deposits_signer_api::SignContext;
+
         let ledger_id_bytes = ledger.ledger_id();
 
         if let Some(update) = ledger.history.last_mut() {

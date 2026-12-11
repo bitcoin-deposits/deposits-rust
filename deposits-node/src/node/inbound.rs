@@ -2461,6 +2461,19 @@ impl Node {
         last_valid_seq: u64,
         punitive: bool,
     ) -> Result<String, Error> {
+        // One creation at a time per ledger: the choice below and the insert
+        // at the end must be one step (`DepositsHandler::creating_fork`).
+        self.handler.creating_fork(ledger_id, || {
+            self.create_dispute_fork_serialized(ledger_id, last_valid_seq, punitive)
+        })
+    }
+
+    fn create_dispute_fork_serialized(
+        &self,
+        ledger_id: &str,
+        last_valid_seq: u64,
+        punitive: bool,
+    ) -> Result<String, Error> {
         use crate::handler::DepositsHandler;
 
         // Operator pubkey straight from the signer — no per-call seed

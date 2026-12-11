@@ -308,6 +308,10 @@ pub struct DepositsHandler {
     /// not interleave their rows, nor an append race a full rewrite.
     persist_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 
+    /// One dispute-fork creation at a time per base ledger (see
+    /// [`Self::creating_fork`]).
+    fork_create_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+
     /// Ledgers whose JSONL skips sequences, with the missing ones, found at
     /// load (see [`sequence_gaps`]). A replica replayed across a hole folds
     /// into wrong balances; `Node` repairs these from the relay at startup
@@ -568,6 +572,7 @@ impl DepositsHandler {
             enable_metrics_emitter,
             persisted_next_seq,
             persist_locks: Mutex::new(HashMap::new()),
+            fork_create_locks: Mutex::new(HashMap::new()),
             damaged_ledgers,
             flagged_non_conforming: Mutex::new(HashMap::new()),
             pending_rotation_txs: Mutex::new(HashMap::new()),
@@ -619,6 +624,36 @@ impl DepositsHandler {
     /// another key's, then Armed, then a punitive Disputed, then an expiry
     /// Disputed, then a resolved one, then a tombstoned one; ties by key. It
     /// used to be the first key in HashMap order.
+    /// Run `f`, which decides whether to reuse one of our forks of
+    /// `ledger_id` and otherwise builds and inserts a new one, with no other
+    /// fork creation for `ledger_id` in progress.
+    ///
+    /// A fork is found or made by check-then-insert, and building it in
+    /// between (replaying the chain, possibly from disk) is slow. Two callers
+    /// can reach it at once: the replica lane's non-conforming-update task
+    /// and the run loop's fraud-proof handler for the same fault, on
+    /// different worker threads. Unserialized, both saw no fork, both built
+    /// one, and the second insert replaced the first under the same key while
+    /// the first caller went on appending its DisputeEnter to the replaced
+    /// one (or, at different bases, the node entered two disputes). Under
+    /// this lock the second caller finds the first one's fork and reuses it,
+    /// as it would have had it come second. cl-deposits fixed the same race
+    /// in `enter-dispute` (e7f5a8c).
+    ///
+    /// `f` must not await (this is a blocking lock) nor take this lock again;
+    /// it may take `ledgers`, which no holder of `ledgers` waits on this for.
+    pub fn creating_fork<R>(&self, ledger_id: &str, f: impl FnOnce() -> R) -> R {
+        let lock = self
+            .fork_create_locks
+            .lock()
+            .unwrap()
+            .entry(ledger_id.to_string())
+            .or_default()
+            .clone();
+        let _creating = lock.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
     pub fn find_our_fork(&self, ledger_id: &str) -> Option<String> {
         use deposits_core::types::DisputeState;
         let ours = &hex::encode(self.our_node_id.serialize())[..16];
@@ -4080,6 +4115,78 @@ mod tests {
     fn create_mock_wallet(temp_dir: &TempDir) -> Arc<Wallet> {
         // Create a minimal wallet for testing
         Arc::new(Wallet::new_mock(temp_dir.path().to_path_buf()))
+    }
+
+    /// Two callers that both need a dispute fork of one ledger, at once (the
+    /// replica lane's non-conforming-update task and the run loop's
+    /// fraud-proof handler on one fault): the second must get the first's
+    /// fork, not build its own and replace it under the same key. The body is
+    /// `create_dispute_fork`'s shape: look for one of our forks, build (slow:
+    /// a replay, maybe from disk), insert.
+    #[test]
+    fn concurrent_fork_creation_builds_one_fork() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp_dir = TempDir::new().unwrap();
+        let wallet = create_mock_wallet(&temp_dir);
+        let (handler, _rx) = DepositsHandler::new(
+            test_local_signer(),
+            wallet,
+            temp_dir.path().to_path_buf(),
+            false,
+        );
+        let other_pk = {
+            let sk = SecretKey::from_slice(&[2u8; 32]).unwrap();
+            PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &sk)
+        };
+        let base = handler.get_or_create_ledger(other_pk, "tb1qtest".to_string());
+        let ledger_id = hex::encode(base.read().unwrap().ledger_id());
+        let fork_key = DepositsHandler::fork_tracking_key(&ledger_id, 9, &test_pubkey());
+
+        let built = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(2);
+        let enter = || {
+            start.wait();
+            handler.creating_fork(&ledger_id, || {
+                if let Some(existing) = handler.find_our_fork(&ledger_id) {
+                    return handler
+                        .ledgers
+                        .lock()
+                        .unwrap()
+                        .get(&existing)
+                        .cloned()
+                        .unwrap();
+                }
+                let fork = base.read().unwrap().clone();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                built.fetch_add(1, Ordering::SeqCst);
+                let arc = Arc::new(RwLock::new(fork));
+                handler
+                    .ledgers
+                    .lock()
+                    .unwrap()
+                    .insert(fork_key.clone(), arc.clone());
+                arc
+            })
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(enter);
+            let b = s.spawn(enter);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+
+        assert_eq!(built.load(Ordering::SeqCst), 1, "both callers built a fork");
+        assert!(Arc::ptr_eq(&a, &b), "the callers hold different forks");
+        let in_table = handler
+            .ledgers
+            .lock()
+            .unwrap()
+            .get(&fork_key)
+            .cloned()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&a, &in_table),
+            "a caller holds a fork the table replaced"
+        );
     }
 
     #[test]

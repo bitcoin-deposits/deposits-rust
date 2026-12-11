@@ -1318,6 +1318,8 @@ impl Node {
                 if let Some(update) = fork_ledger.history.last_mut() {
                     update.operator_id = our_pubkey;
                 }
+                // Signed before the lock drops: see `sign_last_update_held`.
+                self.sign_last_update_held(&mut fork_ledger, &fork_key)?;
 
                 tracing::info!("Published DisputeEnter on fork (parent_pubkey set to us)");
                 added_new_operations = true;
@@ -1421,7 +1423,7 @@ impl Node {
                     // fork's depth read as 1, the disputed op0 branch won the
                     // depth tiebreak, and the loser converged onto the STALE
                     // chain (0/2 cosigs on every post-recovery deposit).
-                    let appended = {
+                    let _appended = {
                         let mut fork_ledger = fork_arc.write().unwrap();
 
                         // QuorumAddMember on a fork stages into
@@ -1475,6 +1477,15 @@ impl Node {
                                 if let Some(update) = fork_ledger.history.last_mut() {
                                     update.operator_id = our_pubkey;
                                 }
+                                // Sign + finalize this member's op so `chain_tip_hash`
+                                // advances to its `chain_hash()` — making the NEXT
+                                // member's `previous_hash` a chain_hash, not a
+                                // content_hash. Under the same write lock as the
+                                // append: a concurrent arm of this fork (the
+                                // fraud-proof and non-conforming paths fire together)
+                                // could otherwise append its member on this one's
+                                // content_hash and leave this one unsigned.
+                                self.sign_last_update_held(&mut fork_ledger, &fork_key)?;
                                 tracing::info!(
                                     "Added quorum member to fork: {}...",
                                     &hex::encode(member.serialize())[..16]
@@ -1483,16 +1494,7 @@ impl Node {
                                 true
                             }
                         }
-                        // fork write-lock dropped here so sign_last_update
-                        // (which re-locks the ledger map) can run.
                     };
-
-                    // Sign + finalize this member's op so `chain_tip_hash`
-                    // advances to its `chain_hash()` — making the NEXT
-                    // member's `previous_hash` a chain_hash, not a content_hash.
-                    if appended {
-                        self.sign_last_update(&fork_key)?;
-                    }
                 }
             }
         }
@@ -1630,6 +1632,7 @@ impl Node {
                             if let Some(update) = fork_ledger.history.last_mut() {
                                 update.operator_id = our_pubkey;
                             }
+                            self.sign_last_update_held(&mut fork_ledger, &fork_key)?;
                             true
                         }
                         Err(e) => {
@@ -1639,7 +1642,6 @@ impl Node {
                     }
                 };
                 if appended {
-                    self.sign_last_update(&fork_key)?;
                     added_new_operations = true;
                     tracing::info!("Recorded an uncredited payment on our fork (DEP-06)");
                 }
@@ -1674,6 +1676,7 @@ impl Node {
                             if let Some(update) = fork_ledger.history.last_mut() {
                                 update.operator_id = our_pubkey;
                             }
+                            self.sign_last_update_held(&mut fork_ledger, &fork_key)?;
                             true
                         }
                         Err(e) => {
@@ -1683,7 +1686,6 @@ impl Node {
                     }
                 };
                 if appended {
-                    self.sign_last_update(&fork_key)?;
                     added_new_operations = true;
                     tracing::info!("Recorded the dangling migration on our fork (DEP-06)");
                 }
@@ -1965,6 +1967,7 @@ impl Node {
                         if let Some(update) = fork_ledger.history.last_mut() {
                             update.operator_id = our_pubkey;
                         }
+                        self.sign_last_update_held(&mut fork_ledger, &fork_key)?;
 
                         tracing::info!("Published DisputeArmed on fork");
                         added_new_operations = true;
@@ -6909,8 +6912,9 @@ impl Node {
             if let Some(u) = fork.history.last_mut() {
                 u.operator_id = self.node_id;
             }
+            self.sign_last_update_held(&mut fork, fork_key)
+                .map_err(|e| e.to_string())?;
         }
-        self.sign_last_update(fork_key).map_err(|e| e.to_string())?;
         // Write-ahead: durable, or not published.
         self.write_ahead_fork(fork_key).map_err(|e| e.to_string())?;
         tracing::info!(
