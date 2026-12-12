@@ -159,7 +159,53 @@ pub(crate) fn parse_unsigned_tx(bytes: &[u8]) -> Result<Transaction, String> {
 /// ruleset ops are what the recovery voters and the cut are judged from: without them the ruleset at
 /// the fork point read as none, so under strict-lottery-v8 the voters kept the accused and the
 /// derived lottery was not the one cl paid (751e6951's ref6, signet soak Nov 7..10).
-pub(crate) const LOTTERY_OP_TYPES: [u8; 5] = [1, 12, 45, 54, 57];
+///
+/// And every operation a dispute fork carries (`DisputeState::allows_operation` while Disputed
+/// or Armed): QuorumAddMember (43), DisputeAcquire (55), DisputeYield (56), ObligationRecord
+/// (106). DEP-03 §"The dispute" counts a disputant's DisputeArmed only on its DisputeEnter's
+/// chain (`dispute_scope`, by previous_hash), so a fetch without the updates between the two
+/// drops the arm: ref6/ref7 add the quorum members to their fork and record the obligations
+/// before arming, and from edbe310 (2026-11-24) every pass ended "Could not find our
+/// DisputeArmed", neither claiming nor yielding (regtest 1212-212858 obligations: Y's lottery
+/// round 1 never claimed; ref6 last claimed on 2026-11-23).
+pub(crate) const LOTTERY_OP_TYPES: [u8; 9] = [1, 12, 43, 45, 54, 55, 56, 57, 106];
+
+/// Whether some disputant's DisputeArmed in `updates` does not reach a DisputeEnter of its own
+/// through `previous_hash` links within `updates`: an update between the two is missing, so the
+/// arm would not count (DEP-03 §"The dispute"). The original operator's chain (the author of
+/// sequence 0) is not walked. A chain that reaches another author's update is no gap a fetch can
+/// fill, and is left to `dispute_scope`.
+pub(crate) fn armed_chain_gap(updates: &[deposits_core::SignedLedgerUpdate]) -> bool {
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::tlv::TlvDecode;
+    let Some(origin) = updates
+        .iter()
+        .find(|u| u.sequence_number == 0)
+        .map(|u| u.operator_id)
+    else {
+        return false;
+    };
+    let by_chain: std::collections::HashMap<[u8; 32], &deposits_core::SignedLedgerUpdate> =
+        updates.iter().map(|u| (u.chain_hash(), u)).collect();
+    let op = |u: &deposits_core::SignedLedgerUpdate| LedgerOperation::tlv_decode(&u.message);
+    let is_enter = |u| matches!(op(u), Ok(LedgerOperation::DisputeEnter { .. }));
+    let is_armed = |u| matches!(op(u), Ok(LedgerOperation::DisputeArmed { .. }));
+    updates
+        .iter()
+        .filter(|&u| u.operator_id != origin && is_armed(u))
+        .any(|armed| {
+            let mut cur = armed;
+            for _ in 0..updates.len() {
+                match by_chain.get(&cur.previous_hash).copied() {
+                    None => return true,
+                    Some(p) if p.operator_id != armed.operator_id => return false,
+                    Some(p) if is_enter(p) => return false,
+                    Some(p) => cur = p,
+                }
+            }
+            false
+        })
+}
 
 /// The `last_valid_sequence` of each DisputeEnter in `updates` whose update is not among them.
 pub(crate) fn missing_fork_points(updates: &[deposits_core::SignedLedgerUpdate]) -> Vec<u64> {
@@ -418,7 +464,7 @@ impl Node {
         let updates = self
             .fetch_ledger_updates_paginated_filtered(ledger_id, &LOTTERY_OP_TYPES)
             .await;
-        if lottery_updates_complete(&updates) {
+        if lottery_updates_complete(&updates) && !armed_chain_gap(&updates) {
             // The grounds of a DisputeEnter are judged against the operator of the update at
             // its `last_valid_sequence` (`dispute_enter_grounds`), which no op-type tag
             // selects: without it every punitive DisputeEnter read as "its proof does not
@@ -1421,6 +1467,87 @@ mod tests {
         assert_eq!(missing_fork_points(&ups[3..]), Vec::<u64>::new());
     }
 
+    /// regtest 1212-212858 (obligations): ref6's fork of Y was DisputeEnter (seq 10), ten
+    /// QuorumAddMembers and three ObligationRecords, then DisputeArmed (seq 24). Fetched by the
+    /// old `t` filter, the arm had no chain back to its DisputeEnter, `dispute_scope` dropped it,
+    /// and every claim-or-yield pass ended "Could not find our DisputeArmed".
+    #[test]
+    fn an_arm_counts_only_with_the_fork_updates_before_it_fetched() {
+        use deposits_core::messages::LedgerOperation;
+        let mut n = 0u8;
+        let mut at = |op: LedgerOperation, author: u8, seq: u64, prev: [u8; 32]| {
+            n += 1;
+            let mut u = update_with(&op);
+            u.operator_id = pubkey(author);
+            u.sequence_number = seq;
+            u.previous_hash = prev;
+            u.content_hash = [n; 32];
+            u
+        };
+        let open = at(
+            LedgerOperation::LedgerOpen {
+                operator_id: pubkey(1),
+                reserves_id: "r".into(),
+                genesis_block: 0,
+                reserves_amount: 1,
+                collateral_amount: 1,
+                protocol_version: None,
+            },
+            1,
+            0,
+            [0; 32],
+        );
+        let enter = at(
+            LedgerOperation::DisputeEnter {
+                last_valid_sequence: 0,
+                reason: "r".into(),
+                anchor_block_hash: None,
+                anchor_block_height: None,
+                fraud_proof_hash: None,
+                fraud_proof: None,
+            },
+            2,
+            1,
+            open.chain_hash(),
+        );
+        let join = at(
+            LedgerOperation::ObligationRecord {
+                source_notice_update: None,
+                source_qb_update: None,
+                uncredited_proof: Some(b"{}".to_vec()),
+            },
+            2,
+            2,
+            enter.chain_hash(),
+        );
+        let armed = at(
+            LedgerOperation::DisputeArmed {
+                armed_block: 1,
+                commitment_hash: [1; 20],
+                target_reserves: "tb1pw".into(),
+                replacement_collateral: None,
+                rearm_round: None,
+            },
+            2,
+            3,
+            join.chain_hash(),
+        );
+        let whole = vec![open.clone(), enter.clone(), join.clone(), armed.clone()];
+        let filtered = vec![open, enter, armed.clone()];
+        assert!(!armed_chain_gap(&whole));
+        assert!(armed_chain_gap(&filtered));
+        // The arm counts in the whole fork and not in the filtered one.
+        let has_arm = |ups: &[deposits_core::SignedLedgerUpdate]| {
+            deposits_core::rotation_order::dispute_scope(ups)
+                .iter()
+                .any(|u| u.content_hash == armed.content_hash)
+        };
+        assert!(has_arm(&whole));
+        assert!(!has_arm(&filtered));
+        // ObligationRecord (and QuorumAddMember) are fetched by the filter now.
+        assert!(LOTTERY_OP_TYPES.contains(&106) && LOTTERY_OP_TYPES.contains(&43));
+    }
+
     #[test]
     fn a_tag_filtered_fetch_is_used_only_when_complete() {
         use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
@@ -1500,11 +1627,24 @@ mod tests {
                 }
                 .discriminant(),
                 12,
+                43,
                 45,
                 54,
-                57
+                55,
+                56,
+                57,
+                106
             ]
         );
+        // Every operation a dispute fork may carry is fetched (DEP-03 §"The dispute": an arm
+        // counts only on its DisputeEnter's chain).
+        for d in 0..=255u8 {
+            if deposits_core::DisputeState::Disputed.allows_operation(d)
+                || deposits_core::DisputeState::Armed.allows_operation(d)
+            {
+                assert!(LOTTERY_OP_TYPES.contains(&d), "fork op {d} not fetched");
+            }
+        }
     }
 
     /// DEP-03 §When the set is final: C is the confiscation of the vault of the dispute's own

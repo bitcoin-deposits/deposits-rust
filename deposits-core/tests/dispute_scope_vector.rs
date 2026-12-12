@@ -79,6 +79,8 @@ fn dispute_scope_vector() {
     let text = include_str!("../../deposits-protocol/tests/vectors/dispute_scope.txt");
     let (mut name, mut ups, mut cases) = (String::new(), Vec::<SignedLedgerUpdate>::new(), 0);
     let mut tags: Vec<(char, u64)> = Vec::new();
+    // "w": built and chained like "u", but withheld from the input
+    let mut withheld: Vec<bool> = Vec::new();
     for line in text
         .lines()
         .map(str::trim)
@@ -90,8 +92,9 @@ fn dispute_scope_vector() {
                 name = w[1].to_string();
                 ups.clear();
                 tags.clear();
+                withheld.clear();
             }
-            "u" => {
+            "u" | "w" => {
                 let who = w[1].chars().next().unwrap();
                 let seq: u64 = w[2].parse().unwrap();
                 let mut u = update(
@@ -117,10 +120,15 @@ fn dispute_scope_vector() {
                 u.content_hash = u.compute_hash();
                 ups.push(u);
                 tags.push((who, seq));
+                withheld.push(w[0] == "w");
             }
             "expect" => {
                 let want: Vec<String> = w[1..].iter().map(|s| s.to_string()).collect();
-                let kept = dispute_scope(&ups);
+                let input: Vec<SignedLedgerUpdate> = (0..ups.len())
+                    .filter(|&i| !withheld[i])
+                    .map(|i| ups[i].clone())
+                    .collect();
+                let kept = dispute_scope(&input);
                 let got: Vec<String> = kept
                     .iter()
                     .map(|k| {
@@ -134,5 +142,5 @@ fn dispute_scope_vector() {
             _ => {}
         }
     }
-    assert_eq!(cases, 5);
+    assert_eq!(cases, 7);
 }

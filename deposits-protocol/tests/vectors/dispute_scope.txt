@@ -4,6 +4,7 @@
 # last_valid_sequence >= Q, and only its updates past that fork point; the operator's are kept.
 #
 #   u <who> <seq> open|qb|enter <lvs>|other     (who: o = the operator, a..z = disputants)
+#   w <who> <seq> ...                            (as u, chained the same, but withheld from the input)
 #   expect <who>:<seq> ...                       (the kept updates, in input order)
 #   end
 # Chaining (a disputant takes part through its counted fork's CHAIN only): an operator update's
@@ -61,4 +62,25 @@ u o 0 open
 u o 5 qb
 u o 6 other
 expect o:0 o:5 o:6
+end
+# 6. A disputant counts only through its fork's CHAIN: with the update between its DisputeEnter
+#    and its arm withheld (a reader that fetched only some operation types), the arm is on no
+#    counted chain and drops; the same updates whole keep it (regtest 1212-212858: deposits-rust
+#    fetched the arms without the QuorumAddMember and ObligationRecord updates before them, and
+#    never found its own DisputeArmed).
+case withheld-link-drops-the-arm
+u o 0 open
+u o 5 qb
+u a 6 enter 5
+w a 7 other
+u a 8 other
+expect o:0 o:5 a:6
+end
+case whole-chain-keeps-the-arm
+u o 0 open
+u o 5 qb
+u a 6 enter 5
+u a 7 other
+u a 8 other
+expect o:0 o:5 a:6 a:7 a:8
 end
