@@ -892,6 +892,9 @@ impl Node {
             std::collections::HashSet::new();
 
         let mut all_fetched: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
+        // Fetched updates whose operator signature does not verify, dropped as each page
+        // arrives (`drop_unverified`).
+        let mut dropped_unverified = 0usize;
         let mut pages = 0u32;
         let mut stalls = 0u32;
         let max_pages = Self::RELAY_FETCH_MAX_PAGES;
@@ -928,6 +931,7 @@ impl Node {
             let mut page_min_ts: Option<u64> = None;
             let mut page_count = 0usize;
             let mut fresh = 0usize;
+            let mut page_updates: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
             for event in events.iter() {
                 let event_ts = event.created_at.as_u64();
                 if page_min_ts.is_none() || event_ts < page_min_ts.unwrap() {
@@ -941,11 +945,17 @@ impl Node {
                 }
                 if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
                     if let Ok(update) = deposits_core::SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
-                        all_fetched.push(update);
+                        page_updates.push(update);
                         fresh += 1;
                     }
                 }
             }
+            // Before anything reads them: the tip check below, the custody-transfer detection,
+            // the fast path (`apply_updates_to_ledger` checks only the chain link and the state
+            // transition) and the slow path's walk all take the relay's updates as given.
+            let (verified, dropped) = drop_unverified(page_updates);
+            dropped_unverified += dropped;
+            all_fetched.extend(verified);
 
             pages += 1;
             page_limit = (page_limit * 4).min(Self::RELAY_FETCH_PAGE_LIMIT);
@@ -973,6 +983,15 @@ impl Node {
                 ReimportPage::Continue { until_ts: next } => until_ts = Some(next),
             }
             tokio::task::yield_now().await;
+        }
+
+        if dropped_unverified > 0 {
+            tracing::warn!(
+                "reimport_joined_ledger {}...: dropped {} update(s) whose operator signature does \
+                 not verify",
+                &ledger_id[..16.min(ledger_id.len())],
+                dropped_unverified,
+            );
         }
 
         if all_fetched.is_empty() {
@@ -3153,6 +3172,31 @@ impl Drop for RestorePriorLedger<'_> {
     }
 }
 
+/// `updates` less every one whose operator signature does not verify
+/// (`SignedLedgerUpdate::verify_operator_signature`), and how many that dropped. A reimport takes
+/// updates from the relay, where anyone can publish under a ledger's tag; neither
+/// [`best_chain_from_genesis`] (it links on `previous_hash` alone and prefers the deeper branch)
+/// nor `LedgerConformanceValidator::validate` (it counts signature bytes, it does not verify
+/// them) nor `apply_updates_to_ledger` checks a signature, so a deeper branch of forged updates
+/// was adopted. cl verifies the operator signature of every update it accepts.
+///
+/// This is the operator signature only, against the update's OWN `operator_id`: a branch
+/// validly self-signed by a stranger key (`operator_id` = the stranger) still passes here and
+/// is still linked by the walk. Cosignature thresholds and fork-author membership are not
+/// checked (reported separately). Fork updates signed by a disputant verify against the
+/// disputant's key, so they pass.
+pub(crate) fn drop_unverified(
+    updates: Vec<deposits_core::SignedLedgerUpdate>,
+) -> (Vec<deposits_core::SignedLedgerUpdate>, usize) {
+    let before = updates.len();
+    let kept: Vec<_> = updates
+        .into_iter()
+        .filter(|u| u.verify_operator_signature().is_ok())
+        .collect();
+    let dropped = before - kept.len();
+    (kept, dropped)
+}
+
 /// The chain from genesis a full reimport adopts, over `updates` less the ones whose chain hash
 /// is in `banned`: at each fork the branch carrying a `DisputeAcquire` anywhere on it, else the
 /// deeper branch.
@@ -3773,6 +3817,58 @@ mod reimport_branch_tests {
             reason: String::new(),
         };
         assert!(invalid_update_to_exclude(&chain, Some(past_end)).is_none());
+    }
+
+    /// `child`, signed by the operator key over its operator digest (after every field it
+    /// covers is set; `chain_hash` covers the signature, so a child links to the SIGNED parent).
+    fn signed_child(parent: Option<&SignedLedgerUpdate>, tag: u8) -> SignedLedgerUpdate {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        let secp = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[7u8; 32]).unwrap());
+        let mut u = child(parent, tag);
+        u.operator_signature = secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(u.operator_digest()), &kp)
+            .serialize();
+        assert!(u.verify_operator_signature().is_ok());
+        u
+    }
+
+    /// Red team: a DEEPER sibling branch whose operator signatures do not verify was adopted by
+    /// the walk (it prefers depth and checks no signature). Dropped first, the walk takes the
+    /// valid chain.
+    #[test]
+    fn a_deeper_branch_with_forged_operator_signatures_is_not_adopted() {
+        use super::drop_unverified;
+        let g = signed_child(None, 1);
+        let a = signed_child(Some(&g), 2);
+        let b = signed_child(Some(&a), 3);
+        // The forged branch forks at seq 1 and runs deeper: right links, bad signatures.
+        let mut f1 = signed_child(Some(&g), 0x41);
+        f1.operator_signature[0] ^= 1;
+        assert!(f1.verify_operator_signature().is_err());
+        let f2 = child(Some(&f1), 0x42);
+        let f3 = child(Some(&f2), 0x43);
+        let all = vec![
+            g.clone(),
+            a.clone(),
+            b.clone(),
+            f1.clone(),
+            f2.clone(),
+            f3.clone(),
+        ];
+
+        // Unfiltered, the walk takes the forgery (the attack).
+        assert_eq!(
+            seqs_and_tags(&best_chain_from_genesis(&all, &HashSet::new())),
+            vec![(0, 1), (1, 0x41), (2, 0x42), (3, 0x43)]
+        );
+
+        let (kept, dropped) = drop_unverified(all);
+        assert_eq!(dropped, 3);
+        assert_eq!(
+            seqs_and_tags(&best_chain_from_genesis(&kept, &HashSet::new())),
+            vec![(0, 1), (1, 2), (2, 3)]
+        );
     }
 }
 
