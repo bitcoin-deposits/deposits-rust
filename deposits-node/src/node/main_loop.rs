@@ -546,88 +546,22 @@ impl Node {
                 continue;
             };
 
-            // Build best chain (handle branches: prefer chains with DisputeAcquire, then longest)
-            let by_prev: std::collections::HashMap<
-                [u8; 32],
-                Vec<&deposits_core::SignedLedgerUpdate>,
-            > = {
-                let mut map = std::collections::HashMap::new();
-                for u in &updates {
-                    map.entry(u.previous_hash).or_insert_with(Vec::new).push(u);
-                }
-                map
-            };
-
-            // Walk the chain iteratively from genesis. At forks, pick the
-            // branch that contains DisputeAcquire (or the longest if tied).
-            //
-            // The chain links parent→child on the PARENT's `chain_hash()`
-            // (= SHA256(content_hash || operator_signature)), NOT its
-            // `content_hash`: that's what each update's `previous_hash`
-            // holds, and what `by_prev` is keyed on. Walking via
-            // `content_hash` (the old behavior) stopped at seq 0 — every
-            // seq-1 `previous_hash` was the genesis `chain_hash`, which
-            // `by_prev.get(&genesis.content_hash)` never matched. Step via
-            // `chain_hash()` so the whole recovered chain (including the
-            // dispute-recovery ops now chained on `chain_hash`) links.
-            let best_chain = {
-                let mut chain: Vec<&deposits_core::SignedLedgerUpdate> = Vec::new();
-                let mut cursor = [0u8; 32];
-                while let Some(children) = by_prev.get(&cursor) {
-                    // Single child (common case): just follow it
-                    let next = if children.len() == 1 {
-                        children[0]
-                    } else {
-                        // Fork: walk each branch to its end and pick the best.
-                        // Prefer a branch carrying a DisputeAcquire ANYWHERE
-                        // (resolved custody transfer) over the longest —
-                        // checking only the immediate child misses the
-                        // Acquire, which lands several ops past the fork.
-                        let mut best_child: Option<&deposits_core::SignedLedgerUpdate> = None;
-                        let mut best_has_acquire = false;
-                        let mut best_depth = 0usize;
-                        for &child in children {
-                            let branch_is_acquire = |u: &deposits_core::SignedLedgerUpdate| {
-                                LedgerOperation::tlv_decode(&u.message)
-                                    .map(|op| matches!(op, LedgerOperation::DisputeAcquire { .. }))
-                                    .unwrap_or(false)
-                            };
-                            let mut has_acquire = branch_is_acquire(child);
-                            // Count chain length from this child (iterative peek)
-                            let mut depth = 1usize;
-                            let mut h = child.chain_hash();
-                            while let Some(next_children) = by_prev.get(&h) {
-                                if let Some(first) = next_children.first() {
-                                    if branch_is_acquire(first) {
-                                        has_acquire = true;
-                                    }
-                                    h = first.chain_hash();
-                                    depth += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            let is_better = best_child.is_none()
-                                || (has_acquire && !best_has_acquire)
-                                || (has_acquire == best_has_acquire && depth > best_depth);
-                            if is_better {
-                                best_child = Some(child);
-                                best_has_acquire = has_acquire;
-                                best_depth = depth;
-                            }
-                        }
-                        match best_child {
-                            Some(c) => c,
-                            None => break,
-                        }
-                    };
-                    cursor = next.chain_hash();
-                    chain.push(next);
-                }
-                chain
-            };
+            // Build the best chain: the same walk as `reimport_joined_ledger`'s slow path
+            // (prefer the branch carrying a DisputeAcquire, then the deeper; operator
+            // continuity; genesis by the LedgerOpen's operator), over the updates whose operator
+            // signature verifies. This was a copy of that walk with neither check, so a deeper
+            // forged or stranger-signed branch was imported on first join.
+            let (updates, dropped) = drop_unverified(updates);
+            if dropped > 0 {
+                tracing::warn!(
+                    "auto_import_joined_ledgers {}...: dropped {} update(s) whose operator \
+                     signature does not verify",
+                    &ledger_id[..16],
+                    dropped,
+                );
+            }
             let filtered: Vec<deposits_core::SignedLedgerUpdate> =
-                best_chain.iter().map(|u| (*u).clone()).collect();
+                best_chain_from_genesis(&updates, &Default::default(), Some(&operator_id));
 
             if filtered.is_empty() {
                 tracing::warn!("No valid chain found for ledger {}", &ledger_id[..16]);
@@ -1278,7 +1212,7 @@ impl Node {
                 })?;
             let block_height = self.wallet.get_block_height().unwrap_or(0);
             loop {
-                filtered = best_chain_from_genesis(&updates, &banned);
+                filtered = best_chain_from_genesis(&updates, &banned, Some(&operator_id));
                 if filtered.is_empty() {
                     break;
                 }
@@ -3197,71 +3131,121 @@ pub(crate) fn drop_unverified(
     (kept, dropped)
 }
 
+/// Whether `child` may follow `parent` on a chain (operator continuity, DEP-02/DEP-06): signed
+/// by the parent's operator, or a `DisputeEnter` (the ONE exception: a dispute fork's first
+/// update, signed by the disputant; after it the fork's own operator continues), or by the
+/// custodian a `DisputeAcquire` parent names (in practice the fork's own author, so the
+/// first rule already holds). With no parent (`genesis_operator`) the child is the genesis and
+/// must be signed by the LedgerOpen's operator when one is given.
+///
+/// Without this a child was linked on `previous_hash` alone, so a deeper branch validly
+/// self-signed by a STRANGER key chained off an honest update was walked, failed validation and
+/// cost one exclusion; 17 such branches exhausted `REIMPORT_MAX_EXCLUSIONS` and the reimport
+/// failed every cycle (red team, check-invalid-branch.sh).
+///
+/// RESIDUAL (reported separately): a stranger branch that starts with its OWN `DisputeEnter`
+/// (and carries a `DisputeAcquire`, which the walk prefers) is still linked: whether the
+/// `DisputeEnter`'s author was a quorum member at the fork point is not checked here.
+fn continues_chain(
+    parent: Option<&deposits_core::SignedLedgerUpdate>,
+    child: &deposits_core::SignedLedgerUpdate,
+    genesis_operator: Option<&bitcoin::secp256k1::PublicKey>,
+) -> bool {
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvDecode;
+    let Some(parent) = parent else {
+        return genesis_operator.is_none_or(|op| child.operator_id == *op);
+    };
+    if child.operator_id == parent.operator_id {
+        return true;
+    }
+    if matches!(
+        LedgerOperation::tlv_decode(&child.message),
+        Ok(LedgerOperation::DisputeEnter { .. })
+    ) {
+        return true;
+    }
+    matches!(
+        LedgerOperation::tlv_decode(&parent.message),
+        Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if new_custodian == child.operator_id
+    )
+}
+
 /// The chain from genesis a full reimport adopts, over `updates` less the ones whose chain hash
 /// is in `banned`: at each fork the branch carrying a `DisputeAcquire` anywhere on it, else the
-/// deeper branch.
+/// deeper branch. A child is a candidate only if it [`continues_chain`] from its parent; the
+/// genesis must be signed by `genesis_operator` (the LedgerOpen's operator) when given.
 pub(crate) fn best_chain_from_genesis(
     updates: &[deposits_core::SignedLedgerUpdate],
     banned: &std::collections::HashSet<[u8; 32]>,
+    genesis_operator: Option<&bitcoin::secp256k1::PublicKey>,
 ) -> Vec<deposits_core::SignedLedgerUpdate> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
-    let updates: Vec<&deposits_core::SignedLedgerUpdate> = updates
+    type U = deposits_core::SignedLedgerUpdate;
+    let updates: Vec<&U> = updates
         .iter()
         .filter(|u| !banned.contains(&u.chain_hash()))
         .collect();
-    let by_prev: std::collections::HashMap<[u8; 32], Vec<&deposits_core::SignedLedgerUpdate>> = {
+    let by_prev: std::collections::HashMap<[u8; 32], Vec<&U>> = {
         let mut map = std::collections::HashMap::new();
         for u in updates.iter().copied() {
             map.entry(u.previous_hash).or_insert_with(Vec::new).push(u);
         }
         map
     };
+    // The children of `parent` (the genesis candidates when None) that continue its chain.
+    let children_of = |parent: Option<&U>| -> Vec<&U> {
+        let key = parent.map_or([0u8; 32], |p| p.chain_hash());
+        by_prev
+            .get(&key)
+            .map(|cs| {
+                cs.iter()
+                    .copied()
+                    .filter(|c| continues_chain(parent, c, genesis_operator))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let is_acquire = |u: &U| {
+        LedgerOperation::tlv_decode(&u.message)
+            .map(|op| matches!(op, LedgerOperation::DisputeAcquire { .. }))
+            .unwrap_or(false)
+    };
 
     // Walk links parent→child on the parent's `chain_hash()`
     // (= SHA256(content_hash || operator_signature)) — the value
-    // held in each `previous_hash` and keyed in `by_prev`. See the
-    // matching walk in `auto_import_joined_ledgers` for why stepping
-    // via `content_hash` stopped at seq 0 under the unified
+    // held in each `previous_hash` and keyed in `by_prev`. Stepping
+    // via `content_hash` (an older copy of this walk in
+    // `auto_import_joined_ledgers`) stopped at seq 0 under the unified
     // dispute-recovery chaining convention.
-    let best_chain = {
-        let mut chain: Vec<&deposits_core::SignedLedgerUpdate> = Vec::new();
-        let mut cursor = [0u8; 32];
-        while let Some(children) = by_prev.get(&cursor) {
-            let next = if children.len() == 1 {
-                children[0]
-            } else {
-                let mut best_child: Option<&deposits_core::SignedLedgerUpdate> = None;
+    let mut chain: Vec<&U> = Vec::new();
+    loop {
+        let children = children_of(chain.last().copied());
+        let next = match children.len() {
+            0 => break,
+            1 => children[0],
+            _ => {
+                let mut best_child: Option<&U> = None;
                 let mut best_has_acquire = false;
                 let mut best_depth = 0usize;
-                for &child in children {
-                    // Walk this branch to its end via chain_hash(),
-                    // recording BOTH its depth AND whether a
-                    // DisputeAcquire appears ANYWHERE on it — not just
-                    // as the immediate child. The DisputeAcquire sits
-                    // several ops past the fork point (after the
-                    // rotation QuorumAddMembers + DisputeArmed), so an
-                    // immediate-child-only check never sees it and the
-                    // resolved branch loses the tiebreak to the stale
-                    // disputed branch.
-                    let branch_is_acquire = |u: &deposits_core::SignedLedgerUpdate| {
-                        LedgerOperation::tlv_decode(&u.message)
-                            .map(|op| matches!(op, LedgerOperation::DisputeAcquire { .. }))
-                            .unwrap_or(false)
-                    };
-                    let mut has_acquire = branch_is_acquire(child);
+                for &child in &children {
+                    // Walk this branch to its end, recording BOTH its depth AND whether a
+                    // DisputeAcquire appears ANYWHERE on it — not just as the immediate child.
+                    // The DisputeAcquire sits several ops past the fork point (after the
+                    // rotation QuorumAddMembers + DisputeArmed), so an immediate-child-only
+                    // check never sees it and the resolved branch loses the tiebreak to the
+                    // stale disputed branch. Only continuing children are followed, so a
+                    // stranger's run off this branch adds no depth.
+                    let mut has_acquire = is_acquire(child);
                     let mut depth = 1usize;
-                    let mut h = child.chain_hash();
-                    while let Some(next_children) = by_prev.get(&h) {
-                        if let Some(first) = next_children.first() {
-                            if branch_is_acquire(first) {
-                                has_acquire = true;
-                            }
-                            h = first.chain_hash();
-                            depth += 1;
-                        } else {
-                            break;
+                    let mut cur = child;
+                    while let Some(&first) = children_of(Some(cur)).first() {
+                        if is_acquire(first) {
+                            has_acquire = true;
                         }
+                        cur = first;
+                        depth += 1;
                     }
                     let is_better = best_child.is_none()
                         || (has_acquire && !best_has_acquire)
@@ -3276,13 +3260,11 @@ pub(crate) fn best_chain_from_genesis(
                     Some(c) => c,
                     None => break,
                 }
-            };
-            cursor = next.chain_hash();
-            chain.push(next);
-        }
-        chain
-    };
-    best_chain.iter().map(|u| (*u).clone()).collect()
+            }
+        };
+        chain.push(next);
+    }
+    chain.into_iter().cloned().collect()
 }
 
 /// The update to exclude from a reimport's chain, given how its validation went: the one at the
@@ -3776,7 +3758,7 @@ mod reimport_branch_tests {
             reopen2,
         ];
 
-        let first = best_chain_from_genesis(&all, &HashSet::new());
+        let first = best_chain_from_genesis(&all, &HashSet::new(), None);
         assert_eq!(seqs_and_tags(&first), vec![(0, 1), (1, 2), (2, 4), (3, 5)]);
 
         let failed = ValidationError::StateTransitionFailed {
@@ -3787,7 +3769,7 @@ mod reimport_branch_tests {
         assert_eq!(bad.chain_hash(), reopen1.chain_hash());
 
         let banned: HashSet<[u8; 32]> = [bad.chain_hash()].into_iter().collect();
-        let second = best_chain_from_genesis(&all, &banned);
+        let second = best_chain_from_genesis(&all, &banned, None);
         assert_eq!(seqs_and_tags(&second), vec![(0, 1), (1, 2), (2, 3)]);
     }
 
@@ -3801,7 +3783,7 @@ mod reimport_branch_tests {
         let all = vec![g, qb, reopen.clone()];
         let banned: HashSet<[u8; 32]> = [reopen.chain_hash()].into_iter().collect();
         assert_eq!(
-            seqs_and_tags(&best_chain_from_genesis(&all, &banned)),
+            seqs_and_tags(&best_chain_from_genesis(&all, &banned, None)),
             vec![(0, 1), (1, 2)]
         );
     }
@@ -3859,14 +3841,161 @@ mod reimport_branch_tests {
 
         // Unfiltered, the walk takes the forgery (the attack).
         assert_eq!(
-            seqs_and_tags(&best_chain_from_genesis(&all, &HashSet::new())),
+            seqs_and_tags(&best_chain_from_genesis(&all, &HashSet::new(), None)),
             vec![(0, 1), (1, 0x41), (2, 0x42), (3, 0x43)]
         );
 
         let (kept, dropped) = drop_unverified(all);
         assert_eq!(dropped, 3);
         assert_eq!(
-            seqs_and_tags(&best_chain_from_genesis(&kept, &HashSet::new())),
+            seqs_and_tags(&best_chain_from_genesis(&kept, &HashSet::new(), None)),
+            vec![(0, 1), (1, 2), (2, 3)]
+        );
+    }
+
+    fn pubkey(seed: u8) -> bitcoin::secp256k1::PublicKey {
+        bitcoin::secp256k1::PublicKey::from_secret_key(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &bitcoin::secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap(),
+        )
+    }
+
+    /// `child` authored by `pubkey(seed)` carrying `op` (None: an undecodable message, i.e.
+    /// not a DisputeEnter).
+    fn child_by(
+        parent: Option<&SignedLedgerUpdate>,
+        tag: u8,
+        seed: u8,
+        op: Option<deposits_core::messages::LedgerOperation>,
+    ) -> SignedLedgerUpdate {
+        use deposits_core::tlv::TlvEncode;
+        let mut u = child(parent, tag);
+        u.operator_id = pubkey(seed);
+        if let Some(op) = op {
+            u.message_type = op.message_type();
+            u.message = op.tlv_encode();
+        }
+        u
+    }
+
+    /// Red team (check-invalid-branch.sh): 20 deeper sibling branches, each validly self-signed
+    /// by a STRANGER and starting with an ordinary (non-DisputeEnter) update, chained off the
+    /// honest genesis. The walk linked them on previous_hash, each failed validation and cost an
+    /// exclusion, and 17 exhausted REIMPORT_MAX_EXCLUSIONS. With operator continuity none is a
+    /// candidate: the valid chain comes back from the first walk, with no exclusion.
+    #[test]
+    fn stranger_branches_are_not_walked() {
+        let honest = 7u8; // `child`'s key
+        let g = child(None, 1);
+        let a = child(Some(&g), 2);
+        let b = child(Some(&a), 3);
+        let mut all = vec![g.clone(), a.clone(), b.clone()];
+        for i in 0..20u8 {
+            let stranger = 100 + i;
+            let s1 = child_by(Some(&g), 0x40 + i, stranger, None);
+            let s2 = child_by(Some(&s1), 0x80 + i, stranger, None);
+            let s3 = child_by(Some(&s2), 0xC0 + i, stranger, None);
+            all.extend([s1, s2, s3]);
+        }
+        // A stranger also continuing the honest tip, and a stranger genesis.
+        all.push(child_by(Some(&b), 0x3F, 99, None));
+        all.push(child_by(None, 0x3E, 98, None));
+        let expect = vec![(0, 1), (1, 2), (2, 3)];
+        assert_eq!(
+            seqs_and_tags(&best_chain_from_genesis(
+                &all,
+                &HashSet::new(),
+                Some(&pubkey(honest))
+            )),
+            expect
+        );
+        // Without a genesis operator the stranger genesis is a candidate too; it is shallower,
+        // and its own branch is all it reaches.
+        assert_eq!(
+            seqs_and_tags(&best_chain_from_genesis(&all, &HashSet::new(), None)),
+            expect
+        );
+    }
+
+    /// The legitimate shape the continuity rule must keep: a dispute fork off the honest chain,
+    /// opened by a disputant's DisputeEnter, run by the disputant (DisputeArmed), resolved by its
+    /// DisputeAcquire naming the disputant, and continued by the new custodian (QuorumBegin and
+    /// on). The honest branch past the fork point is deeper; the acquire branch is taken.
+    #[test]
+    fn a_dispute_winner_branch_is_still_taken() {
+        use deposits_core::messages::LedgerOperation;
+        let (honest, winner) = (7u8, 50u8);
+        let g = child(None, 1);
+        let a = child(Some(&g), 2);
+        // The honest operator keeps going.
+        let h1 = child(Some(&a), 3);
+        let h2 = child(Some(&h1), 4);
+        let h3 = child(Some(&h2), 5);
+        let h4 = child(Some(&h3), 6);
+        let enter = child_by(
+            Some(&a),
+            0x10,
+            winner,
+            Some(LedgerOperation::DisputeEnter {
+                last_valid_sequence: 1,
+                reason: "expired".into(),
+                anchor_block_hash: None,
+                anchor_block_height: None,
+                fraud_proof_hash: None,
+                fraud_proof: None,
+            }),
+        );
+        let armed = child_by(Some(&enter), 0x11, winner, None);
+        let acquire = child_by(
+            Some(&armed),
+            0x12,
+            winner,
+            Some(LedgerOperation::DisputeAcquire {
+                new_custodian: pubkey(winner),
+                claim_txid: [3u8; 32],
+                new_reserves_address: "bcrt1q".into(),
+                confiscation_txid: None,
+            }),
+        );
+        let begin = child_by(Some(&acquire), 0x13, winner, None);
+        let all = vec![g, a, h1, h2, h3, h4, enter, armed, acquire, begin];
+        assert_eq!(
+            seqs_and_tags(&best_chain_from_genesis(
+                &all,
+                &HashSet::new(),
+                Some(&pubkey(honest))
+            )),
+            vec![(0, 1), (1, 2), (2, 0x10), (3, 0x11), (4, 0x12), (5, 0x13)]
+        );
+    }
+
+    /// Continuity applies inside a branch too: a disputant's fork whose later updates switch to a
+    /// third key stops where the switch is, so it is not the deeper branch.
+    #[test]
+    fn a_branch_switching_keys_mid_way_is_cut_there() {
+        use deposits_core::messages::LedgerOperation;
+        let g = child(None, 1);
+        let h1 = child(Some(&g), 2);
+        let h2 = child(Some(&h1), 3);
+        let enter = child_by(
+            Some(&g),
+            0x10,
+            50,
+            Some(LedgerOperation::DisputeEnter {
+                last_valid_sequence: 0,
+                reason: String::new(),
+                anchor_block_hash: None,
+                anchor_block_height: None,
+                fraud_proof_hash: None,
+                fraud_proof: None,
+            }),
+        );
+        let x1 = child_by(Some(&enter), 0x11, 51, None);
+        let x2 = child_by(Some(&x1), 0x12, 51, None);
+        let x3 = child_by(Some(&x2), 0x13, 51, None);
+        let all = vec![g, h1, h2, enter, x1, x2, x3];
+        assert_eq!(
+            seqs_and_tags(&best_chain_from_genesis(&all, &HashSet::new(), None)),
             vec![(0, 1), (1, 2), (2, 3)]
         );
     }
