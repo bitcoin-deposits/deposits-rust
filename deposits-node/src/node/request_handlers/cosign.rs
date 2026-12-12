@@ -24,12 +24,115 @@ pub(crate) fn cosign_relay_catchup_gap(have: u64, need: u64) -> bool {
     need > have && need - have <= COSIGN_RELAY_CATCHUP_MAX_GAP
 }
 
+/// Least time between two cosign-driven relay catch-ups of one ledger, from the start of one to
+/// the start of the next. Without it any peer could name a ledger we are a member of in a
+/// stream of cosign requests one update ahead and turn each into relay fetches (red-team
+/// "catchup-amplify").
+pub(crate) const COSIGN_RELAY_CATCHUP_MIN_INTERVAL_MS: u64 = 2000;
+
+/// DEP-05 §Cosign Rounds, catching up to answer: whether a member at `have` (its next sequence)
+/// fetches from the relay to answer a cosign request for `need`. Fetch iff
+/// `1 <= need - have <= max_gap`, no catch-up of this ledger is in flight, and it never fetched
+/// or the last fetch STARTED at least [`COSIGN_RELAY_CATCHUP_MIN_INTERVAL_MS`] ago. Shared with
+/// cl (`catchup-admit-p`) and the spec through `tests/vectors/catchup_gate.json`.
+pub(crate) fn catchup_admit(
+    have: u64,
+    need: u64,
+    inflight: bool,
+    last_fetch_ms: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    cosign_relay_catchup_gap(have, need)
+        && !inflight
+        && last_fetch_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= COSIGN_RELAY_CATCHUP_MIN_INTERVAL_MS)
+}
+
+/// Per-ledger state of the cosign relay catch-up gate (`Node::cosign_catchup_gates`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CatchupGate {
+    /// A catch-up of this ledger is running.
+    pub(crate) inflight: bool,
+    /// When the last one started, in [`catchup_now_ms`] milliseconds.
+    pub(crate) last_start_ms: Option<u64>,
+}
+
+/// Admit a catch-up of `ledger_id` through [`catchup_admit`] and, if admitted, mark it in flight
+/// and record its start. The caller must [`catchup_finish`] an admitted catch-up.
+pub(crate) fn catchup_try_admit(
+    gates: &mut HashMap<String, CatchupGate>,
+    ledger_id: &str,
+    have: u64,
+    need: u64,
+    now_ms: u64,
+) -> bool {
+    let gate = gates.get(ledger_id).copied().unwrap_or_default();
+    if !catchup_admit(have, need, gate.inflight, gate.last_start_ms, now_ms) {
+        return false;
+    }
+    gates.insert(
+        ledger_id.to_string(),
+        CatchupGate {
+            inflight: true,
+            last_start_ms: Some(now_ms),
+        },
+    );
+    true
+}
+
+/// End an admitted catch-up of `ledger_id`: no longer in flight, its start time kept.
+pub(crate) fn catchup_finish(gates: &mut HashMap<String, CatchupGate>, ledger_id: &str) {
+    if let Some(gate) = gates.get_mut(ledger_id) {
+        gate.inflight = false;
+    }
+}
+
+/// Monotonic milliseconds for the catch-up gate (since its first use in this process).
+fn catchup_now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// What [`Node::cosign_catch_up_from_relay`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CosignRelayCatchUp {
+    /// The replica already reached the requested sequence; nothing fetched.
+    Current,
+    /// Not fetched: unknown ledger, gap outside `1..=max_gap`, a catch-up of it in flight, or
+    /// inside the interval since the last ([`catchup_admit`]).
+    NotAdmitted,
+    /// Admitted and fetched; `caught_up` once the replica reached the requested sequence.
+    Fetched { caught_up: bool },
+}
+
+/// Clears a ledger's in-flight mark on every exit of an admitted catch-up, cancellation included.
+struct CatchupInflight<'a> {
+    gates: &'a Mutex<HashMap<String, CatchupGate>>,
+    ledger_id: &'a str,
+}
+
+impl Drop for CatchupInflight<'_> {
+    fn drop(&mut self) {
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        catchup_finish(&mut gates, self.ledger_id);
+    }
+}
+
 impl Node {
     /// Fetch the updates `[next_sequence, need)` of `ledger_id` from the relay and hand them to
     /// the ledger's actor (the same validated Inbound path a piggybacked `previous_updates`
     /// takes), then wait for them to apply. True once the replica's next sequence reaches
-    /// `need`, within [`COSIGN_RELAY_CATCHUP_MS`].
-    pub(crate) async fn cosign_catch_up_from_relay(&self, ledger_id: &str, need: u64) -> bool {
+    /// `need`, within [`COSIGN_RELAY_CATCHUP_MS`]. Gated per ledger by [`catchup_admit`]: one
+    /// catch-up of a ledger at a time, and at most one per
+    /// [`COSIGN_RELAY_CATCHUP_MIN_INTERVAL_MS`], whoever asks.
+    pub(crate) async fn cosign_catch_up_from_relay(
+        &self,
+        ledger_id: &str,
+        need: u64,
+    ) -> CosignRelayCatchUp {
         let next_seq = || {
             self.handler
                 .ledgers
@@ -39,14 +142,24 @@ impl Node {
                 .map(|arc| arc.read().unwrap().next_sequence())
         };
         let Some(have) = next_seq() else {
-            return false;
+            return CosignRelayCatchUp::NotAdmitted;
         };
         if have >= need {
-            return true;
+            return CosignRelayCatchUp::Current;
         }
-        if !cosign_relay_catchup_gap(have, need) {
-            return false;
+        if !catchup_try_admit(
+            &mut self.cosign_catchup_gates.lock().unwrap(),
+            ledger_id,
+            have,
+            need,
+            catchup_now_ms(),
+        ) {
+            return CosignRelayCatchUp::NotAdmitted;
         }
+        let _inflight = CatchupInflight {
+            gates: &self.cosign_catchup_gates,
+            ledger_id,
+        };
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_millis(COSIGN_RELAY_CATCHUP_MS);
         let mut fetched_any = false;
@@ -75,7 +188,7 @@ impl Node {
             }
         }
         if !fetched_any {
-            return false;
+            return CosignRelayCatchUp::Fetched { caught_up: false };
         }
         self.catch_up_ledger_from_event_store(ledger_id);
         let wakeup = self
@@ -93,10 +206,10 @@ impl Node {
                     have,
                     need
                 );
-                return true;
+                return CosignRelayCatchUp::Fetched { caught_up: true };
             }
             if tokio::time::Instant::now() >= deadline {
-                return false;
+                return CosignRelayCatchUp::Fetched { caught_up: false };
             }
             match &wakeup {
                 Some(w) => {
@@ -235,11 +348,18 @@ impl Node {
                 .get(&request.ledger_id)
                 .is_some_and(|arc| arc.read().unwrap().next_sequence() < sequence_number)
         };
+        // Whether THIS request's relay catch-up was admitted (catchup_admit): only then may the
+        // still-stale path below reset the background fetch's cooldown, or a stream of cosign
+        // requests would keep resetting it and defeat its backoff.
+        let mut relay_catchup_admitted = false;
         if behind(self) {
             self.catch_up_ledger_from_event_store(&request.ledger_id);
             if behind(self) {
-                self.cosign_catch_up_from_relay(&request.ledger_id, sequence_number)
-                    .await;
+                relay_catchup_admitted = matches!(
+                    self.cosign_catch_up_from_relay(&request.ledger_id, sequence_number)
+                        .await,
+                    CosignRelayCatchUp::Fetched { .. }
+                );
             }
         }
 
@@ -306,15 +426,21 @@ impl Node {
                         // answer that is not coming.
                         metrics::record_cosign_freshness_recovery("stale");
                         metrics::record_pre_cosign_drain(0, false);
-                        self.stale_joined_ledgers
-                            .lock()
-                            .unwrap()
-                            .insert(request.ledger_id.clone());
-                        // Reset relay-fetch cooldown so next reload cycle fetches immediately.
-                        self.last_relay_fetch_times
-                            .lock()
-                            .unwrap()
-                            .remove(&request.ledger_id);
+                        if relay_catchup_admitted {
+                            self.stale_joined_ledgers
+                                .lock()
+                                .unwrap()
+                                .insert(request.ledger_id.clone());
+                            // Reset relay-fetch cooldown so next reload cycle fetches
+                            // immediately -- only for a request whose own catch-up was admitted
+                            // (at most one per ledger per COSIGN_RELAY_CATCHUP_MIN_INTERVAL_MS),
+                            // so a stream of cosign requests cannot keep resetting the backoff
+                            // and forcing reimports (red-team "catchup-amplify").
+                            self.last_relay_fetch_times
+                                .lock()
+                                .unwrap()
+                                .remove(&request.ledger_id);
+                        }
                         let current_len = {
                             let ledgers = self.handler.ledgers.lock().unwrap();
                             ledgers
@@ -1738,5 +1864,74 @@ mod cosign_header_tests {
         let f = fields(850_000, [0xbb; 32]);
         assert!(check_cosign_header(&f, 7, Some([0xaa; 32]), 850_000, Some(850_000)).is_ok());
         assert!(check_cosign_header(&f, 7, Some([0xaa; 32]), 850_000, Some(850_001)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod catchup_gate_tests {
+    use super::{
+        catchup_admit, catchup_finish, catchup_try_admit, CatchupGate,
+        COSIGN_RELAY_CATCHUP_MAX_GAP, COSIGN_RELAY_CATCHUP_MIN_INTERVAL_MS,
+    };
+    use std::collections::HashMap;
+
+    /// The shared vector (cl `catchup-admit-p`, the spec): every case, and exactly ten of them.
+    #[test]
+    fn catchup_admit_matches_the_shared_vector() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/vectors/catchup_gate.json")).unwrap();
+        assert_eq!(v["max_gap"].as_u64(), Some(COSIGN_RELAY_CATCHUP_MAX_GAP));
+        assert_eq!(
+            v["min_interval_ms"].as_u64(),
+            Some(COSIGN_RELAY_CATCHUP_MIN_INTERVAL_MS)
+        );
+        let cases = v["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 10);
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let got = catchup_admit(
+                c["have"].as_u64().unwrap(),
+                c["need"].as_u64().unwrap(),
+                c["inflight"].as_bool().unwrap(),
+                c["last_fetch_ms"].as_u64(),
+                c["now_ms"].as_u64().unwrap(),
+            );
+            assert_eq!(got, c["fetch"].as_bool().unwrap(), "case {name:?}");
+        }
+    }
+
+    /// The per-ledger state: a second request is refused while the first is in flight and,
+    /// once it ends, until the interval since its START has passed; other ledgers are not held.
+    #[test]
+    fn catchup_gate_refuses_while_in_flight_and_within_the_interval() {
+        let mut gates: HashMap<String, CatchupGate> = HashMap::new();
+        assert!(catchup_try_admit(&mut gates, "L", 10, 11, 5000));
+        assert_eq!(
+            gates["L"],
+            CatchupGate {
+                inflight: true,
+                last_start_ms: Some(5000)
+            }
+        );
+        // In flight: refused even long after it started.
+        assert!(!catchup_try_admit(&mut gates, "L", 10, 11, 60_000));
+        // Another ledger is its own gate.
+        assert!(catchup_try_admit(&mut gates, "M", 10, 12, 5000));
+        catchup_finish(&mut gates, "L");
+        assert_eq!(
+            gates["L"],
+            CatchupGate {
+                inflight: false,
+                last_start_ms: Some(5000)
+            }
+        );
+        // Done, but inside the interval since its start.
+        assert!(!catchup_try_admit(&mut gates, "L", 10, 11, 6999));
+        // A refusal records nothing: the next admission is still timed from 5000.
+        assert!(catchup_try_admit(&mut gates, "L", 10, 11, 7000));
+        catchup_finish(&mut gates, "L");
+        // A gap too wide is refused however long it has been, and does not start the clock.
+        assert!(!catchup_try_admit(&mut gates, "L", 10, 15, 100_000));
+        assert_eq!(gates["L"].last_start_ms, Some(7000));
     }
 }

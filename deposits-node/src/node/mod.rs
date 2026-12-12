@@ -661,6 +661,9 @@ pub struct Node {
     /// Rate-limiter for background relay fetches of stale joined ledgers.
     /// Tracks when each ledger was last fetched from relay (30s cooldown per ledger).
     last_relay_fetch_times: Mutex<HashMap<String, std::time::Instant>>,
+    /// Cosign-driven relay catch-up gate, by ledger: in flight, and when the last started
+    /// (`request_handlers::cosign::catchup_admit`).
+    cosign_catchup_gates: Mutex<HashMap<String, request_handlers::cosign::CatchupGate>>,
     /// FeeCollects members refused, by (ledger, deposit): the block from which to
     /// propose again. A refused FeeCollect held the cosign pipeline for its timeout on
     /// every cycle, and the transfers behind it timed out (signet soak, 2026-10-31).

@@ -1,0 +1,97 @@
+{
+ "_doc": "DEP-05 \u00a7Cosign Rounds, catching up to answer: whether a member fetches missing updates from the relays to answer a cosign request. `have` is its replica's next sequence, `need` the request's sequence_number; `inflight` whether a catch-up fetch of this ledger is running; `last_fetch_ms` when the last one for this ledger started (null: never), `now_ms` now. fetch iff 1 <= need - have <= max_gap, not in flight, and at least min_interval_ms since the last. Otherwise the member answers from what it holds (refusing as behind when it is). Shared cl-deposits (inspect/node-test.lisp, catchup-admit-p) / deposits-rust (deposits-node cosign.rs, catchup_admit) / spec vector.",
+ "max_gap": 4,
+ "min_interval_ms": 2000,
+ "cases": [
+  {
+   "name": "caught up: nothing to fetch",
+   "have": 10,
+   "need": 10,
+   "inflight": false,
+   "last_fetch_ms": null,
+   "now_ms": 5000,
+   "fetch": false
+  },
+  {
+   "name": "the request is behind us",
+   "have": 10,
+   "need": 8,
+   "inflight": false,
+   "last_fetch_ms": null,
+   "now_ms": 5000,
+   "fetch": false
+  },
+  {
+   "name": "one update missing, never fetched",
+   "have": 10,
+   "need": 11,
+   "inflight": false,
+   "last_fetch_ms": null,
+   "now_ms": 5000,
+   "fetch": true
+  },
+  {
+   "name": "four missing: the most a request fetches",
+   "have": 10,
+   "need": 14,
+   "inflight": false,
+   "last_fetch_ms": null,
+   "now_ms": 5000,
+   "fetch": true
+  },
+  {
+   "name": "five missing: a resync, left to the background",
+   "have": 10,
+   "need": 15,
+   "inflight": false,
+   "last_fetch_ms": null,
+   "now_ms": 5000,
+   "fetch": false
+  },
+  {
+   "name": "a fetch of this ledger in flight",
+   "have": 10,
+   "need": 11,
+   "inflight": true,
+   "last_fetch_ms": null,
+   "now_ms": 5000,
+   "fetch": false
+  },
+  {
+   "name": "inside the interval since the last fetch",
+   "have": 10,
+   "need": 11,
+   "inflight": false,
+   "last_fetch_ms": 1000,
+   "now_ms": 2999,
+   "fetch": false
+  },
+  {
+   "name": "exactly the interval since the last fetch",
+   "have": 10,
+   "need": 11,
+   "inflight": false,
+   "last_fetch_ms": 1000,
+   "now_ms": 3000,
+   "fetch": true
+  },
+  {
+   "name": "long after the last fetch",
+   "have": 10,
+   "need": 12,
+   "inflight": false,
+   "last_fetch_ms": 1000,
+   "now_ms": 60000,
+   "fetch": true
+  },
+  {
+   "name": "in flight and the gap too wide",
+   "have": 10,
+   "need": 20,
+   "inflight": true,
+   "last_fetch_ms": 1000,
+   "now_ms": 60000,
+   "fetch": false
+  }
+ ]
+}
