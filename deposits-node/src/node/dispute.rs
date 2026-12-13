@@ -2258,9 +2258,22 @@ impl Node {
                 .collect()
         };
 
+        // Least recently tried first, each stamped BEFORE it is tried: the pass runs under a 10 s
+        // timeout (timed_periodic!) and is cancelled mid-loop on a node holding many armed forks,
+        // so in HashMap order the same leading forks used the whole budget every minute and a
+        // fork further on was never reached (regtest 1213-045621 obligations: ref7 won f0f92443
+        // at 05:31:40Z and first tried to claim it at 07:01:36Z, after a restart reshuffled the map).
+        let armed_ledger_ids = {
+            let tried = claim_pass_tried().lock().unwrap();
+            claim_pass_order(armed_ledger_ids, &tried)
+        };
         for ledger_id in armed_ledger_ids {
             let ledger_prefix = ledger_id[..16.min(ledger_id.len())].to_string();
             let started = std::time::Instant::now();
+            claim_pass_tried()
+                .lock()
+                .unwrap()
+                .insert(ledger_id.clone(), started);
 
             // Check if we've already claimed/yielded (completed marker)
             let completed_marker = self
@@ -7758,5 +7771,58 @@ mod yield_self_check_tests {
             v(&reason(Some(claim), Some(qb), None), &confirmed),
             ReentryVerdict::Invalid
         );
+    }
+}
+
+/// When this process last tried each armed fork's round-1 claim or yield
+/// (`auto_lottery_claim_or_yield`, which visits the least recently tried first).
+fn claim_pass_tried(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static P: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+/// `ids` in the order a claim pass tries them: never tried first, then the least recently tried;
+/// ties by id, so the order is deterministic.
+pub(crate) fn claim_pass_order(
+    mut ids: Vec<String>,
+    tried: &std::collections::HashMap<String, std::time::Instant>,
+) -> Vec<String> {
+    ids.sort_by(|a, b| tried.get(a).cmp(&tried.get(b)).then_with(|| a.cmp(b)));
+    ids
+}
+
+#[cfg(test)]
+mod claim_pass_order_tests {
+    use super::claim_pass_order;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn never_tried_first_then_the_least_recently_tried() {
+        let t0 = Instant::now();
+        let mut tried = HashMap::new();
+        tried.insert("a".to_string(), t0 + Duration::from_secs(2));
+        tried.insert("b".to_string(), t0);
+        let got = claim_pass_order(vec!["a".into(), "b".into(), "c".into()], &tried);
+        assert_eq!(got, vec!["c", "b", "a"]);
+    }
+
+    /// regtest 1213-045621 obligations: a pass cancelled after its first fork still moves that
+    /// fork to the back, so the next pass reaches the others.
+    #[test]
+    fn a_cancelled_pass_still_rotates() {
+        let mut tried = HashMap::new();
+        let ids: Vec<String> = vec!["x".into(), "y".into(), "z".into()];
+        let mut reached = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let first = claim_pass_order(ids.clone(), &tried)[0].clone();
+            tried.insert(first.clone(), Instant::now()); // stamped, then the pass is cancelled
+            reached.insert(first);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(reached.len(), 3);
     }
 }

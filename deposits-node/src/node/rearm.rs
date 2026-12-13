@@ -907,29 +907,45 @@ fn rearm_first_seen() -> &'static std::sync::Mutex<HashMap<String, std::time::In
 /// The dispute a re-arm pass visits next, of `ids` (our forks now), or None once none is due,
 /// which ends the pass (every visit schedules its next pass at least 30 s on).
 ///
-/// A dispute already passed over (one with a scheduled `next` pass) is taken before one never
-/// passed over, earliest due first: those are the live rounds, re-checked every 30-60 s, and an
-/// arm window is ~72 blocks.  Of the never-passed, the most recently FIRST SEEN goes first: after
-/// a restart every fork is never-passed, and the old ones are the slow ones (a spend beyond the
-/// backend's scan window is a 4320-block walk); a dispute that begins during that backlog is
-/// the one with a window to make.  Ties by id, so the choice is deterministic.
+/// Due disputes are taken in the order they became due: one already passed over at its scheduled
+/// `next`, one that began after this process first saw its forks (a NEW dispute) at the moment it
+/// was first seen.  Ties by id, so the choice is deterministic.  The restart's backlog (the forks
+/// first seen together, at the earliest first-seen) comes after both: an old dispute can be a
+/// 4320-block walk for a spend beyond the backend's scan window, and a live round must not queue
+/// behind those.  Of the backlog, the most recently first seen goes first.
+///
+/// A new dispute used to wait until no passed-over dispute was due at all.  A node with dozens of
+/// old unclaimed lotteries has one due nearly always (each is re-checked every 60 s, a failing one
+/// every 300 s, and a visit fetches the ledger's whole chain), so a dispute that began after a
+/// restart was first visited 42-43 minutes later and missed its round-2 arm windows (regtest
+/// rearm-rust 1213-081019 and 1213-085842: ref7 restarted 08:12:10 and 09:00:17, never armed W).
 pub(crate) fn next_rearm_target(
     ids: &[String],
     next: &HashMap<String, std::time::Instant>,
     first_seen: &HashMap<String, std::time::Instant>,
     now: std::time::Instant,
 ) -> Option<String> {
-    let due = ids
+    let startup = first_seen.values().min().copied();
+    let due: Vec<&String> = ids
         .iter()
-        .filter(|id| rearm_pass_due(next.get(*id).copied(), now));
-    let passed = due
-        .clone()
-        .filter_map(|id| next.get(id).map(|t| (*t, id)))
+        .filter(|id| rearm_pass_due(next.get(*id).copied(), now))
+        .collect();
+    // When each due dispute became due: its scheduled pass, or (a new dispute) when first seen.
+    let became_due = |id: &String| -> Option<std::time::Instant> {
+        next.get(id).copied().or_else(|| {
+            let seen = first_seen.get(id).copied()?;
+            (Some(seen) > startup).then_some(seen)
+        })
+    };
+    let ready = due
+        .iter()
+        .filter_map(|id| became_due(id).map(|t| (t, *id)))
         .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    if let Some((_, id)) = passed {
+    if let Some((_, id)) = ready {
         return Some(id.clone());
     }
-    due.filter(|id| !next.contains_key(*id))
+    due.into_iter()
+        .filter(|id| !next.contains_key(*id))
         .max_by(|a, b| {
             let sa = first_seen.get(*a).copied().unwrap_or(now);
             let sb = first_seen.get(*b).copied().unwrap_or(now);
@@ -1129,7 +1145,21 @@ impl Node {
                 }
                 let next = next_rearm_pass().lock().unwrap();
                 match next_rearm_target(&ids, &next, &seen, now) {
-                    Some(id) => id,
+                    Some(id) => {
+                        // A dispute's first visit, with how long it waited for one: the visits
+                        // themselves log at DEBUG, and a dispute starved of its first visit
+                        // (regtest rearm-rust 1213-081019) left no trace at all.
+                        if !next.contains_key(&id) {
+                            tracing::info!(
+                                "re-arm {}: first pass, {} s after its fork was first seen",
+                                &id[..16],
+                                seen.get(&id)
+                                    .map(|t| now.saturating_duration_since(*t).as_secs())
+                                    .unwrap_or(0)
+                            );
+                        }
+                        id
+                    }
                     None => break,
                 }
             };
@@ -1967,6 +1997,37 @@ mod backoff_tests {
         assert_ne!(next_rearm_target(&ids, &next, &seen, t4), Some(old_a.clone()));
         // Two passed-over disputes due at once: the earlier-due first.
         assert_eq!(next_rearm_target(&ids, &next, &seen, t4), Some(fresh));
+    }
+
+    /// regtest rearm-rust 1213-081019 / 1213-085842: old disputes re-checked every 60 s keep one
+    /// passed-over dispute due at nearly every choice; a dispute that began after the restart is
+    /// taken in its turn (when it became due), not only once none of those is due.
+    #[test]
+    fn a_new_dispute_is_not_starved_by_due_passed_ones() {
+        let t0 = Instant::now();
+        let id = |c: char| c.to_string().repeat(64);
+        let (old_x, old_y, fresh) = (id('1'), id('2'), id('9'));
+        let mut next: HashMap<String, Instant> = HashMap::new();
+        let mut seen: HashMap<String, Instant> = HashMap::new();
+        seen.insert(old_x.clone(), t0);
+        seen.insert(old_y.clone(), t0);
+        let t1 = t0 + Duration::from_secs(600);
+        next.insert(old_x.clone(), t1 - Duration::from_secs(5)); // due before fresh began
+        next.insert(old_y.clone(), t1 + Duration::from_secs(5)); // due after
+        seen.insert(fresh.clone(), t1);
+        let ids = vec![old_x.clone(), old_y.clone(), fresh.clone()];
+        let now = t1 + Duration::from_secs(10);
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, now),
+            Some(old_x.clone())
+        );
+        next.insert(old_x.clone(), now + Duration::from_secs(60));
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, now),
+            Some(fresh.clone())
+        );
+        next.insert(fresh.clone(), now + Duration::from_secs(60));
+        assert_eq!(next_rearm_target(&ids, &next, &seen, now), Some(old_y));
     }
 
     #[test]
