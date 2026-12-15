@@ -912,7 +912,17 @@ fn rearm_first_seen() -> &'static std::sync::Mutex<HashMap<String, std::time::In
 /// was first seen.  Ties by id, so the choice is deterministic.  The restart's backlog (the forks
 /// first seen together, at the earliest first-seen) comes after both: an old dispute can be a
 /// 4320-block walk for a spend beyond the backend's scan window, and a live round must not queue
-/// behind those.  Of the backlog, the most recently first seen goes first.
+/// behind those.  Of the backlog, the most recently first seen goes first, then the fork whose
+/// newest update names the greatest block height (`recency`), then by id.
+///
+/// The backlog is ordered by the chain and not by id because "first seen" is when this DRIVER
+/// first looked, not when the fork began.  The driver's first pass runs on the main loop's
+/// periodic tick, ~2-2.5 min after the node starts, so a dispute that began in between is first
+/// seen together with every old fork, and was taken in id order behind them at ~13 s a visit
+/// (regtest rearm-rust 1213-135619, 223349, 225028, 230739: forks db7cb970, 7a665e9c, cb2fc94d,
+/// 7004d77b began 29-55 s after ref7 started, the driver first looked 2-2.5 min after it, and
+/// 12.5 min later it had reached 2c72a4a2, 3f7395e6, 3f7395e6, 3a0a1fb2; n9g's two passes were
+/// the two forks whose ids sorted below where that walk had got to).
 ///
 /// A new dispute used to wait until no passed-over dispute was due at all.  A node with dozens of
 /// old unclaimed lotteries has one due nearly always (each is re-checked every 60 s, a failing one
@@ -923,6 +933,7 @@ pub(crate) fn next_rearm_target(
     ids: &[String],
     next: &HashMap<String, std::time::Instant>,
     first_seen: &HashMap<String, std::time::Instant>,
+    recency: &HashMap<String, u32>,
     now: std::time::Instant,
 ) -> Option<String> {
     let startup = first_seen.values().min().copied();
@@ -949,7 +960,9 @@ pub(crate) fn next_rearm_target(
         .max_by(|a, b| {
             let sa = first_seen.get(*a).copied().unwrap_or(now);
             let sb = first_seen.get(*b).copied().unwrap_or(now);
-            sa.cmp(&sb).then_with(|| b.cmp(a))
+            let ra = recency.get(*a).copied().unwrap_or(0);
+            let rb = recency.get(*b).copied().unwrap_or(0);
+            sa.cmp(&sb).then(ra.cmp(&rb)).then_with(|| b.cmp(a))
         })
         .cloned()
 }
@@ -1123,18 +1136,29 @@ impl Node {
         loop {
             // Only our forks under strict-lottery-v8 (read locally: the pass itself fetches the
             // ledger's whole chain from the relay).
+            // With each, the block height its fork's newest update names (0: none; the last in
+            // the history, O(1) under the ledgers lock): the order of the restart's backlog
+            // (NEXT-REARM-TARGET).
+            let mut recency: HashMap<String, u32> = HashMap::new();
             let ids: Vec<String> = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 ledgers
                     .iter()
-                    .filter(|(k, arc)| {
+                    .filter_map(|(k, arc)| {
                         let l = arc.read().unwrap();
-                        is_our_fork(k, &l.state.parent_pubkey, &self.node_id)
+                        if !(is_our_fork(k, &l.state.parent_pubkey, &self.node_id)
                             && deposits_core::types::ruleset_strict_lottery(
                                 &l.state.active_ruleset_name,
-                            )
+                            ))
+                        {
+                            return None;
+                        }
+                        let id = k[..64].to_string();
+                        let h = l.history.last().map_or(0, |u| u.block_height);
+                        let e = recency.entry(id.clone()).or_insert(0);
+                        *e = (*e).max(h);
+                        Some(id)
                     })
-                    .map(|(k, _)| k[..64].to_string())
                     .collect()
             };
             let now = std::time::Instant::now();
@@ -1144,7 +1168,7 @@ impl Node {
                     seen.entry(id.clone()).or_insert(now);
                 }
                 let next = next_rearm_pass().lock().unwrap();
-                match next_rearm_target(&ids, &next, &seen, now) {
+                match next_rearm_target(&ids, &next, &seen, &recency, now) {
                     Some(id) => {
                         // A dispute's first visit, with how long it waited for one: the visits
                         // themselves log at DEBUG, and a dispute starved of its first visit
@@ -1963,40 +1987,59 @@ mod backoff_tests {
         let (old_a, old_b, old_c, fresh) = (id('1'), id('2'), id('3'), id('9'));
         let mut next: HashMap<String, Instant> = HashMap::new();
         let mut seen: HashMap<String, Instant> = HashMap::new();
+        let rec: HashMap<String, u32> = HashMap::new();
         for o in [&old_a, &old_b, &old_c] {
             seen.insert(o.clone(), t0);
         }
         let mut ids = vec![old_c.clone(), old_a.clone(), old_b.clone()];
 
         // The restart's backlog: never passed over, all first seen together -> by id.
-        assert_eq!(next_rearm_target(&ids, &next, &seen, t0), Some(old_a.clone()));
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, &rec, t0),
+            Some(old_a.clone())
+        );
         next.insert(old_a.clone(), t0 + Duration::from_secs(3600)); // ended: an hour
 
         // While old_a's walk ran, a dispute began: it goes before old_b and old_c.
         let t1 = t0 + Duration::from_secs(600);
         ids.push(fresh.clone());
         seen.insert(fresh.clone(), t1);
-        assert_eq!(next_rearm_target(&ids, &next, &seen, t1), Some(fresh.clone()));
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, &rec, t1),
+            Some(fresh.clone())
+        );
         next.insert(fresh.clone(), t1 + Duration::from_secs(60)); // idle: window not open
 
         // Then the backlog, until the fresh dispute is due again: it goes first, every time.
         let t2 = t1 + Duration::from_secs(10);
-        assert_eq!(next_rearm_target(&ids, &next, &seen, t2), Some(old_b.clone()));
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, &rec, t2),
+            Some(old_b.clone())
+        );
         next.insert(old_b.clone(), t2 + Duration::from_secs(3600));
         let t3 = t1 + Duration::from_secs(300); // old_b's walk took minutes
-        assert_eq!(next_rearm_target(&ids, &next, &seen, t3), Some(fresh.clone()));
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, &rec, t3),
+            Some(fresh.clone())
+        );
         next.insert(fresh.clone(), t3 + Duration::from_secs(30)); // armed: progress
-        assert_eq!(next_rearm_target(&ids, &next, &seen, t3), Some(old_c.clone()));
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, &rec, t3),
+            Some(old_c.clone())
+        );
         next.insert(old_c.clone(), t3 + Duration::from_secs(3600));
 
         // Nothing due: the pass ends.
-        assert_eq!(next_rearm_target(&ids, &next, &seen, t3), None);
+        assert_eq!(next_rearm_target(&ids, &next, &seen, &rec, t3), None);
         // A fork gone from the ledgers (pruned) is not chosen even when due.
         let t4 = t3 + Duration::from_secs(7200);
         ids.retain(|i| *i != old_a);
-        assert_ne!(next_rearm_target(&ids, &next, &seen, t4), Some(old_a.clone()));
+        assert_ne!(
+            next_rearm_target(&ids, &next, &seen, &rec, t4),
+            Some(old_a.clone())
+        );
         // Two passed-over disputes due at once: the earlier-due first.
-        assert_eq!(next_rearm_target(&ids, &next, &seen, t4), Some(fresh));
+        assert_eq!(next_rearm_target(&ids, &next, &seen, &rec, t4), Some(fresh));
     }
 
     /// regtest rearm-rust 1213-081019 / 1213-085842: old disputes re-checked every 60 s keep one
@@ -2009,6 +2052,7 @@ mod backoff_tests {
         let (old_x, old_y, fresh) = (id('1'), id('2'), id('9'));
         let mut next: HashMap<String, Instant> = HashMap::new();
         let mut seen: HashMap<String, Instant> = HashMap::new();
+        let rec: HashMap<String, u32> = HashMap::new();
         seen.insert(old_x.clone(), t0);
         seen.insert(old_y.clone(), t0);
         let t1 = t0 + Duration::from_secs(600);
@@ -2018,16 +2062,78 @@ mod backoff_tests {
         let ids = vec![old_x.clone(), old_y.clone(), fresh.clone()];
         let now = t1 + Duration::from_secs(10);
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, now),
+            next_rearm_target(&ids, &next, &seen, &rec, now),
             Some(old_x.clone())
         );
         next.insert(old_x.clone(), now + Duration::from_secs(60));
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, now),
+            next_rearm_target(&ids, &next, &seen, &rec, now),
             Some(fresh.clone())
         );
         next.insert(fresh.clone(), now + Duration::from_secs(60));
-        assert_eq!(next_rearm_target(&ids, &next, &seen, now), Some(old_y));
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, &rec, now),
+            Some(old_y)
+        );
+    }
+
+    /// regtest rearm-rust 1213-135619 / 223349 / 225028 / 230739: the dispute began 29-55 s after
+    /// the restart, before the driver's first pass (~2-2.5 min), so it was first seen together
+    /// with ~180 old forks and taken in id order behind them; 12.5 min later the walk had not
+    /// reached it.  The backlog goes newest fork first, by the block height its newest update
+    /// names, and the new dispute is the first visit of the pass.
+    #[test]
+    fn a_dispute_begun_before_the_first_pass_is_not_queued_by_id() {
+        let t0 = Instant::now();
+        let id = |c: char| c.to_string().repeat(64);
+        let (old_a, old_b, old_c, fresh) = (id('0'), id('2'), id('3'), id('7'));
+        let next: HashMap<String, Instant> = HashMap::new();
+        let mut seen: HashMap<String, Instant> = HashMap::new();
+        let mut rec: HashMap<String, u32> = HashMap::new();
+        for (o, h) in [
+            (&old_a, 77_194),
+            (&old_b, 3_261),
+            (&old_c, 0),
+            (&fresh, 90_925),
+        ] {
+            seen.insert(o.clone(), t0);
+            rec.insert(o.clone(), h);
+        }
+        let ids = vec![old_a.clone(), old_b.clone(), old_c.clone(), fresh.clone()];
+        // Before: by id, so `fresh` came last.  Now newest first, the unnamed (0) last.
+        let mut next = next.clone();
+        let mut order = Vec::new();
+        while let Some(t) = next_rearm_target(&ids, &next, &seen, &rec, t0) {
+            next.insert(t.clone(), t0 + Duration::from_secs(3600));
+            order.push(t);
+        }
+        assert_eq!(
+            order,
+            vec![fresh.clone(), old_a.clone(), old_b.clone(), old_c.clone()]
+        );
+        // Equal heights tie by id, so the choice stays deterministic.
+        rec.insert(old_b.clone(), 77_194);
+        let next: HashMap<String, Instant> = HashMap::new();
+        rec.insert(fresh.clone(), 0);
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, &rec, t0),
+            Some(old_a.clone())
+        );
+        // Once visited and idle (60 s), it is due again ahead of the whole backlog.
+        rec.insert(fresh.clone(), 90_925);
+        let mut next: HashMap<String, Instant> = HashMap::new();
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, &rec, t0),
+            Some(fresh.clone())
+        );
+        next.insert(fresh.clone(), t0 + Duration::from_secs(60));
+        assert_eq!(
+            next_rearm_target(&ids, &next, &seen, &rec, t0),
+            Some(old_a.clone())
+        );
+        next.insert(old_a.clone(), t0 + Duration::from_secs(3600));
+        let t1 = t0 + Duration::from_secs(61);
+        assert_eq!(next_rearm_target(&ids, &next, &seen, &rec, t1), Some(fresh));
     }
 
     #[test]
