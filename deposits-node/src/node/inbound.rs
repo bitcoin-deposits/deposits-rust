@@ -852,7 +852,7 @@ impl Node {
                     )
                     .iter()
                     .rev()
-                    .find(|u| updates_equivocate(u, &inbound.update))
+                    .find(|u| inbound_equivocates(u, &inbound.update))
                     .cloned()
                     .filter(|_| {
                         inbound_binds_to_ledger(&inbound.update, &l.state.ledger_id, &l.history)
@@ -2834,11 +2834,25 @@ pub(crate) fn inbound_binds_to_ledger(
         .any(|h| h.chain_hash() == update.previous_hash)
 }
 
+/// The pair a member may enter a dispute on: [`updates_equivocate`], and BOTH operator signatures
+/// verify. An update whose signature fails is no one's, never one side of an equivocation (DEP-06,
+/// vector `equivocation_detect.json`). `updates_equivocate` alone took a stranger's branch under
+/// the operator's key with a random signature for double-signing: both reference members disputed
+/// and armed against an honest ledger and refused to cosign it from then on ("deposed: we
+/// disputed this ledger"), regtest 1213-200635 invalid-branch, bed90cf0 seq 12. The receivers'
+/// `verify_equivocation` rejects such a proof, but this node had already entered and armed.
+pub(crate) fn inbound_equivocates(
+    committed: &deposits_core::types::SignedLedgerUpdate,
+    incoming: &deposits_core::types::SignedLedgerUpdate,
+) -> bool {
+    updates_equivocate(committed, incoming)
+        && incoming.verify_operator_signature().is_ok()
+        && committed.verify_operator_signature().is_ok()
+}
+
 /// Two updates double-sign the same slot: same ledger + sequence + operator,
 /// but different `content_hash`. That's provable equivocation (each bears the
-/// operator's signature). Pure so it's unit-testable; `verify_equivocation`
-/// re-checks the same invariant on every receiver (defense in depth), so a
-/// false positive here can't drive a confiscation on its own.
+/// operator's signature, which this does NOT check: [`inbound_equivocates`] does).
 pub(crate) fn updates_equivocate(
     a: &deposits_core::types::SignedLedgerUpdate,
     b: &deposits_core::types::SignedLedgerUpdate,
@@ -3335,6 +3349,38 @@ mod equivocation_detection_tests {
         let a = upd([1u8; 32], 11080, op, [0xAA; 32]);
         let b = upd([2u8; 32], 11080, op, [0xBB; 32]);
         assert!(!updates_equivocate(&a, &b));
+    }
+}
+
+#[cfg(test)]
+mod equivocation_detect_vector {
+    use super::inbound_equivocates;
+    use deposits_core::tlv::TlvDecode;
+    use deposits_core::types::SignedLedgerUpdate;
+
+    /// `equivocation_detect.json` (shared with cl-deposits and the spec): whether a held update and
+    /// an incoming one at the same slot are the operator double-signing it.
+    #[test]
+    fn detection_matches_the_shared_vector() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/equivocation_detect.json"))
+                .unwrap();
+        let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
+        let mut n = 0;
+        for c in v["cases"].as_array().unwrap() {
+            let (a, b) = (
+                dec(c["ours"].as_str().unwrap()),
+                dec(c["incoming"].as_str().unwrap()),
+            );
+            assert_eq!(
+                inbound_equivocates(&a, &b),
+                c["equivocation"].as_bool().unwrap(),
+                "equivocation_detect: {}",
+                c["name"]
+            );
+            n += 1;
+        }
+        assert_eq!(n, 8);
     }
 }
 
