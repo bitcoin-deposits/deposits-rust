@@ -684,8 +684,9 @@ async fn a_forged_rival_is_no_conflict() {
             assert!(actors[&id(&c)].try_send(LedgerEvent::Inbound(Box::new(u.clone()))));
         }
     }
-    m.node.report_conflict(&id(&c), &forged);
     holds(&m, &c).await;
+    assert!(m.node.conflict_with(&id(&c), &forged).is_none());
+    m.node.report_conflict(&id(&c), &forged);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_undisputed(&m, &c);
 }
