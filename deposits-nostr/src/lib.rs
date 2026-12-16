@@ -5484,17 +5484,6 @@ impl NostrTransport {
             }
         }
 
-        // Requests that name us (`#p`), whatever ledger they name: one at a ledger we do not operate,
-        // and so are not subscribed to, is answered with that, not silence (DEP-05 §Consent).
-        let since = nostr_sdk::Timestamp::now() - 5;
-        for f in filters.clone() {
-            filters.push(
-                f.remove_kinds([Kind::EncryptedDirectMessage])
-                    .kind(Kind::Custom(KIND_LEDGER_REQUEST))
-                    .since(since),
-            );
-        }
-
         self.client
             .subscribe(filters, None)
             .await
