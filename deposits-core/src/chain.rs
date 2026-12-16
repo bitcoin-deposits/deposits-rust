@@ -253,11 +253,14 @@ pub fn verified_ledger(
 
 /// [`verified_ledger`] for a caller that has already checked each of `authentic`
 /// ([`crate::SignedLedgerUpdate::verify_authentic`]) and keeps them where no one else writes.
+///
+/// A reader acts on what it reads (it reveals a preimage against a lock), so its chain also
+/// holds no update that breaks a rule: one that does, though its operator signed it and its
+/// quorum cosigned it, is evidence against them (DEP-06), and it and what follows it are absent.
 pub fn ledger_of_authentic(
     authentic: &[crate::SignedLedgerUpdate],
     ledger_id: &str,
 ) -> Result<crate::ledger::Ledger, String> {
-    use crate::validation::{LedgerConformanceValidator, LedgerExport};
     let mut id = [0u8; 32];
     hex::decode_to_slice(ledger_id, &mut id).map_err(|_| "not a ledger id".to_string())?;
     let of_it: Vec<crate::SignedLedgerUpdate> = authentic
@@ -272,14 +275,74 @@ pub fn ledger_of_authentic(
                 of_it.len()
             )
         })?;
-    let chain = valid_chain_from_genesis(
-        &of_it,
-        Default::default(),
+    let mut banned = std::collections::HashSet::new();
+    loop {
+        let chain =
+            valid_chain_from_genesis(&of_it, banned.clone(), operator, &reserves, genesis_block);
+        let (ledger, broke) = conforming(operator, &reserves, genesis_block, &chain)?;
+        match broke {
+            // Step around it, as around any refused update: another branch may be the ledger.
+            Some(bad) if banned.len() < MAX_EXCLUSIONS => {
+                banned.insert(bad);
+            }
+            _ => return Ok(ledger),
+        }
+    }
+}
+
+/// `chain` replayed, each update applied and judged against the rules (as a cosigner judges it
+/// before it signs): the ledger up to the first that breaks one, and that one's chain hash.
+fn conforming(
+    operator: bitcoin::secp256k1::PublicKey,
+    reserves: &str,
+    genesis_block: u32,
+    chain: &[crate::SignedLedgerUpdate],
+) -> Result<(crate::ledger::Ledger, Option<[u8; 32]>), String> {
+    use crate::ledger::{Ledger, LedgerRole};
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    let authorizer = crate::dep16::Dep16Authorizer::new();
+    let mut ledger = Ledger::new(
         operator,
-        &reserves,
+        reserves.to_string(),
+        LedgerRole::Partner,
+        Vec::new(),
         genesis_block,
     );
-    let export = LedgerExport::new(id, genesis_block, operator, reserves, chain, 0);
-    LedgerConformanceValidator::validate_state_transitions(&export)
-        .map_err(|e| format!("the chain does not replay: {e}"))
+    for update in chain {
+        let seq = update.sequence_number;
+        let op = LedgerOperation::tlv_decode(&update.message)
+            .map_err(|e| format!("seq {seq}: does not decode: {e:?}"))?;
+        let ctx = deposits_protocol::types::ApplyCtx {
+            height: update.block_height,
+            seq,
+            hash: update.chain_hash(),
+        };
+        let (next, violations) = deposits_protocol::types::with_apply_ctx(ctx, || {
+            ledger
+                .state
+                .apply_with_verifier(&op, &authorizer, update.block_height)
+        })
+        .map_err(|e| format!("seq {seq}: the chain does not replay: {e}"))?;
+        if let Some(v) = violations
+            .iter()
+            .find(|v| deposits_protocol::fraud::proves_non_conformance(v))
+        {
+            tracing::warn!(
+                "ledger {}...: seq {seq} breaks a rule ({v}); it and what follows are not read",
+                &hex::encode(update.ledger_id)[..16]
+            );
+            return Ok((ledger, Some(update.chain_hash())));
+        }
+        ledger.state = next;
+        ledger.state.sequence = seq;
+        ledger.state.chain_tip_hash = update.chain_hash();
+        if matches!(op, LedgerOperation::QuorumBegin { .. }) {
+            ledger
+                .state
+                .note_quorum_begin(update.block_height, seq, update.content_hash);
+        }
+        ledger.history.push(update.clone());
+    }
+    Ok((ledger, None))
 }

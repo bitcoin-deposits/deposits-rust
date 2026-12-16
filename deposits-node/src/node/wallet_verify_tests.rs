@@ -6,7 +6,7 @@
 use super::test_net::{Chain, TestNet};
 use super::verified_inbound_tests::{id, kp, ledger, publish_old, publisher, OP};
 use bitcoin::secp256k1::Keypair;
-use deposits_core::messages::LedgerOperation;
+use deposits_core::messages::{BalanceCommitment, LedgerOperation};
 use deposits_core::types::{
     compute_deposit_id, DescriptorWitness, FeeStructure, TransferFeeSchedule,
 };
@@ -15,17 +15,40 @@ use deposits_wallet::wallet_cli::swap::{watch_for_lock, watch_for_reveal};
 use deposits_wallet::wallet_cli::view::LedgerView;
 use deposits_wallet::wallet_cli::WalletRequests;
 
-const HASH: &str = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8";
 const AMOUNT: u64 = 250_000;
+const PREIMAGE: [u8; 32] = [0x22; 32];
+const PAYER: u8 = 40;
+const US: u8 = 41;
+
+/// The hash our preimage opens, in hex.
+fn hash() -> String {
+    use bitcoin::hashes::{sha256, Hash};
+    hex::encode(sha256::Hash::hash(&PREIMAGE).to_byte_array())
+}
 
 fn members() -> [Keypair; 3] {
     [kp(10), kp(11), kp(12)]
 }
 
-fn open(descriptor: &str) -> LedgerOperation {
+fn descriptor(seed: u8) -> String {
+    format!("pk({})", hex::encode(kp(seed).public_key().serialize()))
+}
+
+fn deposit(seed: u8) -> [u8; 16] {
+    compute_deposit_id(&descriptor(seed))
+}
+
+fn after(balance: u64, locked: u64) -> Option<BalanceCommitment> {
+    Some(BalanceCommitment {
+        balance_after: balance,
+        locked_after: locked,
+    })
+}
+
+fn open(seed: u8) -> LedgerOperation {
     LedgerOperation::DepositOpen {
-        deposit_id: compute_deposit_id(descriptor),
-        descriptor: descriptor.to_string(),
+        deposit_id: deposit(seed),
+        descriptor: descriptor(seed),
         fees: Some(FeeStructure::default()),
         transfer_fees: Some(TransferFeeSchedule {
             fixed_msats: 0,
@@ -38,27 +61,32 @@ fn open(descriptor: &str) -> LedgerOperation {
         fee_change_after_blocks: None,
         fee_change_notice_blocks: None,
         fee_change_limit_bps: None,
-        commitment: None,
+        commitment: after(0, 0),
     }
 }
 
+/// The payer's signed lock of `AMOUNT` to us behind our hash; `nonce` tells one from another.
 fn lock(nonce: u8) -> LedgerOperation {
-    LedgerOperation::TransferLock {
+    let op = LedgerOperation::TransferLock {
         transfer_nonce: [nonce; 32],
-        source_deposit_id: compute_deposit_id("pk(payer)"),
-        destination_deposit_id: compute_deposit_id("pk(us)"),
+        source_deposit_id: deposit(PAYER),
+        destination_deposit_id: deposit(US),
         amount: AMOUNT,
         fee: 0,
-        completion_script: format!("sha256({HASH})"),
+        completion_script: format!("sha256({})", hash()),
         timeout_height: 900,
         transfer_id: [nonce; 32],
-        nonce: 0,
-        expiry: u32::MAX,
-        witness: DescriptorWitness {
-            stack: vec![vec![0x11; 64]],
-        },
+        nonce: nonce as u64,
+        expiry: 100,
+        witness: DescriptorWitness::new(),
         commitment: None,
+    };
+    // The depositor signs the operation; the operator states the balances after it.
+    let mut op = deposits_core::signing::sign_op(op, &kp(PAYER).secret_key()).unwrap();
+    if let LedgerOperation::TransferLock { commitment, .. } = &mut op {
+        *commitment = after(1_000_000, AMOUNT);
     }
+    op
 }
 
 /// A ledger of a three-member quorum where a payer holds a balance and we hold a deposit.
@@ -66,16 +94,16 @@ fn funded(net: &TestNet) -> Chain {
     let mut c = ledger(net, &members(), 1);
     let m = members();
     let all: Vec<&Keypair> = m.iter().collect();
-    c.push(&kp(OP), open("pk(payer)"), 31, &all);
-    c.push(&kp(OP), open("pk(us)"), 31, &all);
+    c.push(&kp(OP), open(PAYER), 31, &all);
+    c.push(&kp(OP), open(US), 31, &all);
     let credit = LedgerOperation::InvoiceCredit {
         payment_hash: [3; 32],
-        deposit_id: compute_deposit_id("pk(payer)"),
+        deposit_id: deposit(PAYER),
         amount: 1_000_000,
         invoice_id: "inv-1".into(),
         sequence_number: 1,
         wallet_authorization: None,
-        commitment: None,
+        commitment: after(1_000_000, 0),
     };
     c.push(&kp(OP), credit, 31, &all);
     c
@@ -114,7 +142,9 @@ async fn wallet(net: &TestNet) -> crate::nostr::NostrTransport {
 async fn a_forged_lock_releases_no_preimage() {
     let net = TestNet::new(100).await;
     let mut c = funded(&net);
-    let us = compute_deposit_id("pk(us)");
+    let us = deposit(US);
+    let hash = hash();
+    let hash = hash.as_str();
     publish_old(&net, &c.updates).await;
     let p = publisher(&net).await;
     for u in forged_locks(&c) {
@@ -122,7 +152,7 @@ async fn a_forged_lock_releases_no_preimage() {
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let w = wallet(&net).await;
-    let seen = watch_for_lock(&w, &id(&c), HASH, us, AMOUNT, 4).await;
+    let seen = watch_for_lock(&w, &id(&c), hash, us, AMOUNT, 4).await;
     assert!(
         seen.is_err(),
         "the wallet would reveal its preimage against forged lock {:?}",
@@ -136,7 +166,7 @@ async fn a_forged_lock_releases_no_preimage() {
         .await
         .unwrap();
     assert_eq!(
-        watch_for_lock(&w, &id(&c), HASH, us, AMOUNT, 20)
+        watch_for_lock(&w, &id(&c), hash, us, AMOUNT, 20)
             .await
             .unwrap(),
         [1; 32]
@@ -149,8 +179,8 @@ async fn a_forged_lock_releases_no_preimage() {
         script_witness: DescriptorWitness {
             stack: vec![vec![preimage; 32]],
         },
-        commitment: None,
-        dest_commitment: None,
+        commitment: after(1_000_000 - AMOUNT, 0),
+        dest_commitment: after(AMOUNT, 0),
     };
     let mut strangers = c.clone();
     strangers.push(&kp(66), complete(0x66), 33, &[]);
@@ -167,7 +197,7 @@ async fn a_forged_lock_releases_no_preimage() {
         watch_for_reveal(&w, &id(&c), [1; 32], 20).await.unwrap(),
         [0x22; 32]
     );
-    assert!(watch_for_lock(&w, &id(&c), HASH, us, AMOUNT, 3)
+    assert!(watch_for_lock(&w, &id(&c), hash, us, AMOUNT, 3)
         .await
         .is_err());
 }
@@ -256,4 +286,170 @@ async fn a_ledger_without_its_genesis_is_unverified() {
         format!("verified through seq {}", c.updates.len() - 1)
     );
     assert!(view.is_member(&kp(11).public_key()) && !view.is_member(&kp(67).public_key()));
+}
+
+const CHAIN_VECTOR: &str = include_str!("../../tests/vectors/verified_chain.json");
+
+fn hexes(us: &[SignedLedgerUpdate]) -> Vec<String> {
+    use deposits_core::TlvEncode;
+    us.iter().map(|u| hex::encode(u.tlv_encode())).collect()
+}
+
+/// What `verified_ledger` makes of `updates`: the chain's hashes and its operator, or nothing.
+fn verdict(updates: &[SignedLedgerUpdate], ledger_id: &str) -> serde_json::Value {
+    match deposits_core::chain::verified_ledger(updates, ledger_id) {
+        Ok(l) => serde_json::json!({
+            "verified": true,
+            "operator": hex::encode(l.state.parent_pubkey.serialize()),
+            "chain": l.history.iter().map(|u| hex::encode(u.chain_hash())).collect::<Vec<_>>(),
+        }),
+        Err(_) => serde_json::json!({ "verified": false }),
+    }
+}
+
+/// `verified_chain.json`, shared with cl-deposits and the spec: what a reader with no replica
+/// makes of everything a relay returns under a ledger's tag.
+#[test]
+fn verified_chain_vector() {
+    use deposits_core::TlvDecode;
+    let v: serde_json::Value = serde_json::from_str(CHAIN_VECTOR).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 10);
+    for c in cases {
+        let updates: Vec<SignedLedgerUpdate> = c["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
+            })
+            .collect();
+        let got = verdict(&updates, c["ledger_id"].as_str().unwrap());
+        for k in ["verified", "operator", "chain"] {
+            assert_eq!(got.get(k), c.get(k), "{}: {k}", c["name"]);
+        }
+    }
+}
+
+/// Write the vector: `cargo test -p deposits-node --lib write_verified_chain -- --ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "writes tests/vectors/verified_chain.json"]
+async fn write_verified_chain_vector() {
+    use deposits_core::TlvDecode;
+    let net = TestNet::new(100).await;
+    let c = funded(&net);
+    let m = members();
+    let lid = id(&c);
+    let mut cases: Vec<serde_json::Value> = Vec::new();
+    let mut case = |name: &str, ledger_id: &str, updates: Vec<SignedLedgerUpdate>| {
+        let mut v = verdict(&updates, ledger_id);
+        v["name"] = name.into();
+        v["ledger_id"] = ledger_id.into();
+        v["updates"] = hexes(&updates).into();
+        cases.push(v);
+    };
+    // Newest first, as a relay returns them: the order proves nothing.
+    let rev = |us: &[SignedLedgerUpdate]| us.iter().rev().cloned().collect::<Vec<_>>();
+
+    case("the chain, as a relay returns it", &lid, rev(&c.updates));
+    case("without its LedgerOpen", &lid, rev(&c.updates[1..]));
+    case(
+        "with a gap",
+        &lid,
+        [&c.updates[..4], &c.updates[5..]].concat(),
+    );
+
+    let mut forged = rev(&c.updates);
+    forged.extend(forged_locks(&c));
+    case(
+        "beside it: a stranger's lock, the operator's alone, and one with a bad signature",
+        &lid,
+        forged,
+    );
+
+    let mut locked = c.clone();
+    locked.push(&kp(OP), lock(1), 32, &[&m[0], &m[1]]);
+    let mut both = forged_locks(&c);
+    both.extend(rev(&locked.updates));
+    case(
+        "the lock a majority cosigned, among the forged ones",
+        &lid,
+        both,
+    );
+
+    // The operator alone writes three updates off the tip; its quorum cosigned one.
+    let mut alone = c.clone();
+    for n in 20..23 {
+        alone.push(&kp(OP), lock(n), 32, &[]);
+    }
+    let mut longer = alone.updates.clone();
+    longer.push(locked.updates.last().unwrap().clone());
+    case(
+        "the operator's longer branch, uncosigned, against the cosigned update",
+        &lid,
+        longer,
+    );
+
+    // The operator and a majority sign a lock that states no balance after it, and build on it.
+    let mut broken = c.clone();
+    let mut bare = lock(40);
+    if let LedgerOperation::TransferLock { commitment, .. } = &mut bare {
+        *commitment = None;
+    }
+    broken.push(&kp(OP), bare, 32, &[&m[0], &m[1]]);
+    broken.push(&kp(OP), open(42), 32, &[&m[0], &m[1]]);
+    case(
+        "a cosigned update that breaks a rule, and one built on it",
+        &lid,
+        rev(&broken.updates),
+    );
+
+    // A stranger chains its own updates off the tip, and signs a LedgerOpen under this id.
+    let mut strangers = c.clone();
+    for n in 30..35 {
+        strangers.push(&kp(66), lock(n), 32, &[]);
+    }
+    let mut theirs = Chain::open(&kp(66), "bcrt1qtheirs", 0, 0);
+    theirs.updates[0].ledger_id = c.id;
+    theirs.updates[0].content_hash = theirs.updates[0].compute_hash();
+    let mut all = strangers.updates.clone();
+    all.push(theirs.updates[0].clone());
+    case(
+        "a stranger's branch off the tip, and its LedgerOpen under this id",
+        &lid,
+        all,
+    );
+    case(
+        "only a stranger's LedgerOpen under this id",
+        &lid,
+        theirs.updates.clone(),
+    );
+
+    // A member disputed and acquired the ledger (update_acceptance.json's `acquired`).
+    let ua: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/update_acceptance.json")).unwrap();
+    let acquired: Vec<SignedLedgerUpdate> = ua["chains"]["acquired"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
+        })
+        .collect();
+    let acquired_id = acquired[0].ledger_id_hex();
+    case(
+        "a ledger a member disputed and acquired",
+        &acquired_id,
+        rev(&acquired),
+    );
+
+    let v = serde_json::json!({
+        "_doc": "DEP-02 §Co-signing (What a replica takes; A reader without a replica): which of the updates published under a ledger's tag are the ledger. Shared cl-deposits / deposits-rust vector. Each case gives `updates` (TLV hex, in no particular order: everything a relay returned under the tag) and `ledger_id`. `verified` says whether a chain can be built from the LedgerOpen the id derives from; if so `chain` is the chain hashes of the best valid chain, oldest first, and `operator` who operates the ledger at its end. Every update on the chain is authentic, written by whoever could write it, cosigned at its tier's threshold, and applies; anything else under the tag is absent.",
+        "cases": cases,
+    });
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/verified_chain.json"
+    );
+    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
