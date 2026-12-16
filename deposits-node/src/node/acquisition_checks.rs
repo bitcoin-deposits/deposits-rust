@@ -67,6 +67,33 @@ impl Node {
         self.wallet.chain_backend().get_tx(txid).ok().flatten()
     }
 
+    /// DEP-06 §Phase 4 "An acquire binds once its claim confirms": the acquire `history` ends in
+    /// (no `QuorumBegin` after it) names its author's own claim of the lottery that vault's
+    /// confiscation locked. A vault that descends from the claim is not enough: the winner's claim
+    /// may pay a loser's address, and anybody can make a spend that looks like one.
+    fn check_acquire_binds(&self, history: &[SignedLedgerUpdate]) -> Result<(), String> {
+        use super::acquire_binding::{acquires_in, judge_own_acquire_on, AcquireVerdict};
+        let acquire = acquires_in(history, usize::MAX, None)
+            .pop()
+            .ok_or("no DisputeAcquire")?;
+        let vault = acquire
+            .vault
+            .ok_or("not yet: our replica lacks the QuorumBegin whose vault was confiscated")?;
+        let backend = self.wallet.chain_backend();
+        match judge_own_acquire_on(backend.as_ref(), &vault, &acquire.claim) {
+            (AcquireVerdict::Binds, round) if round >= acquire.min_round => Ok(()),
+            (AcquireVerdict::Unconfirmed, _) => Err(format!(
+                "not yet: the claim {} is unconfirmed or unknown to our chain view",
+                Txid::from_byte_array(acquire.claim.txid)
+            )),
+            (v, _) => Err(format!(
+                "the DisputeAcquire does not bind: {} ({})",
+                Txid::from_byte_array(acquire.claim.txid),
+                v.reason()
+            )),
+        }
+    }
+
     /// DEP-05 §QuorumBegin, for one with no vault to rotate: its `reserves_id` is the script of
     /// the quorum it declares and its outpoint pays that script. After a `DisputeAcquire` also:
     /// the vault is the claim's output moved whole, the reserves cover what the ledger owes, and
@@ -106,6 +133,7 @@ impl Node {
         let Some((claim, _)) = acquire else {
             return Ok(());
         };
+        self.check_acquire_binds(history)?;
         if *new_outpoint_vout != 0 {
             return Err("the vault is not output 0 of its funding transaction".into());
         }
@@ -201,6 +229,7 @@ impl Node {
         let (claim, seq) = open_acquire(&history)
             .ok_or("its custody did not change, or its custodian has begun a quorum")?;
         check_chain_since(&history, seq, state.sequence)?;
+        self.check_acquire_binds(&history)?;
         let vault = |k: &str| -> Result<VaultSpec, String> {
             serde_json::from_value(p.get(k).cloned().unwrap_or_default())
                 .map_err(|e| format!("{k}: {e}"))

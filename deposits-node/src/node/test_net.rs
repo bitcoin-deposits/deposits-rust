@@ -78,6 +78,13 @@ impl FakeChain {
         s.txs.insert(id, (tx, Some(at)));
         OutPoint::new(id, 0)
     }
+    /// `tx`, confirmed in the tip's block, whatever it spends.
+    pub fn confirm(&self, tx: Transaction) -> Txid {
+        let mut s = self.state.lock().unwrap();
+        let (id, at) = (tx.compute_txid(), s.tip);
+        s.txs.insert(id, (tx, Some(at)));
+        id
+    }
     pub fn spender(&self, o: OutPoint) -> Option<Transaction> {
         let s = self.state.lock().unwrap();
         s.txs

@@ -164,6 +164,53 @@ fn with_vault(
     c
 }
 
+/// The confiscation of `vault`, `sats` of it in a lottery's output, confirmed.
+fn confiscated(net: &TestNet, vault: OutPoint, sats: u64) -> OutPoint {
+    let tx = spend_of(
+        vault,
+        bitcoin::Witness::new(),
+        kp(97).x_only_public_key().0,
+        sats,
+    );
+    OutPoint::new(net.chain.confirm(tx), 0)
+}
+
+fn spend_of(
+    from: OutPoint,
+    witness: bitcoin::Witness,
+    to: bitcoin::secp256k1::XOnlyPublicKey,
+    sats: u64,
+) -> bitcoin::Transaction {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: from,
+            witness,
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(sats),
+            script_pubkey: ScriptBuf::new_p2tr(&secp, to, None),
+        }],
+    }
+}
+
+/// `by`'s claim of `lottery` as its sole participant, paying `to`, confirmed: its output 0.
+fn claimed(net: &TestNet, lottery: OutPoint, by: &Keypair, to: ScriptBuf, sats: u64) -> OutPoint {
+    let key = by.x_only_public_key().0;
+    let leaf = bitcoin::script::Builder::new()
+        .push_x_only_key(&key)
+        .push_opcode(bitcoin::opcodes::all::OP_CHECKSIG)
+        .into_script();
+    let witness = bitcoin::Witness::from_slice(&[&[7; 64][..], leaf.as_bytes(), &[0xc0; 33][..]]);
+    let mut tx = spend_of(lottery, witness, key, sats);
+    tx.output[0].script_pubkey = to;
+    OutPoint::new(net.chain.confirm(tx), 0)
+}
+
 /// A ledger whose operator's quorum lapsed, disputed and won by `w`, nothing more: its members
 /// `ms` and the winner each run a node and hold the chain the winner acquired.
 struct World {
@@ -232,7 +279,8 @@ impl World {
             &signers,
         );
         let lvs = c.updates.len() as u64 - 1;
-        let claim = net.chain.fund(w.script(), sats);
+        let lottery = confiscated(&net, OutPoint::new(c_vault(&c), 0), sats + 500);
+        let claim = claimed(&net, lottery, &w.kp, w.script(), sats);
         for (op, h) in [
             (
                 LedgerOperation::DisputeEnter {
@@ -262,7 +310,7 @@ impl World {
                     new_custodian: w.pk(),
                     claim_txid: *claim.txid.as_ref(),
                     new_reserves_address: "bcrt1qclaim".into(),
-                    confiscation_txid: Some([4; 32]),
+                    confiscation_txid: Some(*lottery.txid.as_ref()),
                 },
                 1990,
             ),
