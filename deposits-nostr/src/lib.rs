@@ -317,6 +317,14 @@ pub const TAG_PUBKEY: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::P);
 /// maintaining collision resistance (2^64 possible values).
 const LEDGER_TAG_LEN: usize = 16;
 
+/// Whether `update` carries `ledger_id` (a ledger id in hex, or a longer key that starts with
+/// one). A relay returns whatever was published under the ledger's tag: an authentic update of
+/// another ledger, tagged with this one, is not this ledger's.
+pub fn update_is_of(update: &deposits_protocol::types::SignedLedgerUpdate, ledger_id: &str) -> bool {
+    let id = hex::encode(update.ledger_id);
+    ledger_id.starts_with(&id) || (ledger_id.len() < id.len() && id.starts_with(ledger_id))
+}
+
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
 pub fn ledger_tag(ledger_id: &str) -> &str {
     &ledger_id[..LEDGER_TAG_LEN.min(ledger_id.len())]
@@ -4789,7 +4797,7 @@ impl NostrTransport {
             if let Ok(bytes) = BASE64.decode(&event.content) {
                 if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
-                    if update.sequence_number == seq {
+                    if update.sequence_number == seq && update_is_of(&update, ledger_id) {
                         return Ok(Some(update));
                     }
                 }
@@ -4823,7 +4831,7 @@ impl NostrTransport {
             if let Ok(bytes) = BASE64.decode(&event.content) {
                 if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
-                    if update.sequence_number == seq {
+                    if update.sequence_number == seq && update_is_of(&update, ledger_id) {
                         updates.push(update);
                     }
                 }
@@ -4857,7 +4865,10 @@ impl NostrTransport {
             if let Ok(bytes) = BASE64.decode(&event.content) {
                 if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
-                    if update.sequence_number >= from_seq && update.sequence_number <= to_seq {
+                    if update.sequence_number >= from_seq
+                        && update.sequence_number <= to_seq
+                        && update_is_of(&update, ledger_id)
+                    {
                         updates.push(update);
                     }
                 }
