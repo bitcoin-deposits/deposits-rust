@@ -554,6 +554,10 @@ impl Node {
         &self,
         ledger_id: &str,
     ) -> Result<(usize, Vec<String>), Error> {
+        // What is credited already is read and the rest committed as one step (`credit_lock`): an
+        // offer's credit of the same payment may be under way.
+        let lock = self.credit_lock(ledger_id);
+        let _one = lock.lock().await;
         let Some((r, conf)) = self.residue_owed(ledger_id).await? else {
             return Ok((0, Vec::new()));
         };

@@ -222,6 +222,9 @@ impl Node {
         use bitcoin::secp256k1::rand::RngCore;
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
+        // The room is read and the credit committed as one step (`credit_lock`).
+        let lock = self.credit_lock(&entry.ledger_id);
+        let _one = lock.lock().await;
         if let Some(err) = self.check_direct_credit_room(&entry.ledger_id, amount_msats) {
             return Err(err);
         }

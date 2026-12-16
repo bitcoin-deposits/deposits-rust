@@ -134,6 +134,10 @@ async fn the_winner_credits_the_residue_under_its_new_quorum() {
         "an offer's payment older than the custody is the residue's"
     );
 
+    // two passes at once credit each payment once (`credit_lock`)
+    let pass = || w.w.node.credit_residue(&w.id);
+    let (a, b) = tokio::join!(pass(), pass());
+    assert_eq!(a.unwrap().0 + b.unwrap().0, 2);
     w.drive(6).await;
     assert_eq!(w.credits(), (vec![300_000, 301_000], true));
     assert_eq!(w.w.node.residue_held(&w.id), Ok(0));

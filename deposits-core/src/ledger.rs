@@ -2122,6 +2122,46 @@ impl Ledger {
         )
     }
 
+    /// Member policy, never judged (a repeated outpoint is no rule break: ledgers were seeded
+    /// with hundreds of credits naming one): why we do not cosign `operation`, or `None`. An
+    /// `OnchainCredit` that names a funding address is the credit of a payment to an offer
+    /// (DEP-10 §Completion), owed once; a second one for the same output and address, in the
+    /// history we hold, is an operator crediting one payment twice. A credit that names no
+    /// address (the operator's own word, a seeded balance) is not looked at.
+    pub fn repeat_credit_refusal(&self, operation: &LedgerOperation) -> Option<String> {
+        fn key(op: &LedgerOperation) -> Option<(&[u8; 32], u32, &str)> {
+            match op {
+                LedgerOperation::OnchainCredit {
+                    txid,
+                    vout,
+                    funding_address,
+                    ..
+                } if !funding_address.is_empty() => Some((txid, *vout, funding_address.as_str())),
+                _ => None,
+            }
+        }
+        let new: Vec<_> = operation.leaves().iter().filter_map(key).collect();
+        if new.is_empty() {
+            return None;
+        }
+        if new.iter().enumerate().any(|(i, k)| new[..i].contains(k)) {
+            return Some("refused: one payment credited twice in one update".to_string());
+        }
+        self.history.iter().find_map(|u| {
+            let op = <LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message).ok()?;
+            op.leaves()
+                .iter()
+                .filter_map(key)
+                .any(|old| new.contains(&old))
+                .then(|| {
+                    format!(
+                        "refused: the payment this credits was credited at sequence {}",
+                        u.sequence_number
+                    )
+                })
+        })
+    }
+
     pub fn validate_for_cosign(
         &self,
         operation: &LedgerOperation,
@@ -2151,6 +2191,13 @@ impl Ledger {
         }
 
         self.validate_operation(operation)?;
+
+        if let Some(why) = self.repeat_credit_refusal(operation) {
+            return Err(DepositsError::ProtocolViolation {
+                violation_type: "repeat_onchain_credit".to_string(),
+                details: why,
+            });
+        }
 
         // An unknown ruleset (or none yet) keeps "fatal at expiry"; every
         // registered ruleset anchors its tiers to quorum_expiry, so the

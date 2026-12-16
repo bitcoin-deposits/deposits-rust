@@ -666,3 +666,112 @@ async fn an_offer_paid_past_the_room_is_credited_what_the_room_holds() {
     }
     assert!(m.node.load_offer_watch().owed.is_empty());
 }
+
+/// One payment, credited once (2026-12-16, found by review). A wallet names its payment
+/// (`complete_offer`) as the watch reads the block. Each read "credited already?" from the
+/// history and committed through the actor with nothing looking again in between, so one
+/// payment got two `OnchainCredit`s, both cosigned. They share a lock now (`credit_lock`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payment_named_as_the_watch_reads_it_is_credited_once() {
+    use deposits_core::types::DepositOfferStatus;
+    let net = TestNet::new(100).await;
+    let mut m = net.node(10).await;
+    let mine = Chain::open(&m.kp, "bcrt1qmine", 20_000_000_000, 30_000_000_000);
+    m.hold(&mine);
+    m.start().await;
+    let id = hex::encode(mine.id);
+    let deposit = deposits_core::compute_deposit_id(&format!("pk({})", kp(99).public_key()));
+    let open = offered(&m, &mine, [5; 32], DepositOfferStatus::Pending);
+    let twice = || {
+        let mut seen = std::collections::HashMap::new();
+        for op in super::test_net::ops(&m.ledger(&id).history) {
+            if let LedgerOperation::OnchainCredit { txid, vout, .. } = op {
+                *seen.entry((txid, vout)).or_insert(0u32) += 1;
+            }
+        }
+        seen.values().filter(|n| **n > 1).count()
+    };
+    let mut paid = 0u64;
+    let mut last = String::new();
+    for i in 0..8u64 {
+        if i > 0 {
+            net.mine(1, &[&m]);
+        }
+        let txid = net.chain.fund(open.script_pubkey(), 2000 + i).txid;
+        paid += (2000 + i) * 1000;
+        last = txid.to_string();
+        // the watch, the wallet's completion (twice: a wallet retries), and the watch again
+        let mut tasks = Vec::new();
+        for named in [false, true, true, false] {
+            let (node, txid) = (m.node.clone(), txid.to_string());
+            tasks.push(tokio::spawn(async move {
+                if named {
+                    let _ = node.complete_deposit_offer(&[5; 32], txid, 0).await;
+                } else {
+                    node.auto_complete_deposits().await;
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+    }
+    assert_eq!(twice(), 0, "a payment credited twice");
+    assert_eq!(m.ledger(&id).state.deposits[&deposit].balance, paid);
+
+    // A crash between the credit and its record: the ledger holds the credit, the offer's
+    // record and the watch's place do not. Neither path credits it again.
+    m.node
+        .deposit_offers
+        .lock()
+        .unwrap()
+        .get_mut(&[5; 32])
+        .unwrap()
+        .1 = DepositOfferStatus::Pending;
+    m.node
+        .save_offer_watch(&super::auto_tasks::OfferWatch::default())
+        .unwrap();
+    for _ in 0..3 {
+        m.node.auto_complete_deposits().await;
+    }
+    let _ = m.node.complete_deposit_offer(&[5; 32], last, 0).await;
+    assert_eq!(twice(), 0, "credited again after its record was lost");
+    assert_eq!(m.ledger(&id).state.deposits[&deposit].balance, paid);
+
+    // Member policy (never judged): no cosignature for a second credit of a payment to an
+    // offer. A credit that names no address is the operator's own word and may repeat.
+    let ledger = m.ledger(&id);
+    let credit = super::test_net::ops(&ledger.history)
+        .into_iter()
+        .find(|op| matches!(op, LedgerOperation::OnchainCredit { .. }))
+        .unwrap();
+    assert!(ledger.repeat_credit_refusal(&credit).is_some());
+    let LedgerOperation::OnchainCredit {
+        txid,
+        vout,
+        deposit_id,
+        amount,
+        ..
+    } = credit.clone()
+    else {
+        unreachable!()
+    };
+    let again = |vout, funding_address: &str| LedgerOperation::OnchainCredit {
+        txid,
+        vout,
+        deposit_id,
+        amount,
+        funding_address: funding_address.to_string(),
+        commitment: None,
+    };
+    assert!(ledger.repeat_credit_refusal(&again(vout, "")).is_none());
+    assert!(ledger
+        .repeat_credit_refusal(&again(vout + 1, &open.to_string()))
+        .is_none());
+    assert!(ledger
+        .repeat_credit_refusal(&LedgerOperation::Batch(vec![
+            again(vout + 1, &open.to_string()),
+            again(vout + 1, &open.to_string())
+        ]))
+        .is_some());
+}
