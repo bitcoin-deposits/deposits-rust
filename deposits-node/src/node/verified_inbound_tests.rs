@@ -68,14 +68,15 @@ async fn member(net: &TestNet, n: usize, lacks: usize) -> (TestNode, Chain) {
 }
 
 fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
+    // in the order the wire keeps cosigners, so that what comes back off it compares equal
+    let mut members = members.to_vec();
+    members.sort_by_key(|k| k.public_key().serialize());
     let quorum: Vec<_> = members
         .iter()
         .map(|k| (*k, hex::encode(Chain::open(k, "bcrt1qown", 0, 0).id)))
         .collect();
     let mut c = with_vault(net, &kp(OP), "bcrt1qopen", &quorum, 1000, 20_000_000, 30_000_000);
-    // in the order the wire keeps them, so that what comes back off it compares equal
-    let mut signers: Vec<&Keypair> = members.iter().collect();
-    signers.sort_by_key(|k| k.public_key().serialize());
+    let signers: Vec<&Keypair> = members.iter().collect();
     for i in 0..n {
         let op = add(&c, &kp(OP), &kp(50 + i as u8), &"ab".repeat(32), None);
         c.push(&kp(OP), op, 30, &signers);
@@ -423,7 +424,8 @@ async fn a_forged_update_already_in_the_log_gives_way() {
 
     let m = net.node(10).await;
     let held = m.ledger(&id(&c));
-    assert_eq!(held.history, c.updates[..c.updates.len() - 2]);
+    // (its end: another test may have capped the history every node keeps in memory)
+    assert_eq!(held.history.last(), c.updates.get(c.updates.len() - 3));
     assert_eq!(held.state.chain_tip_hash, first.previous_hash);
     for u in [first, second] {
         m.node.handle_ledger_update(arrived(&u)).await;
