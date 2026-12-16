@@ -3288,6 +3288,9 @@ mod fraud_proof_base_tests {
                     confirmed_at_block_hash: [0; 32],
                     required_confirmations: 0,
                     proof_sequence: 40,
+                    min_sats: None,
+                    max_sats: None,
+                    operator_signature: None,
                 }),
                 // the other types carry no fault sequence; they fork from the tip
                 _ => None,
