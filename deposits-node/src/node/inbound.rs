@@ -2856,8 +2856,10 @@ pub(crate) fn inbound_equivocates(
 }
 
 /// Two updates double-sign the same slot: same ledger + sequence + operator,
-/// but different `content_hash`. That's provable equivocation (each bears the
-/// operator's signature, which this does NOT check: [`inbound_equivocates`] does).
+/// but different operator digests: two statements, if the operator signed both
+/// (which this does NOT check: [`inbound_equivocates`] does). Not different
+/// `content_hash`es: a copy with a cosignature's `member_ledger_hash` altered has
+/// another one, and the operator's signature still verifies on it (DEP-06).
 pub(crate) fn updates_equivocate(
     a: &deposits_core::types::SignedLedgerUpdate,
     b: &deposits_core::types::SignedLedgerUpdate,
@@ -2865,7 +2867,7 @@ pub(crate) fn updates_equivocate(
     a.ledger_id == b.ledger_id
         && a.sequence_number == b.sequence_number
         && a.operator_id == b.operator_id
-        && a.content_hash != b.content_hash
+        && a.operator_digest() != b.operator_digest()
 }
 
 #[cfg(test)]
@@ -3269,7 +3271,8 @@ mod equivocation_detection_tests {
 
     fn upd(ledger: [u8; 32], seq: u64, op: PublicKey, content: [u8; 32]) -> SignedLedgerUpdate {
         SignedLedgerUpdate {
-            message: Vec::new(),
+            // what the operator signs (content_hash alone is nothing it signed)
+            message: content.to_vec(),
             message_type: 0,
             operator_id: op,
             ledger_id: ledger,
@@ -3385,7 +3388,7 @@ mod equivocation_detect_vector {
             );
             n += 1;
         }
-        assert_eq!(n, 8);
+        assert_eq!(n, 13);
     }
 }
 

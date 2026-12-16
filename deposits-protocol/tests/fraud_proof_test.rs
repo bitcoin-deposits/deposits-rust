@@ -920,6 +920,21 @@ mod dispatch {
         }
     }
 
+    /// `u` with its one cosignature made by the key of `seed`, over the hash it already carries.
+    fn cosigned_by(mut u: SignedLedgerUpdate, seed: u8) -> SignedLedgerUpdate {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        let secp = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap());
+        for i in 0..u.cosignatures.len() {
+            let d = u.cosign_digest(&u.cosignatures[i].member_ledger_hash);
+            u.cosignatures[i].cosigner_pubkey = kp.public_key();
+            u.cosignatures[i].cosign_signature = secp
+                .sign_schnorr_no_aux_rand(&Message::from_digest(d), &kp)
+                .serialize();
+        }
+        u
+    }
+
     // ---------------- StaleCosignature -----------------
 
     /// Build a verified stale-cosig scenario:
@@ -966,6 +981,8 @@ mod dispatch {
             110,
         );
         stale_update.content_hash = stale_content;
+        // the member's own updates above are signed as 0xAB, as everything update_with makes is
+        let stale_update = cosigned_by(stale_update, 0xAB);
         let embedding_update = update_with(
             50,
             accused_ledger,
@@ -1110,6 +1127,42 @@ mod dispatch {
         let mut histories = HashMap::new();
         histories.insert(ledger_id_hex, accused_history);
         (broadcast, histories)
+    }
+
+    /// A causal link is a member's own statement of its ledger's tip: a hash written into a copy of
+    /// an update links nothing, though the operator's signature still verifies on the copy.
+    #[test]
+    fn a_causal_link_is_a_cosignature_that_verifies() {
+        let (mut broadcast, mut histories) = uncredited_lightning_scenario();
+        let embedded_on = [0xEE; 32];
+        let accused = broadcast.proof.ledger_id.clone();
+        let embed = dummy_transfer_lock(broadcast.proof.proof_hash());
+        let source = update_with(10, embedded_on, embed, &[], 0);
+        let tip = source.chain_hash();
+        histories.insert(hex::encode(embedded_on), vec![source]);
+        broadcast.embedding.as_mut().unwrap().ledger_id = hex::encode(embedded_on);
+        broadcast.embedding.as_mut().unwrap().sequence = 10;
+        broadcast.causal_chain = vec![CausalLink {
+            ledger_id: accused.clone(),
+            sequence: 60,
+            update_hash: "00".repeat(32),
+            member_ledger_hash: hex::encode(tip),
+            source_ledger_id: hex::encode(embedded_on),
+        }];
+        let verify = |link: SignedLedgerUpdate| {
+            let mut h = histories.clone();
+            h.get_mut(&accused).unwrap().push(link);
+            let oracle = MockOracle(HashMap::new());
+            verify_fraud_broadcast(&broadcast, &provider_from(h), &oracle, &AllowAll)
+        };
+        let op = dummy_transfer_lock([6; 32]);
+        let ledger = [0xAA; 32];
+        let linked = cosigned_by(update_with(60, ledger, op.clone(), &[tip], 0), 0xCD);
+        verify(linked).unwrap();
+        let mut copy = cosigned_by(update_with(60, ledger, op, &[[7; 32]], 0), 0xCD);
+        copy.cosignatures[0].member_ledger_hash = tip;
+        let err = verify(copy).unwrap_err();
+        assert!(err.contains("causal link not found"), "{}", err);
     }
 
     #[test]
@@ -1319,12 +1372,26 @@ mod stale_cosignature {
         .unwrap()
     }
 
+    const MEMBER: u8 = 0xBB;
+
     fn member_pk() -> bitcoin::secp256k1::PublicKey {
-        use std::str::FromStr;
-        bitcoin::secp256k1::PublicKey::from_str(
-            "022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4",
-        )
-        .unwrap()
+        use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[MEMBER; 32]).unwrap())
+    }
+
+    /// `u` with its one cosignature made by the key of `seed`, over the hash it already carries.
+    fn cosigned_by(mut u: SignedLedgerUpdate, seed: u8) -> SignedLedgerUpdate {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        let secp = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap());
+        for i in 0..u.cosignatures.len() {
+            let d = u.cosign_digest(&u.cosignatures[i].member_ledger_hash);
+            u.cosignatures[i].cosigner_pubkey = kp.public_key();
+            u.cosignatures[i].cosign_signature = secp
+                .sign_schnorr_no_aux_rand(&Message::from_digest(d), &kp)
+                .serialize();
+        }
+        u
     }
 
     /// Build a SignedLedgerUpdate with controllable hash + block_height
@@ -1397,11 +1464,9 @@ mod stale_cosignature {
         let h_old = member_history[0].chain_hash(); // member's chain at seq 5
 
         let stale_content_hash = [0x33; 32];
-        let accused_history = vec![accused_update(
-            30,
-            stale_content_hash,
-            cosign_block_height,
-            &[h_old],
+        let accused_history = vec![cosigned_by(
+            accused_update(30, stale_content_hash, cosign_block_height, &[h_old]),
+            MEMBER,
         )];
 
         let later_chain_hash = member_history[2].chain_hash();
@@ -1432,6 +1497,22 @@ mod stale_cosignature {
     fn accepts_genuine_stale_cosignature() {
         let (proof, accused, member) = genuine_fraud_fixture();
         verify_stale_cosignature(&proof, &accused, &member).unwrap();
+    }
+
+    /// The hash is the member's only if the member signed it: the operator's signature does not cover
+    /// it, so anyone can write an old one into a copy of an honest update, or sign one themselves.
+    #[test]
+    fn rejects_a_hash_the_member_did_not_declare() {
+        let (proof, accused, member) = genuine_fraud_fixture();
+        let h_old = accused[0].cosignatures[0].member_ledger_hash;
+        let mut honest = accused_update(30, accused[0].content_hash, 110, &[[0x77; 32]]);
+        honest = cosigned_by(honest, MEMBER);
+        honest.cosignatures[0].member_ledger_hash = h_old;
+        let by_another = cosigned_by(accused[0].clone(), 0xCC);
+        for u in [honest, by_another] {
+            let err = verify_stale_cosignature(&proof, &[u], &member).unwrap_err();
+            assert!(err.contains("is not the member's"), "wrong error: {}", err);
+        }
     }
 
     #[test]

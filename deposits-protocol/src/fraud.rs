@@ -613,7 +613,9 @@ impl FraudProof {
     /// DEP-03 §Lottery: the x-only keys this proof convicts, from its own evidence: its accused,
     /// plus the signers of the faulty update (non-conforming update or cosignature), the keys that
     /// signed both updates (equivocation), or the spend's witness signers (unauthorised vault
-    /// spend). An omission or an expiry convicts only its accused. Such keys never win the
+    /// spend). A cosigner signed an update only if its cosignature verifies: the operator's
+    /// signature does not cover the pubkey beside it, so a copy of the proof could name an honest
+    /// armer there. An omission or an expiry convicts only its accused. Such keys never win the
     /// dispute's lottery. Mirrors cl-deposits' `proof-accused-keys`.
     pub fn accused_keys(&self) -> Vec<bitcoin::secp256k1::XOnlyPublicKey> {
         use crate::TlvDecode;
@@ -624,6 +626,7 @@ impl FraudProof {
             v.extend(
                 u.cosignatures
                     .iter()
+                    .filter(|c| u.cosignature_verifies(c))
                     .map(|c| c.cosigner_pubkey.x_only_public_key().0),
             );
             v
@@ -657,12 +660,16 @@ impl FraudProof {
                     out.extend(signers(&a).into_iter().filter(|k| b.contains(k)));
                 }
             }
-            FraudEvidence::UnauthorizedVaultSpend { spend_tx_hex, .. } => {
+            FraudEvidence::UnauthorizedVaultSpend {
+                spend_tx_hex,
+                prevouts,
+                ..
+            } => {
                 if let Some(tx) = hex::decode(spend_tx_hex)
                     .ok()
                     .and_then(|b| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b).ok())
                 {
-                    out.extend(witness_signer_keys(&tx));
+                    out.extend(witness_signer_keys(&tx, prevouts));
                 }
             }
             _ => {}
@@ -939,9 +946,11 @@ fn parse_hex32(s: &str, label: &str) -> Result<[u8; 32], String> {
 ///      no greater than the accused's stale-update block_height (member
 ///      had advanced before the operator's cosign).
 ///
-/// Cosignature signature validity is intentionally *not* checked here —
-/// that's a separate concern (see todo for `verify_cosignatures`). The
-/// staleness check is about temporal ordering of ledger states.
+///   5. The declared hash is the cosigner's own statement: the cosignature
+///      carrying it verifies, under the key that signed the member's update
+///      it names. The operator's signature does not cover
+///      `member_ledger_hash`, so without this a copy of an honest update
+///      with an old hash written in passes every other check.
 /// The `needs` (from [`FraudProof::history_needs`]) a verifier's replicas have
 /// not reached: `tip_of(ledger)` is its replica's highest sequence, `None` when
 /// it holds no replica. A proof that fails while this is non-empty CANNOT BE
@@ -1027,11 +1036,12 @@ pub fn verify_stale_cosignature(
     }
 
     // (2) the declared_member_hash appears in one of that update's CosignEntries.
-    let cosig_present = stale_update
+    let declaring: Vec<_> = stale_update
         .cosignatures
         .iter()
-        .any(|c| c.member_ledger_hash == declared_bytes);
-    if !cosig_present {
+        .filter(|c| c.member_ledger_hash == declared_bytes)
+        .collect();
+    if declaring.is_empty() {
         return Err(format!(
             "declared_member_hash {} not found among CosignEntries on stale update",
             hex::encode(&declared_bytes[..8])
@@ -1071,6 +1081,14 @@ pub fn verify_stale_cosignature(
             member_later_sequence
         )
     })?;
+
+    // (5) the member declared it.
+    if !declaring
+        .iter()
+        .any(|c| c.cosigner_pubkey == s.operator_id && stale_update.cosignature_verifies(c))
+    {
+        return Err("the cosignature declaring that hash is not the member's".into());
+    }
 
     let advance_at_or_before_cosign = member_history.iter().any(|u| {
         u.sequence_number > s.sequence_number
@@ -1625,8 +1643,10 @@ pub fn verify_quorum_expired(
 ///      other).
 ///   4. Same `sequence_number` (matches the evidence's `sequence`
 ///      field, redundancy for the daemon's LVS computation).
-///   5. Different `content_hash` (proves the updates are actually
-///      distinct — re-broadcasts of the same update don't qualify).
+///   5. Different `operator_digest`: the operator signed two statements. Not
+///      `content_hash`, which also covers each cosignature's
+///      `member_ledger_hash`; the operator's signature does not, so anyone can
+///      alter one in a copy of an honest update and the copy still verifies.
 ///   6. Both `operator_signature`s verify (via
 ///      `SignedLedgerUpdate::verify_operator_signature`). Without
 ///      this anyone could fabricate "evidence" by hand.
@@ -1721,12 +1741,12 @@ pub fn verify_equivocation_rooted(
         ));
     }
 
-    // (5) Different content_hash — re-broadcasts of the same update
-    //     are NOT equivocation. Tools that splice the same update
-    //     into both slots get rejected here.
-    if update_a.content_hash == update_b.content_hash {
-        return Err("update_a.content_hash == update_b.content_hash — \
-                    same update re-broadcast, not an equivocation"
+    // (5) Different operator digests: what the operator signed. The same
+    //     update twice, or a copy someone altered where the operator's
+    //     signature does not reach, is one statement.
+    if update_a.operator_digest() == update_b.operator_digest() {
+        return Err("update_a and update_b have one operator digest — \
+                    the operator signed one statement, not an equivocation"
             .into());
     }
 
@@ -3012,7 +3032,9 @@ pub fn find_equivocation(
         for u in index.at_seq(seq) {
             if u.operator_id == *operator
                 && update_binds_to_ledger(u, &ledger_id, &bound)
-                && !distinct.iter().any(|d| d.content_hash == u.content_hash)
+                && !distinct
+                    .iter()
+                    .any(|d| d.operator_digest() == u.operator_digest())
                 && u.verify_operator_signature().is_ok()
             {
                 distinct.push(u);
@@ -4479,7 +4501,10 @@ fn verify_embedding_and_causal_chain(
             u.sequence_number == link.sequence
                 && u.cosignatures
                     .iter()
-                    .any(|c| hex::encode(c.member_ledger_hash) == link.member_ledger_hash)
+                    .any(|c| {
+                        hex::encode(c.member_ledger_hash) == link.member_ledger_hash
+                            && u.cosignature_verifies(c)
+                    })
         });
         if !link_ok {
             return Err(format!(
@@ -5138,31 +5163,65 @@ mod tests {
     }
 }
 
-/// The x-only keys of `tx`'s tapscript witnesses that carry a 64-byte signature, in each input's
-/// leaf (keys in script order, signatures in reverse stack order, as a CHECKSIG/CHECKSIGADD leaf
-/// takes them). Used only on a spend whose proof has already verified, so the signatures are not
-/// checked again here.
-pub fn witness_signer_keys(tx: &bitcoin::Transaction) -> Vec<bitcoin::secp256k1::XOnlyPublicKey> {
+/// The x-only keys whose signatures in `tx`'s tapscript witnesses verify, in each input's leaf (keys
+/// in script order, signatures in reverse stack order, as a CHECKSIG/CHECKSIGADD leaf takes them),
+/// over the script-path sighash with `prevouts` (each input's `sats:script_pubkey_hex`, as an
+/// `UnauthorizedVaultSpend` carries them). A txid commits to no witness: anyone can fill a key's
+/// empty slot in a copy of the spend, and only the signature says the key signed it.
+pub fn witness_signer_keys(
+    tx: &bitcoin::Transaction,
+    prevouts: &[String],
+) -> Vec<bitcoin::secp256k1::XOnlyPublicKey> {
+    use bitcoin::hashes::Hash;
+    use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1, XOnlyPublicKey};
+    use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+    use bitcoin::taproot::{LeafVersion, TapLeafHash};
+    let prevouts: Option<Vec<bitcoin::TxOut>> = prevouts
+        .iter()
+        .map(|s| {
+            let (sats, spk) = s.split_once(':')?;
+            Some(bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(sats.parse().ok()?),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(hex::decode(spk).ok()?),
+            })
+        })
+        .collect();
     let mut out = Vec::new();
-    for input in &tx.input {
+    let Some(prevouts) = prevouts.filter(|p| p.len() == tx.input.len()) else {
+        return out;
+    };
+    let secp = Secp256k1::verification_only();
+    for (idx, input) in tx.input.iter().enumerate() {
         let stack: Vec<&[u8]> = input.witness.iter().collect();
         let n = stack.len();
         if n < 3 {
             continue;
         }
         let leaf = bitcoin::Script::from_bytes(stack[n - 2]);
-        let keys: Vec<bitcoin::secp256k1::XOnlyPublicKey> = leaf
+        let keys: Vec<XOnlyPublicKey> = leaf
             .instructions()
             .filter_map(|i| match i {
                 Ok(bitcoin::script::Instruction::PushBytes(b)) if b.len() == 32 => {
-                    bitcoin::secp256k1::XOnlyPublicKey::from_slice(b.as_bytes()).ok()
+                    XOnlyPublicKey::from_slice(b.as_bytes()).ok()
                 }
                 _ => None,
             })
             .collect();
-        let sigs: Vec<&[u8]> = stack[..n - 2].iter().rev().copied().collect();
-        for (k, sig) in keys.iter().zip(sigs.iter()) {
-            if sig.len() == 64 {
+        let Ok(sighash) = SighashCache::new(tx).taproot_script_spend_signature_hash(
+            idx,
+            &Prevouts::All(&prevouts),
+            TapLeafHash::from_script(leaf, LeafVersion::TapScript),
+            TapSighashType::Default,
+        ) else {
+            continue;
+        };
+        let msg = Message::from_digest(sighash.to_byte_array());
+        for (k, sig) in keys.iter().zip(stack[..n - 2].iter().rev()) {
+            // 64 bytes: the default hash type, the only one a vault's signers use
+            if sig.len() == 64
+                && Signature::from_slice(sig)
+                    .is_ok_and(|s| secp.verify_schnorr(&s, &msg, k).is_ok())
+            {
                 out.push(*k);
             }
         }
