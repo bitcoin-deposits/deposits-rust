@@ -187,13 +187,15 @@ async fn a_live_gap_is_repaired_before_the_routine_refreshes_whatever_strangers_
     let m = net.node(10).await;
     let op = kp(1);
     let live = chain(&op, "bcrt1qlive", 6);
-    // Its operator signed past an update no relay has.
-    let hole = chain(&op, "bcrt1qhole", 6);
+    // Their operator signs past an update no relay has.
+    let holes: Vec<Chain> = (0..20)
+        .map(|i| chain(&op, &format!("bcrt1qhole{i}"), 6))
+        .collect();
     let routine: Vec<Chain> = (0..120)
         .map(|i| chain(&op, &format!("bcrt1qroutine{i}"), 4))
         .collect();
-    let mut all: Vec<&Chain> = routine.iter().collect();
-    all.extend([&live, &hole]);
+    let mut all: Vec<&Chain> = routine.iter().chain(&holes).collect();
+    all.push(&live);
     join(&m, &all);
     for c in &all {
         m.hold(&first(c, 4));
@@ -201,40 +203,36 @@ async fn a_live_gap_is_repaired_before_the_routine_refreshes_whatever_strangers_
     let p = publisher(&net).await;
     publish_old(&p, &live.updates[4]).await;
     m.node.start().await.unwrap();
+
+    let id = |c: &Chain| hex::encode(c.id);
+    let fetched = |of: &[Chain]| {
+        let times = m.node.last_relay_fetch_times.lock().unwrap();
+        of.iter().filter(|c| times.contains_key(&id(c))).count()
+    };
     let checks = async {
         for c in &all {
             for seq in [9, 10] {
                 p.broadcast_ledger_update(&forged(c, seq)).await.unwrap();
             }
         }
-        for c in [&live, &hole] {
+        p.broadcast_ledger_update(&live.updates[5]).await.unwrap();
+        assert!(
+            until(12, || next(&m, &live) == 6).await,
+            "still behind, after {} routine refreshes",
+            fetched(&routine)
+        );
+        assert!(m.node.live_gaps().is_empty(), "a stranger's is no evidence");
+
+        // Gaps nothing can fill do not take the routine refreshes' turns.
+        for c in &holes {
             p.broadcast_ledger_update(&c.updates[5]).await.unwrap();
         }
-        let id = |c: &Chain| hex::encode(c.id);
-        let held = || -> HashSet<String> {
-            let early = m.node.early_updates.lock().unwrap();
-            early.by_ledger.keys().cloned().collect()
-        };
-        let t0 = Instant::now();
-        let repaired = until(12, || next(&m, &live) == 6).await;
-        assert!(repaired, "behind after {:?}", t0.elapsed());
-        assert!(until(5, || held() == HashSet::from([id(&hole)])).await);
-        // The gap nothing can fill does not take the routine refreshes' turns.
-        let refreshed = || {
-            let times = m.node.last_relay_fetch_times.lock().unwrap();
-            routine
-                .iter()
-                .filter(|c| times.contains_key(&id(c)))
-                .count()
-        };
-        let before = refreshed();
-        assert!(until(15, || refreshed() >= before + 3).await);
-        assert!(m
-            .node
-            .last_relay_fetch_times
-            .lock()
-            .unwrap()
-            .contains_key(&id(&hole)));
+        assert!(until(5, || m.node.live_gaps().len() == holes.len()).await);
+        let before = (fetched(&routine), fetched(&holes));
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let after = (fetched(&routine), fetched(&holes));
+        assert!(after.0 >= before.0 + 4, "{before:?} {after:?}");
+        assert!(after.1 >= before.1 + 4, "{before:?} {after:?}");
     };
     tokio::select! {
         r = m.node.run() => panic!("the run loop ended: {r:?}"),
@@ -309,6 +307,24 @@ async fn the_buffer_is_the_operators_alone_and_bounded() {
     }
     let reached = 5 + EARLY_CAP_PER_LEDGER as u64;
     assert!(until(5, || next(&m, &c) == reached).await);
+}
+
+/// A ledger disputed while an update waits: the update is let go, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disputed_ledger_holds_nothing() {
+    let net = TestNet::new(100).await;
+    let m = net.node(10).await;
+    let c = chain(&kp(1), "bcrt1qlive", 6);
+    let id = hex::encode(c.id);
+    join(&m, &[&c]);
+    m.hold(&first(&c, 4));
+    m.node.handle_ledger_update(arrived(&c.updates[5])).await;
+    assert_eq!(m.node.live_gaps().len(), 1);
+    let ledger = m.node.handler.ledgers.lock().unwrap()[&id].clone();
+    ledger.write().unwrap().state.dispute_state = DisputeState::Disputed;
+    assert!(m.node.live_gaps().is_empty());
+    m.node.replay_early_updates().await;
+    assert!(m.node.early_updates.lock().unwrap().by_ledger.is_empty());
 }
 
 /// Updates in order are applied as they come; none is held.

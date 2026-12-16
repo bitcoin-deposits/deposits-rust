@@ -18,6 +18,7 @@
 
 use super::Node;
 use crate::nostr::InboundLedgerUpdate;
+use deposits_core::types::DisputeState;
 use deposits_core::{IncomingUpdate, SignedLedgerUpdate};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -85,7 +86,7 @@ impl Node {
         let l = ledger.read().unwrap();
         Some(
             update.operator_id == l.state.parent_pubkey
-                && l.state.dispute_state == deposits_core::types::DisputeState::Normal
+                && l.state.dispute_state == DisputeState::Normal
                 && l.classify_incoming_update(update) == IncomingUpdate::Gap,
         )
     }
@@ -96,7 +97,19 @@ impl Node {
         if !self.is_quorum_member_of_ledger(&inbound.ledger_id) || !well_signed(&inbound.update) {
             return false;
         }
-        self.early_updates.lock().unwrap().hold(inbound.clone());
+        // A disputed ledger takes nothing more from its operator: there is nothing to wait for.
+        let ledger = self
+            .handler
+            .ledgers
+            .lock()
+            .unwrap()
+            .get(&inbound.ledger_id)
+            .cloned();
+        let disputed =
+            ledger.is_some_and(|l| l.read().unwrap().state.dispute_state != DisputeState::Normal);
+        if !disputed {
+            self.early_updates.lock().unwrap().hold(inbound.clone());
+        }
         true
     }
 
