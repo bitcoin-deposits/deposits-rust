@@ -201,6 +201,13 @@ pub(crate) fn pays_reserves(
         .is_some_and(|a| a.script_pubkey().as_script() == script)
 }
 
+/// Tests: the confirmations the node at a data directory asks of its acquisition's vault, where
+/// the network's own (1 on regtest) leave nothing to wait for.
+#[cfg(test)]
+pub(crate) static TEST_CONFS: std::sync::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, u32>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// The spend of a claim (or of a vault whose quorum lapsed) into a quorum's vault, on disk before
 /// it is broadcast: everything needed to send it again, to raise its fee, to record what it
 /// funded, and to spend that vault should its own quorum lapse first.
@@ -471,7 +478,12 @@ impl Node {
             }
         };
         let mut vault = self.plan_vault(&plan)?;
-        if plan.vault.quorum_expiry <= height {
+        let need = self.acquisition_confs();
+        // A vault short of its confirmations is waited on, and every signed plan kept: a
+        // reorganisation may yet confirm another's spend in its place, and only that plan says
+        // whose vault it funds.
+        let stands = vault.is_none_or(|(_, _, confs)| confs >= need);
+        if plan.vault.quorum_expiry <= height && stands {
             // Its quorum lapsed before its QuorumBegin was recorded. A vault that stands is moved
             // through its own tiers into a fresh quorum's; a spend that never confirmed is outbid
             // by one into it.
@@ -493,15 +505,23 @@ impl Node {
                 .await?;
             vault = None;
         }
-        let need = deposits_core::quorum_policy::default_quorum_begin_confs(self.wallet.network());
         match vault {
             None => self.bump_acquisition(ledger_id, plan, height).await,
-            Some((_, _, confs)) if confs < need.max(1) => Ok(()),
+            Some((_, _, confs)) if confs < need => Ok(()),
             Some((txid, sats, _)) => {
                 self.record_acquisition(ledger_id, &plan, txid, sats, &former)
                     .await
             }
         }
+    }
+
+    /// Confirmations every cosigner will ask of the vault (DEP-03).
+    fn acquisition_confs(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(n) = TEST_CONFS.lock().unwrap().get(&self.data_dir) {
+            return *n;
+        }
+        deposits_core::quorum_policy::default_quorum_begin_confs(self.wallet.network()).max(1)
     }
 
     /// The value of our confirmed, unspent claim output.

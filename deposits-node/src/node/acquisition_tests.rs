@@ -1308,6 +1308,64 @@ async fn a_spend_still_unmined_when_its_quorum_lapses_is_outbid() {
     );
 }
 
+/// Every signed plan is kept until a vault has its confirmations. The first spend lapses unmined
+/// and is outbid; the first then confirms, once, and that block is reorganised away for one with
+/// the second: the plan of the second still says whose vault it funds (review 2026-12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reorganisation_under_the_vaults_confirmations_loses_no_plan() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    // Signet's and mainnet's wait: regtest's single confirmation leaves nothing to reorganise.
+    super::acquire_rotation::TEST_CONFS
+        .lock()
+        .unwrap()
+        .insert(w.w.node.data_dir.clone(), 3);
+    let sync = || {
+        for t in w.everyone() {
+            t.node.wallet.fetch_block_info().unwrap();
+        }
+    };
+    let spend = |p: &super::acquire_rotation::Plan| -> bitcoin::Transaction {
+        bitcoin::consensus::deserialize(&hex::decode(&p.txs[0]).unwrap()).unwrap()
+    };
+    w.pass().await.unwrap();
+    let first = w.w.node.load_acquisition(&w.id).unwrap();
+    w.net
+        .chain
+        .skip(first.vault.quorum_expiry - w.net.chain.tip());
+    sync();
+    w.pass().await.unwrap();
+    let second = w.w.node.load_acquisition(&w.id).unwrap();
+    assert_eq!(second.replaces.as_deref(), Some(&first));
+    let (a, b) = (spend(&first), spend(&second));
+
+    // A block with the first spend, and a pass of the winner's.
+    w.net.chain.forget(b.compute_txid());
+    w.net.chain.skip(1);
+    w.net.chain.confirm(a.clone());
+    sync();
+    let _ = w.pass().await;
+    assert_eq!(
+        w.w.node.load_acquisition(&w.id),
+        Some(second.clone()),
+        "one confirmation of the first spend let go of the second's plan"
+    );
+
+    // Reorganised: another block at that height, with the second.
+    let at = w.net.chain.tip();
+    if let Some(moved) = w.net.chain.spender(OutPoint::new(a.compute_txid(), 0)) {
+        w.net.chain.forget(moved.compute_txid());
+    }
+    w.net.chain.forget(a.compute_txid());
+    w.net.chain.reorg(at, Some(b.clone()));
+    sync();
+    let qb = w.settle(8).await.unwrap();
+    assert_eq!(w.vault_of(&qb).0.txid, b.compute_txid());
+    super::acquire_rotation::TEST_CONFS
+        .lock()
+        .unwrap()
+        .remove(&w.w.node.data_dir);
+}
+
 /// `acquisition_sign` signs nothing but the move itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_signs_no_other_spend_of_a_lapsed_vault() {
