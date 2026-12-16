@@ -494,3 +494,140 @@ async fn every_payment_an_offer_is_owed_is_credited_once() {
         .contains("after the offer's deadline"));
     assert_eq!(credits().len(), 6);
 }
+
+/// The offer watch reads each new block once and matches its outputs against every watched
+/// address. It asked the backend for the unspent outputs at each offer's address, once per offer
+/// per block (bitcoind: `scantxoutset`, which flushes the chainstate under `cs_main`), and so
+/// never saw a payment that was spent before it looked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_offer_watch_reads_blocks_not_the_utxo_set() {
+    use crate::chain_backend::ChainBackend;
+    use deposits_core::types::DepositOfferStatus;
+    use std::sync::atomic::Ordering::Relaxed;
+    let net = TestNet::new(100).await;
+    let mut m = net.node(10).await;
+    let mine = Chain::open(&m.kp, "bcrt1qmine", 20_000_000_000, 30_000_000_000);
+    m.hold(&mine);
+    m.start().await;
+    let id = hex::encode(mine.id);
+    let deposit = deposits_core::compute_deposit_id(&format!("pk({})", kp(99).public_key()));
+    let balance = || {
+        m.ledger(&id)
+            .state
+            .deposits
+            .get(&deposit)
+            .map_or(0, |d| d.balance)
+    };
+    let spend = |o: bitcoin::OutPoint| Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: o,
+            ..Default::default()
+        }],
+        output: vec![],
+    };
+
+    // paid, and spent again before the watch looks
+    let open = offered(&m, &mine, [5; 32], DepositOfferStatus::Pending);
+    net.mine(1, &[&m]);
+    let paid = net.chain.fund(open.script_pubkey(), 3000);
+    net.mine(1, &[&m]);
+    net.chain.confirm(spend(paid));
+    assert!(
+        net.chain
+            .find_unspent_outputs_at(&open.script_pubkey())
+            .unwrap()
+            .is_empty(),
+        "the coin is gone from the UTXO set"
+    );
+    m.node.auto_complete_deposits().await;
+    assert_eq!(
+        balance(),
+        3_000_000,
+        "a payment spent before the watch saw it"
+    );
+    assert_eq!(m.node.load_offer_watch().scanned, Some(102));
+
+    // one read per new block, whatever the number of offers, and no scan by script
+    let reads = |blocks: u32| {
+        net.chain.block_reads.store(0, Relaxed);
+        net.chain.script_scans.store(0, Relaxed);
+        let (net, m) = (&net, &m);
+        async move {
+            for _ in 0..blocks {
+                net.mine(1, &[m]);
+                m.node.auto_complete_deposits().await;
+            }
+            (
+                net.chain.block_reads.load(Relaxed),
+                net.chain.script_scans.load(Relaxed),
+            )
+        }
+    };
+    assert_eq!(reads(3).await, (3, 0), "one offer");
+    for n in 20..32u8 {
+        offered(&m, &mine, [n; 32], DepositOfferStatus::Pending);
+    }
+    assert_eq!(reads(3).await, (3, 0), "thirteen offers");
+    net.chain.block_reads.store(0, Relaxed);
+    m.node.auto_complete_deposits().await;
+    assert_eq!(net.chain.block_reads.load(Relaxed), 0, "no new block");
+    assert_eq!(net.chain.tip(), 108);
+
+    // a reorganisation: the block we scanned is replaced by one that pays the offer
+    net.chain.reorg(
+        108,
+        Some(Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::from_consensus(77),
+            input: vec![],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(2000),
+                script_pubkey: open.script_pubkey(),
+            }],
+        }),
+    );
+    net.mine(1, &[&m]);
+    for _ in 0..3 {
+        m.node.auto_complete_deposits().await;
+    }
+    assert_eq!(
+        balance(),
+        5_000_000,
+        "a payment in the block that replaced one we had scanned"
+    );
+    assert_eq!(m.node.load_offer_watch().scanned, Some(109));
+
+    // behind (a restart reads the same file): a bounded number of blocks a pass, each once,
+    // and what confirmed by the deadline while we were away is still owed
+    net.chain.fund_at(110, open.script_pubkey(), 1500);
+    net.chain.fund_at(111, open.script_pubkey(), 9999);
+    net.mine(60, &[&m]);
+    net.chain.block_reads.store(0, Relaxed);
+    m.node.auto_complete_deposits().await;
+    assert_eq!(
+        net.chain.block_reads.load(Relaxed),
+        crate::node::Node::OFFER_WATCH_BLOCKS_PER_PASS
+    );
+    for _ in 0..5 {
+        m.node.auto_complete_deposits().await;
+    }
+    assert_eq!(net.chain.block_reads.load(Relaxed), 60);
+    assert_eq!(
+        balance(),
+        6_500_000,
+        "paid by the deadline while the watch was behind"
+    );
+
+    // the scan on record lost: it starts again from the offers' own heights, credits nothing twice
+    m.node
+        .save_offer_watch(&super::auto_tasks::OfferWatch::default())
+        .unwrap();
+    let credits = m.ledger(&id).history.len();
+    for _ in 0..5 {
+        m.node.auto_complete_deposits().await;
+    }
+    assert_eq!(m.ledger(&id).history.len(), credits);
+    assert_eq!(m.node.load_offer_watch().scanned, Some(169));
+}

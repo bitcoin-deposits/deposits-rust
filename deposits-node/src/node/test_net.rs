@@ -40,6 +40,11 @@ pub(crate) struct FakeChain {
     pub hidden: Mutex<std::collections::HashSet<Txid>>,
     /// Whether it reads no block's transactions (a pruned block, a backend that is down).
     pub blind: std::sync::atomic::AtomicBool,
+    /// Heights whose block was replaced by another (a reorganisation), and how many times.
+    pub replaced: Mutex<HashMap<u32, u8>>,
+    /// How many whole blocks were read, and how many scans by script were asked.
+    pub block_reads: std::sync::atomic::AtomicU32,
+    pub script_scans: std::sync::atomic::AtomicU32,
 }
 
 impl FakeChain {
@@ -105,6 +110,30 @@ impl FakeChain {
     pub fn hash_at(height: u32) -> [u8; 32] {
         sha256::Hash::hash(format!("block {height}").as_bytes()).to_byte_array()
     }
+    /// The hash of the block now at `height`: [`Self::hash_at`] unless it was replaced.
+    pub fn hash_now(&self, height: u32) -> [u8; 32] {
+        match self.replaced.lock().unwrap().get(&height) {
+            None => Self::hash_at(height),
+            Some(n) => {
+                sha256::Hash::hash(format!("block {height} fork {n}").as_bytes()).to_byte_array()
+            }
+        }
+    }
+    /// A reorganisation: the blocks from `height` up are other blocks now, and `tx` (if any)
+    /// confirmed in the one at `height`.
+    pub fn reorg(&self, height: u32, tx: Option<Transaction>) {
+        let tip = self.tip();
+        {
+            let mut r = self.replaced.lock().unwrap();
+            for h in height..=tip {
+                *r.entry(h).or_insert(0) += 1;
+            }
+        }
+        if let Some(tx) = tx {
+            let mut s = self.state.lock().unwrap();
+            s.txs.insert(tx.compute_txid(), (tx, Some(height)));
+        }
+    }
 }
 
 impl ChainBackend for FakeChain {
@@ -112,11 +141,43 @@ impl ChainBackend for FakeChain {
         Ok(self.tip())
     }
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
-        Ok(BlockHash::from_byte_array(Self::hash_at(height)))
+        Ok(BlockHash::from_byte_array(self.hash_now(height)))
     }
     fn get_block_height_if_in_best_chain(&self, hash: &BlockHash) -> Result<Option<u32>, Error> {
         let h: [u8; 32] = hash.to_byte_array();
-        Ok((0..=self.tip()).rev().find(|n| Self::hash_at(*n) == h))
+        Ok((0..=self.tip()).rev().find(|n| self.hash_now(*n) == h))
+    }
+    fn reads_blocks(&self) -> bool {
+        true
+    }
+    fn block_outputs(&self, height: u32) -> Result<crate::chain_backend::BlockOutputs, Error> {
+        if self.blind.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Wallet("the block was pruned".into()));
+        }
+        if height > self.tip() {
+            return Err(Error::Wallet("Block height out of range".into()));
+        }
+        self.block_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let s = self.state.lock().unwrap();
+        let mut outputs = Vec::new();
+        for (id, (t, h)) in &s.txs {
+            if *h == Some(height) {
+                for (v, o) in t.output.iter().enumerate() {
+                    outputs.push((
+                        OutPoint::new(*id, v as u32),
+                        o.value.to_sat(),
+                        o.script_pubkey.clone(),
+                    ));
+                }
+            }
+        }
+        outputs.sort_by_key(|o| o.0);
+        Ok(crate::chain_backend::BlockOutputs {
+            hash: BlockHash::from_byte_array(self.hash_now(height)),
+            prev: BlockHash::from_byte_array(self.hash_now(height.saturating_sub(1))),
+            outputs,
+        })
     }
     fn get_tx(&self, txid: &Txid) -> Result<Option<Transaction>, Error> {
         if self.hidden.lock().unwrap().contains(txid) {
@@ -160,6 +221,8 @@ impl ChainBackend for FakeChain {
         &self,
         script: &bitcoin::Script,
     ) -> Result<Vec<(UnspentOutput, u32)>, Error> {
+        self.script_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let s = self.state.lock().unwrap();
         let spent: std::collections::HashSet<OutPoint> = s
             .txs
@@ -350,6 +413,9 @@ impl TestNet {
                 txs: HashMap::new(),
             }),
             hidden: Default::default(),
+            replaced: Default::default(),
+            block_reads: Default::default(),
+            script_scans: Default::default(),
             blind: Default::default(),
         });
         let chain_url = format!(

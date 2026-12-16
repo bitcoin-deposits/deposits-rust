@@ -1,5 +1,16 @@
 use super::*;
 
+/// What [`Node::credit_offer_output`] did with one payment to an offer's address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OfferCredit {
+    /// Credited now; the deposit's new balance, msat.
+    Credited(u64),
+    /// The ledger already credits this output.
+    Already,
+    /// Not owed a credit, and never will be: after the deadline, or below the minimum.
+    NotOwed(String),
+}
+
 impl Node {
     /// Handle an inbound message
     pub(crate) fn handle_inbound(&self, inbound: InboundMessage) {
@@ -2520,7 +2531,7 @@ impl Node {
         &self,
         offer: &deposits_core::types::DepositOffer,
         funding_txid: &str,
-    ) -> Result<Vec<(bitcoin::OutPoint, u64)>, Error> {
+    ) -> Result<(u32, Vec<(bitcoin::OutPoint, u64)>), Error> {
         use bitcoin::hashes::Hash;
         let raw: [u8; 32] = hex::decode(funding_txid)
             .ok()
@@ -2561,29 +2572,139 @@ impl Node {
                     offer.deadline_block
                 )));
             }
-            return Ok(paying);
+            return Ok((h, paying));
         }
         Err(Error::Protocol(
             "no output of that transaction pays the offer's address".to_string(),
         ))
     }
 
-    /// DEP-10 §Completion, with co-signing and broadcast: credit every output of `funding_txid`
-    /// that pays the offer's address and confirmed by its deadline, each once.
-    ///
-    /// The evidence of DEP-06 is the cosigned offer and a payment on the chain, whatever we have
-    /// since made of the offer: one completed by an earlier payment, expired or cancelled still
-    /// owes a payment that confirmed by its deadline, whenever the completion arrives. So the
-    /// offer's status refuses nothing here, and what tells a payment already credited is the
-    /// ledger (an `OnchainCredit` naming its txid and vout), not the offer's record.
+    /// DEP-10 §Completion: credit one output that pays `offer`'s address, `sats` confirmed at
+    /// `confirmed_at` (the caller read all three from the chain), once. What tells a payment
+    /// already credited is the ledger (an `OnchainCredit` naming its txid and vout), never the
+    /// offer's record, and the offer's state refuses nothing: one completed by an earlier payment,
+    /// expired or cancelled still owes a payment that confirmed by its deadline.
+    pub(crate) async fn credit_offer_output(
+        &self,
+        offer: &deposits_core::types::DepositOffer,
+        funding: bitcoin::OutPoint,
+        sats: u64,
+        confirmed_at: u32,
+    ) -> Result<OfferCredit, Error> {
+        use deposits_core::types::DepositOfferStatus;
+        let (reserves_id, _) = self
+            .get_ledger_by_ledger_id(&offer.ledger_id)
+            .ok_or_else(|| {
+                Error::Protocol(format!(
+                    "Ledger not found for ledger_id: {}",
+                    &offer.ledger_id[..16.min(offer.ledger_id.len())]
+                ))
+            })?;
+        // Internal byte order, as every txid on a ledger: recorded as the caller wrote it (the
+        // display order), the credit did not answer evidence that names the payment (DEP-06).
+        let txid_bytes: [u8; 32] = bitcoin::hashes::Hash::to_byte_array(funding.txid);
+        let credited = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(&reserves_id).is_some_and(|l| {
+                deposits_core::fraud::onchain_credit_seq(
+                    &l.read().unwrap().history,
+                    &txid_bytes,
+                    funding.vout,
+                )
+                .is_some()
+            })
+        };
+        if credited {
+            return Ok(OfferCredit::Already);
+        }
+        if confirmed_at > offer.deadline_block {
+            return Ok(OfferCredit::NotOwed(format!(
+                "funding confirmed at {confirmed_at}, after the offer's deadline {}",
+                offer.deadline_block
+            )));
+        }
+        if sats < offer.min_amount_sats {
+            return Ok(OfferCredit::NotOwed(format!(
+                "Funding amount {} sats below minimum {} sats",
+                sats, offer.min_amount_sats
+            )));
+        }
+        let credited_amount = sats.min(offer.max_amount_sats);
+
+        // First, open the deposit if it doesn't already exist (with co-signing)
+        match self
+            .open_deposit(
+                &reserves_id,
+                &offer.descriptor,
+                offer.fees.clone(),
+                offer.transfer_fees.clone(),
+                false,
+            )
+            .await
+        {
+            Ok(_) => {
+                tracing::info!(
+                    "Opened deposit for {} in ledger {}",
+                    hex::encode(offer.deposit_id),
+                    &reserves_id[..16.min(reserves_id.len())]
+                );
+            }
+            Err(e) => {
+                // If deposit already exists, that's fine - continue to credit
+                let err_msg = format!("{}", e);
+                if !err_msg.contains("already exists") {
+                    return Err(e);
+                }
+                tracing::debug!("Deposit already exists, proceeding to credit");
+            }
+        }
+
+        // Credit the deposit with co-signing
+        let balance = self
+            .credit_deposit_onchain(
+                &reserves_id,
+                &offer.descriptor,
+                credited_amount * 1000,
+                txid_bytes,
+                funding.vout,
+                offer.funding_address.clone(),
+            )
+            .await?;
+        tracing::info!(
+            "Completed deposit offer {}: credited {} msats to {} for {}:{}",
+            hex::encode(&offer.offer_id[..8]),
+            credited_amount * 1000,
+            hex::encode(offer.deposit_id),
+            funding.txid,
+            funding.vout
+        );
+
+        // The offer's record: completed by its first payment (later ones are on the ledger).
+        {
+            let mut offers = self.deposit_offers.lock().unwrap();
+            if let Some((_, ref mut current_status)) = offers.get_mut(&offer.offer_id) {
+                if !matches!(current_status, DepositOfferStatus::Completed { .. }) {
+                    *current_status = DepositOfferStatus::Completed {
+                        txid: funding.txid.to_string(),
+                        amount_sats: credited_amount,
+                        confirmed_at_block: confirmed_at,
+                    };
+                }
+            }
+        }
+        self.save_deposit_offers()?;
+        Ok(OfferCredit::Credited(balance))
+    }
+
+    /// DEP-10 §Completion, when someone names the payment: credit every output of `funding_txid`
+    /// that pays the offer's address and confirmed by its deadline, each once
+    /// ([`Self::credit_offer_output`]).
     pub async fn complete_deposit_offer(
         &self,
         offer_id: &[u8; 32],
         funding_txid: String,
         funding_amount_sats: u64,
     ) -> Result<u64, Error> {
-        use deposits_core::types::DepositOfferStatus;
-
         let (offer, _) = self
             .get_deposit_offer(offer_id)
             .ok_or(Error::OfferNotFound)?;
@@ -2598,139 +2719,45 @@ impl Node {
         // The outputs' values (not the caller's claim) are credited, each at its own index (a
         // DEP-20 migration lands at an exit vout, not 0).
         let _ = funding_amount_sats;
-        let current_block = self.wallet.get_block_height()?;
-        let outputs = self.offer_funding_outputs(&offer, &funding_txid)?;
-
-        // Look up the ledger by ledger_id hash
-        let (reserves_id, _) = self
-            .get_ledger_by_ledger_id(&offer.ledger_id)
-            .ok_or_else(|| {
-                Error::Protocol(format!(
-                    "Ledger not found for ledger_id: {}",
-                    &offer.ledger_id[..16.min(offer.ledger_id.len())]
-                ))
-            })?;
+        let (height, outputs) = self.offer_funding_outputs(&offer, &funding_txid)?;
 
         let mut balance = None;
-        let mut credited_sats = 0u64;
         let mut already = false;
         let mut refused = None;
         for (funding, sats) in outputs {
-            // Internal byte order, as every txid on a ledger: recorded as the caller wrote it (the
-            // display order), the credit did not answer evidence that names the payment (DEP-06).
-            let txid_bytes: [u8; 32] = bitcoin::hashes::Hash::to_byte_array(funding.txid);
-            let credited = {
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers.get(&reserves_id).is_some_and(|l| {
-                    deposits_core::fraud::onchain_credit_seq(
-                        &l.read().unwrap().history,
-                        &txid_bytes,
-                        funding.vout,
-                    )
-                    .is_some()
-                })
-            };
-            if credited {
-                already = true;
-                continue;
-            }
-            if sats < offer.min_amount_sats {
-                refused = Some(Error::Protocol(format!(
-                    "Funding amount {} sats below minimum {} sats",
-                    sats, offer.min_amount_sats
-                )));
-                continue;
-            }
-            let credited_amount = sats.min(offer.max_amount_sats);
-
-            // First, open the deposit if it doesn't already exist (with co-signing)
             match self
-                .open_deposit(
-                    &reserves_id,
-                    &offer.descriptor,
-                    offer.fees.clone(),
-                    offer.transfer_fees.clone(),
-                    false,
-                )
-                .await
+                .credit_offer_output(&offer, funding, sats, height)
+                .await?
             {
-                Ok(_) => {
-                    tracing::info!(
-                        "Opened deposit for {} in ledger {}",
-                        hex::encode(offer.deposit_id),
-                        &reserves_id[..16.min(reserves_id.len())]
-                    );
-                }
-                Err(e) => {
-                    // If deposit already exists, that's fine - continue to credit
-                    let err_msg = format!("{}", e);
-                    if !err_msg.contains("already exists") {
-                        return Err(e);
-                    }
-                    tracing::debug!("Deposit already exists, proceeding to credit");
-                }
-            }
-
-            // Credit the deposit with co-signing
-            balance = Some(
-                self.credit_deposit_onchain(
-                    &reserves_id,
-                    &offer.descriptor,
-                    credited_amount * 1000,
-                    txid_bytes,
-                    funding.vout,
-                    offer.funding_address.clone(),
-                )
-                .await?,
-            );
-            credited_sats += credited_amount;
-            tracing::info!(
-                "Completed deposit offer {}: credited {} msats to {} for {}:{}",
-                hex::encode(&offer_id[..8]),
-                credited_amount * 1000,
-                hex::encode(offer.deposit_id),
-                funding.txid,
-                funding.vout
-            );
-        }
-
-        let Some(new_balance) = balance else {
-            if already {
-                // Every output this names is credited: nothing to do, and no error.
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                return Ok(ledgers
-                    .get(&reserves_id)
-                    .and_then(|l| {
-                        l.read()
-                            .unwrap()
-                            .state
-                            .deposits
-                            .get(&offer.deposit_id)
-                            .map(|d| d.balance)
-                    })
-                    .unwrap_or(0));
-            }
-            return Err(refused.unwrap_or_else(|| {
-                Error::Protocol("no output of that transaction pays the offer's address".into())
-            }));
-        };
-
-        // The offer's record: completed by its first payment (later ones are on the ledger).
-        {
-            let mut offers = self.deposit_offers.lock().unwrap();
-            if let Some((_, ref mut current_status)) = offers.get_mut(offer_id) {
-                if !matches!(current_status, DepositOfferStatus::Completed { .. }) {
-                    *current_status = DepositOfferStatus::Completed {
-                        txid: funding_txid,
-                        amount_sats: credited_sats,
-                        confirmed_at_block: current_block,
-                    };
-                }
+                OfferCredit::Credited(b) => balance = Some(b),
+                OfferCredit::Already => already = true,
+                OfferCredit::NotOwed(why) => refused = Some(Error::Protocol(why)),
             }
         }
-        self.save_deposit_offers()?;
-
-        Ok(new_balance)
+        if let Some(b) = balance {
+            return Ok(b);
+        }
+        if already {
+            // Every output this names is credited: nothing to do, and no error.
+            let Some((reserves_id, _)) = self.get_ledger_by_ledger_id(&offer.ledger_id) else {
+                return Ok(0);
+            };
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            return Ok(ledgers
+                .get(&reserves_id)
+                .and_then(|l| {
+                    l.read()
+                        .unwrap()
+                        .state
+                        .deposits
+                        .get(&offer.deposit_id)
+                        .map(|d| d.balance)
+                })
+                .unwrap_or(0));
+        }
+        Err(refused.unwrap_or_else(|| {
+            Error::Protocol("no output of that transaction pays the offer's address".into())
+        }))
     }
 
     /// The confirmed, unspent outputs at an offer's address that the ledger has not credited:
