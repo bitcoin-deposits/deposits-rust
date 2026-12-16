@@ -1638,6 +1638,8 @@ mod tests {
     /// that are not spent, a fork replica, and an unrelated spend in the mix.
     #[test]
     fn judging_only_the_spent_replicas_finds_what_judging_all_did() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         use std::sync::{Arc, RwLock};
         let (_, spend) = cl_theft();
         let mut other = spend.clone();
@@ -1706,6 +1708,8 @@ mod tests {
 
     #[test]
     fn finds_the_theft_and_its_signers() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let (_, spend) = cl_theft();
         let t = find_vault_thefts(
             &ledgers([9; 32]),
@@ -1720,6 +1724,8 @@ mod tests {
 
     #[test]
     fn a_fork_replica_is_reported_under_its_ledger_id_once() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let (_, spend) = cl_theft();
         let mut both = ledgers([9; 32]);
         let (id, history) = both
@@ -1735,6 +1741,8 @@ mod tests {
 
     #[test]
     fn an_unanchored_spend_is_found_even_if_named_and_a_known_confiscation_is_not() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let (_, spend) = cl_theft();
         let txid = spend.tx.compute_txid().to_byte_array();
         // DEP-06: every authorised spend carries an anchor; one without is theft on its face,
@@ -1804,6 +1812,8 @@ mod tests {
 
     #[test]
     fn the_proof_we_build_is_cls_proof_and_verifies() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let (cl, spend) = cl_theft();
         let theft = find_vault_thefts(
             &ledgers([9; 32]),
@@ -1848,6 +1858,8 @@ mod tests {
     /// it must be the DEP-03 rotation the QuorumBegin names).
     #[test]
     fn a_rotating_quorum_begin_is_checked_against_its_rotation() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         use deposits_core::rotation_order::{rotating_quorum_begin_seq, verify_rotation_rungs};
         let h = history([9; 32]);
         assert_eq!(rotating_quorum_begin_seq(&h), Some(1));
@@ -1931,6 +1943,8 @@ mod tests {
     /// was published, and a second theft on the same ledger is its own record.
     #[test]
     fn an_owed_theft_is_keyed_per_spend_and_survives_persistence() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let (_, spend) = cl_theft();
         let ts = find_vault_thefts(
             &ledgers([9; 32]),

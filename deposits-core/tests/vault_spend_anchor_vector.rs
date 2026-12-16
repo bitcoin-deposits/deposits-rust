@@ -89,6 +89,8 @@ fn chain_hash(u: &SignedLedgerUpdate) -> String {
 
 #[test]
 fn answers_match_the_shared_vector() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     let v = vector();
     assert_eq!((v.answers.len(), v.proofs.len()), (5, 10));
     let mut rev = v.updates.clone();
@@ -123,6 +125,8 @@ fn answers_match_the_shared_vector() {
 
 #[test]
 fn proofs_match_the_shared_vector() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     let v = vector();
     let hob = |b: &[u8; 32]| v.blocks.get(b).copied();
     let answered = |txid: &[u8; 32], anchor: &[u8; 32], tier: usize| {
@@ -141,6 +145,8 @@ fn proofs_match_the_shared_vector() {
 /// unaffected.
 #[test]
 fn proofs_judged_by_readability_match_the_shared_vector() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     let v = vector();
     assert_eq!(v.judges.len(), 5);
     let hob = |b: &[u8; 32]| v.blocks.get(b).copied();
@@ -181,6 +187,8 @@ impl BlockOracle for Says<'_> {
 /// What the accused did not sign needs no chain to refuse.
 #[test]
 fn proofs_judged_by_what_the_chain_holds_match_the_shared_vector() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     let v = vector();
     assert_eq!(v.chains.len(), 10);
     let hob = |b: &[u8; 32]| v.blocks.get(b).copied();
@@ -206,6 +214,8 @@ fn proofs_judged_by_what_the_chain_holds_match_the_shared_vector() {
 /// A verifier that reads no transactions convicts no one of a spend.
 #[test]
 fn a_judge_with_no_chain_view_reaches_no_verdict() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     struct Blind;
     impl BlockOracle for Blind {
         fn confirms(&self, _: &[u8; 32]) -> Option<u32> {

@@ -69,6 +69,8 @@ fn update(seq: u64, op: &LedgerOperation) -> SignedLedgerUpdate {
 
 #[test]
 fn the_recorded_ladder_is_rebuilt_from_the_quorum_begin_alone() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     let open = LedgerOperation::LedgerOpen {
         operator_id: pk(1),
         reserves_id: addr(9).to_string(),

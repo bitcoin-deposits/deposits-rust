@@ -667,6 +667,34 @@ impl Node {
         }
     }
 
+    /// [`authentic_for`], and not a copy of an update with a seated key's parity byte flipped
+    /// (`deposits_core::acceptance::parity_copy_among`), judged by the keys our replica of the
+    /// ledger and its dispute forks seat. Such a copy is dropped at the door: it shares the
+    /// update's hashes, and what is kept by hash (the event store, the early updates) would
+    /// keep it in the update's place.
+    pub(crate) fn genuine_for(
+        &self,
+        ledger_id: &str,
+        update: &deposits_core::SignedLedgerUpdate,
+    ) -> Result<(), String> {
+        authentic_for(ledger_id, update)?;
+        let known: Vec<_> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(key, _)| key.starts_with(ledger_id))
+                .flat_map(|(_, l)| deposits_core::acceptance::seated_keys(&l.read().unwrap().state))
+                .collect()
+        };
+        if deposits_core::acceptance::parity_copy_among(&known, update) {
+            return Err(format!(
+                "seq {}: a copy with a seated key's parity byte altered",
+                update.sequence_number
+            ));
+        }
+        Ok(())
+    }
+
     /// Hand an update read off the relay or out of a request to the ledger's event store and
     /// actor, if it is authentic. Whether it was delivered; a ledger whose actor could not take it
     /// is marked stale, so the relay fills what that leaves missing.
@@ -675,7 +703,7 @@ impl Node {
         ledger_id: &str,
         update: deposits_core::SignedLedgerUpdate,
     ) -> bool {
-        if let Err(why) = authentic_for(ledger_id, &update) {
+        if let Err(why) = self.genuine_for(ledger_id, &update) {
             tracing::debug!(
                 "Ledger {}...: not delivering an update ({})",
                 &ledger_id[..16.min(ledger_id.len())],
@@ -797,7 +825,7 @@ impl Node {
         }
         // Anyone can publish under this ledger's tag: nothing below (what we store, apply,
         // accuse or dispute over) reads an update its author did not sign.
-        if let Err(why) = authentic_for(&inbound.ledger_id, &inbound.update) {
+        if let Err(why) = self.genuine_for(&inbound.ledger_id, &inbound.update) {
             tracing::debug!(
                 "Ledger {}...: ignoring a published update ({})",
                 &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
@@ -3793,6 +3821,8 @@ mod fork_point_collateral_tests {
 
     #[test]
     fn cosigner_basis_is_the_fork_point_and_agrees_with_the_armer() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let (operator, mut chain) = ledger_c();
         // A disputant's fork-branch updates past lvs are on the relay too.
         let disputant = pk(3);
