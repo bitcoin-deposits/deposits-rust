@@ -109,6 +109,8 @@ fn op_of(w: &[&str], refh: &dyn Fn(&str) -> [u8; 32]) -> LedgerOperation {
 
 #[test]
 fn enter_after_yield_vector() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     let text = include_str!("../../deposits-protocol/tests/vectors/enter_after_yield.txt");
     let mut name = String::new();
     let mut ups: Vec<SignedLedgerUpdate> = Vec::new();

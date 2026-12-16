@@ -22,6 +22,8 @@ fn update(v: &serde_json::Value, k: &str) -> SignedLedgerUpdate {
 
 #[test]
 fn signet_c_rescue_answers_by_its_recorded_threshold() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     let v: serde_json::Value =
         serde_json::from_str(include_str!("vectors/rotation_answer_floor.json")).unwrap();
     let e = &v["expect"];

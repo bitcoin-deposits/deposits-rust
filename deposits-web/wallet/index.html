@@ -1809,6 +1809,18 @@ async function ledgerOpener(ledgerId) {
   return null;
 }
 
+// DEP-04 Delegated responders: whether `delegation` (carried in a response) is the operator's
+// signed statement (a Nostr event, kind 9115, tags d = the ledger id and p = the delegate's
+// x-only key) that `delegateX` answers for `ledgerId`. Vector: delegated_response.json.
+function delegationNames(delegation, operatorX, ledgerId, delegateX) {
+  try {
+    if (!delegation || typeof delegation !== 'object' || delegation.kind !== 9115) return false;
+    if (delegation.pubkey !== operatorX || !verifyNostrEvent(delegation)) return false;
+    const tag = n => ((delegation.tags || []).find(t => t[0] === n) || [])[1];
+    return tag('d') === ledgerId && tag('p') === delegateX;
+  } catch { return false; }
+}
+
 // The x-only keys whose answer about `ledgerId` counts (its opener's, and the delegate named by
 // an advertisement the opener signed), with that advertisement; or null when unverified.
 async function ledgerResponders(ledgerId) {
@@ -1871,8 +1883,12 @@ async function handleEvent(event) {
 
     if (requestId && responseContent) {
       const pending = pendingRequests.get(requestId);
-      if (pending && pending.expect && !pending.expect.includes(responder)) {
-        // Not who was asked: as if it never came. The request keeps waiting for its operator.
+      if (pending && pending.expect && !pending.expect.includes(responder)
+          && !(pending.operator && delegationNames(responseContent.delegation, pending.operator, pending.ledgerId, responder))) {
+        // Not who was asked, and without the operator's word for it (DEP-04 Delegated
+        // responders): not taken. The request keeps waiting for its operator, and if nobody
+        // else answers it says that this answer came and why it did not count.
+        pending.unvouched = String(responder);
         log(`Ignored an answer to ${requestId.slice(0, 12)}... from ${String(responder).slice(0, 12)}...: not this ledger's operator`, 'error');
         return;
       }
@@ -1965,11 +1981,15 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
 
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
+      const p = pendingRequests.get(event.id);
       pendingRequests.delete(event.id);
-      reject(new Error(`Timeout waiting for ${action} response`));
+      reject(new Error(p && p.unvouched
+        ? `An answer to ${action} came, signed by ${p.unvouched.slice(0, 16)}..., but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator. Not taken.`
+        : `Timeout waiting for ${action} response`));
     }, timeoutMs);
 
-    pendingRequests.set(event.id, { resolve, reject, timeout, expect: who ? who.keys : null, unverified: !who });
+    pendingRequests.set(event.id, { resolve, reject, timeout, expect: who ? who.keys : null, unverified: !who,
+      operator: who ? who.keys[0] : null, ledgerId });
     wsSendForLedger(['EVENT', event], ledgerId);
     log(`Sent ${action} request (${event.id.slice(0, 12)}...${messagingPubkey ? ' encrypted' : ''})`);
   });

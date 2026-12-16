@@ -692,6 +692,8 @@ mod recovery_voter_derivation_tests {
     /// (which include fork-time additions) and NOT the DisputeArmed set.
     #[test]
     fn recovery_voters_come_from_latest_quorum_begin_minus_operator() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let operator = pk(1);
         let m1 = pk(2);
         let m2 = pk(3);
@@ -777,6 +779,8 @@ mod recovery_voter_derivation_tests {
     /// the claim silently failed and the ledger stayed disputed.
     #[test]
     fn quorum_begin_voters_match_confiscation_address_but_participant_stub_does_not() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let operator = pk(1);
         let m1 = pk(2);
         let m2 = pk(3);
@@ -3109,6 +3113,10 @@ impl Node {
         conf_txid: bitcoin::Txid,
     ) -> Result<usize, Error> {
         use deposits_core::TlvEncode;
+        // One pass at a time: what is credited already is read from the fork's history below,
+        // and two passes each found a payment uncredited (`credit_lock`).
+        let lock = self.credit_lock(fork_key);
+        let _one = lock.lock().await;
         let conf = self
             .wallet
             .get_transaction(conf_txid)?
@@ -7882,6 +7890,8 @@ mod yield_self_check_tests {
 
     #[test]
     fn a_yield_builder_signs_only_what_its_own_judge_finds_valid() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let (h, qb) = fork();
         let me = key(2);
         let tip = h.last().unwrap();

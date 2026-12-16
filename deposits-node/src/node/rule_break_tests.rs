@@ -140,6 +140,76 @@ async fn a_member_cosigns_nothing_built_on_a_rule_break() {
     );
 }
 
+/// The whole node, restarted: its log holds the rule break and what its tip says is "the next
+/// update chains". The flag is read back from disk (`ledgers/<id>.rulebreak`) and the member
+/// still refuses to cosign on that chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_member_still_cosigns_nothing_built_on_a_rule_break() {
+    let net = TestNet::new(100).await;
+    let (m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    m.node.start().await.unwrap();
+    let before = m.ledger(&lid).state.sequence;
+    let descriptor = |seed: u8| format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
+    c.push(
+        &kp(OP),
+        bare_open(&descriptor(40)),
+        100,
+        &[&kp(11), &kp(12)],
+    );
+    {
+        let actors = m.node.ledger_actors.lock().unwrap();
+        let bad = c.updates.last().unwrap().clone();
+        assert!(actors[&lid].try_send(LedgerEvent::Inbound(Box::new(bad))));
+    }
+    assert!(until(10, || m.ledger(&lid).state.sequence == before + 1).await);
+    // on disk before the node goes away
+    assert!(
+        until(10, || m
+            .node
+            .handler
+            .read_persisted_history_prefix(&lid, 100)
+            .is_some_and(|h| h.len() == c.updates.len()))
+        .await
+    );
+    drop(m);
+
+    let m = net.node(10).await;
+    m.node.start().await.unwrap();
+    // it came back holding the rule break, with nothing in memory but what it read
+    assert_eq!(m.ledger(&lid).state.sequence, before + 1);
+    assert_eq!(
+        m.node.handler.flagged_non_conforming(&lid),
+        Some(before + 1)
+    );
+
+    let mut next = bare_open(&descriptor(41));
+    if let LedgerOperation::DepositOpen { commitment, .. } = &mut next {
+        *commitment = Some(deposits_core::messages::BalanceCommitment {
+            balance_after: 0,
+            locked_after: 0,
+        });
+    }
+    c.push(&kp(OP), next, 100, &[]);
+    let u = c.updates.last().unwrap();
+    let mut req = request(
+        "cosign_update",
+        &c,
+        serde_json::json!({
+            "sequence_number": u.sequence_number,
+            "cosign_data_hex": hex::encode(u.cosign_data()),
+            "content_hash_hex": hex::encode(u.content_hash),
+            "message_type": u.message_type,
+        }),
+    );
+    req.sender = kp(OP).x_only_public_key().0.to_string();
+    let (ok, _, why) = m.node.process_cosign_request(&req).await;
+    assert!(
+        !ok && why.as_deref().is_some_and(|w| w.contains("breaks a rule")),
+        "{why:?}"
+    );
+}
+
 /// The same update arriving as updates do, off the relay, at an honest member with a coin to
 /// pledge: it enters a dispute that forks BEFORE the update, arms it, and publishes the
 /// NonConformingUpdate proof. (The proof was not published before: only the dispute went out,
