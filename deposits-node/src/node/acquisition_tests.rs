@@ -260,7 +260,12 @@ impl World {
                 fee_change_after_blocks: None,
                 fee_change_notice_blocks: None,
                 fee_change_limit_bps: None,
-                commitment: None,
+                // (committed: an update without its balance commitment breaks a rule, and a
+                // replica's import from genesis ends before it)
+                commitment: Some(deposits_core::messages::BalanceCommitment {
+                    balance_after: 0,
+                    locked_after: 0,
+                }),
             },
             300,
             &signers,
@@ -274,7 +279,10 @@ impl World {
                 deposit_id,
                 amount: owed,
                 funding_address: "bcrt1qfund".into(),
-                commitment: None,
+                commitment: Some(deposits_core::messages::BalanceCommitment {
+                    balance_after: owed,
+                    locked_after: 0,
+                }),
             },
             // well after block 40, where `offer_proof`'s payments confirm
             301,

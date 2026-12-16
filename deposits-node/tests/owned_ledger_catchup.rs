@@ -81,8 +81,11 @@ fn build_update(
         sequence_number,
         previous_hash,
         content_hash: [0u8; 32],
-        block_height: 0,
-        block_hash: [0u8; 32],
+        // A height not below the LedgerOpen's, and a block named: an update that goes back in
+        // height or names no block breaks a rule (DEP-02 §Block height and hash), and a
+        // replica refuses it.
+        block_height: 800_000,
+        block_hash: [7u8; 32],
         operator_signature: [0u8; 64],
         cosignatures: Vec::new(),
     };
