@@ -842,9 +842,18 @@ impl Node {
         let settlement_margin_blocks = crate::operator_policy::OperatorPolicy::load(&self.data_dir)
             .ok()
             .flatten()
-            .and_then(|p| p.invoice_lock_margin_blocks)
-            .unwrap_or(36); // ~6h
-        let timeout_height = {
+            .and_then(|p| p.invoice_lock_margin_blocks);
+        // Where the backend can bound a payment's timelock, the payment is sent with the
+        // route's timelock ending `PAY_RESOLVE_MARGIN_BLOCKS` before the lock's timeout, so
+        // the HTLC is settled or failed back by then and the depositor's funds are not held
+        // past it. The lock then has to leave room for a route: 432 blocks (~3 days; an LND
+        // invoice alone asks 80 for its last hop) unless the operator's policy says otherwise.
+        // A backend that cannot (LDK) keeps the short lock, and its payments are unbounded.
+        const PAY_RESOLVE_MARGIN_BLOCKS: u32 = 6;
+        let bounded = crate::lightning_backend::from_env().bounds_timelock();
+        let settlement_margin_blocks =
+            settlement_margin_blocks.unwrap_or(if bounded { 432 } else { 36 });
+        let (timeout_height, cltv_limit) = {
             let ledger = ledger_arc.read().unwrap();
             // Anchor the fund-lock timeout to the LIVE chain tip, not the
             // ledger's last-stamped op height (which is frozen on a ledger with
@@ -866,7 +875,12 @@ impl Node {
                 .unwrap_or(1008); // default ~1 week
                                   // BOLT11 expiry window (seconds) → blocks at ~10 min/block.
             let invoice_expiry_blocks = (invoice.expiry_time().as_secs() / 600) as u32;
-            let needed = invoice_expiry_blocks.saturating_add(settlement_margin_blocks);
+            // (Under a quorum whose cap is shorter, as long a lock as it allows, while that
+            // still covers the invoice's expiry and the old 36 blocks.)
+            let least = invoice_expiry_blocks.saturating_add(settlement_margin_blocks.min(36));
+            let needed = invoice_expiry_blocks
+                .saturating_add(settlement_margin_blocks)
+                .min(max_timeout.max(least));
             if needed > max_timeout {
                 return (
                     false,
@@ -879,7 +893,10 @@ impl Node {
                 );
             }
             // current_block can be 0 pre-sync; still produce a bounded height.
-            current_block.saturating_add(needed)
+            (
+                current_block.saturating_add(needed),
+                bounded.then(|| needed.saturating_sub(PAY_RESOLVE_MARGIN_BLOCKS)),
+            )
         };
 
         let lock_operation = LedgerOperation::InvoiceLock {
@@ -962,7 +979,9 @@ impl Node {
         // more routing than was locked. fee=0 (legacy/None) → uncapped, the
         // backend's own default applies.
         let mut retry_unanswered = false;
-        let pay_result = if fee_msats > 0 {
+        let pay_result = if let Some(limit) = cltv_limit {
+            cli.pay_invoice_bounded(invoice_str, (fee_msats > 0).then_some(fee_msats), limit)
+        } else if fee_msats > 0 {
             cli.pay_invoice_with_fee_cap(invoice_str, fee_msats)
         } else {
             cli.pay_invoice(invoice_str)
