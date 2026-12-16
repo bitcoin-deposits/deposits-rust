@@ -1608,7 +1608,7 @@ async fn a_rotation_goes_into_the_declared_quorums_vault() {
     for (address, honest) in [(theirs.to_string(), false), (right.to_string(), true)] {
         let qb = begin(address, rung, &spec, refs.clone(), RES, COL);
         let mut d = c.clone();
-        d.push(&op, qb, 2000, &[]);
+        d.push(&op, qb, 2000, &[&quorum[0].0, &quorum[1].0]);
         let u = d.updates.last().unwrap();
         let params = serde_json::json!({
             "sequence_number": u.sequence_number,
@@ -1632,6 +1632,28 @@ async fn a_rotation_goes_into_the_declared_quorums_vault() {
         for e in [&cosign, &sign] {
             assert_eq!(e.contains("is not the vault of the quorum"), !honest, "{e}");
         }
+        if !honest {
+            continue;
+        }
+        // The QuorumBegin recorded and never executed, with more updates after it than a node keeps
+        // in memory: nothing below it is there, and the answer is the one the whole chain gives.
+        let qb_seq = d.updates.last().unwrap().sequence_number;
+        for s in 21..25 {
+            let a = add(&d, &op, &kp(s), &"cd".repeat(32), Some(9500));
+            d.push(&op, a, 2001, &[&quorum[0].0, &quorum[1].0]);
+        }
+        m.hold(&d);
+        let whole = m.node.process_rotation_sign_request(&req).await.2.unwrap();
+        {
+            let l = m.node.handler.ledgers.lock().unwrap()[&id].clone();
+            let mut l = l.write().unwrap();
+            l.history.retain(|u| u.sequence_number > qb_seq);
+            l.pre_quorum_begin = None;
+            assert!(!l.history.is_empty());
+        }
+        let windowed = m.node.process_rotation_sign_request(&req).await.2.unwrap();
+        assert_eq!(windowed, whole);
+        assert!(!whole.contains("empty replica"), "{whole}");
     }
 }
 

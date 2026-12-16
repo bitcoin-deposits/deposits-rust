@@ -202,22 +202,6 @@ async fn a_forged_lock_releases_no_preimage() {
         .is_err());
 }
 
-/// What `w` hears when `answer` is sent once it listens: `wait_for_response` does not see an answer
-/// that lands before it takes its notification receiver.
-async fn heard<E: std::fmt::Debug>(
-    w: &crate::nostr::NostrTransport,
-    asked: &str,
-    timeout_ms: u64,
-    answer: impl std::future::Future<Output = Result<String, E>>,
-) -> Result<crate::nostr::LedgerResponse, deposits_nostr::Error> {
-    let (heard, sent) = tokio::join!(w.wait_for_response(asked, timeout_ms), async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        answer.await
-    });
-    sent.unwrap();
-    heard
-}
-
 /// A response is matched to its request by the request's id, which everyone on the relay sees:
 /// a stranger's answer (a balance, a funding address, "your exit is confirmed") was the
 /// operator's to the wallet.
@@ -237,13 +221,92 @@ async fn only_the_operator_answers_for_its_ledger() {
         .request(&id(&c), "balance_query", serde_json::json!({}))
         .await
         .unwrap();
-    let lid = id(&c);
-    let forged =
-        stranger.send_ledger_response(&asked, &lid, "balance_query", true, said(21_000_000), None, None);
-    let took = heard(&w, &asked, 3000, forged).await;
-    assert!(took.is_err(), "took a stranger's answer: {:?}", took.map(|r| r.result));
-    let answer = operator.send_ledger_response(&asked, &lid, "balance_query", true, said(5), None, None);
-    assert_eq!(heard(&w, &asked, 20_000, answer).await.unwrap().result, said(5));
+    stranger
+        .send_ledger_response(
+            &asked,
+            &id(&c),
+            "balance_query",
+            true,
+            said(21_000_000),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let heard = w.wait_for_response(&asked, 3000).await;
+    assert!(
+        heard.is_err(),
+        "took a stranger's answer: {:?}",
+        heard.map(|r| r.result)
+    );
+    operator
+        .send_ledger_response(&asked, &id(&c), "balance_query", true, said(5), None, None)
+        .await
+        .unwrap();
+    let heard = w.wait_for_response(&asked, 20_000).await.unwrap();
+    assert_eq!(heard.result, said(5));
+}
+
+/// An answer counts whenever it came: before the wallet began to wait for it, or while it waited
+/// for another's. Both were dropped, and the wallet said "timeout" of a ledger that had answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_came_before_the_wait_is_taken() {
+    let net = TestNet::new(100).await;
+    let c = funded(&net);
+    publish_old(&net, &c.updates).await;
+    let w = wallet(&net).await;
+    let operator = crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()])
+        .await
+        .unwrap();
+    let said = |sats: u64| Some(serde_json::json!({ "balance_msats": sats }));
+    let answer = |asked: String, sats: u64| {
+        let (operator, lid) = (&operator, id(&c));
+        async move {
+            operator
+                .send_ledger_response(&asked, &lid, "balance_query", true, said(sats), None, None)
+                .await
+                .unwrap();
+        }
+    };
+    // numbered: the same request twice in one second is one event, with one id
+    let ask = |n: u64| {
+        let (w, lid) = (&w, id(&c));
+        async move {
+            w.request(&lid, "balance_query", serde_json::json!({ "n": n }))
+                .await
+                .unwrap()
+        }
+    };
+
+    // The first wait subscribes; the next answer comes with nobody waiting.
+    let first = ask(1).await;
+    answer(first.clone(), 1).await;
+    assert_eq!(
+        w.wait_for_response(&first, 20_000).await.unwrap().result,
+        said(1)
+    );
+    let early = ask(2).await;
+    answer(early.clone(), 2).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        w.wait_for_response(&early, 20_000).await.unwrap().result,
+        said(2)
+    );
+
+    // Two asked, answered in the other order.
+    let (a, b) = (ask(3).await, ask(4).await);
+    assert_ne!(a, b);
+    answer(b.clone(), 4).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    answer(a.clone(), 3).await;
+    assert_eq!(
+        w.wait_for_response(&a, 20_000).await.unwrap().result,
+        said(3)
+    );
+    assert_eq!(
+        w.wait_for_response(&b, 20_000).await.unwrap().result,
+        said(4)
+    );
 }
 
 /// A node answers with its delegate key, and a ledger just opened has no advertisement naming it
@@ -275,30 +338,59 @@ async fn a_delegate_answers_with_the_operators_word_and_without_it_the_wallet_sa
     let lid = id(&c);
 
     // No word: not taken, and the error says so.
-    let asked = w.request(&lid, "balance_query", serde_json::json!({})).await.unwrap();
-    let answer = delegate.send_ledger_response(&asked, &lid, "balance_query", true, said(1), None, None);
-    let e = heard(&w, &asked, 3000, answer).await.unwrap_err().to_string();
-    assert!(e.contains("does not vouch") && !e.to_lowercase().contains("timeout"), "{e}");
+    let asked = w
+        .request(&lid, "balance_query", serde_json::json!({}))
+        .await
+        .unwrap();
+    delegate
+        .send_ledger_response(&asked, &lid, "balance_query", true, said(1), None, None)
+        .await
+        .unwrap();
+    let e = w
+        .wait_for_response(&asked, 3000)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("does not vouch") && !e.to_lowercase().contains("timeout"),
+        "{e}"
+    );
 
     // A stranger's word for it, the operator's word for another ledger, the operator's word for
     // another key: none of them is the operator's word for this key on this ledger.
     for (name, bad) in [
         ("a stranger's", word(&kp(66), &lid, &kp(77))),
-        ("for another ledger", word(&kp(OP), &"ab".repeat(32), &kp(77))),
+        (
+            "for another ledger",
+            word(&kp(OP), &"ab".repeat(32), &kp(77)),
+        ),
         ("for another key", word(&kp(OP), &lid, &kp(78))),
     ] {
         delegate.set_responder_delegation(&lid, bad);
-        let asked = w.request(&lid, "balance_query", serde_json::json!({})).await.unwrap();
-        let answer = delegate.send_ledger_response(&asked, &lid, "balance_query", true, said(2), None, None);
-        let took = heard(&w, &asked, 3000, answer).await;
-        assert!(took.is_err(), "{name}: took {:?}", took.map(|r| r.result));
+        let asked = w
+            .request(&lid, "balance_query", serde_json::json!({}))
+            .await
+            .unwrap();
+        delegate
+            .send_ledger_response(&asked, &lid, "balance_query", true, said(2), None, None)
+            .await
+            .unwrap();
+        let heard = w.wait_for_response(&asked, 3000).await;
+        assert!(heard.is_err(), "{name}: took {:?}", heard.map(|r| r.result));
     }
 
     // The operator's word: taken.
     delegate.set_responder_delegation(&lid, word(&kp(OP), &lid, &kp(77)));
-    let asked = w.request(&lid, "balance_query", serde_json::json!({})).await.unwrap();
-    let answer = delegate.send_ledger_response(&asked, &lid, "balance_query", true, said(5), None, None);
-    assert_eq!(heard(&w, &asked, 20_000, answer).await.unwrap().result, said(5));
+    let asked = w
+        .request(&lid, "balance_query", serde_json::json!({}))
+        .await
+        .unwrap();
+    delegate
+        .send_ledger_response(&asked, &lid, "balance_query", true, said(5), None, None)
+        .await
+        .unwrap();
+    let heard = w.wait_for_response(&asked, 20_000).await.unwrap();
+    assert_eq!(heard.result, said(5));
 }
 
 /// A ledger whose chain the relay does not return from its genesis is unverified, and says so:
@@ -565,15 +657,23 @@ async fn a_node_vouches_for_its_delegate_in_its_answers() {
     let n = net.node(1).await;
     let lid = "cd".repeat(32);
     let word = n.node.nostr.responder_delegation(&lid).await;
-    let operator = nostr_sdk::PublicKey::from_slice(&n.kp.x_only_public_key().0.serialize()).unwrap();
+    let operator =
+        nostr_sdk::PublicKey::from_slice(&n.kp.x_only_public_key().0.serialize()).unwrap();
     match n.node.nostr.delegate_pubkey() {
         Some(delegate) if delegate.x_only_public_key().0 != n.kp.x_only_public_key().0 => {
             let delegate =
                 nostr_sdk::PublicKey::from_slice(&delegate.x_only_public_key().0.serialize())
                     .unwrap();
             let word = word.expect("a node that answers with a delegate key vouches for it");
-            assert!(crate::nostr::delegation_names(&word, &operator, &lid, &delegate));
-            assert!(!crate::nostr::delegation_names(&word, &operator, &"ab".repeat(32), &delegate));
+            assert!(crate::nostr::delegation_names(
+                &word, &operator, &lid, &delegate
+            ));
+            assert!(!crate::nostr::delegation_names(
+                &word,
+                &operator,
+                &"ab".repeat(32),
+                &delegate
+            ));
         }
         // it answers with the operator's own key: nothing to vouch for
         _ => assert!(word.is_none()),
@@ -588,18 +688,19 @@ fn delegation_vector() -> serde_json::Value {
     let x = |k: &Keypair| Keys::new(k.secret_key().into()).public_key();
     const T: u64 = 1_797_000_000;
     // (kind, signer, ledger, delegate, created_at, validity; None: no expiration tag)
-    let word = |kind: u16, by: &Keypair, ledger: &str, of: &Keypair, at: u64, valid: Option<u64>| {
-        let mut tags = vec![Tag::identifier(ledger), Tag::public_key(x(of))];
-        if let Some(valid) = valid {
-            tags.push(Tag::expiration(Timestamp::from(at + valid)));
-        }
-        let event = EventBuilder::new(Kind::Custom(kind), "")
-            .tags(tags)
-            .custom_created_at(Timestamp::from(at))
-            .sign_with_keys(&Keys::new(by.secret_key().into()))
-            .unwrap();
-        serde_json::to_value(&event).unwrap()
-    };
+    let word =
+        |kind: u16, by: &Keypair, ledger: &str, of: &Keypair, at: u64, valid: Option<u64>| {
+            let mut tags = vec![Tag::identifier(ledger), Tag::public_key(x(of))];
+            if let Some(valid) = valid {
+                tags.push(Tag::expiration(Timestamp::from(at + valid)));
+            }
+            let event = EventBuilder::new(Kind::Custom(kind), "")
+                .tags(tags)
+                .custom_created_at(Timestamp::from(at))
+                .sign_with_keys(&Keys::new(by.secret_key().into()))
+                .unwrap();
+            serde_json::to_value(&event).unwrap()
+        };
     let k = crate::nostr::KIND_RESPONDER_DELEGATION;
     let hour = Some(crate::nostr::DELEGATION_VALIDITY_SECS);
     let good = word(k, &kp(OP), &lid, &kp(77), T, hour);
@@ -608,20 +709,80 @@ fn delegation_vector() -> serde_json::Value {
     let ab = "ab".repeat(32);
     // (name, delegation, the wallet's clock, counts)
     let cases = vec![
-        ("the operator's word for the delegate on this ledger", good.clone(), T + 60, true),
-        ("the same, at the end of its hour", good.clone(), T + 3600, true),
-        ("the same, five minutes past its end (clock tolerance)", good.clone(), T + 3900, true),
+        (
+            "the operator's word for the delegate on this ledger",
+            good.clone(),
+            T + 60,
+            true,
+        ),
+        (
+            "the same, at the end of its hour",
+            good.clone(),
+            T + 3600,
+            true,
+        ),
+        (
+            "the same, five minutes past its end (clock tolerance)",
+            good.clone(),
+            T + 3900,
+            true,
+        ),
         ("the same, expired", good.clone(), T + 3901, false),
-        ("the same, a wallet whose clock is five minutes behind", good.clone(), T - 300, true),
+        (
+            "the same, a wallet whose clock is five minutes behind",
+            good.clone(),
+            T - 300,
+            true,
+        ),
         ("the same, not yet valid", good.clone(), T - 301, false),
-        ("no expiration", word(k, &kp(OP), &lid, &kp(77), T, None), T + 60, false),
-        ("valid for a day", word(k, &kp(OP), &lid, &kp(77), T, Some(86_400)), T + 60, true),
-        ("valid for longer than a day", word(k, &kp(OP), &lid, &kp(77), T, Some(86_401)), T + 60, false),
-        ("a stranger's word", word(k, &kp(66), &lid, &kp(77), T, hour), T + 60, false),
-        ("the delegate's own word", word(k, &kp(77), &lid, &kp(77), T, hour), T + 60, false),
-        ("the operator's word for another ledger", word(k, &kp(OP), &ab, &kp(77), T, hour), T + 60, false),
-        ("the operator's word for another key", word(k, &kp(OP), &lid, &kp(78), T, hour), T + 60, false),
-        ("another kind of event", word(1, &kp(OP), &lid, &kp(77), T, hour), T + 60, false),
+        (
+            "no expiration",
+            word(k, &kp(OP), &lid, &kp(77), T, None),
+            T + 60,
+            false,
+        ),
+        (
+            "valid for a day",
+            word(k, &kp(OP), &lid, &kp(77), T, Some(86_400)),
+            T + 60,
+            true,
+        ),
+        (
+            "valid for longer than a day",
+            word(k, &kp(OP), &lid, &kp(77), T, Some(86_401)),
+            T + 60,
+            false,
+        ),
+        (
+            "a stranger's word",
+            word(k, &kp(66), &lid, &kp(77), T, hour),
+            T + 60,
+            false,
+        ),
+        (
+            "the delegate's own word",
+            word(k, &kp(77), &lid, &kp(77), T, hour),
+            T + 60,
+            false,
+        ),
+        (
+            "the operator's word for another ledger",
+            word(k, &kp(OP), &ab, &kp(77), T, hour),
+            T + 60,
+            false,
+        ),
+        (
+            "the operator's word for another key",
+            word(k, &kp(OP), &lid, &kp(78), T, hour),
+            T + 60,
+            false,
+        ),
+        (
+            "another kind of event",
+            word(1, &kp(OP), &lid, &kp(77), T, hour),
+            T + 60,
+            false,
+        ),
         ("a signature that does not verify", forged, T + 60, false),
         ("no delegation", serde_json::Value::Null, T + 60, false),
     ];
@@ -654,11 +815,19 @@ fn delegation_vector() -> serde_json::Value {
 /// `WRITE_DELEGATION_VECTOR=1` rewrites tests/vectors/delegated_response.json.
 #[test]
 fn delegation_vector_matches() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/delegated_response.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/delegated_response.json"
+    );
     if std::env::var("WRITE_DELEGATION_VECTOR").is_ok() {
-        std::fs::write(path, serde_json::to_string_pretty(&delegation_vector()).unwrap()).unwrap();
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&delegation_vector()).unwrap(),
+        )
+        .unwrap();
     }
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let key = |k: &str| nostr_sdk::PublicKey::from_hex(v[k].as_str().unwrap()).unwrap();
     let lid = v["ledger_id"].as_str().unwrap();
     assert_eq!(v["cases"].as_array().unwrap().len(), 16);
@@ -705,14 +874,23 @@ async fn a_wallet_takes_a_running_nodes_answer_about_a_ledger_it_never_advertise
     let w = wallet(&net).await;
 
     let view = LedgerView::read(&w, &lid, None).await;
-    assert_eq!(view.operator(), Some(n.kp.public_key()), "{}", view.standing());
+    assert_eq!(
+        view.operator(),
+        Some(n.kp.public_key()),
+        "{}",
+        view.standing()
+    );
     // nothing on the relay names a delegate, and the node does not answer with its operator key
     assert!(w.fetch_ledger_advertisement(&lid).await.unwrap().is_none());
     let delegate = n.node.nostr.delegate_pubkey().expect("a delegate key");
     assert_ne!(delegate.x_only_public_key().0, n.kp.x_only_public_key().0);
 
     let asked = w
-        .request(&lid, "deposit_open", serde_json::json!({ "descriptor": descriptor(US) }))
+        .request(
+            &lid,
+            "deposit_open",
+            serde_json::json!({ "descriptor": descriptor(US) }),
+        )
         .await
         .unwrap();
     let heard = w.wait_for_response(&asked, 20_000).await;

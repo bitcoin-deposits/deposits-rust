@@ -4157,8 +4157,54 @@ impl Node {
             if deepest >= 1 {
                 continue; // in a block, kept: nothing to send while it is
             }
+            // None of ours is in a block, and the vault is spent in one: another disputant's
+            // confiscation got there. Settled, ours can never confirm and is let go (it was
+            // sent, and refused, every pass for good). Shallower, a reorganisation may yet let
+            // ours in: kept, and not sent, which the node refuses while that block stands.
+            if let Some(theirs) = self.vault_spent_by_another_confs(&rungs, h_c) {
+                if theirs >= settled {
+                    tracing::info!(
+                        "Confiscation of {}: the vault is spent by another's, {} deep; ladder dropped",
+                        prefix,
+                        theirs
+                    );
+                    self.confiscation_ladders.lock().unwrap().remove(&prefix);
+                }
+                continue;
+            }
             let i = ladder_rung_due(rungs.len(), h_c, height);
             self.broadcast_confiscation_rung(&rungs[i], &prefix, i);
+        }
+    }
+
+    /// Confirmations of a spend of the vault a ladder spends (its rungs' input 0) that is in a
+    /// block of the best chain as it is now, `None` if there is none (unspent, or spent in a
+    /// mempool only). The caller has found none of its own rungs in a block, so the spend is
+    /// not one of them. Searched from `h_c`, the ladder's first broadcast, so that a backend
+    /// without a spent-output index walks few blocks, and none while the vault is unspent; a
+    /// spend below that is counted from `h_c`, no deeper than it is.
+    fn vault_spent_by_another_confs(
+        &self,
+        rungs: &[bitcoin::Transaction],
+        h_c: u32,
+    ) -> Option<u32> {
+        use crate::chain_backend::ConfirmedSpend;
+        let vault = rungs.first()?.input.first()?.previous_output;
+        let backend = self.wallet.chain_backend();
+        let tip = backend.get_tip_height().ok()?;
+        // Its script: an Electrum server finds a spender by it alone.
+        let script = backend
+            .get_tx(&vault.txid)
+            .ok()
+            .flatten()
+            .and_then(|t| t.output.get(vault.vout as usize).cloned())
+            .map(|o| o.script_pubkey)
+            .unwrap_or_default();
+        let from = h_c.min(tip);
+        match backend.confirmed_spend(&vault, &script, from).ok()? {
+            ConfirmedSpend::SpentAt(at) if at <= tip => Some(tip - at + 1),
+            ConfirmedSpend::SpentBefore(_) => Some(tip - from + 2),
+            _ => None,
         }
     }
 
