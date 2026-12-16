@@ -4,6 +4,7 @@ pub mod deposit;
 pub mod discover;
 pub mod escalate;
 pub mod ledger;
+pub mod locks;
 pub mod payments;
 pub mod regtest;
 pub mod signed;

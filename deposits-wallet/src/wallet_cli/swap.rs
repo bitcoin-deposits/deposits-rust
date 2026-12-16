@@ -150,17 +150,16 @@ pub async fn watch_for_lock(
     min_timeout_height: u32,
     timeout_sec: u64,
 ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    let expected_script = format!("sha256({})", hash_hex);
+    let agreed = super::locks::AgreedLock::hashlock(
+        dest_deposit_id,
+        hash_hex,
+        expected_amount,
+        min_timeout_height,
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
     let mut view = super::ledger_view(transport, ledger_id).await;
     loop {
-        let lock = view.pending_lock(|t| {
-            t.destination_deposit_id == dest_deposit_id
-                && t.amount == expected_amount
-                && t.completion_script == expected_script
-                // one about to lapse is refunded to its sender while our reveal is in flight
-                && t.timeout_height >= min_timeout_height
-        });
+        let lock = view.pending_lock(|t| agreed.accepts(t));
         if let Some(transfer_id) = lock {
             return Ok(transfer_id);
         }
