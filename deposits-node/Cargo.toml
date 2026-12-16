@@ -111,6 +111,9 @@ workspace = true
 
 [dev-dependencies]
 tokio-test = "0.4"
+# The in-process relay of src/node/test_net.rs (both already in the lock file, via nostr-sdk).
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+futures-util = "0.3"
 libc = "0.2"
 tempfile = "3"
 

@@ -753,6 +753,8 @@ pub mod cosign_policy;
 pub mod cosign_restage;
 #[cfg(test)]
 mod cosign_restage_tests;
+#[cfg(test)]
+pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;
 pub mod dispute;

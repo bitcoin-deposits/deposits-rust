@@ -240,6 +240,13 @@ impl Node {
 
         // Process the request based on action
         let (success, result, error) = match request.action.as_str() {
+            "quorum_add" | "quorum_remove" | "quorum_join" | "quorum_begin" | "quorum_upgrade"
+                if self.check_quorum_authorized(&request).is_err() =>
+            {
+                let why = self.check_quorum_authorized(&request).unwrap_err();
+                tracing::warn!("Refusing {}", why);
+                (false, None, Some(why))
+            }
             "deposit_open" => self.process_deposit_open_request(&request).await,
             "make_offer" => self.process_make_offer_request(&request).await,
             "withdraw" => self.process_withdraw_request(&request).await,

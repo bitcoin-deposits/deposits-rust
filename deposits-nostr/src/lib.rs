@@ -5662,10 +5662,16 @@ impl NostrTransport {
                         }
                     }
                 }
-                let real_sender = rumor["pubkey"]
-                    .as_str()
-                    .unwrap_or(seal_pubkey_hex)
-                    .to_string();
+                // The seal's key is the one the envelope proves: only its holder (or we) can
+                // encrypt to us under it. The rumor is unsigned and its `pubkey` merely claims, so
+                // NIP-59 requires the two to be the same key; taking the rumor's word made anybody
+                // the operator or the registered admin.
+                if rumor["pubkey"].as_str().is_some_and(|p| p != seal_pubkey_hex) {
+                    return Err(Error::Nostr(
+                        "Gift unwrap: the rumor names another sender than its seal".to_string(),
+                    ));
+                }
+                let real_sender = seal_pubkey_hex.to_string();
                 let content = rumor["content"].as_str().unwrap_or("").to_string();
                 tracing::debug!(
                     "Gift-unwrapped request from {}...",
