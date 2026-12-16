@@ -7,6 +7,7 @@ use deposits_protocol::messages::LedgerOperation;
 use deposits_protocol::tlv::TlvDecode;
 use deposits_protocol::types::SignedLedgerUpdate;
 
+use crate::custody::Custody;
 use crate::tapscript_reserves::{
     build_rotation_ladder, RotationTxParams, TapscriptReservesBuilder, VoterSet,
     CONFISCATION_DEFAULT_FEERATE_SAT_VB, ROTATION_RUNGS,
@@ -193,11 +194,11 @@ pub fn find_recorded_ladder(
         return Err("the QuorumBegin records no rotation".into());
     }
     let gov = rotating_quorum_begin_seq(history).ok_or("no vault to rotate")?;
-    let mut operator = None;
+    // The vault's script holds the operator its quorum began under (DEP-06 §Phase 4).
+    let operator = Custody::of(history).map(|c| c.operator_before(gov));
     let mut governing = None;
     for u in history {
         match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::LedgerOpen { operator_id, .. }) => operator = Some(operator_id),
             Ok(q @ LedgerOperation::QuorumBegin { .. }) if u.sequence_number == gov => {
                 governing = Some(q)
             }
@@ -277,11 +278,11 @@ pub fn recorded_rotation_ladder(
         return Err("not a QuorumBegin".into());
     };
     let gov = rotating_quorum_begin_seq(history).ok_or("no vault to rotate")?;
-    let mut operator = None;
+    // The vault's script holds the operator its quorum began under (DEP-06 §Phase 4).
+    let operator = Custody::of(history).map(|c| c.operator_before(gov));
     let mut governing = None;
     for u in history {
         match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::LedgerOpen { operator_id, .. }) => operator = Some(operator_id),
             Ok(q @ LedgerOperation::QuorumBegin { .. }) if u.sequence_number == gov => {
                 governing = Some(q)
             }
@@ -608,10 +609,16 @@ pub fn reentry_yield_verdict(
     if named > 1 {
         return Invalid;
     }
-    let origin = updates
-        .iter()
-        .find(|u| u.sequence_number == 0)
-        .map(|u| u.operator_id);
+    // The operator this fork disputes, and its chain: what answers a lapse, and what a superseding
+    // entry forks from. A later custodian's QuorumBegin answers nothing of an earlier one's.
+    let held = crate::custody::as_of_enter(updates, enter);
+    let custody = Custody::of(&held);
+    let operators = |u: &SignedLedgerUpdate| {
+        custody
+            .as_ref()
+            .is_some_and(|c| c.on_chain(u) && (c.start() == 0 || u.sequence_number > c.start()))
+    };
+    let now = Custody::of(updates);
     let confirmed = |t: &[u8; 32]| -> Option<Option<u32>> { chain.map(|c| c(t)) };
     if let Some(t) = lost_to.or(excluded_by) {
         return match confirmed(&t) {
@@ -626,7 +633,7 @@ pub fn reentry_yield_verdict(
             return Invalid;
         }
         let qb = updates.iter().find_map(|u| {
-            if Some(u.operator_id) != origin || u.content_hash != q {
+            if !operators(u) || u.content_hash != q {
                 return None;
             }
             match LedgerOperation::tlv_decode(&u.message) {
@@ -691,7 +698,7 @@ pub fn reentry_yield_verdict(
     }
     match updates
         .iter()
-        .find(|u| Some(u.operator_id) == origin && u.sequence_number == n_lvs)
+        .find(|u| u.sequence_number == n_lvs && now.as_ref().is_some_and(|c| c.on_chain(u)))
     {
         None => Pending,
         Some(base) if base.chain_hash() != n.previous_hash => Invalid,
@@ -718,18 +725,14 @@ pub fn reentry_yield_verdict(
 /// says, or whether it yielded at all. Superseding ends no pledge (DEP-03 "When a pledge is live";
 /// deposits-node `forks_hold`). Vector `enter_after_yield.txt`.
 pub fn dispute_scope(updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> {
-    let Some(origin) = updates
-        .iter()
-        .find(|u| u.sequence_number == 0)
-        .map(|u| u.operator_id)
-    else {
+    let Some(custody) = Custody::of(updates) else {
         return updates.to_vec();
     };
     // (index, sequence, last_valid_sequence, expiry reason)
     let enters: Vec<(usize, u64, u64, bool)> = updates
         .iter()
         .enumerate()
-        .filter(|(_, u)| u.operator_id != origin)
+        .filter(|(_, u)| custody.disputant(u))
         .filter_map(|(i, u)| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeEnter {
                 last_valid_sequence,
@@ -743,22 +746,23 @@ pub fn dispute_scope(updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> 
             )),
             _ => None,
         })
+        // a dispute from before the latest custody change is no part of this one
+        .filter(|(_, _, lvs, _)| *lvs >= custody.start())
         .collect();
     let Some(top) = enters.iter().map(|e| e.2).max() else {
+        if custody.changed() {
+            return updates
+                .iter()
+                .filter(|u| custody.on_chain(u))
+                .cloned()
+                .collect();
+        }
         return updates.to_vec();
     };
-    let q = updates
-        .iter()
-        .filter(|u| u.operator_id == origin && u.sequence_number <= top)
-        .filter(|u| {
-            matches!(
-                LedgerOperation::tlv_decode(&u.message),
-                Ok(LedgerOperation::QuorumBegin { .. })
-            )
-        })
-        .map(|u| u.sequence_number)
-        .max()
-        .unwrap_or(0);
+    // Between an acquire and the custodian's QuorumBegin there is none: the acquire stands for it.
+    let q = custody
+        .quorum_begin_at(updates, top)
+        .map_or(custody.start(), |u| u.sequence_number);
     // Each disputant's counted DisputeEnter, a function of the SET of updates (never of their
     // order): its entries at or above Q in the canonical order (sequence; at one sequence a
     // punitive entry before a quorum_expired one; then content hash ascending), the first counted
@@ -774,7 +778,7 @@ pub fn dispute_scope(updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> 
     }
     let mut keep = vec![false; updates.len()];
     for (i, u) in updates.iter().enumerate() {
-        keep[i] = u.operator_id == origin;
+        keep[i] = custody.on_chain(u);
     }
     for (_, mut es) in by {
         es.sort_by(|a, b| {
@@ -930,13 +934,10 @@ pub fn dispute_scope_final(
         )
     };
     if kept.len() < updates.len() && !kept.iter().any(is_enter) {
-        let origin = updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id);
+        let custody = Custody::of(updates);
         return kept
             .into_iter()
-            .filter(|u| Some(u.operator_id) == origin)
+            .filter(|u| custody.as_ref().is_some_and(|c| c.on_chain(u)))
             .collect();
     }
     dispute_scope(&kept)
@@ -969,35 +970,25 @@ pub fn lottery_recovery_voters(
 pub fn lottery_recovery_voters_every_enter(
     updates: &[SignedLedgerUpdate],
 ) -> Option<(Vec<bitcoin::secp256k1::XOnlyPublicKey>, usize)> {
-    let operator = updates.iter().find(|u| u.sequence_number == 0)?.operator_id;
-    let fork_point = updates
-        .iter()
-        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::DisputeEnter {
-                last_valid_sequence,
-                ..
-            }) => Some(last_valid_sequence),
-            _ => None,
-        })
-        .min()
-        .unwrap_or(u64::MAX);
-    let mut best: Option<(u64, Vec<bitcoin::secp256k1::PublicKey>)> = None;
-    for u in updates {
-        if u.operator_id != operator || u.sequence_number > fork_point {
-            continue;
-        }
-        if let Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) =
-            LedgerOperation::tlv_decode(&u.message)
-        {
-            if best.as_ref().is_none_or(|(s, _)| u.sequence_number > *s) {
-                best = Some((
-                    u.sequence_number,
-                    quorum_members.iter().map(|m| m.pubkey).collect(),
-                ));
-            }
-        }
-    }
-    let (_, members) = best?;
+    let custody = Custody::of(updates)?;
+    let operator = custody.operator();
+    let fork_point = custody.fork_point(updates).unwrap_or(u64::MAX);
+    let at = custody
+        .quorum_begin_at(updates, fork_point)?
+        .sequence_number;
+    let qb = updates.iter().find(|u| {
+        u.sequence_number == at
+            && crate::vault_spend::op_is(&u.message, crate::vault_spend::QUORUM_BEGIN)
+            && custody.on_chain(u)
+    })?;
+    let Ok(LedgerOperation::QuorumBegin {
+        quorum_members: members,
+        ..
+    }) = LedgerOperation::tlv_decode(&qb.message)
+    else {
+        return None;
+    };
+    let members: Vec<bitcoin::secp256k1::PublicKey> = members.iter().map(|m| m.pubkey).collect();
     let mut voters: Vec<bitcoin::secp256k1::XOnlyPublicKey> = members
         .iter()
         .filter(|pk| **pk != operator)
@@ -1038,34 +1029,20 @@ pub fn vault_rungs_at_fork(updates: &[SignedLedgerUpdate]) -> Vec<OutPoint> {
 /// `QuorumBegin` at or before the fork point. Never "a UTXO at the vault script": migration
 /// outputs sit at that script too (DEP-20 §8.3).
 pub fn vault_at_fork(updates: &[SignedLedgerUpdate]) -> Option<OutPoint> {
-    let operator = updates.iter().find(|u| u.sequence_number == 0)?.operator_id;
-    let fork_point = updates
-        .iter()
-        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::DisputeEnter {
-                last_valid_sequence,
-                ..
-            }) => Some(last_valid_sequence),
-            _ => None,
-        })
-        .min()
-        .unwrap_or(u64::MAX);
-    updates
-        .iter()
-        .filter(|u| u.operator_id == operator && u.sequence_number <= fork_point)
-        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::QuorumBegin {
-                new_outpoint_txid,
-                new_outpoint_vout,
-                ..
-            }) => Some((
-                u.sequence_number,
-                OutPoint::new(Txid::from_byte_array(new_outpoint_txid), new_outpoint_vout),
-            )),
-            _ => None,
-        })
-        .max_by_key(|(s, _)| *s)
-        .map(|(_, o)| o)
+    let custody = Custody::of(updates)?;
+    let fork_point = custody.fork_point(updates).unwrap_or(u64::MAX);
+    let qb = custody.quorum_begin_at(updates, fork_point)?;
+    match LedgerOperation::tlv_decode(&qb.message) {
+        Ok(LedgerOperation::QuorumBegin {
+            new_outpoint_txid,
+            new_outpoint_vout,
+            ..
+        }) => Some(OutPoint::new(
+            Txid::from_byte_array(new_outpoint_txid),
+            new_outpoint_vout,
+        )),
+        _ => None,
+    }
 }
 
 /// DEP-03 §On-Chain State Anchor: a confiscation's anchor from the update at the dispute's fork
@@ -1085,20 +1062,11 @@ pub fn fork_point_anchor(update: &SignedLedgerUpdate) -> [u8; 32] {
 /// dispute's fork point (the lowest `last_valid_sequence` any `DisputeEnter` in `updates` names).
 /// Mirrors cl-deposits' `dispute-anchor`.
 pub fn dispute_anchor(updates: &[SignedLedgerUpdate]) -> Option<[u8; 32]> {
-    let operator = updates.iter().find(|u| u.sequence_number == 0)?.operator_id;
-    let lvs = updates
-        .iter()
-        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::DisputeEnter {
-                last_valid_sequence,
-                ..
-            }) => Some(last_valid_sequence),
-            _ => None,
-        })
-        .min()?;
+    let custody = Custody::of(updates)?;
+    let lvs = custody.fork_point(updates)?;
     updates
         .iter()
-        .find(|u| u.sequence_number == lvs && u.operator_id == operator)
+        .find(|u| u.sequence_number == lvs && custody.on_chain(u))
         .map(fork_point_anchor)
 }
 
