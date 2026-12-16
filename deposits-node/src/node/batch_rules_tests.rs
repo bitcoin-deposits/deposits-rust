@@ -18,17 +18,17 @@ use deposits_core::messages::LedgerOperation as Op;
 use deposits_core::types::{DepositId, DescriptorWitness};
 use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
 
-const VICTIM: u8 = 60;
+pub(super) const VICTIM: u8 = 60;
 /// The height the updates under test carry.
-const H: u32 = 100;
+pub(super) const H: u32 = 100;
 
-fn deposit_of(seed: u8) -> (String, DepositId) {
+pub(super) fn deposit_of(seed: u8) -> (String, DepositId) {
     let d = format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
     let id = deposits_core::types::compute_deposit_id(&d);
     (d, id)
 }
 
-fn open(seed: u8) -> Op {
+pub(super) fn open(seed: u8) -> Op {
     let (descriptor, deposit_id) = deposit_of(seed);
     Op::DepositOpen {
         deposit_id,
@@ -46,7 +46,7 @@ fn open(seed: u8) -> Op {
     }
 }
 
-fn credit(seed: u8, amount: u64, invoice: &str) -> Op {
+pub(super) fn credit(seed: u8, amount: u64, invoice: &str) -> Op {
     Op::InvoiceCredit {
         payment_hash: sha256::Hash::hash(invoice.as_bytes()).to_byte_array(),
         deposit_id: deposit_of(seed).1,
@@ -92,12 +92,12 @@ fn fulfill(amount: u64, preimage: [u8; 32]) -> Op {
 
 /// `op` with the balances an honest operator declares after `c` (inside a Batch: on each
 /// inner operation).
-fn declared(c: &Chain, op: Op) -> Op {
+pub(super) fn declared(c: &Chain, op: Op) -> Op {
     state_of(&c.updates).fill_balance_commitments_at(op, H)
 }
 
 /// `c` with the victim's deposit opened and holding 5000 sats, cosigned by `quorum`.
-fn funded(c: &mut Chain, quorum: &[&Keypair]) {
+pub(super) fn funded(c: &mut Chain, quorum: &[&Keypair]) {
     for op in [open(VICTIM), credit(VICTIM, 5_000_000, "paid-in")] {
         let op = declared(c, op);
         c.push(&kp(OP), op, H, quorum);
@@ -140,7 +140,7 @@ fn proof_of(u: &SignedLedgerUpdate) -> FraudProof {
 
 /// Whether the last update of `c` conforms: what a cosigner asked for it answers, and what a
 /// verifier of the whole history finds once it is committed. The two always agree.
-fn conforms(c: &Chain) -> Result<(), String> {
+pub(super) fn conforms(c: &Chain) -> Result<(), String> {
     let auth = Dep16Authorizer::new();
     let u = last(c);
     let before = state_of(&c.updates[..c.updates.len() - 1]);
@@ -412,7 +412,7 @@ fn cases(c: &Chain) -> Vec<(&'static str, Vec<Op>, bool)> {
 }
 
 /// `c` after `ops`, each declared as an honest operator would and cosigned by the quorum.
-fn run(c: &Chain, ops: &[Op], quorum: &[&Keypair]) -> Chain {
+pub(super) fn run(c: &Chain, ops: &[Op], quorum: &[&Keypair]) -> Chain {
     let mut c = c.clone();
     for op in ops {
         let op = declared(&c, op.clone());
@@ -421,7 +421,7 @@ fn run(c: &Chain, ops: &[Op], quorum: &[&Keypair]) -> Chain {
     c
 }
 
-fn vector_chain(net: &TestNet) -> (Chain, [Keypair; 3]) {
+pub(super) fn vector_chain(net: &TestNet) -> (Chain, [Keypair; 3]) {
     let ms = [kp(10), kp(11), kp(12)];
     let mut c = super::verified_inbound_tests::ledger(net, &ms, 0);
     funded(&mut c, &[&ms[0], &ms[1], &ms[2]]);

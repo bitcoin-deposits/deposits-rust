@@ -172,3 +172,50 @@ fn rotation_confirm_cosign_matches_the_shared_vector() {
     }
     assert_eq!(n, 10);
 }
+
+/// DEP-05 §Obligation Limits meets a pending rotation: one recorded as pending is held to its own
+/// reserves, not to those in effect. On the vector's "confirm" case: 700M owed, the rotation at
+/// seq 13 pays 50M and sets 660M. As cl-deposits' `inspect/rotation-effect.lisp`.
+#[test]
+fn a_pending_rotation_is_held_to_its_own_reserves() {
+    use deposits_protocol::types::{AllowAll, ConformanceViolation};
+    let v: Value = serde_json::from_str(include_str!("vectors/rotation_effect.json")).unwrap();
+    let steps = v["cases"][0]["steps"].as_array().unwrap();
+    let updates: Vec<SignedLedgerUpdate> = steps[..14]
+        .iter()
+        .map(|s| {
+            SignedLedgerUpdate::tlv_decode(&hex::decode(s["update"].as_str().unwrap()).unwrap())
+                .unwrap()
+        })
+        .collect();
+    let LedgerOperation::LedgerOpen {
+        operator_id,
+        reserves_id,
+        genesis_block,
+        ..
+    } = LedgerOperation::tlv_decode(&updates[0].message).unwrap()
+    else {
+        panic!("the first update is not a LedgerOpen")
+    };
+    let mut before = LedgerState::new(operator_id, reserves_id, genesis_block);
+    for u in &updates[..13] {
+        before.apply_update_in_place(u).unwrap();
+    }
+    assert_eq!(before.obligation_limit(), 1_000_000_000);
+    let qb = &updates[13];
+    let op = LedgerOperation::tlv_decode(&qb.message).unwrap();
+    for (reserves, limit) in [(1_000_000_000, 710_000_000), (640_000_000, 640_000_000)] {
+        let mut pre = before.clone();
+        pre.reserves_amount = reserves;
+        let mut post = pre.clone();
+        post.apply_update_in_place(qb).unwrap();
+        assert_eq!(post.pending_rotations.len(), 1);
+        assert_eq!(post.obligation_limit(), limit);
+        let over: Vec<_> = post
+            .check_conformance(&op, Some(&pre), &AllowAll, qb.block_height)
+            .into_iter()
+            .filter(|v| matches!(v, ConformanceViolation::InsufficientReserves { .. }))
+            .collect();
+        assert!(over.is_empty(), "reserves {reserves}: {over:?}");
+    }
+}

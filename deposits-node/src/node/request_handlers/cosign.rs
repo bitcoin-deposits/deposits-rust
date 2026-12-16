@@ -919,7 +919,11 @@ impl Node {
                             );
                         }
                         if let Err(e) = ledger
-                            .validate_for_cosign(&operation, current_block_height)
+                            .validate_for_cosign_at(
+                                &operation,
+                                current_block_height,
+                                fields.block_height,
+                            )
                             .and_then(|()| {
                                 ledger.check_quorum_begin_at(&operation, fields.block_height)
                             })

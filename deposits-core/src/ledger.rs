@@ -1498,6 +1498,13 @@ impl Ledger {
                 details: why,
             });
         }
+        // DEP-09 §Transfer Timeout Limits: the members would refuse it, so it is not built.
+        if let Some(why) = self.lock_timeout_refusal(&operation, block_height) {
+            return Err(DepositsError::ProtocolViolation {
+                violation_type: "lock_timeout_exceeds_max".to_string(),
+                details: why,
+            });
+        }
 
         let authorizer = crate::dep16::Dep16Authorizer::new();
         let violations = self
@@ -2102,56 +2109,47 @@ impl Ledger {
         Ok(())
     }
 
+    /// Why a lock `operation` carries (a `Batch`: any of them) may not be cosigned or built
+    /// in an update at `height`: its `timeout_height` is past the quorum's cap.
+    pub fn lock_timeout_refusal(&self, operation: &LedgerOperation, height: u32) -> Option<String> {
+        deposits_protocol::types::lock_timeout_refusal(
+            operation,
+            deposits_protocol::types::lock_timeout_cap(
+                self.state
+                    .quorum_members
+                    .iter()
+                    .map(|m| m.max_transfer_timeout_blocks),
+            ),
+            height,
+        )
+    }
+
     pub fn validate_for_cosign(
         &self,
         operation: &LedgerOperation,
         current_block_height: u32,
     ) -> DepositsResult<()> {
-        // Quorum policy: fund-lock timeouts must not exceed the strictest
-        // member's `max_transfer_timeout_blocks`. A cosigner refuses to sign a
-        // lock that would hold a depositor's funds longer than the quorum
-        // agreed — symmetric enforcement of what the originating operator set
-        // (InvoiceLock/TransferLock `timeout_height`). Deterministic across
-        // members: the cap is the min over the shared `quorum_members` state,
-        // so every cosigner reaches the same verdict. Skips legacy InvoiceLocks
-        // with no `timeout_height` (None) and pre-sync state (height 0).
-        {
-            use deposits_protocol::messages::LedgerOperation as Op;
-            // The latest timeout of the locks it carries (a Batch: any inner lock).
-            let lock_timeout = operation
-                .leaves()
-                .iter()
-                .filter_map(|o| match o {
-                    Op::InvoiceLock {
-                        timeout_height: Some(t),
-                        ..
-                    } => Some(*t),
-                    Op::TransferLock { timeout_height, .. } => Some(*timeout_height),
-                    _ => None,
-                })
-                .max();
-            if let Some(t) = lock_timeout {
-                if current_block_height > 0 {
-                    let max_timeout = self
-                        .state
-                        .quorum_members
-                        .iter()
-                        .filter_map(|m| m.max_transfer_timeout_blocks)
-                        .min()
-                        .unwrap_or(1008); // default ~1 week
-                    let cap = current_block_height.saturating_add(max_timeout);
-                    if t > cap {
-                        return Err(DepositsError::ProtocolViolation {
-                            violation_type: "lock_timeout_exceeds_max".to_string(),
-                            details: format!(
-                                "Lock timeout_height {} exceeds quorum max: current block {} \
-                                 + max_transfer_timeout_blocks {} = {}",
-                                t, current_block_height, max_timeout, cap
-                            ),
-                        });
-                    }
-                }
-            }
+        self.validate_for_cosign_at(operation, current_block_height, current_block_height)
+    }
+
+    /// [`validate_for_cosign`](Self::validate_for_cosign) for an update signed at
+    /// `update_height`: a lock's timeout is bounded from the height of the update that carries
+    /// it (DEP-09 §Transfer Timeout Limits), which every member reads alike, not from each
+    /// member's own tip.
+    pub fn validate_for_cosign_at(
+        &self,
+        operation: &LedgerOperation,
+        current_block_height: u32,
+        update_height: u32,
+    ) -> DepositsResult<()> {
+        // Quorum policy: a lock must not hold a depositor's funds longer than the strictest
+        // member's `max_transfer_timeout_blocks`. Grounds to refuse a cosignature (and for the
+        // operator not to build the lock), never to convict. Vector: lock_timeout_cap.json.
+        if let Some(why) = self.lock_timeout_refusal(operation, update_height) {
+            return Err(DepositsError::ProtocolViolation {
+                violation_type: "lock_timeout_exceeds_max".to_string(),
+                details: why,
+            });
         }
 
         self.validate_operation(operation)?;
@@ -3826,6 +3824,17 @@ mod tests {
             }
             other => panic!("expected ProtocolViolation, got {:?}", other),
         }
+        // The bound runs from the height of the update that carries the lock (DEP-09), which
+        // every member reads alike: a member whose own tip is ahead refuses the same lock,
+        // and one whose tip is behind does not refuse a lock that is within the cap.
+        let refused = |r: DepositsResult<()>| {
+            matches!(r, Err(DepositsError::ProtocolViolation { violation_type, .. })
+                if violation_type == "lock_timeout_exceeds_max")
+        };
+        assert!(refused(ledger.validate_for_cosign_at(&over_cap, current + 500, current)));
+        assert!(!refused(ledger.validate_for_cosign_at(&over_cap, current - 500, current + 1)));
+        assert!(ledger.lock_timeout_refusal(&over_cap, current).is_some());
+        assert!(ledger.lock_timeout_refusal(&over_cap, current + 1).is_none());
     }
 
     /// `QuorumJoin` author-role guard must NOT fire from the cosigner's
