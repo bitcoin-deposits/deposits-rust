@@ -94,7 +94,11 @@ impl Node {
         }
 
         let total_available = updates.len();
-        let batch: Vec<_> = updates.into_iter().take(Self::RESYNC_BATCH_CAP).collect();
+        let batch: Vec<_> = updates
+            .into_iter()
+            .take(Self::RESYNC_BATCH_CAP)
+            .filter(|u| u.verify_authentic().is_ok())
+            .collect();
         let first_seq = batch.first().map(|u| u.sequence_number).unwrap_or(from_seq);
         let last_seq = batch.last().map(|u| u.sequence_number).unwrap_or(from_seq);
 

@@ -692,6 +692,9 @@ pub struct Node {
     /// Rate-limiter for background relay fetches of stale joined ledgers.
     /// Tracks when each ledger was last fetched from relay (30s cooldown per ledger).
     last_relay_fetch_times: Mutex<HashMap<String, std::time::Instant>>,
+    /// When we last asked each joined ledger's operator to publish again what we lack
+    /// ([`Node::resync_due`]).
+    last_resync_requests: Mutex<HashMap<String, std::time::Instant>>,
     /// Cosign-driven relay catch-up gate, by ledger: in flight, and when the last started
     /// (`request_handlers::cosign::catchup_admit`).
     cosign_catchup_gates: Mutex<HashMap<String, request_handlers::cosign::CatchupGate>>,
@@ -750,6 +753,8 @@ impl Node {
     const RELAY_FETCH_MIN_PAGE: usize = 1000;
     /// Maximum pages before giving up (safety cap).
     const RELAY_FETCH_MAX_PAGES: u32 = 50;
+    /// Per-ledger wait between resync requests to its operator.
+    pub(crate) const RESYNC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
     /// Per-ledger cooldown between background relay fetches.
     const RELAY_FETCH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -763,7 +768,7 @@ impl Node {
 
     /// Most invalid updates a full reimport excludes before it gives up on a ledger: each one is
     /// a fork branch (or the tail of one) that fails its state transition.
-    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = 16;
+    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = 64;
     /// Maximum updates re-broadcast per resync request.
     const RESYNC_BATCH_CAP: usize = 500;
 }
@@ -784,6 +789,8 @@ mod cosign_restage_tests;
 pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
+#[cfg(test)]
+mod verified_inbound_tests;
 #[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;

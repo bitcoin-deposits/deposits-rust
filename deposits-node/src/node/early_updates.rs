@@ -62,16 +62,6 @@ impl EarlyUpdates {
     }
 }
 
-/// Signed by its `operator_id`, hashed right, and every cosignature in it valid.
-fn well_signed(u: &SignedLedgerUpdate) -> bool {
-    let cosigners: Vec<_> = u.cosignatures.iter().map(|c| c.cosigner_pubkey).collect();
-    u.verify_operator_signature().is_ok()
-        && u.verify_hash()
-        && (cosigners.is_empty()
-            || u.verify_cosign_signatures(&cosigners, cosigners.len())
-                .is_ok())
-}
-
 impl Node {
     /// Whether our replica of `ledger_id` lacks updates before `update`, its operator's;
     /// `None` if we hold no replica.
@@ -94,7 +84,7 @@ impl Node {
     /// Hold an update its ledger's operator published ahead of our replica. False if it is no
     /// such thing (a stranger's, or a ledger we do not follow), and so no evidence of a gap.
     pub(crate) fn hold_early_update(&self, inbound: &InboundLedgerUpdate) -> bool {
-        if !self.is_quorum_member_of_ledger(&inbound.ledger_id) || !well_signed(&inbound.update) {
+        if !self.is_quorum_member_of_ledger(&inbound.ledger_id) || inbound.update.verify_authentic().is_err() {
             return false;
         }
         // A disputed ledger takes nothing more from its operator: there is nothing to wait for.

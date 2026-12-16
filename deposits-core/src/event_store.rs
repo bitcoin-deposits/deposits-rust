@@ -57,6 +57,8 @@ pub struct EventStore {
     events: HashMap<[u8; 32], StoredEvent>,
     /// Secondary index: (ledger_id, operator_id_bytes, seq) → content_hash.
     by_seq: HashMap<SeqKey, [u8; 32]>,
+    /// `chain_hash` → content_hash: what a child's `previous_hash` names (DEP-02 §Hash Chain).
+    by_chain: HashMap<[u8; 32], [u8; 32]>,
     /// Reverse index: previous_hash → list of child content_hashes.
     /// Used by propagate_forward for O(1) child lookup instead of O(N) full scan.
     by_parent: HashMap<[u8; 32], Vec<[u8; 32]>>,
@@ -77,6 +79,7 @@ impl EventStore {
         Self {
             events: HashMap::new(),
             by_seq: HashMap::new(),
+            by_chain: HashMap::new(),
             by_parent: HashMap::new(),
             validated_tips: HashMap::new(),
             unknown_count: 0,
@@ -92,6 +95,7 @@ impl EventStore {
         Self {
             events: HashMap::new(),
             by_seq: HashMap::new(),
+            by_chain: HashMap::new(),
             by_parent: HashMap::new(),
             validated_tips: HashMap::new(),
             unknown_count: 0,
@@ -132,6 +136,7 @@ impl EventStore {
         // Build index keys
         let seq_key = Self::seq_key(&update);
         let parent_hash = update.previous_hash;
+        let chain = update.chain_hash();
 
         // Determine validity based on parent
         let validity = self.determine_validity(&update);
@@ -148,7 +153,16 @@ impl EventStore {
                 created_at: None,
             },
         );
-        self.by_seq.insert(seq_key, hash);
+        // A second update at the sequence does not displace one that links to the root.
+        let linked = |h: &[u8; 32]| {
+            self.events
+                .get(h)
+                .is_some_and(|e| e.validity == Validity::Valid)
+        };
+        if validity == Validity::Valid || !self.by_seq.get(&seq_key).is_some_and(linked) {
+            self.by_seq.insert(seq_key, hash);
+        }
+        self.by_chain.insert(chain, hash);
         self.by_parent.entry(parent_hash).or_default().push(hash);
         self.insertion_order.push_back(hash);
 
@@ -271,6 +285,35 @@ impl EventStore {
         chain
     }
 
+    /// The updates by `operator_id` that follow the one whose `chain_hash` is `tip`, next first,
+    /// as far as the store holds them. Where two follow the same one, both are given (the
+    /// replica judges them) and the walk goes on from the one something follows.
+    pub fn following(
+        &self,
+        ledger_id: &[u8; 32],
+        operator_id: &PublicKey,
+        tip: [u8; 32],
+    ) -> Vec<&SignedLedgerUpdate> {
+        let mut out = Vec::new();
+        let mut at = tip;
+        let mut seq = None;
+        while let Some(children) = self.by_parent.get(&at) {
+            let mut next: Vec<&SignedLedgerUpdate> = children
+                .iter()
+                .filter_map(|h| self.events.get(h))
+                .map(|e| &e.update)
+                .filter(|u| u.ledger_id == *ledger_id && u.operator_id == *operator_id)
+                .filter(|u| seq.is_none_or(|s| u.sequence_number == s + 1))
+                .collect();
+            next.sort_by_key(|u| !self.by_parent.contains_key(&u.chain_hash()));
+            let Some(first) = next.first() else { break };
+            at = first.chain_hash();
+            seq = Some(first.sequence_number);
+            out.extend(next);
+        }
+        out
+    }
+
     /// Count of events with Unknown validity (potential gap-fill targets).
     pub fn unknown_count(&self) -> usize {
         self.unknown_count
@@ -299,9 +342,12 @@ impl EventStore {
         };
 
         if let Some(stored) = self.events.remove(&hash) {
-            // Remove from by_seq
+            // Remove from the indexes, where they still name it
             let seq_key = Self::seq_key(&stored.update);
-            self.by_seq.remove(&seq_key);
+            if self.by_seq.get(&seq_key) == Some(&hash) {
+                self.by_seq.remove(&seq_key);
+            }
+            self.by_chain.remove(&stored.update.chain_hash());
 
             // Remove from parent's children list in by_parent
             let parent_hash = stored.update.previous_hash;
@@ -345,7 +391,8 @@ impl EventStore {
         }
 
         // Non-root: look up parent by previous_hash
-        match self.events.get(&update.previous_hash) {
+        let parent = self.by_chain.get(&update.previous_hash);
+        match parent.and_then(|h| self.events.get(h)) {
             Some(parent) => match parent.validity {
                 Validity::Valid => {
                     // Parent valid — verify our hash
@@ -408,47 +455,31 @@ impl EventStore {
         }
     }
 
-    /// After marking an event Valid, find any Unknown children waiting on it
-    /// and recursively validate them.
-    fn propagate_forward(&mut self, parent_hash: [u8; 32]) {
-        // O(1) child lookup via reverse index instead of O(N) full scan
-        let children: Vec<[u8; 32]> = match self.by_parent.get(&parent_hash) {
-            Some(kids) => kids
-                .iter()
-                .filter(|hash| {
-                    self.events
-                        .get(*hash)
-                        .map(|s| s.validity == Validity::Unknown)
-                        .unwrap_or(false)
-                })
-                .copied()
-                .collect(),
-            None => return,
-        };
-
-        for child_hash in children {
-            // Re-validate the child
-            let valid = {
-                let child = &self.events[&child_hash];
-                child.update.compute_hash() == child.update.content_hash
+    /// After marking an event Valid, validate the Unknown updates waiting on it, and those
+    /// waiting on them. A loop: a chain tens of thousands long can be waiting on one update.
+    fn propagate_forward(&mut self, content_hash: [u8; 32]) {
+        let mut found = vec![content_hash];
+        while let Some(parent) = found.pop() {
+            let Some(chain) = self.events.get(&parent).map(|e| e.update.chain_hash()) else {
+                continue;
             };
-
-            let new_validity = if valid {
-                Validity::Valid
-            } else {
-                Validity::Invalid
-            };
-
-            if let Some(stored) = self.events.get_mut(&child_hash) {
-                stored.validity = new_validity;
-            }
-            // Transitioned out of Unknown
-            self.unknown_count = self.unknown_count.saturating_sub(1);
-
-            if new_validity == Validity::Valid {
+            for child_hash in self.by_parent.get(&chain).cloned().unwrap_or_default() {
+                let Some(child) = self.events.get_mut(&child_hash) else {
+                    continue;
+                };
+                if child.validity != Validity::Unknown {
+                    continue;
+                }
+                self.unknown_count = self.unknown_count.saturating_sub(1);
+                if child.update.compute_hash() != child.update.content_hash {
+                    child.validity = Validity::Invalid;
+                    continue;
+                }
+                child.validity = Validity::Valid;
+                let seq_key = Self::seq_key(&child.update);
+                self.by_seq.insert(seq_key, child_hash);
                 self.update_tip(&child_hash);
-                // Recurse
-                self.propagate_forward(child_hash);
+                found.push(child_hash);
             }
         }
     }
@@ -510,10 +541,53 @@ mod tests {
         for seq in 0..count {
             let msg = format!("lid-{:02x}-msg-{}", ledger_id[0], seq).into_bytes();
             let update = make_update(ledger_id, operator_id, seq, prev, &msg);
-            prev = update.content_hash;
+            prev = update.chain_hash();
             chain.push(update);
         }
         chain
+    }
+
+    /// A child names its parent by `chain_hash`, which covers the operator's signature
+    /// (DEP-02 §Hash Chain); a look-up by `content_hash` found no parent on any real chain.
+    #[test]
+    fn a_signed_chain_links_by_chain_hash() {
+        let (_, pk) = test_keypair();
+        let lid = [0xAB; 32];
+        let mut chain = make_chain(lid, pk, 4);
+        for i in 0..4 {
+            chain[i].operator_signature = [i as u8 + 1; 64];
+            if i > 0 {
+                chain[i].previous_hash = chain[i - 1].chain_hash();
+                chain[i].content_hash = chain[i].compute_hash();
+            }
+        }
+        // a rival of seq 2, which nothing follows
+        let rival = make_update(lid, pk, 2, chain[1].chain_hash(), b"rival");
+        let mut store = EventStore::new();
+        for u in [&chain[3], &chain[1], &rival, &chain[2]] {
+            store.insert(u.clone());
+        }
+        assert_eq!(store.validated_tip(&lid, &pk), None);
+        // what follows a tip, with no root held
+        let next = store.following(&lid, &pk, chain[0].chain_hash());
+        let seqs: Vec<u64> = next.iter().map(|u| u.sequence_number).collect();
+        assert_eq!(seqs, [1, 2, 2, 3]);
+        assert_eq!(next[1].content_hash, chain[2].content_hash);
+        store.insert(chain[0].clone());
+        assert_eq!(store.validated_tip(&lid, &pk), Some(3));
+        assert_eq!(store.unknown_count(), 0);
+    }
+
+    #[test]
+    fn a_long_chain_waiting_on_its_root_validates() {
+        let (_, pk) = test_keypair();
+        let chain = make_chain([0xAC; 32], pk, 60_000);
+        let mut store = EventStore::new();
+        for u in chain.iter().skip(1) {
+            store.insert(u.clone());
+        }
+        store.insert(chain[0].clone());
+        assert_eq!(store.validated_tip(&[0xAC; 32], &pk), Some(59_999));
     }
 
     #[test]
@@ -663,7 +737,7 @@ mod tests {
         store.insert(bad1.clone());
 
         // Now insert something that chains off the bad hash
-        let bad_child = make_update(lid, pk, 2, bad1.content_hash, b"child-of-bad");
+        let bad_child = make_update(lid, pk, 2, bad1.chain_hash(), b"child-of-bad");
         store.insert(bad_child.clone());
 
         assert_eq!(

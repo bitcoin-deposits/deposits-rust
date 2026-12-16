@@ -350,6 +350,7 @@ impl Node {
             known_confiscation_txids: Mutex::new(std::collections::HashSet::new()),
             seen_lottery_reveals: Mutex::new(HashMap::new()),
             last_relay_fetch_times: Mutex::new(HashMap::new()),
+            last_resync_requests: Mutex::new(HashMap::new()),
             cosign_catchup_gates: Mutex::new(HashMap::new()),
             fee_collect_backoff: Mutex::new(HashMap::new()),
             cosign_member_cache: Mutex::new(HashMap::new()),
@@ -500,6 +501,20 @@ impl Node {
         let ledger_id_bytes = ledger.ledger_id();
 
         if let Some(update) = ledger.history.last_mut() {
+            // A fork opens on its base's last update, which is the operator's: signing that with
+            // our key leaves a chain whose base nobody signed (eight fork logs on regtest, one on
+            // signet). And one already signed keeps its signature, which its successors name.
+            if update.operator_id != self.node_id {
+                return Err(Error::Protocol(format!(
+                    "not signing seq {} of {}...: it is another operator's",
+                    update.sequence_number,
+                    &ledger_id[..16.min(ledger_id.len())]
+                )));
+            }
+            if update.verify_operator_signature().is_ok() {
+                ledger.finalize_chain_hash();
+                return Ok(());
+            }
             // DEP-02 v2 operator digest.
             // See `SignedLedgerUpdate::operator_digest`.
             let digest = update.operator_digest();

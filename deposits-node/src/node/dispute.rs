@@ -946,6 +946,10 @@ impl Node {
                     continue;
                 }
                 let l = arc.read().unwrap();
+                // Nor one we do not vouch for: our dispute would stand on it.
+                if l.protocol.under_cosigned.is_some() {
+                    continue;
+                }
                 let expiry = match l.state.quorum_expiry {
                     Some(e) => e,
                     None => continue,
@@ -1226,6 +1230,11 @@ impl Node {
                 last_valid_seq + 1,
                 last_valid_seq
             );
+        }
+
+        // Our fork would carry the chain up to there as valid.
+        if let Some(why) = self.handler.unvouched(ledger_id, last_valid_seq) {
+            return Err(Error::Protocol(format!("not disputing: {why}")));
         }
 
         // DEP-03 "When the set is final": a dispute whose vault is already spent on the

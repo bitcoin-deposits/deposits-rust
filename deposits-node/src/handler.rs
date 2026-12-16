@@ -158,6 +158,53 @@ enum LedgerLogRow {
     },
 }
 
+/// A main ledger log's rows less the forged ones an earlier binary, which did not check
+/// signatures, took for the operator's. An update names its parent by `chain_hash`, so nothing
+/// genuine follows a forged one: it stands beside the genuine update at its sequence, or at the
+/// log's end. Only those places are verified; the links vouch for the rest.
+fn sound_rows(ledger_id: &str, rows: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+    use std::collections::{BTreeMap, HashSet};
+    let mut at: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (i, u) in rows.iter().enumerate() {
+        at.entry(u.sequence_number).or_default().push(i);
+    }
+    let mut forged: HashSet<usize> = HashSet::new();
+    let mut judge = |here: &[usize]| -> bool {
+        let (good, bad): (Vec<usize>, Vec<usize>) = here
+            .iter()
+            .partition(|i| rows[**i].verify_authentic().is_ok());
+        forged.extend(bad);
+        !good.is_empty()
+    };
+    let mut end = true;
+    for here in at.values().rev() {
+        let first = rows[here[0]].chain_hash();
+        if end {
+            end = !judge(here);
+        } else if here.iter().any(|i| rows[*i].chain_hash() != first) {
+            judge(here);
+        }
+    }
+    if forged.is_empty() {
+        return rows;
+    }
+    let mut seqs: Vec<u64> = forged.iter().map(|i| rows[*i].sequence_number).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    tracing::error!(
+        "Ledger {}: ignoring {} row(s) of its log that their author did not sign, at seq {:?}; \
+         the genuine ones come from the relay",
+        ledger_id,
+        forged.len(),
+        &seqs[..seqs.len().min(16)],
+    );
+    rows.into_iter()
+        .enumerate()
+        .filter(|(i, _)| !forged.contains(i))
+        .map(|(_, u)| u)
+        .collect()
+}
+
 /// A main ledger log's chain (`rows` in file order): the custodian's updates, first per
 /// sequence as the loader always kept them, starting with the first update's operator; a
 /// foreign-operator run joins it only as a custody transfer, i.e. when it hash-chains onto the
@@ -1298,7 +1345,19 @@ impl DepositsHandler {
         });
 
         if !is_fork_file {
-            updates = custody_chain(ledger_id, raw_updates);
+            let held = raw_updates.iter().map(|u| u.sequence_number).max();
+            updates = custody_chain(ledger_id, sound_rows(ledger_id, raw_updates));
+            // Without the genesis the state comes from a snapshot, which a forged end is part of.
+            if updates.iter().map(|u| u.sequence_number).max() < held
+                && updates.first().is_none_or(|u| u.sequence_number != 0)
+            {
+                tracing::error!(
+                    "Ledger {}: its log ends in forged updates and has no genesis to replay \
+                     from; not loaded, to be imported again",
+                    ledger_id
+                );
+                return None;
+            }
         }
         updates.sort_by_key(|u| u.sequence_number);
         // The replay below falls back to the State row when seq 0 is missing or is not a
@@ -1396,10 +1455,11 @@ impl DepositsHandler {
         let ops_to_replay: Vec<_> = ledger
             .history
             .iter()
-            .filter(|u| (u.sequence_number as i64) > replay_after_seq)
-            .filter_map(|u| {
+            .enumerate()
+            .filter(|(_, u)| (u.sequence_number as i64) > replay_after_seq)
+            .filter_map(|(i, u)| {
                 match deposits_core::messages::LedgerOperation::tlv_decode(&u.message) {
-                    Ok(op) => Some((u.sequence_number, u.block_height, u.content_hash, op)),
+                    Ok(op) => Some((i, u.sequence_number, u.block_height, u.content_hash, op)),
                     Err(e) => {
                         tracing::warn!(
                             "Ledger {} seq {}: failed to decode operation for replay: {}",
@@ -1415,7 +1475,23 @@ impl DepositsHandler {
 
         let t_replay = std::time::Instant::now();
         let mut replayed = 0u64;
-        for (seq, height, content_hash, operation) in &ops_to_replay {
+        for (i, seq, height, content_hash, operation) in &ops_to_replay {
+            if !is_fork_file && ledger.protocol.under_cosigned.is_none() {
+                if let Err(why) = deposits_core::acceptance::cosigned(
+                    &ledger.state,
+                    operation,
+                    &ledger.history[*i],
+                ) {
+                    tracing::warn!(
+                        "Ledger {}: our log holds an update its quorum did not cosign ({}). It \
+                         stays, and we vouch for nothing that stands on it: no cosignature, no \
+                         proof, no dispute",
+                        ledger_id,
+                        why
+                    );
+                    ledger.protocol.under_cosigned = Some(*seq);
+                }
+            }
             // The state before a QuorumBegin, for a member asked to sign its rungs after a
             // restart (Ledger::pre_quorum_begin; replay from genesis is not always possible).
             if matches!(
@@ -2231,12 +2307,15 @@ impl DepositsHandler {
                 continue;
             }
             if let Ok(LedgerLogRow::Update(u)) = serde_json::from_str::<LedgerLogRow>(line) {
-                by_hash.entry(u.content_hash).or_insert(u);
+                by_hash.entry(u.chain_hash()).or_insert(u);
             }
         }
 
         let mut updates: Vec<SignedLedgerUpdate> = by_hash.into_values().collect();
         updates.sort_by_key(|u| u.sequence_number);
+        if ledger_id.len() <= 64 {
+            updates = sound_rows(ledger_id, updates);
+        }
         Some(updates)
     }
 
@@ -2318,7 +2397,19 @@ impl DepositsHandler {
             }
             if let Ok(LedgerLogRow::Update(u)) = serde_json::from_str::<LedgerLogRow>(&line) {
                 if u.sequence_number < n {
-                    by_seq.entry(u.sequence_number).or_insert(u);
+                    // the first at its sequence, unless it is forged (see `sound_rows`)
+                    match by_seq.entry(u.sequence_number) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(u);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            if e.get().chain_hash() != u.chain_hash()
+                                && e.get().verify_authentic().is_err()
+                            {
+                                e.insert(u);
+                            }
+                        }
+                    }
                     if by_seq.len() as u64 == n {
                         break;
                     }
@@ -2671,6 +2762,14 @@ impl DepositsHandler {
     /// and is not repaired: its balances and quorum are not to be judged.
     pub(crate) fn is_damaged(&self, ledger_id: &str) -> bool {
         self.damaged_ledgers.lock().unwrap().contains_key(ledger_id)
+    }
+
+    /// Why we do not vouch for `ledger_id`'s chain through `seq`: our log holds an update at or
+    /// below it that the ledger's quorum did not cosign ([`deposits_core::acceptance`]).
+    pub(crate) fn unvouched(&self, ledger_id: &str, seq: u64) -> Option<String> {
+        let ledger = self.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+        let at = ledger.read().unwrap().protocol.under_cosigned?;
+        (at <= seq).then(|| deposits_core::acceptance::not_vouched(ledger_id, at))
     }
 
     /// Write `fills` (verified updates for `ledger_id`'s holes) into its JSONL
@@ -3395,6 +3494,23 @@ impl DepositsHandler {
 
         use deposits_core::tlv::TlvDecode;
 
+        // Signatures first, and not under the write lock. What fails here, or is refused below, is
+        // passed over: the genuine update may follow it at the same sequence.
+        let next = ledger_arc.read().unwrap().next_sequence();
+        let mut updates: Vec<_> = updates
+            .into_iter()
+            .filter(|u| u.sequence_number >= next)
+            .collect();
+        let held = updates.len();
+        updates.retain(|u| u.verify_authentic().is_ok());
+        if updates.len() < held {
+            tracing::warn!(
+                "apply_updates_to_ledger {ledger_id}: passing over {} update(s) that are not \
+                 authentic",
+                held - updates.len()
+            );
+        }
+
         let mut ledger = ledger_arc.write().unwrap();
         let mut applied = 0;
 
@@ -3402,6 +3518,16 @@ impl DepositsHandler {
             // Already applied (by the ledger actor, while a catch-up fetch ran
             // off the run loop): skip it rather than take it for a chain break.
             if update.sequence_number < ledger.next_sequence() {
+                continue;
+            }
+            // One that follows another update at its predecessor's sequence than ours.
+            if update.sequence_number == ledger.next_sequence()
+                && update.previous_hash != ledger.tail_hash()
+            {
+                tracing::warn!(
+                    "apply_updates_to_ledger {ledger_id}: seq {} does not follow ours",
+                    update.sequence_number
+                );
                 continue;
             }
             // Verify this update follows the current chain. Stop (don't error
@@ -3440,6 +3566,11 @@ impl DepositsHandler {
                     ))
                 }
             };
+            let after = ledger.history.last().map(|u| u.operator_id);
+            if let Err(why) = deposits_core::acceptance::may_follow(&ledger.state, after, &update) {
+                tracing::warn!("apply_updates_to_ledger {ledger_id}: refused ({why})");
+                continue;
+            }
             match ledger.apply_and_check_at(
                 &op,
                 update.block_height,
@@ -3465,6 +3596,17 @@ impl DepositsHandler {
                     break;
                 }
                 _ => {}
+            }
+            // As the actor and a replay do.
+            if matches!(
+                op,
+                deposits_core::messages::LedgerOperation::QuorumBegin { .. }
+            ) {
+                ledger.state.note_quorum_begin(
+                    update.block_height,
+                    update.sequence_number,
+                    update.content_hash,
+                );
             }
             ledger.state.sequence = update.sequence_number;
             ledger.state.chain_tip_hash = update.chain_hash();
@@ -3603,15 +3745,17 @@ impl DepositsHandler {
             .into_iter()
             .filter(|u| u.sequence_number >= local_next_seq && u.operator_id == operator)
             .collect();
+        new_updates.retain(|u| u.verify_authentic().is_ok());
         new_updates.sort_by_key(|u| u.sequence_number);
-        new_updates.dedup_by_key(|u| u.sequence_number);
         if new_updates.is_empty() {
             return 0; // already at or ahead of the relay — nothing to adopt
         }
 
-        if new_updates[0].sequence_number == local_next_seq
-            && new_updates[0].previous_hash != local_tip_hash
-        {
+        let mut next = new_updates
+            .iter()
+            .filter(|u| u.sequence_number == local_next_seq)
+            .peekable();
+        if next.peek().is_some() && next.all(|u| u.previous_hash != local_tip_hash) {
             tracing::error!(
                 "adopt_owned_updates {}…: relay diverges from our tip at seq {} — not adopting (manual reconciliation needed)",
                 &ledger_id[..16.min(ledger_id.len())],
@@ -3755,6 +3899,24 @@ pub(crate) fn fork_enters_on_expiry(history: &[SignedLedgerUpdate]) -> bool {
 // Tests
 // ============================================================================
 
+/// `u`, hashed and signed by its `operator_id`, one of the keys these tests use.
+#[cfg(test)]
+fn sealed(mut u: SignedLedgerUpdate) -> SignedLedgerUpdate {
+    use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+    let secp = Secp256k1::new();
+    let key = [1u8, 2, 7, 0x33]
+        .iter()
+        .map(|b| Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[*b; 32]).unwrap()))
+        .find(|k| k.public_key() == u.operator_id);
+    if let Some(key) = key {
+        u.operator_signature = secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(u.operator_digest()), &key)
+            .serialize();
+    }
+    u.content_hash = u.compute_hash();
+    u
+}
+
 #[cfg(test)]
 mod load_tests {
     use super::{DepositsHandler, LedgerLogRow, LedgerRole};
@@ -3772,7 +3934,7 @@ mod load_tests {
     }
 
     fn update(seq: u64, op: &LedgerOperation) -> SignedLedgerUpdate {
-        SignedLedgerUpdate {
+        super::sealed(SignedLedgerUpdate {
             message: op.tlv_encode(),
             message_type: 0,
             operator_id: key(),
@@ -3784,7 +3946,7 @@ mod load_tests {
             block_hash: [1u8; 32],
             operator_signature: [0u8; 64],
             cosignatures: Vec::new(),
-        }
+        })
     }
 
     fn open() -> LedgerOperation {
@@ -4331,10 +4493,9 @@ mod tests {
         }
     }
 
-    /// Build a minimal SignedLedgerUpdate for a given operator/seq, with a
-    /// deterministic content_hash. Mirrors event_store::tests::make_update.
+    /// A minimal signed update for a given operator/seq, told apart by its `message`, `[tag]`.
     fn mk_update(operator_id: PublicKey, seq: u64, tag: u8) -> SignedLedgerUpdate {
-        SignedLedgerUpdate {
+        super::sealed(SignedLedgerUpdate {
             message: vec![tag],
             message_type: 0x0001,
             operator_id,
@@ -4346,7 +4507,7 @@ mod tests {
             block_hash: [0u8; 32],
             operator_signature: [0u8; 64],
             cosignatures: Vec::new(),
-        }
+        })
     }
 
     /// Promotion rewrites the base's log from memory, and a fork of a long ledger holds only the
@@ -4607,12 +4768,12 @@ mod tests {
             .clone();
 
         // Build a 10-deep chain. seq 0 stands in for the genesis LedgerOpen,
-        // seq 4 for the early QuorumBegin; both use distinct content_hash tags.
+        // seq 4 for the early QuorumBegin; both use distinct tags.
         const CHAIN_LEN: u64 = 10;
         const GENESIS_TAG: u8 = 0x00; // seq 0 → LedgerOpen
         const QUORUM_TAG: u8 = 0x04; // seq 4 → QuorumBegin
         for seq in 0..CHAIN_LEN {
-            let tag = seq as u8; // content_hash = [seq; 32], distinct per update
+            let tag = seq as u8;
             let u = mk_update(op_pk, seq, tag);
             arc.write().unwrap().history.push(u.clone());
             handler.insert_event(&u);
@@ -4631,11 +4792,11 @@ mod tests {
         let in_mem_seqs: Vec<u64> = in_mem.iter().map(|u| u.sequence_number).collect();
         assert_eq!(in_mem_seqs, vec![7, 8, 9], "RAM keeps only the recent tail");
         assert!(
-            !in_mem.iter().any(|u| u.content_hash[0] == GENESIS_TAG),
+            !in_mem.iter().any(|u| u.message == [GENESIS_TAG]),
             "genesis LedgerOpen dropped from RAM"
         );
         assert!(
-            !in_mem.iter().any(|u| u.content_hash[0] == QUORUM_TAG),
+            !in_mem.iter().any(|u| u.message == [QUORUM_TAG]),
             "early QuorumBegin dropped from RAM"
         );
 
@@ -4649,8 +4810,8 @@ mod tests {
             (0..CHAIN_LEN).collect::<Vec<_>>(),
             "disk holds the full chain in sequence order"
         );
-        assert!(disk.iter().any(|u| u.content_hash[0] == GENESIS_TAG));
-        assert!(disk.iter().any(|u| u.content_hash[0] == QUORUM_TAG));
+        assert!(disk.iter().any(|u| u.message == [GENESIS_TAG]));
+        assert!(disk.iter().any(|u| u.message == [QUORUM_TAG]));
 
         // (3) Heal diff over the DISK history against an EMPTY relay (post-wipe):
         // the missing set is the whole chain, INCLUDING genesis + QuorumBegin.
@@ -4668,13 +4829,13 @@ mod tests {
         assert!(
             missing_from_disk
                 .iter()
-                .any(|u| u.content_hash[0] == GENESIS_TAG),
+                .any(|u| u.message == [GENESIS_TAG]),
             "disk-sourced heal INCLUDES genesis LedgerOpen (seq 0)"
         );
         assert!(
             missing_from_disk
                 .iter()
-                .any(|u| u.content_hash[0] == QUORUM_TAG),
+                .any(|u| u.message == [QUORUM_TAG]),
             "disk-sourced heal INCLUDES early QuorumBegin (seq 4)"
         );
 
@@ -4684,13 +4845,13 @@ mod tests {
         assert!(
             !missing_from_mem
                 .iter()
-                .any(|u| u.content_hash[0] == GENESIS_TAG),
+                .any(|u| u.message == [GENESIS_TAG]),
             "in-memory-sourced heal MISSES genesis — the bug this fix closes"
         );
         assert!(
             !missing_from_mem
                 .iter()
-                .any(|u| u.content_hash[0] == QUORUM_TAG),
+                .any(|u| u.message == [QUORUM_TAG]),
             "in-memory-sourced heal MISSES QuorumBegin — the bug this fix closes"
         );
     }
@@ -4785,11 +4946,11 @@ mod tests {
             "on-disk chain survives compaction intact, seq 0..9"
         );
         assert!(
-            disk.iter().any(|u| u.content_hash[0] == GENESIS_TAG),
+            disk.iter().any(|u| u.message == [GENESIS_TAG]),
             "genesis LedgerOpen (seq 0) STILL on disk after compaction"
         );
         assert!(
-            disk.iter().any(|u| u.content_hash[0] == QUORUM_TAG),
+            disk.iter().any(|u| u.message == [QUORUM_TAG]),
             "early QuorumBegin (seq 4) STILL on disk after compaction"
         );
 
@@ -5516,7 +5677,7 @@ mod tests {
             .expect("JSONL exists");
         assert_eq!(seqs(head.clone()), vec![0, 1, 2, 3]);
         assert_eq!(
-            head[0].content_hash[0], 0x00,
+            head[0].message, [0x00],
             "starts at the genesis update"
         );
         let full = handler.read_persisted_history(&ledger_id).unwrap();
@@ -5558,11 +5719,12 @@ mod tests {
             &SecretKey::from_slice(&[0x33u8; 32]).unwrap(),
         );
         let joined_id = "e".repeat(64);
-        let op_update = |seq: u64, op: LedgerOperation| SignedLedgerUpdate {
-            message: op.tlv_encode(),
-            message_type: op.message_type(),
-            content_hash: [0xc0 | seq as u8; 32],
-            ..mk_update(op_pk, seq, seq as u8)
+        let op_update = |seq: u64, op: LedgerOperation| {
+            super::sealed(SignedLedgerUpdate {
+                message: op.tlv_encode(),
+                message_type: op.message_type(),
+                ..mk_update(op_pk, seq, seq as u8)
+            })
         };
 
         // The old joined cache: per ledger, the history length it scanned to.
@@ -5642,7 +5804,7 @@ mod tests {
         // ledger (left as it is: making it fire would change which ledgers we act as operator of).
         // The test is that the CACHE answers what the uncached predicate does, so this update
         // carries the type the predicate reads.
-        arc.write().unwrap().history.push(SignedLedgerUpdate {
+        arc.write().unwrap().history.push(super::sealed(SignedLedgerUpdate {
             message_type: 55,
             ..op_update(
                 11,
@@ -5653,7 +5815,7 @@ mod tests {
                     confiscation_txid: None,
                 },
             )
-        });
+        }));
         handler.persist_ledger_to_disk(&ledger_id).unwrap();
         handler.compact_ledger(&ledger_id).unwrap();
 
@@ -5799,3 +5961,7 @@ mod fsync_bench {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "recorded_histories.rs"]
+mod recorded_histories;

@@ -4710,7 +4710,7 @@ impl NostrTransport {
 
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
+                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number == seq {
                         return Ok(Some(update));
@@ -4744,7 +4744,7 @@ impl NostrTransport {
         let mut updates = Vec::new();
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
+                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number == seq {
                         updates.push(update);
@@ -4778,7 +4778,7 @@ impl NostrTransport {
         let mut updates = Vec::new();
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
+                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number >= from_seq && update.sequence_number <= to_seq {
                         updates.push(update);

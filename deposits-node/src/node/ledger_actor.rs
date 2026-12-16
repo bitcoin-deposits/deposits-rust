@@ -290,6 +290,20 @@ impl LedgerActor {
                 return;
             }
         };
+        // Every way in meets here, so this is where an update must be its operator's and carry
+        // the cosignatures its tier asks (DEP-05 §Lifecycle), whoever checked before.
+        let after = ledger.history.last().map(|u| u.operator_id);
+        if let Err(why) = update
+            .verify_authentic()
+            .and_then(|()| deposits_core::acceptance::may_follow(&ledger.state, after, &update))
+        {
+            tracing::warn!(
+                "LedgerActor[{}…] refused: {}",
+                &self.ledger_id[..16.min(self.ledger_id.len())],
+                why
+            );
+            return;
+        }
         // `apply_and_check` runs the state-machine + conformance
         // verifier (witness, reserve sufficiency, preimage match for
         // OnchainFulfill, etc.). Conformance violations are logged

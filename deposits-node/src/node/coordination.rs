@@ -196,6 +196,7 @@ impl Node {
             history
                 .into_iter()
                 .filter(|u| u.sequence_number >= n && u.sequence_number < n + REPUBLISH_FOR_REFUSAL_MAX)
+                .filter(|u| u.verify_authentic().is_ok())
                 .collect()
         };
         if updates.is_empty() {

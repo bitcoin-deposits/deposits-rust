@@ -198,28 +198,11 @@ impl Node {
                     Some(u) => u,
                     None => break,
                 };
-                self.handler.insert_event(&update.update);
                 // The actor drops what is not the next sequence.
                 if self.gap_before(&update.ledger_id, &update.update) == Some(true) {
                     self.hold_early_update(&update);
                 }
-                self.ensure_actor_for(&update.ledger_id);
-                let delivered = self
-                    .ledger_actors
-                    .lock()
-                    .unwrap()
-                    .get(&update.ledger_id)
-                    .map(|handle| {
-                        handle.try_send(super::ledger_actor::LedgerEvent::Inbound(Box::new(
-                            update.update,
-                        )))
-                    });
-                if delivered == Some(false) {
-                    self.stale_joined_ledgers
-                        .lock()
-                        .unwrap()
-                        .insert(update.ledger_id.clone());
-                }
+                self.deliver_update(&update.ledger_id, update.update);
                 drained += 1;
             }
             if drained > 0 {
@@ -757,6 +740,41 @@ impl Node {
         }
     }
 
+    /// Hand an update read off the relay or out of a request to the ledger's event store and
+    /// actor, if it is authentic. Whether it was delivered; a ledger whose actor could not take it
+    /// is marked stale, so the relay fills what that leaves missing.
+    pub(crate) fn deliver_update(
+        &self,
+        ledger_id: &str,
+        update: deposits_core::SignedLedgerUpdate,
+    ) -> bool {
+        if let Err(why) = authentic_for(ledger_id, &update) {
+            tracing::debug!(
+                "Ledger {}...: not delivering an update ({})",
+                &ledger_id[..16.min(ledger_id.len())],
+                why
+            );
+            return false;
+        }
+        self.handler.insert_event(&update);
+        self.ensure_actor_for(ledger_id);
+        let delivered = self
+            .ledger_actors
+            .lock()
+            .unwrap()
+            .get(ledger_id)
+            .map(|handle| {
+                handle.try_send(super::ledger_actor::LedgerEvent::Inbound(Box::new(update)))
+            });
+        if delivered == Some(false) {
+            self.stale_joined_ledgers
+                .lock()
+                .unwrap()
+                .insert(ledger_id.to_string());
+        }
+        delivered == Some(true)
+    }
+
     /// Handle an incoming ledger update - validate and auto-dispute if invalid
     #[tracing::instrument(
         name = "handle_ledger_update",
@@ -774,6 +792,16 @@ impl Node {
         // Check if we care about this ledger (we're a quorum member)
         if !self.is_quorum_member_of_ledger(&inbound.ledger_id) {
             return; // Not our concern
+        }
+        // Anyone can publish under this ledger's tag: nothing below (what we store, apply,
+        // accuse or dispute over) reads an update its author did not sign.
+        if let Err(why) = authentic_for(&inbound.ledger_id, &inbound.update) {
+            tracing::debug!(
+                "Ledger {}...: ignoring a published update ({})",
+                &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                why
+            );
+            return;
         }
 
         // Index in event store (content-addressed, handles dedup + validation)
@@ -911,6 +939,7 @@ impl Node {
                 if inbound.update.operator_id == l.state.parent_pubkey
                     && inbound.update.sequence_number == l.next_sequence()
                     && !self.handler.is_damaged(&inbound.ledger_id)
+                    && l.protocol.under_cosigned.is_none()
                 {
                     deposits_core::messages::LedgerOperation::tlv_decode(&inbound.update.message)
                         .ok()
@@ -1561,6 +1590,12 @@ impl Node {
         broadcast: &deposits_core::fraud::FraudBroadcast,
         evidence_only: bool,
     ) -> Result<(), String> {
+        // A log we keep but do not vouch for proves nothing.
+        let id = &broadcast.proof.ledger_id;
+        let before = fraud_proof_last_valid_seq(&broadcast.proof.evidence, id, u64::MAX);
+        if let Some(why) = self.handler.unvouched(id, before) {
+            return Err(why);
+        }
         // DEP-06 "Verify before publishing": a NonConformingUpdate on a ledger we hold is judged
         // from our newest verified checkpoint (made by replay, never copied from the live state)
         // and the updates after it, so a long ledger whose early history we no longer hold can
@@ -1650,6 +1685,11 @@ impl Node {
                 needed.insert(original_proof.ledger_id.clone());
             }
             _ => {}
+        }
+        for lid in needed.iter().filter(|l| **l != broadcast.proof.ledger_id) {
+            if let Some(why) = self.handler.unvouched(lid, u64::MAX) {
+                return Err(why);
+            }
         }
         for lid in &needed {
             // Only a ledger id can be fetched; anything else (e.g. a fork tracking key a faulty
@@ -1752,7 +1792,7 @@ impl Node {
             let lid = broadcast.proof.ledger_id.clone();
             if let Some(tip) = hex::decode(proof_update)
                 .ok()
-                .and_then(|b| deposits_core::types::SignedLedgerUpdate::tlv_decode(&b).ok())
+                .and_then(|b| deposits_core::types::SignedLedgerUpdate::decode_authentic(&b).ok())
             {
                 let mut pool: Vec<deposits_core::types::SignedLedgerUpdate> = {
                     let ledgers = self.handler.ledgers.lock().unwrap();
@@ -1808,7 +1848,16 @@ impl Node {
                 ledgers
                     .iter()
                     .filter(|(k, _)| k.as_str() != ledger_id && k.starts_with(ledger_id))
-                    .flat_map(|(_, arc)| arc.read().unwrap().history.clone())
+                    .flat_map(|(k, arc)| {
+                        // Our old fork logs hold their base's last update signed again with our
+                        // key (see `sign_last_update_held`): that one is no evidence.
+                        let from = super::fork_publish::fork_key_last_valid_seq(k).unwrap_or(0);
+                        let mut history = arc.read().unwrap().history.clone();
+                        history.retain(|u| {
+                            u.sequence_number < from || u.verify_operator_signature().is_ok()
+                        });
+                        history
+                    })
                     .collect()
             }
             // Our replayed checkpoint, so a binding verifier still binds once the in-memory
@@ -2672,6 +2721,20 @@ pub(crate) fn fork_state_at(
     }
     state.reserves_outpoint = current.reserves_outpoint.clone();
     Some(state)
+}
+
+/// Whether `update` is authentic and `ledger_id`'s own.
+fn authentic_for(
+    ledger_id: &str,
+    update: &deposits_core::SignedLedgerUpdate,
+) -> Result<(), String> {
+    if update.ledger_id_hex() != ledger_id {
+        return Err(format!(
+            "seq {}: another ledger's",
+            update.sequence_number
+        ));
+    }
+    update.verify_authentic()
 }
 
 /// `advertised` then `held`, first occurrence kept, only 64-hex ledger ids.
