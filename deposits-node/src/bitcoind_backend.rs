@@ -555,7 +555,12 @@ impl ChainBackend for BitcoindRpcBackend {
                 Some(h) => Ok(ConfirmedSpend::SpentAt(h)),
                 None => Ok(ConfirmedSpend::SpentBefore(scan_from)),
             },
-            None => Ok(ConfirmedSpend::SpentBefore(scan_from)),
+            // Not in the UTXO set and no spend from `scan_from`: spent earlier only if its
+            // transaction confirmed earlier. One that never existed is not "spent before".
+            None => Ok(crate::chain_backend::missing_output_verdict(
+                self.get_tx_block_height(&outpoint.txid)?,
+                scan_from,
+            )),
         }
     }
 

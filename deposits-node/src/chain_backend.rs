@@ -146,7 +146,8 @@ pub trait ChainBackend: Send + Sync {
     /// Where `outpoint` was spent on the confirmed chain: `SpentAt(h)` for a
     /// spend found in blocks `scan_from..=tip`, `SpentBefore(scan_from)` for a
     /// confirmed spend before that, `Unspent` when no confirmed spend exists
-    /// (a mempool-only spend counts as unspent). DEP-03's eligibility cut
+    /// (a mempool-only spend counts as unspent), `Unknown` when the outpoint is in no block the
+    /// backend can see. DEP-03's eligibility cut
     /// reads only the confirmed chain, so cosigners agree.
     fn confirmed_spend(
         &self,
@@ -240,6 +241,23 @@ pub enum ConfirmedSpend {
     Unspent,
     SpentAt(u32),
     SpentBefore(u32),
+    /// The outpoint is in no block this backend can see: it never existed (a transaction never
+    /// broadcast, or never confirmed), or the backend cannot tell (bitcoind without `txindex`, for
+    /// a transaction whose outputs are all spent). Not a spend: a caller must not read it as one
+    /// (signet 2026-12-12: members refused ledger D's cosigns with "the vault's confiscation
+    /// confirmed" for a rung that was never broadcast).
+    Unknown,
+}
+
+/// What a missing confirmed output means once no spend of it was found from `scan_from` to the
+/// tip: its transaction confirmed at `funding_height` (`None`: no block holds it).
+pub fn missing_output_verdict(funding_height: Option<u32>, scan_from: u32) -> ConfirmedSpend {
+    match funding_height {
+        // confirmed before the scanned range, gone from the UTXO set: spent before it
+        Some(h) if h < scan_from => ConfirmedSpend::SpentBefore(scan_from),
+        // never confirmed, or confirmed inside the range with no spend in it (no such output)
+        _ => ConfirmedSpend::Unknown,
+    }
 }
 
 pub fn from_env(url: &str) -> std::sync::Arc<dyn ChainBackend> {
@@ -693,6 +711,26 @@ mod outpoint_tests {
         assert_eq!(
             unspent_output_paying(&b, &OutPoint::new(other_op.txid, 1), &spk).unwrap(),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod missing_output_tests {
+    use super::{missing_output_verdict, ConfirmedSpend};
+
+    /// An outpoint that never existed is not a spend (signet 2026-12-12: a never-broadcast rung
+    /// read as "the vault's confiscation confirmed").
+    #[test]
+    fn a_never_existing_outpoint_is_not_spent() {
+        assert_eq!(missing_output_verdict(None, 1000), ConfirmedSpend::Unknown);
+        // confirmed inside the scanned range, no spend in it, not in the UTXO set: no such output
+        assert_eq!(missing_output_verdict(Some(1000), 1000), ConfirmedSpend::Unknown);
+        assert_eq!(missing_output_verdict(Some(1500), 1000), ConfirmedSpend::Unknown);
+        // confirmed before the range and gone: spent before it
+        assert_eq!(
+            missing_output_verdict(Some(999), 1000),
+            ConfirmedSpend::SpentBefore(1000)
         );
     }
 }
