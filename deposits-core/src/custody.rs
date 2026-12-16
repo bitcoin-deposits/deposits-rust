@@ -15,6 +15,7 @@
 //! ([`settled`]); this module reads what is left by its structure alone. Mirrors cl-deposits'
 //! `src/custody.lisp`; vector `tests/vectors/second_dispute.json`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use bitcoin::hashes::Hash;
@@ -93,14 +94,14 @@ impl Custody {
     /// fork at or past the acquire (a dispute of a custodian that has seated no quorum). Before
     /// that the dispute the acquire ends is still the current one.
     pub fn of(updates: &[SignedLedgerUpdate]) -> Option<Self> {
-        Self::judged(updates, |_| true).map(|(c, _)| c)
+        Self::judged(updates, |_| true)
     }
 
-    /// [`Self::of`] over the acquires `binds` accepts, and the acquires it refused.
+    /// [`Self::of`] over the acquires `binds` accepts.
     fn judged<'a>(
         updates: &'a [SignedLedgerUpdate],
         mut binds: impl FnMut(&Acquisition<'a>) -> bool,
-    ) -> Option<(Self, Vec<&'a SignedLedgerUpdate>)> {
+    ) -> Option<Self> {
         let origin = updates
             .iter()
             .find(|u| u.sequence_number == 0)
@@ -113,7 +114,6 @@ impl Custody {
                 end: None,
             }],
         };
-        let mut refused: Vec<&SignedLedgerUpdate> = Vec::new();
         let mut acquires: Vec<&SignedLedgerUpdate> = updates
             .iter()
             .filter(|u| op_is(&u.message, DISPUTE_ACQUIRE))
@@ -154,9 +154,6 @@ impl Custody {
                     claim_txid,
                 };
                 if !binds(&judged) {
-                    if !refused.iter().any(|r| std::ptr::eq(*r, *a)) {
-                        refused.push(*a);
-                    }
                     continue;
                 }
                 next = Some((*a, fork, lvs));
@@ -172,7 +169,7 @@ impl Custody {
             });
             acquires.retain(|x| x.sequence_number > a.sequence_number);
         }
-        Some((custody, refused))
+        Some(custody)
     }
 
     /// Whether the fork (its first update is a `DisputeEnter` at `lvs`) opens off this chain:
@@ -372,23 +369,31 @@ fn completes(
     })
 }
 
-/// `updates` without what follows a `DisputeAcquire` that `binds` refuses: the custody change it
-/// claims (its author's `QuorumBegin`s past it, the disputes forking off them) never happened. The
-/// acquire itself stays, for the rules that read it. Everything, untouched, when there is none.
-/// What a judge that fetched a ledger from relays passes through before it asks [`Custody`].
+/// `updates` without what follows a `DisputeAcquire` that moved no custody (`binds` refused it, or
+/// another ended that dispute): the change it claims, its author's `QuorumBegin`s past it and the
+/// disputes forking off them, never happened. The acquire itself stays, for the rules that read it.
+/// Everything, untouched, when there is none. What a judge that fetched a ledger from relays passes
+/// through before it asks [`Custody`].
 pub fn settled<'a>(
     updates: &'a [SignedLedgerUpdate],
     binds: impl FnMut(&Acquisition<'a>) -> bool,
-) -> std::borrow::Cow<'a, [SignedLedgerUpdate]> {
-    let Some((custody, refused)) = Custody::judged(updates, binds) else {
+) -> Cow<'a, [SignedLedgerUpdate]> {
+    let Some(custody) = Custody::judged(updates, binds) else {
         return updates.into();
     };
-    if refused.is_empty() {
+    let void: Vec<&SignedLedgerUpdate> = updates
+        .iter()
+        .filter(|u| op_is(&u.message, DISPUTE_ACQUIRE) && !custody.on_chain(u))
+        .collect();
+    let gone = |u: &SignedLedgerUpdate| {
+        !custody.on_chain(u) && void.iter().any(|a| completes(updates, a, u))
+    };
+    if !updates.iter().any(gone) {
         return updates.into();
     }
     updates
         .iter()
-        .filter(|u| custody.on_chain(u) || !refused.iter().any(|a| completes(updates, a, u)))
+        .filter(|u| !gone(u))
         .cloned()
         .collect::<Vec<_>>()
         .into()
@@ -401,7 +406,7 @@ pub fn settled<'a>(
 pub fn as_of_vault<'a>(
     updates: &'a [SignedLedgerUpdate],
     outpoint: &OutPoint,
-) -> std::borrow::Cow<'a, [SignedLedgerUpdate]> {
+) -> Cow<'a, [SignedLedgerUpdate]> {
     let Some(custody) = Custody::of(updates).filter(Custody::changed) else {
         return updates.into();
     };
@@ -425,7 +430,7 @@ pub fn as_of_vault<'a>(
 pub fn as_of_enter<'a>(
     updates: &'a [SignedLedgerUpdate],
     enter: &SignedLedgerUpdate,
-) -> std::borrow::Cow<'a, [SignedLedgerUpdate]> {
+) -> Cow<'a, [SignedLedgerUpdate]> {
     let (Some(custody), Some(lvs)) = (
         Custody::of(updates).filter(Custody::changed),
         enter_lvs(enter),
@@ -457,7 +462,7 @@ impl Custody {
         &self,
         updates: &'a [SignedLedgerUpdate],
         k: usize,
-    ) -> std::borrow::Cow<'a, [SignedLedgerUpdate]> {
+    ) -> Cow<'a, [SignedLedgerUpdate]> {
         let Some(next) = self.spans.get(k + 1) else {
             return updates.into();
         };
