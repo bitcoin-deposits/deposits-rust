@@ -253,8 +253,23 @@ pub(crate) enum OwnForkKind {
     /// the dispute of that quorum's own expiry at 12209: "Already have fork for ledger
     /// 0aeebcc5…: 0aeebcc51f7dc6142f8e7a804e96fbe4").
     ExpiryAnswered,
+    /// A punitive dispute from before the `QuorumBegin` in effect, whose sequence this is. It carries
+    /// every dispute from below that too, and none from at or past it.
+    Past(u64),
     /// Anything else live: a punitive dispute, or an armed one.
     Live,
+}
+
+/// The kind of our live punitive fork entered at `fork_last_valid_sequence` (DEP-06 §Enter). Vector
+/// `expiry_dispute_ends.json`, its `punitive_fork_reuse` cases.
+pub(crate) fn own_punitive_fork_kind(
+    fork_last_valid_sequence: Option<u64>,
+    quorum_begin_in_effect: Option<u64>,
+) -> OwnForkKind {
+    match (fork_last_valid_sequence, quorum_begin_in_effect) {
+        (Some(lvs), Some(qb)) if qb > lvs => OwnForkKind::Past(qb),
+        _ => OwnForkKind::Live,
+    }
 }
 
 /// The kind of our live fork on a `quorum_expired` `DisputeEnter` at `fork_last_valid_sequence`
@@ -323,11 +338,15 @@ pub(crate) fn fork_for_dispute(
         };
     }
     let mut bypassed = Vec::new();
+    let new_lvs = super::fork_publish::fork_key_last_valid_seq(exact);
     for (k, kind) in ours {
         match kind {
             OwnForkKind::Tombstoned => {}
             OwnForkKind::ExpiryUnarmed if punitive => bypassed.push(k.clone()),
             OwnForkKind::ExpiryAnswered => bypassed.push(k.clone()),
+            OwnForkKind::Past(qb) if !punitive || new_lvs.is_none_or(|lvs| lvs >= *qb) => {
+                bypassed.push(k.clone())
+            }
             _ => return ForkChoice::Use(k.clone()),
         }
     }
@@ -351,6 +370,9 @@ pub(crate) fn own_fork_kinds(
         let b = b.read().unwrap();
         super::expiry_watch::base_latest_quorum_begin_seq(b.state.quorum_begin_sequence, &b.history)
     });
+    let in_effect = base
+        .as_ref()
+        .and_then(|b| b.read().unwrap().state.quorum_begin_sequence);
     let mut out: Vec<(String, OwnForkKind)> = ledgers
         .iter()
         .filter(|(k, _)| {
@@ -381,6 +403,10 @@ pub(crate) fn own_fork_kinds(
                     super::expiry_watch::REESTABLISHMENT_CONFIRMED
                         .get()
                         .is_some_and(|s| s.lock().unwrap().contains(k)),
+                ),
+                (DisputeState::Disputed | DisputeState::Armed, None) => own_punitive_fork_kind(
+                    super::expiry_watch::dispute_enter_last_valid(&l.history),
+                    in_effect,
                 ),
                 _ => OwnForkKind::Live,
             };
@@ -7543,6 +7569,36 @@ mod fork_choice_tests {
                 choice == ForkChoice::Use(fork),
                 c["reuse"].as_bool().unwrap(),
                 "{name}: {kind:?} -> {choice:?}"
+            );
+        }
+    }
+
+    /// Its `punitive_fork_reuse` cases.
+    #[test]
+    fn punitive_fork_reuse_matches_the_shared_vector() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../deposits-protocol/tests/vectors/expiry_dispute_ends.json"
+        ))
+        .unwrap();
+        let cases = v["punitive_fork_reuse"].as_array().unwrap();
+        assert!(cases.len() >= 7);
+        for c in cases {
+            let seq = |k: &str| c[k].as_u64().unwrap();
+            let fork = key(seq("fork_last_valid_sequence"));
+            let kind = super::own_punitive_fork_kind(
+                Some(seq("fork_last_valid_sequence")),
+                Some(seq("latest_quorum_begin_sequence")),
+            );
+            let choice = fork_for_dispute(
+                &key(seq("new_last_valid_sequence")),
+                true,
+                &[(fork.clone(), kind)],
+            );
+            assert_eq!(
+                choice == ForkChoice::Use(fork),
+                c["reuse"].as_bool().unwrap(),
+                "{}: {kind:?} -> {choice:?}",
+                c["name"]
             );
         }
     }
