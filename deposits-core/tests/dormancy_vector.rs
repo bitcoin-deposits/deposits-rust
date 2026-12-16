@@ -333,6 +333,28 @@ fn migration_receiver_fold() {
         with_apply_ctx(at(12), || st.apply(&credit(4_000_001))).is_err(),
         "an ordinary credit cannot eat the reservation"
     );
+    // Nor one that arrived by invoice: the reservation is against capacity, however it is used.
+    let paid = |amount| LedgerOperation::InvoiceCredit {
+        deposit_id: id,
+        amount,
+        payment_hash: [4; 32],
+        invoice_id: "bolt11:paid".into(),
+        sequence_number: 0,
+        wallet_authorization: None,
+        commitment: None,
+    };
+    assert!(
+        with_apply_ctx(at(12), || st.apply(&paid(4_000_001))).is_err(),
+        "an invoice credit cannot eat the reservation"
+    );
+    assert!(
+        with_apply_ctx(at(12), || st.apply(&paid(4_000_000))).is_ok(),
+        "one that leaves the reservation whole is taken"
+    );
+    assert!(
+        with_apply_ctx(at(106), || st.apply(&paid(4_000_001))).is_ok(),
+        "and once the accept has lapsed its reservation is released"
+    );
     let qb = LedgerOperation::QuorumBegin {
         reserves_id: "x".into(),
         spending_txid: [0; 32],

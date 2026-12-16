@@ -1134,6 +1134,55 @@ pub fn expiry_window_refusal(
     None
 }
 
+/// DEP-09 §Transfer Timeout Limits: the cap when no seated member declared one.
+pub const DEFAULT_MAX_TRANSFER_TIMEOUT_BLOCKS: u32 = 1008;
+
+/// The quorum's cap on a lock's `timeout_height`, in blocks past the carrying update's
+/// `block_height`: the least `max_transfer_timeout_blocks` a seated member declared, or 1008.
+pub fn lock_timeout_cap(declared: impl IntoIterator<Item = Option<u32>>) -> u32 {
+    declared
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(DEFAULT_MAX_TRANSFER_TIMEOUT_BLOCKS)
+}
+
+/// Why a member does not cosign (and an operator does not build) `op` in an update at `height`
+/// under `cap`: a lock it carries (a `TransferLock`, an `InvoiceLock` that names a timeout; in a
+/// `Batch`, any of them) would hold funds past `height + cap`. `None`: no objection. Policy,
+/// never conformance: a lock the quorum cosigned anyway stands. A `height` of 0 (no chain view)
+/// objects to nothing. Vector: `lock_timeout_cap.json`, shared with cl-deposits.
+pub fn lock_timeout_refusal(
+    op: &crate::messages::LedgerOperation,
+    cap: u32,
+    height: u32,
+) -> Option<String> {
+    use crate::messages::LedgerOperation as O;
+    if height == 0 {
+        return None;
+    }
+    let latest = op
+        .leaves()
+        .iter()
+        .filter_map(|o| match o {
+            O::InvoiceLock {
+                timeout_height: Some(t),
+                ..
+            } => Some(*t),
+            O::TransferLock { timeout_height, .. } => Some(*timeout_height),
+            _ => None,
+        })
+        .max()?;
+    let limit = height.saturating_add(cap);
+    (latest > limit).then(|| {
+        format!(
+            "Lock timeout_height {} exceeds quorum max: block_height {} \
+             + max_transfer_timeout_blocks {} = {}",
+            latest, height, cap, limit
+        )
+    })
+}
+
 /// Default compensation payout cadence: 2016 blocks (~2 weeks). Mirrors the
 /// default `frequency_blocks` on `FeeStructure`, so by default a member is
 /// paid once per operator fee-collection cycle.

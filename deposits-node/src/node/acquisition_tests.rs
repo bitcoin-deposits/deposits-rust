@@ -877,7 +877,13 @@ async fn members_cosign_only_the_claims_own_vault_whole() {
         }
     });
     let e = cosign_refusal(&w, &short).await.unwrap();
-    assert!(e.contains("below the 2000000000 msat"), "{e}");
+    // The general rule (DEP-05 §Obligation Limits, judged at every QuorumBegin) refuses it
+    // before the acquisition's own check is reached; either is this refusal.
+    assert!(
+        e.contains("InsufficientReserves { reserves: 1999999999, obligations: 2000000000 }")
+            || e.contains("below the 2000000000 msat"),
+        "{e}"
+    );
     // Unknown to our chain view: not now, whichever transaction it is.
     for t in [vault.txid, w.claim.txid] {
         w.net.chain.hidden.lock().unwrap().insert(t);
