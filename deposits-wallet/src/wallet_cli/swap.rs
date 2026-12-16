@@ -149,15 +149,22 @@ async fn submit_transfer_complete(
     Ok(())
 }
 
+/// How many blocks short of the agreed timeout a counterparty's lock may be (the time it took
+/// to lock, and the operator's view of the tip).
+const SWAP_TIMEOUT_SLACK: u32 = 12;
+
 /// Poll `ledger_id` until its verified chain holds a pending lock matching (hash, dest, amount),
-/// returning its transfer_id. The caller reveals its preimage against this, so nothing less
-/// than a lock on the chain counts ([`super::view`]).
+/// returning its transfer_id. The caller reveals its preimage against this (or locks its own
+/// funds on the strength of it), so nothing less than a lock on the chain counts
+/// ([`super::view`]), and only one that pays the agreed deposit the agreed amount behind the
+/// agreed hash and stays open until `min_timeout_height`.
 pub async fn watch_for_lock(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
     hash_hex: &str,
     dest_deposit_id: [u8; 16],
     expected_amount: u64,
+    min_timeout_height: u32,
     timeout_sec: u64,
 ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let expected_script = format!("sha256({})", hash_hex);
@@ -168,6 +175,8 @@ pub async fn watch_for_lock(
             t.destination_deposit_id == dest_deposit_id
                 && t.amount == expected_amount
                 && t.completion_script == expected_script
+                // one about to lapse is refunded to its sender while our reveal is in flight
+                && t.timeout_height >= min_timeout_height
         });
         if let Some(transfer_id) = lock {
             return Ok(transfer_id);
@@ -833,6 +842,10 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         &hex::encode(hash.as_byte_array()),
         recv_deposit_id,
         amount_msats,
+        // as agreed, less a dozen blocks for the time the maker took to lock
+        current_block_for(&transport, &ad.source_ledger)
+            .await?
+            .saturating_add(resp.timeout_left_blocks.saturating_sub(SWAP_TIMEOUT_SLACK)),
         120,
     )
     .await?;
@@ -1275,6 +1288,12 @@ async fn execute_maker_swap(
         &req.hash_hex,
         maker_dest_deposit_id,
         right_amount,
+        current_block_for(transport, &req.taker_source_ledger)
+            .await
+            .map_err(|e| format!("fetch right block: {}", e))?
+            // it must outlast our own lock on the left, which the taker may claim at its last
+            // block, by long enough for us to claim this one with what that reveals
+            .saturating_add(timeout_left_blocks.saturating_add(SWAP_TIMEOUT_SLACK)),
         180,
     )
     .await

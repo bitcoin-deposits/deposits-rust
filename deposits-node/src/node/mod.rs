@@ -800,6 +800,8 @@ mod verified_inbound_tests;
 #[cfg(test)]
 mod wallet_verify_tests;
 #[cfg(test)]
+mod rule_break_tests;
+#[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;

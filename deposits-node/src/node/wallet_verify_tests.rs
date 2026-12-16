@@ -152,7 +152,7 @@ async fn a_forged_lock_releases_no_preimage() {
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let w = wallet(&net).await;
-    let seen = watch_for_lock(&w, &id(&c), hash, us, AMOUNT, 4).await;
+    let seen = watch_for_lock(&w, &id(&c), hash, us, AMOUNT, 0, 4).await;
     assert!(
         seen.is_err(),
         "the wallet would reveal its preimage against forged lock {:?}",
@@ -166,7 +166,7 @@ async fn a_forged_lock_releases_no_preimage() {
         .await
         .unwrap();
     assert_eq!(
-        watch_for_lock(&w, &id(&c), hash, us, AMOUNT, 20)
+        watch_for_lock(&w, &id(&c), hash, us, AMOUNT, 0, 20)
             .await
             .unwrap(),
         [1; 32]
@@ -197,7 +197,7 @@ async fn a_forged_lock_releases_no_preimage() {
         watch_for_reveal(&w, &id(&c), [1; 32], 20).await.unwrap(),
         [0x22; 32]
     );
-    assert!(watch_for_lock(&w, &id(&c), hash, us, AMOUNT, 3)
+    assert!(watch_for_lock(&w, &id(&c), hash, us, AMOUNT, 0, 3)
         .await
         .is_err());
 }
@@ -452,4 +452,53 @@ async fn write_verified_chain_vector() {
         "/tests/vectors/verified_chain.json"
     );
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}
+
+/// A funding address is shown only for an offer a seated member cosigned (DEP-10): whoever
+/// answers `make_offer`, the operator's delegate included, cannot put its own address there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_funding_address_needs_the_offers_cosignature() {
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    use deposits_wallet::wallet_cli::offer_vouched;
+    let net = TestNet::new(100).await;
+    let c = funded(&net);
+    let view = LedgerView::of(&id(&c), &c.updates);
+    let offer = |by: &Keypair, signed_address: &str, shown_address: &str, operator: u8| {
+        let digest = deposits_core::signature_utils::offer_cosign_signing_message(
+            &id(&c),
+            &[5; 32],
+            &deposit(US),
+            &kp(OP).public_key(),
+            signed_address,
+            400,
+            &[6; 32],
+        );
+        let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(digest), by);
+        serde_json::json!({
+            "offer_id": hex::encode([5u8; 32]),
+            "operator_id": hex::encode(kp(operator).public_key().serialize()),
+            "funding_address": shown_address,
+            "deadline_block": 400,
+            "cosigner_pubkey": hex::encode(by.public_key().serialize()),
+            "cosigner_ledger_hash": hex::encode([6u8; 32]),
+            "cosign_signature": hex::encode(sig.serialize()),
+        })
+    };
+    let vouched = |o: serde_json::Value| offer_vouched(&view, Some(&o), &deposit(US));
+    assert!(vouched(offer(&kp(11), "bcrt1qfund", "bcrt1qfund", OP)).unwrap());
+    // the address swapped after the member signed; a cosigner that is no member; another operator
+    assert!(vouched(offer(&kp(11), "bcrt1qfund", "bcrt1qthief", OP)).is_err());
+    assert!(vouched(offer(&kp(66), "bcrt1qthief", "bcrt1qthief", OP)).is_err());
+    assert!(vouched(offer(&kp(11), "bcrt1qfund", "bcrt1qfund", 66)).is_err());
+    let mut bare = offer(&kp(11), "bcrt1qfund", "bcrt1qfund", OP);
+    bare.as_object_mut().unwrap().remove("cosign_signature");
+    assert!(vouched(bare).is_err());
+    // an unverified ledger vouches for nothing
+    let unverified = LedgerView::of(&id(&c), &c.updates[1..]);
+    assert!(offer_vouched(
+        &unverified,
+        Some(&offer(&kp(11), "a", "a", OP)),
+        &deposit(US)
+    )
+    .is_err());
 }

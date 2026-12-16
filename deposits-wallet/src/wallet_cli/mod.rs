@@ -618,6 +618,57 @@ impl WalletRequests for deposits_nostr::NostrTransport {
     }
 }
 
+/// Judge a `make_offer` answer before its funding address is shown (DEP-10). `Ok(true)`: the
+/// offer names the ledger's operator and a seated member's cosignature over exactly this offer
+/// (id, deposit, operator, address, deadline) verifies. `Ok(false)`: the ledger has no quorum,
+/// so there is nobody to cosign; the caller says so. `Err`: the address must not be shown.
+pub fn offer_vouched(
+    view: &view::LedgerView,
+    offer: Option<&serde_json::Value>,
+    deposit_id: &[u8; 16],
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let ledger = view.require("take a funding address for it")?;
+    let offer = offer.ok_or("the operator's answer carries no offer")?;
+    let text = |k: &str| offer.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    let key = |k: &str| hex::decode(text(k)).ok().and_then(|b| PublicKey::from_slice(&b).ok());
+    let refuse = |why: &str| -> Box<dyn std::error::Error> {
+        format!("the offer is not vouched for ({why}): NOT showing its funding address").into()
+    };
+    if key("operator_id") != Some(ledger.state.parent_pubkey) {
+        return Err(refuse("it does not name this ledger's operator"));
+    }
+    if ledger.state.quorum_members.is_empty() {
+        return Ok(false);
+    }
+    let cosigner = key("cosigner_pubkey").ok_or_else(|| refuse("it carries no cosignature"))?;
+    if !view.is_member(&cosigner) {
+        return Err(refuse("its cosigner is not in the ledger's quorum"));
+    }
+    let fixed = |k: &str, n: usize| hex::decode(text(k)).ok().filter(|b| b.len() == n);
+    let (Some(offer_id), Some(member_hash), Some(signature)) = (
+        fixed("offer_id", 32),
+        fixed("cosigner_ledger_hash", 32),
+        fixed("cosign_signature", 64),
+    ) else {
+        return Err(refuse("its cosignature is malformed"));
+    };
+    let deadline = offer.get("deadline_block").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if !verify_offer_cosignature(
+        &view.ledger_id,
+        offer_id.as_slice().try_into().unwrap(),
+        deposit_id,
+        &ledger.state.parent_pubkey,
+        text("funding_address"),
+        deadline,
+        &cosigner,
+        member_hash.as_slice().try_into().unwrap(),
+        signature.as_slice().try_into().unwrap(),
+    ) {
+        return Err(refuse("its cosignature does not verify"));
+    }
+    Ok(true)
+}
+
 /// Whether the chain of `view`'s ledger seats `cosigner_pubkey` in its quorum now. A
 /// `QuorumAddMember` read off a relay proves nothing: anyone can sign one.
 pub fn verify_quorum_membership(view: &view::LedgerView, cosigner_pubkey: &PublicKey) -> bool {

@@ -3535,7 +3535,9 @@ window.doWalletRecvOnchain = async function() {
 
     if (response.success) {
       const r = response.result || response;
-      if (r.funding_address) {
+      if (r.funding_address && !(await offerAddressUsable(r, deposit.ledger_id))) {
+        // shown nowhere: see offerAddressUsable
+      } else if (r.funding_address) {
         deposit.funding_address = r.funding_address;
         if (r.offer_id) deposit.offer_id = r.offer_id;
         saveState(); renderDeposits();
@@ -3567,6 +3569,30 @@ window.doWalletRecvOnchain = async function() {
     }
   } catch (e) { log(`Offer error: ${e.message}`, 'error'); }
 };
+
+// DEP-10: a member of the ledger's quorum cosigns an offer, and the answer that carries it is
+// only the word of whoever holds the operator's messaging key. An address whose cosignature
+// does not verify is not shown. What this wallet CANNOT check is that the cosigner sits in the
+// ledger's quorum (it does not read the chain), nor anything when the offer carries no
+// cosignature: both are shown with a warning that says so, not as safe.
+async function offerAddressUsable(r, ledgerId) {
+  if (r.cosign_signature && r.cosigner_pubkey) {
+    let valid = false;
+    try {
+      const sigData = buildOfferSigningData(ledgerId, r.offer_id, r.operator_id, r.funding_address, r.deadline_block);
+      valid = await verifyCosignature('deposits/offer_cosign', sigData, hexToBytes(r.cosigner_ledger_hash || '0'.repeat(64)),
+        hexToBytes(r.cosign_signature), hexToBytes(r.cosigner_pubkey));
+    } catch {}
+    if (!valid) {
+      log('Offer cosignature INVALID: its funding address is NOT shown. Do not pay an address from this answer.', 'error');
+      return false;
+    }
+    log(`Offer cosigned by ${r.cosigner_pubkey.slice(0, 12)}...; UNVERIFIED that this key is in the ledger's quorum (this wallet does not read the chain)`, 'error');
+    return true;
+  }
+  log('This offer carries NO cosignature: the address is the operator\'s word alone, UNVERIFIED', 'error');
+  return true;
+}
 
 function showRecvResult(text) {
   document.getElementById('wallet-recv-text').textContent = text;
@@ -4270,6 +4296,7 @@ window.doAddOffer = async function() {
 
     if (response.success) {
       const r = response.result || response;
+      if (!(await offerAddressUsable(r, selectedDeposit.ledger_id))) return;
       const addr = r.funding_address;
       selectedDeposit.funding_address = addr;
       if (r.offer_id) selectedDeposit.offer_id = r.offer_id;

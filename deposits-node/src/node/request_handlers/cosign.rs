@@ -340,10 +340,32 @@ impl Node {
         // from the event store (pure in-memory, no relay I/O) before giving up.
         // This avoids returning "stale" when the event store already has the events
         // but the ledger history hasn't been updated yet.
+        let rule_break = self.handler.flagged_non_conforming(&request.ledger_id);
         {
             let ledgers = self.handler.ledgers.lock().unwrap();
             if let Some(ledger_arc) = ledgers.get(&request.ledger_id) {
                 let ledger = ledger_arc.read().unwrap();
+                // DEP-05 §Co-signing: a member signs from its validated tip, and what the
+                // operator builds on an update that broke a rule is refused. This replica
+                // applies such an update (it follows the chain to find where a dispute
+                // forks), so its tip alone does not say so. Only while nobody has forked the
+                // ledger: after that §"Deposed operator" below decides, on the forks.
+                let fork_prefix = format!("{}_", request.ledger_id);
+                if let Some(bad) = rule_break.filter(|bad| {
+                    *bad < ledger.next_sequence()
+                        && sequence_number > *bad
+                        && !ledgers.keys().any(|k| k.starts_with(&fork_prefix))
+                }) {
+                    return (
+                        false,
+                        None,
+                        Some(format!(
+                            "Ledger {}...: the update at seq {} breaks a rule; not co-signing on it (DEP-05 §Co-signing)",
+                            &request.ledger_id[..16.min(request.ledger_id.len())],
+                            bad
+                        )),
+                    );
+                }
                 // DEP-05 §"Deposed operator" (an expiry dispute does not freeze).
                 if let Some(why) = crate::node::cosign_policy::refusal_for(
                     &ledgers,

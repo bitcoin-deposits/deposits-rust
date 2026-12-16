@@ -585,6 +585,10 @@ pub async fn transfer_complete(args: &[String]) -> Result<(), Box<dyn std::error
 /// Route a transfer across ledgers via a courier (DEP-13)
 ///
 /// Usage: deposits-wallet route <from-alias> <to-alias> <amount_sats> --relay <url> [--relay <url>...]
+/// A courier's forwarding lock must stay open at least this many blocks past the height we
+/// locked at, or it is not revealed against.
+const LEG2_MIN_BLOCKS_LEFT: u32 = 6;
+
 pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use bitcoin::secp256k1::rand::rngs::OsRng;
     use bitcoin::secp256k1::rand::RngCore;
@@ -1006,8 +1010,17 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut to_view = super::ledger_view(&transport, to_ledger).await;
     to_view.require("reveal against a lock on it")?;
     while tokio::time::Instant::now() < deadline {
+        // What was agreed, all of it: the recipient, the amount the courier's fees leave, the
+        // very script (the hash, or the unblinded point), and a timeout that leaves the
+        // completion time to land. A courier that locks 1 msat, or a lock about to lapse,
+        // would otherwise take leg 1 with what we reveal here.
+        let want = format!("{}({})", if use_ptlc { "pointlock" } else { "sha256" }, leg2_marker);
         outbound_transfer_id = to_view.pending_lock(|t| {
-            t.destination_deposit_id == to_deposit_id && t.completion_script.contains(leg2_marker)
+            t.destination_deposit_id == to_deposit_id
+                && t.completion_script == want
+                && t.amount >= forward
+                && t.timeout_height >= block_height + LEG2_MIN_BLOCKS_LEFT
+                && t.timeout_height <= timeout
         });
         if outbound_transfer_id.is_some() {
             break;
@@ -2454,11 +2467,17 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
     // upstream, whether or not anything was locked for us.
     let mut view = super::ledger_view(&transport, &ledger_id).await;
     view.require("reveal a preimage against a lock on it")?;
+    // The lock must outlast the reveal: the height is the operator's own advertisement's.
+    let min_timeout = match super::operator_ad(&transport, &ledger_id).await {
+        Ok(Some(ad)) if ad.current_block > 0 => ad.current_block + LEG2_MIN_BLOCKS_LEFT,
+        _ => return Err("the operator advertises no block height: cannot tell whether the bridge's lock would outlast the reveal".into()),
+    };
     while tokio::time::Instant::now() < deadline {
         lock_tid = view.pending_lock(|t| {
             t.destination_deposit_id == deposit_id
-                && t.completion_script.contains(&hash_hex)
+                && t.completion_script == format!("sha256({})", hash_hex)
                 && t.amount == amount_msats
+                && t.timeout_height >= min_timeout
         });
         if lock_tid.is_some() {
             break;

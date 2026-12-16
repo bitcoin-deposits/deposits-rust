@@ -48,7 +48,7 @@ fn impostors(u: &SignedLedgerUpdate) -> [SignedLedgerUpdate; 3] {
 
 /// `m` is a member of the quorum of the returned ledger, which has `n` updates after its
 /// `QuorumBegin`, and holds all but the last `lacks`.
-async fn member(net: &TestNet, n: usize, lacks: usize) -> (TestNode, Chain) {
+pub(super) async fn member(net: &TestNet, n: usize, lacks: usize) -> (TestNode, Chain) {
     let m = net.node(10).await;
     let c = ledger(net, &[m.kp, kp(11), kp(12)], n);
     let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
@@ -96,11 +96,11 @@ pub(super) fn id(c: &Chain) -> String {
     hex::encode(c.id)
 }
 
-fn last(c: &Chain) -> SignedLedgerUpdate {
+pub(super) fn last(c: &Chain) -> SignedLedgerUpdate {
     c.updates.last().unwrap().clone()
 }
 
-async fn until(secs: u64, f: impl Fn() -> bool) -> bool {
+pub(super) async fn until(secs: u64, f: impl Fn() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
         if f() {
@@ -143,7 +143,7 @@ fn arrived(u: &SignedLedgerUpdate) -> crate::nostr::InboundLedgerUpdate {
     }
 }
 
-fn request(action: &str, c: &Chain, params: serde_json::Value) -> crate::nostr::LedgerRequest {
+pub(super) fn request(action: &str, c: &Chain, params: serde_json::Value) -> crate::nostr::LedgerRequest {
     crate::nostr::LedgerRequest {
         action: action.into(),
         ledger_id: id(c),
@@ -610,7 +610,7 @@ async fn back_to_back(m: &TestNode, c: &Chain, pair: &[SignedLedgerUpdate]) {
     }
 }
 
-fn disputed(m: &TestNode, c: &Chain) -> bool {
+pub(super) fn disputed(m: &TestNode, c: &Chain) -> bool {
     let ledgers = m.node.handler.ledgers.lock().unwrap();
     let fork = format!("{}_", id(c));
     ledgers.keys().any(|k| k.starts_with(&fork))

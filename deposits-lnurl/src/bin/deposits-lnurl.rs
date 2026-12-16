@@ -1102,7 +1102,7 @@ async fn handle_response_event(state: &AppState, event: &Event) {
         .map(|r| (r, event.pubkey))
         .or_else(|| gift_unwrap_response(&state.keys, event));
     let parsed = match parsed {
-        Some((_, by)) if !responders.contains(&by) => {
+        Some((_, by)) if !answers_for(responders, &by) => {
             // Not the ledger's operator: leave the request waiting for the one that is.
             log::warn!(
                 "dropped a kind-20102 for #e={}… from {}: not this ledger's operator",
@@ -1139,6 +1139,73 @@ async fn handle_response_event(state: &AppState, event: &Event) {
     }
 }
 
+/// Whether `by` may answer a request about a ledger whose operator and delegate are `responders`.
+fn answers_for(responders: &[PublicKey], by: &PublicKey) -> bool {
+    responders.contains(by)
+}
+
+/// Whether the ledger's verified chain holds an `InvoiceCredit` for `payment_hash` (hex): the
+/// only thing a zap receipt may be published for.
+fn credited(view: &deposits_wallet::wallet_cli::view::LedgerView, payment_hash: &str) -> bool {
+    use deposits_core::messages::LedgerOperation;
+    view.ops().iter().any(|(_, op)| {
+        matches!(op, LedgerOperation::InvoiceCredit { payment_hash: h, .. } if hex::encode(h) == payment_hash)
+    })
+}
+
+#[cfg(test)]
+mod verified_tests {
+    use super::*;
+    use deposits_core::tlv::TlvDecode;
+    use deposits_core::SignedLedgerUpdate;
+    use deposits_wallet::wallet_cli::view::LedgerView;
+
+    /// A case of the shared vector, as the view of a relay that returned exactly its updates.
+    fn view(name: &str) -> LedgerView {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../deposits-node/tests/vectors/verified_chain.json"
+        ))
+        .unwrap();
+        let c = v["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        let updates: Vec<SignedLedgerUpdate> = c["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+            .collect();
+        LedgerView::of(c["ledger_id"].as_str().unwrap(), &updates)
+    }
+
+    /// A zap receipt says an invoice was paid and credited. The vector's chain credits the
+    /// invoice with payment hash 03..03; the same updates without their LedgerOpen prove
+    /// nothing, and a hash no credit carries is no credit, whatever a Kind 9100 tag says.
+    #[test]
+    fn a_receipt_needs_a_credit_on_the_verified_chain() {
+        let paid = hex::encode([3u8; 32]);
+        assert!(credited(&view("the chain, as a relay returns it"), &paid));
+        assert!(!credited(&view("without its LedgerOpen"), &paid));
+        assert!(!credited(&view("with a gap"), &paid));
+        assert!(!credited(&view("the chain, as a relay returns it"), &hex::encode([4u8; 32])));
+    }
+
+    /// The invoice served to a payer is the ledger's operator's (or its delegate's), not that
+    /// of whoever quotes the request's id first.
+    #[test]
+    fn only_the_ledgers_operator_answers() {
+        let v = view("the chain, as a relay returns it");
+        let operator = deposits_wallet::wallet_cli::view::nostr_key(&v.operator().unwrap());
+        let stranger = Keys::generate().public_key();
+        assert!(answers_for(&[operator], &operator));
+        assert!(!answers_for(&[operator], &stranger));
+        assert!(view("without its LedgerOpen").operator().is_none());
+    }
+}
+
 async fn handle_ledger_update_event(state: &AppState, event: &Event) {
     // Look for the operator-emitted `payment_hash` tag (set on
     // InvoiceCredit ops — see deposits-node/src/nostr.rs:1373). Match
@@ -1162,13 +1229,9 @@ async fn handle_ledger_update_event(state: &AppState, event: &Event) {
     };
     // The tag is anyone's to put on a Kind 9100 event. A receipt says the invoice was paid and
     // credited: that is an InvoiceCredit for this hash on the ledger's verified chain.
-    use deposits_core::messages::LedgerOperation;
     use deposits_wallet::wallet_cli::view::LedgerView;
     let view = LedgerView::read(&state.reader, &ledger_id, None).await;
-    let credited = view.ops().iter().any(|(_, op)| {
-        matches!(op, LedgerOperation::InvoiceCredit { payment_hash, .. } if hex::encode(payment_hash) == ph)
-    });
-    if !credited {
+    if !credited(&view, &ph) {
         log::warn!(
             "a kind-9100 tagged payment_hash={}… is no credit on the chain of {}… ({}); no receipt",
             &ph[..16.min(ph.len())],

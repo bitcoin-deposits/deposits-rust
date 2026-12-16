@@ -298,6 +298,33 @@ fn conforming(
     genesis_block: u32,
     chain: &[crate::SignedLedgerUpdate],
 ) -> Result<(crate::ledger::Ledger, Option<[u8; 32]>), String> {
+    let (ledger, broke) = conforming_until(operator, reserves, genesis_block, chain)?;
+    Ok((ledger, broke.map(|(hash, _, _)| hash)))
+}
+
+/// The first update of `history` (a chain from its `LedgerOpen`) that breaks a rule, as
+/// `(sequence, the rule)`; `None` when none does, `Err` when the history does not replay.
+pub fn first_rule_break(
+    history: &[crate::SignedLedgerUpdate],
+) -> Result<Option<(u64, String)>, String> {
+    let Some((operator, reserves, genesis_block)) = history
+        .first()
+        .and_then(|u| ledger_open_of(std::slice::from_ref(u), &hex::encode(u.ledger_id)))
+    else {
+        return Err("does not start with the LedgerOpen that derives its id".into());
+    };
+    let (_, broke) = conforming_until(operator, &reserves, genesis_block, history)?;
+    Ok(broke.map(|(_, seq, rule)| (seq, rule)))
+}
+
+type Broke = ([u8; 32], u64, String);
+
+fn conforming_until(
+    operator: bitcoin::secp256k1::PublicKey,
+    reserves: &str,
+    genesis_block: u32,
+    chain: &[crate::SignedLedgerUpdate],
+) -> Result<(crate::ledger::Ledger, Option<Broke>), String> {
     use crate::ledger::{Ledger, LedgerRole};
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
@@ -332,7 +359,7 @@ fn conforming(
                 "ledger {}...: seq {seq} breaks a rule ({v}); it and what follows are not read",
                 &hex::encode(update.ledger_id)[..16]
             );
-            return Ok((ledger, Some(update.chain_hash())));
+            return Ok((ledger, Some((update.chain_hash(), seq, v.to_string()))));
         }
         ledger.state = next;
         ledger.state.sequence = seq;

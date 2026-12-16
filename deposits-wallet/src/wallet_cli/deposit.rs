@@ -714,8 +714,28 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     match transport.wait_for_response(&request_id, 60000).await {
         Ok(response) => {
             if response.success {
+                // The node sends the offer as an object or as its JSON text.
+                let parsed = match response.result.as_ref() {
+                    Some(serde_json::Value::String(text)) => serde_json::from_str(text).ok(),
+                    other => other.cloned(),
+                };
+                // DEP-10: a member of the quorum cosigns the offer, and that signature is what
+                // makes an unpaid credit the quorum's to answer for. The answer alone is the
+                // word of whoever holds the operator's messaging key; an address in it is
+                // shown only once the offer's cosignature verifies.
+                let view = super::ledger_view(&transport, ledger_id).await;
+                let vouched = super::offer_vouched(
+                    &view,
+                    parsed.as_ref(),
+                    &deposits_core::types::compute_deposit_id(&descriptor),
+                )?;
                 println!("Offer accepted!");
-                let result = response.result.as_ref();
+                if !vouched {
+                    println!();
+                    println!("WARNING: this ledger has no quorum, so no member cosigned this offer.");
+                    println!("         The address below is its operator's word alone: UNVERIFIED.");
+                }
+                let result = parsed.as_ref();
                 let funding_address = result
                     .and_then(|r| r.get("funding_address").and_then(|v| v.as_str()))
                     .map(|s| s.to_string());
