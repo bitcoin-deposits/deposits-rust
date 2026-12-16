@@ -127,8 +127,9 @@ impl Node {
     }
 
     /// Why the migration a source's `QuorumBegin` records never reached this ledger's vault: the
-    /// confiscation did not sweep its output, and our chain has no such output confirmed.
-    fn migration_unpaid(&self, qb: &[u8], conf: &Transaction) -> Option<String> {
+    /// confiscation did not sweep its output, and our chain has no such output confirmed. An error
+    /// is our chain not read: that is not yet, never that it did not.
+    fn migration_unpaid(&self, qb: &[u8], conf: &Transaction) -> Result<Option<String>, String> {
         let Ok(LedgerOperation::QuorumBegin {
             new_outpoint_txid,
             migration_vout: Some(vout),
@@ -137,11 +138,11 @@ impl Node {
         }) = SignedLedgerUpdate::tlv_decode(qb)
             .and_then(|u| LedgerOperation::tlv_decode(&u.message))
         else {
-            return None; // it migrated nothing: the credit only resolves the accept
+            return Ok(None); // it migrated nothing: the credit only resolves the accept
         };
         let out = OutPoint::new(Txid::from_byte_array(new_outpoint_txid), vout);
         if conf.input.iter().any(|i| i.previous_output == out) {
-            return None;
+            return Ok(None);
         }
         let sats = migration_manifest
             .iter()
@@ -157,10 +158,10 @@ impl Node {
                     .get(vout as usize)
                     .is_some_and(|o| o.value.to_sat() >= sats) =>
             {
-                None
+                Ok(None)
             }
-            (Err(e), _) | (_, Err(e)) => Some(format!("{out} not read: {e}")),
-            _ => Some(format!("{out} is not confirmed")),
+            (Err(e), _) | (_, Err(e)) => Err(format!("the migration output {out} not read: {e}")),
+            _ => Ok(Some(format!("{out} is not confirmed"))),
         }
     }
 
@@ -169,7 +170,7 @@ impl Node {
     /// every payment of `records` (on record) and of `proven` (proven to us, on no record).
     /// The rule's one place, whoever asks; only what they know differs.
     #[allow(clippy::too_many_arguments)]
-    fn residue_of(
+    pub(crate) fn residue_of(
         &self,
         state: &LedgerState,
         history: &[SignedLedgerUpdate],
@@ -184,7 +185,11 @@ impl Node {
         let accept = state.dormancy_accept.as_ref().filter(|a| !a.resolved);
         if let (Some(a), Some((n, q))) = (accept, source) {
             if let Ok(ev) = migration_evidence(&state.ledger_id, &n, &q) {
-                if self.migration_unpaid(&q, conf).is_none() {
+                let unpaid = self.migration_unpaid(&q, conf);
+                if let Err(why) = &unpaid {
+                    out.undecided.push(why.clone());
+                }
+                if unpaid == Ok(None) {
                     let swept = conf.input.iter().any(|i| {
                         i.previous_output.txid.to_byte_array() == ev.txid
                             && i.previous_output.vout == ev.vout
@@ -513,20 +518,28 @@ impl Node {
                 _ => None,
             })
             .collect();
-        let reached =
-            |qb: &[u8]| conf.is_some_and(|conf| self.migration_unpaid(qb, conf).is_none());
-        match early_op_refused(&ops, &owed, reached) {
+        let unread = std::cell::RefCell::new(r.undecided);
+        let reached = |qb: &[u8]| match conf.map(|conf| self.migration_unpaid(qb, conf)) {
+            Some(Err(why)) => {
+                unread.borrow_mut().push(why);
+                false
+            }
+            at => at == Some(Ok(None)),
+        };
+        let refused = early_op_refused(&ops, &owed, reached);
+        let undecided = unread.into_inner();
+        match refused {
             None => Ok(()),
             Some(at) => Err(format!(
                 "{}seq {} was recorded before the custodian's QuorumBegin, with no quorum to \
                  cosign it{}",
-                if r.undecided.is_empty() {
+                if undecided.is_empty() {
                     ""
                 } else {
                     "not yet: "
                 },
                 acquired + 1 + at as u64,
-                r.undecided
+                undecided
                     .first()
                     .map_or(String::new(), |w| format!(" ({w})")),
             )),
@@ -661,8 +674,9 @@ impl Node {
     }
 
     /// The room `ledger_id` keeps for residue it has yet to credit and must. An outstanding
-    /// accept's total, held apart, covers a migration's.
-    pub(crate) fn residue_held(&self, ledger_id: &str) -> u64 {
+    /// accept's total, held apart, covers a migration's. An error while our chain cannot say how
+    /// much that is: for a record nobody can read, until the residue is due.
+    pub(crate) fn residue_held(&self, ledger_id: &str) -> Result<u64, String> {
         let height = self.wallet.get_block_height().unwrap_or(0);
         let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
         let settled = {
@@ -672,24 +686,33 @@ impl Node {
         if settled
             || !arc.is_some_and(|a| self.residue_pending(ledger_id, &a.read().unwrap(), height))
         {
-            return 0;
+            return Ok(0);
         }
-        let found = self.acquired_chain(ledger_id).ok().and_then(|(s, h)| {
-            let (acquire, txid) = confiscating_acquire(&h)?;
-            let conf = self.confiscation_of(txid?).ok()?;
-            let forks = self.held_forks(ledger_id);
-            let r = self.recorded_residue(&s, &h, &acquire, &conf, &forks, u64::MAX);
-            let accepted = s
-                .dormancy_accept
-                .as_ref()
-                .is_some_and(|a| a.outstanding(height));
-            Some(
-                r.items
-                    .iter()
-                    .filter(|i| i.duty && !(accepted && matches!(i.kind, ItemKind::Migration(_))))
-                    .fold(0, |s: u64, i| s.saturating_add(i.msats)),
-            )
-        });
-        found.unwrap_or(0)
+        let (s, h) = self.acquired_chain(ledger_id).map_err(|e| e.to_string())?;
+        let Some((acquire, Some(txid))) = confiscating_acquire(&h) else {
+            return Ok(0);
+        };
+        let conf = self.confiscation_of(txid)?;
+        let forks = self.held_forks(ledger_id);
+        let r = self.recorded_residue(&s, &h, &acquire, &conf, &forks, u64::MAX);
+        let due =
+            deposits_core::fraud::acquirer_quorum_begin(&h, acquire.sequence_number).map(|q| {
+                let srb = deposits_core::fraud::governing_service_response_blocks(
+                    &h,
+                    acquire.sequence_number,
+                );
+                deposits_core::fraud::residue_due(acquire.block_height, srb, q.block_height)
+            });
+        if let (Some(why), true) = (r.undecided.first(), due.is_none_or(|d| height < d)) {
+            return Err(format!("not yet: what its confiscation left unpaid: {why}"));
+        }
+        let accepted = s
+            .dormancy_accept
+            .as_ref()
+            .is_some_and(|a| a.outstanding(height));
+        Ok(r.items
+            .iter()
+            .filter(|i| i.duty && !(accepted && matches!(i.kind, ItemKind::Migration(_))))
+            .fold(0, |s: u64, i| s.saturating_add(i.msats)))
     }
 }

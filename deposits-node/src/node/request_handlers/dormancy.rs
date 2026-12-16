@@ -144,7 +144,7 @@ impl Node {
                 };
                 // The accept it took over may still wait for what the confiscation left (DEP-06
                 // §Residue).
-                if self.residue_held(&ledger_id) > 0 {
+                if self.residue_held(&ledger_id) != Ok(0) {
                     return err("the residue of its confiscation is not credited yet");
                 }
                 let hash = sha256::Hash::hash(&bytes).to_byte_array();

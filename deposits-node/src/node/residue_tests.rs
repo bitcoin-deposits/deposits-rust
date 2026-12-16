@@ -5,6 +5,8 @@
 use super::*;
 use crate::node::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
 use deposits_core::fraud::{FraudEvidence, FraudProof};
+use deposits_core::TlvEncode;
+use std::sync::atomic::Ordering;
 
 /// To the deposit already open, and to one that is not.
 const DUST: [(u8, u64); 2] = [(99, 300), (96, 301)];
@@ -122,7 +124,11 @@ async fn the_winner_credits_the_residue_under_its_new_quorum() {
     assert!(reserves >= OWED + 601_000 + REPEAT_CREDIT_SLACK_MSAT);
     assert_eq!(w.credits().0, [0u64; 0], "nothing yet");
     assert!(w.pending());
-    assert_eq!(w.w.node.residue_held(&w.id), 601_000, "promised to nobody");
+    assert_eq!(
+        w.w.node.residue_held(&w.id),
+        Ok(601_000),
+        "promised to nobody"
+    );
     assert!(
         w.w.node.older_than_custody(&w.id, 1990) && !w.w.node.older_than_custody(&w.id, 1991),
         "an offer's payment older than the custody is the residue's"
@@ -130,7 +136,7 @@ async fn the_winner_credits_the_residue_under_its_new_quorum() {
 
     w.drive(6).await;
     assert_eq!(w.credits(), (vec![300_000, 301_000], true));
-    assert_eq!(w.w.node.residue_held(&w.id), 0);
+    assert_eq!(w.w.node.residue_held(&w.id), Ok(0));
     assert!(!w.w.node.older_than_custody(&w.id, 1990));
     w.w.node.drive_acquired(&w.id).await.unwrap();
     assert_eq!(w.credits().0.len(), 2, "once");
@@ -236,4 +242,139 @@ async fn members_hold_the_new_reserves_to_the_residue_on_record() {
     let e = cosign_refusal(&w, &with(OWED + 600_999)).await.unwrap();
     assert!(e.contains("residue included"), "{e}");
     assert_eq!(cosign_refusal(&w, &with(OWED + 601_000)).await, None);
+}
+
+/// A chain that is not read says nothing about what is owed: the room is unknown, not free, no
+/// pass ends with the residue done, and it is credited once the chain answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_not_read_is_not_yet_never_nothing_owed() {
+    let w = world(|_| Vec::new()).await;
+    w.settle(6).await.unwrap();
+    let conf = confiscating_acquire_of(&w);
+    for (unread, blind) in [(Some(conf), false), (None, true)] {
+        w.net.chain.unread.lock().unwrap().extend(unread);
+        w.net.chain.blind.store(blind, Ordering::Relaxed);
+        assert!(w.w.node.residue_held(&w.id).is_err());
+        let deposit = [7; 16];
+        let no =
+            w.w.node
+                .check_promise_room(&w.id, "offer", deposit, 1000, true, None);
+        assert!(no.is_some_and(|e| e.contains("not yet")));
+        let _ = w.w.node.drive_acquired(&w.id).await;
+        assert_eq!(w.credits().0, [0u64; 0]);
+        assert!(w.pending());
+        w.net.chain.unread.lock().unwrap().clear();
+        w.net.chain.blind.store(false, Ordering::Relaxed);
+    }
+    w.drive(6).await;
+    assert_eq!(w.credits(), (vec![300_000, 301_000], true));
+}
+
+fn confiscating_acquire_of(w: &World) -> Txid {
+    let h = w.w.ledger(&w.id).history;
+    crate::node::residue::confiscating_acquire(&h)
+        .unwrap()
+        .1
+        .unwrap()
+}
+
+/// The migration an accept waits for, its output confirmed, unknown or not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_whose_output_is_not_read_is_undecided() {
+    let w = world(|_| Vec::new()).await;
+    let l = w.w.ledger(&w.id);
+    let entry = deposits_core::messages::ManifestEntry {
+        deposit_id: [5; 16],
+        amount: 1_000_000,
+        fees: Default::default(),
+        descriptor: "pk(x)".into(),
+    };
+    let made = w.net.chain.fund(w.w.script(), 1000);
+    let mut accept = w.chain.updates.last().unwrap().clone();
+    accept.operator_id = w.w.pk();
+    let source = kp(40);
+    let mut src = Chain::open(&source, "bcrt1qsource", 0, 0);
+    let notice = LedgerOperation::DormancyNotice {
+        rotation_height: 100,
+        migration_receiver: Some(w.w.pk()),
+        manifest_hash: Some([6; 32]),
+        migration_manifest: vec![entry.clone()],
+        dormancy_accept: Some(accept.tlv_encode()),
+        premium: None,
+        receiver_quorum_begin: None,
+    };
+    src.push(&source, notice, 50, &[]);
+    let nu = src.updates.last().unwrap().clone();
+    let spec = VaultSpec {
+        members: vec![kp(41).public_key().to_string()],
+        quorum_expiry: 9000,
+        ledger_hash: hex::encode([1; 32]),
+        protocol_version: deposits_core::ruleset::CURRENT.into(),
+    };
+    let mut qb = begin("bcrt1qnew".into(), made, &spec, Vec::new(), 0, 0);
+    if let LedgerOperation::QuorumBegin {
+        consumed_notice,
+        migration_manifest,
+        migration_receiver,
+        migration_vout,
+        ..
+    } = &mut qb
+    {
+        *consumed_notice = Some(bitcoin::hashes::sha256::Hash::hash(&nu.message).to_byte_array());
+        *migration_manifest = vec![entry];
+        *migration_receiver = Some(w.w.pk());
+        *migration_vout = Some(0);
+    }
+    src.push(&source, qb, 60, &[]);
+    let pair = (nu.tlv_encode(), src.updates.last().unwrap().tlv_encode());
+
+    let mut state = l.state.clone();
+    state.dormancy_accept = Some(deposits_core::types::AcceptState {
+        manifest_hash: [6; 32],
+        expires: 100_000,
+        total: 2_000_000,
+        spk: Vec::new(),
+        premium_deposit: None,
+        source: None,
+        resolved: false,
+        outpoint: None,
+    });
+    let (acquire, conf) = crate::node::residue::confiscating_acquire(&l.history).unwrap();
+    let conf = w.net.chain.get_tx(&conf.unwrap()).unwrap().unwrap();
+    let owed = |conf: &bitcoin::Transaction| {
+        let none: &[Vec<u8>] = &[];
+        let r = w.w.node.residue_of(
+            &state,
+            &l.history,
+            &acquire,
+            conf,
+            Some(pair.clone()),
+            none,
+            none,
+            u64::MAX,
+        );
+        (
+            r.items
+                .iter()
+                .map(|i| (i.msats, i.duty))
+                .collect::<Vec<_>>(),
+            r.undecided.len(),
+        )
+    };
+    assert_eq!(owed(&conf), (vec![(1_000_000, false)], 0), "confirmed");
+    w.net.chain.unread.lock().unwrap().insert(made.txid);
+    assert_eq!(owed(&conf), (vec![], 1), "not read: not yet");
+    let mut swept = conf.clone();
+    swept.input.push(bitcoin::TxIn {
+        previous_output: made,
+        ..Default::default()
+    });
+    assert_eq!(
+        owed(&swept),
+        (vec![(1_000_000, true)], 0),
+        "swept: no need to"
+    );
+    w.net.chain.unread.lock().unwrap().clear();
+    w.net.chain.forget(made.txid);
+    assert_eq!(owed(&conf), (vec![], 0), "never made: nothing");
 }

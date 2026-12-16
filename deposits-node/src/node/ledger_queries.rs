@@ -2644,7 +2644,7 @@ impl Node {
         let credited_amount = sats.min(offer.max_amount_sats);
         // What the room holds; 1 msat of the slack when it holds nothing (promise_policy).
         let full_msat = credited_amount * 1000;
-        let credit_msat = match self.offer_credit_room(offer) {
+        let credit_msat = match self.offer_credit_room(offer).map_err(Error::Protocol)? {
             Some(room) if full_msat > room => room.max(1),
             _ => full_msat,
         };
