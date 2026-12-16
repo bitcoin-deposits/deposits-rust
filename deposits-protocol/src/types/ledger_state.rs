@@ -2594,7 +2594,14 @@ impl LedgerState {
         authorizer: &impl crate::types::Authorizer,
         current_height: u32,
     ) -> crate::DepositsResult<(Self, Vec<ConformanceViolation>)> {
-        let next = self.apply(operation)?;
+        // The state machine reads the height too (an accept's reservation, an exit's expiry). Left
+        // at the caller's context it was 0 in the verifier of a NonConformingUpdate, which then
+        // convicted a credit made after an accept had lapsed (reserve_rules.json `over`).
+        let ctx = ApplyCtx {
+            height: current_height,
+            ..apply_ctx()
+        };
+        let next = with_apply_ctx(ctx, || self.apply(operation))?;
         let violations = next.check_conformance(operation, Some(self), authorizer, current_height);
         Ok((next, violations))
     }
@@ -3059,6 +3066,8 @@ impl LedgerState {
         // cap on credits; it is a floor on the vault's split, checked at QuorumBegin. A
         // MigrationCredit is not judged here: it draws on its accept's reservation and is
         // backed by the migration output it records (DEP-20 §8.3), and the receiver owes it.
+        // Nor is a TransferComplete (ruled 2026-12-16): it raises nothing, and judged here it
+        // only kept a ledger already over from paying the recipient of a lock it had cosigned.
         if matches!(operation, LedgerOperation::QuorumBegin { .. }) {
             let obligations = self.total_deposit_balance();
             if self.reserves_amount < obligations {
@@ -3069,9 +3078,7 @@ impl LedgerState {
             }
         }
         match operation {
-            LedgerOperation::InvoiceCredit { .. }
-            | LedgerOperation::OnchainCredit { .. }
-            | LedgerOperation::TransferComplete { .. } => {
+            LedgerOperation::InvoiceCredit { .. } | LedgerOperation::OnchainCredit { .. } => {
                 let obligations = self.total_deposit_balance();
                 if self.reserves_amount < obligations {
                     violations.push(ConformanceViolation::InsufficientReserves {

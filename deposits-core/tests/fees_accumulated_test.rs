@@ -352,12 +352,12 @@ fn old_ledger_json_defaults_accumulator_to_zero() {
     assert_eq!(restored.fees_accumulated, 0);
 }
 
-/// OPEN (2026-12-16), as cl-deposits (inspect/reserve-test.lisp): a `TransferComplete` on a
-/// ledger already over its reserves is an `InsufficientReserves` violation, though it raises
-/// nothing: it moves a locked amount from one deposit to another. The recipient has shown its
-/// preimage, no cosigner signs the completion, and the lock times out back to the payer.
+/// DEP-05 §Obligation Limits (ruled 2026-12-16), as cl-deposits (inspect/reserve-test.lisp): a
+/// `TransferComplete` conforms on a ledger already over its reserves. It raises nothing: it moves
+/// a locked amount from one deposit to another. It was an `InsufficientReserves` violation: the
+/// recipient had shown its preimage, no cosigner signed, and the lock timed out back to the payer.
 #[test]
-fn a_ledger_over_its_reserves_completes_no_transfer() {
+fn a_ledger_over_its_reserves_completes_a_transfer() {
     use deposits_protocol::types::ConformanceViolation;
     use deposits_protocol::AllowAll;
     let mut ledger = make_ledger();
@@ -400,12 +400,11 @@ fn a_ledger_over_its_reserves_completes_no_transfer() {
         v.iter()
             .any(|v| matches!(v, ConformanceViolation::InsufficientReserves { .. }))
     };
-    for (reserves, refused) in [(1_000_000, false), (999_999, true)] {
+    for reserves in [1_000_000, 999_999, 0] {
         before.reserves_amount = reserves;
         after.reserves_amount = reserves;
-        assert_eq!(
-            short(after.check_conformance(&complete, Some(&before), &AllowAll, 100)),
-            refused,
+        assert!(
+            !short(after.check_conformance(&complete, Some(&before), &AllowAll, 100)),
             "reserves {reserves} against {} owed",
             owed(&after)
         );

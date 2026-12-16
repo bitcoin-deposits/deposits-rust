@@ -4,10 +4,14 @@
 
 use super::acquisition_rules::VaultSpec;
 use super::acquisition_tests::{add, begin};
-use super::batch_rules_tests::{conforms, credit, deposit_of, run, vector_chain, H, VICTIM};
+use super::batch_rules_tests::{
+    conforms, credit, deposit_of, open, run, vector_chain, H, VICTIM,
+};
 use super::promise_policy::refuse_promise;
 use super::test_net::{Chain, TestNet};
-use super::verified_inbound_tests::{kp, OP};
+use super::verified_inbound_tests::{kp, state_of, OP};
+use super::acquisition_tests::swept_migration_tests::migrated;
+use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::Keypair;
 use deposits_core::messages::{LedgerOperation as Op, QuorumMemberRef};
 use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
@@ -127,6 +131,104 @@ fn cases() -> Vec<(&'static str, &'static str, Vec<Op>, bool)> {
     ]
 }
 
+/// `funded` taken over its reserves by updates that all conform: an accept of a migration of 3000
+/// sats, whose reservation lapses; credits that then fill the reserves; and the MigrationCredit it
+/// still owes (DEP-20 §8.3), made while the accept stood. Then a transfer of 1000 sats is locked.
+/// 23000000 msat are owed against 20000000.
+fn over(funded: &Chain, quorum: &[&Keypair]) -> (Chain, [u8; 32]) {
+    let mut c = funded.clone();
+    let op = kp(OP);
+    let (descriptor, deposit_id) = deposit_of(VICTIM + 2);
+    let entry = deposits_core::messages::ManifestEntry {
+        deposit_id,
+        amount: 3_000_000,
+        fees: Default::default(),
+        descriptor,
+    };
+    let manifest_hash = sha256::Hash::hash(&deposits_core::messages::encode_manifest(
+        std::slice::from_ref(&entry),
+    ))
+    .to_byte_array();
+    let mut push = |o: Op, h: u32| {
+        let o = state_of(&c.updates).fill_balance_commitments_at(o, h);
+        c.push(&op, o, h, quorum);
+        c.updates.last().unwrap().clone()
+    };
+    push(open(VICTIM + 1), H);
+    let accept = push(
+        Op::DormancyAccept {
+            premium_deposit: None,
+            exit_address: [vec![0x51, 0x20], vec![1; 32]].concat(),
+            expires_at_height: H + 20,
+            manifest_hash,
+            offer_event_id: [0; 32],
+            accepted_total: entry.amount,
+            source_ledger_id: Some(Chain::open(&kp(40), "bcrt1qsource", 0, 0).id),
+        },
+        H,
+    );
+    let made = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([0x3d; 32]), 1);
+    let src = migrated(&accept, op.public_key(), manifest_hash, &entry, made, H);
+    // the reservation stands until 6 blocks past expires_at_height
+    push(credit(VICTIM, ROOM, "fills the reserves"), H + 27);
+    let n = src.updates.len();
+    push(
+        Op::MigrationCredit {
+            source_notice_update: src.updates[n - 2].tlv_encode(),
+            source_qb_update: src.updates[n - 1].tlv_encode(),
+            confiscation_tx: None,
+        },
+        H + 27,
+    );
+    let preimage = [0x5e; 32];
+    let lock = Op::TransferLock {
+        transfer_nonce: [0x11; 32],
+        source_deposit_id: deposit_of(VICTIM).1,
+        destination_deposit_id: deposit_of(VICTIM + 1).1,
+        amount: 1_000_000,
+        fee: 0,
+        completion_script: format!("sha256({})", hex::encode(sha256::Hash::hash(&preimage))),
+        timeout_height: H + 100,
+        transfer_id: [0x22; 32],
+        nonce: 1,
+        expiry: H + 144,
+        witness: deposits_core::types::DescriptorWitness { stack: Vec::new() },
+        commitment: None,
+    };
+    let lock = deposits_core::signing::sign_op(lock, &kp(VICTIM).secret_key()).unwrap();
+    push(lock, H + 27);
+    (c, preimage)
+}
+
+/// On `over`: the lock completes, and nothing that raises what is owed is let in.
+fn over_cases(preimage: [u8; 32]) -> Vec<(&'static str, Op, bool)> {
+    let complete = Op::TransferComplete {
+        transfer_id: [0x22; 32],
+        script_witness: deposits_core::types::DescriptorWitness {
+            stack: vec![preimage.to_vec()],
+        },
+        commitment: None,
+        dest_commitment: None,
+    };
+    vec![
+        (
+            "a ledger over its reserves completes a transfer",
+            complete,
+            true,
+        ),
+        (
+            "but takes no on-chain credit of a msat",
+            onchain(VICTIM, 1, 1),
+            false,
+        ),
+        (
+            "nor an invoice credit of a msat",
+            credit(VICTIM, 1, "one"),
+            false,
+        ),
+    ]
+}
+
 /// What an operator may promise (an invoice, an offer): `(reserves, owed, promised, more, refused)`.
 const PROMISES: [(u64, u64, u64, u64, bool); 7] = [
     (20_000_000, 5_000_000, 0, 15_000_000, false),
@@ -149,7 +251,7 @@ fn reserve_rules_vector() {
         SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
     };
     let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() >= 10);
+    assert_eq!(cases.len(), 13);
     for case in cases {
         let base: Vec<_> = v["chains"][case["after"].as_str().unwrap()]
             .as_array()
@@ -233,6 +335,23 @@ async fn write_reserve_rules_vector() {
             "updates": hexes(&c.updates[funded.updates.len()..]), "conforms": ok,
         }));
     }
+    let (over, preimage) = over(&funded, &quorum);
+    for n in funded.updates.len()..over.updates.len() {
+        let mut c = over.clone();
+        c.updates.truncate(n + 1);
+        conforms(&c).unwrap();
+    }
+    assert_eq!(state_of(&over.updates).total_deposit_balance(), 23_000_000);
+    for (name, op, ok) in over_cases(preimage) {
+        let mut c = over.clone();
+        let op = state_of(&c.updates).fill_balance_commitments_at(op, H + 27);
+        c.push(&kp(OP), op, H + 27, &quorum);
+        assert_eq!(conforms(&c).is_ok(), ok, "{name}: {:?}", conforms(&c));
+        out.push(serde_json::json!({
+            "name": name, "after": "over",
+            "updates": hexes(&c.updates[over.updates.len()..]), "conforms": ok,
+        }));
+    }
     let promises: Vec<_> = PROMISES
         .iter()
         .map(|(reserves, owed, promised, more, refused)| {
@@ -243,8 +362,8 @@ async fn write_reserve_rules_vector() {
         })
         .collect();
     let v = serde_json::json!({
-        "description": "DEP-05 Obligation Limits: obligations (the sum of every deposit's balance) never exceed reserves. `chains.funded` is a ledger under yield-evidence-v9 whose quorum is seated over 20000000 msat of reserves, with one deposit holding 5000000 msat. Each case appends `updates` (hex SignedLedgerUpdate TLV) to the chain `after` names: all but the last conform, and `conforms` says whether the last does. One that does not is refused by a cosigner and, once committed, is a NonConformingUpdate. `promises` (DEP-10 Obligation Limits): an operator asked for an invoice or an offer of `more` msat, on a ledger with `reserves`, `owed` to its deposits and `promised` in invoices and offers still open, refuses iff owed + promised + more > reserves.",
-        "chains": { "funded": hexes(&funded.updates) },
+        "description": "DEP-05 Obligation Limits: obligations (the sum of every deposit's balance) never exceed reserves. `chains.funded` is a ledger under yield-evidence-v9 whose quorum is seated over 20000000 msat of reserves, with one deposit holding 5000000 msat. `chains.over` continues it until 23000000 msat are owed against those reserves, every update conforming (a MigrationCredit made after its accept's reservation lapsed and credits took the room), with a transfer locked. Each case appends `updates` (hex SignedLedgerUpdate TLV) to the chain `after` names: all but the last conform, and `conforms` says whether the last does. One that does not is refused by a cosigner and, once committed, is a NonConformingUpdate. `promises` (DEP-10 Obligation Limits): an operator asked for an invoice or an offer of `more` msat, on a ledger with `reserves`, `owed` to its deposits and `promised` in invoices and offers still open, refuses iff owed + promised + more > reserves.",
+        "chains": { "funded": hexes(&funded.updates), "over": hexes(&over.updates) },
         "cases": out,
         "promises": promises,
     });

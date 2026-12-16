@@ -13,7 +13,7 @@ use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
 #[path = "residue_tests.rs"]
 mod residue_tests;
 #[path = "swept_migration_tests.rs"]
-mod swept_migration_tests;
+pub(super) mod swept_migration_tests;
 
 const RES: u64 = 20_000_000_000;
 const COL: u64 = 30_000_000_000;
