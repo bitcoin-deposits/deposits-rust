@@ -3109,6 +3109,10 @@ impl Node {
         conf_txid: bitcoin::Txid,
     ) -> Result<usize, Error> {
         use deposits_core::TlvEncode;
+        // One pass at a time: what is credited already is read from the fork's history below,
+        // and two passes each found a payment uncredited (`credit_lock`).
+        let lock = self.credit_lock(fork_key);
+        let _one = lock.lock().await;
         let conf = self
             .wallet
             .get_transaction(conf_txid)?

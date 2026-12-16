@@ -2579,6 +2579,27 @@ impl Node {
         ))
     }
 
+    /// The lock under which a credit on `ledger` is decided and committed as one step.
+    ///
+    /// 2026-12-16: one on-chain payment was credited twice when a named completion overlapped
+    /// the watch (or `bump`, or the periodic task). Each read "is this output credited?" and
+    /// the room it may take from the ledger's history, then committed through the actor, and
+    /// nothing looked again in between: both found it uncredited, both appended a credit, and
+    /// the members cosigned both. Whoever credits takes this lock first and reads the history
+    /// under it, so the second caller reads the first one's credit. A repeated outpoint is not
+    /// made invalid: recorded ledgers hold credits that name one outpoint many times.
+    pub(crate) fn credit_lock(&self, ledger: &str) -> Arc<tokio::sync::Mutex<()>> {
+        type Locks = Mutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>;
+        static LOCKS: std::sync::OnceLock<Locks> = std::sync::OnceLock::new();
+        LOCKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .entry((self.data_dir.clone(), ledger.to_string()))
+            .or_default()
+            .clone()
+    }
+
     /// DEP-10 §Completion: credit one output that pays `offer`'s address, `sats` confirmed at
     /// `confirmed_at` (the caller read all three from the chain), once. What tells a payment
     /// already credited is the ledger (an `OnchainCredit` naming its txid and vout), never the
@@ -2603,6 +2624,9 @@ impl Node {
         // Internal byte order, as every txid on a ledger: recorded as the caller wrote it (the
         // display order), the credit did not answer evidence that names the payment (DEP-06).
         let txid_bytes: [u8; 32] = bitcoin::hashes::Hash::to_byte_array(funding.txid);
+        // From here to the commit, one caller at a time: see `credit_lock`.
+        let lock = self.credit_lock(&reserves_id);
+        let _one = lock.lock().await;
         let credited = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers.get(&reserves_id).is_some_and(|l| {

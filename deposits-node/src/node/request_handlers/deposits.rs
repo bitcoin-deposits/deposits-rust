@@ -1056,6 +1056,9 @@ impl Node {
                 )
             }
         };
+        // The room is read and the credit committed as one step (`credit_lock`).
+        let lock = self.credit_lock(&request.ledger_id);
+        let _one = lock.lock().await;
         if let Some(err) = self.check_direct_credit_room(&request.ledger_id, amount_msats) {
             return (false, None, Some(err));
         }
