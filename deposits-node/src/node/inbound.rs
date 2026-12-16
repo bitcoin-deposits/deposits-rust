@@ -2468,7 +2468,9 @@ impl Node {
         deposits_core::fraud::verify_winner_collateral_deviation(
             &broadcast.proof,
             &claim_tx,
-            deposits_core::tapscript_reserves::claim_claimant(&claim_tx.input[0].witness),
+            deposits_core::tapscript_reserves::claim_claimant_commitment(
+                &claim_tx.input[0].witness,
+            ),
             lottery_amount_sats,
             oracle,
         )

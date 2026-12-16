@@ -3305,10 +3305,19 @@ pub fn make_dispute_dereliction_proof(
 ///
 /// Returns `Ok(())` if the claim TX deviates (= fraud is proven), or
 /// `Err(...)` describing why no deviation was demonstrated.
+///
+/// `claim` is whose claim the transaction is and the commitment its leaf holds for that key
+/// (`deposits_core::tapscript_reserves::claim_claimant_commitment` of input 0's witness). The arm
+/// is the declaration this claim answers to only if it is the arm the claim's lottery was built
+/// from, which the commitment shows (DEP-03 §Claim transaction): an honest winner's older arm, of
+/// another round or another ledger's dispute, declares another pledge and proves nothing beside
+/// this claim. A sole participant's leaf holds no commitment, so this evidence cannot tie its
+/// claim to an arm and convicts no one. The claim is read from the verifier's own chain, in the
+/// block the proof names; a chain that did not answer is no verdict ([`is_no_verdict`]).
 pub fn verify_winner_collateral_deviation(
     proof: &FraudProof,
     claim_tx: &bitcoin::Transaction,
-    claimant: Option<bitcoin::secp256k1::XOnlyPublicKey>,
+    claim: Option<(bitcoin::secp256k1::XOnlyPublicKey, Option<[u8; 20]>)>,
     lottery_amount_sats: u64,
     block_oracle: &dyn BlockOracle,
 ) -> Result<(), String> {
@@ -3324,15 +3333,7 @@ pub fn verify_winner_collateral_deviation(
         return Err("verify_winner_collateral_deviation: wrong evidence type".into());
     };
 
-    // (1) anchor block confirmed in verifier's chain.
-    block_oracle.confirms(claim_block_hash).ok_or_else(|| {
-        format!(
-            "claim_block_hash {} not in verifier's confirmed chain",
-            hex::encode(&claim_block_hash[..8])
-        )
-    })?;
-
-    // (2) claim_tx's txid matches the claimed value (binds the proof to
+    // (1) claim_tx's txid matches the claimed value (binds the proof to
     //     the on-chain TX).
     let actual_txid = claim_tx.compute_txid().to_string();
     if actual_txid != *claim_txid {
@@ -3340,6 +3341,23 @@ pub fn verify_winner_collateral_deviation(
             "claim TX txid mismatch: proof claims {}, supplied tx is {}",
             claim_txid, actual_txid
         ));
+    }
+
+    // (2) the claim is in the named block of the verifier's own chain: a claim the winner
+    //     signed and never confirmed, or replaced, deviated from nothing.
+    let txid_bytes: [u8; 32] = *claim_tx.compute_txid().as_ref();
+    match block_oracle.output_in_block(&txid_bytes, 0, claim_block_hash) {
+        ChainOutput::Paid { .. } => {}
+        ChainOutput::Absent => return Err("the claim is not in the block the proof names".into()),
+        ChainOutput::NoBlock(_) => {
+            return Err(format!(
+                "claim_block_hash {} not in verifier's confirmed chain",
+                hex::encode(&claim_block_hash[..8])
+            ))
+        }
+        ChainOutput::Unread(e) => {
+            return Err(format!("{NO_VERDICT}the claim's block was not read ({e})"))
+        }
     }
 
     // (3) decode the winner's signed armed update and extract their
@@ -3356,17 +3374,35 @@ pub fn verify_winner_collateral_deviation(
     armed
         .verify_operator_signature()
         .map_err(|e| format!("winner_armed_update: {}", e))?;
-    if claimant != Some(armed.operator_id.x_only_public_key().0) {
-        return Err("the claim is not the accused's".into());
-    }
+    let claim_commitment = match claim {
+        Some((key, c)) if key == armed.operator_id.x_only_public_key().0 => c,
+        _ => return Err("the claim is not the accused's".into()),
+    };
     let armed_op = LedgerOperation::tlv_decode(&armed.message)
         .map_err(|e| format!("winner_armed_update operation decode: {}", e))?;
     let (target_reserves, declared) = match armed_op {
         LedgerOperation::DisputeArmed {
             target_reserves,
             replacement_collateral,
+            commitment_hash,
             ..
-        } => (target_reserves, replacement_collateral),
+        } => {
+            // The arm this claim's lottery was built from, and no other of the accused's.
+            match claim_commitment {
+                Some(c) if c == commitment_hash => {}
+                Some(_) => {
+                    return Err("the arm is not the one the claim's lottery was built from".into())
+                }
+                None => {
+                    return Err(
+                        "a sole participant's claim holds no commitment: this evidence ties it \
+                         to no arm"
+                            .into(),
+                    )
+                }
+            }
+            (target_reserves, replacement_collateral)
+        }
         _ => {
             return Err("winner_armed_update operation is not DisputeArmed".into());
         }

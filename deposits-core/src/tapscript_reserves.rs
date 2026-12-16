@@ -1391,6 +1391,17 @@ pub fn lottery_subset_indices(k: usize) -> Vec<Vec<usize>> {
 /// spent through no claim leaf: a recovery leaf pays whom the voters choose, and any other script
 /// is no lottery's. Shared with cl-deposits' `claim-claimant`; vector `acquire_author.json`.
 pub fn claim_claimant(witness: &bitcoin::Witness) -> Option<XOnlyPublicKey> {
+    claim_claimant_commitment(witness).map(|(key, _)| key)
+}
+
+/// [`claim_claimant`], with the commitment the claim's leaf holds for that key: the
+/// `commitment_hash` of the arm the lottery was built from (DEP-03 §Claim transaction, "the
+/// declaration is the claimant's arm for the round whose lottery output input 0 spends"), which
+/// is what ties a claim to one arm and no other. `None` beside a sole participant's leaf, which
+/// holds a key and no commitment.
+pub fn claim_claimant_commitment(
+    witness: &bitcoin::Witness,
+) -> Option<(XOnlyPublicKey, Option<[u8; 20]>)> {
     let mut items: Vec<&[u8]> = witness.iter().collect();
     // BIP-341: a last element starting 0x50 is the annex
     if items.len() >= 2 && items.last().is_some_and(|l| l.first() == Some(&0x50)) {
@@ -1403,10 +1414,11 @@ pub fn claim_claimant(witness: &bitcoin::Witness) -> Option<XOnlyPublicKey> {
         if key.len() == 32 && *last == OP_CHECKSIG.to_u8() {
             return (!stack.is_empty())
                 .then(|| XOnlyPublicKey::from_slice(key).ok())
-                .flatten();
+                .flatten()
+                .map(|key| (key, None));
         }
     }
-    let keys = claim_body_keys(after_attestation(leaf)?)?;
+    let keys = claim_body_members(after_attestation(leaf)?)?;
     // <sig> <preimage_{m-1}> .. <preimage_0>, then any attestations
     let preimages: Vec<Vec<u8>> = stack
         .get(1..=keys.len())?
@@ -1414,7 +1426,8 @@ pub fn claim_claimant(witness: &bitcoin::Witness) -> Option<XOnlyPublicKey> {
         .map(|p| p.to_vec())
         .collect();
     let winner = LotteryOutput::calculate_winner(&preimages).ok()?;
-    keys.get(winner).copied()
+    keys.get(winner)
+        .map(|(key, commitment)| (*key, Some(*commitment)))
 }
 
 /// `leaf` past a subset leaf's CSV and voters' attestation; `leaf` itself without one.
@@ -1442,8 +1455,9 @@ fn after_attestation(leaf: &[u8]) -> Option<&[u8]> {
         .map(|n| &rest[n + 2..])
 }
 
-/// The members' keys of `body`, in order, when it is byte for byte a [`build_claim_body`].
-fn claim_body_keys(body: &[u8]) -> Option<Vec<XOnlyPublicKey>> {
+/// The members' keys and commitments of `body`, in order, when it is byte for byte a
+/// [`build_claim_body`].
+fn claim_body_members(body: &[u8]) -> Option<Vec<(XOnlyPublicKey, [u8; 20])>> {
     (1..=MAX_LOTTERY_PARTICIPANTS).find_map(|m| {
         let members = (0..m)
             .map(|i| {
@@ -1456,11 +1470,19 @@ fn claim_body_keys(body: &[u8]) -> Option<Vec<XOnlyPublicKey>> {
                     body.len().checked_sub(2 + m + 40 * (m - i))? + 6
                 };
                 let pubkey = XOnlyPublicKey::from_slice(body.get(at..at + 32)?).ok()?;
-                Some(LotteryParticipant::new(pubkey, commitment_hash, String::new()))
+                Some(LotteryParticipant::new(
+                    pubkey,
+                    commitment_hash,
+                    String::new(),
+                ))
             })
             .collect::<Option<Vec<_>>>()?;
-        (build_claim_body(&members).as_bytes() == body)
-            .then(|| members.iter().map(|p| p.pubkey).collect())
+        (build_claim_body(&members).as_bytes() == body).then(|| {
+            members
+                .iter()
+                .map(|p| (p.pubkey, p.commitment_hash))
+                .collect()
+        })
     })
 }
 
