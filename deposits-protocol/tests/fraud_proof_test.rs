@@ -7,6 +7,95 @@
 use deposits_protocol::fraud::*;
 use deposits_protocol::types::AllowAll;
 
+/// The address the offers of these tests name.
+const OFFER_ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
+/// The start of `ledger`: its operator opens it and seats `members` (DEP-06 §The cosigner reads
+/// them from there).
+fn seated(
+    operator: bitcoin::secp256k1::PublicKey,
+    ledger: [u8; 32],
+    members: &[bitcoin::secp256k1::PublicKey],
+) -> Vec<deposits_protocol::types::SignedLedgerUpdate> {
+    use deposits_protocol::messages::LedgerOperation;
+    use deposits_protocol::tlv::TlvEncode;
+    let open = LedgerOperation::LedgerOpen {
+        operator_id: operator,
+        reserves_id: "r".into(),
+        genesis_block: 0,
+        reserves_amount: 0,
+        collateral_amount: 0,
+        protocol_version: None,
+    };
+    let begin = LedgerOperation::QuorumBegin {
+        exit_cutoff_height: None,
+        exit_outputs: Vec::new(),
+        splice_in_outpoint: None,
+        splice_in_amount: None,
+        reference_feerate: None,
+        dormancy_outputs: Vec::new(),
+        migration_manifest: Vec::new(),
+        migration_receiver: None,
+        migration_vout: None,
+        consumed_notice: None,
+        rotation_rungs: vec![],
+        max_op_expiry_blocks: None,
+        reserves_id: "r".into(),
+        spending_txid: [0; 32],
+        new_outpoint_txid: [0x11; 32],
+        new_outpoint_vout: 0,
+        amount: 0,
+        quorum_expiry: 5000,
+        ledger_hash: [0; 32],
+        quorum_members: members
+            .iter()
+            .map(|pk| deposits_protocol::messages::QuorumMemberRef {
+                pubkey: *pk,
+                member_ledger_id: String::new(),
+            })
+            .collect(),
+        collateral_amount: 0,
+        protocol_version: None,
+    };
+    [open, begin]
+        .iter()
+        .zip(0..)
+        .map(|(op, seq)| deposits_protocol::types::SignedLedgerUpdate {
+            message: op.tlv_encode(),
+            message_type: op.message_type(),
+            operator_id: operator,
+            ledger_id: ledger,
+            sequence_number: seq,
+            previous_hash: [0; 32],
+            content_hash: [0; 32],
+            block_height: 0,
+            block_hash: [0; 32],
+            operator_signature: [0; 64],
+            cosignatures: vec![],
+        })
+        .collect()
+}
+
+/// A chain of these blocks, each holding any output asked for: 100,000 sats to the offer's address.
+struct PaidOracle(std::collections::HashMap<[u8; 32], u32>);
+impl BlockOracle for PaidOracle {
+    fn confirms(&self, h: &[u8; 32]) -> Option<u32> {
+        self.0.get(h).copied()
+    }
+    fn output_in_block(&self, _: &[u8; 32], _: u32, block: &[u8; 32]) -> ChainOutput {
+        use std::str::FromStr;
+        let a = bitcoin::Address::from_str(OFFER_ADDRESS).unwrap().assume_checked();
+        match self.confirms(block) {
+            None => ChainOutput::NoBlock(1_000_000),
+            Some(height) => ChainOutput::Paid {
+                height,
+                script: a.script_pubkey().to_bytes(),
+                sats: 100_000,
+            },
+        }
+    }
+}
+
 fn make_accused() -> String {
     "02".to_string() + &"ab".repeat(32)
 }
@@ -997,13 +1086,15 @@ mod dispatch {
         };
         let proof_hash = proof_template.proof_hash();
 
-        let accused_history = vec![update_with(
+        let mut accused_history =
+            super::seated(pk_from_seed(0xAB), accused_ledger, &[cosigner_pk]);
+        accused_history.push(update_with(
             50,
             accused_ledger,
             dummy_transfer_lock(proof_hash),
             &[],
             0,
-        )];
+        ));
 
         let broadcast = FraudBroadcast {
             embedding: Some(ProofEmbedding {
@@ -1057,7 +1148,7 @@ mod dispatch {
         };
         let id = broadcast.embedding.as_ref().unwrap().ledger_id.clone();
         let v = histories.get_mut(&id).unwrap();
-        v.insert(0, update_with(30, [0xAA; 32], credit_op, &[], 0));
+        v.insert(2, update_with(30, [0xAA; 32], credit_op, &[], 0));
         let err = verify_fraud_broadcast(
             &broadcast,
             &provider_from(histories),
@@ -1083,8 +1174,8 @@ mod dispatch {
         let proof_block = [0xEE; 32];
         let txid = [0xCC; 32];
         let offer_id = [0x33; 32];
-        let funding_address = "bcrt1qtest";
-        let deadline_block = 600u32;
+        let funding_address = super::OFFER_ADDRESS;
+        let deadline_block = 1600u32;
 
         let mut blocks = HashMap::new();
         blocks.insert(funding_block, 1000);
@@ -1136,7 +1227,9 @@ mod dispatch {
         proof_update.block_height = 1000 + elapsed;
 
         let mut histories = HashMap::new();
-        histories.insert(ledger_id_hex.clone(), vec![proof_update]);
+        let mut history = super::seated(accused_op, accused_ledger, &[cosigner_pk]);
+        history.push(proof_update);
+        histories.insert(ledger_id_hex.clone(), history);
 
         let broadcast = FraudBroadcast {
             embedding: Some(ProofEmbedding {
@@ -1157,7 +1250,7 @@ mod dispatch {
         verify_fraud_broadcast(
             &broadcast,
             &provider_from(histories),
-            &MockOracle(blocks),
+            &super::PaidOracle(blocks),
             &AllowAll,
         )
         .unwrap();
@@ -1169,7 +1262,7 @@ mod dispatch {
         let err = verify_fraud_broadcast(
             &broadcast,
             &provider_from(histories),
-            &MockOracle(blocks),
+            &super::PaidOracle(blocks),
             &AllowAll,
         )
         .unwrap_err();
@@ -1190,7 +1283,7 @@ mod dispatch {
         let id = broadcast.embedding.as_ref().unwrap().ledger_id.clone();
         let mut histories = histories;
         let v = histories.get_mut(&id).unwrap();
-        v[0] = {
+        v[2] = {
             let mut u = update_with(50, [0xAA; 32], dummy_transfer_lock(new_hash), &[], 0);
             u.block_hash = [0xEE; 32];
             u
@@ -1198,7 +1291,7 @@ mod dispatch {
         let err = verify_fraud_broadcast(
             &broadcast,
             &provider_from(histories),
-            &MockOracle(blocks),
+            &super::PaidOracle(blocks),
             &AllowAll,
         )
         .unwrap_err();
@@ -1536,7 +1629,7 @@ mod uncredited_lightning {
 
         FraudProof {
             proof_type: FraudProofType::UncreditedLightningPayment,
-            accused: "02".to_string() + &"ab".repeat(32),
+            accused: hex::encode(dummy_pk().serialize()),
             ledger_id,
             evidence: FraudEvidence::UncreditedLightning {
                 invoice: "lnbcrt1ptest".to_string(),
@@ -1552,12 +1645,20 @@ mod uncredited_lightning {
         }
     }
 
+    /// The accused's ledger, with the cosigner of `cosign_invoice` in its quorum, then `updates`.
+    fn history(updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+        let cosigner = cosign_invoice("", &[0; 32], &Default::default(), 0, 0xAA).0;
+        let mut h = super::seated(dummy_pk(), [0xAA; 32], &[cosigner]);
+        h.extend(updates);
+        h
+    }
+
     #[test]
     fn accepts_genuine_uncredited_payment() {
         let preimage = [0xBE; 32];
         let proof = proof_for(preimage, 50);
         // Accused's history has unrelated updates, none crediting this payment.
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         verify_uncredited_lightning(&proof, &history).unwrap();
     }
 
@@ -1568,7 +1669,7 @@ mod uncredited_lightning {
         if let FraudEvidence::UncreditedLightning { payment_hash, .. } = &mut proof.evidence {
             *payment_hash = "ff".repeat(32); // doesn't match hash(preimage)
         }
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("preimage doesn't hash to payment_hash"),
@@ -1596,10 +1697,10 @@ mod uncredited_lightning {
             wallet_authorization: None,
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(30, credit_op),
             fixture_update(50, dummy_op()),
-        ];
+        ]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(err.contains("InvoiceCredit found"), "wrong error: {}", err);
     }
@@ -1618,10 +1719,10 @@ mod uncredited_lightning {
             preimage,
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(30, fulfill_op),
             fixture_update(50, dummy_op()),
-        ];
+        ]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(err.contains("InvoiceFulfill found"), "wrong error: {}", err);
     }
@@ -1630,7 +1731,7 @@ mod uncredited_lightning {
     fn rejects_when_proof_sequence_missing() {
         let preimage = [0xBE; 32];
         let proof = proof_for(preimage, 50);
-        let history = vec![fixture_update(49, dummy_op())]; // 50 missing
+        let history = history(vec![fixture_update(49, dummy_op())]); // 50 missing
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("not in accused history"),
@@ -1659,10 +1760,10 @@ mod uncredited_lightning {
             wallet_authorization: None,
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(50, dummy_op()),
             fixture_update(60, credit_op), // after proof_sequence
-        ];
+        ]);
         verify_uncredited_lightning(&proof, &history).unwrap();
     }
 
@@ -1674,7 +1775,7 @@ mod uncredited_lightning {
             update_b64: "AA==".to_string(),
             violation: "x".to_string(),
         };
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(err.contains("wrong evidence type"), "wrong error: {}", err);
     }
@@ -1700,7 +1801,7 @@ mod uncredited_lightning {
         {
             *cosign_signature = other_sig;
         }
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("invoice cosignature failed BIP-340 verification"),
@@ -1718,7 +1819,7 @@ mod uncredited_lightning {
         if let FraudEvidence::UncreditedLightning { amount_msat, .. } = &mut proof.evidence {
             *amount_msat = 9_999_999; // tampered
         }
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("invoice cosignature failed BIP-340 verification"),
@@ -1735,20 +1836,7 @@ mod uncredited_onchain {
     use deposits_protocol::types::SignedLedgerUpdate;
     use std::collections::HashMap;
 
-    fn dummy_pk() -> bitcoin::secp256k1::PublicKey {
-        use std::str::FromStr;
-        bitcoin::secp256k1::PublicKey::from_str(
-            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-        )
-        .unwrap()
-    }
-
-    struct MockOracle(HashMap<[u8; 32], u32>);
-    impl BlockOracle for MockOracle {
-        fn confirms(&self, hash: &[u8; 32]) -> Option<u32> {
-            self.0.get(hash).copied()
-        }
-    }
+    use super::PaidOracle;
 
     fn fixture_update(
         seq: u64,
@@ -1759,7 +1847,7 @@ mod uncredited_onchain {
         SignedLedgerUpdate {
             message: op.tlv_encode(),
             message_type: op.message_type(),
-            operator_id: dummy_pk(),
+            operator_id: accused_op().0,
             ledger_id: [0xAA; 32],
             sequence_number: seq,
             previous_hash: [0u8; 32],
@@ -1833,27 +1921,37 @@ mod uncredited_onchain {
         )
     }
 
+    /// The accused's ledger, with the cosigner of `cosign_offer` in its quorum, then `updates`.
+    fn history(updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+        use std::str::FromStr;
+        let cosigner = cosign_offer("", &[0; 32], &accused_op().0, "", 0).0;
+        let cosigner = bitcoin::secp256k1::PublicKey::from_str(&cosigner).unwrap();
+        let mut h = super::seated(accused_op().0, [0xAA; 32], &[cosigner]);
+        h.extend(updates);
+        h
+    }
+
     fn fixture(
         elapsed_blocks: u32,
         required_confs: u32,
-    ) -> (FraudProof, Vec<SignedLedgerUpdate>, MockOracle, [u8; 32]) {
+    ) -> (FraudProof, Vec<SignedLedgerUpdate>, PaidOracle, [u8; 32]) {
         let funding_block_hash = [0xBB; 32];
         let proof_block_hash = [0xCC; 32];
         let txid_bytes = [0xEE; 32];
         let offer_id = [0xBB; 32];
-        let funding_address = "bcrt1qtest";
-        let deadline_block = 600u32;
+        let funding_address = super::OFFER_ADDRESS;
+        let deadline_block = 1600u32;
 
         let mut oracle = HashMap::new();
         oracle.insert(funding_block_hash, 1000u32);
         oracle.insert(proof_block_hash, 1000 + elapsed_blocks);
 
-        let history = vec![fixture_update(
+        let history = history(vec![fixture_update(
             50,
             1000 + elapsed_blocks,
             proof_block_hash,
             dummy_op(),
-        )];
+        )]);
 
         let (accused_pk, accused_hex) = accused_op();
         let ledger_id = hex::encode([0xAA; 32]);
@@ -1890,7 +1988,7 @@ mod uncredited_onchain {
             },
         };
 
-        (proof, history, MockOracle(oracle), txid_bytes)
+        (proof, history, PaidOracle(oracle), txid_bytes)
     }
 
     #[test]
@@ -1936,7 +2034,7 @@ mod uncredited_onchain {
             *confirmed_at_block_hash = [0xFF; 32];
         }
         let err =
-            verify_uncredited_onchain(&proof, &history, &MockOracle(HashMap::new())).unwrap_err();
+            verify_uncredited_onchain(&proof, &history, &PaidOracle(HashMap::new())).unwrap_err();
         assert!(
             err.contains("confirmed_at_block_hash") && err.contains("not in verifier"),
             "wrong error: {}",
@@ -1960,7 +2058,7 @@ mod uncredited_onchain {
         };
         let mut oracle_map = HashMap::new();
         oracle_map.insert(funding_block_hash, oracle.0[&funding_block_hash]);
-        let oracle = MockOracle(oracle_map);
+        let oracle = PaidOracle(oracle_map);
         verify_uncredited_onchain(&proof, &history, &oracle).unwrap();
     }
 
@@ -1972,13 +2070,13 @@ mod uncredited_onchain {
             vout: 0,
             deposit_id: deposits_protocol::DepositId::default(),
             amount: 100_000,
-            funding_address: "bcrt1qtest".to_string(),
+            funding_address: super::OFFER_ADDRESS.to_string(),
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(40, 1080, [0xCC; 32], credit_op),
             fixture_update(50, 1080, [0xCC; 32], dummy_op()),
-        ];
+        ]);
         let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
         assert!(err.contains("OnchainCredit found"), "wrong error: {}", err);
     }
@@ -1995,10 +2093,10 @@ mod uncredited_onchain {
             funding_address: "bcrt1qother".to_string(),
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(40, 1080, [0xCC; 32], credit_op),
             fixture_update(50, 1080, [0xCC; 32], dummy_op()),
-        ];
+        ]);
         verify_uncredited_onchain(&proof, &history, &oracle).unwrap();
     }
 
@@ -2048,7 +2146,7 @@ mod uncredited_onchain {
             funding_address, ..
         } = &mut proof.evidence
         {
-            *funding_address = "bcrt1qother".to_string();
+            *funding_address = "bcrt1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qzf4jry".to_string();
         }
         let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
         assert!(
