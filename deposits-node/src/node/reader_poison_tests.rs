@@ -251,3 +251,47 @@ async fn a_cosign_request_that_carries_copies_is_answered() {
         prior.sequence_number
     );
 }
+
+/// A wallet that kept updates by chain hash may have saved a copy in an update's place, and it
+/// asks the relays only for what is new. It reads the whole history once more and recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_that_saved_a_copy_recovers() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use deposits_core::tlv::TlvEncode;
+    use deposits_wallet::wallet_cli::view::LedgerView;
+    let net = TestNet::new(100).await;
+    let (_m, c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    publish_old(&net, &c.updates).await;
+    let w = crate::nostr::NostrTransport::new(kp(88).secret_key(), vec![net.relay.clone()])
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let chains = dir.path().join("chains");
+    std::fs::create_dir_all(&chains).unwrap();
+    // as the wallet of 2026-12 left it: the last update's place taken by its copy
+    let mut kept = c.updates.clone();
+    let last = kept.pop().unwrap();
+    kept.push(operator_flipped(&last));
+    let log: String = kept
+        .iter()
+        .map(|u| BASE64.encode(u.tlv_encode()) + "\n")
+        .collect();
+    std::fs::write(chains.join(format!("{lid}.log")), log).unwrap();
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    std::fs::write(chains.join(format!("{lid}.at")), now.to_string()).unwrap();
+
+    let view = LedgerView::read(&w, &lid, Some(dir.path())).await;
+    assert_eq!(
+        view.standing(),
+        format!("verified through seq {}", last.sequence_number)
+    );
+    // and the next read asks only for what is new, and still holds it
+    let at = std::fs::read_to_string(chains.join(format!("{lid}.at"))).unwrap();
+    assert!(at.starts_with("2 "), "{at}");
+    let view = LedgerView::read(&w, &lid, Some(dir.path())).await;
+    assert_eq!(
+        view.standing(),
+        format!("verified through seq {}", last.sequence_number)
+    );
+}
