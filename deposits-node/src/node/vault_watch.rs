@@ -387,6 +387,12 @@ impl crate::Node {
         // DEP-06 §Phase 4 (strict-lottery-v8): an acquire moves custody once its claim confirms
         // and spends the dispute's lottery outpoint. Judged here, off the co-sign path, which
         // only reads the verdicts.
+        let disputed: std::collections::BTreeSet<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let forks = ledgers.keys().filter(|k| k.len() > 64);
+            forks.map(|k| k[..64].to_string()).collect()
+        };
+        disputed.iter().for_each(|id| self.remember_deep_vault(id));
         let acquires = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             crate::node::cosign_policy::pending_acquires(&ledgers)

@@ -1045,9 +1045,10 @@ impl Node {
             let on_confirm = deposits_core::types::ruleset_acquire_on_confirm(&ruleset);
             // The vault a fetched acquire is judged against when the relay window holds no
             // QuorumBegin before it: our local view's (the pre-dispute chain).
-            let local_vault = self
-                .get_ledger(ledger_id)
-                .and_then(|l| super::acquire_binding::vault_at(&l.history, u64::MAX));
+            self.remember_deep_vault(ledger_id);
+            let local_vault = self.get_ledger(ledger_id).and_then(|l| {
+                super::acquire_binding::replica_vault_at(ledger_id, &l, u64::MAX)
+            });
             if on_confirm {
                 let pending: Vec<(
                     super::acquire_binding::Vault,

@@ -482,6 +482,62 @@ fn qb_vault(op: &deposits_core::messages::LedgerOperation) -> Option<Vault> {
     }
 }
 
+/// The vaults of latest `QuorumBegin`s that lie below the window of history kept in memory, by
+/// ledger and sequence, read from the log by `Node::remember_deep_vaults`.
+static DEEP_VAULTS: std::sync::Mutex<std::collections::BTreeMap<(String, u64), Vault>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The sequence of `l`'s latest `QuorumBegin`, when the window in memory starts above it and it
+/// began its present custodian's quorum.
+fn deep_quorum_begin(l: &deposits_core::Ledger) -> Option<u64> {
+    let q = l.state.quorum_begin_sequence?;
+    (l.history.first()?.sequence_number > q && l.state.custody_start() <= q).then_some(q)
+}
+
+/// [`vault_at`] of the base replica `l` of `ledger_id`, also when its `QuorumBegin` lies below the
+/// window in memory. (Read from the window alone, a ledger 50 000 updates past its last rotation
+/// had no vault: the winner's acquire bound nowhere, and a member stayed with the deposed operator.)
+pub(crate) fn replica_vault_at(
+    ledger_id: &str,
+    l: &deposits_core::Ledger,
+    seq: u64,
+) -> Option<Vault> {
+    vault_at(&l.history, seq).or_else(|| {
+        let q = deep_quorum_begin(l).filter(|q| *q <= seq)?;
+        DEEP_VAULTS
+            .lock()
+            .unwrap()
+            .get(&(ledger_id.to_string(), q))
+            .cloned()
+    })
+}
+
+impl crate::Node {
+    /// Read the vault of `ledger_id`'s latest `QuorumBegin` from the log, if only that has it.
+    pub(crate) fn remember_deep_vault(&self, ledger_id: &str) {
+        let Some(arc) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return;
+        };
+        let Some(q) = deep_quorum_begin(&arc.read().unwrap()) else {
+            return;
+        };
+        let key = (ledger_id.to_string(), q);
+        if DEEP_VAULTS.lock().unwrap().contains_key(&key) {
+            return;
+        }
+        let vault = self
+            .latest_quorum_begin(ledger_id)
+            .filter(|u| u.sequence_number == q)
+            .and_then(|u| {
+                use deposits_core::TlvDecode;
+                qb_vault(&deposits_core::messages::LedgerOperation::tlv_decode(&u.message).ok()?)
+            });
+        if let Some(v) = vault {
+            DEEP_VAULTS.lock().unwrap().insert(key, v);
+        }
+    }
+}
+
 /// What `u` stands on in `sorted` (by sequence, anyone's updates), newest first: its chain by hash
 /// links, then, from the first missing link, everything below. Another fork's `QuorumBegin` says
 /// nothing about the vault `u` is judged against.

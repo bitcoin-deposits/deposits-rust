@@ -854,3 +854,36 @@ async fn a_late_rotation_gives_the_operator_time_before_its_expiry_is_acted_on()
     let why = why.unwrap();
     assert!(!signed && why.contains("to answer until"), "{why}");
 }
+
+/// The vault an acquire is judged against, on a ledger whose latest `QuorumBegin` lies below the
+/// window of history kept in memory (signet H: 133 000 updates below the tip, 50 000 kept).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_vault_of_a_quorum_begun_below_the_window_is_found() {
+    use super::acquire_binding::{replica_vault_at, vault_at};
+    let net = TestNet::new(2000).await;
+    let n = net.node(43).await;
+    let id = recorded(&net, &n, bitcoin::Txid::from_byte_array([7; 32]));
+    let arc = n.node.handler.ledgers.lock().unwrap()[&id].clone();
+    let (q, in_window) = {
+        let mut l = arc.write().unwrap();
+        // as the log has it: `recorded` changed only the copy in memory
+        let on_disk = n.node.handler.read_persisted_history_prefix(&id, 100);
+        l.history = on_disk.unwrap();
+        let q = l.state.quorum_begin_sequence.unwrap();
+        (q, vault_at(&l.history, u64::MAX))
+    };
+    assert!(in_window.is_some());
+    {
+        let mut l = arc.write().unwrap();
+        let mut later = l.history.pop().unwrap();
+        later.sequence_number = q + 1;
+        later.message = vec![0, 1, 43];
+        l.history = vec![later];
+    }
+    n.node.remember_deep_vault(&id);
+    let l = arc.read().unwrap();
+    assert_eq!(vault_at(&l.history, u64::MAX), None);
+    assert_eq!(replica_vault_at(&id, &l, u64::MAX), in_window);
+    assert_eq!(replica_vault_at(&id, &l, q), in_window);
+    assert_eq!(replica_vault_at(&id, &l, q - 1), None, "not a later quorum's");
+}
