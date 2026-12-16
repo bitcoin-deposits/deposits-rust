@@ -139,3 +139,96 @@ async fn a_member_cosigns_nothing_built_on_a_rule_break() {
         "{why:?}"
     );
 }
+
+/// The same update arriving as updates do, off the relay, at an honest member with a coin to
+/// pledge: it enters a dispute that forks BEFORE the update, arms it, and publishes the
+/// NonConformingUpdate proof. (The proof was not published before: only the dispute went out,
+/// and each reader was left to find the fault in the history.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_disputes_arms_and_proves_a_rule_break_off_the_relay() {
+    use super::verified_inbound_tests::publisher;
+    use deposits_core::tlv::TlvDecode;
+    let net = TestNet::new(100).await;
+    let (mut m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    net.chain.fund(m.script(), 1_000_000_000);
+    m.start().await;
+    let before = m.ledger(&lid).state.sequence;
+    let descriptor = |seed: u8| format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
+    c.push(
+        &kp(OP),
+        bare_open(&descriptor(40)),
+        100,
+        &[&kp(11), &kp(12)],
+    );
+    let fault = c.updates.last().unwrap().clone();
+    let p = publisher(&net).await;
+    p.broadcast_ledger_update(&fault).await.unwrap();
+
+    let fork_ops = || -> Option<Vec<LedgerOperation>> {
+        let ledgers = m.node.handler.ledgers.lock().unwrap();
+        // forked at the last valid sequence, not at the tip that holds the fault
+        let prefix = format!("{lid}_{:06}_", before);
+        let l = ledgers
+            .iter()
+            .find(|(k, _)| k.starts_with(&prefix))?
+            .1
+            .read()
+            .unwrap();
+        Some(
+            l.history
+                .iter()
+                .filter(|u| u.sequence_number > before)
+                .filter_map(|u| LedgerOperation::tlv_decode(&u.message).ok())
+                .collect(),
+        )
+    };
+    let has =
+        |want: fn(&LedgerOperation) -> bool| fork_ops().is_some_and(|ops| ops.iter().any(want));
+    assert!(
+        until(60, || has(|o| matches!(
+            o,
+            LedgerOperation::DisputeEnter { .. }
+        )))
+        .await,
+        "no dispute forked before the rule break"
+    );
+    assert!(
+        until(60, || has(|o| matches!(
+            o,
+            LedgerOperation::DisputeArmed { .. }
+        )))
+        .await,
+        "the dispute was not armed"
+    );
+    // nothing of the fault is on the fork
+    assert!(!has(|o| matches!(o, LedgerOperation::DepositOpen { .. })));
+
+    let mut proved = false;
+    for _ in 0..30 {
+        let events = p
+            .client()
+            .fetch_events(
+                vec![nostr_sdk::Filter::new()
+                    .kind(nostr_sdk::Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF))],
+                Some(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        proved = events.iter().any(|e| {
+            serde_json::from_str::<deposits_core::fraud::FraudBroadcast>(&e.content).is_ok_and(|b| {
+                b.proof.ledger_id == lid
+                    && matches!(
+                        b.proof.evidence,
+                        deposits_core::fraud::FraudEvidence::NonConformingUpdate { fault_sequence, .. }
+                            if fault_sequence == fault.sequence_number
+                    )
+            })
+        });
+        if proved {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert!(proved, "no NonConformingUpdate proof on the relay");
+}
