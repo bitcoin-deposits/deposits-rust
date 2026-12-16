@@ -23,6 +23,28 @@
 use super::super::*;
 
 impl Node {
+    /// Whether nothing sits at a ledger's reserves address. Not being able to look is no evidence
+    /// that nothing is there.
+    pub(crate) fn reserves_never_funded(&self, address: &str) -> Result<(), String> {
+        if address.is_empty() {
+            return Ok(());
+        }
+        let unsure =
+            |e: String| format!("cannot tell whether the reserves at {address} are funded: {e}");
+        let spk = address
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .and_then(|a| a.require_network(self.wallet.network()))
+            .map_err(|e| unsure(e.to_string()))?
+            .script_pubkey();
+        match self.wallet.chain_backend().find_unspent_output_at(&spk) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(
+                "reserves UTXO has unspent funds — use standard confiscation, not refund".into(),
+            ),
+            Err(e) => Err(unsure(e.to_string())),
+        }
+    }
+
     pub(crate) async fn process_cooperative_refund_sign_request(
         &self,
         request: &crate::nostr::LedgerRequest,
@@ -130,51 +152,8 @@ impl Node {
                 Some("our fork-branch is not DisputeArmed".into()),
             );
         }
-        if !reserves_addr_str.is_empty() {
-            use bitcoin::hashes::{sha256, Hash};
-            if let Ok(addr) =
-                reserves_addr_str.parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
-            {
-                if let Ok(addr) = addr.require_network(self.wallet.network()) {
-                    let script_hash = sha256::Hash::hash(addr.script_pubkey().as_bytes());
-                    let url = format!(
-                        "{}/scripthash/{}",
-                        self.wallet.electrum_url(),
-                        hex::encode(script_hash.to_byte_array())
-                    );
-                    if let Ok(client) = reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(5))
-                        .build()
-                    {
-                        if let Ok(resp) = client.get(&url).send().await {
-                            if let Ok(stats) = resp.json::<serde_json::Value>().await {
-                                let funded = stats
-                                    .get("chain_stats")
-                                    .and_then(|c| c.get("funded_txo_count"))
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                let spent = stats
-                                    .get("chain_stats")
-                                    .and_then(|c| c.get("spent_txo_count"))
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                let unspent = funded.saturating_sub(spent);
-                                if unspent > 0 {
-                                    return (
-                                        false,
-                                        None,
-                                        Some(
-                                            "reserves UTXO has unspent funds \
-                                             — use standard confiscation, not refund"
-                                                .into(),
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if let Err(why) = self.reserves_never_funded(&reserves_addr_str) {
+            return (false, None, Some(why));
         }
 
         // 3. Reconstruct the lottery output from DisputeArmed history.

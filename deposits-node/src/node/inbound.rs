@@ -1,3 +1,4 @@
+use super::request_auth::About;
 use super::*;
 
 impl Node {
@@ -46,92 +47,19 @@ impl Node {
             }
         }
 
-        // Check if this request is for a ledger we own or have joined
+        // Who may ask, and about which ledgers: `request_auth::REQUESTS`.
         let is_our_ledger = self.has_ledger(&request.ledger_id)
             || self.has_ledger_by_reserves_key(&request.ledger_id);
-        let is_cross_ledger_sign = request.action == "custody_transfer_sign"
-            || request.action == "confiscation_sign"
-            || request.action == "forfeit_sweep_sign"
-            || request.action == "lottery_subset_attest"
-            || request.action == "lottery_rearm_sign"
-            || request.action == "acquisition_sign"
-            || request.action == "rotation_sign";
-        // cosign requests can come from ledgers where we're a quorum member
-        // (we may not have the full ledger locally, just a QuorumJoin record)
-        let is_cosign_request = request.action == "cosign_update"
-            || request.action == "cosign_offer"
-            || request.action == "cosign_invoice";
-        // Admin actions aren't tied to a ledger (e.g. ledger_open is
-        // about spinning one up). Gift-wrap unwrapping already populates
-        // gift_wrap_sender, and the handlers enforce via
-        // check_admin_authorized — skip the ledger ownership check.
-        let is_admin_request = matches!(
-            request.action.as_str(),
-            "ledger_open"
-                | "admin_status"
-                | "ledger_drop"
-                | "advertise_status"
-                | "advertise_set"
-                | "advertise_retract"
-                | "advertise_refresh"
-                | "liquidity_list"
-                | "liquidity_create"
-                | "liquidity_pause"
-                | "liquidity_resume"
-                | "liquidity_remove"
-                | "admin_buffer_open"
-                | "admin_buffer_fill"
-                | "admin_buffer_drain"
-                | "admin_buffer_list"
-        );
-
-        // Silently drop operator-only actions if we're not the operator
-        // (these are broadcast but only the operator should respond)
-        let operator_only_actions = [
-            "deposit_open",
-            "make_offer",
-            "withdraw",
-            "offer_status",
-            "balance_query",
-            "make_invoice",
-            "pay_invoice",
-            "quote_invoice",
-            "transfer_lock",
-            "transfer_complete",
-            "exit_request",
-            "exit_cancel",
-            "bump",
-            "complete_offer",
-            "deposit_credit",
-            "quorum_add",
-            "quorum_remove",
-            "quorum_join",
-            "quorum_begin",
-            "quorum_upgrade",
-            "dormancy_offer",
-            "dormancy_accept",
-            "dormancy_notice",
-            "dormancy_credit",
-            // consent_request targets the operator of the *member's*
-            // collateral ledger (`#l = member_ledger_id`). Any non-operator
-            // who happens to subscribe to that ledger (e.g. via the consent
-            // piggyback's add_interested_ledger) would otherwise process it
-            // and reply with a malformed `false / no error` response.
-            "consent_request",
-            "resync",
-        ];
-        if operator_only_actions.contains(&request.action.as_str())
-            && !self.is_operator_of_ledger(&request.ledger_id)
-        {
-            tracing::debug!(
-                "DROP not_operator: action={}, ledger={}...",
-                request.action,
-                &request.ledger_id[..16.min(request.ledger_id.len())]
-            );
-            return;
-        }
-
-        if !is_our_ledger && !is_cross_ledger_sign && !is_cosign_request && !is_admin_request {
+        let about = super::request_auth::request_rule(&request.action).map(|(_, about)| about);
+        let is_cosign_request = about == Some(About::Cosigned);
+        let ours_to_answer = match about {
+            // Broadcast, and only the operator answers.
+            Some(About::Operated) => self.is_operator_of_ledger(&request.ledger_id),
+            Some(About::Held) | None => is_our_ledger,
+            // We may know a ledger we cosign only by our QuorumJoin record: asked below.
+            Some(About::Cosigned) | Some(About::Any) | Some(About::Node) => true,
+        };
+        if !ours_to_answer {
             tracing::debug!(
                 "DROP not_ours: action={}, ledger={}...",
                 request.action,
@@ -177,6 +105,17 @@ impl Node {
             );
             return;
         }
+
+        // A cosign request is broadcast, and only quorum members answer.
+        if is_cosign_request && !self.is_quorum_member_of_ledger(&request.ledger_id) {
+            tracing::info!(
+                "DROP not_quorum_member: action={}, ledger={}...",
+                request.action,
+                &request.ledger_id[..16.min(request.ledger_id.len())]
+            );
+            return;
+        }
+        let refused = self.authorize_request(&request).err();
 
         // For cosign requests: drain any buffered ledger updates and
         // forward them to the relevant ledger's actor BEFORE checking
@@ -241,11 +180,9 @@ impl Node {
 
         // Process the request based on action
         let (success, result, error) = match request.action.as_str() {
-            "quorum_add" | "quorum_remove" | "quorum_join" | "quorum_begin" | "quorum_upgrade"
-                if self.check_quorum_authorized(&request).is_err() =>
-            {
-                let why = self.check_quorum_authorized(&request).unwrap_err();
-                tracing::warn!("Refusing {}", why);
+            _ if refused.is_some() => {
+                let why = refused.unwrap_or_default();
+                tracing::warn!("Refusing a request: {}", why);
                 (false, None, Some(why))
             }
             "deposit_open" => self.process_deposit_open_request(&request).await,
@@ -255,7 +192,6 @@ impl Node {
             "exit_request" => self.process_exit_request(&request, false).await,
             "exit_cancel" => self.process_exit_request(&request, true).await,
             "transfer_complete" => self.process_transfer_complete_request(&request).await,
-            "custody_transfer_sign" => self.process_custody_transfer_sign_request(&request).await,
             "confiscation_sign" => self.process_confiscation_sign_request(&request).await,
             "forfeit_sweep_sign" => self.process_forfeit_sweep_sign_request(&request).await,
             "lottery_subset_attest" => self.process_lottery_subset_attest_request(&request).await,
@@ -273,24 +209,20 @@ impl Node {
                     let mut seen = self.seen_lottery_reveals.lock().unwrap();
                     let list = seen.entry(request.ledger_id.clone()).or_default();
                     if !list.contains(&p) {
+                        // Anyone may send one; a genuine one is also a durable Kind 9106 event.
+                        const KEPT: usize = 256;
+                        if list.len() >= KEPT {
+                            list.remove(0);
+                        }
                         list.push(p);
                     }
                 }
-                // When we see another participant's reveal, auto-reveal ours
-                self.auto_reveal_preimage(&request.ledger_id).await;
+                // Ours follows only what DEP-06 Phase 3 waits for, a confirmed confiscation
+                // (`auto_reveal_on_confiscation`), never a request: a preimage out before that
+                // lets whoever arms or proposes next choose who wins.
                 (true, None, None) // No response needed
             }
             "cosign_update" => {
-                // Silently ignore if we're not a quorum member for this ledger
-                // (co-sign requests are broadcast, only quorum members should respond)
-                if !self.is_quorum_member_of_ledger(&request.ledger_id) {
-                    tracing::info!(
-                        "DROP not_quorum_member: action=cosign_update, ledger={}...",
-                        &request.ledger_id[..16.min(request.ledger_id.len())]
-                    );
-                    return;
-                }
-
                 // Wait-for-data: when inbound dispatch sees a cosign_update
                 // before the SignedLedgerUpdate it references (a real race
                 // under Nostr's non-ordered delivery), the cosigner would
@@ -351,16 +283,6 @@ impl Node {
                 result
             }
             "cosign_offer" | "cosign_invoice" => {
-                // Silently ignore if we're not a quorum member for this ledger
-                if !self.is_quorum_member_of_ledger(&request.ledger_id) {
-                    tracing::info!(
-                        "DROP not_quorum_member: action={}, ledger={}...",
-                        request.action,
-                        &request.ledger_id[..16.min(request.ledger_id.len())]
-                    );
-                    return;
-                }
-
                 let result = if request.action == "cosign_offer" {
                     self.process_cosign_offer_request(&request).await
                 } else {
@@ -465,7 +387,7 @@ impl Node {
                 self.process_dormancy_request(&request).await
             }
             "resync" => self.process_resync_request(&request).await,
-            "health_status" => self.process_health_status_request().await,
+            "health_status" => self.process_health_status_request(&request).await,
             "health_ping" => self.process_health_ping_request(&request).await,
             _ => {
                 tracing::warn!("Unknown request action: {}", request.action);

@@ -2457,7 +2457,7 @@ pub async fn nostr_watch(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     // Also subscribe to disputes for this ledger
     transport.subscribe_to_disputes(&ledger_id).await?;
 
-    // Subscribe to requests for all joined ledgers (for custody_transfer_sign)
+    // Subscribe to requests for all joined ledgers
     for joined_id in &joined_ledger_ids {
         transport.subscribe_to_requests(joined_id).await?;
         transport.subscribe_to_disputes(joined_id).await?;

@@ -31,9 +31,17 @@ impl Node {
         // coming back online at once make the operator re-publish
         // every update in the range four times.
         const RESYNC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+        // Anyone may ask, and may name any sequence: ranges served per ledger per cooldown.
+        const RESYNC_RANGES: usize = 64;
         let key = (request.ledger_id.clone(), from_seq);
         {
             let mut last = self.resync_last_broadcast.lock().unwrap();
+            last.retain(|_, at| at.elapsed() < RESYNC_COOLDOWN);
+            if !last.contains_key(&key)
+                && last.keys().filter(|(l, _)| *l == key.0).count() >= RESYNC_RANGES
+            {
+                return (false, None, Some("resync: busy, retry later".to_string()));
+            }
             if let Some(prev) = last.get(&key) {
                 if prev.elapsed() < RESYNC_COOLDOWN {
                     let response = serde_json::json!({
@@ -166,9 +174,20 @@ impl Node {
     }
 
     /// Return health status of the running daemon: relay connections, subscriptions, ledgers.
+    ///
+    /// Anyone may ask whether we are up (a bootstrapping operator times its candidates this way);
+    /// the rest is the operator's.
     pub(crate) async fn process_health_status_request(
         &self,
+        request: &crate::nostr::LedgerRequest,
     ) -> (bool, Option<String>, Option<String>) {
+        if self.check_quorum_authorized(request).is_err() {
+            return (
+                true,
+                Some(serde_json::json!({"up": true}).to_string()),
+                None,
+            );
+        }
         let mut relays = Vec::new();
 
         // Main client relays

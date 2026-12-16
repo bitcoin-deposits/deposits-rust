@@ -321,10 +321,19 @@ impl Node {
                         "invoice": &invoice_str,
                     });
 
+                    let attested = match self.operator_attestation() {
+                        Ok(a) => a,
+                        Err(e) => return (false, None, Some(e.to_string())),
+                    };
                     let mut notification_rx = self.nostr.create_notification_receiver();
                     let req_id = match self
                         .nostr
-                        .send_ledger_request(&request.ledger_id, "cosign_invoice", params)
+                        .send_ledger_request_ext(
+                            &request.ledger_id,
+                            "cosign_invoice",
+                            params,
+                            Some((&attested.0, &attested.1)),
+                        )
                         .await
                     {
                         Ok(id) => id,
