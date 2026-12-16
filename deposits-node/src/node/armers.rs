@@ -1714,6 +1714,12 @@ impl crate::node::Node {
         if raw.is_empty() {
             return Err("failed to fetch ledger updates from relay".into());
         }
+        // Settled, as every other reader of the relay's set (`fetch_settled_updates`): a
+        // DisputeAcquire that binds nothing moves no custody. Unsettled, anyone's own
+        // DisputeEnter, DisputeAcquire and QuorumBegin under the ledger's tag made the signer
+        // the custodian here, the scope dropped every member's entry, and no claim or subset
+        // attestation found an arm.
+        let raw = self.settled_updates(ledger_id, raw.to_vec()).await;
         let chain = self.wallet.chain_backend();
         let t = std::time::Instant::now();
         // DEP-03 "When the set is final": once the confiscation confirmed, arms above its

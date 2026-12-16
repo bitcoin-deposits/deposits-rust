@@ -531,7 +531,7 @@ impl Node {
     }
 
     /// Confirmations every cosigner will ask of the vault (DEP-03).
-    fn acquisition_confs(&self) -> u32 {
+    pub(super) fn acquisition_confs(&self) -> u32 {
         #[cfg(test)]
         if let Some(n) = TEST_CONFS.lock().unwrap().get(&self.data_dir) {
             return *n;

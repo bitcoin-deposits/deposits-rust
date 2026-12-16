@@ -348,7 +348,27 @@ impl Custody {
 
     /// The lowest fork point any [`Self::dispute_enter`] of `updates` names.
     pub fn fork_point(&self, updates: &[SignedLedgerUpdate]) -> Option<u64> {
-        updates.iter().filter_map(|u| self.dispute_enter(u)).min()
+        // A seated member's entry names it. Anyone can sign a DisputeEnter (an outsider may
+        // enter, and acquire): one naming a lower sequence moved the fork point, and an honest
+        // confiscation no longer rebuilt (review 2026-12-16). Others' name it only when no
+        // member has entered.
+        updates
+            .iter()
+            .filter_map(|u| self.dispute_enter(u).filter(|lvs| self.seated(updates, u, *lvs)))
+            .min()
+            .or_else(|| updates.iter().filter_map(|u| self.dispute_enter(u)).min())
+    }
+
+    /// Whether `u`'s signer is a member of the `QuorumBegin` governing sequence `at`.
+    pub fn seated(&self, updates: &[SignedLedgerUpdate], u: &SignedLedgerUpdate, at: u64) -> bool {
+        self.quorum_begin_at(updates, at)
+            .and_then(|q| LedgerOperation::tlv_decode(&q.message).ok())
+            .is_some_and(|op| match op {
+                LedgerOperation::QuorumBegin { quorum_members, .. } => {
+                    quorum_members.iter().any(|m| m.pubkey == u.operator_id)
+                }
+                _ => false,
+            })
     }
 }
 
