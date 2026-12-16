@@ -341,17 +341,7 @@ impl Node {
                 .map(|(_, st)| st.clone());
             (pre, l.state.clone(), snapshot)
         };
-        // The in-memory window may start above the QuorumBegin: everything below it is on disk.
-        let pre = if pre.is_empty() {
-            self.handler
-                .read_persisted_history_prefix(ledger_id, qb_seq)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|u| u.sequence_number < qb_seq)
-                .collect()
-        } else {
-            self.handler.complete_history(ledger_id, pre)
-        };
+        let pre = self.handler.complete_history_below(ledger_id, qb_seq, pre);
         if pre.last().map(|u| u.sequence_number + 1) != Some(qb_seq) {
             return Err(format!(
                 "the history before the QuorumBegin at {} is not held (ends at {:?})",

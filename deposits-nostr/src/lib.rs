@@ -388,7 +388,10 @@ pub fn delegation_names_at(
 /// Whether `update` carries `ledger_id` (a ledger id in hex, or a longer key that starts with
 /// one). A relay returns whatever was published under the ledger's tag: an authentic update of
 /// another ledger, tagged with this one, is not this ledger's.
-pub fn update_is_of(update: &deposits_protocol::types::SignedLedgerUpdate, ledger_id: &str) -> bool {
+pub fn update_is_of(
+    update: &deposits_protocol::types::SignedLedgerUpdate,
+    ledger_id: &str,
+) -> bool {
     let id = hex::encode(update.ledger_id);
     ledger_id.starts_with(&id) || (ledger_id.len() < id.len() && id.starts_with(ledger_id))
 }
@@ -539,6 +542,15 @@ pub struct NostrTransport {
     /// Wrapped in Mutex for &self access (take/put-back pattern, not held across await).
     daemon_notification_rx:
         std::sync::Mutex<Option<tokio::sync::broadcast::Receiver<RelayPoolNotification>>>,
+
+    /// The receiver responses are waited for on, made before the response subscription and kept
+    /// between waits: a receiver sees only what comes after it was made, so an answer that came
+    /// before the caller began to wait was lost, and read as a timeout.
+    response_notification_rx:
+        std::sync::Mutex<Option<tokio::sync::broadcast::Receiver<RelayPoolNotification>>>,
+
+    /// Responses a wait for another request took off the channel, for the wait they answer.
+    held_responses: std::sync::Mutex<std::collections::VecDeque<LedgerResponse>>,
 
     /// Two-generation dedup set for notification event IDs.
     /// Checked before any parsing to avoid expensive tag extraction / JSON decode
@@ -723,8 +735,8 @@ impl LedgerDispute {
     /// What its `signature` signs.
     pub fn signing_digest(&self) -> Result<[u8; 32], String> {
         use bitcoin::hashes::{sha256, Hash};
-        let hash = hex::decode(&self.last_valid_hash)
-            .map_err(|e| format!("last_valid_hash: {}", e))?;
+        let hash =
+            hex::decode(&self.last_valid_hash).map_err(|e| format!("last_valid_hash: {}", e))?;
         let mut preimage = Vec::new();
         preimage.extend_from_slice(self.ledger_id.as_bytes());
         preimage.extend_from_slice(self.reason.as_bytes());
@@ -1845,6 +1857,8 @@ impl NostrTransport {
             delegations: std::sync::Mutex::new(HashMap::new()),
             request_ledger_filter: RwLock::new(Vec::new()),
             daemon_notification_rx: std::sync::Mutex::new(None),
+            response_notification_rx: std::sync::Mutex::new(None),
+            held_responses: std::sync::Mutex::new(std::collections::VecDeque::new()),
             seen_events: std::sync::Mutex::new(std::collections::HashSet::new()),
             seen_events_prev: std::sync::Mutex::new(std::collections::HashSet::new()),
             interested_ledgers: RwLock::new(std::collections::HashSet::new()),
@@ -1959,10 +1973,10 @@ impl NostrTransport {
     /// Note who may answer the request `event_id`, if `about` has an entry.
     fn await_from(&self, event_id: &str, about: &str) {
         if let Some((keys, proven)) = self.responders.read().unwrap().get(about) {
-            self.awaited
-                .lock()
-                .unwrap()
-                .insert(event_id.to_string(), (keys.clone(), *proven, about.to_string()));
+            self.awaited.lock().unwrap().insert(
+                event_id.to_string(),
+                (keys.clone(), *proven, about.to_string()),
+            );
         }
     }
 
@@ -3197,7 +3211,10 @@ impl NostrTransport {
                 [ledger_id],
             ))
             .tag(Tag::custom(TagKind::custom("reason"), [reason]))
-            .tag(Tag::custom(TagKind::custom("disputer"), [&dispute.disputer_pubkey]))
+            .tag(Tag::custom(
+                TagKind::custom("disputer"),
+                [&dispute.disputer_pubkey],
+            ))
             .sign_with_keys(&self.keys)
             .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
 
@@ -4952,7 +4969,8 @@ impl NostrTransport {
 
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
+                if let Ok(update) =
+                    deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number == seq && update_is_of(&update, ledger_id) {
                         return Ok(Some(update));
@@ -4986,7 +5004,8 @@ impl NostrTransport {
         let mut updates = Vec::new();
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
+                if let Ok(update) =
+                    deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number == seq && update_is_of(&update, ledger_id) {
                         updates.push(update);
@@ -5020,7 +5039,8 @@ impl NostrTransport {
         let mut updates = Vec::new();
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
+                if let Ok(update) =
+                    deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number >= from_seq
                         && update.sequence_number <= to_seq
@@ -5143,6 +5163,10 @@ impl NostrTransport {
         };
 
         let filter_count = filters.len();
+        self.response_notification_rx
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| self.client.notifications());
         self.client
             .subscribe(filters, None)
             .await
@@ -5214,8 +5238,36 @@ impl NostrTransport {
         Ok(None)
     }
 
+    /// The response to `request_id` that `validator` accepts, if one is at hand. Responses to other
+    /// requests are held for the waits they answer.
+    fn take_response<F>(&self, request_id: &str, validator: &mut F) -> Option<LedgerResponse>
+    where
+        F: FnMut(&LedgerResponse) -> bool,
+    {
+        const HELD: usize = 256;
+        let mut held = self.held_responses.lock().unwrap();
+        while let Some(response) = self.try_recv_response() {
+            held.push_back(response);
+        }
+        let mut found = None;
+        held.retain(|r| {
+            if found.is_some() || r.request_id != request_id {
+                return true;
+            }
+            if validator(r) {
+                found = Some(r.clone());
+            }
+            false
+        });
+        while held.len() > HELD {
+            held.pop_front();
+        }
+        found
+    }
+
     /// Stream responses for a request until timeout, allowing caller to accept/reject each one
     /// Returns responses one at a time via the callback. Return true to accept, false to keep waiting.
+    /// An answer that came before this was called, or while another request's was waited for, counts.
     pub async fn wait_for_valid_response<F>(
         &self,
         request_id: &str,
@@ -5228,42 +5280,64 @@ impl NostrTransport {
         // Subscribe to responses if not already
         self.subscribe_to_response(request_id).await?;
 
+        // Taken for this wait and put back after it; a second wait at the same time makes its own.
+        let mut notification_rx = self
+            .response_notification_rx
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| self.client.notifications());
+        let heard = self
+            .wait_on(&mut notification_rx, request_id, timeout_ms, &mut validator)
+            .await;
+        *self.response_notification_rx.lock().unwrap() = Some(notification_rx);
+        heard
+    }
+
+    async fn wait_on<F>(
+        &self,
+        notification_rx: &mut tokio::sync::broadcast::Receiver<RelayPoolNotification>,
+        request_id: &str,
+        timeout_ms: u64,
+        validator: &mut F,
+    ) -> Result<LedgerResponse, Error>
+    where
+        F: FnMut(&LedgerResponse) -> bool,
+    {
+        use tokio::sync::broadcast::error::{RecvError, TryRecvError};
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
 
-        // First check if we already have a valid response
-        while let Some(response) = self.try_recv_response() {
-            if response.request_id == request_id && validator(&response) {
-                return Ok(response);
+        // What came since the last wait: the answers among it, nothing else.
+        loop {
+            match notification_rx.try_recv() {
+                Ok(notification) => {
+                    if matches!(&notification, RelayPoolNotification::Event { event, .. }
+                        if event.kind.as_u16() == KIND_LEDGER_RESPONSE)
+                    {
+                        self.handle_notification(notification);
+                    }
+                }
+                Err(TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
             }
         }
 
-        // Create notification receiver ONCE before the loop to avoid missing events
-        // (each call to client.notifications() creates a new empty receiver)
-        let mut notification_rx = self.client.notifications();
-
-        // Wait for notifications until we get a valid response or timeout
         loop {
+            if let Some(response) = self.take_response(request_id, validator) {
+                return Ok(response);
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(self.no_answer(request_id));
             }
-
             match tokio::time::timeout(remaining, notification_rx.recv()).await {
                 Ok(Ok(notification)) => {
                     self.handle_notification(notification);
-
                     while let Ok(notification) = notification_rx.try_recv() {
                         self.handle_notification(notification);
                     }
-
-                    // Check all responses that arrived
-                    while let Some(response) = self.try_recv_response() {
-                        if response.request_id == request_id && validator(&response) {
-                            return Ok(response);
-                        }
-                    }
                 }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                Ok(Err(RecvError::Lagged(n))) => {
                     tracing::warn!("Notification receiver lagged by {} events", n);
                 }
                 Ok(Err(_)) => {
@@ -5283,58 +5357,8 @@ impl NostrTransport {
         request_id: &str,
         timeout_ms: u64,
     ) -> Result<LedgerResponse, Error> {
-        // Subscribe to responses if not already
-        self.subscribe_to_response(request_id).await?;
-
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-
-        // First check if we already have the response (from a previous notification)
-        while let Some(response) = self.try_recv_response() {
-            if response.request_id == request_id {
-                return Ok(response);
-            }
-        }
-
-        // Create notification receiver ONCE before the loop to avoid missing events
-        let mut notification_rx = self.client.notifications();
-
-        // Wait for notifications until we get our response or timeout
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(self.no_answer(request_id));
-            }
-
-            // Wait for next notification with timeout
-            match tokio::time::timeout(remaining, notification_rx.recv()).await {
-                Ok(Ok(notification)) => {
-                    self.handle_notification(notification);
-
-                    // Drain any additional pending notifications
-                    while let Ok(notification) = notification_rx.try_recv() {
-                        self.handle_notification(notification);
-                    }
-
-                    // Check if our response arrived
-                    while let Some(response) = self.try_recv_response() {
-                        if response.request_id == request_id {
-                            return Ok(response);
-                        }
-                    }
-                }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
-                    tracing::warn!("Notification receiver lagged by {} events", n);
-                }
-                Ok(Err(_)) => {
-                    // Channel closed
-                    return Err(Error::Nostr("Notification channel closed".to_string()));
-                }
-                Err(_) => {
-                    // Timeout
-                    return Err(self.no_answer(request_id));
-                }
-            }
-        }
+        self.wait_for_valid_response(request_id, timeout_ms, |_| true)
+            .await
     }
 
     /// Fetch all responses since a timestamp
@@ -5907,7 +5931,10 @@ impl NostrTransport {
                 // encrypt to us under it. The rumor is unsigned and its `pubkey` merely claims, so
                 // NIP-59 requires the two to be the same key; taking the rumor's word made anybody
                 // the operator or the registered admin.
-                if rumor["pubkey"].as_str().is_some_and(|p| p != seal_pubkey_hex) {
+                if rumor["pubkey"]
+                    .as_str()
+                    .is_some_and(|p| p != seal_pubkey_hex)
+                {
                     return Err(Error::Nostr(
                         "Gift unwrap: the rumor names another sender than its seal".to_string(),
                     ));
@@ -6098,7 +6125,7 @@ impl NostrTransport {
                 event_id: String::new(),
                 timestamp: 0,
                 responder_pubkey: None,
-            delegation: None,
+                delegation: None,
             });
 
         response.request_id = request_id.clone();
@@ -6334,9 +6361,9 @@ fn credited_payment_hashes(op: &deposits_protocol::messages::LedgerOperation) ->
     op.leaves()
         .iter()
         .filter_map(|leaf| match leaf {
-            deposits_protocol::messages::LedgerOperation::InvoiceCredit { payment_hash, .. } => {
-                Some(*payment_hash)
-            }
+            deposits_protocol::messages::LedgerOperation::InvoiceCredit {
+                payment_hash, ..
+            } => Some(*payment_hash),
             _ => None,
         })
         .collect()
@@ -6359,7 +6386,8 @@ mod batch_tag_tests {
             commitment: None,
         };
         assert_eq!(credited_payment_hashes(&credit(1)), vec![[1; 32]]);
-        let batch = LedgerOperation::Batch(vec![credit(1), LedgerOperation::LedgerClose, credit(2)]);
+        let batch =
+            LedgerOperation::Batch(vec![credit(1), LedgerOperation::LedgerClose, credit(2)]);
         assert_eq!(credited_payment_hashes(&batch), vec![[1; 32], [2; 32]]);
         assert!(credited_payment_hashes(&LedgerOperation::LedgerClose).is_empty());
     }
