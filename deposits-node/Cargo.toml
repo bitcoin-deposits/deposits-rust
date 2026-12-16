@@ -116,6 +116,8 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["h
 futures-util = "0.3"
 libc = "0.2"
 tempfile = "3"
+# The wallet's own commands, run against the in-process relay (src/node/wallet_verify_tests.rs).
+deposits-wallet = { path = "../deposits-wallet" }
 
 [[bin]]
 name = "deposits-node"

@@ -944,7 +944,9 @@ name = "deposits-lnurl"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "deposits-core",
  "deposits-nostr",
+ "deposits-wallet",
  "env_logger",
  "log",
  "nostr-sdk",
@@ -976,6 +978,7 @@ dependencies = [
  "deposits-nostr",
  "deposits-signer",
  "deposits-signer-api",
+ "deposits-wallet",
  "dirs",
  "esplora-client",
  "futures-util",

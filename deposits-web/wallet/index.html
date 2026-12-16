@@ -1256,7 +1256,9 @@ async function giftUnwrap(recipientKey, wrapEvent) {
   const rumorJson = await nip04Decrypt(recipientKey, senderPubkey, seal.content);
   const rumor = JSON.parse(rumorJson);
 
-  return { sender: rumor.pubkey, kind: rumor.kind, content: rumor.content, tags: rumor.tags || [] };
+  // `sealer` is who sent it: decrypting the seal with that key proves it. The rumor is unsigned,
+  // so its own `pubkey` is whatever the sender wrote.
+  return { sender: rumor.pubkey, sealer: seal.pubkey, kind: rumor.kind, content: rumor.content, tags: rumor.tags || [] };
 }
 
 // ============================================================
@@ -1757,6 +1759,86 @@ function handleRelayMessage(data, sock) {
   }
 }
 
+// ============================================================
+// Who speaks for a ledger
+// ============================================================
+//
+// A response is matched to its request by the request's event id, which everyone on the relay
+// sees; and an advertisement is whatever anyone published under a ledger's tag. So an answer
+// counts only from the ledger's operator, and this wallet has to know who that is.
+//
+// What it can prove without the ledger's chain: who OPENED the ledger. The ledger id is
+// SHA256(operator key || reserves id || genesis block), so a LedgerOpen whose three fields hash
+// to the id names the opener, whoever published it. It does NOT check the chain after that
+// (hashes, cosignatures, a later custody change): balances and history shown here are the
+// operator's word, and an update seen on a relay is marked unverified. A ledger whose
+// LedgerOpen the relays do not return is UNVERIFIED and is sent no request that moves value.
+
+function verifyNostrEvent(ev) {
+  try {
+    const hash = sha256(utf8ToBytes(JSON.stringify([0, ev.pubkey, ev.created_at, ev.kind, ev.tags, ev.content])));
+    return bytesToHex(hash) === ev.id && schnorr.verify(hexToBytes(ev.sig), hash, hexToBytes(ev.pubkey));
+  } catch { return false; }
+}
+
+window._ledgerOpeners = {};    // ledgerId -> the opener's 33-byte key (hex), once proven
+window._ledgerResponders = {}; // ledgerId -> { at, who }
+
+async function ledgerOpener(ledgerId) {
+  if (window._ledgerOpeners[ledgerId]) return window._ledgerOpeners[ledgerId];
+  let events = [];
+  try { events = await fetchEvents({ kinds: [9100], '#d': [ledgerTag(ledgerId)], '#n': ['0'] }, 5000); } catch {}
+  for (const ev of events) {
+    try {
+      const raw = Uint8Array.from(atob(ev.content), c => c.charCodeAt(0));
+      const msg = parseTlv(raw).find(r => r.type === 8)?.value;      // MESSAGE
+      if (!msg) continue;
+      const fields = parseTlv(msg);
+      const get = (t) => fields.find(r => r.type === t)?.value;
+      const op = get(56), reserves = get(58), genesis = get(96);     // LedgerOpen's operator_id, reserves_id, genesis_block
+      if (!op || op.length !== 33 || !reserves || !genesis || genesis.length !== 4) continue;
+      const pre = new Uint8Array(33 + reserves.length + 4);
+      pre.set(op, 0); pre.set(reserves, 33);
+      pre.set([genesis[3], genesis[2], genesis[1], genesis[0]], 33 + reserves.length); // big-endian on the wire, little-endian in the id
+      if (bytesToHex(sha256(pre)) === ledgerId) {
+        window._ledgerOpeners[ledgerId] = bytesToHex(op);
+        return window._ledgerOpeners[ledgerId];
+      }
+    } catch {}
+  }
+  return null;
+}
+
+// The x-only keys whose answer about `ledgerId` counts (its opener's, and the delegate named by
+// an advertisement the opener signed), with that advertisement; or null when unverified.
+async function ledgerResponders(ledgerId) {
+  const cached = window._ledgerResponders[ledgerId];
+  if (cached && Date.now() - cached.at < 60000) return cached.who;
+  const opener = await ledgerOpener(ledgerId);
+  let who = null;
+  if (opener) {
+    const x = opener.slice(2);
+    who = { opener, keys: [x], ad: null };
+    try {
+      const evs = await fetchEvents({ kinds: [39100], authors: [x], '#d': [ledgerId, ledgerTag(ledgerId)] }, 5000);
+      const own = evs.filter(e => e.pubkey === x && verifyNostrEvent(e)).sort((a, b) => b.created_at - a.created_at)[0];
+      const ad = own ? JSON.parse(own.content) : null;
+      if (ad && ad.operator_pubkey === opener && ad.ledger_id === ledgerId) {
+        who.ad = ad;
+        if (ad.delegate_pubkey && ad.delegate_pubkey.length === 66 && !who.keys.includes(ad.delegate_pubkey.slice(2))) {
+          who.keys.push(ad.delegate_pubkey.slice(2));
+        }
+      }
+    } catch {}
+  }
+  window._ledgerResponders[ledgerId] = { at: Date.now(), who };
+  return who;
+}
+
+// The requests that change nothing and release nothing: an unverified ledger may still be asked
+// these, and the answer is shown as unverified.
+const WALLET_QUESTIONS = ['balance_query', 'offer_status', 'quote_invoice'];
+
 async function handleEvent(event) {
   if (event.kind === 9100) {
     // Ledger update — check for credits to our deposits
@@ -1768,9 +1850,11 @@ async function handleEvent(event) {
     const eTag = (event.tags || []).find(t => t[0] === 'e');
     const pTag = (event.tags || []).find(t => t[0] === 'p');
 
+    if (!verifyNostrEvent(event)) return;
     // Try plaintext JSON (legacy/node-to-node)
     let requestId = eTag ? eTag[1] : null;
     let responseContent = null;
+    let responder = event.pubkey;
     try {
       responseContent = JSON.parse(event.content);
     } catch {
@@ -1779,6 +1863,7 @@ async function handleEvent(event) {
         const nostrKey = deriveSecretKey(state.seed, 0);
         const unwrapped = await giftUnwrap(nostrKey, event);
         responseContent = JSON.parse(unwrapped.content);
+        responder = unwrapped.sealer;
         // The e tag on the outer event has the request id
         if (!requestId && eTag) requestId = eTag[1];
       } catch {}
@@ -1786,7 +1871,13 @@ async function handleEvent(event) {
 
     if (requestId && responseContent) {
       const pending = pendingRequests.get(requestId);
+      if (pending && pending.expect && !pending.expect.includes(responder)) {
+        // Not who was asked: as if it never came. The request keeps waiting for its operator.
+        log(`Ignored an answer to ${requestId.slice(0, 12)}... from ${String(responder).slice(0, 12)}...: not this ledger's operator`, 'error');
+        return;
+      }
       if (pending) {
+        if (pending.unverified && responseContent && typeof responseContent === 'object') responseContent._unverified = true;
         clearTimeout(pending.timeout);
         pendingRequests.delete(requestId);
         pending.resolve(responseContent);
@@ -1830,11 +1921,10 @@ function handleLedgerUpdate(event) {
     const amtSats = Math.round(amtMsats / 1000);
     const alias = deposit ? deposit.alias : matched.slice(0, 8) + '...';
 
-    log(`Received ₿${amtSats.toLocaleString()} on ${alias} (${u.opName})`, 'success');
-
-    // Close receive pane
-    document.getElementById('wallet-receive').style.display = 'none';
-    document.getElementById('wallet-recv-result').style.display = 'none';
+    // Anyone can publish a Kind 9100 event tagged with our deposit, and this wallet does not
+    // check an update against the ledger's chain. So this is a report, not a receipt: the
+    // balance refresh above asks the operator, and the receive pane stays until it shows.
+    log(`A relay reports ${u.opName} of ₿${amtSats.toLocaleString()} on ${alias}: UNVERIFIED. Refreshing the balance from the operator...`);
   } catch {}
 }
 
@@ -1854,8 +1944,14 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
   // pubkey stays inside the signer. Fall back to operator_pubkey
   // for advertisements from older daemons that don't carry a
   // delegate field.
-  const ad = (window._discoveredAds || {})[ledgerId];
-  const operatorPubkey = ad?.operator_pubkey;
+  const who = await ledgerResponders(ledgerId);
+  if (!who && !WALLET_QUESTIONS.includes(action)) {
+    throw new Error(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED: no LedgerOpen that derives its id is on the relays, so its operator is not known. ${action} not sent.`);
+  }
+  if (!who) log(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED: the answer to ${action} is whoever's that sends one`, 'error');
+  // The operator's own advertisement; for an unverified ledger, whatever one was discovered.
+  const ad = who ? who.ad : (window._discoveredAds || {})[ledgerId];
+  const operatorPubkey = who ? who.opener : ad?.operator_pubkey;
   const messagingPubkey = (ad?.delegate_pubkey && ad.delegate_pubkey.length > 0)
     ? ad.delegate_pubkey
     : operatorPubkey;
@@ -1873,7 +1969,7 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
       reject(new Error(`Timeout waiting for ${action} response`));
     }, timeoutMs);
 
-    pendingRequests.set(event.id, { resolve, reject, timeout });
+    pendingRequests.set(event.id, { resolve, reject, timeout, expect: who ? who.keys : null, unverified: !who });
     wsSendForLedger(['EVENT', event], ledgerId);
     log(`Sent ${action} request (${event.id.slice(0, 12)}...${messagingPubkey ? ' encrypted' : ''})`);
   });
@@ -1948,7 +2044,9 @@ async function sendAgentRequest(agentPubkey, action, params, timeoutMs = 30000) 
       reject(new Error(`Timeout waiting for agent ${action} response`));
     }, timeoutMs);
 
-    pendingRequests.set(event.id, { resolve, reject, timeout });
+    // Only the agent asked answers (x-only: a 33-byte key loses its parity byte).
+    const asked = agentPubkey.length === 66 ? agentPubkey.slice(2) : agentPubkey;
+    pendingRequests.set(event.id, { resolve, reject, timeout, expect: [asked] });
     wsSend(['EVENT', event]);
     log(`Sent ${action} to agent (${event.id.slice(0, 12)}...)`);
   });
@@ -2059,7 +2157,7 @@ async function sendVerifyRequest(verifierPubkey, params, timeoutMs = 30000) {
       reject(new Error('Timeout waiting for verification response'));
     }, timeoutMs);
 
-    pendingRequests.set(event.id, { resolve, reject, timeout });
+    pendingRequests.set(event.id, { resolve, reject, timeout, expect: [pubkeyHex] });
     // Send on ALL connected relays — the verifier may be on any of them
     const payload = JSON.stringify(['EVENT', event]);
     let sent = 0;
@@ -3437,7 +3535,9 @@ window.doWalletRecvOnchain = async function() {
 
     if (response.success) {
       const r = response.result || response;
-      if (r.funding_address) {
+      if (r.funding_address && !(await offerAddressUsable(r, deposit.ledger_id))) {
+        // shown nowhere: see offerAddressUsable
+      } else if (r.funding_address) {
         deposit.funding_address = r.funding_address;
         if (r.offer_id) deposit.offer_id = r.offer_id;
         saveState(); renderDeposits();
@@ -3469,6 +3569,30 @@ window.doWalletRecvOnchain = async function() {
     }
   } catch (e) { log(`Offer error: ${e.message}`, 'error'); }
 };
+
+// DEP-10: a member of the ledger's quorum cosigns an offer, and the answer that carries it is
+// only the word of whoever holds the operator's messaging key. An address whose cosignature
+// does not verify is not shown. What this wallet CANNOT check is that the cosigner sits in the
+// ledger's quorum (it does not read the chain), nor anything when the offer carries no
+// cosignature: both are shown with a warning that says so, not as safe.
+async function offerAddressUsable(r, ledgerId) {
+  if (r.cosign_signature && r.cosigner_pubkey) {
+    let valid = false;
+    try {
+      const sigData = buildOfferSigningData(ledgerId, r.offer_id, r.operator_id, r.funding_address, r.deadline_block);
+      valid = await verifyCosignature('deposits/offer_cosign', sigData, hexToBytes(r.cosigner_ledger_hash || '0'.repeat(64)),
+        hexToBytes(r.cosign_signature), hexToBytes(r.cosigner_pubkey));
+    } catch {}
+    if (!valid) {
+      log('Offer cosignature INVALID: its funding address is NOT shown. Do not pay an address from this answer.', 'error');
+      return false;
+    }
+    log(`Offer cosigned by ${r.cosigner_pubkey.slice(0, 12)}...; UNVERIFIED that this key is in the ledger's quorum (this wallet does not read the chain)`, 'error');
+    return true;
+  }
+  log('This offer carries NO cosignature: the address is the operator\'s word alone, UNVERIFIED', 'error');
+  return true;
+}
 
 function showRecvResult(text) {
   document.getElementById('wallet-recv-text').textContent = text;
@@ -4172,6 +4296,7 @@ window.doAddOffer = async function() {
 
     if (response.success) {
       const r = response.result || response;
+      if (!(await offerAddressUsable(r, selectedDeposit.ledger_id))) return;
       const addr = r.funding_address;
       selectedDeposit.funding_address = addr;
       if (r.offer_id) selectedDeposit.offer_id = r.offer_id;

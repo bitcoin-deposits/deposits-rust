@@ -7,6 +7,7 @@ pub mod ledger;
 pub mod payments;
 pub mod regtest;
 pub mod swap;
+pub mod view;
 
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{schnorr, Message, PublicKey, Secp256k1, SecretKey};
@@ -317,6 +318,7 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
         return Err("--subkey-of and --attestation-sig must be supplied together".into());
     }
 
+    let _ = DATA_DIR.set(data_dir.clone());
     Ok(WalletConfig {
         seed,
         network,
@@ -489,37 +491,186 @@ pub fn verify_offer_cosignature(
     }
 }
 
-/// Verify that a public key is a quorum member for a ledger by checking ledger history
-pub async fn verify_quorum_membership(
+/// Where the wallet keeps what it has read of each ledger's chain (`parse_config` sets it).
+pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Whether `ledger_id` was read over `transport` and could not be verified: what an operator
+/// said of it is then kept and shown as unverified.
+pub fn is_unverified(transport: &deposits_nostr::NostrTransport, ledger_id: &str) -> bool {
+    matches!(transport.responders(ledger_id), Some((_, false)))
+}
+
+/// The ledger's advertisement: the newest its operator (as the verified chain names it) signed.
+/// Anyone can publish one under a ledger's tag, with any fees, delegate and block height. For
+/// an unverified ledger it is the newest anyone published, and the caller was warned.
+pub async fn operator_ad(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
-    cosigner_pubkey: &PublicKey,
-) -> bool {
-    // Fetch ledger updates to check for QuorumAddMember operations
-    let updates = match transport.fetch_ledger_updates(ledger_id).await {
-        Ok(u) => u,
-        Err(e) => {
-            eprintln!(
-                "Warning: Failed to fetch ledger updates for verification: {}",
-                e
-            );
-            return false;
-        }
-    };
+) -> Result<Option<deposits_nostr::LedgerAdvertisement>, deposits_nostr::Error> {
+    if transport.responders(ledger_id).is_none() {
+        ledger_view(transport, ledger_id).await;
+    }
+    match transport.responders(ledger_id) {
+        Some((keys, true)) if !keys.is_empty() => Ok(transport
+            .fetch_ledger_advertisement_by(ledger_id, keys[0])
+            .await?
+            .filter(|ad| ad.operator_pubkey.get(2..) == Some(keys[0].to_hex().as_str()))),
+        _ => transport.fetch_ledger_advertisement(ledger_id).await,
+    }
+}
 
-    // Look for a QuorumAddMember operation that added this cosigner
-    for update in &updates {
-        if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-            if let LedgerOperation::QuorumAddMember { quorum_member, .. } = op {
-                // Compare x-coordinates (pubkeys may have different y-parity)
-                let cosigner_x = &cosigner_pubkey.serialize()[1..];
-                let member_x = &quorum_member.serialize()[1..];
-                if cosigner_x == member_x {
-                    return true;
-                }
-            }
-        }
+/// Read `ledger_id` ([`view::LedgerView`]) and say on stderr when it could not be verified.
+pub async fn ledger_view(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+) -> view::LedgerView {
+    let v = view::LedgerView::read(transport, ledger_id, DATA_DIR.get().map(|p| p.as_path())).await;
+    if v.verified().is_none() {
+        eprintln!(
+            "WARNING: ledger {}... {}",
+            &ledger_id[..16.min(ledger_id.len())],
+            v.standing()
+        );
+        eprintln!(
+            "         What follows about it is unverified: it is whatever the relays, and \
+             whoever the newest advertisement names, say."
+        );
+    }
+    v
+}
+
+/// The requests that change nothing and release nothing: an unverified ledger may still be
+/// asked these, and the answer shown as unverified.
+const QUESTIONS: &[&str] = &["balance_query", "offer_status", "quote_invoice"];
+
+/// How the wallet asks. Before the first request about a ledger it reads the ledger's chain
+/// ([`ledger_view`]), which tells the transport who may answer: a response from anyone else is
+/// dropped. A request that moves value is not sent about a ledger whose chain could not be
+/// verified. A request to an agent (a courier, a bridge) is answered by that agent's key alone.
+#[allow(async_fn_in_trait)]
+pub trait WalletRequests {
+    async fn request(
+        &self,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<String, deposits_nostr::Error>;
+    async fn request_ext(
+        &self,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+        subkey_credential: Option<(&str, &str)>,
+    ) -> Result<String, deposits_nostr::Error>;
+    async fn request_agent(
+        &self,
+        agent_pubkey: &str,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<String, deposits_nostr::Error>;
+}
+
+impl WalletRequests for deposits_nostr::NostrTransport {
+    async fn request(
+        &self,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<String, deposits_nostr::Error> {
+        self.request_ext(ledger_id, action, params, None).await
     }
 
-    false
+    async fn request_ext(
+        &self,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+        subkey_credential: Option<(&str, &str)>,
+    ) -> Result<String, deposits_nostr::Error> {
+        if self.responders(ledger_id).is_none() {
+            ledger_view(self, ledger_id).await;
+        }
+        if is_unverified(self, ledger_id) && !QUESTIONS.contains(&action) {
+            return Err(deposits_nostr::Error::Nostr(format!(
+                "refusing to send {action}: ledger {}... is UNVERIFIED. Nothing the relays \
+                 returned for it is proven to be its chain.",
+                &ledger_id[..16.min(ledger_id.len())]
+            )));
+        }
+        self.send_ledger_request_ext(ledger_id, action, params, subkey_credential)
+            .await
+    }
+
+    async fn request_agent(
+        &self,
+        agent_pubkey: &str,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<String, deposits_nostr::Error> {
+        let x_only = &agent_pubkey[agent_pubkey.len().saturating_sub(64)..];
+        let key = nostr_sdk::PublicKey::from_hex(x_only)
+            .map_err(|e| deposits_nostr::Error::Nostr(format!("agent key {agent_pubkey}: {e}")))?;
+        self.expect_responders(x_only, vec![key], true);
+        self.send_agent_request_on_ledger(agent_pubkey, ledger_id, action, params)
+            .await
+    }
+}
+
+/// Judge a `make_offer` answer before its funding address is shown (DEP-10). `Ok(true)`: the
+/// offer names the ledger's operator and a seated member's cosignature over exactly this offer
+/// (id, deposit, operator, address, deadline) verifies. `Ok(false)`: the ledger has no quorum,
+/// so there is nobody to cosign; the caller says so. `Err`: the address must not be shown.
+pub fn offer_vouched(
+    view: &view::LedgerView,
+    offer: Option<&serde_json::Value>,
+    deposit_id: &[u8; 16],
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let ledger = view.require("take a funding address for it")?;
+    let offer = offer.ok_or("the operator's answer carries no offer")?;
+    let text = |k: &str| offer.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    let key = |k: &str| hex::decode(text(k)).ok().and_then(|b| PublicKey::from_slice(&b).ok());
+    let refuse = |why: &str| -> Box<dyn std::error::Error> {
+        format!("the offer is not vouched for ({why}): NOT showing its funding address").into()
+    };
+    if key("operator_id") != Some(ledger.state.parent_pubkey) {
+        return Err(refuse("it does not name this ledger's operator"));
+    }
+    if ledger.state.quorum_members.is_empty() {
+        return Ok(false);
+    }
+    let cosigner = key("cosigner_pubkey").ok_or_else(|| refuse("it carries no cosignature"))?;
+    if !view.is_member(&cosigner) {
+        return Err(refuse("its cosigner is not in the ledger's quorum"));
+    }
+    let fixed = |k: &str, n: usize| hex::decode(text(k)).ok().filter(|b| b.len() == n);
+    let (Some(offer_id), Some(member_hash), Some(signature)) = (
+        fixed("offer_id", 32),
+        fixed("cosigner_ledger_hash", 32),
+        fixed("cosign_signature", 64),
+    ) else {
+        return Err(refuse("its cosignature is malformed"));
+    };
+    let deadline = offer.get("deadline_block").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if !verify_offer_cosignature(
+        &view.ledger_id,
+        offer_id.as_slice().try_into().unwrap(),
+        deposit_id,
+        &ledger.state.parent_pubkey,
+        text("funding_address"),
+        deadline,
+        &cosigner,
+        member_hash.as_slice().try_into().unwrap(),
+        signature.as_slice().try_into().unwrap(),
+    ) {
+        return Err(refuse("its cosignature does not verify"));
+    }
+    Ok(true)
+}
+
+/// Whether the chain of `view`'s ledger seats `cosigner_pubkey` in its quorum now. A
+/// `QuorumAddMember` read off a relay proves nothing: anyone can sign one.
+pub fn verify_quorum_membership(view: &view::LedgerView, cosigner_pubkey: &PublicKey) -> bool {
+    view.is_member(cosigner_pubkey)
 }

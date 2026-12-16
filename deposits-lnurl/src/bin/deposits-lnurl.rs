@@ -50,8 +50,12 @@ struct AppState {
     domain: String,
     min_msats: u64,
     max_msats: u64,
-    /// Pending make_invoice requests: request_event_id → oneshot sender
-    pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>>,
+    /// Reads ledgers' chains off the same relays (`deposits_wallet::wallet_cli::view`).
+    reader: deposits_nostr::NostrTransport,
+    /// Pending make_invoice requests: request_event_id → who may answer it (the ledger's
+    /// operator and its delegate) and the oneshot sender. The id is public, so anyone can
+    /// publish a 20102 that quotes it; theirs would be the invoice the payer pays.
+    pending: Mutex<HashMap<String, Pending>>,
     /// Cache of discovered ledger metadata (from Kind 39100 ads).
     /// Used to gift-wrap requests (operator_pubkey) and to clamp
     /// `maxSendable` on the LNURL metadata response
@@ -66,12 +70,17 @@ struct AppState {
     pending_zaps: Mutex<HashMap<String, PendingZap>>,
 }
 
+type Pending = (Vec<PublicKey>, tokio::sync::oneshot::Sender<serde_json::Value>);
+
 /// What we learned about a ledger from its Kind 39100 advertisement.
 /// Cached per ledger_id so we don't re-query relays on every callback.
 #[derive(Clone)]
 struct LedgerInfo {
     /// Operator's nostr pubkey — recipient of gift-wrapped requests.
     operator_pubkey: PublicKey,
+    /// The keys whose answer about this ledger counts: its operator, as its verified chain
+    /// names it, and the delegate that operator's own advertisement names.
+    responders: Vec<PublicKey>,
     /// Per-deposit balance cap (msats). 0 = unlimited.
     /// Reflected into LNURL `maxSendable`.
     max_deposit_balance_msats: u64,
@@ -79,6 +88,8 @@ struct LedgerInfo {
 
 /// Recorded NIP-57 zap request awaiting payment confirmation.
 struct PendingZap {
+    /// The ledger the invoice credits.
+    ledger_id: String,
     /// Original zap-request event JSON (Kind 9734) as the wallet sent
     /// it. Embedded verbatim into the eventual receipt as the
     /// `description` tag value, per NIP-57.
@@ -483,46 +494,41 @@ async fn discover_ledger_info(state: &AppState, ledger_id: &str) -> Option<Ledge
     if let Some(info) = state.ledger_info.lock().await.get(ledger_id).cloned() {
         return Some(info);
     }
-    let filter = Filter::new()
-        .kind(Kind::Custom(39100))
-        .custom_tag(SingleLetterTag::lowercase(Alphabet::L), [ledger_id])
-        .limit(1);
-    let events = state
-        .client
-        .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+    // Who operates the ledger is its chain's to say: anyone can publish an advertisement under
+    // a ledger's tag, naming itself operator and delegate, and would then be sent the request
+    // and believed about the invoice.
+    use deposits_wallet::wallet_cli::view::{nostr_key, LedgerView};
+    let view = LedgerView::read(&state.reader, ledger_id, None).await;
+    let Some(operator) = view.operator() else {
+        log::warn!(
+            "ledger {}…: {}",
+            &ledger_id[..16.min(ledger_id.len())],
+            view.standing()
+        );
+        return None;
+    };
+    let key = nostr_key(&operator);
+    // The delegate and the limits are the operator's to state, in an advertisement it signed
+    // (DEP-04 §Operator → Delegate Delegation).
+    let ad = state
+        .reader
+        .fetch_ledger_advertisement_by(ledger_id, key)
         .await
-        .ok()?;
-    let event = events.into_iter().max_by_key(|e| e.created_at)?;
-    // The ad's JSON body carries field-level limits.
-    //
-    // For messaging: the daemon's *delegate* Nostr pubkey is in
-    // `content.delegate_pubkey`. When present, gift-wrapped requests
-    // must be encrypted to that key (the daemon decrypts inbound NIP-04
-    // with its delegate secret). When absent (legacy daemon, pre-2026-05),
-    // fall back to the event's outer author pubkey — old daemons signed
-    // their own advertisements with the operator key, so author == the
-    // key that decrypts.
-    //
-    // See DEP-04 §Operator → Delegate Delegation.
-    let ad: serde_json::Value = serde_json::from_str(&event.content).ok()?;
+        .ok()
+        .flatten()
+        .filter(|ad| ad.operator_pubkey == hex::encode(operator.serialize()));
     let messaging_pubkey = ad
-        .get("delegate_pubkey")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .and_then(|hex_str| {
-            // Content carries 33-byte compressed; nostr_sdk wants xonly.
-            let bytes = hex::decode(hex_str).ok()?;
-            let secp_pk = bitcoin::secp256k1::PublicKey::from_slice(&bytes).ok()?;
-            let xonly = secp_pk.x_only_public_key().0;
-            PublicKey::from_slice(&xonly.serialize()).ok()
-        })
-        .unwrap_or(event.pubkey);
+        .as_ref()
+        .and_then(|ad| ad.expected_responder())
+        .unwrap_or(key);
+    let mut responders = vec![key];
+    if messaging_pubkey != key {
+        responders.push(messaging_pubkey);
+    }
     let info = LedgerInfo {
         operator_pubkey: messaging_pubkey,
-        max_deposit_balance_msats: ad
-            .get("max_deposit_balance_msats")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
+        responders,
+        max_deposit_balance_msats: ad.map_or(0, |ad| ad.max_deposit_balance_msats),
     };
     state
         .ledger_info
@@ -594,7 +600,9 @@ fn gift_wrap_request(
 /// Try to gift-unwrap a kind-20102 response addressed to us.
 /// Returns the inner response JSON on success, or None if the event isn't
 /// a wrap or decryption fails.
-fn gift_unwrap_response(recipient: &Keys, event: &Event) -> Option<serde_json::Value> {
+/// The response a wrap carries, and who sealed it (which the decryption proves: only that key
+/// and ours derive the shared secret).
+fn gift_unwrap_response(recipient: &Keys, event: &Event) -> Option<(serde_json::Value, PublicKey)> {
     // Outer: encrypted by throwaway sender to us.
     let seal_json = nip04::decrypt(recipient.secret_key(), &event.pubkey, &event.content).ok()?;
     let seal: serde_json::Value = serde_json::from_str(&seal_json).ok()?;
@@ -605,7 +613,7 @@ fn gift_unwrap_response(recipient: &Keys, event: &Event) -> Option<serde_json::V
     let rumor_json = nip04::decrypt(recipient.secret_key(), &seal_pubkey, seal_content).ok()?;
     let rumor: serde_json::Value = serde_json::from_str(&rumor_json).ok()?;
     let inner_content = rumor.get("content")?.as_str()?;
-    serde_json::from_str(inner_content).ok()
+    Some((serde_json::from_str(inner_content).ok()?, seal_pubkey))
 }
 
 /// GET /lnurl/callback/<deposit_id>?amount=<msats>
@@ -676,11 +684,14 @@ async fn make_lnurl_invoice(
         content["description_hash"] = serde_json::Value::String(dh.clone());
     }
 
-    // Try to gift-wrap to the operator. Falls back to plaintext if the ad
-    // hasn't propagated yet (matches the web wallet's pre-discovery behavior).
-    let operator_pk = discover_ledger_info(&state, &ledger_id)
-        .await
-        .map(|i| i.operator_pubkey);
+    // Gift-wrap to the operator. A ledger whose chain cannot be verified has no known
+    // operator, and whoever answered for it would be handing the payer an invoice of its own.
+    let Some(info) = discover_ledger_info(&state, &ledger_id).await else {
+        return Err(lnurl_err(
+            "This ledger's chain could not be verified from the relays; no invoice is served for it.",
+        ));
+    };
+    let operator_pk = Some(info.operator_pubkey);
     let (event, wrapped) = match operator_pk {
         Some(recipient) => {
             let wrap = gift_wrap_request(
@@ -713,7 +724,11 @@ async fn make_lnurl_invoice(
 
     // Set up response listener
     let (tx, rx) = tokio::sync::oneshot::channel();
-    state.pending.lock().await.insert(event_id.clone(), tx);
+    state
+        .pending
+        .lock()
+        .await
+        .insert(event_id.clone(), (info.responders.clone(), tx));
 
     // Refresh the kind-20102 response subscription RIGHT BEFORE sending.
     //
@@ -841,6 +856,7 @@ async fn make_lnurl_invoice(
         state.pending_zaps.lock().await.insert(
             payment_hash.clone(),
             PendingZap {
+                ledger_id: ledger_id.clone(),
                 request_json: raw,
                 bolt11: invoice.to_string(),
                 recipient_pubkey,
@@ -1068,7 +1084,7 @@ async fn handle_response_event(state: &AppState, event: &Event) {
         return;
     };
     let mut pending = state.pending.lock().await;
-    let Some(tx) = pending.remove(&req_id) else {
+    let Some((responders, _)) = pending.get(&req_id) else {
         // A 20102 reached us but matched no outstanding request. Distinguishes
         // "operator never responded / response lost in transport" (no log here
         // at all) from "response arrived but correlation id mismatched".
@@ -1083,7 +1099,24 @@ async fn handle_response_event(state: &AppState, event: &Event) {
     // response, wrapped → wrapped.
     let parsed = serde_json::from_str::<serde_json::Value>(&event.content)
         .ok()
+        .map(|r| (r, event.pubkey))
         .or_else(|| gift_unwrap_response(&state.keys, event));
+    let parsed = match parsed {
+        Some((_, by)) if !answers_for(responders, &by) => {
+            // Not the ledger's operator: leave the request waiting for the one that is.
+            log::warn!(
+                "dropped a kind-20102 for #e={}… from {}: not this ledger's operator",
+                &req_id[..16.min(req_id.len())],
+                &by.to_hex()[..16]
+            );
+            return;
+        }
+        Some((response, _)) => Some(response),
+        None => None,
+    };
+    let Some((_, tx)) = pending.remove(&req_id) else {
+        return;
+    };
     match parsed {
         Some(response) => {
             let success = response
@@ -1106,6 +1139,73 @@ async fn handle_response_event(state: &AppState, event: &Event) {
     }
 }
 
+/// Whether `by` may answer a request about a ledger whose operator and delegate are `responders`.
+fn answers_for(responders: &[PublicKey], by: &PublicKey) -> bool {
+    responders.contains(by)
+}
+
+/// Whether the ledger's verified chain holds an `InvoiceCredit` for `payment_hash` (hex): the
+/// only thing a zap receipt may be published for.
+fn credited(view: &deposits_wallet::wallet_cli::view::LedgerView, payment_hash: &str) -> bool {
+    use deposits_core::messages::LedgerOperation;
+    view.ops().iter().any(|(_, op)| {
+        matches!(op, LedgerOperation::InvoiceCredit { payment_hash: h, .. } if hex::encode(h) == payment_hash)
+    })
+}
+
+#[cfg(test)]
+mod verified_tests {
+    use super::*;
+    use deposits_core::tlv::TlvDecode;
+    use deposits_core::SignedLedgerUpdate;
+    use deposits_wallet::wallet_cli::view::LedgerView;
+
+    /// A case of the shared vector, as the view of a relay that returned exactly its updates.
+    fn view(name: &str) -> LedgerView {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../deposits-node/tests/vectors/verified_chain.json"
+        ))
+        .unwrap();
+        let c = v["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        let updates: Vec<SignedLedgerUpdate> = c["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+            .collect();
+        LedgerView::of(c["ledger_id"].as_str().unwrap(), &updates)
+    }
+
+    /// A zap receipt says an invoice was paid and credited. The vector's chain credits the
+    /// invoice with payment hash 03..03; the same updates without their LedgerOpen prove
+    /// nothing, and a hash no credit carries is no credit, whatever a Kind 9100 tag says.
+    #[test]
+    fn a_receipt_needs_a_credit_on_the_verified_chain() {
+        let paid = hex::encode([3u8; 32]);
+        assert!(credited(&view("the chain, as a relay returns it"), &paid));
+        assert!(!credited(&view("without its LedgerOpen"), &paid));
+        assert!(!credited(&view("with a gap"), &paid));
+        assert!(!credited(&view("the chain, as a relay returns it"), &hex::encode([4u8; 32])));
+    }
+
+    /// The invoice served to a payer is the ledger's operator's (or its delegate's), not that
+    /// of whoever quotes the request's id first.
+    #[test]
+    fn only_the_ledgers_operator_answers() {
+        let v = view("the chain, as a relay returns it");
+        let operator = deposits_wallet::wallet_cli::view::nostr_key(&v.operator().unwrap());
+        let stranger = Keys::generate().public_key();
+        assert!(answers_for(&[operator], &operator));
+        assert!(!answers_for(&[operator], &stranger));
+        assert!(view("without its LedgerOpen").operator().is_none());
+    }
+}
+
 async fn handle_ledger_update_event(state: &AppState, event: &Event) {
     // Look for the operator-emitted `payment_hash` tag (set on
     // InvoiceCredit ops — see deposits-node/src/nostr.rs:1373). Match
@@ -1118,6 +1218,28 @@ async fn handle_ledger_update_event(state: &AppState, event: &Event) {
         }
     });
     let Some(ph) = payment_hash else { return };
+    let Some(ledger_id) = state
+        .pending_zaps
+        .lock()
+        .await
+        .get(&ph)
+        .map(|z| z.ledger_id.clone())
+    else {
+        return;
+    };
+    // The tag is anyone's to put on a Kind 9100 event. A receipt says the invoice was paid and
+    // credited: that is an InvoiceCredit for this hash on the ledger's verified chain.
+    use deposits_wallet::wallet_cli::view::LedgerView;
+    let view = LedgerView::read(&state.reader, &ledger_id, None).await;
+    if !credited(&view, &ph) {
+        log::warn!(
+            "a kind-9100 tagged payment_hash={}… is no credit on the chain of {}… ({}); no receipt",
+            &ph[..16.min(ph.len())],
+            &ledger_id[..16.min(ledger_id.len())],
+            view.standing()
+        );
+        return;
+    }
     let zap = state.pending_zaps.lock().await.remove(&ph);
     let Some(zap) = zap else { return };
     log::info!(
@@ -1207,9 +1329,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .subscribe(vec![response_filter, credit_filter], None)
         .await?;
 
+    let reader = deposits_nostr::NostrTransportBuilder::new(
+        bitcoin::secp256k1::SecretKey::from_slice(&keys.secret_key().to_secret_bytes())?,
+    )
+    .relays(relay_urls.iter().cloned())
+    .build()
+    .await?;
     let state = Arc::new(AppState {
         keys,
         client,
+        reader,
         domain,
         min_msats: min_sats * 1000,
         max_msats: max_sats * 1000,

@@ -1,10 +1,10 @@
+use super::WalletRequests;
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use chrono::Utc;
 
 use super::{
     deposit_record_identity, derive_secret_key, derive_secret_key_at_index, load_deposit_key_index,
-    parse_config, save_deposit_key_index, verify_offer_cosignature, verify_quorum_membership,
-    NostrTransportBuilder,
+    parse_config, save_deposit_key_index, NostrTransportBuilder,
 };
 
 /// Tag a deposit's `deposits.json` entry with a sync failure so
@@ -137,7 +137,7 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         (lid, Some(ad))
     } else {
         // Fetch the advertisement for the full ledger ID
-        let ad = transport.fetch_ledger_advertisement(&ledger_id).await?;
+        let ad = super::operator_ad(&transport, &ledger_id).await?;
         (ledger_id, ad)
     };
 
@@ -159,10 +159,9 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         .flatten()
         .map(|(_, h)| h)
         .unwrap_or(0);
-    let quorum_expiry = transport
-        .fetch_latest_quorum_expiry(&ledger_id)
-        .await
-        .unwrap_or(None);
+    // Off the ledger's verified chain: a `QuorumBegin` read off a relay is anyone's.
+    let view = super::ledger_view(&transport, &ledger_id).await;
+    let quorum_expiry = view.require("open a deposit on it")?.state.quorum_expiry;
     if let (Some(expiry), tip) = (quorum_expiry, chain_tip) {
         if tip > 0 {
             if tip >= expiry {
@@ -256,7 +255,7 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
     let mut attempted_verify = false;
     loop {
         let open_request_id = transport
-            .send_ledger_request_ext(
+            .request_ext(
                 &ledger_id,
                 "deposit_open",
                 open_params.clone(),
@@ -671,7 +670,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         .await?;
 
     // Fetch advertisement for fee structure
-    let advertisement = transport.fetch_ledger_advertisement(ledger_id).await?;
+    let advertisement = super::operator_ad(&transport, ledger_id).await?;
     let (fee_fixed, fee_bps, fee_frequency) = if let Some(ref ad) = advertisement {
         let period = if ad.fee_period_blocks > 0 {
             ad.fee_period_blocks
@@ -702,7 +701,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     println!("Sending offer request to operator...");
 
     let request_id = transport
-        .send_ledger_request(ledger_id, "make_offer", request_params)
+        .request(ledger_id, "make_offer", request_params)
         .await?;
 
     println!("  Request ID: {}...", &request_id[..16]);
@@ -715,8 +714,28 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     match transport.wait_for_response(&request_id, 60000).await {
         Ok(response) => {
             if response.success {
+                // The node sends the offer as an object or as its JSON text.
+                let parsed = match response.result.as_ref() {
+                    Some(serde_json::Value::String(text)) => serde_json::from_str(text).ok(),
+                    other => other.cloned(),
+                };
+                // DEP-10: a member of the quorum cosigns the offer, and that signature is what
+                // makes an unpaid credit the quorum's to answer for. The answer alone is the
+                // word of whoever holds the operator's messaging key; an address in it is
+                // shown only once the offer's cosignature verifies.
+                let view = super::ledger_view(&transport, ledger_id).await;
+                let vouched = super::offer_vouched(
+                    &view,
+                    parsed.as_ref(),
+                    &deposits_core::types::compute_deposit_id(&descriptor),
+                )?;
                 println!("Offer accepted!");
-                let result = response.result.as_ref();
+                if !vouched {
+                    println!();
+                    println!("WARNING: this ledger has no quorum, so no member cosigned this offer.");
+                    println!("         The address below is its operator's word alone: UNVERIFIED.");
+                }
+                let result = parsed.as_ref();
                 let funding_address = result
                     .and_then(|r| r.get("funding_address").and_then(|v| v.as_str()))
                     .map(|s| s.to_string());
@@ -928,6 +947,10 @@ pub async fn show_balance(args: &[String]) -> Result<(), Box<dyn std::error::Err
         };
 
         let id_short = &id_hex[..8.min(id_hex.len())];
+        let unverified = match deposit.get("unverified").and_then(|v| v.as_bool()) {
+            Some(true) => "  UNVERIFIED (the ledger's chain could not be checked)",
+            _ => "",
+        };
         if let Some(reason) = sync_error_reason {
             any_stale = true;
             println!(
@@ -936,13 +959,13 @@ pub async fn show_balance(args: &[String]) -> Result<(), Box<dyn std::error::Err
             );
         } else if locked > 0 {
             println!(
-                "  {} {} {:>10} sats  ({})  [{} pending]",
-                status_symbol, alias, amount, id_short, locked
+                "  {} {} {:>10} sats  ({})  [{} pending]{}",
+                status_symbol, alias, amount, id_short, locked, unverified
             );
         } else {
             println!(
-                "  {} {} {:>10} sats  ({})",
-                status_symbol, alias, amount, id_short
+                "  {} {} {:>10} sats  ({}){}",
+                status_symbol, alias, amount, id_short, unverified
             );
         }
 
@@ -1081,7 +1104,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 });
 
                 let request_id = transport
-                    .send_ledger_request(ledger_id, "balance_query", params)
+                    .request(ledger_id, "balance_query", params)
                     .await?;
                 eprintln!("  {} sent balance_query ({}...)", alias, &request_id[..16]);
 
@@ -1138,6 +1161,19 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                                     updated = true;
                                 }
 
+                                // Whoever answered for a ledger whose chain we could not
+                                // verify is only whoever an advertisement names.
+                                let unverified = super::is_unverified(&transport, ledger_id);
+                                if unverified
+                                    != deposit
+                                        .get("unverified")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false)
+                                {
+                                    deposit["unverified"] = serde_json::json!(unverified);
+                                    updated = true;
+                                }
+
                                 // A successful query clears any prior
                                 // sync error marker so `show_balance`
                                 // stops flagging this deposit.
@@ -1189,9 +1225,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 })
             };
 
-            let request_id = transport
-                .send_ledger_request(ledger_id, "offer_status", params)
-                .await?;
+            let request_id = transport.request(ledger_id, "offer_status", params).await?;
 
             // Wait for response (with timeout)
             let start = std::time::Instant::now();

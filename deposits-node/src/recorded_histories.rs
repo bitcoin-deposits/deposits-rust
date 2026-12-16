@@ -215,3 +215,73 @@ fn loaded_histories() {
         });
     }
 }
+
+/// Which recorded logs hold an update that breaks a rule (`deposits_core::chain::first_rule_break`):
+/// a replica that refuses such an update, where today it applies it, would stop there.
+/// `RECORDED=dir:dir cargo test --release -p deposits-node --lib recorded_rule_breaks -- --ignored --nocapture`
+#[test]
+#[ignore = "reads the ledger directories named by RECORDED"]
+fn recorded_rule_breaks() {
+    for dir in std::env::var("RECORDED").unwrap().split(':') {
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .collect();
+        paths.sort_by_key(|p| std::cmp::Reverse(p.metadata().map_or(0, |m| m.len())));
+        let queue = std::sync::Mutex::new(paths.into_iter());
+        let out = std::sync::Mutex::new((0usize, 0usize, 0usize, Vec::<String>::new()));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| loop {
+                    let Some(p) = queue.lock().unwrap().next() else {
+                        return;
+                    };
+                    let id = p.file_stem().unwrap().to_string_lossy().into_owned();
+                    let l = DepositsHandler::load_ledger_log(&id, &p, false);
+                    let verdict = l.as_ref().map(|l| {
+                        let whole = deposits_core::chain::first_rule_break(&l.history);
+                        // A fork's log starts from a snapshot: judge it behind its parent's
+                        // history up to the update it forks from.
+                        let joined = match (&whole, id.split_once('_'), l.history.first()) {
+                            (Err(_), Some((parent, _)), Some(first)) => {
+                                let at = p.with_file_name(format!("{parent}.jsonl"));
+                                DepositsHandler::load_ledger_log(parent, &at, false).and_then(|pl| {
+                                    let cut = pl
+                                        .history
+                                        .iter()
+                                        .position(|u| u.chain_hash() == first.previous_hash)?;
+                                    let mut all = pl.history[..=cut].to_vec();
+                                    all.extend(l.history.iter().cloned());
+                                    Some(deposits_core::chain::first_rule_break(&all).map(|b| {
+                                        b.map(|(seq, rule)| (seq, format!("{rule} [fork joined at {}]", cut + 1)))
+                                    }))
+                                })
+                            }
+                            _ => None,
+                        };
+                        (l.history.len(), joined.unwrap_or(whole))
+                    });
+                    let mut o = out.lock().unwrap();
+                    o.0 += 1;
+                    match verdict {
+                        None => o.3.push(format!("NOTLOADED {id}")),
+                        Some((n, Ok(None))) => o.1 += n,
+                        Some((n, Ok(Some((seq, rule))))) => {
+                            o.1 += n;
+                            o.2 += 1;
+                            o.3.push(format!("RULEBREAK {id} seq {seq} of {n}: {rule}"));
+                        }
+                        Some((n, Err(e))) => o.3.push(format!("NOREPLAY {id} ({n} updates): {e}")),
+                    }
+                });
+            }
+        });
+        let (files, updates, broken, mut lines) = out.into_inner().unwrap();
+        lines.sort();
+        println!("{dir}: {files} logs, {updates} updates replayed, {broken} logs with a rule break");
+        for l in lines {
+            println!("  {l}");
+        }
+    }
+}
