@@ -665,6 +665,29 @@ impl Node {
             threshold,
             std::time::Instant::now(),
         );
+        // The set the update's cosignatures are judged against (`validate_signed_update`).
+        {
+            use deposits_core::TlvDecode;
+            let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+            if let Some(arc) = arc {
+                let l = arc.read().unwrap();
+                let who = if !l.state.quorum_members.is_empty() {
+                    &l.state.quorum_members
+                } else {
+                    &l.state.next_quorum_members
+                };
+                let judged = !l.state.quorum_members.is_empty()
+                    || matches!(
+                        deposits_core::LedgerOperation::tlv_decode(&update.message),
+                        Ok(deposits_core::LedgerOperation::QuorumBegin { .. })
+                    );
+                if judged {
+                    let _ = collector
+                        .eligible
+                        .set(who.iter().map(|m| m.pubkey).collect());
+                }
+            }
+        }
         if collector.count() >= threshold {
             tracing::info!(
                 "[COSIGN] seq={} {}/{} cosigs already held from an earlier attempt",

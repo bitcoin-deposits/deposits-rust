@@ -150,6 +150,18 @@ mod tests {
         assert_eq!(c.count(), 1);
     }
 
+    /// A valid signature by a key outside the quorum would have the whole update refused.
+    #[test]
+    fn a_signature_from_outside_the_quorum_is_not_taken() {
+        let (data, now) = (b"cosign data".to_vec(), Instant::now());
+        let mut rounds = CosignRounds::default();
+        let c = rounds.begin(&data, 1, now);
+        let _ = c.eligible.set(vec![answer(1, &data).cosigner_pubkey]);
+        assert!(!c.add(answer(2, &data)));
+        assert_eq!(c.count(), 0);
+        assert!(c.add(answer(1, &data)));
+    }
+
     #[test]
     fn another_update_is_another_round_and_old_rounds_expire() {
         let now = Instant::now();
