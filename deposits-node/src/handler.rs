@@ -2134,10 +2134,8 @@ impl DepositsHandler {
         completed: &[SignedLedgerUpdate],
         first: u64,
     ) -> Option<Vec<SignedLedgerUpdate>> {
-        let file = self.data_dir.join("ledgers").join(format!("{ledger_id}.jsonl"));
-        let rows = Self::read_persisted_history_at(&self.data_dir, ledger_id)
-            .filter(|_| file.exists())?;
-        let mut by_hash: HashMap<[u8; 32], SignedLedgerUpdate> = rows
+        let mut by_hash: HashMap<[u8; 32], SignedLedgerUpdate> =
+            Self::read_persisted_history_at(&self.data_dir, ledger_id)?
             .into_iter()
             .filter(|u| u.sequence_number < first)
             .map(|u| (u.chain_hash(), u))

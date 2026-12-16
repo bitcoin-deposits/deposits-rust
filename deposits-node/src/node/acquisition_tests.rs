@@ -864,6 +864,307 @@ async fn a_lapsed_vault_moves_through_its_tiers_into_the_next_quorums() {
     }
 }
 
+/// Its first quorum seated, the custodian rotates as any operator does: into the same members' next
+/// vault. Returns that `QuorumBegin`, every replica at the tip.
+async fn rotates_again(w: &World) -> LedgerOperation {
+    let first = w.settle(6).await.unwrap();
+    w.mine(3);
+    in_step(w).await;
+    let seated: Vec<_> = w
+        .w
+        .ledger(&w.id)
+        .state
+        .quorum_members
+        .iter()
+        .map(|m| (m.pubkey, m.ledger_id.clone()))
+        .collect();
+    let node = w.w.node.clone();
+    node.ask_consents(&w.id, &seated, w.net.chain.tip())
+        .await
+        .unwrap();
+    let id = w.id.clone();
+    let rotation = tokio::spawn(async move {
+        node.rotate_reserves_to_quorum(&id, None, None, None, None)
+            .await
+    });
+    for _ in 0..600 {
+        if rotation.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        w.mine(1);
+    }
+    rotation.await.unwrap().unwrap();
+    in_step(w).await;
+    let history = w.w.ledger(&w.id).history;
+    let qb = ops(&history)
+        .into_iter()
+        .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+        .unwrap();
+    assert_ne!(w.vault_of(&qb).0, w.vault_of(&first).0);
+    assert_eq!(
+        w.net
+            .chain
+            .spender(w.vault_of(&first).0)
+            .map(|t| t.compute_txid()),
+        Some(w.vault_of(&qb).0.txid),
+        "the first vault went whole into the second"
+    );
+    qb
+}
+
+/// The rungs of a custodian's ordinary rotation, and the vault they pay, are rebuilt by every
+/// cosigner under the operator in force: the custodian, not the key the ledger was opened by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custodian_rotates_again_like_any_operator() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let qb = rotates_again(&w).await;
+    let net = bitcoin::Network::Regtest;
+    let script = super::acquisition_rules::declared_vault_script(&qb, &w.w.pk(), net).unwrap();
+    let vault = w.vault_of(&qb).0;
+    let tx = w.net.chain.get_tx(&vault.txid).unwrap().unwrap();
+    assert_eq!(tx.output[0].script_pubkey, script);
+    for t in w.everyone() {
+        let l = t.ledger(&w.id);
+        assert_eq!(l.state.operator_key, w.w.pk());
+        assert_eq!(
+            super::vault_watch::current_vault(&l.history).map(|v| v.0),
+            Some(vault)
+        );
+    }
+}
+
+/// The custodian cheats after its second rotation: every member of its quorum disputes it over its
+/// latest vault and they confiscate that; nothing of the dispute it won the ledger by is in the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let qb = rotates_again(&w).await;
+    let held = w.w.ledger(&w.id);
+    let seated = w.vault_of(&qb).3;
+    let members: Vec<&TestNode> = w.ms.iter().filter(|m| seated.contains(&m.pk())).collect();
+    for m in &members {
+        let key = m.pk().x_only_public_key().0;
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        w.net.chain.fund(m.script(), 60_000_000);
+        w.net
+            .chain
+            .fund(ScriptBuf::new_p2tr(&secp, key, None), 60_000_000);
+    }
+    let fork_point = held.state.sequence;
+    for n in [1u8, 2] {
+        let mut c = Chain {
+            updates: held.history.clone(),
+            ..w.chain.clone()
+        };
+        let credit = LedgerOperation::OnchainCredit {
+            txid: [n; 32],
+            vout: 0,
+            deposit_id: deposits_core::compute_deposit_id(&format!("pk({})", kp(99).public_key())),
+            amount: 1_000_000,
+            funding_address: "bcrt1qfund".into(),
+            commitment: None,
+        };
+        c.push(&w.w.kp, credit, w.net.chain.tip(), &[]);
+        w.publish(&w.w, c.updates.last().unwrap()).await;
+    }
+    let vault = w.vault_of(&qb).0;
+    for m in &members {
+        let key = crate::handler::DepositsHandler::fork_tracking_key(&w.id, fork_point, &m.pk());
+        let mut seen = None;
+        for _ in 0..200 {
+            let fork = m.node.handler.ledgers.lock().unwrap().get(&key).cloned();
+            seen = fork.map(|f| f.read().unwrap().clone());
+            let armed = |l: &deposits_core::ledger::Ledger| {
+                l.state.dispute_state == deposits_core::types::DisputeState::Armed
+            };
+            if seen.as_ref().is_some_and(armed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let fork = seen.unwrap_or_else(|| {
+            panic!(
+                "no dispute of {fork_point}: {:?}",
+                m.node.handler.ledgers.lock().unwrap().keys().collect::<Vec<_>>()
+            )
+        });
+        let own = super::armers::own_dispute(&fork.history, &m.pk());
+        assert_eq!(
+            fork.state.dispute_state,
+            deposits_core::types::DisputeState::Armed
+        );
+        assert!(matches!(
+            ops(own)[0],
+            LedgerOperation::DisputeEnter { last_valid_sequence, ref reason, .. }
+                if last_valid_sequence == fork_point && reason != "quorum_expired"
+        ));
+        let scope = deposits_core::rotation_order::dispute_scope(&fork.history);
+        assert_eq!(
+            deposits_core::rotation_order::vault_at_fork(&scope),
+            Some(vault)
+        );
+        assert_eq!(
+            m.node.dispute_vault_spent(&w.id, fork_point).await,
+            Some(false)
+        );
+    }
+    // Its quorum confiscates that vault.
+    for _ in 0..60 {
+        if w.net.chain.spender(vault).is_some() {
+            break;
+        }
+        for m in &members {
+            m.node.initiate_confiscations().await;
+            m.node.collect_confiscation_signatures().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        w.mine(1);
+    }
+    let tx = w
+        .net
+        .chain
+        .spender(vault)
+        .expect("the members confiscate it");
+    // As any judge rebuilds it, from the relays and its own view of the proofs: all three armed.
+    let m = members[0];
+    let ups = m.node.fetch_settled_updates(&w.id).await;
+    let grounds = m
+        .node
+        .grounds_verdicts(&deposits_core::rotation_order::dispute_scope(&ups))
+        .await;
+    let chain = m.node.wallet.chain_backend();
+    let at = chain.get_tx_block_height(&tx.compute_txid()).unwrap();
+    let net = bitcoin::Network::Regtest;
+    let arms = super::confiscation_rebuild::rebuild_arm_set(
+        &*chain,
+        &w.chain.id,
+        &ups,
+        net,
+        &tx,
+        at,
+        &grounds,
+    );
+    assert_eq!(arms.map(|a| a.len()), Ok(3));
+}
+
+/// A loser of the lottery that names the winner's claim (and pays a vault out of it, as it could
+/// had the winner's claim paid its address), or a spend that only looks like a claim of its own:
+/// a member that holds its chain, as a build that did not judge the acquire left it, signs neither
+/// its `QuorumBegin` nor the move of a vault it calls lapsed. From the relays it follows the winner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loser_gets_no_signature_for_a_vault_of_its_own() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let (thief, ms) = w.ms.split_first().unwrap();
+    let own_id = |t: &TestNode| hex::encode(Chain::open(&t.kp, "bcrt1qown", 0, 0).id);
+    let stray = w.net.chain.fund(thief.script(), 49_000_500);
+    let like_a_claim = claimed(&w.net, stray, &thief.kp, thief.script(), 49_000_000);
+    let lvs = w
+        .chain
+        .ops()
+        .iter()
+        .position(|o| matches!(o, LedgerOperation::DisputeEnter { .. }))
+        .unwrap();
+    for m in ms {
+        let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+        let join = LedgerOperation::QuorumJoin {
+            operator_id: w.chain.opener,
+            ledger_id: w.id.clone(),
+            membership_expires: 9000,
+        };
+        own.push(&m.kp, join, 1999, &[]);
+        m.hold(&own);
+    }
+    for (claim, why) in [(w.claim, "others-claim"), (like_a_claim, "not-this-lottery")] {
+        let mut c = w.chain.clone();
+        let theirs = c.updates.split_off(lvs);
+        // Its own dispute, in the winner's words.
+        for op in ops(&theirs) {
+            let op = match op {
+                LedgerOperation::DisputeAcquire {
+                    new_reserves_address,
+                    confiscation_txid,
+                    ..
+                } => LedgerOperation::DisputeAcquire {
+                    new_custodian: thief.pk(),
+                    claim_txid: *claim.txid.as_ref(),
+                    new_reserves_address,
+                    confiscation_txid,
+                },
+                LedgerOperation::QuorumAddMember { .. } => continue,
+                op => op,
+            };
+            let at = if matches!(op, LedgerOperation::DisputeAcquire { .. }) {
+                1990
+            } else {
+                1802
+            };
+            c.push(&thief.kp, op, at, &[]);
+        }
+        for m in ms {
+            let op = add(&c, &thief.kp, &m.kp, &own_id(m), Some(9000));
+            c.push(&thief.kp, op, 1995, &[]);
+        }
+        let spec = VaultSpec {
+            members: ms.iter().map(|m| m.pk().to_string()).collect(),
+            quorum_expiry: 5000,
+            ledger_hash: hex::encode(c.tip()),
+            protocol_version: deposits_core::ruleset::CURRENT.into(),
+        };
+        let out = spec
+            .output(&thief.pk(), bitcoin::Network::Regtest)
+            .unwrap();
+        let mut tx = spend_of(
+            claim,
+            bitcoin::Witness::new(),
+            thief.pk().x_only_public_key().0,
+            48_999_700,
+        );
+        tx.output[0].script_pubkey = out.script_pubkey();
+        let vault = OutPoint::new(w.net.chain.confirm(tx.clone()), 0);
+        let refs = ms
+            .iter()
+            .map(|m| QuorumMemberRef::new(m.pk(), own_id(m)))
+            .collect();
+        let address = out.address.to_string();
+        let qb = begin(address, vault, &spec, refs, 29_399_820_000, 19_599_880_000);
+        let mut d = c.clone();
+        d.push(&thief.kp, qb, w.net.chain.tip(), &[]);
+        let u = d.updates.last().unwrap();
+        let params = serde_json::json!({
+            "sequence_number": u.sequence_number,
+            "cosign_data_hex": hex::encode(u.cosign_data()),
+            "content_hash_hex": hex::encode(u.content_hash),
+            "message_type": u.message_type,
+        });
+        tx.input[0].previous_output = vault;
+        let move_ = serde_json::json!({
+            "unsigned_tx": bitcoin::consensus::encode::serialize_hex(&tx),
+            "tier_index": 0,
+            "vault": spec,
+            "next_vault": spec,
+        });
+        for m in ms {
+            m.hold(&c);
+            let req = request("cosign_update", &w.id, params.clone());
+            let (ok, _, e) = m.node.process_cosign_request(&req).await;
+            let e = e.unwrap_or_default();
+            assert!(!ok && e.contains("does not bind") && e.contains(why), "{e}");
+            let req = request("acquisition_sign", &w.id, move_.clone());
+            let (ok, _, e) = m.node.process_acquisition_sign_request(&req).await;
+            let e = e.unwrap_or_default();
+            assert!(!ok && e.contains("does not bind") && e.contains(why), "{e}");
+        }
+        for u in &c.updates[lvs..] {
+            w.publish(thief, u).await;
+        }
+        for m in ms {
+            m.node.reimport_joined_ledger(&w.id).await.unwrap();
+            assert_eq!(m.ledger(&w.id).state.operator_key, w.w.pk(), "{why}");
+        }
+    }
+}
+
 /// The same, with the first spend never mined: it is outbid, and whichever confirms is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spend_still_unmined_when_its_quorum_lapses_is_outbid() {
@@ -1143,6 +1444,175 @@ async fn the_coin_that_pays_is_not_pledged() {
     assert!(w.w.node.acquisition_coins(&w.id).is_empty());
     let other = "ee".repeat(32);
     assert!(w.w.node.pledge_exclusion(&other).taken.contains(&coin));
+}
+
+/// A cosigned offer of `cosigner`'s for a deposit on `c` paid by (`txid`, 0) in block 40, and the
+/// update at `proof_sequence` that should have followed its credit.
+fn offer_proof(
+    c: &Chain,
+    accused: &Keypair,
+    cosigner: &Keypair,
+    txid: [u8; 32],
+    proof_sequence: u64,
+) -> deposits_core::fraud::FraudProof {
+    use deposits_core::fraud::{FraudEvidence, FraudProof, FraudProofType};
+    let descriptor = format!("pk({})", kp(99).public_key());
+    let deposit_id = deposits_core::compute_deposit_id(&descriptor);
+    let ledger_id = hex::encode(c.id);
+    let digest = deposits_core::signature_utils::offer_cosign_signing_message(
+        &ledger_id,
+        &[3; 32],
+        &deposit_id,
+        &accused.public_key(),
+        "bcrt1qfund",
+        600,
+        &[0xdd; 32],
+    );
+    let sig = bitcoin::secp256k1::Secp256k1::new().sign_schnorr_no_aux_rand(
+        &bitcoin::secp256k1::Message::from_digest(digest),
+        cosigner,
+    );
+    FraudProof {
+        proof_type: FraudProofType::UncreditedOnchainPayment,
+        accused: accused.public_key().to_string(),
+        ledger_id,
+        evidence: FraudEvidence::UncreditedOnchain {
+            offer_id: hex::encode([3; 32]),
+            deposit_id: hex::encode(deposit_id),
+            descriptor,
+            funding_address: "bcrt1qfund".into(),
+            accused_operator_pubkey: accused.public_key().to_string(),
+            deadline_block: 600,
+            cosigner_pubkey: cosigner.public_key().to_string(),
+            cosigner_ledger_hash: hex::encode([0xdd; 32]),
+            cosign_signature: hex::encode(sig.serialize()),
+            txid: hex::encode(txid),
+            vout: 0,
+            amount_sats: 2_000_000,
+            confirmed_at_block_hash: super::test_net::FakeChain::hash_at(40),
+            required_confirmations: 6,
+            proof_sequence,
+        },
+    }
+}
+
+/// Publish `said`, until the relay holds `n` proofs.
+async fn spread(by: &TestNode, said: &deposits_core::fraud::FraudBroadcast, n: usize) {
+    by.node.nostr.broadcast_fraud_proof(said).await.unwrap();
+    let kind = nostr_sdk::Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF);
+    for _ in 0..100 {
+        let of_it = vec![nostr_sdk::Filter::new().kind(kind)];
+        let wait = Some(std::time::Duration::from_secs(5));
+        let got = by.node.nostr.fetch_client().fetch_events(of_it, wait).await;
+        if got.unwrap().len() >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the relay never had it");
+}
+
+/// `t` remembers only the updates of `id` from `seq` on, as a long-lived ledger's replica does.
+fn trim(t: &TestNode, key: &str, seq: u64) {
+    let l = t.node.handler.ledgers.lock().unwrap()[key].clone();
+    let mut l = l.write().unwrap();
+    l.history.retain(|u| u.sequence_number >= seq);
+}
+
+/// A payment whose credit is older than the updates in memory was credited: a proof that it was
+/// not, true of those updates alone, is neither recorded before arming nor paid out again by the
+/// custodian. One that never was is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credit_older_than_memory_is_still_a_credit() {
+    for (paid, expect) in [([9u8; 32], 0), ([8; 32], 1)] {
+        let w = World::new(3, 2_000_000_000, 49_000_000).await;
+        let enter = w
+            .chain
+            .ops()
+            .iter()
+            .position(|o| matches!(o, LedgerOperation::DisputeEnter { .. }))
+            .unwrap() as u64;
+        let m = &w.ms[0];
+        let proof = |c: &Chain, seq| offer_proof(c, &kp(1), &m.kp, paid, seq);
+        let cast = |proof| deposits_core::fraud::FraudBroadcast {
+            proof,
+            embedding: None,
+            causal_chain: vec![],
+        };
+        let acquire = w.chain.updates.len() as u64 - 1;
+        spread(m, &cast(proof(&w.chain, acquire - 1)), 1).await;
+        trim(&w.w, &w.id, enter);
+        let claim = w.net.chain.get_tx(&w.claim.txid).unwrap().unwrap();
+        let lottery = claim.input[0].previous_output.txid;
+        let n = w
+            .w
+            .node
+            .credit_residue(&w.id, &w.id, lottery)
+            .await
+            .unwrap();
+        assert_eq!(n, expect, "credited by the custodian");
+
+        // The ledger as the dispute met it, its vault unspent, a while after the credits.
+        w.net.chain.forget(lottery);
+        let mut base = w.chain.clone();
+        base.updates.truncate(enter as usize);
+        let signers: Vec<Keypair> = w.everyone().iter().map(|t| t.kp).collect();
+        let late = add(&base, &kp(1), &kp(13), &"ab".repeat(32), None);
+        base.push(&kp(1), late, 900, &signers.iter().collect::<Vec<_>>());
+        spread(m, &cast(proof(&base, enter)), 2).await;
+        let obligations = |t: &TestNode| -> usize {
+            let all = t.node.handler.ledgers.lock().unwrap().clone();
+            all.iter()
+                .filter(|(k, _)| k.starts_with(&w.id))
+                .flat_map(|(_, l)| ops(&l.read().unwrap().history))
+                .filter(|o| matches!(o, LedgerOperation::ObligationRecord { .. }))
+                .count()
+        };
+        m.hold(&base);
+        trim(m, &w.id, enter);
+        let lapsed = Some((super::test_net::FakeChain::hash_at(1999), 1999));
+        let _ = m
+            .node
+            .auto_arm_for_dispute_with_anchor(&w.id, enter, lapsed)
+            .await;
+        assert_eq!(obligations(m), expect, "recorded before arming");
+    }
+}
+
+/// A log that holds the deposed operator's updates past the fork point beside the winner's, at the
+/// same sequences: the history completed from it is the one the updates in memory follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completed_history_is_one_chain() {
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    let enter = w
+        .chain
+        .ops()
+        .iter()
+        .position(|o| matches!(o, LedgerOperation::DisputeEnter { .. }))
+        .unwrap();
+    let mut theirs = w.chain.clone();
+    theirs.updates.truncate(enter);
+    for n in 0..2 {
+        let op = LedgerOperation::QuorumRemoveMember {
+            quorum_member: kp(98 - n).public_key(),
+            operator_signature: [0; 64],
+        };
+        theirs.push(&kp(1), op, 900, &[]);
+    }
+    theirs
+        .updates
+        .extend_from_slice(&w.chain.updates[enter..]);
+    let m = &w.ms[0];
+    let dir = &m.node.handler.data_dir;
+    let _ = std::fs::remove_file(dir.join("ledgers").join(format!("{}.jsonl", w.id)));
+    crate::handler::DepositsHandler::archive_append_updates_at(dir, &w.id, &theirs.updates)
+        .unwrap();
+    let tail = w.chain.updates[enter + 2..].to_vec();
+    let whole = m.node.handler.complete_history(&w.id, tail);
+    let hashes = |us: &[deposits_core::SignedLedgerUpdate]| -> Vec<[u8; 32]> {
+        us.iter().map(|u| u.chain_hash()).collect()
+    };
+    assert_eq!(hashes(&whole), hashes(&w.chain.updates));
 }
 
 /// The vault's record is replaced whole: what had it open still reads the old one.
