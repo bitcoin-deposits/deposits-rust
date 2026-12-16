@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 const RES: u64 = 20_000_000_000;
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -22,32 +22,44 @@ fn now() -> u64 {
 
 /// What the fake LND does with one payment hash.
 #[derive(Clone, Default)]
-struct Pay {
+pub(super) struct Pay {
     /// Seconds the pay call blocks before it answers (an HTLC held by the payee).
-    answer_after: u64,
+    pub(super) answer_after: u64,
     /// `payment_error` of the pay call's answer; empty: none.
-    error: &'static str,
+    pub(super) error: &'static str,
     /// The status it is listed under once a pay call for it arrives (LND registers a payment
     /// before it sends).
-    becomes: Option<&'static str>,
+    pub(super) becomes: Option<&'static str>,
     /// The status `/v1/payments` lists it under; `None`: not listed.
-    listed: Option<&'static str>,
+    pub(super) listed: Option<&'static str>,
     /// The preimage `/v1/payments` gives once it succeeded.
-    preimage: Option<[u8; 32]>,
+    pub(super) preimage: Option<[u8; 32]>,
     /// The preimage of an invoice of our own (`/v1/invoice/<hash>`), unsettled.
-    own_invoice: Option<[u8; 32]>,
+    pub(super) own_invoice: Option<[u8; 32]>,
+    /// An invoice of our own as `/v1/invoice/<hash>` gives it: its state (OPEN, ACCEPTED,
+    /// SETTLED, CANCELED) and what was paid to it.
+    pub(super) invoice: Option<(&'static str, u64)>,
 }
 
 #[derive(Default)]
-struct Lnd {
-    pays: HashMap<String, Pay>,
+pub(super) struct Lnd {
+    pub(super) pays: HashMap<String, Pay>,
     /// Answers nothing: every connection is dropped.
-    down: bool,
+    pub(super) down: bool,
     /// The `fee_limit.fixed_msat` of each pay call.
-    fee_limits: Vec<Option<String>>,
+    pub(super) fee_limits: Vec<Option<String>>,
 }
 
-fn fake_lnd() -> Arc<Mutex<Lnd>> {
+/// The backend is chosen by the environment, which the whole test binary shares: one test
+/// at a time has a fake LND.
+static ONE_LND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(super) async fn fake_lnd() -> (Arc<Mutex<Lnd>>, tokio::sync::MutexGuard<'static, ()>) {
+    let guard = ONE_LND.lock().await;
+    (start_fake_lnd(), guard)
+}
+
+fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
     let state = Arc::new(Mutex::new(Lnd::default()));
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std::env::set_var("LIGHTNING_BACKEND", "lnd");
@@ -111,21 +123,22 @@ fn fake_lnd() -> Arc<Mutex<Lnd>> {
                             .to_string(),
                     )
                 } else if let Some(hash) = path.strip_prefix("/v1/invoice/") {
-                    match st
-                        .lock()
-                        .unwrap()
-                        .pays
-                        .get(hash)
-                        .and_then(|p| p.own_invoice)
-                    {
-                        Some(p) => {
-                            use base64::{engine::general_purpose::STANDARD, Engine as _};
+                    use base64::{engine::general_purpose::STANDARD, Engine as _};
+                    let pay = st.lock().unwrap().pays.get(hash).cloned();
+                    match pay {
+                        Some(p) if p.own_invoice.is_some() || p.invoice.is_some() => {
+                            let (state, paid) = p.invoice.unwrap_or(("OPEN", 0));
                             (
                                 200,
-                                serde_json::json!({"settled": false, "r_preimage": STANDARD.encode(p)}).to_string(),
+                                serde_json::json!({
+                                    "settled": state == "SETTLED", "state": state,
+                                    "amt_paid_msat": paid.to_string(),
+                                    "r_preimage": STANDARD.encode(p.own_invoice.unwrap_or([0; 32])),
+                                })
+                                .to_string(),
                             )
                         }
-                        None => (404, "{}".to_string()),
+                        _ => (404, "{}".to_string()),
                     }
                 } else {
                     let listed: Vec<_> = st
@@ -277,7 +290,7 @@ impl World {
     }
 }
 
-fn open_deposit(c: &mut Chain, by: &Keypair, owner: &Keypair) -> [u8; 16] {
+pub(super) fn open_deposit(c: &mut Chain, by: &Keypair, owner: &Keypair) -> [u8; 16] {
     let descriptor = format!("pk({})", owner.public_key());
     let deposit_id = deposits_core::compute_deposit_id(&descriptor);
     c.push(
@@ -306,7 +319,7 @@ fn open_deposit(c: &mut Chain, by: &Keypair, owner: &Keypair) -> [u8; 16] {
 /// which the whole test binary shares).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lock_is_released_only_on_a_definitive_failure() {
-    let lnd = fake_lnd();
+    let (lnd, _one) = fake_lnd().await;
     let net = TestNet::new(100).await;
     let mut op = net.node(1).await;
     let mut c = Chain::open(&op.kp, "bcrt1qopen", RES, RES);

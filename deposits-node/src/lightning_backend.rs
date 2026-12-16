@@ -136,6 +136,38 @@ pub trait LightningBackend: Send + Sync {
     /// (in-flight, failed, BOLT12, on-chain, etc.).
     fn get_payment_preimage(&self, payment_id_hex: &str) -> Result<Option<[u8; 32]>, Error>;
 
+    /// What the backend's own records say of invoices this node issued, by payment hash, in
+    /// the order asked. This is what an inbound credit is decided on (DEP-10 §Receive):
+    /// [`Self::list_payments`] is the payments the node made on LND and CLN, and holds no
+    /// invoice paid from outside.
+    ///
+    /// The default reads `list_payments`, for a backend that lists what it received there
+    /// under the invoice's hash (LDK).
+    fn invoice_states(&self, payment_hashes_hex: &[String]) -> Result<Vec<InvoiceState>, Error> {
+        let payments = self.list_payments()?;
+        Ok(payment_hashes_hex
+            .iter()
+            .map(|h| {
+                let of = |s: PaymentStatus| {
+                    payments
+                        .iter()
+                        .find(|p| p.id.eq_ignore_ascii_case(h) && p.status == s)
+                };
+                if let Some(p) = of(PaymentStatus::Succeeded) {
+                    InvoiceState::Settled {
+                        received_msat: p.amount_msat,
+                    }
+                } else if of(PaymentStatus::Pending).is_some() {
+                    InvoiceState::Open
+                } else if of(PaymentStatus::Failed).is_some() {
+                    InvoiceState::Gone
+                } else {
+                    InvoiceState::Unknown
+                }
+            })
+            .collect())
+    }
+
     /// The preimage of an invoice this node issued, whether or not it has been paid over
     /// Lightning: what settles a payment between two of our own deposits on the ledger. `None`
     /// when the backend does not hold it (or gives it only once the invoice is settled).
@@ -311,6 +343,21 @@ pub struct PaymentInfo {
     /// Preimage hex if the backend has surfaced one. May be `None` even
     /// for succeeded payments — depends on the backend's data model.
     pub preimage_hex: Option<String>,
+}
+
+/// What a backend's records say of an invoice it issued ([`LightningBackend::invoice_states`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvoiceState {
+    /// Payable (or expired by the clock: the backend does not say), nothing arrived.
+    Open,
+    /// A payment has arrived and is held, not yet settled: in flight.
+    Accepted,
+    /// Paid. What arrived, where the backend says.
+    Settled { received_msat: Option<u64> },
+    /// Cancelled, or expired, with nothing in flight: it can no longer be paid.
+    Gone,
+    /// The backend has no record of it.
+    Unknown,
 }
 
 /// Marks an error as the backend's own answer to a pay request: it processed the request and
