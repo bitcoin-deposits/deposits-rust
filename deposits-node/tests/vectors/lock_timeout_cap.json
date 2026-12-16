@@ -1,0 +1,163 @@
+{
+  "description": "DEP-09 Transfer Timeout Limits: a lock's timeout_height is at most the block_height of the update that carries it plus the quorum's cap. `declared` is each seated member's max_transfer_timeout_blocks (null: none declared); `cap` is the least declared, or 1008 when none is. `operation` (hex LedgerOperation TLV) carried in an update at `block_height` is `refused` (by a member asked to cosign it, and by the operator before it builds it) iff any TransferLock, or InvoiceLock naming a timeout, in it (a Batch: any of its operations) has timeout_height > block_height + cap. A refusal only: a lock the quorum cosigned anyway conforms.",
+  "cases": [
+    {
+      "name": "a transfer lock at the default cap",
+      "declared": [
+        null,
+        null,
+        null
+      ],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "000146020800000000000003e80c080000000000000000cc0100d2201111111111111111111111111111111111111111111111111111111111111111d410ead626ecac2804a8babfb71d90c77540d610947e057e448bc2da9f1b05fb718d3984d80a73686132353628303029da0400018a90dc202222222222222222222222222222222222222222222222222222222222222222fd0120080000000000000001fd012204000000f4",
+      "refused": false
+    },
+    {
+      "name": "a transfer lock a block past it",
+      "declared": [
+        null,
+        null,
+        null
+      ],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "000146020800000000000003e80c080000000000000000cc0100d2201111111111111111111111111111111111111111111111111111111111111111d410ead626ecac2804a8babfb71d90c77540d610947e057e448bc2da9f1b05fb718d3984d80a73686132353628303029da0400018a91dc202222222222222222222222222222222222222222222222222222222222222222fd0120080000000000000001fd012204000000f4",
+      "refused": true
+    },
+    {
+      "name": "an invoice lock at the default cap",
+      "declared": [
+        null,
+        null,
+        null
+      ],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "00011f020800000000000003e81c0800000000000000001e20ababababababababababababababababababababababababababababababababc810ead626ecac2804a8babfb71d90c77540cc0100db0400018a90fd0120080000000000000001fd012204000000f4",
+      "refused": false
+    },
+    {
+      "name": "an invoice lock a block past it",
+      "declared": [
+        null,
+        null,
+        null
+      ],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "00011f020800000000000003e81c0800000000000000001e20ababababababababababababababababababababababababababababababababc810ead626ecac2804a8babfb71d90c77540cc0100db0400018a91fd0120080000000000000001fd012204000000f4",
+      "refused": true
+    },
+    {
+      "name": "an invoice lock that names no timeout",
+      "declared": [
+        null,
+        null,
+        null
+      ],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "00011f020800000000000003e81c0800000000000000001e20ababababababababababababababababababababababababababababababababc810ead626ecac2804a8babfb71d90c77540cc0100fd0120080000000000000001fd012204000000f4",
+      "refused": false
+    },
+    {
+      "name": "the least declared cap binds",
+      "declared": [
+        2016,
+        144,
+        null
+      ],
+      "cap": 144,
+      "block_height": 100000,
+      "operation": "000146020800000000000003e80c080000000000000000cc0100d2201111111111111111111111111111111111111111111111111111111111111111d410ead626ecac2804a8babfb71d90c77540d610947e057e448bc2da9f1b05fb718d3984d80a73686132353628303029da0400018731dc202222222222222222222222222222222222222222222222222222222222222222fd0120080000000000000001fd012204000000f4",
+      "refused": true
+    },
+    {
+      "name": "and allows up to itself",
+      "declared": [
+        2016,
+        144,
+        null
+      ],
+      "cap": 144,
+      "block_height": 100000,
+      "operation": "000146020800000000000003e80c080000000000000000cc0100d2201111111111111111111111111111111111111111111111111111111111111111d410ead626ecac2804a8babfb71d90c77540d610947e057e448bc2da9f1b05fb718d3984d80a73686132353628303029da0400018730dc202222222222222222222222222222222222222222222222222222222222222222fd0120080000000000000001fd012204000000f4",
+      "refused": false
+    },
+    {
+      "name": "a declared cap above the default is the cap",
+      "declared": [
+        2016,
+        2016,
+        2016
+      ],
+      "cap": 2016,
+      "block_height": 100000,
+      "operation": "000146020800000000000003e80c080000000000000000cc0100d2201111111111111111111111111111111111111111111111111111111111111111d410ead626ecac2804a8babfb71d90c77540d610947e057e448bc2da9f1b05fb718d3984d80a73686132353628303029da0400018e80dc202222222222222222222222222222222222222222222222222222222222222222fd0120080000000000000001fd012204000000f4",
+      "refused": false
+    },
+    {
+      "name": "no seated member: the default",
+      "declared": [],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "000146020800000000000003e80c080000000000000000cc0100d2201111111111111111111111111111111111111111111111111111111111111111d410ead626ecac2804a8babfb71d90c77540d610947e057e448bc2da9f1b05fb718d3984d80a73686132353628303029da0400018a91dc202222222222222222222222222222222222222222222222222222222222222222fd0120080000000000000001fd012204000000f4",
+      "refused": true
+    },
+    {
+      "name": "a batch is refused for any lock in it",
+      "declared": [
+        null,
+        null,
+        null
+      ],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "00015afd012ada00020000006800011f020800000000000003e81c0800000000000000001e20ababababababababababababababababababababababababababababababababc810ead626ecac2804a8babfb71d90c77540cc0100db04000186aafd0120080000000000000001fd012204000000f40000006800011f020800000000000003e81c0800000000000000001e20ababababababababababababababababababababababababababababababababc810ead626ecac2804a8babfb71d90c77540cc0100db0400018a91fd0120080000000000000001fd012204000000f4",
+      "refused": true
+    },
+    {
+      "name": "a batch of locks within the cap",
+      "declared": [
+        null,
+        null,
+        null
+      ],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "00015afd012ada00020000006800011f020800000000000003e81c0800000000000000001e20ababababababababababababababababababababababababababababababababc810ead626ecac2804a8babfb71d90c77540cc0100db04000186aafd0120080000000000000001fd012204000000f40000006800011f020800000000000003e81c0800000000000000001e20ababababababababababababababababababababababababababababababababc810ead626ecac2804a8babfb71d90c77540cc0100db0400018a90fd0120080000000000000001fd012204000000f4",
+      "refused": false
+    },
+    {
+      "name": "a timeout already past is not this rule's",
+      "declared": [
+        null
+      ],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "000146020800000000000003e80c080000000000000000cc0100d2201111111111111111111111111111111111111111111111111111111111111111d410ead626ecac2804a8babfb71d90c77540d610947e057e448bc2da9f1b05fb718d3984d80a73686132353628303029da040001869fdc202222222222222222222222222222222222222222222222222222222222222222fd0120080000000000000001fd012204000000f4",
+      "refused": false
+    },
+    {
+      "name": "no chain view objects to nothing",
+      "declared": [
+        null
+      ],
+      "cap": 1008,
+      "block_height": 0,
+      "operation": "000146020800000000000003e80c080000000000000000cc0100d2201111111111111111111111111111111111111111111111111111111111111111d410ead626ecac2804a8babfb71d90c77540d610947e057e448bc2da9f1b05fb718d3984d80a73686132353628303029da0400001388dc202222222222222222222222222222222222222222222222222222222222222222fd0120080000000000000001fd012204000000f4",
+      "refused": false
+    },
+    {
+      "name": "an operation that locks nothing",
+      "declared": [
+        null
+      ],
+      "cap": 1008,
+      "block_height": 100000,
+      "operation": "00011e020800000000000000010e207692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed1a036f6e651c080000000000000000c810ead626ecac2804a8babfb71d90c77540",
+      "refused": false
+    }
+  ]
+}
