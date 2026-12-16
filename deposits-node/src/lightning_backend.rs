@@ -106,6 +106,27 @@ pub trait LightningBackend: Send + Sync {
         self.pay_invoice(invoice)
     }
 
+    /// Whether [`Self::pay_invoice_bounded`] is implemented.
+    fn bounds_timelock(&self) -> bool {
+        false
+    }
+
+    /// Pay with the route's total timelock at most `max_cltv_blocks` from the node's tip, so
+    /// that the HTLC is settled or failed back by then: what lets a caller that holds a lock
+    /// with a timeout (a bridge's `TransferLock`, an operator's `InvoiceLock`) know the
+    /// payment's outcome before its lock ends. Routing capped at `max_fee_msat` when given.
+    /// A backend that cannot bound the timelock refuses rather than pay unbounded.
+    fn pay_invoice_bounded(
+        &self,
+        _invoice: &str,
+        _max_fee_msat: Option<u64>,
+        _max_cltv_blocks: u32,
+    ) -> Result<String, Error> {
+        Err(refused(
+            "this Lightning backend cannot bound a payment's timelock",
+        ))
+    }
+
     /// Estimate the LN routing fee (msats) to pay this BOLT-11, WITHOUT sending.
     /// Powers the `quote_invoice` pre-flight (DEP-10 §Pay) so the wallet funds a
     /// realistic `InvoiceLock.fee` instead of a blind guess. Backends estimate
@@ -271,11 +292,11 @@ pub enum HoldInvoiceState {
     Open,
     /// HTLC(s) arrived and are being held unsettled. Safe to lock on-ledger.
     Accepted {
-        /// Earliest CLTV expiry height among the held HTLCs, when the
-        /// backend surfaces it (LND: `htlcs[].expiry_height`; LDK:
-        /// `claim_deadline`). `None` means the backend accepted but didn't
-        /// report a height — the bridge MUST then derive a conservative
-        /// bound from the BOLT-11's `min_final_cltv_expiry` + chain tip.
+        /// The height at which the node lets the HTLCs go: past it the preimage claims
+        /// nothing. That is before their CLTV expiry, by what the node keeps for itself (LND
+        /// `htlcs[].expiry_height` less `holdexpirydelta`; CLN the same less the plugin's
+        /// `hold-expiry-deadline`; LDK `claim_deadline`). `None`: the backend does not say, and
+        /// a bridge locks nothing against it.
         htlc_expiry_height: Option<u32>,
     },
     /// Preimage was provided; HTLCs settled; upstream funds claimed.

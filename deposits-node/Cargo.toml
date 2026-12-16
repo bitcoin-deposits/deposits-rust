@@ -17,6 +17,8 @@ deposits-signer-api = { path = "../deposits-signer-api" }
 deposits-signer = { path = "../deposits-signer" }
 # Wire types + transport for hub control-plane registration.
 deposits-hub-proto = { path = "../deposits-hub-proto" }
+# The bridge reads ledgers as a wallet does (`wallet_cli::view`).
+deposits-wallet = { path = "../deposits-wallet" }
 
 # Bitcoin
 bitcoin = { version = "0.32", features = ["serde"] }
@@ -117,7 +119,6 @@ futures-util = "0.3"
 libc = "0.2"
 tempfile = "3"
 # The wallet's own commands, run against the in-process relay (src/node/wallet_verify_tests.rs).
-deposits-wallet = { path = "../deposits-wallet" }
 
 [[bin]]
 name = "deposits-node"
