@@ -2630,6 +2630,24 @@ impl Node {
             )));
         }
         let credited_amount = sats.min(offer.max_amount_sats);
+        // What the room holds; 1 msat of the slack when it holds nothing (promise_policy).
+        let full_msat = credited_amount * 1000;
+        let credit_msat = match self.offer_credit_room(offer) {
+            Some(room) if full_msat > room => room.max(1),
+            _ => full_msat,
+        };
+        if credit_msat < full_msat {
+            tracing::warn!(
+                "offer {}: payment {}:{} credited {} msat of {}: the ledger has no room for more; \
+                 {} msat of it are owed back to its payer on the chain",
+                hex::encode(&offer.offer_id[..8]),
+                funding.txid,
+                funding.vout,
+                credit_msat,
+                full_msat,
+                sats * 1000 - credit_msat
+            );
+        }
 
         // First, open the deposit if it doesn't already exist (with co-signing)
         match self
@@ -2664,7 +2682,7 @@ impl Node {
             .credit_deposit_onchain(
                 &reserves_id,
                 &offer.descriptor,
-                credited_amount * 1000,
+                credit_msat,
                 txid_bytes,
                 funding.vout,
                 offer.funding_address.clone(),

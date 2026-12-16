@@ -231,8 +231,8 @@ async fn a_strangers_offer_does_not_block_a_depositor() {
         why.as_deref(),
         Some("offer refused: open for 100000 blocks, the most is 1008")
     );
-    // for a day: not all of it
-    let why = ask(60, 60, 16_000_000, 144).await.unwrap();
+    // for a day: not all of it (all but the sat of slack no promise may take)
+    let why = ask(60, 60, 15_999_999, 144).await.unwrap();
     assert!(
         why.contains("would be held for deposits that do not hold as much"),
         "{why}"
@@ -267,14 +267,16 @@ async fn a_strangers_offer_does_not_block_a_depositor() {
             .sum::<u64>(),
         12_000_000_000
     );
-    // an operator's own credit may not take promised room either
+    // an operator's own credit may not take promised room either, nor the slack kept for
+    // payments nobody was promised
+    const SLACK: u64 = crate::node::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
     assert!(m
         .node
-        .check_direct_credit_room(&hex::encode(mine.id), 4_000_000_001)
+        .check_direct_credit_room(&hex::encode(mine.id), 4_000_000_001 - SLACK)
         .is_some());
     assert!(m
         .node
-        .check_direct_credit_room(&hex::encode(mine.id), 4_000_000_000)
+        .check_direct_credit_room(&hex::encode(mine.id), 4_000_000_000 - SLACK)
         .is_none());
 }
 

@@ -176,6 +176,8 @@ impl Quorum {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_operator_credits_on_its_word() {
     let q = Quorum::new().await;
+    // all the reserves, less the slack no credit of the operator's own may take
+    const RES: u64 = 20_000_000_000 - crate::node::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
     let params =
         serde_json::json!({"deposit_id": q.deposit, "amount_msats": RES, "invoice_id": "nothing"});
     let thief = kp(99).secret_key();

@@ -24,6 +24,19 @@ pub(crate) const MAX_OFFER_BLOCKS: u64 = 1008;
 /// Of the free room (reserves less obligations and an accepted migration), the share, in basis
 /// points, that promises not backed by their deposit's own balance may hold.
 pub(crate) const UNBACKED_SHARE_BPS: u64 = 5000;
+
+/// Room, in msat, kept from every promise and direct credit, for the 1 msat credits that answer
+/// payments the ledger has no room for ([`Node::offer_credit_room`]).
+///
+/// An offer paid again and again (2026-12-16): every output that pays an offer's address by its
+/// deadline is owed its own credit (DEP-10 §Completion) and convicts us uncredited (DEP-06),
+/// while a promise holds its maximum once. Whoever held one offer paid it until the credits
+/// filled the reserves, then once more: that payment could not be credited, the members disputed
+/// on it, and the confiscation paid the payer back. DEP-06 judges that an `OnchainCredit` names
+/// the output, not its amount, so a payment the room cannot hold in full is credited what the
+/// room holds, and one it cannot hold at all 1 msat of this slack. The rest of such a payment
+/// stays with us on the chain, owed back to its payer by hand (logged); nothing refunds it.
+pub(crate) const REPEAT_CREDIT_SLACK_MSAT: u64 = 1000;
 /// An offer still counts this many blocks past its deadline: its payment confirms by the
 /// deadline, and we may read it late.
 pub(crate) const OFFER_GRACE_BLOCKS: u32 = 6;
@@ -265,15 +278,70 @@ impl Node {
                 format!("{what} refused: open for {n} blocks, the most is {MAX_OFFER_BLOCKS}")
             });
         }
-        promise_policy_refusal(
-            what,
-            state.reserves_amount,
-            super::operations::ledger_obligation_msats(state),
-            self.accepted_msats(state),
-            &open,
-            &|d| state.deposits.get(d).map_or(0, |d| d.balance),
-            &request,
-            blocks_valid,
+        let owed = super::operations::ledger_obligation_msats(state);
+        let accepted = self.accepted_msats(state);
+        // The slack stays free: the reserves a promise may count on are that much less. The
+        // share left to unbacked promises is of the whole free room, as the shared vector has it.
+        let slack = if blocks_valid.is_some_and(|n| n > MAX_OFFER_BLOCKS) {
+            None
+        } else {
+            refuse_promise(
+                what,
+                state
+                    .reserves_amount
+                    .saturating_sub(REPEAT_CREDIT_SLACK_MSAT),
+                owed,
+                open.iter()
+                    .fold(accepted, |a, p| a.saturating_add(p.amount)),
+                amount,
+            )
+        };
+        slack.or_else(|| {
+            promise_policy_refusal(
+                what,
+                state.reserves_amount,
+                owed,
+                accepted,
+                &open,
+                &|d| state.deposits.get(d).map_or(0, |d| d.balance),
+                &request,
+                blocks_valid,
+            )
+        })
+    }
+
+    /// What the ledger can still take for a payment to `offer` once every other promise is kept
+    /// and the slack is left alone: the offer's own maximum is held while it is open, and is this
+    /// payment's to use. `None` on a ledger not held to its reserves.
+    pub(crate) fn offer_credit_room(&self, offer: &DepositOffer) -> Option<u64> {
+        let open = self.open_promises(&offer.ledger_id);
+        let tip = self.wallet.get_block_height().unwrap_or(0);
+        let own = if Self::offer_open(offer, tip, self.load_offer_watch().scanned) {
+            offer.max_amount_sats.saturating_mul(1000)
+        } else {
+            0
+        };
+        let (key, _) = self.get_ledger_by_ledger_id(&offer.ledger_id)?;
+        let ledger_arc = self.handler.ledgers.lock().unwrap().get(&key)?.clone();
+        let ledger = ledger_arc.read().unwrap();
+        let state = &ledger.state;
+        if state.reserves_amount == 0
+            && state.quorum_state == deposits_core::types::QuorumState::PreQuorum
+        {
+            return None;
+        }
+        let promised = open
+            .iter()
+            .fold(self.accepted_msats(state), |a, p| {
+                a.saturating_add(p.amount)
+            })
+            .saturating_sub(own);
+        Some(
+            state
+                .reserves_amount
+                .saturating_sub(REPEAT_CREDIT_SLACK_MSAT)
+                .saturating_sub(super::operations::ledger_obligation_msats(state))
+                .saturating_sub(promised),
         )
     }
 
@@ -293,7 +361,9 @@ impl Node {
         });
         refuse_promise(
             "credit",
-            state.reserves_amount,
+            state
+                .reserves_amount
+                .saturating_sub(REPEAT_CREDIT_SLACK_MSAT),
             super::operations::ledger_obligation_msats(state),
             promised,
             amount,
