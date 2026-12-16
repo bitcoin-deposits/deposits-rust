@@ -237,9 +237,19 @@ async fn a_reestablishment_reorganised_out_no_longer_answers_the_dispute() {
 
 /// A ledger `n` holds whose latest QuorumBegin records a rotation of one rung, `rung0`.
 fn recorded(net: &TestNet, n: &TestNode, rung0: bitcoin::Txid) -> String {
+    recorded_of(net, n, [kp(11), kp(12), kp(13)], rung0)
+}
+
+/// The same, of the quorum `members`.
+fn recorded_of(
+    net: &TestNet,
+    n: &TestNode,
+    members: [bitcoin::secp256k1::Keypair; 3],
+    rung0: bitcoin::Txid,
+) -> String {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::{TlvDecode as _, TlvEncode as _};
-    let quorum: Vec<_> = [kp(11), kp(12), kp(13)]
+    let quorum: Vec<_> = members
         .into_iter()
         .map(|k| (k, "cd".repeat(32)))
         .collect();
@@ -704,4 +714,143 @@ async fn a_rotation_whose_vault_is_spent_since_is_looked_up_until_its_confirmati
         "a settled rung whose vault was spent since is looked up for ever"
     );
     TEST_CONFS.lock().unwrap().remove(&n.node.data_dir);
+}
+
+/// A signature that answers a `rotation_sign` after its round ended the backoff: the next pass
+/// counts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_rung_signature_ends_the_wait_for_the_next_attempt() {
+    use crate::node::rung_signatures::{RungSigAccumulator, RungSigKey};
+    let net = TestNet::new(2000).await;
+    let n = net.node(1).await;
+    let id = "ab".repeat(32);
+    let mut acc = RungSigAccumulator::new(RungSigKey {
+        ledger_id: id.clone(),
+        qb_seq: 7,
+        rungs: vec![[1; 32]],
+    });
+    acc.note_request("req".into(), 1);
+    n.node
+        .handler
+        .rung_signatures
+        .lock()
+        .unwrap()
+        .insert(id.clone(), acc);
+    n.node.note_rotation_attempt(&id, false);
+    assert!(n.node.rotation_backing_off(&id));
+    let answer = |request_id: &str, success| crate::nostr::LedgerResponse {
+        request_id: request_id.into(),
+        success,
+        result: success.then(|| serde_json::json!({"signer": "x"})),
+        error: None,
+        ledger_id: String::new(),
+        event_id: String::new(),
+        timestamp: 0,
+        responder_pubkey: None,
+        delegation: None,
+    };
+    n.node.handle_ledger_response(answer("req", false)).await;
+    assert!(n.node.rotation_backing_off(&id), "a refusal adds nothing");
+    n.node.handle_ledger_response(answer("req", true)).await;
+    assert!(!n.node.rotation_backing_off(&id));
+}
+
+/// DEP-05 §"After a late rotation", against the vector both implementations read.
+#[test]
+fn expiry_wait_vector() {
+    use super::expiry_watch::{expiry_wait_until, seated_service_response_blocks};
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/expiry_wait.json")).unwrap();
+    let n = |c: &serde_json::Value, k: &str| c[k].as_u64().map(|x| x as u32);
+    for c in v["cases"].as_array().unwrap() {
+        assert_eq!(
+            expiry_wait_until(
+                n(c, "confirmed_at"),
+                n(c, "first_seen").unwrap_or(0),
+                n(c, "service_response_blocks").unwrap()
+            ),
+            n(c, "from").unwrap(),
+            "{}",
+            c["name"]
+        );
+    }
+    for c in v["terms"].as_array().unwrap() {
+        let members: Vec<_> = c["declared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let mut m: deposits_core::types::QuorumMember =
+                    serde_json::from_value(serde_json::json!({
+                        "pubkey": kp(11 + i as u8).public_key().serialize().to_vec(),
+                        "ledger_id": "cd".repeat(32),
+                    }))
+                    .unwrap();
+                m.service_response_blocks = d.as_u64().map(|x| x as u32);
+                m
+            })
+            .collect();
+        assert_eq!(
+            seated_service_response_blocks(&members),
+            n(c, "service_response_blocks").unwrap(),
+            "{}",
+            c["name"]
+        );
+    }
+}
+
+/// An operator's lost rotation completes long past the expiry it records (signet B, H and J): a
+/// member neither enters nor arms on that expiry, nor signs a confiscation on it, until
+/// `service_response_blocks` after the block that confirmed it, whoever proposes; while none has
+/// confirmed it, until as long after it first found so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_rotation_gives_the_operator_time_before_its_expiry_is_acted_on() {
+    let net = TestNet::new(2000).await;
+    let n = net.node(11).await;
+    let tx = spend(net.chain.fund(ScriptBuf::new(), 100_000), 90_000);
+    let txid = tx.compute_txid();
+    let id = recorded_of(&net, &n, [n.kp, kp(12), kp(13)], txid);
+    let entered = || n.node.handler.find_our_fork(&id);
+    net.chain.skip(10_000 - net.chain.tip());
+    net.chain.broadcast_tx(&tx).unwrap();
+
+    n.node.auto_dispute_expired_quorums().await;
+    assert_eq!(entered(), None, "a rotation in the mempool");
+    net.chain.skip(71);
+    assert!(n.node.expiry_wait(&id).await.is_some());
+    net.chain.skip(1);
+    assert_eq!(n.node.expiry_wait(&id).await, None, "the bound");
+
+    net.chain.confirm(tx.clone());
+    let at = net.chain.get_tx_block_height(&txid).unwrap().unwrap();
+    n.node.auto_dispute_expired_quorums().await;
+    assert_eq!(entered(), None, "just confirmed at {at}");
+    net.chain.skip(at + 71 - net.chain.tip());
+    let why = n.node.expiry_wait(&id).await.unwrap();
+    assert!(why.contains(&format!("until {}", at + 72)), "{why}");
+    net.chain.skip(1);
+    assert_eq!(n.node.expiry_wait(&id).await, None);
+    n.node.auto_dispute_expired_quorums().await;
+    let fork = entered().expect("the wait over, the expiry is disputed");
+    assert!(n.node.our_dispute_is_expiry(&id));
+
+    // The rotation is reorganised into a later block: its wait is counted from there, for a member
+    // that entered before it too.
+    {
+        let l = n.node.handler.ledgers.lock().unwrap()[&fork].clone();
+        l.write().unwrap().state.dispute_state = deposits_core::types::DisputeState::Armed;
+    }
+    let ask = super::acquisition_tests::request(
+        "confiscation_sign",
+        &id,
+        serde_json::json!({"sighash": "00".repeat(32)}),
+    );
+    let (_, _, before) = n.node.process_confiscation_sign_request(&ask).await;
+    assert!(!before.unwrap().contains("not yet"));
+    net.chain.forget(txid);
+    net.chain.confirm(tx);
+    let (signed, _, why) = n.node.process_confiscation_sign_request(&ask).await;
+    let why = why.unwrap();
+    assert!(!signed && why.contains("to answer until"), "{why}");
 }

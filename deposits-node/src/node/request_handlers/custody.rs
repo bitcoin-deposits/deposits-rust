@@ -48,6 +48,12 @@ impl Node {
         if !armed {
             return (false, None, Some("Not armed for this dispute".to_string()));
         }
+        // DEP-05 §"After a late rotation", whatever the proposer says.
+        if self.our_dispute_is_expiry(&request.ledger_id) {
+            if let Some(why) = self.expiry_wait(&request.ledger_id).await {
+                return (false, None, Some(format!("not yet: {why}")));
+            }
+        }
 
         // Per DEP-03 §"Replacement collateral declaration": before
         // signing the confiscation TX, every cosigner verifies that
@@ -1325,6 +1331,9 @@ impl Node {
             qb_reference_feerate,
             qb_collateral_msats,
         ) = latest_qb.ok_or_else(|| "no QuorumBegin observed".to_string())?;
+        if !qb_members.contains(&self.node_id) {
+            return Err("we are not a member of the vault it spends".to_string());
+        }
         let obligations_sats = state.total_deposit_balance() / 1000;
 
         // 6. Lottery participants: the DEP-03 eligibility cut.

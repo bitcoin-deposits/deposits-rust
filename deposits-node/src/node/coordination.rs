@@ -233,14 +233,21 @@ impl Node {
                 } else {
                     result.clone()
                 };
-                let mut all = self.handler.rung_signatures.lock().unwrap();
-                if let Some(acc) = all
-                    .values_mut()
-                    .find(|a| a.owns_request(&response.request_id))
-                {
-                    if acc.inbox.len() < 256 {
-                        acc.inbox.push(result);
-                    }
+                let answered = {
+                    let mut all = self.handler.rung_signatures.lock().unwrap();
+                    all.iter_mut()
+                        .find(|(_, a)| a.owns_request(&response.request_id))
+                        .map(|(id, acc)| {
+                            if acc.inbox.len() < 256 {
+                                acc.inbox.push(result);
+                            }
+                            id.clone()
+                        })
+                };
+                if let Some(id) = answered {
+                    // It may be the last one needed: the next pass counts it, not the one after a
+                    // backoff of up to an hour (signet H: all signed in 2 minutes, broadcast at 12).
+                    self.handler.rotation_backoff.lock().unwrap().remove(&id);
                     return;
                 }
             }

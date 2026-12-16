@@ -775,7 +775,7 @@ async fn the_dormancy_terms_are_carried() {
     );
 }
 
-fn request(
+pub(super) fn request(
     action: &str,
     ledger_id: &str,
     params: serde_json::Value,
