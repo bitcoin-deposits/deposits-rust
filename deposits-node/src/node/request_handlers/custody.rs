@@ -831,8 +831,11 @@ impl Node {
             (pre, l.state.clone(), applied, snapshot, holds_qb)
         };
         // Disk reads below, outside the ledgers lock. The genesis and the governing QuorumBegin
-        // may have left the capped in-memory history.
-        let history = self.handler.complete_history(&request.ledger_id, pre);
+        // may have left the capped in-memory history, and so may everything below the QuorumBegin
+        // (signet, 2026-12-16: refs that held B, H and J refused their rungs as "empty replica").
+        let history =
+            self.handler
+                .complete_history_below(&request.ledger_id, qb.sequence_number, pre);
         let state = if !applied {
             live
         } else if let Some(st) = snapshot.or_else(|| {

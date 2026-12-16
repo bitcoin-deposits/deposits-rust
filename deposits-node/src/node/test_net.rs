@@ -47,6 +47,8 @@ pub(crate) struct FakeChain {
     /// How many whole blocks were read, and how many scans by script were asked.
     pub block_reads: std::sync::atomic::AtomicU32,
     pub script_scans: std::sync::atomic::AtomicU32,
+    /// How many transactions it was handed to broadcast: known already, taken or refused.
+    pub broadcasts: std::sync::atomic::AtomicU32,
 }
 
 impl FakeChain {
@@ -283,6 +285,8 @@ impl ChainBackend for FakeChain {
     /// As a mempool: every input exists and is unspent, or spent only by unconfirmed
     /// transactions of a lower fee, which this one replaces; the locktime has passed.
     fn broadcast_tx(&self, tx: &Transaction) -> Result<Txid, Error> {
+        self.broadcasts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let no = |m: &str| Err(Error::Wallet(m.to_string()));
         let mut s = self.state.lock().unwrap();
         let id = tx.compute_txid();
@@ -454,6 +458,7 @@ impl TestNet {
             replaced: Default::default(),
             block_reads: Default::default(),
             script_scans: Default::default(),
+            broadcasts: Default::default(),
             blind: Default::default(),
         });
         let chain_url = format!(

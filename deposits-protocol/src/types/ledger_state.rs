@@ -2806,6 +2806,13 @@ impl LedgerState {
         }
     }
 
+    /// Between a `DisputeAcquire` and its custodian's first `QuorumBegin`: the ledger has no
+    /// quorum of its own, and `quorum_expiry` is still the one of the quorum the dispute ended.
+    /// That expiry is no ground against the custodian (DEP-06 §Phase 4, the acquirer's rotation).
+    pub fn awaits_custodian_begin(&self) -> bool {
+        self.quorum_members.is_empty() && !self.quorum_at_fork.is_empty()
+    }
+
     pub fn apply_signed(
         &self,
         update: &crate::types::SignedLedgerUpdate,
