@@ -369,6 +369,16 @@ impl Receiver {
             let sent = self.m.node.nostr.broadcast_ledger_update_at(u, None).await;
             sent.unwrap();
         }
+        // a publish returns once the update is on its socket, and what is judged is read over another
+        let id = hex::encode(c.id);
+        for _ in 0..100 {
+            let got = self.m.node.fetch_ledger_updates_paginated_filtered(&id, &[]).await;
+            if got.len() == c.updates.len() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("the relay never served all of it");
     }
 }
 
