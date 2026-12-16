@@ -801,6 +801,21 @@ pub enum LedgerOperation {
         new_protocol_version: String,
     },
 
+    /// DEP-05 §When a rotation takes effect (disc 48, `confirmed-vault-v10`): the pending
+    /// rotation whose QuorumBegin has content hash `confirmed_quorum_begin` takes effect, its
+    /// rung `confirmed_rung_txid` having confirmed in the named block. An establishment op,
+    /// cosigned by the quorum in effect; it carries no balance commitment.
+    RotationConfirm {
+        /// The pending QuorumBegin's content hash (TLV 376).
+        confirmed_quorum_begin: [u8; 32],
+        /// The rung that confirmed, internal byte order (TLV 378).
+        confirmed_rung_txid: [u8; 32],
+        /// The height of the block it confirmed in (TLV 380).
+        confirmed_block_height: u32,
+        /// That block's hash (TLV 382).
+        confirmed_block_hash: [u8; 32],
+    },
+
     // ========== Maintenance (1) ==========
     /// Collect maintenance fees from a deposit
     FeeCollect {
@@ -1065,11 +1080,12 @@ impl LedgerOperation {
             Self::QuorumJoin { .. } => 46,
             Self::QuorumChallenge { .. } => 47,
             Self::QuorumUpgrade { .. } => 45,
+            Self::RotationConfirm { .. } => 48,
             Self::FeeCollect { .. } => 50,
             // Custody dispute operations
             Self::DisputeEnter { .. } => 54, // Opens dispute, transitions to DISPUTED
             Self::DisputeAcquire { .. } => 55, // Winner acquires custody
-            Self::DisputeYield { .. } => 56,        // Loser yields, branch tombstoned
+            Self::DisputeYield { .. } => 56, // Loser yields, branch tombstoned
             Self::DisputeArmed { .. } => 57, // Pre-commitment, transitions to READY
             Self::DeliveryEmbed { .. } => 80,
             Self::LedgerClose => 60,
@@ -1102,6 +1118,7 @@ impl LedgerOperation {
             Self::QuorumRemoveMember { .. } => consts::QUORUM_REMOVE_MEMBER,
             Self::QuorumJoin { .. } => consts::QUORUM_JOIN,
             Self::QuorumUpgrade { .. } => consts::QUORUM_UPGRADE,
+            Self::RotationConfirm { .. } => consts::LEDGER_UPDATE,
             Self::FeeCollect { .. } => consts::MAINTENANCE_FEE_COLLECT,
             Self::DisputeEnter { .. } => consts::LEDGER_UPDATE,
             Self::DisputeAcquire { .. } => consts::LEDGER_UPDATE,
@@ -1901,6 +1918,11 @@ impl BinaryCodec for LedgerOperation {
             Self::QuorumChallenge { .. } => {
                 return Err(CodecError::InvalidData(
                     "QuorumChallenge (DEP-06) has no legacy encoding; use TLV".into(),
+                ));
+            }
+            Self::RotationConfirm { .. } => {
+                return Err(CodecError::InvalidData(
+                    "RotationConfirm (DEP-05) has no legacy encoding; use TLV".into(),
                 ));
             }
             Self::DeliveryEmbed {

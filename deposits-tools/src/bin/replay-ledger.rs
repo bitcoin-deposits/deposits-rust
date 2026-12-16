@@ -334,6 +334,10 @@ fn format_op(op: &LedgerOperation) -> String {
         LedgerOperation::QuorumChallenge {
             challenged_txid, ..
         } => format!("QuorumChallenge  spend={}", short_hex(challenged_txid)),
+        LedgerOperation::RotationConfirm {
+            confirmed_rung_txid,
+            ..
+        } => format!("RotationConfirm  rung={}", short_hex(confirmed_rung_txid)),
         LedgerOperation::Batch(ops) => format!("Batch  ({} inner ops)", ops.len()),
     }
 }

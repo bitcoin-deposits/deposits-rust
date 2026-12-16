@@ -176,6 +176,7 @@ fn deposit_struct_receive_requires_sig_tlv_roundtrip() {
         last_signed_activity: 0,
         pending_fee_change: None,
         seen_nonces: Default::default(),
+        held: 0,
     };
 
     let encoded = deposit.tlv_encode();
@@ -209,6 +210,7 @@ fn deposit_struct_without_flag_field_defaults_false() {
         last_signed_activity: 0,
         pending_fee_change: None,
         seen_nonces: Default::default(),
+        held: 0,
     };
 
     let encoded = deposit.tlv_encode();

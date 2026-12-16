@@ -3347,6 +3347,7 @@ mod tests {
             last_signed_activity: 0,
             pending_fee_change: None,
             seen_nonces: Default::default(),
+            held: 0,
         };
         let dest_deposit = Deposit {
             deposit_id: dest_id,
@@ -3365,6 +3366,7 @@ mod tests {
             last_signed_activity: 0,
             pending_fee_change: None,
             seen_nonces: Default::default(),
+            held: 0,
         };
         ledger.state.deposits.insert(source_id, source_deposit);
         ledger.state.deposits.insert(dest_id, dest_deposit);
@@ -3464,6 +3466,7 @@ mod tests {
             last_signed_activity: 0,
             pending_fee_change: None,
             seen_nonces: Default::default(),
+            held: 0,
         };
         ledger.state.deposits.insert(source_id, source_deposit);
         ledger.state.rebuild_balance_cache(); // direct insert bypasses apply_in_place

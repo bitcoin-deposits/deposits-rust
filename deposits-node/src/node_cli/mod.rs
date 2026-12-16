@@ -1676,6 +1676,18 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                         &hex::encode(challenged_txid)[..16]
                     ),
                 ),
+                LedgerOperation::RotationConfirm {
+                    confirmed_rung_txid,
+                    confirmed_block_height,
+                    ..
+                } => (
+                    "RotationConfirm",
+                    format!(
+                        "rung={}... height={}",
+                        &hex::encode(confirmed_rung_txid)[..16],
+                        confirmed_block_height
+                    ),
+                ),
                 LedgerOperation::LedgerClose => ("LedgerClose", String::new()),
                 LedgerOperation::Batch(ops) => ("Batch", format!("{} inner ops", ops.len())),
                 LedgerOperation::TransferLock {

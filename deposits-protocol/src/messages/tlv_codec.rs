@@ -184,6 +184,10 @@ mod ledger_op_tlv {
     pub const CHALLENGED_LEDGER_ID: u64 = 360; // QuorumChallenge (DEP-06 §Spend challenge)
     pub const CHALLENGED_TXID: u64 = 362; // QuorumChallenge
     pub const CHALLENGED_ANCHOR: u64 = 364; // QuorumChallenge
+    pub const CONFIRMED_QUORUM_BEGIN: u64 = 376; // RotationConfirm (DEP-05 §When a rotation takes effect)
+    pub const CONFIRMED_RUNG_TXID: u64 = 378; // RotationConfirm
+    pub const CONFIRMED_BLOCK_HEIGHT: u64 = 380; // RotationConfirm, u32
+    pub const CONFIRMED_BLOCK_HASH: u64 = 382; // RotationConfirm
     /// DisputeArmed re-arm round (DEP-06 Phase 4, strict-lottery-v8): u32, absent = round 1.
     pub const REARM_ROUND: u64 = 366;
     /// DisputeYield reasons (DEP-06 "What a yield must say", `yield-evidence-v9`): odd, so a
@@ -991,6 +995,18 @@ impl TlvEncode for LedgerOperation {
                     .bytes_field(CHALLENGED_TXID, challenged_txid)
                     .bytes_field(CHALLENGED_ANCHOR, challenged_anchor);
             }
+            Self::RotationConfirm {
+                confirmed_quorum_begin,
+                confirmed_rung_txid,
+                confirmed_block_height,
+                confirmed_block_hash,
+            } => {
+                builder = builder
+                    .bytes_field(CONFIRMED_QUORUM_BEGIN, confirmed_quorum_begin)
+                    .bytes_field(CONFIRMED_RUNG_TXID, confirmed_rung_txid)
+                    .u32_field(CONFIRMED_BLOCK_HEIGHT, *confirmed_block_height)
+                    .bytes_field(CONFIRMED_BLOCK_HASH, confirmed_block_hash);
+            }
             Self::DisputeYield {
                 lost_to,
                 reestablished,
@@ -1433,6 +1449,12 @@ impl TlvDecode for LedgerOperation {
                 request_hash: reader.read_bytes(REQUEST_HASH)?,
                 target_ledger_id: reader.read_bytes(TARGET_LEDGER_ID)?,
                 target_operator: reader.read_pubkey(TARGET_OPERATOR)?,
+            }),
+            48 => Ok(Self::RotationConfirm {
+                confirmed_quorum_begin: reader.read_bytes(CONFIRMED_QUORUM_BEGIN)?,
+                confirmed_rung_txid: reader.read_bytes(CONFIRMED_RUNG_TXID)?,
+                confirmed_block_height: reader.read_u32(CONFIRMED_BLOCK_HEIGHT)?,
+                confirmed_block_hash: reader.read_bytes(CONFIRMED_BLOCK_HASH)?,
             }),
             47 => Ok(Self::QuorumChallenge {
                 challenged_ledger_id: reader.read_bytes(CHALLENGED_LEDGER_ID)?,

@@ -240,11 +240,15 @@ pub fn ruleset_known(ruleset_name: &str) -> bool {
 /// the `cltv-offset-v2` cascade.
 pub fn reserves_family(ruleset_name: &str) -> &'static str {
     match ruleset_name {
-        "cltv-offset-v2" | "fee-cap-v3" | "balance-commit-v4" | "anchor-ladder-v5"
-        | "balance-anchor-v6" | "grounded-arms-v7" | "strict-lottery-v8" | "yield-evidence-v9"
-        | "confirmed-vault-v10" => {
-            "cltv-offset-v2"
-        }
+        "cltv-offset-v2"
+        | "fee-cap-v3"
+        | "balance-commit-v4"
+        | "anchor-ladder-v5"
+        | "balance-anchor-v6"
+        | "grounded-arms-v7"
+        | "strict-lottery-v8"
+        | "yield-evidence-v9"
+        | "confirmed-vault-v10" => "cltv-offset-v2",
         _ => "",
     }
 }
@@ -364,6 +368,126 @@ pub struct PendingExit {
     pub expires_at: Option<u32>,
     pub block_height: u32,
     pub seq: u64,
+}
+
+/// DEP-05 §When a rotation takes effect (`confirmed-vault-v10`): a rotating QuorumBegin recorded
+/// and not yet confirmed. What it would do was judged when it was recorded (on a copy of the
+/// ledger); `RotationConfirm` does it from what is kept here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRotation {
+    /// The QuorumBegin update's content hash (`note_quorum_begin` fills it in).
+    pub hash: [u8; 32],
+    /// Its sequence and block height.
+    pub seq: u64,
+    pub block_height: u32,
+    /// The txids of its rungs (`rotation_rungs`; without them, `new_outpoint_txid`).
+    pub rungs: Vec<[u8; 32]>,
+    /// The quorum it seats.
+    pub promoted: Vec<QuorumMember>,
+    /// The exit requests it settles: neither cancelled nor released while it is pending.
+    pub exit_ids: Vec<[u8; 32]>,
+    /// What it pays deposits from its dormancy outputs and migration manifest (held).
+    pub holds: Vec<(DepositId, u64)>,
+    /// Everything it pays out of the ledger's obligations (exits and holds).
+    pub paid: u64,
+    /// Its vault's reserves (`amount`).
+    pub reserves: u64,
+    /// Whether it consumes the outstanding dormancy notice, and splices in a credited migration.
+    pub consumes_notice: bool,
+    pub splices: bool,
+    /// The terms it seats.
+    pub reserves_key: String,
+    pub collateral_amount: u64,
+    pub quorum_expiry: Option<u32>,
+    pub max_op_expiry_blocks: Option<u32>,
+    pub ruleset: String,
+    pub reference_feerate: Option<u32>,
+    pub dormancy_blocks: u32,
+    pub dormancy_notice_blocks: u32,
+}
+
+thread_local! {
+    /// Set while a pending rotation is judged on a copy of the ledger: its QuorumBegin applies
+    /// as if in effect.
+    static SEATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// DEP-05 §When a rotation takes effect: whether a member cosigns `RotationConfirm` `op`.
+/// `pending` is the ledger's pending rotations as (QuorumBegin content hash, rung txids);
+/// `observed` the block (height, hash) the member's chain holds the rung in, `None` when it has
+/// not seen it confirmed; `tip` its chain tip and `depth` the confirmations it requires of a
+/// vault. Shared with cl-deposits (`rotation-confirm-verdict`), vector rotation_confirm_cosign.json.
+pub fn rotation_confirm_verdict(
+    ruleset: &str,
+    pending: &[([u8; 32], Vec<[u8; 32]>)],
+    op: &crate::messages::LedgerOperation,
+    observed: Option<(u32, [u8; 32])>,
+    tip: u32,
+    depth: u32,
+) -> (CosignVerdict, String) {
+    let crate::messages::LedgerOperation::RotationConfirm {
+        confirmed_quorum_begin,
+        confirmed_rung_txid,
+        confirmed_block_height,
+        confirmed_block_hash,
+    } = op
+    else {
+        return (CosignVerdict::Refuse, "not a RotationConfirm".into());
+    };
+    if !ruleset_confirmed_rotation(ruleset) {
+        return (
+            CosignVerdict::Refuse,
+            "RotationConfirm exists only under a ruleset with confirmed rotations".into(),
+        );
+    }
+    let Some((_, rungs)) = pending.iter().find(|(h, _)| h == confirmed_quorum_begin) else {
+        return (CosignVerdict::Refuse, "it names no pending rotation".into());
+    };
+    if !rungs.contains(confirmed_rung_txid) {
+        return (
+            CosignVerdict::Refuse,
+            "the rung is not one of the rotation's".into(),
+        );
+    }
+    let Some((height, hash)) = observed else {
+        return (
+            CosignVerdict::Retry,
+            "our chain has not seen the rung confirmed".into(),
+        );
+    };
+    if height != *confirmed_block_height || hash != *confirmed_block_hash {
+        return (
+            CosignVerdict::Refuse,
+            "our chain holds the rung in another block".into(),
+        );
+    }
+    let confs = (tip as i64 - height as i64 + 1).max(0);
+    if confs < depth as i64 {
+        return (
+            CosignVerdict::Retry,
+            format!("{} of {} confirmations", confs, depth),
+        );
+    }
+    (CosignVerdict::Sign, String::new())
+}
+
+/// A member's answer to a cosign request it judges on its own chain's word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CosignVerdict {
+    Sign,
+    Refuse,
+    /// Refused for now; asking again later may be signed.
+    Retry,
+}
+
+impl CosignVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CosignVerdict::Sign => "sign",
+            CosignVerdict::Refuse => "refuse",
+            CosignVerdict::Retry => "retry",
+        }
+    }
 }
 
 /// DEP-11 default `exit_cutoff_margin_blocks`.
@@ -613,6 +737,11 @@ pub struct LedgerState {
     /// A QuorumBegin vault the next QuorumBegin rotates (cleared by DisputeAcquire).
     #[serde(default)]
     pub vault_current: bool,
+    /// DEP-05 §When a rotation takes effect (`confirmed-vault-v10`): rotating QuorumBegins
+    /// recorded and not yet confirmed. The quorum, vault and terms in effect are the last
+    /// confirmed one's (`quorum_begin_sequence` names it).
+    #[serde(default)]
+    pub pending_rotations: Vec<PendingRotation>,
     /// The governing QuorumBegin's reference_feerate_sat_vb (DEP-03; None = 2 sat/vB).
     #[serde(default)]
     pub reference_feerate: Option<u32>,
@@ -941,6 +1070,7 @@ impl LedgerState {
             dispute_fork_sequence: 0,
             pending_exits: HashMap::new(),
             vault_current: false,
+            pending_rotations: Vec::new(),
             reference_feerate: None,
             dormancy_blocks: DORMANCY_BLOCKS_DEFAULT,
             dormancy_notice_blocks: DORMANCY_NOTICE_BLOCKS_DEFAULT,
@@ -1113,10 +1243,12 @@ impl LedgerState {
 
     /// DEP-20 §3 expiry: release every pending request with expires_at_height <= height.
     fn release_expired_exits(&mut self, height: u32) {
+        // DEP-05: a request a pending rotation settles does not expire while it is pending.
+        let settling = self.settling_exit_ids();
         let gone: Vec<[u8; 32]> = self
             .pending_exits
             .iter()
-            .filter(|(_, e)| e.expires_at.is_some_and(|x| x <= height))
+            .filter(|(k, e)| e.expires_at.is_some_and(|x| x <= height) && !settling.contains(k))
             .map(|(k, _)| *k)
             .collect();
         for k in gone {
@@ -1134,6 +1266,16 @@ impl LedgerState {
     /// this right after applying a QuorumBegin — mirrors how
     /// `opened_at_block` is stamped for DepositOpen.
     pub fn note_quorum_begin(&mut self, block_height: u32, sequence: u64, content_hash: [u8; 32]) {
+        // DEP-05: a recorded (pending) rotation is not the QuorumBegin in effect.
+        if let Some(p) = self
+            .pending_rotations
+            .iter_mut()
+            .find(|p| p.seq == sequence)
+        {
+            p.hash = content_hash;
+            p.block_height = block_height;
+            return;
+        }
         self.quorum_begin_block = Some(block_height);
         self.quorum_begin_sequence = Some(sequence);
         self.quorum_begin_hash = Some(content_hash);
@@ -1177,6 +1319,242 @@ impl LedgerState {
         self.sequence = update.sequence_number;
         self.chain_tip_hash = update.chain_hash();
         Ok(op)
+    }
+
+    /// DEP-05: the exit requests a pending rotation settles.
+    pub fn settling_exit_ids(&self) -> Vec<[u8; 32]> {
+        let mut v: Vec<[u8; 32]> = self
+            .pending_rotations
+            .iter()
+            .flat_map(|p| p.exit_ids.iter().copied())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// DEP-05: the pending rotations as `rotation_confirm_verdict` takes them.
+    pub fn pending_rotation_rungs(&self) -> Vec<([u8; 32], Vec<[u8; 32]>)> {
+        self.pending_rotations
+            .iter()
+            .map(|p| (p.hash, p.rungs.clone()))
+            .collect()
+    }
+
+    /// DEP-05: each deposit's `held`, the most any pending rotation pays it.
+    fn recompute_holds(&mut self) {
+        let mut want: std::collections::BTreeMap<DepositId, u64> = Default::default();
+        for p in &self.pending_rotations {
+            for (id, a) in &p.holds {
+                let e = want.entry(*id).or_insert(0);
+                *e = (*e).max(*a);
+            }
+        }
+        let ids: Vec<DepositId> = self
+            .deposits
+            .iter()
+            .filter(|(id, d)| d.held != 0 || want.contains_key(*id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(d) = self.deposits.get_mut(&id) {
+                d.held = want.get(&id).copied().unwrap_or(0);
+            }
+        }
+    }
+
+    /// DEP-05 obligation limit while a rotation is pending (a validity rule): for every pending
+    /// rotation P, obligations − paid(P) ≤ reserves(P).
+    fn check_pending_obligations(&self) -> crate::DepositsResult<()> {
+        let total = self.total_deposit_balance();
+        for p in &self.pending_rotations {
+            if total.saturating_sub(p.paid) > p.reserves {
+                return Err(crate::DepositsError::ProtocolViolation {
+                    violation_type: "over_obligation".to_string(),
+                    details: format!(
+                        "obligations {} less the {} pending rotation seq {} pays exceed its reserves {}",
+                        total, p.paid, p.seq, p.reserves
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// DEP-05: record rotating QuorumBegin `operation` as pending. It is judged as it would
+    /// apply, on a copy; its quorum and terms are kept, the staged set consumed, what it pays held.
+    fn record_rotation(
+        &mut self,
+        operation: &crate::messages::LedgerOperation,
+    ) -> crate::DepositsResult<()> {
+        use crate::messages::LedgerOperation;
+        let LedgerOperation::QuorumBegin {
+            amount,
+            exit_cutoff_height,
+            dormancy_outputs,
+            migration_manifest,
+            consumed_notice,
+            splice_in_outpoint,
+            rotation_rungs,
+            new_outpoint_txid,
+            ..
+        } = operation
+        else {
+            unreachable!("record_rotation takes a QuorumBegin");
+        };
+        let mut trial = self.clone();
+        let prev = SEATING.with(|c| c.replace(true));
+        let r = trial.apply_op_in_place(operation);
+        SEATING.with(|c| c.set(prev));
+        r?;
+        let ctx = apply_ctx();
+        let cutoff =
+            exit_cutoff_height.unwrap_or(ctx.height.saturating_sub(EXIT_CUTOFF_MARGIN_BLOCKS));
+        let exits = self.due_exits(ctx.height, cutoff);
+        let holds: Vec<(DepositId, u64)> = dormancy_outputs
+            .iter()
+            .map(|o| (o.deposit_id, o.amount))
+            .chain(migration_manifest.iter().map(|m| (m.deposit_id, m.amount)))
+            .collect();
+        let paid = exits
+            .iter()
+            .map(|(_, e)| e.amount)
+            .chain(holds.iter().map(|(_, a)| *a))
+            .fold(0u64, |a, b| a.saturating_add(b));
+        if trial.total_deposit_balance() > *amount {
+            return Err(crate::DepositsError::ProtocolViolation {
+                violation_type: "over_obligation".to_string(),
+                details: format!(
+                    "obligations after the rotation {} exceed its reserves {}",
+                    trial.total_deposit_balance(),
+                    amount
+                ),
+            });
+        }
+        self.pending_rotations.push(PendingRotation {
+            hash: [0u8; 32],
+            seq: ctx.seq,
+            block_height: ctx.height,
+            rungs: if rotation_rungs.is_empty() {
+                vec![*new_outpoint_txid]
+            } else {
+                rotation_rungs.clone()
+            },
+            promoted: trial.quorum_members.clone(),
+            exit_ids: exits.into_iter().map(|(k, _)| k).collect(),
+            holds,
+            paid,
+            reserves: *amount,
+            consumes_notice: consumed_notice.is_some(),
+            splices: splice_in_outpoint.is_some(),
+            reserves_key: trial.reserves_key.clone(),
+            collateral_amount: trial.collateral_amount,
+            quorum_expiry: trial.quorum_expiry,
+            max_op_expiry_blocks: trial.max_op_expiry_blocks,
+            ruleset: trial.active_ruleset_name.clone(),
+            reference_feerate: trial.reference_feerate,
+            dormancy_blocks: trial.dormancy_blocks,
+            dormancy_notice_blocks: trial.dormancy_notice_blocks,
+        });
+        self.next_quorum_members.clear();
+        self.recompute_holds();
+        Ok(())
+    }
+
+    /// DEP-05 `RotationConfirm`: the pending rotation it names takes effect; every other is void.
+    fn confirm_rotation(
+        &mut self,
+        operation: &crate::messages::LedgerOperation,
+    ) -> crate::DepositsResult<()> {
+        use crate::messages::LedgerOperation;
+        let LedgerOperation::RotationConfirm {
+            confirmed_quorum_begin,
+            confirmed_rung_txid,
+            ..
+        } = operation
+        else {
+            unreachable!("confirm_rotation takes a RotationConfirm");
+        };
+        let bad = |details: &str| crate::DepositsError::ProtocolViolation {
+            violation_type: "rotation_confirm".to_string(),
+            details: details.to_string(),
+        };
+        if !ruleset_confirmed_rotation(&self.active_ruleset_name) {
+            return Err(crate::DepositsError::ProtocolViolation {
+                violation_type: "unknown_operation".to_string(),
+                details: "RotationConfirm exists only under confirmed-vault-v10".to_string(),
+            });
+        }
+        let p = self
+            .pending_rotations
+            .iter()
+            .find(|p| p.hash == *confirmed_quorum_begin)
+            .cloned()
+            .ok_or_else(|| bad("names no pending rotation"))?;
+        if !p.rungs.contains(confirmed_rung_txid) {
+            return Err(bad("the rung is not one of the rotation's"));
+        }
+        if p.exit_ids
+            .iter()
+            .any(|k| !self.pending_exits.contains_key(k))
+        {
+            return Err(bad("a settling request is gone"));
+        }
+        for k in &p.exit_ids {
+            if let Some(e) = self.pending_exits.remove(k) {
+                if let Some(d) = self.deposits.get_mut(&e.deposit_id) {
+                    let before = d.balance;
+                    d.fulfill(e.amount);
+                    let after = d.balance;
+                    self.add_balance_delta(before, after);
+                }
+            }
+        }
+        for (id, a) in &p.holds {
+            if let Some(d) = self.deposits.get_mut(id) {
+                let before = d.balance;
+                d.balance = d.balance.saturating_sub(*a);
+                let after = d.balance;
+                self.add_balance_delta(before, after);
+            }
+        }
+        if p.consumes_notice {
+            self.dormancy_notice = None;
+            self.migration = None;
+            self.notice_id = None;
+        }
+        if p.splices
+            && self
+                .dormancy_accept
+                .as_ref()
+                .is_some_and(|a| a.outpoint.is_some())
+        {
+            self.dormancy_accept = None;
+        }
+        self.pending_rotations.clear();
+        self.recompute_holds();
+        self.next_quorum_members.clear();
+        self.reserves_key = p.reserves_key.clone();
+        self.reserves_amount = p.reserves;
+        self.collateral_amount = p.collateral_amount;
+        self.quorum_expiry = p.quorum_expiry;
+        self.max_op_expiry_blocks = p.max_op_expiry_blocks;
+        self.active_ruleset_name = p.ruleset.clone();
+        self.quorum_members = p.promoted.clone();
+        self.quorum_state = QuorumState::Active;
+        self.quorum_at_fork.clear();
+        self.vault_current = true;
+        self.reference_feerate = p.reference_feerate;
+        self.dormancy_blocks = p.dormancy_blocks;
+        self.dormancy_notice_blocks = p.dormancy_notice_blocks;
+        self.quorum_begin_block = Some(p.block_height);
+        self.quorum_begin_sequence = Some(p.seq);
+        self.quorum_begin_hash = Some(p.hash);
+        let h = apply_ctx().height;
+        if h > 0 {
+            self.release_expired_exits(h);
+        }
+        Ok(())
     }
 
     /// Get the ledger_id as a hex string.
@@ -1258,10 +1636,15 @@ impl LedgerState {
             operation,
             crate::messages::LedgerOperation::QuorumBegin { .. }
         );
-        if h > 0 && !is_qb && self.has_expired_exits(h) {
+        let release = h > 0 && !is_qb && self.has_expired_exits(h);
+        // DEP-05: the obligation limit while a rotation is pending is checked after the op.
+        if release || !self.pending_rotations.is_empty() {
             let mut scratch = self.clone();
-            scratch.release_expired_exits(h);
+            if release {
+                scratch.release_expired_exits(h);
+            }
             scratch.apply_op_in_place(operation)?;
+            scratch.check_pending_obligations()?;
             *self = scratch;
         } else {
             self.apply_op_in_place(operation)?;
@@ -1304,8 +1687,20 @@ impl LedgerState {
     ) -> crate::DepositsResult<()> {
         use crate::messages::LedgerOperation;
 
+        // DEP-05 §When a rotation takes effect: under confirmed-vault-v10 a QuorumBegin that
+        // rotates a current vault is recorded, pending, not applied.
+        if matches!(operation, LedgerOperation::QuorumBegin { .. })
+            && ruleset_confirmed_rotation(&self.active_ruleset_name)
+            && self.vault_current
+            && !SEATING.with(|c| c.get())
+        {
+            return self.record_rotation(operation);
+        }
         let next = &mut *self;
         match operation {
+            LedgerOperation::RotationConfirm { .. } => {
+                return next.confirm_rotation(operation);
+            }
             LedgerOperation::LedgerOpen {
                 operator_id,
                 reserves_id,
@@ -1951,6 +2346,12 @@ impl LedgerState {
                         violation_type: "exit_cancel".to_string(),
                         details: "names no pending exit request of this deposit".to_string(),
                     })?;
+                if next.settling_exit_ids().contains(exit_request_id) {
+                    return Err(crate::DepositsError::ProtocolViolation {
+                        violation_type: "exit_settling".to_string(),
+                        details: "the request is settling in a pending rotation (DEP-05 §When a rotation takes effect)".to_string(),
+                    });
+                }
                 let deposit = next
                     .deposits
                     .get_mut(deposit_id)
@@ -2454,6 +2855,9 @@ impl LedgerState {
             } => {
                 next.confiscation_txid = *confiscation_txid;
                 next.vault_current = false;
+                // DEP-05: the confiscation spent the vault every pending rotation spends.
+                next.pending_rotations.clear();
+                next.recompute_holds();
                 next.dormancy_notice = None;
                 next.migration = None;
                 next.notice_id = None;

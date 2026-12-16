@@ -439,6 +439,12 @@ pub struct Deposit {
     /// expiry u32::MAX never expire and stay.
     #[serde(default)]
     pub seen_nonces: SeenNonces,
+    /// DEP-05 §When a rotation takes effect (`confirmed-vault-v10`): what a pending rotation
+    /// pays this deposit from its dormancy outputs or migration manifest, held out of the
+    /// available balance until the rotation confirms or is void. Not in balance commitments;
+    /// a function of the ledger's pending rotations (`LedgerState::recompute_holds`).
+    #[serde(default)]
+    pub held: u64,
 }
 
 /// A deposit's accepted `(nonce, expiry)` pairs (DEP-17 §nonce and expiry).
@@ -578,6 +584,7 @@ impl Deposit {
             last_signed_activity: 0,
             pending_fee_change: None,
             seen_nonces: SeenNonces::new(),
+            held: 0,
         }
     }
 
@@ -596,7 +603,9 @@ impl Deposit {
 
     /// Get available (unlocked) balance.
     pub fn available_balance(&self) -> u64 {
-        self.balance.saturating_sub(self.locked_balance)
+        self.balance
+            .saturating_sub(self.locked_balance)
+            .saturating_sub(self.held)
     }
 
     /// Credit the deposit with a payment.
@@ -952,8 +961,11 @@ pub fn expiry_dispute_ended_under(
     confiscation_confirmed: bool,
     rotation_spend_confirmed: bool,
 ) -> bool {
-    expiry_dispute_ended(last_valid_sequence, latest_quorum_begin_sequence, confiscation_confirmed)
-        && (!crate::types::ruleset_expiry_ends_on_spend(ruleset_at_fork) || rotation_spend_confirmed)
+    expiry_dispute_ended(
+        last_valid_sequence,
+        latest_quorum_begin_sequence,
+        confiscation_confirmed,
+    ) && (!crate::types::ruleset_expiry_ends_on_spend(ruleset_at_fork) || rotation_spend_confirmed)
 }
 
 /// [`arm_on_expiry_dispute`] under the ruleset at the dispute's fork point (see

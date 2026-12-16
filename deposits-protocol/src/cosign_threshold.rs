@@ -38,7 +38,8 @@ impl OperationClass {
         match op {
             LedgerOperation::QuorumAddMember { .. }
             | LedgerOperation::QuorumRemoveMember { .. }
-            | LedgerOperation::QuorumBegin { .. } => OperationClass::Establishment,
+            | LedgerOperation::QuorumBegin { .. }
+            | LedgerOperation::RotationConfirm { .. } => OperationClass::Establishment,
             _ => OperationClass::ValueMoving,
         }
     }

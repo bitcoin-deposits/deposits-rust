@@ -1026,6 +1026,8 @@ impl TlvDecode for Deposit {
             // (with GC against current_height before serialization to bound size); for
             // now the protocol tracks them in-memory and persists via the snapshot path.
             seen_nonces: Default::default(),
+            // DEP-05: not in this TLV; recomputed from the ledger's pending rotations.
+            held: 0,
         })
     }
 }
@@ -1434,6 +1436,7 @@ mod tests {
             last_signed_activity: 0,
             pending_fee_change: None,
             seen_nonces: Default::default(),
+            held: 0,
         };
         let encoded = original.tlv_encode();
         let decoded = Deposit::tlv_decode(&encoded).unwrap();
