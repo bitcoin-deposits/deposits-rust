@@ -1473,7 +1473,7 @@ mod stale_cosignature {
 
         let proof = FraudProof {
             proof_type: FraudProofType::StaleCosignature,
-            accused: "02".to_string() + &"ab".repeat(32),
+            accused: hex::encode(member_pk().serialize()),
             ledger_id: hex::encode([0xAA; 32]),
             evidence: FraudEvidence::StaleCosign {
                 stale_update_sequence: 30,
@@ -1513,6 +1513,15 @@ mod stale_cosignature {
             let err = verify_stale_cosignature(&proof, &[u], &member).unwrap_err();
             assert!(err.contains("is not the member's"), "wrong error: {}", err);
         }
+    }
+
+    /// The operator whose update carries the stale cosignature did not declare the hash.
+    #[test]
+    fn rejects_the_operator_as_accused() {
+        let (mut proof, accused, member) = genuine_fraud_fixture();
+        proof.accused = hex::encode(accused[0].operator_id.serialize());
+        let err = verify_stale_cosignature(&proof, &accused, &member).unwrap_err();
+        assert!(err.contains("not the member that declared"), "wrong error: {}", err);
     }
 
     #[test]
@@ -2711,7 +2720,7 @@ mod winner_collateral_deviation_tests {
     use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
     use deposits_protocol::messages::{LedgerOperation, ReplacementCollateral};
-    use deposits_protocol::tlv::TlvEncode;
+    use deposits_protocol::tlv::{TlvDecode, TlvEncode};
     use deposits_protocol::types::SignedLedgerUpdate;
     use std::collections::HashMap;
 
@@ -2730,13 +2739,17 @@ mod winner_collateral_deviation_tests {
         (kp, pk)
     }
 
+    fn claimant() -> Option<bitcoin::secp256k1::XOnlyPublicKey> {
+        Some(winner_keypair().1.x_only_public_key().0)
+    }
+
     /// Build a `DisputeArmed` SignedLedgerUpdate with the given declaration,
     /// signed by the winner. Returns `(hex_bytes, target_script)`.
     fn make_armed_update(
         rc: Option<ReplacementCollateral>,
         target_address: &str,
     ) -> (String, ScriptBuf) {
-        let (_kp, pk) = winner_keypair();
+        let (kp, pk) = winner_keypair();
         let op = LedgerOperation::DisputeArmed {
             armed_block: 800_100,
             commitment_hash: [0xAB; 20],
@@ -2745,7 +2758,7 @@ mod winner_collateral_deviation_tests {
             rearm_round: None,
         };
         let message = op.tlv_encode();
-        let update = SignedLedgerUpdate {
+        let mut update = SignedLedgerUpdate {
             message,
             message_type: 9, // LEDGER_UPDATE
             operator_id: pk,
@@ -2758,10 +2771,12 @@ mod winner_collateral_deviation_tests {
             operator_signature: [0; 64],
             cosignatures: vec![],
         };
-        // The fraud verifier doesn't check this signature — it relies on
-        // the fact that the proof itself was published, and on cross-ledger
-        // attribution at broadcast verification time. Manual TLV here is
-        // sufficient for the deviation evidence path.
+        update.operator_signature = Secp256k1::new()
+            .sign_schnorr_no_aux_rand(
+                &bitcoin::secp256k1::Message::from_digest(update.operator_digest()),
+                &kp,
+            )
+            .serialize();
         let bytes = update.tlv_encode();
         let script = bitcoin::Address::from_str(target_address)
             .unwrap()
@@ -2806,7 +2821,7 @@ mod winner_collateral_deviation_tests {
     fn make_proof(armed_hex: String, claim_txid: String, anchor: [u8; 32]) -> FraudProof {
         FraudProof {
             proof_type: FraudProofType::WinnerCollateralDeviation,
-            accused: make_accused(),
+            accused: hex::encode(winner_keypair().1.serialize()),
             ledger_id: make_ledger_id(),
             evidence: FraudEvidence::WinnerCollateralDeviation {
                 winner_armed_update_hex: armed_hex,
@@ -2853,9 +2868,52 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        let err = verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle)
+        let err = verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle)
             .unwrap_err();
         assert!(err.contains("matches the declared"), "got: {}", err);
+    }
+
+    /// A deviating claim convicts the one that armed and claimed, and it signed both: not whoever a
+    /// stranger names in an arm of its own making, nor an armer that lost to the claimant.
+    #[test]
+    fn only_the_claimants_own_arm_convicts_it() {
+        let declared = ReplacementCollateral {
+            txid: [0x11; 32],
+            vout: 3,
+            amount: 30_000,
+        };
+        let (armed_hex, script) = make_armed_update(Some(declared), REGTEST_TARGET);
+        let lottery = OutPoint::new(
+            bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([0x22; 32])),
+            0,
+        );
+        let claim = make_claim_tx(lottery, 100_000, None, script, 99_600);
+        let anchor = [0xCC; 32];
+        let oracle = MockOracle(HashMap::from([(anchor, 800_500)]));
+        let txid = claim.compute_txid().to_string();
+        let proof = make_proof(armed_hex.clone(), txid.clone(), anchor);
+        let judge = |proof: &FraudProof, by| {
+            verify_winner_collateral_deviation(proof, &claim, by, 100_000, &oracle)
+        };
+        judge(&proof, claimant()).unwrap();
+
+        let mut forged =
+            SignedLedgerUpdate::tlv_decode(&hex::decode(&armed_hex).unwrap()).unwrap();
+        forged.operator_signature[0] ^= 1;
+        let forged = make_proof(hex::encode(forged.tlv_encode()), txid, anchor);
+        let err = judge(&forged, claimant()).unwrap_err();
+        assert!(err.contains("signature"), "{}", err);
+
+        let mut other = proof.clone();
+        other.accused = make_accused();
+        let err = judge(&other, claimant()).unwrap_err();
+        assert!(err.contains("did not sign the arm"), "{}", err);
+
+        let winner = bitcoin::secp256k1::XOnlyPublicKey::from_slice(&[0xAB; 32]).ok();
+        for by in [winner, None] {
+            let err = judge(&proof, by).unwrap_err();
+            assert!(err.contains("not the accused's"), "{}", err);
+        }
     }
 
     #[test]
@@ -2887,7 +2945,7 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle).unwrap();
+        verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle).unwrap();
     }
 
     #[test]
@@ -2923,7 +2981,7 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle).unwrap();
+        verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle).unwrap();
     }
 
     #[test]
@@ -2960,7 +3018,7 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle).unwrap();
+        verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle).unwrap();
     }
 
     #[test]
@@ -2990,7 +3048,7 @@ mod winner_collateral_deviation_tests {
         let anchor = [0xCC; 32];
         let oracle = MockOracle(HashMap::new());
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        let err = verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle)
+        let err = verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle)
             .unwrap_err();
         assert!(
             err.contains("not in verifier's confirmed chain"),
@@ -3020,7 +3078,7 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        let err = verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle)
+        let err = verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle)
             .unwrap_err();
         assert!(
             err.contains("nothing for the claim TX to deviate from"),

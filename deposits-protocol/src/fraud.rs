@@ -951,6 +951,8 @@ fn parse_hex32(s: &str, label: &str) -> Result<[u8; 32], String> {
 ///      it names. The operator's signature does not cover
 ///      `member_ledger_hash`, so without this a copy of an honest update
 ///      with an old hash written in passes every other check.
+///   6. The accused is that member. (It accused the ledger's operator, so any
+///      one member could have an honest operator's ledger confiscated.)
 /// The `needs` (from [`FraudProof::history_needs`]) a verifier's replicas have
 /// not reached: `tip_of(ledger)` is its replica's highest sequence, `None` when
 /// it holds no replica. A proof that fails while this is non-empty CANNOT BE
@@ -1088,6 +1090,11 @@ pub fn verify_stale_cosignature(
         .any(|c| c.cosigner_pubkey == s.operator_id && stale_update.cosignature_verifies(c))
     {
         return Err("the cosignature declaring that hash is not the member's".into());
+    }
+    // (6) and it is the member that is accused (DEP-06, list 3: the co-signer backdated its
+    // attestation). The operator did not sign the hash, nor can it know the member's tip.
+    if proof.accused != hex::encode(s.operator_id.serialize()) {
+        return Err("the accused is not the member that declared the hash".into());
     }
 
     let advance_at_or_before_cosign = member_history.iter().any(|u| {
@@ -3274,6 +3281,7 @@ pub fn make_dispute_dereliction_proof(
 pub fn verify_winner_collateral_deviation(
     proof: &FraudProof,
     claim_tx: &bitcoin::Transaction,
+    claimant: Option<bitcoin::secp256k1::XOnlyPublicKey>,
     lottery_amount_sats: u64,
     block_oracle: &dyn BlockOracle,
 ) -> Result<(), String> {
@@ -3313,6 +3321,17 @@ pub fn verify_winner_collateral_deviation(
         .map_err(|e| format!("winner_armed_update_hex: {}", e))?;
     let armed = crate::types::SignedLedgerUpdate::tlv_decode(&armed_bytes)
         .map_err(|e| format!("winner_armed_update decode: {}", e))?;
+    // The accused made both: its signature is on the arm, and the claim is its own. Anyone can
+    // write an arm in its name, or set its real one beside another winner's claim.
+    if proof.accused != hex::encode(armed.operator_id.serialize()) {
+        return Err("the accused did not sign the arm".into());
+    }
+    armed
+        .verify_operator_signature()
+        .map_err(|e| format!("winner_armed_update: {}", e))?;
+    if claimant != Some(armed.operator_id.x_only_public_key().0) {
+        return Err("the claim is not the accused's".into());
+    }
     let armed_op = LedgerOperation::tlv_decode(&armed.message)
         .map_err(|e| format!("winner_armed_update operation decode: {}", e))?;
     let (target_reserves, declared) = match armed_op {
