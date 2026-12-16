@@ -222,6 +222,9 @@ impl Node {
         use bitcoin::secp256k1::rand::RngCore;
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
+        if let Some(err) = self.check_direct_credit_room(&entry.ledger_id, amount_msats) {
+            return Err(err);
+        }
         let invoice_id = format!("buffer-fill-{}-{}", index, hex::encode(nonce));
         let payment_hash = sha256::Hash::hash(invoice_id.as_bytes()).to_byte_array();
 

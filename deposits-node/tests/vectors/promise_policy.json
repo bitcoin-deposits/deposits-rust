@@ -1,0 +1,431 @@
+{
+  "description": "DEP-10 Obligation Limits, operator policy (an operator MAY refuse on these grounds; nothing here is judged). A ledger has `reserves`, `owed` to its deposits (`balances`: msat per deposit id, absent = 0 or not on the ledger) and `accepted` for an outstanding DormancyAccept, and `open` promises (unpaid invoices, open offers at their maximum), each `amount` msat to `deposit`, `owner` true when a key of that deposit's descriptor asked for it. `request` is one more, `what` an offer (open for `blocks_valid` blocks) or an invoice. `refusal` is the exact text the operator answers, or null. In order: (1) blocks_valid > max_offer_blocks; (2) owed + accepted + sum(open) + amount > reserves; (3) with unbacked(P) = sum(P) - sum over deposits of min(balance, what its owner asked for in P), and cap = floor((reserves - owed - accepted) * unbacked_share_bps / 10000): the request is refused when unbacked(open + request) > unbacked(open) and unbacked(open + request) > cap.",
+  "max_offer_blocks": 1008,
+  "unbacked_share_bps": 5000,
+  "cases": [
+    {
+      "name": "a stranger asks for all the room",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "03030303030303030303030303030303",
+        "amount": 16000000,
+        "owner": false
+      },
+      "blocks_valid": 144,
+      "refusal": "offer refused: 16000000 msat would be held for deposits that do not hold as much, the most is 8000000"
+    },
+    {
+      "name": "a stranger is given half of it",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "03030303030303030303030303030303",
+        "amount": 8000000,
+        "owner": false
+      },
+      "blocks_valid": 144,
+      "refusal": null
+    },
+    {
+      "name": "and not a msat more",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "03030303030303030303030303030303",
+        "amount": 8000001,
+        "owner": false
+      },
+      "blocks_valid": 144,
+      "refusal": "offer refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000"
+    },
+    {
+      "name": "an offer open for more than a week",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "03030303030303030303030303030303",
+        "amount": 1000,
+        "owner": false
+      },
+      "blocks_valid": 1009,
+      "refusal": "offer refused: open for 1009 blocks, the most is 1008"
+    },
+    {
+      "name": "the lifetime is refused before anything else",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "03030303030303030303030303030303",
+        "amount": 99000000,
+        "owner": false
+      },
+      "blocks_valid": 100000,
+      "refusal": "offer refused: open for 100000 blocks, the most is 1008"
+    },
+    {
+      "name": "an offer open for a week",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "03030303030303030303030303030303",
+        "amount": 1000,
+        "owner": false
+      },
+      "blocks_valid": 1008,
+      "refusal": null
+    },
+    {
+      "name": "the unbacked half is held: another stranger",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [
+        {
+          "deposit": "03030303030303030303030303030303",
+          "amount": 8000000,
+          "owner": false
+        }
+      ],
+      "request": {
+        "deposit": "03030303030303030303030303030303",
+        "amount": 1,
+        "owner": false
+      },
+      "blocks_valid": 6,
+      "refusal": "offer refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000"
+    },
+    {
+      "name": "the unbacked half is held: the owner of an empty deposit",
+      "what": "invoice",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [
+        {
+          "deposit": "03030303030303030303030303030303",
+          "amount": 8000000,
+          "owner": false
+        }
+      ],
+      "request": {
+        "deposit": "02020202020202020202020202020202",
+        "amount": 1,
+        "owner": true
+      },
+      "blocks_valid": null,
+      "refusal": "invoice refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000"
+    },
+    {
+      "name": "the unbacked half is held: a stranger naming a funded deposit",
+      "what": "invoice",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [
+        {
+          "deposit": "03030303030303030303030303030303",
+          "amount": 8000000,
+          "owner": false
+        }
+      ],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 1,
+        "owner": false
+      },
+      "blocks_valid": null,
+      "refusal": "invoice refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000"
+    },
+    {
+      "name": "the unbacked half is held: a funded deposit's own key still has its balance's worth",
+      "what": "invoice",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [
+        {
+          "deposit": "03030303030303030303030303030303",
+          "amount": 8000000,
+          "owner": false
+        }
+      ],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 4000000,
+        "owner": true
+      },
+      "blocks_valid": null,
+      "refusal": null
+    },
+    {
+      "name": "and not a msat past its balance",
+      "what": "invoice",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [
+        {
+          "deposit": "03030303030303030303030303030303",
+          "amount": 8000000,
+          "owner": false
+        }
+      ],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 4000001,
+        "owner": true
+      },
+      "blocks_valid": null,
+      "refusal": "invoice refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000"
+    },
+    {
+      "name": "its backing is used once",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [
+        {
+          "deposit": "03030303030303030303030303030303",
+          "amount": 8000000,
+          "owner": false
+        },
+        {
+          "deposit": "01010101010101010101010101010101",
+          "amount": 4000000,
+          "owner": true
+        }
+      ],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 1,
+        "owner": true
+      },
+      "blocks_valid": 6,
+      "refusal": "offer refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000"
+    },
+    {
+      "name": "a stranger's promise to it does not use its backing",
+      "what": "invoice",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [
+        {
+          "deposit": "03030303030303030303030303030303",
+          "amount": 4000000,
+          "owner": false
+        },
+        {
+          "deposit": "01010101010101010101010101010101",
+          "amount": 4000000,
+          "owner": false
+        }
+      ],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 4000000,
+        "owner": true
+      },
+      "blocks_valid": null,
+      "refusal": null
+    },
+    {
+      "name": "an owner past its balance draws on the unbacked half",
+      "what": "invoice",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 12000000,
+        "owner": true
+      },
+      "blocks_valid": null,
+      "refusal": null
+    },
+    {
+      "name": "which then is held",
+      "what": "invoice",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 12000001,
+        "owner": true
+      },
+      "blocks_valid": null,
+      "refusal": "invoice refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000"
+    },
+    {
+      "name": "never more than can be credited, whoever asks",
+      "what": "invoice",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [
+        {
+          "deposit": "03030303030303030303030303030303",
+          "amount": 8000000,
+          "owner": false
+        },
+        {
+          "deposit": "01010101010101010101010101010101",
+          "amount": 4000000,
+          "owner": true
+        }
+      ],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 4000001,
+        "owner": true
+      },
+      "blocks_valid": null,
+      "refusal": "invoice refused: would exceed reserves: 4000000 owed + 12000000 promised + 4000001 > 20000000 msat"
+    },
+    {
+      "name": "an accepted migration is not free room",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 6000000,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "03030303030303030303030303030303",
+        "amount": 5000001,
+        "owner": false
+      },
+      "blocks_valid": 6,
+      "refusal": "offer refused: 5000001 msat would be held for deposits that do not hold as much, the most is 5000000"
+    },
+    {
+      "name": "nor promised twice",
+      "what": "offer",
+      "reserves": 20000000,
+      "owed": 4000000,
+      "accepted": 6000000,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 10000001,
+        "owner": true
+      },
+      "blocks_valid": 6,
+      "refusal": "offer refused: would exceed reserves: 4000000 owed + 6000000 promised + 10000001 > 20000000 msat"
+    },
+    {
+      "name": "a full ledger promises nothing",
+      "what": "invoice",
+      "reserves": 4000000,
+      "owed": 4000000,
+      "accepted": 0,
+      "balances": {
+        "01010101010101010101010101010101": 4000000,
+        "02020202020202020202020202020202": 0
+      },
+      "open": [],
+      "request": {
+        "deposit": "01010101010101010101010101010101",
+        "amount": 1,
+        "owner": true
+      },
+      "blocks_valid": null,
+      "refusal": "invoice refused: would exceed reserves: 4000000 owed + 0 promised + 1 > 4000000 msat"
+    }
+  ]
+}

@@ -772,7 +772,7 @@ async fn batch_open_deposits(
                 "descriptor": info.descriptor,
                 "max_sats": amount_sats,
                 "min_sats": std::cmp::min(1000_u64, amount_sats.saturating_sub(1).max(1)),
-                "blocks_valid": 10000_u64,
+                "blocks_valid": 1008_u64, // the most an operator opens an offer for by default (DEP-10)
                 "fee_fixed": fees.map_or(0, |f| f.annualized_fixed),
                 "fee_bps": fees.map_or(0, |f| f.annual_fee_bps),
                 "fee_frequency": fees.map_or(2016, |f| f.fee_period_blocks),

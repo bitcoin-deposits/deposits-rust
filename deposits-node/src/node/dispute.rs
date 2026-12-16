@@ -253,9 +253,9 @@ pub(crate) enum OwnForkKind {
     /// the dispute of that quorum's own expiry at 12209: "Already have fork for ledger
     /// 0aeebcc5…: 0aeebcc51f7dc6142f8e7a804e96fbe4").
     ExpiryAnswered,
-    /// A punitive dispute of a vault since rotated: a `QuorumBegin` in effect is later than its fork
-    /// point. It carries the dispute of its own fork point, entered once, and no other.
-    Past,
+    /// A punitive dispute from before the `QuorumBegin` in effect, whose sequence this is. It carries
+    /// every dispute from below that too, and none from at or past it.
+    Past(u64),
     /// Anything else live: a punitive dispute, or an armed one.
     Live,
 }
@@ -267,7 +267,7 @@ pub(crate) fn own_punitive_fork_kind(
     quorum_begin_in_effect: Option<u64>,
 ) -> OwnForkKind {
     match (fork_last_valid_sequence, quorum_begin_in_effect) {
-        (Some(lvs), Some(qb)) if qb > lvs => OwnForkKind::Past,
+        (Some(lvs), Some(qb)) if qb > lvs => OwnForkKind::Past(qb),
         _ => OwnForkKind::Live,
     }
 }
@@ -338,11 +338,15 @@ pub(crate) fn fork_for_dispute(
         };
     }
     let mut bypassed = Vec::new();
+    let new_lvs = super::fork_publish::fork_key_last_valid_seq(exact);
     for (k, kind) in ours {
         match kind {
             OwnForkKind::Tombstoned => {}
             OwnForkKind::ExpiryUnarmed if punitive => bypassed.push(k.clone()),
-            OwnForkKind::ExpiryAnswered | OwnForkKind::Past => bypassed.push(k.clone()),
+            OwnForkKind::ExpiryAnswered => bypassed.push(k.clone()),
+            OwnForkKind::Past(qb) if !punitive || new_lvs.is_none_or(|lvs| lvs >= *qb) => {
+                bypassed.push(k.clone())
+            }
             _ => return ForkChoice::Use(k.clone()),
         }
     }
@@ -7689,7 +7693,7 @@ mod fork_choice_tests {
         ))
         .unwrap();
         let cases = v["punitive_fork_reuse"].as_array().unwrap();
-        assert!(cases.len() >= 4);
+        assert!(cases.len() >= 7);
         for c in cases {
             let seq = |k: &str| c[k].as_u64().unwrap();
             let fork = key(seq("fork_last_valid_sequence"));

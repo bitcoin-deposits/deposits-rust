@@ -362,7 +362,7 @@ fn the_confiscation_pays_what_the_chain_shows_was_paid() {
 }
 
 /// A node's own offer on a ledger it operates: `max` 50 000 sats, `min` 1 000, deadline 110.
-fn offered(
+pub(super) fn offered(
     m: &TestNode,
     ledger: &Chain,
     offer_id: [u8; 32],

@@ -34,6 +34,9 @@
     {"name": "the proof again, after a later QuorumBegin (signet 2026-11-20, 5effb9e8: each copy drew another DisputeEnter)", "fork_last_valid_sequence": 432509, "latest_quorum_begin_sequence": 436154, "new_last_valid_sequence": 432509, "reuse": true},
     {"name": "the proof again, no later QuorumBegin", "fork_last_valid_sequence": 432509, "latest_quorum_begin_sequence": 388589, "new_last_valid_sequence": 432509, "reuse": true},
     {"name": "another proof while the fork's vault stands", "fork_last_valid_sequence": 432509, "latest_quorum_begin_sequence": 388589, "new_last_valid_sequence": 433000, "reuse": true},
-    {"name": "another proof, the fork from before the QuorumBegin in effect: forks afresh", "fork_last_valid_sequence": 359090, "latest_quorum_begin_sequence": 388589, "new_last_valid_sequence": 432509, "reuse": false}
+    {"name": "another proof, the fork from before the QuorumBegin in effect: forks afresh", "fork_last_valid_sequence": 359090, "latest_quorum_begin_sequence": 388589, "new_last_valid_sequence": 432509, "reuse": false},
+    {"name": "a proof of another old fault, both fork points before the QuorumBegin in effect: no second entry", "fork_last_valid_sequence": 359090, "latest_quorum_begin_sequence": 388589, "new_last_valid_sequence": 370000, "reuse": true},
+    {"name": "the same, the other fault the earlier", "fork_last_valid_sequence": 370000, "latest_quorum_begin_sequence": 388589, "new_last_valid_sequence": 359090, "reuse": true},
+    {"name": "a fork point at the QuorumBegin in effect is not below it: forks afresh", "fork_last_valid_sequence": 388588, "latest_quorum_begin_sequence": 388589, "new_last_valid_sequence": 388589, "reuse": false}
   ]
 }

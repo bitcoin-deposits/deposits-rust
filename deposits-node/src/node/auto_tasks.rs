@@ -726,12 +726,13 @@ impl Node {
                 }
             }
 
-            // Clean up old invoices (older than 1 hour)
+            // Drop an invoice once it can no longer be paid. (It was dropped an hour after it
+            // was made whatever its expiry: one paid later was neither credited nor counted.)
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            if now > invoice.created_at + 3600 {
+            if !invoice.open(now) {
                 tracing::debug!(
                     "Removing expired pending invoice {}...",
                     &payment_hash_hex[..16]

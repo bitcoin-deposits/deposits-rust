@@ -674,16 +674,23 @@ impl Node {
             }
         }
 
+        // What we may promise (DEP-10 §Obligation Limits, and this operator's policy on it):
+        // before the wallet sync, so that a request we refuse costs us nothing.
+        let by_owner = self.requester_owns(request, &descriptor).await;
+        if let Some(err) = self.check_promise_room(
+            &resolved_ledger_id,
+            "offer",
+            deposit_id,
+            max_sats.saturating_mul(1000),
+            by_owner,
+            Some(blocks_valid as u64),
+        ) {
+            return (false, None, Some(err));
+        }
+
         // Sync wallet to get current block height
         if let Err(e) = self.sync_wallet() {
             return (false, None, Some(format!("Failed to sync wallet: {}", e)));
-        }
-
-        // Check collateral obligation limits before creating the offer
-        if let Some(err) =
-            self.check_collateral_obligation_limit(&resolved_ledger_id, max_sats * 1000)
-        {
-            return (false, None, Some(err));
         }
 
         // Check per-deposit balance limit
@@ -703,6 +710,9 @@ impl Node {
             Some(fees),
         ) {
             Ok(offer) => {
+                if by_owner {
+                    self.offers_by_owner.lock().unwrap().insert(offer.offer_id);
+                }
                 // Check if we need a co-signature (post-rotation)
                 let requires_cosign = self.is_quorum_active(&resolved_ledger_id);
 
@@ -1060,6 +1070,9 @@ impl Node {
                 )
             }
         };
+        if let Some(err) = self.check_direct_credit_room(&request.ledger_id, amount_msats) {
+            return (false, None, Some(err));
+        }
         let invoice_id = match request.params.get("invoice_id").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
             None => {

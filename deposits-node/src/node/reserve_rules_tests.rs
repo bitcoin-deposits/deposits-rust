@@ -5,7 +5,7 @@
 use super::acquisition_rules::VaultSpec;
 use super::acquisition_tests::{add, begin};
 use super::batch_rules_tests::{conforms, credit, deposit_of, run, vector_chain, H, VICTIM};
-use super::operations::refuse_promise;
+use super::promise_policy::refuse_promise;
 use super::test_net::{Chain, TestNet};
 use super::verified_inbound_tests::{kp, OP};
 use bitcoin::secp256k1::Keypair;
@@ -181,7 +181,13 @@ fn reserve_rules_vector() {
     assert_eq!(promises.len(), PROMISES.len());
     for p in promises {
         let n = |k: &str| p[k].as_u64().unwrap();
-        let refused = refuse_promise(n("reserves"), n("owed"), n("promised"), n("more"));
+        let refused = refuse_promise(
+            "invoice",
+            n("reserves"),
+            n("owed"),
+            n("promised"),
+            n("more"),
+        );
         assert_eq!(refused.is_some(), p["refused"].as_bool().unwrap(), "{p}");
     }
 }
@@ -472,7 +478,13 @@ async fn an_operator_counts_what_it_has_promised() {
     let n = net.node(40).await;
     n.hold(&c);
     let id = hex::encode(c.id);
-    let ask = |msats: u64| n.node.check_collateral_obligation_limit(&id, msats);
+    // asked by the deposit's own key, which holds 5000000 msat: the policy on unbacked promises
+    // is promise_policy_tests'; here only the room
+    let ask = |msats: u64| {
+        n.node
+            .check_promise_room(&id, "invoice", deposit_of(VICTIM).1, msats, true, None)
+            .filter(|why| why.contains("would exceed reserves"))
+    };
     assert!(ask(ROOM).is_none(), "the whole room may be promised once");
     assert!(ask(ROOM + 1).is_some());
     n.node.pending_invoices.lock().unwrap().insert(
@@ -485,6 +497,8 @@ async fn an_operator_counts_what_it_has_promised() {
             invoice: "lnbcrt1".into(),
             created_at: 0,
             payment_hash_hex: hex::encode([7u8; 32]),
+            expires_at: u64::MAX / 2,
+            by_owner: true,
         },
     );
     assert!(

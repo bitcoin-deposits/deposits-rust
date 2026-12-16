@@ -366,6 +366,13 @@ pub struct PendingInvoice {
     /// Payment hash (hex) — for persistence/lookup
     #[serde(default)]
     pub payment_hash_hex: String,
+    /// When it can no longer be paid (unix seconds); 0 on a record written before this was
+    /// kept, which is taken as an hour after `created_at`.
+    #[serde(default)]
+    pub expires_at: u64,
+    /// The deposit's own key asked for it (operator policy: see `promise_policy`).
+    #[serde(default)]
+    pub by_owner: bool,
 }
 
 /// State for a non-blocking confiscation request awaiting co-signatures.
@@ -427,6 +434,9 @@ pub struct Node {
 
     /// Pending deposit offers indexed by offer_id
     deposit_offers: Mutex<HashMap<[u8; 32], (DepositOffer, DepositOfferStatus)>>,
+    /// The offers the deposit's own key asked for (operator policy: see `promise_policy`).
+    /// Not persisted: after a restart they count as unbacked, which only refuses more.
+    offers_by_owner: Mutex<std::collections::HashSet<[u8; 32]>>,
 
     /// Pending withdrawals indexed by withdrawal_id
     withdrawals: Mutex<HashMap<[u8; 32], (OnChainWithdrawal, OnChainWithdrawalStatus)>>,
@@ -819,7 +829,11 @@ mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
 #[cfg(test)]
+mod repeat_proof_tests;
+#[cfg(test)]
 mod reserve_rules_tests;
+#[cfg(test)]
+mod promise_policy_tests;
 #[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
@@ -839,6 +853,7 @@ pub mod ledger_repair;
 pub mod lottery_recovery;
 pub mod main_loop;
 pub mod operations;
+pub(crate) mod promise_policy;
 pub mod parked_proofs;
 pub mod rearm;
 pub mod replacement_collateral;
