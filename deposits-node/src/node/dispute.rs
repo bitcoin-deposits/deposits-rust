@@ -1113,11 +1113,13 @@ impl Node {
             // idempotent (skips when a prior DisputeArmed already
             // declares replacement_collateral) and handles the re-arm
             // case (prior arm had None, now we have a funded UTXO).
-            tracing::warn!(
-                "Auto-dispute: ledger {} is past quorum_expiry (current block {}), firing fork-branch DisputeEnter",
-                ledger_prefix,
-                current_height
-            );
+            if logged_once(&format!("fire {ledger_id} {tip_seq}")) {
+                tracing::warn!(
+                    "Auto-dispute: ledger {} is past quorum_expiry (current block {}), firing fork-branch DisputeEnter",
+                    ledger_prefix,
+                    current_height
+                );
+            }
             match self
                 .auto_arm_for_dispute_with_anchor(
                     &ledger_id,
@@ -1126,10 +1128,19 @@ impl Node {
                 )
                 .await
             {
+                // It declines some without an error (the vault is spent), and says so itself.
+                Ok(()) if !self.holds_own_fork(&ledger_id) => {}
                 Ok(()) => tracing::info!("Auto-dispute fired for expired ledger {}", ledger_prefix),
                 Err(e) => tracing::warn!("Auto-dispute for {} failed: {}", ledger_prefix, e),
             }
         }
+    }
+
+    /// Whether we hold a dispute fork of ours on `ledger_id`.
+    fn holds_own_fork(&self, ledger_id: &str) -> bool {
+        let ours = &hex::encode(self.node_id.serialize())[..16];
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        (ledgers.keys()).any(|k| k.len() > 64 && k.starts_with(ledger_id) && k.ends_with(ours))
     }
 
     /// Whether our copy of `ledger_id` has a custodian that has begun no quorum yet.

@@ -47,6 +47,8 @@ pub(crate) struct FakeChain {
     /// How many whole blocks were read, and how many scans by script were asked.
     pub block_reads: std::sync::atomic::AtomicU32,
     pub script_scans: std::sync::atomic::AtomicU32,
+    /// The times of the blocks it has a header for.
+    pub block_times: Mutex<HashMap<u32, u64>>,
     /// How many transactions it was handed to broadcast: known already, taken or refused.
     pub broadcasts: std::sync::atomic::AtomicU32,
 }
@@ -162,6 +164,9 @@ impl ChainBackend for FakeChain {
     }
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
         Ok(BlockHash::from_byte_array(self.hash_now(height)))
+    }
+    fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
+        Ok(self.block_times.lock().unwrap().get(&height).copied())
     }
     fn get_block_height_if_in_best_chain(&self, hash: &BlockHash) -> Result<Option<u32>, Error> {
         let h: [u8; 32] = hash.to_byte_array();
@@ -458,6 +463,7 @@ impl TestNet {
             replaced: Default::default(),
             block_reads: Default::default(),
             script_scans: Default::default(),
+            block_times: Default::default(),
             broadcasts: Default::default(),
             blind: Default::default(),
         });

@@ -886,6 +886,48 @@ impl Node {
             .any(|(v, c)| super::acquire_binding::binds(v, c))
     }
 
+    /// Whether a backward walk that has come `down_to` (created_at) is below anything new to us.
+    /// The operator made the update after our tip, anchored at `tip_height`, once that block was
+    /// mined; with no such update on the relay, a member that was up to date read a deep ledger's
+    /// 50 pages to the end.
+    ///
+    /// `None`: no page can tell. Once the governing vault is spent, custody may have moved to a
+    /// winner whose branch forks off below our tip, and only `walk_reached_winner` ends the walk. So
+    /// it goes on unless our chain shows an output of our latest `QuorumBegin` unspent: a recorded
+    /// rotation that is not on the chain, a vault we do not know and a chain source that does not
+    /// answer all count as spent. Asked after the pages were read: an acquire follows its claim.
+    pub(crate) async fn walk_passed_our_tip(
+        &self,
+        ledger_id: &str,
+        tip_height: u32,
+        down_to: u64,
+        behind: bool,
+    ) -> Option<bool> {
+        /// A block's time may be two hours ahead of its miner's clock, and the operator's clock slow.
+        const MARGIN: u64 = 3 * 3600;
+        /// The same where the relay shows later updates than the one we lack, so it exists.
+        const MARGIN_BEHIND: u64 = 24 * 3600;
+        self.remember_deep_vault(ledger_id);
+        let vault = {
+            let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+            let l = arc.read().unwrap();
+            super::acquire_binding::replica_vault_at(ledger_id, &l, u64::MAX)?
+        };
+        let chain = self.wallet.chain_backend();
+        let margin = if behind { MARGIN_BEHIND } else { MARGIN };
+        tokio::task::spawn_blocking(move || {
+            if down_to.saturating_add(margin) >= chain.block_time(tip_height).ok()?? {
+                return Some(false);
+            }
+            vault
+                .iter()
+                .any(|o| matches!(chain.is_output_unspent(&o.txid, o.vout), Ok(Some(true))))
+                .then_some(true)
+        })
+        .await
+        .ok()?
+    }
+
     /// Whether `fetched` moves custody of `ledger_id` away from `operator`, its operator as our
     /// replica `ledger_arc` has it. Under strict-lottery-v8 that asks our chain about the claims
     /// not yet judged.
@@ -942,6 +984,12 @@ impl Node {
     /// Called when `handle_ledger_update` detects a gap between the local
     /// history and an incoming update sequence number.
     pub(crate) async fn reimport_joined_ledger(&self, ledger_id: &str) -> Result<(), Error> {
+        self.catch_up_joined_ledger(ledger_id, false).await
+    }
+
+    /// [`Self::reimport_joined_ledger`]; with `in_turn`, a deep walk waits its turn (the background
+    /// catch-up: someone waits for every other caller's).
+    async fn catch_up_joined_ledger(&self, ledger_id: &str, in_turn: bool) -> Result<(), Error> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use deposits_core::messages::LedgerOperation;
         use deposits_core::validation::LedgerExport;
@@ -975,15 +1023,16 @@ impl Node {
             }
         }
 
-        let (local_tip_seq, local_operator) = {
+        let (local_tip_seq, local_operator, local_tip_height) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .get(ledger_id)
                 .map(|arc| {
                     let l = arc.read().unwrap();
-                    (l.next_sequence(), Some(l.state.operator_key))
+                    let height = l.history.last().map(|u| u.block_height);
+                    (l.next_sequence(), Some(l.state.operator_key), height)
                 })
-                .unwrap_or((0, None))
+                .unwrap_or((0, None, None))
         };
 
         // Paginate the FULL chain by walking created_at BACKWARDS. The relay
@@ -1012,8 +1061,12 @@ impl Node {
         // a 140k-update ledger, signet soak 2026-10-24); a member far behind
         // still reaches its tip in a few pages.
         let mut page_limit = Self::RELAY_FETCH_FIRST_PAGE;
+        // Until the chain has said that nothing below can matter, or that it cannot say.
+        let mut ends_at_our_tip = local_tip_height;
         loop {
-            walk.pace().await;
+            if in_turn {
+                walk.pace().await;
+            }
             let mut filter = Filter::new()
                 .kind(Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
                 .custom_tag(
@@ -1089,6 +1142,19 @@ impl Node {
             if local_operator.is_some_and(|op| self.walk_reached_winner(ledger_id, &op, walk.updates()))
             {
                 break;
+            }
+
+            // Nor below where the update after our tip can lie.
+            if let (Some(height), Some(down_to)) = (ends_at_our_tip, resumed_at.or(page_min_ts)) {
+                let behind = local_operator.is_some_and(|op| {
+                    (walk.updates().iter())
+                        .any(|u| u.operator_id == op && u.sequence_number > local_tip_seq)
+                });
+                match self.walk_passed_our_tip(ledger_id, height, down_to, behind).await {
+                    Some(true) => break,
+                    Some(false) => {}
+                    None => ends_at_our_tip = None,
+                }
             }
 
             // Down to the pages an earlier walk left: go on from where it stopped.
@@ -2704,12 +2770,15 @@ impl Node {
                                         let _done = Done(stale_id.clone());
                                         match tokio::time::timeout(
                                             std::time::Duration::from_secs(120),
-                                            node.reimport_joined_ledger(&stale_id),
+                                            node.catch_up_joined_ledger(&stale_id, true),
                                         )
                                         .await
                                         {
                                             Err(_) => {
-                                                note_relay_fetch_failure(&stale_id);
+                                                // The next goes on from the pages it left.
+                                                if !node.relay_walks.unfinished(&stale_id) {
+                                                    note_relay_fetch_failure(&stale_id);
+                                                }
                                                 tracing::error!(
                                                     "reimport_joined_ledger timed out for {}...",
                                                     &stale_id[..16.min(stale_id.len())]

@@ -1035,3 +1035,72 @@ async fn a_catch_up_goes_on_from_one_cut_short() {
     m.node.reimport_joined_ledger(&id(&c)).await.unwrap();
     holds(&m, &c).await;
 }
+
+/// A member that is up to date, or short only of recent updates, reads the relay back to the time
+/// of its tip's block and no further; but while its chain does not show the vault unspent, to the
+/// end, where a winner's branch may lie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_walk_ends_below_our_tip_only_while_the_vault_is_unspent() {
+    let net = TestNet::new(100).await;
+    let (m, c) = member(&net, 6, 0).await;
+    publish_old(&net, &c.updates).await;
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    let hours_ago = |h: u64| now - h * 3600;
+    let p = publisher(&net).await;
+    let mut junk = last(&c);
+    for i in 0..300 {
+        junk.operator_signature = [(i % 251) as u8; 64];
+        let at = hours_ago(10) - i;
+        p.broadcast_ledger_update_at(&junk, Some(at)).await.unwrap();
+    }
+    let ledger = m.node.get_ledger(&id(&c)).unwrap();
+    let height = ledger.history.last().unwrap().block_height;
+    let vault = crate::node::vault_watch::current_vault(&ledger.history).unwrap().0;
+    let pages = async || {
+        let read = &m.node.relay_walks.pages_read;
+        read.store(0, std::sync::atomic::Ordering::Relaxed);
+        m.node.reimport_joined_ledger(&id(&c)).await.unwrap();
+        holds(&m, &c).await;
+        read.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let passed = async |down_to, behind| {
+        let id = id(&c);
+        m.node.walk_passed_our_tip(&id, height, down_to, behind).await
+    };
+
+    assert!(pages().await > 1, "no time known for the block");
+    assert_eq!(passed(hours_ago(10), false).await, None);
+
+    net.chain.block_times.lock().unwrap().insert(height, now);
+    assert_eq!(pages().await, 1);
+    assert_eq!(passed(hours_ago(10), false).await, Some(true));
+    assert_eq!(passed(hours_ago(2), false).await, Some(false));
+    // updates past the one we lack: it is there, if its operator's clock is slow
+    assert_eq!(passed(hours_ago(10), true).await, Some(false));
+    assert_eq!(passed(hours_ago(25), true).await, Some(true));
+
+    // a chain source that does not answer, and one that knows no such output
+    net.chain.unread.lock().unwrap().insert(vault.txid);
+    assert_eq!(passed(hours_ago(10), false).await, None);
+    net.chain.unread.lock().unwrap().clear();
+    net.chain.hidden.lock().unwrap().insert(vault.txid);
+    assert!(pages().await > 1);
+    net.chain.hidden.lock().unwrap().clear();
+    assert_eq!(pages().await, 1);
+
+    // spent, and by nothing our chain records
+    net.chain.confirm(bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: vault,
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1000),
+            script_pubkey: Default::default(),
+        }],
+    });
+    assert_eq!(passed(hours_ago(10), false).await, None);
+    assert!(pages().await > 1);
+}

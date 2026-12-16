@@ -37,6 +37,8 @@ struct Read {
 pub(crate) struct Walks {
     kept: Mutex<HashMap<String, (Instant, Read)>>,
     deep: tokio::sync::Semaphore,
+    #[cfg(test)]
+    pub(crate) pages_read: std::sync::atomic::AtomicU32,
 }
 
 impl Default for Walks {
@@ -44,6 +46,8 @@ impl Default for Walks {
         Walks {
             kept: Default::default(),
             deep: tokio::sync::Semaphore::new(DEEP_WALKS),
+            #[cfg(test)]
+            pages_read: Default::default(),
         }
     }
 }
@@ -92,6 +96,11 @@ impl Walks {
         }
     }
 
+    /// Whether a walk of `ledger_id` was cut short with pages to go on from.
+    pub(crate) fn unfinished(&self, ledger_id: &str) -> bool {
+        self.kept.lock().unwrap().contains_key(ledger_id)
+    }
+
     /// Forget what has expired (called now and then: no walk may come to do it).
     pub(crate) fn expire(&self) {
         self.kept
@@ -127,6 +136,8 @@ impl Walk<'_> {
         self.read.updates.extend(verified);
         self.read.dropped += dropped;
         self.read.pages += 1;
+        #[cfg(test)]
+        (self.walks.pages_read).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if !met {
             return None;
         }
@@ -322,13 +333,20 @@ mod tests {
         assert!(walks.begin("b").below.is_none());
         let mut w = walks.begin("a");
         assert_eq!(page(&mut w, &us, 119, 100).await, None);
-        assert_eq!(page(&mut w, &us, 100, 85).await, Some(60), "met the first walk's");
+        assert_eq!(
+            page(&mut w, &us, 100, 85).await,
+            Some(60),
+            "met the first walk's"
+        );
         assert_eq!(page(&mut w, &us, 60, 0).await, None);
         let (all, dropped) = w.finish();
         let mut got = seqs(&all);
         got.sort();
         assert_eq!((got, dropped), ((0..120).collect(), 0));
-        assert!(walks.begin("a").below.is_none(), "a finished walk leaves nothing");
+        assert!(
+            walks.begin("a").below.is_none(),
+            "a finished walk leaves nothing"
+        );
     }
 
     /// Dropped while its page's signatures are being checked, a walk has not read that page.
@@ -352,7 +370,9 @@ mod tests {
     #[tokio::test]
     async fn deep_walks_take_turns_and_short_ones_do_not_wait() {
         let walks = Walks::default();
-        let mut deep: Vec<_> = (0..=DEEP_WALKS).map(|i| walks.begin(&i.to_string())).collect();
+        let mut deep: Vec<_> = (0..=DEEP_WALKS)
+            .map(|i| walks.begin(&i.to_string()))
+            .collect();
         for w in &mut deep {
             w.read.pages = SHALLOW_PAGES;
         }
@@ -376,7 +396,14 @@ mod tests {
         for id in ["a", "b"] {
             let updates = vec![u.clone(); KEPT_UPDATES / 2 + 1];
             let next = Some(1);
-            walks.keep(id, Read { updates, next, ..Default::default() });
+            walks.keep(
+                id,
+                Read {
+                    updates,
+                    next,
+                    ..Default::default()
+                },
+            );
         }
         assert!(walks.take("a").is_none() && walks.take("b").is_some());
     }

@@ -241,6 +241,13 @@ impl ChainBackend for ElectrumBackend {
         block_hash_from_header_hex(&hex_str)
     }
 
+    fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
+        let hex_str: String = self.call("blockchain.block.header", serde_json::json!([height]))?;
+        let header: bitcoin::block::Header = bitcoin::consensus::encode::deserialize_hex(&hex_str)
+            .map_err(|e| Error::Wallet(format!("electrum header: {}", e)))?;
+        Ok(Some(header.time.into()))
+    }
+
     fn get_block_height_if_in_best_chain(
         &self,
         hash: &bitcoin::BlockHash,
