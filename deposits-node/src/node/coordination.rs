@@ -201,12 +201,17 @@ impl Node {
         if updates.is_empty() {
             return;
         }
+        // On the run loop, under handle_ledger_response's 5 s budget: what does not go out in 3 s
+        // goes out on the member's next refusal (it names the new first missing sequence).
         let mut sent = 0usize;
-        for u in &updates {
-            if self.nostr.broadcast_ledger_update_at(u, None).await.is_ok() {
-                sent += 1;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            for u in &updates {
+                if self.nostr.broadcast_ledger_update_at(u, None).await.is_ok() {
+                    sent += 1;
+                }
             }
-        }
+        })
+        .await;
         tracing::info!(
             "republished {} update(s) of {}... from seq {}: a member expected seq {}",
             sent,
