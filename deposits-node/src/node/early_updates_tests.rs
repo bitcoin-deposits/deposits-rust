@@ -136,7 +136,10 @@ async fn an_update_that_came_early_is_applied_when_the_cosign_path_closes_the_ga
         until(10, || next(&m, &c) == 6).await,
         "still one update behind"
     );
-    assert!(m.node.early_updates.lock().unwrap().by_ledger.is_empty());
+    // The fetch may bring both updates, so the last can be applied before the run loop lets its
+    // held copy go.
+    let let_go = || m.node.early_updates.lock().unwrap().by_ledger.is_empty();
+    assert!(until(10, let_go).await, "still held after it was applied");
 }
 
 /// The cosign request handler hands waiting updates straight to the ledger actors: one it finds

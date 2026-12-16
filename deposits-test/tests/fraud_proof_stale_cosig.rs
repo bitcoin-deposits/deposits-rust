@@ -1,5 +1,7 @@
-//! Integration test: a verified `StaleCosignature` fraud proof must
-//! drive the dispute pipeline end-to-end.
+//! Integration test: a forged stale cosignature costs an honest operator
+//! nothing. The operator's signature covers no `member_ledger_hash`
+//! (DEP-06 §What a signature covers), so a proof that accuses it of one is
+//! refused; members used to dispute and confiscate its ledger on it.
 //!
 //! Flow:
 //!   1. Q=3 cluster from `./bin/setup.sh 3`. Op0 is the accused; op1 is
@@ -19,12 +21,8 @@
 //!      to construct. Same-ledger embedding (no causal chain).
 //!   5. Construct a `FraudBroadcast { proof, embedding, causal_chain }`
 //!      and `recovery publish-fraud-broadcast` it as a kind:9101.
-//!   6. Quorum members receive the broadcast, run
-//!      `verify_fraud_broadcast` (composed dispatcher → per-type
-//!      verifier), accept, auto-arm, run the lottery, broadcast the
-//!      confiscation TX, write `confiscated_<prefix>.marker`.
-//!   7. Test polls operator data dirs for that marker; pass on first
-//!      sighting, fail on timeout.
+//!   6. Quorum members receive the broadcast and refuse it: no operator's
+//!      data dir gains a `custody_armed_<prefix>.marker`.
 //!
 //! Requires: `./bin/setup.sh 3` cluster.
 
@@ -37,7 +35,7 @@ use std::time::Duration;
 
 #[test]
 #[ignore]
-fn fraud_proof_stale_cosig_triggers_confiscation() {
+fn a_forged_stale_cosig_costs_the_operator_nothing() {
     if !cluster_available() {
         eprintln!("skipping: cluster not running — start with ./bin/setup.sh 3");
         return;
@@ -222,11 +220,11 @@ fn fraud_proof_stale_cosig_triggers_confiscation() {
     eprintln!("[publish] kind:9101 from op0");
     publish_fraud_broadcast(&node, 0, &broadcast);
 
-    // ── 8. Poll for confiscation marker on any quorum member ──
-    let op_idx = poll_confiscation_marker(&accused_ledger, Duration::from_secs(180));
-    eprintln!(
-        "[ok] verified fraud-proof drove confiscation: marker at op{}/confiscated_{}.marker",
-        op_idx,
-        &accused_ledger[..16]
-    );
+    // ── 8. Nobody arms ──
+    std::thread::sleep(Duration::from_secs(60));
+    let marker = format!("custody_armed_{}.marker", &accused_ledger[..16]);
+    let armed: Vec<usize> = (0..16)
+        .filter(|i| op_data_dir(*i).join(&marker).exists())
+        .collect();
+    assert!(armed.is_empty(), "op{:?} armed on a forged proof", armed);
 }

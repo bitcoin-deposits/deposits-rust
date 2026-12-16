@@ -7,6 +7,95 @@
 use deposits_protocol::fraud::*;
 use deposits_protocol::types::AllowAll;
 
+/// The address the offers of these tests name.
+const OFFER_ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
+/// The start of `ledger`: its operator opens it and seats `members` (DEP-06 §The cosigner reads
+/// them from there).
+fn seated(
+    operator: bitcoin::secp256k1::PublicKey,
+    ledger: [u8; 32],
+    members: &[bitcoin::secp256k1::PublicKey],
+) -> Vec<deposits_protocol::types::SignedLedgerUpdate> {
+    use deposits_protocol::messages::LedgerOperation;
+    use deposits_protocol::tlv::TlvEncode;
+    let open = LedgerOperation::LedgerOpen {
+        operator_id: operator,
+        reserves_id: "r".into(),
+        genesis_block: 0,
+        reserves_amount: 0,
+        collateral_amount: 0,
+        protocol_version: None,
+    };
+    let begin = LedgerOperation::QuorumBegin {
+        exit_cutoff_height: None,
+        exit_outputs: Vec::new(),
+        splice_in_outpoint: None,
+        splice_in_amount: None,
+        reference_feerate: None,
+        dormancy_outputs: Vec::new(),
+        migration_manifest: Vec::new(),
+        migration_receiver: None,
+        migration_vout: None,
+        consumed_notice: None,
+        rotation_rungs: vec![],
+        max_op_expiry_blocks: None,
+        reserves_id: "r".into(),
+        spending_txid: [0; 32],
+        new_outpoint_txid: [0x11; 32],
+        new_outpoint_vout: 0,
+        amount: 0,
+        quorum_expiry: 5000,
+        ledger_hash: [0; 32],
+        quorum_members: members
+            .iter()
+            .map(|pk| deposits_protocol::messages::QuorumMemberRef {
+                pubkey: *pk,
+                member_ledger_id: String::new(),
+            })
+            .collect(),
+        collateral_amount: 0,
+        protocol_version: None,
+    };
+    [open, begin]
+        .iter()
+        .zip(0..)
+        .map(|(op, seq)| deposits_protocol::types::SignedLedgerUpdate {
+            message: op.tlv_encode(),
+            message_type: op.message_type(),
+            operator_id: operator,
+            ledger_id: ledger,
+            sequence_number: seq,
+            previous_hash: [0; 32],
+            content_hash: [0; 32],
+            block_height: 0,
+            block_hash: [0; 32],
+            operator_signature: [0; 64],
+            cosignatures: vec![],
+        })
+        .collect()
+}
+
+/// A chain of these blocks, each holding any output asked for: 100,000 sats to the offer's address.
+struct PaidOracle(std::collections::HashMap<[u8; 32], u32>);
+impl BlockOracle for PaidOracle {
+    fn confirms(&self, h: &[u8; 32]) -> Option<u32> {
+        self.0.get(h).copied()
+    }
+    fn output_in_block(&self, _: &[u8; 32], _: u32, block: &[u8; 32]) -> ChainOutput {
+        use std::str::FromStr;
+        let a = bitcoin::Address::from_str(OFFER_ADDRESS).unwrap().assume_checked();
+        match self.confirms(block) {
+            None => ChainOutput::NoBlock(1_000_000),
+            Some(height) => ChainOutput::Paid {
+                height,
+                script: a.script_pubkey().to_bytes(),
+                sats: 100_000,
+            },
+        }
+    }
+}
+
 fn make_accused() -> String {
     "02".to_string() + &"ab".repeat(32)
 }
@@ -831,6 +920,21 @@ mod dispatch {
         }
     }
 
+    /// `u` with its one cosignature made by the key of `seed`, over the hash it already carries.
+    fn cosigned_by(mut u: SignedLedgerUpdate, seed: u8) -> SignedLedgerUpdate {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        let secp = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap());
+        for i in 0..u.cosignatures.len() {
+            let d = u.cosign_digest(&u.cosignatures[i].member_ledger_hash);
+            u.cosignatures[i].cosigner_pubkey = kp.public_key();
+            u.cosignatures[i].cosign_signature = secp
+                .sign_schnorr_no_aux_rand(&Message::from_digest(d), &kp)
+                .serialize();
+        }
+        u
+    }
+
     // ---------------- StaleCosignature -----------------
 
     /// Build a verified stale-cosig scenario:
@@ -877,6 +981,8 @@ mod dispatch {
             110,
         );
         stale_update.content_hash = stale_content;
+        // the member's own updates above are signed as 0xAB, as everything update_with makes is
+        let stale_update = cosigned_by(stale_update, 0xAB);
         let embedding_update = update_with(
             50,
             accused_ledger,
@@ -997,13 +1103,15 @@ mod dispatch {
         };
         let proof_hash = proof_template.proof_hash();
 
-        let accused_history = vec![update_with(
+        let mut accused_history =
+            super::seated(pk_from_seed(0xAB), accused_ledger, &[cosigner_pk]);
+        accused_history.push(update_with(
             50,
             accused_ledger,
             dummy_transfer_lock(proof_hash),
             &[],
             0,
-        )];
+        ));
 
         let broadcast = FraudBroadcast {
             embedding: Some(ProofEmbedding {
@@ -1019,6 +1127,42 @@ mod dispatch {
         let mut histories = HashMap::new();
         histories.insert(ledger_id_hex, accused_history);
         (broadcast, histories)
+    }
+
+    /// A causal link is a member's own statement of its ledger's tip: a hash written into a copy of
+    /// an update links nothing, though the operator's signature still verifies on the copy.
+    #[test]
+    fn a_causal_link_is_a_cosignature_that_verifies() {
+        let (mut broadcast, mut histories) = uncredited_lightning_scenario();
+        let embedded_on = [0xEE; 32];
+        let accused = broadcast.proof.ledger_id.clone();
+        let embed = dummy_transfer_lock(broadcast.proof.proof_hash());
+        let source = update_with(10, embedded_on, embed, &[], 0);
+        let tip = source.chain_hash();
+        histories.insert(hex::encode(embedded_on), vec![source]);
+        broadcast.embedding.as_mut().unwrap().ledger_id = hex::encode(embedded_on);
+        broadcast.embedding.as_mut().unwrap().sequence = 10;
+        broadcast.causal_chain = vec![CausalLink {
+            ledger_id: accused.clone(),
+            sequence: 60,
+            update_hash: "00".repeat(32),
+            member_ledger_hash: hex::encode(tip),
+            source_ledger_id: hex::encode(embedded_on),
+        }];
+        let verify = |link: SignedLedgerUpdate| {
+            let mut h = histories.clone();
+            h.get_mut(&accused).unwrap().push(link);
+            let oracle = MockOracle(HashMap::new());
+            verify_fraud_broadcast(&broadcast, &provider_from(h), &oracle, &AllowAll)
+        };
+        let op = dummy_transfer_lock([6; 32]);
+        let ledger = [0xAA; 32];
+        let linked = cosigned_by(update_with(60, ledger, op.clone(), &[tip], 0), 0xCD);
+        verify(linked).unwrap();
+        let mut copy = cosigned_by(update_with(60, ledger, op, &[[7; 32]], 0), 0xCD);
+        copy.cosignatures[0].member_ledger_hash = tip;
+        let err = verify(copy).unwrap_err();
+        assert!(err.contains("causal link not found"), "{}", err);
     }
 
     #[test]
@@ -1057,7 +1201,7 @@ mod dispatch {
         };
         let id = broadcast.embedding.as_ref().unwrap().ledger_id.clone();
         let v = histories.get_mut(&id).unwrap();
-        v.insert(0, update_with(30, [0xAA; 32], credit_op, &[], 0));
+        v.insert(2, update_with(30, [0xAA; 32], credit_op, &[], 0));
         let err = verify_fraud_broadcast(
             &broadcast,
             &provider_from(histories),
@@ -1083,8 +1227,8 @@ mod dispatch {
         let proof_block = [0xEE; 32];
         let txid = [0xCC; 32];
         let offer_id = [0x33; 32];
-        let funding_address = "bcrt1qtest";
-        let deadline_block = 600u32;
+        let funding_address = super::OFFER_ADDRESS;
+        let deadline_block = 1600u32;
 
         let mut blocks = HashMap::new();
         blocks.insert(funding_block, 1000);
@@ -1136,7 +1280,9 @@ mod dispatch {
         proof_update.block_height = 1000 + elapsed;
 
         let mut histories = HashMap::new();
-        histories.insert(ledger_id_hex.clone(), vec![proof_update]);
+        let mut history = super::seated(accused_op, accused_ledger, &[cosigner_pk]);
+        history.push(proof_update);
+        histories.insert(ledger_id_hex.clone(), history);
 
         let broadcast = FraudBroadcast {
             embedding: Some(ProofEmbedding {
@@ -1157,7 +1303,7 @@ mod dispatch {
         verify_fraud_broadcast(
             &broadcast,
             &provider_from(histories),
-            &MockOracle(blocks),
+            &super::PaidOracle(blocks),
             &AllowAll,
         )
         .unwrap();
@@ -1169,7 +1315,7 @@ mod dispatch {
         let err = verify_fraud_broadcast(
             &broadcast,
             &provider_from(histories),
-            &MockOracle(blocks),
+            &super::PaidOracle(blocks),
             &AllowAll,
         )
         .unwrap_err();
@@ -1190,7 +1336,7 @@ mod dispatch {
         let id = broadcast.embedding.as_ref().unwrap().ledger_id.clone();
         let mut histories = histories;
         let v = histories.get_mut(&id).unwrap();
-        v[0] = {
+        v[2] = {
             let mut u = update_with(50, [0xAA; 32], dummy_transfer_lock(new_hash), &[], 0);
             u.block_hash = [0xEE; 32];
             u
@@ -1198,7 +1344,7 @@ mod dispatch {
         let err = verify_fraud_broadcast(
             &broadcast,
             &provider_from(histories),
-            &MockOracle(blocks),
+            &super::PaidOracle(blocks),
             &AllowAll,
         )
         .unwrap_err();
@@ -1226,12 +1372,26 @@ mod stale_cosignature {
         .unwrap()
     }
 
+    const MEMBER: u8 = 0xBB;
+
     fn member_pk() -> bitcoin::secp256k1::PublicKey {
-        use std::str::FromStr;
-        bitcoin::secp256k1::PublicKey::from_str(
-            "022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4",
-        )
-        .unwrap()
+        use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[MEMBER; 32]).unwrap())
+    }
+
+    /// `u` with its one cosignature made by the key of `seed`, over the hash it already carries.
+    fn cosigned_by(mut u: SignedLedgerUpdate, seed: u8) -> SignedLedgerUpdate {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        let secp = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap());
+        for i in 0..u.cosignatures.len() {
+            let d = u.cosign_digest(&u.cosignatures[i].member_ledger_hash);
+            u.cosignatures[i].cosigner_pubkey = kp.public_key();
+            u.cosignatures[i].cosign_signature = secp
+                .sign_schnorr_no_aux_rand(&Message::from_digest(d), &kp)
+                .serialize();
+        }
+        u
     }
 
     /// Build a SignedLedgerUpdate with controllable hash + block_height
@@ -1304,18 +1464,16 @@ mod stale_cosignature {
         let h_old = member_history[0].chain_hash(); // member's chain at seq 5
 
         let stale_content_hash = [0x33; 32];
-        let accused_history = vec![accused_update(
-            30,
-            stale_content_hash,
-            cosign_block_height,
-            &[h_old],
+        let accused_history = vec![cosigned_by(
+            accused_update(30, stale_content_hash, cosign_block_height, &[h_old]),
+            MEMBER,
         )];
 
         let later_chain_hash = member_history[2].chain_hash();
 
         let proof = FraudProof {
             proof_type: FraudProofType::StaleCosignature,
-            accused: "02".to_string() + &"ab".repeat(32),
+            accused: hex::encode(member_pk().serialize()),
             ledger_id: hex::encode([0xAA; 32]),
             evidence: FraudEvidence::StaleCosign {
                 stale_update_sequence: 30,
@@ -1339,6 +1497,31 @@ mod stale_cosignature {
     fn accepts_genuine_stale_cosignature() {
         let (proof, accused, member) = genuine_fraud_fixture();
         verify_stale_cosignature(&proof, &accused, &member).unwrap();
+    }
+
+    /// The hash is the member's only if the member signed it: the operator's signature does not cover
+    /// it, so anyone can write an old one into a copy of an honest update, or sign one themselves.
+    #[test]
+    fn rejects_a_hash_the_member_did_not_declare() {
+        let (proof, accused, member) = genuine_fraud_fixture();
+        let h_old = accused[0].cosignatures[0].member_ledger_hash;
+        let mut honest = accused_update(30, accused[0].content_hash, 110, &[[0x77; 32]]);
+        honest = cosigned_by(honest, MEMBER);
+        honest.cosignatures[0].member_ledger_hash = h_old;
+        let by_another = cosigned_by(accused[0].clone(), 0xCC);
+        for u in [honest, by_another] {
+            let err = verify_stale_cosignature(&proof, &[u], &member).unwrap_err();
+            assert!(err.contains("is not the member's"), "wrong error: {}", err);
+        }
+    }
+
+    /// The operator whose update carries the stale cosignature did not declare the hash.
+    #[test]
+    fn rejects_the_operator_as_accused() {
+        let (mut proof, accused, member) = genuine_fraud_fixture();
+        proof.accused = hex::encode(accused[0].operator_id.serialize());
+        let err = verify_stale_cosignature(&proof, &accused, &member).unwrap_err();
+        assert!(err.contains("not the member that declared"), "wrong error: {}", err);
     }
 
     #[test]
@@ -1536,7 +1719,7 @@ mod uncredited_lightning {
 
         FraudProof {
             proof_type: FraudProofType::UncreditedLightningPayment,
-            accused: "02".to_string() + &"ab".repeat(32),
+            accused: hex::encode(dummy_pk().serialize()),
             ledger_id,
             evidence: FraudEvidence::UncreditedLightning {
                 invoice: "lnbcrt1ptest".to_string(),
@@ -1552,12 +1735,20 @@ mod uncredited_lightning {
         }
     }
 
+    /// The accused's ledger, with the cosigner of `cosign_invoice` in its quorum, then `updates`.
+    fn history(updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+        let cosigner = cosign_invoice("", &[0; 32], &Default::default(), 0, 0xAA).0;
+        let mut h = super::seated(dummy_pk(), [0xAA; 32], &[cosigner]);
+        h.extend(updates);
+        h
+    }
+
     #[test]
     fn accepts_genuine_uncredited_payment() {
         let preimage = [0xBE; 32];
         let proof = proof_for(preimage, 50);
         // Accused's history has unrelated updates, none crediting this payment.
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         verify_uncredited_lightning(&proof, &history).unwrap();
     }
 
@@ -1568,7 +1759,7 @@ mod uncredited_lightning {
         if let FraudEvidence::UncreditedLightning { payment_hash, .. } = &mut proof.evidence {
             *payment_hash = "ff".repeat(32); // doesn't match hash(preimage)
         }
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("preimage doesn't hash to payment_hash"),
@@ -1596,10 +1787,10 @@ mod uncredited_lightning {
             wallet_authorization: None,
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(30, credit_op),
             fixture_update(50, dummy_op()),
-        ];
+        ]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(err.contains("InvoiceCredit found"), "wrong error: {}", err);
     }
@@ -1618,10 +1809,10 @@ mod uncredited_lightning {
             preimage,
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(30, fulfill_op),
             fixture_update(50, dummy_op()),
-        ];
+        ]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(err.contains("InvoiceFulfill found"), "wrong error: {}", err);
     }
@@ -1630,7 +1821,7 @@ mod uncredited_lightning {
     fn rejects_when_proof_sequence_missing() {
         let preimage = [0xBE; 32];
         let proof = proof_for(preimage, 50);
-        let history = vec![fixture_update(49, dummy_op())]; // 50 missing
+        let history = history(vec![fixture_update(49, dummy_op())]); // 50 missing
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("not in accused history"),
@@ -1659,10 +1850,10 @@ mod uncredited_lightning {
             wallet_authorization: None,
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(50, dummy_op()),
             fixture_update(60, credit_op), // after proof_sequence
-        ];
+        ]);
         verify_uncredited_lightning(&proof, &history).unwrap();
     }
 
@@ -1674,7 +1865,7 @@ mod uncredited_lightning {
             update_b64: "AA==".to_string(),
             violation: "x".to_string(),
         };
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(err.contains("wrong evidence type"), "wrong error: {}", err);
     }
@@ -1700,7 +1891,7 @@ mod uncredited_lightning {
         {
             *cosign_signature = other_sig;
         }
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("invoice cosignature failed BIP-340 verification"),
@@ -1718,7 +1909,7 @@ mod uncredited_lightning {
         if let FraudEvidence::UncreditedLightning { amount_msat, .. } = &mut proof.evidence {
             *amount_msat = 9_999_999; // tampered
         }
-        let history = vec![fixture_update(50, dummy_op())];
+        let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("invoice cosignature failed BIP-340 verification"),
@@ -1735,20 +1926,7 @@ mod uncredited_onchain {
     use deposits_protocol::types::SignedLedgerUpdate;
     use std::collections::HashMap;
 
-    fn dummy_pk() -> bitcoin::secp256k1::PublicKey {
-        use std::str::FromStr;
-        bitcoin::secp256k1::PublicKey::from_str(
-            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-        )
-        .unwrap()
-    }
-
-    struct MockOracle(HashMap<[u8; 32], u32>);
-    impl BlockOracle for MockOracle {
-        fn confirms(&self, hash: &[u8; 32]) -> Option<u32> {
-            self.0.get(hash).copied()
-        }
-    }
+    use super::PaidOracle;
 
     fn fixture_update(
         seq: u64,
@@ -1759,7 +1937,7 @@ mod uncredited_onchain {
         SignedLedgerUpdate {
             message: op.tlv_encode(),
             message_type: op.message_type(),
-            operator_id: dummy_pk(),
+            operator_id: accused_op().0,
             ledger_id: [0xAA; 32],
             sequence_number: seq,
             previous_hash: [0u8; 32],
@@ -1833,27 +2011,37 @@ mod uncredited_onchain {
         )
     }
 
+    /// The accused's ledger, with the cosigner of `cosign_offer` in its quorum, then `updates`.
+    fn history(updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+        use std::str::FromStr;
+        let cosigner = cosign_offer("", &[0; 32], &accused_op().0, "", 0).0;
+        let cosigner = bitcoin::secp256k1::PublicKey::from_str(&cosigner).unwrap();
+        let mut h = super::seated(accused_op().0, [0xAA; 32], &[cosigner]);
+        h.extend(updates);
+        h
+    }
+
     fn fixture(
         elapsed_blocks: u32,
         required_confs: u32,
-    ) -> (FraudProof, Vec<SignedLedgerUpdate>, MockOracle, [u8; 32]) {
+    ) -> (FraudProof, Vec<SignedLedgerUpdate>, PaidOracle, [u8; 32]) {
         let funding_block_hash = [0xBB; 32];
         let proof_block_hash = [0xCC; 32];
         let txid_bytes = [0xEE; 32];
         let offer_id = [0xBB; 32];
-        let funding_address = "bcrt1qtest";
-        let deadline_block = 600u32;
+        let funding_address = super::OFFER_ADDRESS;
+        let deadline_block = 1600u32;
 
         let mut oracle = HashMap::new();
         oracle.insert(funding_block_hash, 1000u32);
         oracle.insert(proof_block_hash, 1000 + elapsed_blocks);
 
-        let history = vec![fixture_update(
+        let history = history(vec![fixture_update(
             50,
             1000 + elapsed_blocks,
             proof_block_hash,
             dummy_op(),
-        )];
+        )]);
 
         let (accused_pk, accused_hex) = accused_op();
         let ledger_id = hex::encode([0xAA; 32]);
@@ -1890,7 +2078,7 @@ mod uncredited_onchain {
             },
         };
 
-        (proof, history, MockOracle(oracle), txid_bytes)
+        (proof, history, PaidOracle(oracle), txid_bytes)
     }
 
     #[test]
@@ -1936,7 +2124,7 @@ mod uncredited_onchain {
             *confirmed_at_block_hash = [0xFF; 32];
         }
         let err =
-            verify_uncredited_onchain(&proof, &history, &MockOracle(HashMap::new())).unwrap_err();
+            verify_uncredited_onchain(&proof, &history, &PaidOracle(HashMap::new())).unwrap_err();
         assert!(
             err.contains("confirmed_at_block_hash") && err.contains("not in verifier"),
             "wrong error: {}",
@@ -1960,7 +2148,7 @@ mod uncredited_onchain {
         };
         let mut oracle_map = HashMap::new();
         oracle_map.insert(funding_block_hash, oracle.0[&funding_block_hash]);
-        let oracle = MockOracle(oracle_map);
+        let oracle = PaidOracle(oracle_map);
         verify_uncredited_onchain(&proof, &history, &oracle).unwrap();
     }
 
@@ -1972,13 +2160,13 @@ mod uncredited_onchain {
             vout: 0,
             deposit_id: deposits_protocol::DepositId::default(),
             amount: 100_000,
-            funding_address: "bcrt1qtest".to_string(),
+            funding_address: super::OFFER_ADDRESS.to_string(),
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(40, 1080, [0xCC; 32], credit_op),
             fixture_update(50, 1080, [0xCC; 32], dummy_op()),
-        ];
+        ]);
         let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
         assert!(err.contains("OnchainCredit found"), "wrong error: {}", err);
     }
@@ -1995,10 +2183,10 @@ mod uncredited_onchain {
             funding_address: "bcrt1qother".to_string(),
             commitment: None,
         };
-        let history = vec![
+        let history = history(vec![
             fixture_update(40, 1080, [0xCC; 32], credit_op),
             fixture_update(50, 1080, [0xCC; 32], dummy_op()),
-        ];
+        ]);
         verify_uncredited_onchain(&proof, &history, &oracle).unwrap();
     }
 
@@ -2048,7 +2236,7 @@ mod uncredited_onchain {
             funding_address, ..
         } = &mut proof.evidence
         {
-            *funding_address = "bcrt1qother".to_string();
+            *funding_address = "bcrt1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qzf4jry".to_string();
         }
         let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
         assert!(
@@ -2532,7 +2720,7 @@ mod winner_collateral_deviation_tests {
     use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
     use deposits_protocol::messages::{LedgerOperation, ReplacementCollateral};
-    use deposits_protocol::tlv::TlvEncode;
+    use deposits_protocol::tlv::{TlvDecode, TlvEncode};
     use deposits_protocol::types::SignedLedgerUpdate;
     use std::collections::HashMap;
 
@@ -2551,13 +2739,17 @@ mod winner_collateral_deviation_tests {
         (kp, pk)
     }
 
+    fn claimant() -> Option<bitcoin::secp256k1::XOnlyPublicKey> {
+        Some(winner_keypair().1.x_only_public_key().0)
+    }
+
     /// Build a `DisputeArmed` SignedLedgerUpdate with the given declaration,
     /// signed by the winner. Returns `(hex_bytes, target_script)`.
     fn make_armed_update(
         rc: Option<ReplacementCollateral>,
         target_address: &str,
     ) -> (String, ScriptBuf) {
-        let (_kp, pk) = winner_keypair();
+        let (kp, pk) = winner_keypair();
         let op = LedgerOperation::DisputeArmed {
             armed_block: 800_100,
             commitment_hash: [0xAB; 20],
@@ -2566,7 +2758,7 @@ mod winner_collateral_deviation_tests {
             rearm_round: None,
         };
         let message = op.tlv_encode();
-        let update = SignedLedgerUpdate {
+        let mut update = SignedLedgerUpdate {
             message,
             message_type: 9, // LEDGER_UPDATE
             operator_id: pk,
@@ -2579,10 +2771,12 @@ mod winner_collateral_deviation_tests {
             operator_signature: [0; 64],
             cosignatures: vec![],
         };
-        // The fraud verifier doesn't check this signature — it relies on
-        // the fact that the proof itself was published, and on cross-ledger
-        // attribution at broadcast verification time. Manual TLV here is
-        // sufficient for the deviation evidence path.
+        update.operator_signature = Secp256k1::new()
+            .sign_schnorr_no_aux_rand(
+                &bitcoin::secp256k1::Message::from_digest(update.operator_digest()),
+                &kp,
+            )
+            .serialize();
         let bytes = update.tlv_encode();
         let script = bitcoin::Address::from_str(target_address)
             .unwrap()
@@ -2627,7 +2821,7 @@ mod winner_collateral_deviation_tests {
     fn make_proof(armed_hex: String, claim_txid: String, anchor: [u8; 32]) -> FraudProof {
         FraudProof {
             proof_type: FraudProofType::WinnerCollateralDeviation,
-            accused: make_accused(),
+            accused: hex::encode(winner_keypair().1.serialize()),
             ledger_id: make_ledger_id(),
             evidence: FraudEvidence::WinnerCollateralDeviation {
                 winner_armed_update_hex: armed_hex,
@@ -2674,9 +2868,52 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        let err = verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle)
+        let err = verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle)
             .unwrap_err();
         assert!(err.contains("matches the declared"), "got: {}", err);
+    }
+
+    /// A deviating claim convicts the one that armed and claimed, and it signed both: not whoever a
+    /// stranger names in an arm of its own making, nor an armer that lost to the claimant.
+    #[test]
+    fn only_the_claimants_own_arm_convicts_it() {
+        let declared = ReplacementCollateral {
+            txid: [0x11; 32],
+            vout: 3,
+            amount: 30_000,
+        };
+        let (armed_hex, script) = make_armed_update(Some(declared), REGTEST_TARGET);
+        let lottery = OutPoint::new(
+            bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([0x22; 32])),
+            0,
+        );
+        let claim = make_claim_tx(lottery, 100_000, None, script, 99_600);
+        let anchor = [0xCC; 32];
+        let oracle = MockOracle(HashMap::from([(anchor, 800_500)]));
+        let txid = claim.compute_txid().to_string();
+        let proof = make_proof(armed_hex.clone(), txid.clone(), anchor);
+        let judge = |proof: &FraudProof, by| {
+            verify_winner_collateral_deviation(proof, &claim, by, 100_000, &oracle)
+        };
+        judge(&proof, claimant()).unwrap();
+
+        let mut forged =
+            SignedLedgerUpdate::tlv_decode(&hex::decode(&armed_hex).unwrap()).unwrap();
+        forged.operator_signature[0] ^= 1;
+        let forged = make_proof(hex::encode(forged.tlv_encode()), txid, anchor);
+        let err = judge(&forged, claimant()).unwrap_err();
+        assert!(err.contains("signature"), "{}", err);
+
+        let mut other = proof.clone();
+        other.accused = make_accused();
+        let err = judge(&other, claimant()).unwrap_err();
+        assert!(err.contains("did not sign the arm"), "{}", err);
+
+        let winner = bitcoin::secp256k1::XOnlyPublicKey::from_slice(&[0xAB; 32]).ok();
+        for by in [winner, None] {
+            let err = judge(&proof, by).unwrap_err();
+            assert!(err.contains("not the accused's"), "{}", err);
+        }
     }
 
     #[test]
@@ -2708,7 +2945,7 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle).unwrap();
+        verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle).unwrap();
     }
 
     #[test]
@@ -2744,7 +2981,7 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle).unwrap();
+        verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle).unwrap();
     }
 
     #[test]
@@ -2781,7 +3018,7 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle).unwrap();
+        verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle).unwrap();
     }
 
     #[test]
@@ -2811,7 +3048,7 @@ mod winner_collateral_deviation_tests {
         let anchor = [0xCC; 32];
         let oracle = MockOracle(HashMap::new());
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        let err = verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle)
+        let err = verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle)
             .unwrap_err();
         assert!(
             err.contains("not in verifier's confirmed chain"),
@@ -2841,7 +3078,7 @@ mod winner_collateral_deviation_tests {
         oracle_map.insert(anchor, 800_500);
         let oracle = MockOracle(oracle_map);
         let proof = make_proof(armed_hex, claim_txid, anchor);
-        let err = verify_winner_collateral_deviation(&proof, &claim_tx, lottery_amount, &oracle)
+        let err = verify_winner_collateral_deviation(&proof, &claim_tx, claimant(), lottery_amount, &oracle)
             .unwrap_err();
         assert!(
             err.contains("nothing for the claim TX to deviate from"),

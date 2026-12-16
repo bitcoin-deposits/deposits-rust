@@ -20,6 +20,12 @@
 //! needs T), so a parked proof is also judged again when our replica merely
 //! ADVANCES, at most every [`PROGRESS_REJUDGE`], staying parked meanwhile.
 //!
+//! A proof may also wait for the CHAIN: a payment it names that our bitcoin
+//! backend could not read, or a block past our tip (DEP-06 §The payment). Its
+//! needs are met, so nothing here tells when to ask again: it stays parked and
+//! is judged every [`PROGRESS_REJUDGE`] until a verdict ([`ParkedProofs::settle`])
+//! or its expiry.
+//!
 //! Bounded: at most [`PARK_CAP_PER_LEDGER`] proofs per accused ledger (one per
 //! proof hash), each for at most [`PARK_TTL`]. When a ledger's set is full a new
 //! proof displaces the parked one whose needs reach furthest past our replica
@@ -62,6 +68,8 @@ pub(crate) struct Parked<E> {
     pub hash: [u8; 32],
     pub needs: Vec<(String, u64)>,
     pub parked_at: Instant,
+    /// Waits for our chain, not for an update.
+    waits_on_chain: bool,
     /// Our replica tips of the needed ledgers when last judged.
     tips: Vec<Option<u64>>,
     judged_at: Instant,
@@ -112,6 +120,31 @@ impl<E: Clone> ParkedProofs<E> {
         now: Instant,
         tip_of: &impl Fn(&str) -> Option<u64>,
     ) -> ParkOutcome {
+        self.hold(ledger, hash, needs, false, event, now, tip_of)
+    }
+
+    /// Park `event` until our chain can judge it.
+    pub(crate) fn park_for_chain(
+        &mut self,
+        ledger: &str,
+        hash: [u8; 32],
+        event: E,
+        now: Instant,
+    ) -> ParkOutcome {
+        self.hold(ledger, hash, Vec::new(), true, event, now, &|_: &str| None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hold(
+        &mut self,
+        ledger: &str,
+        hash: [u8; 32],
+        needs: Vec<(String, u64)>,
+        waits_on_chain: bool,
+        event: E,
+        now: Instant,
+        tip_of: &impl Fn(&str) -> Option<u64>,
+    ) -> ParkOutcome {
         let ttl = self.ttl;
         let cap = self.cap;
         let set = self.by_ledger.entry(ledger.to_string()).or_default();
@@ -125,6 +158,7 @@ impl<E: Clone> ParkedProofs<E> {
             tips: tips_of(&needs, tip_of),
             needs,
             parked_at: now,
+            waits_on_chain,
             judged_at: now,
         };
         if set.len() < cap {
@@ -143,6 +177,13 @@ impl<E: Clone> ParkedProofs<E> {
             ParkOutcome::ParkedDisplacing
         } else {
             ParkOutcome::Full
+        }
+    }
+
+    /// The proof reached a verdict: it waits for nothing.
+    pub(crate) fn settle(&mut self, ledger: &str, hash: &[u8; 32]) {
+        if let Some(set) = self.by_ledger.get_mut(ledger) {
+            set.retain(|p| p.hash != *hash);
         }
     }
 
@@ -165,6 +206,12 @@ impl<E: Clone> ParkedProofs<E> {
             for mut p in set.drain(..) {
                 if now.duration_since(p.parked_at) >= ttl {
                     expired += 1;
+                } else if p.waits_on_chain {
+                    if now.duration_since(p.judged_at) >= every {
+                        ready.push(p.event.clone());
+                        p.judged_at = now;
+                    }
+                    keep.push(p);
                 } else if unmet_needs(&p.needs, tip_of).is_empty() {
                     ready.push(p.event);
                 } else {
@@ -199,6 +246,13 @@ impl super::Node {
         l.history.last().map(|u| u.sequence_number)
     }
 
+    pub(crate) fn settle_parked_proof(&self, ledger_id: &str, hash: &[u8; 32]) {
+        self.parked_fraud_proofs
+            .lock()
+            .unwrap()
+            .settle(ledger_id, hash);
+    }
+
     /// Judge again every parked fraud proof whose needs our replicas now meet;
     /// drop the expired ones. Called from the run loop after each batch of
     /// ledger updates, so a proof is judged within one pass of the update it
@@ -213,14 +267,14 @@ impl super::Node {
         };
         if expired > 0 {
             tracing::warn!(
-                "Dropped {} parked fraud proof(s) unjudged: our replica did not catch up within {:?}",
+                "Dropped {} parked fraud proof(s) unjudged: what they wait for did not come within {:?}",
                 expired,
                 PARK_TTL
             );
         }
         for fp in ready {
             tracing::info!(
-                "Re-judging parked fraud proof {}... on {}...: our replica has caught up",
+                "Re-judging parked fraud proof {}... on {}...",
                 &hex::encode(fp.broadcast.proof.proof_hash())[..16],
                 &fp.broadcast.proof.ledger_id[..16.min(fp.broadcast.proof.ledger_id.len())]
             );

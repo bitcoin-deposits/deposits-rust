@@ -627,6 +627,24 @@ pub struct LedgerDispute {
     pub timestamp: u64,
 }
 
+impl LedgerDispute {
+    /// What its `signature` signs.
+    pub fn signing_digest(&self) -> Result<[u8; 32], String> {
+        use bitcoin::hashes::{sha256, Hash};
+        let hash = hex::decode(&self.last_valid_hash)
+            .map_err(|e| format!("last_valid_hash: {}", e))?;
+        let mut preimage = Vec::new();
+        preimage.extend_from_slice(self.ledger_id.as_bytes());
+        preimage.extend_from_slice(self.reason.as_bytes());
+        preimage.extend_from_slice(&hash);
+        preimage.extend_from_slice(&self.last_valid_sequence.to_le_bytes());
+        if let Some(vs) = self.violation_sequence {
+            preimage.extend_from_slice(&vs.to_le_bytes());
+        }
+        Ok(sha256::Hash::hash(&preimage).to_byte_array())
+    }
+}
+
 /// A recovery agreement (quorum member agrees to recover a ledger)
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryAgreement {
@@ -2109,15 +2127,7 @@ impl NostrTransport {
             // LNURL gateway publishing NIP-57 zap receipts, third-party
             // monitoring) match a credit back to the originating BOLT11
             // without TLV-decoding the body.
-            // (A Batch: one tag per credit it carries.)
-            for leaf in op.leaves() {
-                let deposits_protocol::messages::LedgerOperation::InvoiceCredit {
-                    payment_hash,
-                    ..
-                } = leaf
-                else {
-                    continue;
-                };
+            for payment_hash in credited_payment_hashes(&op) {
                 builder = builder.tag(Tag::custom(
                     TagKind::custom("payment_hash"),
                     [hex::encode(payment_hash)],
@@ -2949,42 +2959,28 @@ impl NostrTransport {
         violation_sequence: Option<u64>,
         signer: &dyn deposits_signer_api::Signer,
     ) -> Result<String, Error> {
-        use bitcoin::hashes::{sha256, Hash};
-
-        // Build the message to sign
-        let mut preimage = Vec::new();
-        preimage.extend_from_slice(ledger_id.as_bytes());
-        preimage.extend_from_slice(reason.as_bytes());
-        preimage.extend_from_slice(&last_valid_hash);
-        preimage.extend_from_slice(&last_valid_sequence.to_le_bytes());
-        if let Some(vs) = violation_sequence {
-            preimage.extend_from_slice(&vs.to_le_bytes());
-        }
-
-        let sighash = sha256::Hash::hash(&preimage);
-        let signature_bytes = signer
-            .bip340_sign(
-                &deposits_signer_api::SignContext::no_ledger(
-                    deposits_signer_api::SigPurpose::Bip340Untagged,
-                ),
-                &sighash.to_byte_array(),
-            )
-            .map_err(|e| Error::Nostr(format!("publish_dispute sign: {}", e)))?;
-
-        let disputer_pubkey = hex::encode(signer.pubkey().serialize());
-
-        let dispute = LedgerDispute {
-            disputer_pubkey: disputer_pubkey.clone(),
+        let mut dispute = LedgerDispute {
+            disputer_pubkey: hex::encode(signer.pubkey().serialize()),
             ledger_id: ledger_id.to_string(),
             reason: reason.to_string(),
             details: details.to_string(),
             last_valid_hash: hex::encode(last_valid_hash),
             last_valid_sequence,
             violation_sequence,
-            signature: hex::encode(signature_bytes),
+            signature: String::new(),
             event_id: String::new(),
             timestamp: 0,
         };
+        let digest = dispute.signing_digest().map_err(Error::Nostr)?;
+        let signature_bytes = signer
+            .bip340_sign(
+                &deposits_signer_api::SignContext::no_ledger(
+                    deposits_signer_api::SigPurpose::Bip340Untagged,
+                ),
+                &digest,
+            )
+            .map_err(|e| Error::Nostr(format!("publish_dispute sign: {}", e)))?;
+        dispute.signature = hex::encode(signature_bytes);
 
         let content = serde_json::to_string(&dispute)
             .map_err(|e| Error::Serialization(format!("Failed to serialize dispute: {}", e)))?;
@@ -2999,7 +2995,7 @@ impl NostrTransport {
                 [ledger_id],
             ))
             .tag(Tag::custom(TagKind::custom("reason"), [reason]))
-            .tag(Tag::custom(TagKind::custom("disputer"), [&disputer_pubkey]))
+            .tag(Tag::custom(TagKind::custom("disputer"), [&dispute.disputer_pubkey]))
             .sign_with_keys(&self.keys)
             .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
 
@@ -5907,7 +5903,7 @@ impl NostrTransport {
             "Received ledger dispute: ledger={}, reason={}, from={}, event={}",
             dispute.ledger_id,
             dispute.reason,
-            &dispute.disputer_pubkey[..16],
+            dispute.disputer_pubkey.get(..16).unwrap_or("?"),
             &event.id.to_hex()[..16]
         );
 
@@ -6063,6 +6059,43 @@ impl NostrTransportBuilder {
             self.skip_nostr_verify,
         )
         .await
+    }
+}
+
+/// The payment hashes `op` credits, for an update's `payment_hash` tags: its own when it is an
+/// `InvoiceCredit`, and one per credit it carries when it is a `Batch`.
+fn credited_payment_hashes(op: &deposits_protocol::messages::LedgerOperation) -> Vec<[u8; 32]> {
+    op.leaves()
+        .iter()
+        .filter_map(|leaf| match leaf {
+            deposits_protocol::messages::LedgerOperation::InvoiceCredit { payment_hash, .. } => {
+                Some(*payment_hash)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod batch_tag_tests {
+    use super::credited_payment_hashes;
+    use deposits_protocol::messages::LedgerOperation;
+
+    #[test]
+    fn a_batch_is_tagged_with_every_payment_it_credits() {
+        let credit = |n: u8| LedgerOperation::InvoiceCredit {
+            payment_hash: [n; 32],
+            deposit_id: [n; 16],
+            amount: 1,
+            invoice_id: String::new(),
+            sequence_number: 0,
+            wallet_authorization: None,
+            commitment: None,
+        };
+        assert_eq!(credited_payment_hashes(&credit(1)), vec![[1; 32]]);
+        let batch = LedgerOperation::Batch(vec![credit(1), LedgerOperation::LedgerClose, credit(2)]);
+        assert_eq!(credited_payment_hashes(&batch), vec![[1; 32], [2; 32]]);
+        assert!(credited_payment_hashes(&LedgerOperation::LedgerClose).is_empty());
     }
 }
 

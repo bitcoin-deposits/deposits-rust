@@ -274,20 +274,13 @@ impl crate::Node {
                     .unwrap()
                     .contains(&(lid.to_string(), hash_hex.clone()))
             };
-            struct WalletOracle<'a>(&'a crate::wallet::Wallet);
-            impl deposits_core::fraud::BlockOracle for WalletOracle<'_> {
-                fn confirms(&self, hash: &[u8; 32]) -> Option<u32> {
-                    self.0.confirms_block(hash)
-                }
-            }
-            let oracle = WalletOracle(&self.wallet);
             let authorizer = deposits_core::dep16::Dep16Authorizer::new();
             let verify = |b: &FraudBroadcast, history: &[SignedLedgerUpdate]| {
                 deposits_core::fraud::verify_inactive_quorum_member(
                     &b.proof,
                     history,
                     &all,
-                    &oracle,
+                    &*self.wallet,
                     &authorizer,
                 )
             };

@@ -237,9 +237,15 @@ impl LedgerActor {
             if existing.content_hash != update.content_hash {
                 // Only an update the operator actually signed is evidence of
                 // equivocation. Anyone can publish bytes under this ledger's tag
-                // (a relabelled or altered copy fails the v2 signature), and
+                // (a relabelled copy fails the v2 signature), and
                 // calling those "equivocation" sent us chasing a non-event.
-                if update.verify_operator_signature().is_ok() {
+                if existing.operator_digest() == update.operator_digest() {
+                    tracing::debug!(
+                        "LedgerActor[{}…] dropping a copy of seq {} altered where its operator's signature does not reach",
+                        &self.ledger_id[..16.min(self.ledger_id.len())],
+                        update.sequence_number
+                    );
+                } else if update.verify_operator_signature().is_ok() {
                     tracing::warn!(
                         "LedgerActor[{}…] equivocation at seq {}: existing content {} vs new {}",
                         &self.ledger_id[..16.min(self.ledger_id.len())],

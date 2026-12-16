@@ -40,6 +40,7 @@
 use bitcoin::{BlockHash, OutPoint, Script, Transaction, Txid};
 
 use crate::Error;
+use deposits_core::fraud::ChainOutput;
 
 /// Bitcoin chain-data backend the daemon talks to for non-BDK chain
 /// operations. See module docs for design rationale and the path to
@@ -70,6 +71,21 @@ pub trait ChainBackend: Send + Sync {
     /// - `Ok(None)` — known but unconfirmed (mempool), OR unknown.
     ///   Callers that need to distinguish should also call `get_tx`.
     fn get_tx_block_height(&self, txid: &Txid) -> Result<Option<u32>, Error>;
+
+    /// `txid` as the block `block` holds it, a block of the best chain at `height` (the caller
+    /// looked): `Ok(None)` when the block has no such transaction. Anything else that keeps the
+    /// answer from being read is an error, never `None`.
+    fn tx_in_block(
+        &self,
+        txid: &Txid,
+        _block: &BlockHash,
+        height: u32,
+    ) -> Result<Option<Transaction>, Error> {
+        let Some(tx) = self.get_tx(txid)? else {
+            return Ok(None);
+        };
+        Ok((self.get_tx_block_height(txid)? == Some(height)).then_some(tx))
+    }
 
     /// Whether a transaction output is currently unspent per the backend's
     /// mempool+chain view.
@@ -257,6 +273,42 @@ pub fn missing_output_verdict(funding_height: Option<u32>, scan_from: u32) -> Co
         Some(h) if h < scan_from => ConfirmedSpend::SpentBefore(scan_from),
         // never confirmed, or confirmed inside the range with no spend in it (no such output)
         _ => ConfirmedSpend::Unknown,
+    }
+}
+
+/// A fraud proof's view of the chain through a backend (DEP-06 §The payment): a lookup that fails
+/// is [`ChainOutput::Unread`], never an answer.
+pub struct ChainOracle<'a>(pub &'a dyn ChainBackend);
+
+impl deposits_core::fraud::BlockOracle for ChainOracle<'_> {
+    fn confirms(&self, block_hash: &[u8; 32]) -> Option<u32> {
+        use bitcoin::hashes::Hash as _;
+        self.0
+            .get_block_height_if_in_best_chain(&BlockHash::from_byte_array(*block_hash))
+            .ok()
+            .flatten()
+    }
+
+    fn output_in_block(&self, txid: &[u8; 32], vout: u32, block_hash: &[u8; 32]) -> ChainOutput {
+        use bitcoin::hashes::Hash as _;
+        let block = BlockHash::from_byte_array(*block_hash);
+        let read = || -> Result<ChainOutput, Error> {
+            // The tip first: a block missing from a chain read after it is missing below it.
+            let tip = self.0.get_tip_height()?;
+            let Some(height) = self.0.get_block_height_if_in_best_chain(&block)? else {
+                return Ok(ChainOutput::NoBlock(tip));
+            };
+            Ok(self
+                .0
+                .tx_in_block(&Txid::from_byte_array(*txid), &block, height)?
+                .and_then(|tx| tx.output.into_iter().nth(vout as usize))
+                .map_or(ChainOutput::Absent, |o| ChainOutput::Paid {
+                    height,
+                    script: o.script_pubkey.into_bytes(),
+                    sats: o.value.to_sat(),
+                }))
+        };
+        read().unwrap_or_else(|e| ChainOutput::Unread(e.to_string()))
     }
 }
 

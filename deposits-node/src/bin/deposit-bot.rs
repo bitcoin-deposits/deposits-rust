@@ -886,12 +886,13 @@ fn inbound_credit_msats(content: &str, me: &DepositId) -> Option<u64> {
         .ok()?;
     let update = SignedLedgerUpdate::tlv_decode(&raw).ok()?;
     let op = LedgerOperation::tlv_decode(&update.message).ok()?;
-    // A Batch: what its inner operations credit us, together.
-    if let LedgerOperation::Batch(ops) = &op {
-        let total: u64 = ops.iter().filter_map(|o| credit_msats(o, me)).sum();
-        return (total > 0).then_some(total);
-    }
-    credit_msats(&op, me)
+    credited_msats(&op, me)
+}
+
+/// What `op` credits the deposit `me`; a Batch, what its inner operations do together.
+fn credited_msats(op: &LedgerOperation, me: &DepositId) -> Option<u64> {
+    let total: u64 = op.leaves().iter().filter_map(|o| credit_msats(o, me)).sum();
+    (total > 0).then_some(total)
 }
 
 fn credit_msats(op: &LedgerOperation, me: &DepositId) -> Option<u64> {
@@ -1293,6 +1294,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_credit_inside_a_batch_is_seen() {
+        let credit = |to: u8, amount| LedgerOperation::InvoiceCredit {
+            payment_hash: [to; 32],
+            deposit_id: [to; 16],
+            amount,
+            invoice_id: String::new(),
+            sequence_number: 0,
+            wallet_authorization: None,
+            commitment: None,
+        };
+        let me = [1; 16];
+        assert_eq!(credited_msats(&credit(1, 5), &me), Some(5));
+        assert_eq!(credited_msats(&credit(2, 5), &me), None);
+        let batch = LedgerOperation::Batch(vec![credit(1, 5), credit(2, 7), credit(1, 11)]);
+        assert_eq!(credited_msats(&batch, &me), Some(16));
+        assert_eq!(
+            credited_msats(&LedgerOperation::Batch(vec![credit(2, 7)]), &me),
+            None
+        );
+    }
 
     #[test]
     fn fee_matches_operator_formula_exactly() {

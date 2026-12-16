@@ -66,3 +66,33 @@ fn what_a_batch_may_carry() {
     assert!(batch_refusal(&[Op::LedgerClose]).is_some());
     assert!(batch_refusal(&[Op::Batch(vec![credit(2)])]).is_some());
 }
+
+#[test]
+fn a_credit_inside_a_batch_counts_as_issued() {
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use deposits_core::{Ledger, SignedLedgerUpdate, TlvEncode};
+    let key = SecretKey::from_slice(&[9; 32])
+        .unwrap()
+        .public_key(&Secp256k1::new());
+    let mut ledger = Ledger::new_as_operator(key, "r".into(), 0);
+    let mut hold = |op: Op| {
+        ledger.history.push(SignedLedgerUpdate {
+            message: op.tlv_encode(),
+            message_type: op.message_type(),
+            operator_id: key,
+            ledger_id: [0; 32],
+            sequence_number: 0,
+            previous_hash: [0; 32],
+            content_hash: [0; 32],
+            block_height: 0,
+            block_hash: [0; 32],
+            operator_signature: [0; 64],
+            cosignatures: Vec::new(),
+        })
+    };
+    hold(credit(1));
+    hold(Op::Batch(vec![lock(3, 10), credit(2)]));
+    for (hash, issued) in [(1, true), (2, true), (3, false)] {
+        assert_eq!(ledger.has_credit_for_payment(&[hash; 32]), issued, "{hash}");
+    }
+}
