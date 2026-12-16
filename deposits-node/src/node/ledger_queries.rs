@@ -2189,13 +2189,22 @@ impl Node {
             if !self.handler.rotation_lookups.lock().unwrap().insert(rung0) {
                 continue; // looked up once already
             }
-            let confirmed = rungs.iter().any(|t| {
-                matches!(
-                    self.wallet.get_outpoint_value_and_confs(bitcoin::Txid::from_byte_array(*t), 0),
-                    Ok(Some((_, c))) if c >= 1
-                )
-            });
-            if confirmed {
+            let deepest = rungs
+                .iter()
+                .filter_map(|t| {
+                    self.wallet
+                        .get_outpoint_value_and_confs(bitcoin::Txid::from_byte_array(*t), 0)
+                        .ok()
+                        .flatten()
+                })
+                .map(|(_, c)| c)
+                .max()
+                .unwrap_or(0);
+            if deepest >= 1 {
+                if deepest < self.acquisition_confs().max(1) {
+                    // In a block a reorganisation may yet replace: look again while it is.
+                    self.handler.rotation_lookups.lock().unwrap().remove(&rung0);
+                }
                 continue;
             }
             if let Ok(candidates) = self.nostr.fetch_rotation_txs(&ledger_id).await {
@@ -2227,7 +2236,7 @@ impl Node {
     /// DEP-03 §Fee ladder: blocks a rung may stay unconfirmed before the next replaces it.
     const RUNG_BUMP_BLOCKS: u32 = 6;
 
-    fn rebroadcast_held_rotations(&self) {
+    pub(crate) fn rebroadcast_held_rotations(&self) {
         let held: Vec<(bitcoin::Txid, crate::handler::InflightRotation)> = self
             .handler
             .inflight_rotations
@@ -2237,20 +2246,33 @@ impl Node {
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         let tip = self.wallet.get_block_height().unwrap_or(0);
+        // DEP-03's confirmations of a QuorumBegin's spend: under them a reorganisation may yet
+        // take the rung out of its block, and its bytes are then wanted again.
+        let settled = self.acquisition_confs().max(1);
         for (rung0, r) in held {
-            let confirmed = r.rungs.iter().flatten().any(|tx| {
-                matches!(
-                    self.wallet.get_outpoint_value_and_confs(tx.compute_txid(), 0),
-                    Ok(Some((_, c))) if c >= 1
-                )
-            });
-            if confirmed {
+            let deepest = r
+                .rungs
+                .iter()
+                .flatten()
+                .filter_map(|tx| {
+                    self.wallet
+                        .get_outpoint_value_and_confs(tx.compute_txid(), 0)
+                        .ok()
+                        .flatten()
+                })
+                .map(|(_, c)| c)
+                .max()
+                .unwrap_or(0);
+            if deepest >= settled {
                 self.handler
                     .inflight_rotations
                     .lock()
                     .unwrap()
                     .remove(&rung0);
                 continue;
+            }
+            if deepest >= 1 {
+                continue; // in a block, kept: nothing to send while it is
             }
             let want = ((tip.saturating_sub(r.qb_height) / Self::RUNG_BUMP_BLOCKS) as usize)
                 .min(r.rungs.len().saturating_sub(1));

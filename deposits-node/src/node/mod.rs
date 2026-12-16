@@ -830,6 +830,8 @@ mod promise_policy_tests;
 #[cfg(test)]
 mod ln_settle_tests;
 #[cfg(test)]
+mod rung_finality_tests;
+#[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;
