@@ -213,6 +213,13 @@ pub const KIND_CHALLENGE_ANSWER: u16 = 9112;
 /// Uses NIP-33 parameterized replaceable events (30000-39999).
 /// Tag `d` = ledger_id ensures only latest ad per ledger is kept.
 /// Content: JSON with fees, limits, and metadata.
+/// DEP-04 §Delegated responders: "this key answers for my ledger", signed by the ledger's
+/// operator. Tags `d` (the ledger id) and `p` (the delegate's x-only key); empty content. It is
+/// carried in the delegate's responses (`LedgerResponse::delegation`), never published: a ledger
+/// its operator does not advertise stays unadvertised, and a relay that lost or withholds the
+/// advertisement cannot make a wallet deaf to its operator.
+pub const KIND_RESPONDER_DELEGATION: u16 = 9113;
+
 pub const KIND_LEDGER_ADVERTISE: u16 = 39100;
 
 /// Custom Kind for agent service advertisement (HTLC routing, etc.)
@@ -316,6 +323,32 @@ pub const TAG_PUBKEY: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::P);
 /// Full ledger IDs are 64 hex chars; we truncate for compact tags while
 /// maintaining collision resistance (2^64 possible values).
 const LEDGER_TAG_LEN: usize = 16;
+
+/// Whether `delegation` (a response's, DEP-04 §Delegated responders) is `operator`'s signed
+/// statement that `delegate` answers for `ledger_id`.
+pub fn delegation_names(
+    delegation: &serde_json::Value,
+    operator: &nostr_sdk::PublicKey,
+    ledger_id: &str,
+    delegate: &nostr_sdk::PublicKey,
+) -> bool {
+    let Ok(event) = serde_json::from_value::<Event>(delegation.clone()) else {
+        return false;
+    };
+    let tag = |name: &str| {
+        event
+            .tags
+            .iter()
+            .map(|t| t.as_slice())
+            .find(|t| t.first().is_some_and(|k| k == name))
+            .and_then(|t| t.get(1).cloned())
+    };
+    event.kind == Kind::Custom(KIND_RESPONDER_DELEGATION)
+        && event.pubkey == *operator
+        && event.verify().is_ok()
+        && tag("d").as_deref() == Some(ledger_id)
+        && tag("p").as_deref() == Some(delegate.to_hex().as_str())
+}
 
 /// Whether `update` carries `ledger_id` (a ledger id in hex, or a longer key that starts with
 /// one). A relay returns whatever was published under the ledger's tag: an authentic update of
@@ -452,7 +485,12 @@ pub struct NostrTransport {
     /// that ledger) or per addressee (a request with a `p` tag). See [`Self::expect_responders`].
     responders: RwLock<HashMap<String, (Vec<nostr_sdk::PublicKey>, bool)>>,
     /// For each request sent while its ledger or addressee had an entry above, who may answer it.
-    awaited: std::sync::Mutex<HashMap<String, Vec<nostr_sdk::PublicKey>>>,
+    awaited: std::sync::Mutex<HashMap<String, (Vec<nostr_sdk::PublicKey>, bool, String)>>,
+    /// request id -> who answered it without the operator's word for them (DEP-04 §Delegated
+    /// responders). Read when the wait for an answer ends, to say so instead of "timeout".
+    unvouched: std::sync::Mutex<HashMap<String, String>>,
+    /// ledger id -> our operator-signed statement that our delegate key answers for it.
+    delegations: std::sync::Mutex<HashMap<String, serde_json::Value>>,
 
     /// Ledger IDs to filter polling requests by (relay-side #l tag filtering).
     /// If non-empty, fetch_recent_requests uses per-ledger filters.
@@ -602,6 +640,11 @@ pub struct LedgerResponse {
     /// `None` only on the legacy struct-construction fallback.
     #[serde(skip)]
     pub responder_pubkey: Option<nostr_sdk::PublicKey>,
+
+    /// DEP-04 §Delegated responders: the operator's signed statement that the key this
+    /// response is signed with answers for the ledger (a Nostr event, [`KIND_RESPONDER_DELEGATION`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<serde_json::Value>,
 }
 
 /// A ledger dispute (invalid ledger detected)
@@ -1763,6 +1806,8 @@ impl NostrTransport {
             response_ledger_filter: RwLock::new(Vec::new()),
             responders: RwLock::new(HashMap::new()),
             awaited: std::sync::Mutex::new(HashMap::new()),
+            unvouched: std::sync::Mutex::new(HashMap::new()),
+            delegations: std::sync::Mutex::new(HashMap::new()),
             request_ledger_filter: RwLock::new(Vec::new()),
             daemon_notification_rx: std::sync::Mutex::new(None),
             seen_events: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1775,6 +1820,52 @@ impl NostrTransport {
     /// Get our secp256k1 public key (node ID)
     pub fn our_pubkey(&self) -> PublicKey {
         self.our_pubkey
+    }
+
+    /// Why the wait for an answer to `request_id` ended with none: nobody answered, or someone
+    /// did whom the ledger's operator has not vouched for (and so we did not take their word).
+    fn no_answer(&self, request_id: &str) -> Error {
+        match self.unvouched.lock().unwrap().remove(request_id) {
+            Some(who) => Error::Nostr(format!(
+                "an answer came, signed by {who}, but the ledger's operator does not vouch for \
+                 that key: it is not the operator's, no advertisement signed by the operator \
+                 names it as its delegate, and the answer carries no delegation signed by the \
+                 operator (DEP-04). Not taken."
+            )),
+            None => Error::Nostr("Timeout waiting for response".to_string()),
+        }
+    }
+
+    /// Carry `delegation` in our answers about `ledger_id` (a statement signed elsewhere, e.g. by
+    /// an operator key this process does not hold).
+    pub fn set_responder_delegation(&self, ledger_id: &str, delegation: serde_json::Value) {
+        self.delegations
+            .lock()
+            .unwrap()
+            .insert(ledger_id.to_string(), delegation);
+    }
+
+    /// Our statement, signed as the ledger's operator, that the key we answer with answers for
+    /// `ledger_id` ([`KIND_RESPONDER_DELEGATION`]); `None` when we answer with the operator's
+    /// own key, or cannot sign as it.
+    pub async fn responder_delegation(&self, ledger_id: &str) -> Option<serde_json::Value> {
+        if let Some(d) = self.delegations.lock().unwrap().get(ledger_id) {
+            return Some(d.clone());
+        }
+        let builder = EventBuilder::new(Kind::Custom(KIND_RESPONDER_DELEGATION), "").tags([
+            Tag::identifier(ledger_id),
+            Tag::public_key(self.keys.public_key()),
+        ]);
+        let event = self.sign_as_operator(builder).await.ok()?;
+        if event.pubkey == self.keys.public_key() {
+            return None;
+        }
+        let json = serde_json::to_value(&event).ok()?;
+        self.delegations
+            .lock()
+            .unwrap()
+            .insert(ledger_id.to_string(), json.clone());
+        Some(json)
     }
 
     /// From now on, a response to a request about ledger `about` (its id), or to one addressed to
@@ -1802,11 +1893,11 @@ impl NostrTransport {
 
     /// Note who may answer the request `event_id`, if `about` has an entry.
     fn await_from(&self, event_id: &str, about: &str) {
-        if let Some((keys, _)) = self.responders.read().unwrap().get(about) {
+        if let Some((keys, proven)) = self.responders.read().unwrap().get(about) {
             self.awaited
                 .lock()
                 .unwrap()
-                .insert(event_id.to_string(), keys.clone());
+                .insert(event_id.to_string(), (keys.clone(), *proven, about.to_string()));
         }
     }
 
@@ -2894,6 +2985,7 @@ impl NostrTransport {
             event_id: String::new(),
             timestamp: 0,
             responder_pubkey: None,
+            delegation: self.responder_delegation(ledger_id).await,
         };
 
         let plaintext_content = serde_json::to_string(&response)
@@ -5088,9 +5180,7 @@ impl NostrTransport {
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Error::Nostr(
-                    "Timeout waiting for valid response".to_string(),
-                ));
+                return Err(self.no_answer(request_id));
             }
 
             match tokio::time::timeout(remaining, notification_rx.recv()).await {
@@ -5115,9 +5205,7 @@ impl NostrTransport {
                     return Err(Error::Nostr("Notification channel closed".to_string()));
                 }
                 Err(_) => {
-                    return Err(Error::Nostr(
-                        "Timeout waiting for valid response".to_string(),
-                    ));
+                    return Err(self.no_answer(request_id));
                 }
             }
         }
@@ -5149,7 +5237,7 @@ impl NostrTransport {
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Error::Nostr("Timeout waiting for response".to_string()));
+                return Err(self.no_answer(request_id));
             }
 
             // Wait for next notification with timeout
@@ -5178,7 +5266,7 @@ impl NostrTransport {
                 }
                 Err(_) => {
                     // Timeout
-                    return Err(Error::Nostr("Timeout waiting for response".to_string()));
+                    return Err(self.no_answer(request_id));
                 }
             }
         }
@@ -5945,6 +6033,7 @@ impl NostrTransport {
                 event_id: String::new(),
                 timestamp: 0,
                 responder_pubkey: None,
+            delegation: None,
             });
 
         response.request_id = request_id.clone();
@@ -5954,8 +6043,22 @@ impl NostrTransport {
         // Nostr-SDK has already verified the event signature on the
         // way in, so `event.pubkey` is the trustworthy responder ID.
         response.responder_pubkey = Some(responder);
-        if let Some(keys) = self.awaited.lock().unwrap().get(&request_id) {
-            if !keys.contains(&responder) {
+        if let Some((keys, proven, about)) = self.awaited.lock().unwrap().get(&request_id) {
+            // DEP-04 §Delegated responders: the answer may carry its operator's word for the key
+            // that signed it. Only the operator's counts: the first key we were told to expect,
+            // when the ledger's chain was verified.
+            let vouched = *proven
+                && keys.first().is_some_and(|operator| {
+                    response
+                        .delegation
+                        .as_ref()
+                        .is_some_and(|d| delegation_names(d, operator, about, &responder))
+                });
+            if !keys.contains(&responder) && !vouched {
+                self.unvouched
+                    .lock()
+                    .unwrap()
+                    .insert(request_id.clone(), responder.to_hex());
                 tracing::warn!(
                     "dropped a response to {}... from {}: not who we asked",
                     &request_id[..16.min(request_id.len())],
