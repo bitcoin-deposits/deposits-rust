@@ -270,7 +270,10 @@ impl CosignCollector {
             s.0 += 1;
             s.1 = reason.to_string();
         }
-        let draft = self.cosign_data.as_deref().and_then(cosign_restage::cosign_data_height);
+        let draft = self
+            .cosign_data
+            .as_deref()
+            .and_then(cosign_restage::cosign_data_height);
         if draft.is_some_and(|d| cosign_restage::draft_is_stale(our_height, d, true)) {
             self.notify.notify_one();
         }
@@ -765,6 +768,8 @@ pub mod parked_proofs;
 pub mod rearm;
 pub mod replacement_collateral;
 pub mod request_handlers;
+pub mod rung_recovery;
+pub mod rung_signatures;
 pub mod vault_watch;
 pub mod write_ahead;
 pub mod yield_backfill;

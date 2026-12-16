@@ -344,6 +344,17 @@ pub struct DepositsHandler {
     /// pending QuorumBegin names (carried in that update's cosign request), and what signing them
     /// after the QuorumBegin needs.
     pub pending_rotation_plans: Mutex<HashMap<String, RotationPlan>>,
+    /// DEP-03 §Rotation ordering: per ledger we operate, the members' signatures on its recorded
+    /// rotation's rungs, gathered across `rotation_sign` rounds (late answers included).
+    pub rung_signatures: Mutex<HashMap<String, crate::node::rung_signatures::RungSigAccumulator>>,
+    /// Per ledger whose latest `QuorumBegin` has left the in-memory history: that update, read
+    /// once from the disk log (a newer one would be in memory).
+    pub latest_quorum_begins: Mutex<HashMap<String, Option<SignedLedgerUpdate>>>,
+    /// Per ledger: consecutive automatic-rotation failures and when the next attempt is due.
+    pub rotation_backoff: Mutex<HashMap<String, (u32, std::time::Instant)>>,
+    /// Per (ledger, sequence): when we last republished from that sequence for a member that
+    /// refused a cosign as behind it ("expected seq N" / "Stale: have seq N").
+    pub republished_for_refusal: Mutex<HashMap<(String, u64), std::time::Instant>>,
     /// DEP-06 §Spend challenge: updates published (Kind 9112) as answers to challenges of a
     /// ledger's vault spends, by ledger id.
     pub spend_answers: Mutex<HashMap<String, Vec<deposits_core::types::SignedLedgerUpdate>>>,
@@ -582,6 +593,10 @@ impl DepositsHandler {
             pending_rotation_splices: Mutex::new(HashMap::new()),
             inflight_rotations: Mutex::new(HashMap::new()),
             pending_rotation_plans: Mutex::new(HashMap::new()),
+            rung_signatures: Mutex::new(HashMap::new()),
+            latest_quorum_begins: Mutex::new(HashMap::new()),
+            rotation_backoff: Mutex::new(HashMap::new()),
+            republished_for_refusal: Mutex::new(HashMap::new()),
             spend_answers: Mutex::new(HashMap::new()),
             answered_challenges: Mutex::new(std::collections::HashSet::new()),
             challenge_answer_pass: Mutex::new(None),
@@ -2915,7 +2930,9 @@ impl DepositsHandler {
         data_dir: &PathBuf,
         retain: Option<usize>,
     ) {
-        if let Err(e) = Self::save_ledger_to_disk_checked(ledger_id, ledger, data_dir, retain, false) {
+        if let Err(e) =
+            Self::save_ledger_to_disk_checked(ledger_id, ledger, data_dir, retain, false)
+        {
             tracing::error!("{}", e);
         }
     }
@@ -2950,7 +2967,10 @@ impl DepositsHandler {
         let file = match fs::File::create(&tmp_file) {
             Ok(f) => f,
             Err(e) => {
-                return Err(format!("Failed to create temp ledger file {}: {}", ledger_id, e));
+                return Err(format!(
+                    "Failed to create temp ledger file {}: {}",
+                    ledger_id, e
+                ));
             }
         };
 
@@ -2988,7 +3008,8 @@ impl DepositsHandler {
                     ts: *ts,
                 };
                 if let Ok(line) = serde_json::to_string(&row) {
-                    writeln!(writer, "{}", line).map_err(|e| format!("write {}: {}", ledger_id, e))?;
+                    writeln!(writer, "{}", line)
+                        .map_err(|e| format!("write {}: {}", ledger_id, e))?;
                 }
             }
         }
@@ -3042,7 +3063,13 @@ impl DepositsHandler {
         new_updates: &[SignedLedgerUpdate],
         data_dir: &PathBuf,
     ) -> u64 {
-        match Self::append_updates_to_disk_checked(ledger_id, current_state, new_updates, data_dir, false) {
+        match Self::append_updates_to_disk_checked(
+            ledger_id,
+            current_state,
+            new_updates,
+            data_dir,
+            false,
+        ) {
             Ok(n) => n,
             Err((n, e)) => {
                 tracing::error!("{}", e);
@@ -3067,7 +3094,10 @@ impl DepositsHandler {
         let file = match fs::OpenOptions::new().append(true).open(&ledger_file) {
             Ok(f) => f,
             Err(e) => {
-                return Err((written, format!("Failed to open ledger file for append {}: {}", ledger_id, e)));
+                return Err((
+                    written,
+                    format!("Failed to open ledger file for append {}: {}", ledger_id, e),
+                ));
             }
         };
 
@@ -3079,7 +3109,10 @@ impl DepositsHandler {
             let state_row = LedgerLogRow::State(state.clone());
             if let Ok(line) = serde_json::to_string(&state_row) {
                 if let Err(e) = write!(writer, "\n{}", line) {
-                    return Err((written, format!("Failed to append state to ledger {}: {}", ledger_id, e)));
+                    return Err((
+                        written,
+                        format!("Failed to append state to ledger {}: {}", ledger_id, e),
+                    ));
                 }
             }
         }
@@ -3088,18 +3121,27 @@ impl DepositsHandler {
             let update_row = LedgerLogRow::Update(update.clone());
             if let Ok(line) = serde_json::to_string(&update_row) {
                 if let Err(e) = write!(writer, "\n{}", line) {
-                    return Err((written, format!("Failed to append to ledger {}: {}", ledger_id, e)));
+                    return Err((
+                        written,
+                        format!("Failed to append to ledger {}: {}", ledger_id, e),
+                    ));
                 }
                 written += 1 + line.len() as u64;
             }
         }
 
         if let Err(e) = writer.flush() {
-            return Err((written, format!("Failed to flush ledger file {}: {}", ledger_id, e)));
+            return Err((
+                written,
+                format!("Failed to flush ledger file {}: {}", ledger_id, e),
+            ));
         }
         if sync {
             if let Err(e) = writer.get_ref().sync_data() {
-                return Err((written, format!("Failed to fsync ledger file {}: {}", ledger_id, e)));
+                return Err((
+                    written,
+                    format!("Failed to fsync ledger file {}: {}", ledger_id, e),
+                ));
             }
         }
         Ok(written)
@@ -5507,7 +5549,11 @@ mod tests {
         assert_eq!(truth, vec![joined_id.clone()]);
 
         // New keys: both caches see what arrived across the trim.
-        assert_eq!(by_tip(&mut new_j, &l.history), truth, "joined cache keyed on the tip");
+        assert_eq!(
+            by_tip(&mut new_j, &l.history),
+            truth,
+            "joined cache keyed on the tip"
+        );
         let e = operator_of_cached(new_o, &l, &us);
         assert!(e.0, "operator cache keyed on the tip sees the acquire");
         assert_eq!(e.1, ScanMark::tip(&l.history));
@@ -5564,9 +5610,15 @@ mod fsync_bench {
     #[test]
     #[ignore]
     fn fsync_cost() {
-        let src = std::path::PathBuf::from(std::env::var("FSYNC_BENCH_LEDGER").expect("FSYNC_BENCH_LEDGER"));
-        let base = std::path::PathBuf::from(std::env::var("FSYNC_BENCH_DIR").expect("FSYNC_BENCH_DIR"));
-        let n: u64 = std::env::var("FSYNC_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        let src = std::path::PathBuf::from(
+            std::env::var("FSYNC_BENCH_LEDGER").expect("FSYNC_BENCH_LEDGER"),
+        );
+        let base =
+            std::path::PathBuf::from(std::env::var("FSYNC_BENCH_DIR").expect("FSYNC_BENCH_DIR"));
+        let n: u64 = std::env::var("FSYNC_BENCH_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300);
         let id = src.file_stem().unwrap().to_str().unwrap().to_string();
         let mut results = Vec::new();
         for (round, sync) in [false, true, false, true].into_iter().enumerate() {
@@ -5575,11 +5627,18 @@ mod fsync_bench {
             std::fs::create_dir_all(dir.join("ledgers")).unwrap();
             std::fs::copy(&src, dir.join("ledgers").join(format!("{id}.jsonl"))).unwrap();
             let wallet = std::sync::Arc::new(crate::wallet::Wallet::new_mock(dir.clone()));
-            let signer: std::sync::Arc<dyn deposits_signer_api::Signer> = std::sync::Arc::new(
-                deposits_signer_api::LocalSigner::new(bitcoin::secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap()),
-            );
+            let signer: std::sync::Arc<dyn deposits_signer_api::Signer> =
+                std::sync::Arc::new(deposits_signer_api::LocalSigner::new(
+                    bitcoin::secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap(),
+                ));
             let h = DepositsHandler::new(signer, wallet, dir.clone(), false).0;
-            let arc = h.ledgers.lock().unwrap().get(&id).cloned().expect("ledger loads");
+            let arc = h
+                .ledgers
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .expect("ledger loads");
             let (hist_len, tip) = {
                 let l = arc.read().unwrap();
                 (l.history.len(), l.history.last().unwrap().clone())
@@ -5594,14 +5653,23 @@ mod fsync_bench {
                 write_pending(&dir, &id, &u, sync).unwrap();
                 h.persist_ledger_durable(&id, sync).unwrap();
                 total += t.elapsed();
-                let _ = std::fs::remove_file(dir.join("pending").join(format!("{}_{}.json", id, u.sequence_number)));
+                let _ = std::fs::remove_file(
+                    dir.join("pending")
+                        .join(format!("{}_{}.json", id, u.sequence_number)),
+                );
             }
             let per = total / n as u32;
-            eprintln!("fsync={sync}: {n} updates on a {hist_len}-update ledger, {per:?} per write-ahead");
+            eprintln!(
+                "fsync={sync}: {n} updates on a {hist_len}-update ledger, {per:?} per write-ahead"
+            );
             results.push((sync, per));
         }
         let avg = |s: bool| {
-            let v: Vec<_> = results.iter().filter(|r| r.0 == s).map(|r| r.1.as_secs_f64()).collect();
+            let v: Vec<_> = results
+                .iter()
+                .filter(|r| r.0 == s)
+                .map(|r| r.1.as_secs_f64())
+                .collect();
             v.iter().sum::<f64>() / v.len() as f64
         };
         eprintln!(

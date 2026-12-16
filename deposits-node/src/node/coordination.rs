@@ -146,6 +146,42 @@ impl Node {
 
     /// Handle a ledger response (for auto-recording attestations and co-sign responses)
     pub(crate) async fn handle_ledger_response(&self, response: crate::nostr::LedgerResponse) {
+        // DEP-03 §Rotation ordering: an answer to a `rotation_sign` request we sent, kept for the
+        // signing pass to verify however late it arrives (rung_signatures.rs).
+        if response.success {
+            if let Some(result) = response.result.as_ref() {
+                let result = if let Some(s) = result.as_str() {
+                    serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+                } else {
+                    result.clone()
+                };
+                let mut all = self.handler.rung_signatures.lock().unwrap();
+                if let Some(acc) = all
+                    .values_mut()
+                    .find(|a| a.owns_request(&response.request_id))
+                {
+                    if acc.inbox.len() < 256 {
+                        acc.inbox.push(result);
+                    }
+                    return;
+                }
+            }
+        }
+        if !response.success
+            && self
+                .handler
+                .rung_signatures
+                .lock()
+                .unwrap()
+                .values()
+                .any(|a| a.owns_request(&response.request_id))
+        {
+            tracing::debug!(
+                "rotation_sign refused: {}",
+                response.error.clone().unwrap_or_default()
+            );
+            return;
+        }
         // First, check if this is a response to a pending co-sign request
         // For error responses, don't remove - keep waiting for success from actual quorum member
         let is_cosign_request = self.cosign_collector_for(&response.request_id).is_some();
@@ -534,7 +570,9 @@ impl Node {
             .nostr
             .send_ledger_request(ledger_id, "cosign_update", params)
             .await
-            .map_err(|e| CosignFailure::Failed(format!("Failed to send co_sign request: {:?}", e)))?;
+            .map_err(|e| {
+                CosignFailure::Failed(format!("Failed to send co_sign request: {:?}", e))
+            })?;
         self.track_sent_event(&request_id);
         self.cosign_rounds
             .lock()
@@ -1088,7 +1126,10 @@ mod piggyback_tests {
         let p = cosign_piggyback(&actor_path, 30, 20);
         let seqs: Vec<u64> = p.iter().map(|u| u.sequence_number).collect();
         assert_eq!(seqs, (10..30).collect::<Vec<_>>());
-        assert!(fresh_after(15, p, 30), "the member catches up to the parent, seq 29");
+        assert!(
+            fresh_after(15, p, 30),
+            "the member catches up to the parent, seq 29"
+        );
 
         // The legacy path appends the draft before asking: same window, the draft not in it.
         let legacy: Vec<SignedLedgerUpdate> = (0..31).map(upd).collect();
@@ -1097,7 +1138,11 @@ mod piggyback_tests {
         // Negative control: the old slice on the actor path.
         let len = actor_path.len();
         let old = &actor_path[len - 1 - 20..len - 1];
-        assert_eq!(old.last().unwrap().sequence_number, 28, "the parent is missing");
+        assert_eq!(
+            old.last().unwrap().sequence_number,
+            28,
+            "the parent is missing"
+        );
         assert!(!fresh_after(15, old, 30), "one short of the parent: stale");
 
         // A short history sends what there is; a genesis-only one sends the genesis.

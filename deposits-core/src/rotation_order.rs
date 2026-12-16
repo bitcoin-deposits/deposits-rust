@@ -69,16 +69,12 @@ pub fn verify_rotation_rungs(
     anchor: [u8; 32],
 ) -> Result<(), String> {
     let LedgerOperation::QuorumBegin {
-        reserves_id,
         spending_txid,
         new_outpoint_txid,
         new_outpoint_vout,
         amount,
         collateral_amount,
         exit_cutoff_height,
-        splice_in_outpoint,
-        splice_in_amount,
-        migration_manifest,
         ..
     } = op
     else {
@@ -93,6 +89,193 @@ pub fn verify_rotation_rungs(
     {
         return Err("rung 0 is not the QuorumBegin's new outpoint".into());
     }
+    let lock_time = rung0.lock_time.to_consensus_u32();
+    let RecordedLadder {
+        rungs: ours,
+        params,
+        ..
+    } = recorded_rotation_ladder(
+        history,
+        state,
+        height,
+        op,
+        lock_time,
+        network,
+        splice_prevout,
+        vault,
+        anchor,
+    )?;
+    let vault_sats = params.vault_sats;
+    let splice = params.splice_in;
+    let strip = |t: &Transaction| {
+        let mut t = t.clone();
+        for i in &mut t.input {
+            i.witness = Witness::new();
+        }
+        t
+    };
+    if ours.len() != rungs.len() || ours.iter().zip(rungs).any(|(a, b)| *a != strip(b)) {
+        return Err(format!(
+            "rotation_rungs_tx differ from the DEP-03 ladder we build: {}",
+            ladder_difference(&ours, &rungs.iter().map(strip).collect::<Vec<_>>())
+        ));
+    }
+    if !names_ladder(op, &ours) {
+        return Err("rotation_rungs is not the ladder's txids".into());
+    }
+    for r in rungs {
+        check_relayable(r)?;
+    }
+    let tx = rung0;
+    let new_sats = tx.output[0].value.to_sat();
+    if new_sats != (amount + collateral_amount) / 1000 {
+        return Err("QuorumBegin amounts do not sum to the rotation's new vault".into());
+    }
+    let extras: u64 = tx.output[1..].iter().map(|o| o.value.to_sat()).sum();
+    let added = splice.map_or(0, |(_, sats)| sats);
+    let (_, exits_cost, dorm_cost) = settlement_outputs(state, height, *exit_cutoff_height);
+    let fee = (vault_sats + added)
+        .saturating_sub(extras)
+        .saturating_sub(new_sats)
+        .saturating_sub(exits_cost)
+        .saturating_sub(dorm_cost);
+    // DEP-20 §8.4: spin-outs' own costs come out of collateral; §8.3: so does the premium.
+    let c = exit_cutoff_height
+        .unwrap_or(height.saturating_sub(crate::types::EXIT_CUTOFF_MARGIN_BLOCKS));
+    let c0 = rotation_collateral(state, vault_sats, fee)
+        .saturating_sub((dorm_cost + migration_premium_sats(state, c, height)) * 1000);
+    if *collateral_amount < c0 || *collateral_amount > c0 + added * 1000 {
+        return Err("QuorumBegin collateral is not the DEP-20 §3-4 share".into());
+    }
+    Ok(())
+}
+
+/// The fee ladder a rotating `QuorumBegin` `op` names, rebuilt deterministically (DEP-03
+/// §Rotation ordering, §Fee ladder): what [`verify_rotation_rungs`] compares against. `history`
+/// and `state` are the ledger before the `QuorumBegin`, `height` its `block_height`, `lock_time`
+/// its rungs' nLockTime (the spent tier's CLTV), `anchor` its `previous_hash`, `vault` the vault's
+/// outpoint and sats when a higher rung of the governing ladder confirmed (default: its rung 0 at
+/// its recorded amounts). Its txids must be `op`'s `rotation_rungs`, or the rebuild names a
+/// different ladder. An operator that lost its plan (a restart) rebuilds the rungs it must have
+/// signed from this.
+#[derive(Clone, Debug)]
+pub struct RecordedLadder {
+    /// The unsigned rungs, rung order.
+    pub rungs: Vec<Transaction>,
+    /// The parameters they were built from (`anchor` set, `rung` 0).
+    pub params: RotationTxParams,
+    /// The ladder's length bound (1 with a migration output, else [`ROTATION_RUNGS`]).
+    pub max_rungs: usize,
+    /// The spent vault's script.
+    pub vault_spk: ScriptBuf,
+}
+
+/// The ladder a final rotating `QuorumBegin` `op` recorded, rebuilt without its rungs: the
+/// `QuorumBegin` names their txids but not their nLockTime (the CLTV of the spent vault's tier the
+/// rotation was planned at), so every tier open at `height` is tried and the one whose ladder has
+/// exactly the recorded txids is it. Returns that tier's index and the ladder. The other arguments
+/// are [`recorded_rotation_ladder`]'s. An operator whose plan is gone (a restart) completes a
+/// recorded rotation from this; nothing about it needs persisting.
+#[allow(clippy::too_many_arguments)]
+pub fn find_recorded_ladder(
+    history: &[SignedLedgerUpdate],
+    state: &crate::types::LedgerState,
+    height: u32,
+    op: &LedgerOperation,
+    network: Network,
+    splice_prevout: Option<TxOut>,
+    vault: Option<(OutPoint, u64)>,
+    anchor: [u8; 32],
+) -> Result<(usize, RecordedLadder), String> {
+    if crate::vault_spend::quorum_begin_rungs(op).is_empty()
+        || !matches!(op, LedgerOperation::QuorumBegin { rotation_rungs, .. } if !rotation_rungs.is_empty())
+    {
+        return Err("the QuorumBegin records no rotation".into());
+    }
+    let gov = rotating_quorum_begin_seq(history).ok_or("no vault to rotate")?;
+    let mut operator = None;
+    let mut governing = None;
+    for u in history {
+        match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::LedgerOpen { operator_id, .. }) => operator = Some(operator_id),
+            Ok(q @ LedgerOperation::QuorumBegin { .. }) if u.sequence_number == gov => {
+                governing = Some(q)
+            }
+            _ => {}
+        }
+    }
+    let (
+        Some(operator),
+        Some(LedgerOperation::QuorumBegin {
+            quorum_expiry,
+            quorum_members,
+            protocol_version,
+            ..
+        }),
+    ) = (operator, governing)
+    else {
+        return Err("governing QuorumBegin or LedgerOpen missing".into());
+    };
+    let rs = crate::ruleset::resolve_or_current(protocol_version.as_deref());
+    let voters = VoterSet::new(operator, quorum_members.iter().map(|m| m.pubkey).collect());
+    let config = (rs.tier_config_factory)(voters.total_count(), quorum_expiry);
+    let mut last = format!("no tier of the spent vault is open at {height}");
+    for (i, tier) in config.tiers.iter().enumerate() {
+        if tier.timelock_blocks > height {
+            continue;
+        }
+        match recorded_rotation_ladder(
+            history,
+            state,
+            height,
+            op,
+            tier.timelock_blocks,
+            network,
+            splice_prevout.clone(),
+            vault,
+            anchor,
+        ) {
+            Ok(l) if names_ladder(op, &l.rungs) => return Ok((i, l)),
+            Ok(_) => last = format!("tier {i}: the ladder built is not the recorded one"),
+            Err(e) => last = format!("tier {i}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// `op`'s `rotation_rungs` are exactly `ladder`'s txids, in rung order.
+pub fn names_ladder(op: &LedgerOperation, ladder: &[Transaction]) -> bool {
+    let txids: Vec<[u8; 32]> = ladder
+        .iter()
+        .map(|t| t.compute_txid().to_byte_array())
+        .collect();
+    txids == crate::vault_spend::quorum_begin_rungs(op)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn recorded_rotation_ladder(
+    history: &[SignedLedgerUpdate],
+    state: &crate::types::LedgerState,
+    height: u32,
+    op: &LedgerOperation,
+    lock_time: u32,
+    network: Network,
+    splice_prevout: Option<TxOut>,
+    vault: Option<(OutPoint, u64)>,
+    anchor: [u8; 32],
+) -> Result<RecordedLadder, String> {
+    let LedgerOperation::QuorumBegin {
+        reserves_id,
+        collateral_amount,
+        exit_cutoff_height,
+        splice_in_outpoint,
+        splice_in_amount,
+        migration_manifest,
+        ..
+    } = op
+    else {
+        return Err("not a QuorumBegin".into());
+    };
     let gov = rotating_quorum_begin_seq(history).ok_or("no vault to rotate")?;
     let mut operator = None;
     let mut governing = None;
@@ -126,7 +309,6 @@ pub fn verify_rotation_rungs(
     let voters = VoterSet::new(operator, quorum_members.iter().map(|m| m.pubkey).collect());
     let n_voters = voters.total_count();
     let config = (rs.tier_config_factory)(n_voters, quorum_expiry);
-    let lock_time = rung0.lock_time.to_consensus_u32();
     if lock_time > height || !config.tiers.iter().any(|t| t.timelock_blocks == lock_time) {
         return Err(format!(
             "nLockTime {} names no tier open at {}",
@@ -161,73 +343,32 @@ pub fn verify_rotation_rungs(
         .require_network(network)
         .map_err(|e| format!("reserves_id: {e}"))?
         .script_pubkey();
-    let ours = build_rotation_ladder(
-        &RotationTxParams {
-            vault: vault_outpoint,
-            vault_sats,
-            voters: n_voters,
-            feerate_sat_vb: state.rotation_feerate(),
-            lock_time,
-            new_vault_spk,
-            splice_in: splice.as_ref().map(|(o, sp)| (*o, sp.value.to_sat())),
-            splice_vault,
-            extra_outputs: settlement_outputs(state, height, *exit_cutoff_height).0,
-            anchor,
-            rung: 0,
-        },
-        *collateral_amount,
-        if migration_manifest.is_empty() {
-            ROTATION_RUNGS
-        } else {
-            1
-        },
-    )
-    .ok_or("the DEP-03 rotation leaves the vault below dust")?;
-    let strip = |t: &Transaction| {
-        let mut t = t.clone();
-        for i in &mut t.input {
-            i.witness = Witness::new();
-        }
-        t
+    let max_rungs = if migration_manifest.is_empty() {
+        ROTATION_RUNGS
+    } else {
+        1
     };
-    if ours.len() != rungs.len() || ours.iter().zip(rungs).any(|(a, b)| *a != strip(b)) {
-        return Err(format!(
-            "rotation_rungs_tx differ from the DEP-03 ladder we build: {}",
-            ladder_difference(&ours, &rungs.iter().map(strip).collect::<Vec<_>>())
-        ));
-    }
-    let txids: Vec<[u8; 32]> = ours
-        .iter()
-        .map(|t| t.compute_txid().to_byte_array())
-        .collect();
-    if txids != crate::vault_spend::quorum_begin_rungs(op) {
-        return Err("rotation_rungs is not the ladder's txids".into());
-    }
-    for r in rungs {
-        check_relayable(r)?;
-    }
-    let tx = rung0;
-    let new_sats = tx.output[0].value.to_sat();
-    if new_sats != (amount + collateral_amount) / 1000 {
-        return Err("QuorumBegin amounts do not sum to the rotation's new vault".into());
-    }
-    let extras: u64 = tx.output[1..].iter().map(|o| o.value.to_sat()).sum();
-    let added = splice.as_ref().map_or(0, |(_, sp)| sp.value.to_sat());
-    let (_, exits_cost, dorm_cost) = settlement_outputs(state, height, *exit_cutoff_height);
-    let fee = (vault_sats + added)
-        .saturating_sub(extras)
-        .saturating_sub(new_sats)
-        .saturating_sub(exits_cost)
-        .saturating_sub(dorm_cost);
-    // DEP-20 §8.4: spin-outs' own costs come out of collateral; §8.3: so does the premium.
-    let c = exit_cutoff_height
-        .unwrap_or(height.saturating_sub(crate::types::EXIT_CUTOFF_MARGIN_BLOCKS));
-    let c0 = rotation_collateral(state, vault_sats, fee)
-        .saturating_sub((dorm_cost + migration_premium_sats(state, c, height)) * 1000);
-    if *collateral_amount < c0 || *collateral_amount > c0 + added * 1000 {
-        return Err("QuorumBegin collateral is not the DEP-20 §3-4 share".into());
-    }
-    Ok(())
+    let params = RotationTxParams {
+        vault: vault_outpoint,
+        vault_sats,
+        voters: n_voters,
+        feerate_sat_vb: state.rotation_feerate(),
+        lock_time,
+        new_vault_spk,
+        splice_in: splice.as_ref().map(|(o, sp)| (*o, sp.value.to_sat())),
+        splice_vault,
+        extra_outputs: settlement_outputs(state, height, *exit_cutoff_height).0,
+        anchor,
+        rung: 0,
+    };
+    let ours = build_rotation_ladder(&params, *collateral_amount, max_rungs)
+        .ok_or("the DEP-03 rotation leaves the vault below dust")?;
+    Ok(RecordedLadder {
+        rungs: ours,
+        params,
+        max_rungs,
+        vault_spk,
+    })
 }
 
 /// Verify input `i`'s witness when it spends a P2TR key path or a P2WPKH output (a splice-in,
@@ -594,7 +735,12 @@ pub fn dispute_scope(updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> 
                 last_valid_sequence,
                 reason,
                 ..
-            }) => Some((i, u.sequence_number, last_valid_sequence, is_expiry_reason(&reason))),
+            }) => Some((
+                i,
+                u.sequence_number,
+                last_valid_sequence,
+                is_expiry_reason(&reason),
+            )),
             _ => None,
         })
         .collect();
