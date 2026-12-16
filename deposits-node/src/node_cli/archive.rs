@@ -408,7 +408,7 @@ async fn fetch_updates_paginated(
                 page_min_ts = Some(ts);
             }
             if let Ok(tlv) = BASE64.decode(&event.content) {
-                if let Ok(u) = SignedLedgerUpdate::tlv_decode(&tlv) {
+                if let Ok(u) = SignedLedgerUpdate::decode_authentic(&tlv) {
                     if seen.insert((u.operator_id.serialize(), u.content_hash)) {
                         all.push(u);
                         fresh += 1;

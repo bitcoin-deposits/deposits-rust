@@ -177,14 +177,7 @@ impl Node {
                 break;
             }
             for update in updates {
-                self.handler.insert_event(&update);
-                self.ensure_actor_for(ledger_id);
-                let delivered = self.ledger_actors.lock().unwrap().get(ledger_id).map(|h| {
-                    h.try_send(super::super::ledger_actor::LedgerEvent::Inbound(Box::new(
-                        update,
-                    )))
-                });
-                fetched_any |= delivered == Some(true);
+                fetched_any |= self.deliver_update(ledger_id, update);
             }
         }
         if !fetched_any {
@@ -297,30 +290,8 @@ impl Node {
                 if let Some(b64) = item.as_str() {
                     if let Ok(tlv) = BASE64.decode(b64) {
                         if let Ok(update) = deposits_core::SignedLedgerUpdate::tlv_decode(&tlv) {
-                            self.handler.insert_event(&update);
-                            self.ensure_actor_for(&request.ledger_id);
-                            let delivered = self
-                                .ledger_actors
-                                .lock()
-                                .unwrap()
-                                .get(&request.ledger_id)
-                                .map(|handle| {
-                                    handle.try_send(
-                                        super::super::ledger_actor::LedgerEvent::Inbound(Box::new(
-                                            update,
-                                        )),
-                                    )
-                                });
-                            match delivered {
-                                Some(true) => forwarded += 1,
-                                Some(false) => {
-                                    self.stale_joined_ledgers
-                                        .lock()
-                                        .unwrap()
-                                        .insert(request.ledger_id.clone());
-                                }
-                                None => {}
-                            }
+                            forwarded +=
+                                usize::from(self.deliver_update(&request.ledger_id, update));
                         }
                     }
                 }

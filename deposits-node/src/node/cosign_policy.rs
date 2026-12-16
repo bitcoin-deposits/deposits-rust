@@ -82,7 +82,8 @@ pub(crate) fn settled_by_custody_change(
 }
 
 /// The refusal for the base ledger `ledger_id` given every fork of it in `ledgers`
-/// (keys `<ledger_id>_<seq>_<pk16>`), as member `own_hex`.
+/// (keys `<ledger_id>_<seq>_<pk16>`), as member `own_hex`. A member also refuses on a ledger whose
+/// log it keeps but cannot vouch for (`LedgerProtocolState::under_cosigned`).
 pub(crate) fn refusal_for(
     ledgers: &std::collections::HashMap<
         String,
@@ -94,6 +95,9 @@ pub(crate) fn refusal_for(
 ) -> Option<String> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
+    if let Some(at) = base.protocol.under_cosigned {
+        return Some(deposits_core::acceptance::not_vouched(ledger_id, at));
+    }
     let prefix = format!("{ledger_id}_");
     let disputes: Vec<DisputeView> = ledgers
         .iter()

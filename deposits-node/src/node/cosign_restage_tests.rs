@@ -314,7 +314,7 @@ async fn run(scenario: Scenario) -> Outcome {
                         .await;
                         let _ = reply.send(result);
                     }
-                    LedgerOutbound::MaybeConfiscate { .. } => {}
+                    LedgerOutbound::MaybeConfiscate { .. } | LedgerOutbound::Conflict { .. } => {}
                 }
             }
         });

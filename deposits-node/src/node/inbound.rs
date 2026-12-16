@@ -198,24 +198,11 @@ impl Node {
                     Some(u) => u,
                     None => break,
                 };
-                self.handler.insert_event(&update.update);
-                self.ensure_actor_for(&update.ledger_id);
-                let delivered = self
-                    .ledger_actors
-                    .lock()
-                    .unwrap()
-                    .get(&update.ledger_id)
-                    .map(|handle| {
-                        handle.try_send(super::ledger_actor::LedgerEvent::Inbound(Box::new(
-                            update.update,
-                        )))
-                    });
-                if delivered == Some(false) {
-                    self.stale_joined_ledgers
-                        .lock()
-                        .unwrap()
-                        .insert(update.ledger_id.clone());
+                // The actor drops what is not the next sequence.
+                if self.gap_before(&update.ledger_id, &update.update) == Some(true) {
+                    self.hold_early_update(&update);
                 }
+                self.deliver_update(&update.ledger_id, update.update);
                 drained += 1;
             }
             if drained > 0 {
@@ -358,6 +345,11 @@ impl Node {
                         request.action,
                         &request.ledger_id[..16.min(request.ledger_id.len())]
                     );
+                    return;
+                }
+
+                if let Some(why) = self.handler.unvouched(&request.ledger_id, u64::MAX) {
+                    tracing::info!("DROP {}: {}", request.action, why);
                     return;
                 }
 
@@ -753,6 +745,116 @@ impl Node {
         }
     }
 
+    /// Hand an update read off the relay or out of a request to the ledger's event store and
+    /// actor, if it is authentic. Whether it was delivered; a ledger whose actor could not take it
+    /// is marked stale, so the relay fills what that leaves missing.
+    pub(crate) fn deliver_update(
+        &self,
+        ledger_id: &str,
+        update: deposits_core::SignedLedgerUpdate,
+    ) -> bool {
+        if let Err(why) = authentic_for(ledger_id, &update) {
+            tracing::debug!(
+                "Ledger {}...: not delivering an update ({})",
+                &ledger_id[..16.min(ledger_id.len())],
+                why
+            );
+            return false;
+        }
+        self.handler.insert_event(&update);
+        self.ensure_actor_for(ledger_id);
+        let delivered = self
+            .ledger_actors
+            .lock()
+            .unwrap()
+            .get(ledger_id)
+            .map(|handle| {
+                handle.try_send(super::ledger_actor::LedgerEvent::Inbound(Box::new(update)))
+            });
+        if delivered == Some(false) {
+            self.stale_joined_ledgers
+                .lock()
+                .unwrap()
+                .insert(ledger_id.to_string());
+        }
+        delivered == Some(true)
+    }
+
+    /// The update we hold, applied or not, that `update` conflicts with, if the two prove the operator signed one
+    /// sequence twice (both bear its BIP-340 signature) on a ledger we may dispute. We never
+    /// accuse ourselves: operator-side guards (catch-up and the cosign gate) handle
+    /// self-correction. Nor do we accuse on a row we keep without vouching for it.
+    pub(crate) fn conflict_with(
+        &self,
+        ledger_id: &str,
+        update: &deposits_core::SignedLedgerUpdate,
+    ) -> Option<deposits_core::SignedLedgerUpdate> {
+        if update.operator_id == self.node_id {
+            return None;
+        }
+        let ledger = self
+            .handler
+            .ledgers
+            .lock()
+            .unwrap()
+            .get(ledger_id)
+            .cloned()?;
+        let committed = {
+            let l = ledger.read().unwrap();
+            if update.operator_id != l.state.parent_pubkey {
+                return None;
+            }
+            let binds = |u: &deposits_core::SignedLedgerUpdate| {
+                inbound_binds_to_ledger(u, &l.state.ledger_id, &l.history)
+            };
+            if !binds(update) {
+                return None;
+            }
+            let held = deposits_core::ledger::updates_at_seq(&l.history, update.sequence_number);
+            let held = held.iter().rev().find(|u| inbound_equivocates(u, update));
+            held.cloned().or_else(|| {
+                // not applied yet, or refused
+                let rivals = self.handler.event_store.lock().unwrap().rivals(update);
+                let mut rivals = rivals.into_iter();
+                rivals.find(|u| binds(u) && inbound_equivocates(u, update))
+            })
+        }?;
+        self.handler
+            .unvouched(ledger_id, update.sequence_number)
+            .is_none()
+            .then_some(committed)
+    }
+
+    /// Dispute `ledger_id` if `update` conflicts with one we hold. The emit (arming, which waits
+    /// on the chain) is spawned so it never blocks ingest; one pair met twice, here and by the
+    /// actor, starts one.
+    pub(crate) fn report_conflict(
+        self: &std::sync::Arc<Self>,
+        ledger_id: &str,
+        update: &deposits_core::SignedLedgerUpdate,
+    ) {
+        let Some(committed) = self.conflict_with(ledger_id, update) else {
+            return;
+        };
+        let key = (ledger_id.to_string(), update.sequence_number);
+        if !self.conflicts_in_hand.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        tracing::warn!(
+            "EQUIVOCATION detected on {}... seq {}: operator double-signed ({} vs {}) — emitting fraud proof",
+            &ledger_id[..16.min(ledger_id.len())],
+            update.sequence_number,
+            &hex::encode(committed.content_hash)[..8],
+            &hex::encode(update.content_hash)[..8],
+        );
+        let node = std::sync::Arc::clone(self);
+        let incoming = update.clone();
+        tokio::spawn(async move {
+            node.emit_equivocation_proof(committed, incoming).await;
+            node.conflicts_in_hand.lock().unwrap().remove(&key);
+        });
+    }
+
     /// Handle an incoming ledger update - validate and auto-dispute if invalid
     #[tracing::instrument(
         name = "handle_ledger_update",
@@ -770,6 +872,16 @@ impl Node {
         // Check if we care about this ledger (we're a quorum member)
         if !self.is_quorum_member_of_ledger(&inbound.ledger_id) {
             return; // Not our concern
+        }
+        // Anyone can publish under this ledger's tag: nothing below (what we store, apply,
+        // accuse or dispute over) reads an update its author did not sign.
+        if let Err(why) = authentic_for(&inbound.ledger_id, &inbound.update) {
+            tracing::debug!(
+                "Ledger {}...: ignoring a published update ({})",
+                &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                why
+            );
+            return;
         }
 
         // Index in event store (content-addressed, handles dedup + validation)
@@ -843,48 +955,10 @@ impl Node {
         }
 
         // ── Equivocation detection ──────────────────────────────────────
-        // If the operator signed a DIFFERENT update at a sequence we already
-        // hold, that's provable double-signing (both bear the operator's
-        // BIP-340 signature). Cheap synchronous check here; the emit (build
-        // proof + DEP-12 embed + kind:9101 broadcast, which cosigns on our
-        // own ledger) is spawned so it never blocks ingest. We never accuse
-        // ourselves — operator-side guards (catch-up + the cosign gate)
-        // handle self-correction; this path is for cosigners reporting a
-        // faulty operator.
-        if inbound.update.operator_id != self.node_id {
-            let conflict = {
-                let l = ledger_arc.read().unwrap();
-                if inbound.update.operator_id == l.state.parent_pubkey {
-                    deposits_core::ledger::updates_at_seq(
-                        &l.history,
-                        inbound.update.sequence_number,
-                    )
-                    .iter()
-                    .rev()
-                    .find(|u| inbound_equivocates(u, &inbound.update))
-                    .cloned()
-                    .filter(|_| {
-                        inbound_binds_to_ledger(&inbound.update, &l.state.ledger_id, &l.history)
-                    })
-                } else {
-                    None
-                }
-            };
-            if let Some(committed) = conflict {
-                tracing::warn!(
-                    "EQUIVOCATION detected on {}... seq {}: operator double-signed ({} vs {}) — emitting fraud proof",
-                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
-                    inbound.update.sequence_number,
-                    &hex::encode(committed.content_hash)[..8],
-                    &hex::encode(inbound.update.content_hash)[..8],
-                );
-                let node = std::sync::Arc::clone(self);
-                let incoming = inbound.update.clone();
-                tokio::spawn(async move {
-                    node.emit_equivocation_proof(committed, incoming).await;
-                });
-            }
-        }
+        // Against what we hold now, including what the actor has not applied yet. What comes in
+        // another way, or binds to the ledger only once a gap closes, the actor reports when it
+        // meets it (`LedgerOutbound::Conflict`).
+        self.report_conflict(&inbound.ledger_id, &inbound.update);
 
         // ── Non-conforming-cosignature detection ────────────────────────
         // A quorum-cosigned update from the operator that FAILS our conformance
@@ -907,6 +981,7 @@ impl Node {
                 if inbound.update.operator_id == l.state.parent_pubkey
                     && inbound.update.sequence_number == l.next_sequence()
                     && !self.handler.is_damaged(&inbound.ledger_id)
+                    && l.protocol.under_cosigned.is_none()
                 {
                     deposits_core::messages::LedgerOperation::tlv_decode(&inbound.update.message)
                         .ok()
@@ -1191,13 +1266,21 @@ impl Node {
             // A skip follows our tip: nothing is missing, it is the fault
             // validation below reports. Only a true gap is backfilled.
             if position == deposits_core::IncomingUpdate::Gap {
+                drop(ledger); // release read lock before catch-up
+                if !self.hold_early_update(&inbound) {
+                    tracing::debug!(
+                        "Ledger {}...: ignoring an update at seq {} its operator did not sign",
+                        &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                        inbound.update.sequence_number,
+                    );
+                    return;
+                }
                 tracing::info!(
                     "Ledger {}... has gap: local={}, incoming seq={}. Attempting event store catch-up.",
                     &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
                     local_seq,
                     inbound.update.sequence_number,
                 );
-                drop(ledger); // release read lock before catch-up
 
                 // Try to catch up from event store (no relay I/O)
                 let caught_up = self.catch_up_ledger_from_event_store(&inbound.ledger_id);
@@ -1549,6 +1632,12 @@ impl Node {
         broadcast: &deposits_core::fraud::FraudBroadcast,
         evidence_only: bool,
     ) -> Result<(), String> {
+        // A log we keep but do not vouch for proves nothing.
+        let id = &broadcast.proof.ledger_id;
+        let before = fraud_proof_last_valid_seq(&broadcast.proof.evidence, id, u64::MAX);
+        if let Some(why) = self.handler.unvouched(id, before) {
+            return Err(why);
+        }
         // DEP-06 "Verify before publishing": a NonConformingUpdate on a ledger we hold is judged
         // from our newest verified checkpoint (made by replay, never copied from the live state)
         // and the updates after it, so a long ledger whose early history we no longer hold can
@@ -1638,6 +1727,11 @@ impl Node {
                 needed.insert(original_proof.ledger_id.clone());
             }
             _ => {}
+        }
+        for lid in needed.iter().filter(|l| **l != broadcast.proof.ledger_id) {
+            if let Some(why) = self.handler.unvouched(lid, u64::MAX) {
+                return Err(why);
+            }
         }
         for lid in &needed {
             // Only a ledger id can be fetched; anything else (e.g. a fork tracking key a faulty
@@ -1740,7 +1834,7 @@ impl Node {
             let lid = broadcast.proof.ledger_id.clone();
             if let Some(tip) = hex::decode(proof_update)
                 .ok()
-                .and_then(|b| deposits_core::types::SignedLedgerUpdate::tlv_decode(&b).ok())
+                .and_then(|b| deposits_core::types::SignedLedgerUpdate::decode_authentic(&b).ok())
             {
                 let mut pool: Vec<deposits_core::types::SignedLedgerUpdate> = {
                     let ledgers = self.handler.ledgers.lock().unwrap();
@@ -1796,7 +1890,16 @@ impl Node {
                 ledgers
                     .iter()
                     .filter(|(k, _)| k.as_str() != ledger_id && k.starts_with(ledger_id))
-                    .flat_map(|(_, arc)| arc.read().unwrap().history.clone())
+                    .flat_map(|(k, arc)| {
+                        // Our old fork logs hold their base's last update signed again with our
+                        // key (see `sign_last_update_held`): that one is no evidence.
+                        let from = super::fork_publish::fork_key_last_valid_seq(k).unwrap_or(0);
+                        let mut history = arc.read().unwrap().history.clone();
+                        history.retain(|u| {
+                            u.sequence_number < from || u.verify_operator_signature().is_ok()
+                        });
+                        history
+                    })
                     .collect()
             }
             // Our replayed checkpoint, so a binding verifier still binds once the in-memory
@@ -2662,6 +2765,20 @@ pub(crate) fn fork_state_at(
     Some(state)
 }
 
+/// Whether `update` is authentic and `ledger_id`'s own.
+fn authentic_for(
+    ledger_id: &str,
+    update: &deposits_core::SignedLedgerUpdate,
+) -> Result<(), String> {
+    if update.ledger_id_hex() != ledger_id {
+        return Err(format!(
+            "seq {}: another ledger's",
+            update.sequence_number
+        ));
+    }
+    update.verify_authentic()
+}
+
 /// `advertised` then `held`, first occurrence kept, only 64-hex ledger ids.
 pub(crate) fn merge_ledger_ids(advertised: Vec<String>, held: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -2860,8 +2977,10 @@ pub(crate) fn inbound_equivocates(
 }
 
 /// Two updates double-sign the same slot: same ledger + sequence + operator,
-/// but different `content_hash`. That's provable equivocation (each bears the
+/// but different things signed. That's provable equivocation (each bears the
 /// operator's signature, which this does NOT check: [`inbound_equivocates`] does).
+/// Compared by what the operator signs, not by `content_hash`, which also covers each
+/// cosignature's `member_ledger_hash`: anyone can alter that in a copy of an honest update.
 pub(crate) fn updates_equivocate(
     a: &deposits_core::types::SignedLedgerUpdate,
     b: &deposits_core::types::SignedLedgerUpdate,
@@ -2869,7 +2988,7 @@ pub(crate) fn updates_equivocate(
     a.ledger_id == b.ledger_id
         && a.sequence_number == b.sequence_number
         && a.operator_id == b.operator_id
-        && a.content_hash != b.content_hash
+        && a.operator_digest() != b.operator_digest()
 }
 
 #[cfg(test)]
@@ -3273,7 +3392,7 @@ mod equivocation_detection_tests {
 
     fn upd(ledger: [u8; 32], seq: u64, op: PublicKey, content: [u8; 32]) -> SignedLedgerUpdate {
         SignedLedgerUpdate {
-            message: Vec::new(),
+            message: content.to_vec(),
             message_type: 0,
             operator_id: op,
             ledger_id: ledger,

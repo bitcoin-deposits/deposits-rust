@@ -886,7 +886,16 @@ fn inbound_credit_msats(content: &str, me: &DepositId) -> Option<u64> {
         .ok()?;
     let update = SignedLedgerUpdate::tlv_decode(&raw).ok()?;
     let op = LedgerOperation::tlv_decode(&update.message).ok()?;
-    match op {
+    // A Batch: what its inner operations credit us, together.
+    if let LedgerOperation::Batch(ops) = &op {
+        let total: u64 = ops.iter().filter_map(|o| credit_msats(o, me)).sum();
+        return (total > 0).then_some(total);
+    }
+    credit_msats(&op, me)
+}
+
+fn credit_msats(op: &LedgerOperation, me: &DepositId) -> Option<u64> {
+    match op.clone() {
         LedgerOperation::OnchainCredit {
             deposit_id, amount, ..
         }

@@ -243,18 +243,33 @@ async fn a_wallet_signs_again_when_its_ledger_moves_to_the_other_form() {
     assert_eq!(form_for(&ia), None);
 }
 
-/// A buffer drain puts its depositor-signed lock in a `Batch`: judged there as it is alone.
+/// A buffer drain puts its depositor-signed lock in a `Batch`: judged there as it is alone,
+/// under every ruleset (DEP-02 §Batch), and under confirmed-vault-v10 only when signed for
+/// this ledger.
 #[test]
 fn a_batch_hides_no_signature() {
     let kp = Keypair::from_secret_key(&Secp256k1::new(), &key(9));
     let authorizer = deposits_core::dep16::Dep16Authorizer::new();
+    let payment_id = sha256::Hash::hash(&PREIMAGE).to_byte_array();
+    let lock = |amount, nonce| LedgerOperation::InvoiceLock {
+        deposit_id: deposit(&key(0x55)),
+        amount,
+        payment_id,
+        sequence_number: 0,
+        nonce,
+        expiry: 1144,
+        timeout_height: None,
+        fee: None,
+        witness: DescriptorWitness::new(),
+        commitment: None,
+    };
     for (ruleset, v10) in [(V9, false), (V10, true)] {
         let mut state = deposits_core::types::LedgerState::new(kp.public_key(), "r".into(), 0);
         for u in &ledger(&kp, "bcrt1qbatch", ruleset).updates {
             state.apply_update_in_place(u).unwrap();
         }
         let judge = |form| {
-            let lock = sign_op(transfer(1_000, 1), &key(0x55), form).unwrap();
+            let lock = sign_op(lock(1_000, 2), &key(0x55), form).unwrap();
             let batch = LedgerOperation::Batch(vec![lock]);
             let batch = state.fill_balance_commitments_at(batch, 1000);
             state
@@ -262,22 +277,13 @@ fn a_batch_hides_no_signature() {
                 .is_empty()
         };
         assert!(judge(state.bound_ledger()), "{ruleset}");
-        assert_eq!(judge(Some([0xee; 32])), !v10, "{ruleset}: another ledger's");
+        // Signed for another ledger: the 0x02 form, which is not this ledger's under either.
+        assert!(!judge(Some([0xee; 32])), "{ruleset}: another ledger's");
+        // The 0x01 form is the earlier rulesets' and no longer verifies under v10.
+        assert_eq!(judge(None), !v10, "{ruleset}: bound to no ledger");
         // Alice's 50000, spent by an operator that asked her for nothing.
-        let payment_id = sha256::Hash::hash(&PREIMAGE).to_byte_array();
         let theft = LedgerOperation::Batch(vec![
-            LedgerOperation::InvoiceLock {
-                deposit_id: deposit(&key(0x55)),
-                amount: 50_000,
-                payment_id,
-                sequence_number: 0,
-                nonce: 1,
-                expiry: 1144,
-                timeout_height: None,
-                fee: None,
-                witness: DescriptorWitness::new(),
-                commitment: None,
-            },
+            lock(50_000, 1),
             LedgerOperation::InvoiceFulfill {
                 deposit_id: deposit(&key(0x55)),
                 amount: 50_000,
@@ -289,9 +295,7 @@ fn a_batch_hides_no_signature() {
             },
         ]);
         let theft = state.fill_balance_commitments_at(theft, 1000);
-        let after = state.apply(&theft).unwrap();
-        assert_eq!(after.deposits[&deposit(&key(0x55))].balance, 50_000);
         let found = state.check_speculative(&theft, &authorizer, 1000);
-        assert_eq!(found.is_empty(), !v10, "{ruleset}: {found:?}");
+        assert!(!found.is_empty(), "{ruleset}");
     }
 }

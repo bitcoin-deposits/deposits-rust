@@ -2607,17 +2607,16 @@ impl LedgerState {
                 // DEP-06 §Spend challenge: a notice on the challenger's own ledger; no state.
             }
             LedgerOperation::Batch(ops) => {
-                // Transactional: build on a scratch copy, commit only on full
-                // success. If any inner op fails, `?` returns Err and the
-                // scratch is dropped — `*next` (i.e. `self`) is untouched, so
-                // failure leaves the original state intact. Now that apply
-                // mutates in place we can't replay onto `self` directly without
-                // losing that atomicity, hence the explicit scratch (one clone
-                // per Batch op, not per inner op — and Batches are rare).
-                //
-                // Validation (empty/oversize/nested-Batch) happens in
-                // `validate_operation`; by the time we get here every inner op
-                // is structurally permitted.
+                // DEP-02 §Batch: bounded, flat, and only the operations a batch may carry.
+                // Refused here so that every path that folds an update refuses it.
+                if let Some(why) = crate::messages::batch_refusal(ops) {
+                    return Err(crate::DepositsError::ProtocolViolation {
+                        violation_type: "batch_shape".to_string(),
+                        details: why,
+                    });
+                }
+                // Transactional: build on a scratch copy and commit only when every inner
+                // operation applied; a failing one returns Err and leaves `next` untouched.
                 let mut scratch = next.clone();
                 for inner in ops {
                     scratch.apply_in_place(inner)?;
@@ -2697,9 +2696,8 @@ impl LedgerState {
             height,
             ..apply_ctx()
         };
-        // DEP-02: inside a Batch each inner operation declares the state right after it. Earlier
-        // rulesets do not judge them, and their builders declared nothing.
-        if let (Op::Batch(ops), true) = (&op, self.bound_ledger().is_some()) {
+        // DEP-02: inside a Batch each inner operation declares the state right after it.
+        if let Op::Batch(ops) = &op {
             let mut state = self.clone();
             let mut filled = Vec::with_capacity(ops.len());
             for inner in ops {
@@ -3100,6 +3098,18 @@ impl LedgerState {
 
         let mut violations = Vec::new();
 
+        // DEP-02 §Batch: every inner operation is judged exactly as if it stood alone, in
+        // order, against the state the ones before it left. Under every ruleset.
+        if let LedgerOperation::Batch(ops) = operation {
+            match pre_state {
+                Some(pre) => violations.extend(pre.check_batch(ops, authorizer, current_height)),
+                // No state to judge the inner operations from: never pass one unjudged.
+                None => violations.push(ConformanceViolation::StateMachineRejected {
+                    detail: "Batch judged without the state before it".to_string(),
+                }),
+            }
+        }
+
         // DEP-05: obligations never exceed reserves. Collateral is not a cap on
         // credits; it is a floor on the vault's split, checked at QuorumBegin.
         match operation {
@@ -3389,14 +3399,6 @@ impl LedgerState {
             )
         };
 
-        // DEP-17 §"the ledger-bound preimage": inside a Batch a depositor's operation is judged as it is
-        // alone. Earlier rulesets apply the inner operations and judge none of them.
-        if let (LedgerOperation::Batch(ops), Some(pre)) = (operation, pre_state) {
-            if pre.bound_ledger().is_some() {
-                violations.extend(pre.check_batch(ops, authorizer, current_height));
-            }
-        }
-
         // Witness verification for operations that carry authorization proofs. Phase 5:
         // all three lock-side variants route through the dep-16 Authorizer. The signing
         // message is the dep-17 operation preimage (built from op_type + args + nonce +
@@ -3679,19 +3681,24 @@ impl LedgerState {
         violations
     }
 
-    /// Each operation of a `Batch` applied to this state, judged by every rule it is judged by alone
-    /// against the state the ones before it left.
+    /// Each operation of a `Batch` applied to this state (the state before the batch), judged
+    /// by every rule it is judged by alone against the state the ones before it left.
     fn check_batch(
         &self,
         ops: &[crate::messages::LedgerOperation],
         authorizer: &impl crate::types::Authorizer,
         height: u32,
     ) -> Vec<ConformanceViolation> {
-        let ctx = ApplyCtx {
-            height,
-            ..apply_ctx()
-        };
+        // The update's own context when the caller judges inside one; otherwise its height.
+        let mut ctx = apply_ctx();
+        if ctx.height == 0 {
+            ctx.height = height;
+        }
         let mut violations = Vec::new();
+        if let Some(why) = crate::messages::batch_refusal(ops) {
+            violations.push(ConformanceViolation::StateMachineRejected { detail: why });
+            return violations;
+        }
         let mut pre = self.clone();
         for op in ops {
             match with_apply_ctx(ctx, || pre.apply(op)) {

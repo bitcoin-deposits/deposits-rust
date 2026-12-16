@@ -2109,11 +2109,15 @@ impl NostrTransport {
             // LNURL gateway publishing NIP-57 zap receipts, third-party
             // monitoring) match a credit back to the originating BOLT11
             // without TLV-decoding the body.
-            if let deposits_protocol::messages::LedgerOperation::InvoiceCredit {
-                payment_hash,
-                ..
-            } = &op
-            {
+            // (A Batch: one tag per credit it carries.)
+            for leaf in op.leaves() {
+                let deposits_protocol::messages::LedgerOperation::InvoiceCredit {
+                    payment_hash,
+                    ..
+                } = leaf
+                else {
+                    continue;
+                };
                 builder = builder.tag(Tag::custom(
                     TagKind::custom("payment_hash"),
                     [hex::encode(payment_hash)],
@@ -4725,7 +4729,7 @@ impl NostrTransport {
 
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
+                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number == seq {
                         return Ok(Some(update));
@@ -4759,7 +4763,7 @@ impl NostrTransport {
         let mut updates = Vec::new();
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
+                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number == seq {
                         updates.push(update);
@@ -4793,7 +4797,7 @@ impl NostrTransport {
         let mut updates = Vec::new();
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
+                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number >= from_seq && update.sequence_number <= to_seq {
                         updates.push(update);

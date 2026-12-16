@@ -202,6 +202,12 @@ impl Node {
             history_source,
         );
 
+        // A dispute we won stands on the deposed operator's chain, whose last update an earlier
+        // binary of ours signed again with our key: never publish that one.
+        let to_publish: Vec<_> = to_publish
+            .into_iter()
+            .filter(|u| u.verify_authentic().is_ok())
+            .collect();
         if to_publish.is_empty() {
             return Ok(0);
         }

@@ -14,7 +14,7 @@ const RES: u64 = 20_000_000_000;
 const COL: u64 = 30_000_000_000;
 
 /// `kp`'s consent to a seat in `c`'s next quorum under `by`.
-fn add(c: &Chain, by: &Keypair, kp: &Keypair, lid: &str, until: Option<u32>) -> LedgerOperation {
+pub(super) fn add(c: &Chain, by: &Keypair, kp: &Keypair, lid: &str, until: Option<u32>) -> LedgerOperation {
     use bitcoin::secp256k1::{Message, Secp256k1};
     use deposits_core::types::{
         quorum_member_response_digest, QuorumMemberResponse, QUORUM_MEMBER_RESPONSE_VERSION,
@@ -75,7 +75,7 @@ fn add(c: &Chain, by: &Keypair, kp: &Keypair, lid: &str, until: Option<u32>) -> 
     }
 }
 
-fn begin(
+pub(super) fn begin(
     reserves_id: String,
     vault: OutPoint,
     spec: &VaultSpec,
@@ -118,7 +118,7 @@ fn kp(seed: u8) -> Keypair {
 }
 
 /// A chain of `by`'s with a funded vault of `members`, until `expiry`.
-fn with_vault(
+pub(super) fn with_vault(
     net: &TestNet,
     by: &Keypair,
     name: &str,
@@ -684,6 +684,8 @@ async fn in_step(w: &World) {
                     .node
                     .cosign_catch_up_from_relay(&w.id, l.state.sequence + 1)
                     .await;
+                // That spans a few updates only: one lost before a burst is the main loop's.
+                let _ = m.node.reimport_joined_ledger(&w.id).await;
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

@@ -2780,13 +2780,13 @@ fn first_rule_break<'a>(
                 return Some((u, reason));
             }
         }
-        // Only a Batch is judged from the state before it (its inner operations, one by one).
-        let batch = state.bound_ledger().is_some()
-            && matches!(
-                <crate::messages::LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message),
-                Ok(crate::messages::LedgerOperation::Batch(_))
-            );
-        let before = batch.then(|| state.clone());
+        // What is judged from the state before it: a Batch (its inner operations, one by one)
+        // and the depositor-signed operations (the nonce a replay reuses is in that state).
+        let before = matches!(
+            u.message.get(..3),
+            Some([0, 1, 23 | 31 | 36 | 70 | 90 | 100 | 101])
+        )
+        .then(|| state.clone());
         let op = match state.apply_update_in_place(u) {
             Ok(op) => op,
             Err(e) => {
