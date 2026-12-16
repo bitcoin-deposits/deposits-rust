@@ -171,6 +171,22 @@
         "collateral": true
       },
       "ok": false
+    },
+    {
+      "name": "strict-lottery-v8: a new dispute of a custodian that won in round 2 starts at round 1",
+      "ruleset": "strict-lottery-v8",
+      "prior": {
+        "commitment": "1111111111111111111111111111111111111111",
+        "collateral": true,
+        "round": 2
+      },
+      "acquire_between": true,
+      "enter_between": true,
+      "next": {
+        "commitment": "2222222222222222222222222222222222222222",
+        "collateral": true
+      },
+      "ok": true
     }
   ]
 }

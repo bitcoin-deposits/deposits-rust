@@ -548,6 +548,10 @@ pub struct LedgerState {
     /// no dispute of the deposed operator's chain concerns this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody_fork_sequence: Option<u64>,
+    /// The sequence of that `DisputeAcquire`: the first of the custodian's own part of the chain. A
+    /// dispute that forks below it is over ([`Self::custody_start`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_acquired_sequence: Option<u64>,
     /// Sequence number of the last valid update before the dispute.
     /// Used for dispute validation.
     #[serde(default)]
@@ -820,6 +824,16 @@ pub fn pk_key_path_spk(descriptor: &str) -> Option<bitcoin::ScriptBuf> {
 }
 
 impl LedgerState {
+    /// The sequence of the latest `DisputeAcquire` on this chain, 0 when custody has never moved.
+    /// A dispute forking below it ended with it. A state saved before
+    /// [`Self::custody_acquired_sequence`] was kept gives the lowest it can be: the winner's
+    /// `DisputeEnter`, `DisputeArmed` and `DisputeAcquire` follow the fork point.
+    pub fn custody_start(&self) -> u64 {
+        self.custody_acquired_sequence
+            .or(self.custody_fork_sequence.map(|f| f + 3))
+            .unwrap_or(0)
+    }
+
     /// Compute a ledger_id from its genesis parameters.
     ///
     /// The ledger_id is SHA256(operator_key || reserves_key || genesis_block).
@@ -872,6 +886,7 @@ impl LedgerState {
             parent_pubkey: operator_key,
             quorum_at_fork: Vec::new(),
             custody_fork_sequence: None,
+            custody_acquired_sequence: None,
             dispute_fork_sequence: 0,
             pending_exits: HashMap::new(),
             vault_current: false,
@@ -2370,6 +2385,11 @@ impl LedgerState {
                 // DEP-05 §Dispute: what the deposed operator staged never seats on the fork.
                 next.next_quorum_members.clear();
                 next.dispute_fork_sequence = *last_valid_sequence;
+                // A dispute of a custodian (its acquire left the state Normal) starts at round 1,
+                // whatever round the custodian won in.
+                if next.dispute_state == DisputeState::Normal {
+                    next.arm_round = None;
+                }
                 next.dispute_state = DisputeState::Disputed;
             }
             LedgerOperation::DisputeArmed { rearm_round, .. } => {
@@ -2398,6 +2418,7 @@ impl LedgerState {
                 }
                 next.quorum_state = QuorumState::PreQuorum;
                 next.custody_fork_sequence = Some(next.dispute_fork_sequence);
+                next.custody_acquired_sequence = Some(next.sequence + 1);
                 next.dispute_fork_sequence = 0;
             }
             LedgerOperation::DisputeYield { .. } => {

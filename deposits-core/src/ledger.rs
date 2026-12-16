@@ -3000,6 +3000,22 @@ mod tests {
                 operator_signature: [7u8; 64],
                 cosignatures: Vec::new(),
             }];
+            if case["enter_between"].as_bool() == Some(true) {
+                ledger
+                    .append_operation_with_block(
+                        LedgerOperation::DisputeEnter {
+                            last_valid_sequence: 6,
+                            reason: "equivocation".into(),
+                            anchor_block_hash: None,
+                            anchor_block_height: None,
+                            fraud_proof_hash: None,
+                            fraud_proof: None,
+                        },
+                        100,
+                        [0u8; 32],
+                    )
+                    .unwrap();
+            }
             let next = arm(&case["next"]);
             let got = if ledger.dispute_state_allows(&next) {
                 ledger.validate_operation(&next)
