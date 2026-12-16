@@ -218,7 +218,7 @@ pub const KIND_CHALLENGE_ANSWER: u16 = 9112;
 /// carried in the delegate's responses (`LedgerResponse::delegation`), never published: a ledger
 /// its operator does not advertise stays unadvertised, and a relay that lost or withholds the
 /// advertisement cannot make a wallet deaf to its operator.
-pub const KIND_RESPONDER_DELEGATION: u16 = 9113;
+pub const KIND_RESPONDER_DELEGATION: u16 = 9115;
 
 pub const KIND_LEDGER_ADVERTISE: u16 = 39100;
 
