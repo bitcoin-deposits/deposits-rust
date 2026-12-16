@@ -190,6 +190,10 @@ struct CosignCollector {
     /// Refusals of this draft's height as too old (`cosign_restage::is_stale_refusal`), and the
     /// last such reason: the round reports them so the draft is re-staged rather than resent.
     stale_refusals: std::sync::Mutex<(usize, String)>,
+    /// Whose signatures count, when a quorum cosigns this update. An update carrying anyone
+    /// else's is refused whole, so a signature from outside, valid or not, must never be taken:
+    /// any key that answered a round would otherwise stop the ledger.
+    eligible: std::sync::OnceLock<Vec<PublicKey>>,
 }
 
 impl CosignCollector {
@@ -201,6 +205,7 @@ impl CosignCollector {
             seen_pubkeys: std::sync::Mutex::new(std::collections::HashSet::new()),
             notify: tokio::sync::Notify::new(),
             stale_refusals: std::sync::Mutex::new((0, String::new())),
+            eligible: std::sync::OnceLock::new(),
         }
     }
 
@@ -234,6 +239,13 @@ impl CosignCollector {
 
     /// Add a cosign result. Returns true if threshold is now met.
     fn add(&self, result: CoSignResult) -> bool {
+        if self
+            .eligible
+            .get()
+            .is_some_and(|e| !e.contains(&result.cosigner_pubkey))
+        {
+            return false;
+        }
         if !self.verifies(&result) {
             return false;
         }
@@ -441,6 +453,16 @@ pub struct Node {
     /// background task and use this set to guard against re-launching
     /// while the prior rotation is still in flight.
     pub(crate) rotating_ledgers: Arc<Mutex<std::collections::HashSet<String>>>,
+
+    /// When a consent request last had us read the relays for a ledger, by ledger.
+    pub(crate) consent_fetches: Mutex<HashMap<String, std::time::Instant>>,
+    /// DEP-06 §Phase 4: who was asked into an acquired ledger's quorum since we started, by
+    /// ledger; each is asked once before we settle for fewer.
+    pub(crate) acquisition_asked:
+        Mutex<HashMap<String, std::collections::HashSet<bitcoin::secp256k1::PublicKey>>>,
+    /// Answers to the `acquisition_sign` requests in flight, by request id.
+    pub(crate) acquisition_answers:
+        Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>,
 
     /// Semaphore to limit concurrent request_cosign calls.
     /// Multiple concurrent mini loops compete for shared channels (response_rx,
@@ -745,6 +767,8 @@ impl Node {
 
 pub mod acquire_binding;
 pub mod acquire_rotation;
+pub(crate) mod acquisition_checks;
+pub(crate) mod acquisition_rules;
 pub mod armers;
 pub mod auto_tasks;
 pub mod confiscation_rebuild;
@@ -755,6 +779,10 @@ pub mod cosign_restage;
 mod cosign_restage_tests;
 #[cfg(test)]
 pub(crate) mod second_dispute_tests;
+#[cfg(test)]
+mod acquisition_tests;
+#[cfg(test)]
+pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;
 pub mod dispute;

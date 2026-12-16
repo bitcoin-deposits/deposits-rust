@@ -268,6 +268,10 @@ pub fn from_env(url: &str) -> std::sync::Arc<dyn ChainBackend> {
     // every lookup made a burst of anchor checks on the main loop take minutes.
     static CACHE: OnceLock<Mutex<HashMap<String, Arc<dyn ChainBackend>>>> = OnceLock::new();
     let kind = std::env::var("CHAIN_BACKEND").unwrap_or_else(|_| "esplora".to_string());
+    #[cfg(test)]
+    if let Some(b) = crate::node::test_net::chain_for(url) {
+        return b;
+    }
     let var = |k: &str| std::env::var(k).unwrap_or_default();
     let key = [
         kind.as_str(),

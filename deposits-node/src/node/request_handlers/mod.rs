@@ -107,6 +107,35 @@ impl Node {
         Ok(account.clone())
     }
 
+    /// Whether a request from the relay may drive this operator's quorum (`quorum_add`,
+    /// `quorum_remove`, `quorum_join`, `quorum_begin`, `quorum_upgrade`): whoever picks the members
+    /// controls the vault. The sender is the event's author, or the sealed sender of a gift-wrapped
+    /// request, and must be our operator key (the CLI signs with the operator seed) or the admin
+    /// registered at bootstrap. Requests we make of ourselves call the handlers directly.
+    pub(crate) fn check_quorum_authorized(
+        &self,
+        request: &crate::nostr::LedgerRequest,
+    ) -> Result<(), String> {
+        let sender = request
+            .gift_wrap_sender
+            .as_deref()
+            .unwrap_or(&request.sender);
+        let ours = hex::encode(self.node_id.x_only_public_key().0.serialize());
+        if sender == ours
+            || self
+                .admin_pubkey
+                .as_ref()
+                .is_some_and(|a| a.to_hex() == sender)
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "{} is for this ledger's operator or its registered admin, not {}",
+            request.action,
+            &sender[..16.min(sender.len())]
+        ))
+    }
+
     /// Check whether an incoming request is authorized to invoke admin-class
     /// actions (e.g. `ledger_open`, `reserves_create`). Admin requests must
     /// be gift-wrapped and the unwrapped sender must match either our own

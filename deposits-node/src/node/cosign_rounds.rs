@@ -80,6 +80,12 @@ impl CosignRounds {
             .map(|r| r.collector.clone())
     }
 
+    /// How many signatures each round under way holds.
+    #[cfg(test)]
+    pub(super) fn collected(&self) -> Vec<usize> {
+        self.rounds.values().map(|r| r.collector.count()).collect()
+    }
+
     /// The round reached its threshold and the update is built: nothing more to keep.
     pub(super) fn finish(&mut self, cosign_data: &[u8]) {
         self.rounds.remove(&Self::key(cosign_data));
@@ -148,6 +154,18 @@ mod tests {
         // The member's valid signature is not shadowed by its bad one.
         c.add(answer(2, &data));
         assert_eq!(c.count(), 1);
+    }
+
+    /// A valid signature by a key outside the quorum would have the whole update refused.
+    #[test]
+    fn a_signature_from_outside_the_quorum_is_not_taken() {
+        let (data, now) = (b"cosign data".to_vec(), Instant::now());
+        let mut rounds = CosignRounds::default();
+        let c = rounds.begin(&data, 1, now);
+        let _ = c.eligible.set(vec![answer(1, &data).cosigner_pubkey]);
+        assert!(!c.add(answer(2, &data)));
+        assert_eq!(c.count(), 0);
+        assert!(c.add(answer(1, &data)));
     }
 
     #[test]

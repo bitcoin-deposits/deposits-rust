@@ -3314,22 +3314,10 @@ impl DepositsHandler {
                 sorted_updates.len()
             );
 
-            // Apply each new update in order
-            {
-                let mut ledger = ledger_arc.write().unwrap();
-                for update in sorted_updates {
-                    // Verify chain continuity
-                    if update.previous_hash != ledger.tail_hash() {
-                        // This can happen if there are branches - skip non-matching updates
-                        tracing::debug!(
-                            "Skipping update {} with wrong previous_hash",
-                            update.sequence_number
-                        );
-                        continue;
-                    }
-                    ledger.append_signed_update(update);
-                }
-            }
+            // Through the state machine, not merely onto the history: a replica whose history
+            // ran ahead of its state (a consent request carrying an update we lacked) had its
+            // actor refuse every later update, and could cosign nothing for that ledger again.
+            self.apply_updates_to_ledger(&ledger_id, sorted_updates)?;
 
             // Persist only this ledger (append-only)
             self.persist_ledger_to_disk(&ledger_id)?;

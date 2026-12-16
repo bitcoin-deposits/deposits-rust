@@ -1156,6 +1156,16 @@ impl Node {
                         None
                     };
                     if let Some((history, pre_state)) = rotating_history {
+                        // DEP-05 §QuorumBegin: the rungs pay `reserves_id`, so it must be the
+                        // vault of the quorum this declares, not any address of the operator's.
+                        if let Err(msg) = crate::node::acquisition_rules::declared_vault_script(
+                            &operation,
+                            &pre_state.operator_key,
+                            self.wallet.network(),
+                        ) {
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
+                        }
                         let history = self.handler.complete_history(&request.ledger_id, history);
                         // DEP-03 §Rotation ordering: the unsigned rungs, rebuilt byte for byte.
                         let rungs: Vec<bitcoin::Transaction> = request
@@ -1285,38 +1295,29 @@ impl Node {
                         new_outpoint_vout,
                         amount: reserves_amount_msats,
                         collateral_amount: collateral_amount_msats,
-                        reserves_id,
                         ..
                     } = &operation
                     {
-                        // DEP-05 §QuorumBegin: the outpoint pays the vault the QuorumBegin
-                        // names, not merely its value: any coin of the operator's would do.
-                        let pays = self
-                            .wallet
-                            .chain_backend()
-                            .get_tx(&bitcoin::Txid::from_byte_array(*new_outpoint_txid))
-                            .ok()
-                            .flatten()
-                            .and_then(|t| {
-                                t.output
-                                    .get(*new_outpoint_vout as usize)
-                                    .map(|o| o.script_pubkey.clone())
-                            });
-                        if let Some(script) = pays {
-                            if !super::super::acquire_rotation::pays_reserves(
-                                &script,
-                                reserves_id,
-                                self.wallet.network(),
-                            ) {
-                                let msg = format!(
-                                    "QuorumBegin outpoint {}:{} does not pay its reserves_id {}",
-                                    hex::encode(new_outpoint_txid),
-                                    new_outpoint_vout,
-                                    reserves_id
-                                );
-                                tracing::warn!("Refusing cosign: {}", msg);
-                                return (false, None, Some(msg));
+                        // DEP-05 §QuorumBegin, DEP-06 §Phase 4: the vault is the declared
+                        // quorum's, funded (after an acquire) by the claim, whole.
+                        let held = {
+                            let ledgers = self.handler.ledgers.lock().unwrap();
+                            ledgers.get(&request.ledger_id).map(|arc| {
+                                let l = arc.read().unwrap();
+                                (l.history.clone(), l.state.clone())
+                            })
+                        };
+                        let judged = match held {
+                            Some((history, state)) => {
+                                let history =
+                                    self.handler.complete_history(&request.ledger_id, history);
+                                self.check_new_vault(&operation, &state, &history)
                             }
+                            None => Err("not yet: no replica of this ledger".into()),
+                        };
+                        if let Err(msg) = judged {
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
                         }
                         let required_confs =
                             deposits_core::quorum_policy::default_quorum_begin_confs(

@@ -1257,27 +1257,13 @@ impl Node {
                         // Remove the dead member from the active set so the
                         // upcoming QuorumBegin's voter_set is just the
                         // refreshed staged list.
-                        let remove_req = crate::nostr::LedgerRequest {
-                            action: "quorum_remove".into(),
-                            ledger_id: snap.ledger_id.clone(),
-                            params: serde_json::json!({
-                                "quorum_member": m.pubkey.to_string(),
-                            }),
-                            event_id: String::new(),
-                            sender: String::new(),
-                            timestamp: 0,
-                            gift_wrap_sender: None,
-                            subkey_account: None,
-                            subkey_attestation: None,
-                            addressee: None,
-                        };
-                        let (rs, _, rerr) = self.process_quorum_remove_request(&remove_req).await;
-                        if !rs {
+                        let removed = self.unstage(&snap.ledger_id, &m.pubkey).await;
+                        if let Err(e) = removed {
                             tracing::warn!(
                                 "auto_quorum_refresh: failed to remove {} \
                                  after staging candidate: {}",
                                 prefix,
-                                rerr.unwrap_or_default()
+                                e
                             );
                         }
                         break;
@@ -1465,26 +1451,9 @@ impl Node {
             )
         })?;
         for pk in staged.iter().filter(|p| !keep.contains(p)) {
-            let req = crate::nostr::LedgerRequest {
-                action: "quorum_remove".into(),
-                ledger_id: snap.ledger_id.clone(),
-                params: serde_json::json!({ "quorum_member": pk.to_string() }),
-                event_id: String::new(),
-                sender: String::new(),
-                timestamp: 0,
-                gift_wrap_sender: None,
-                subkey_account: None,
-                subkey_attestation: None,
-                addressee: None,
-            };
-            let (ok, _, err) = self.process_quorum_remove_request(&req).await;
-            if !ok {
-                return Err(format!(
-                    "unstaging {} failed: {}",
-                    &pk.to_string()[..16],
-                    err.unwrap_or_default()
-                ));
-            }
+            self.unstage(&snap.ledger_id, pk)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         Ok(keep.len())
     }

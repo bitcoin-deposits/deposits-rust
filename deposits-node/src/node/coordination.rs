@@ -259,6 +259,27 @@ impl Node {
             );
             return;
         }
+        // DEP-06 §Phase 4: an answer to an `acquisition_sign` of ours, for the pass waiting on it.
+        if let Some(tx) = self
+            .acquisition_answers
+            .lock()
+            .unwrap()
+            .get(&response.request_id)
+        {
+            if let (true, Some(r)) = (response.success, response.result.as_ref()) {
+                let r = r
+                    .as_str()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| r.clone());
+                let _ = tx.send(r);
+            } else {
+                tracing::info!(
+                    "acquisition_sign refused: {}",
+                    response.error.as_deref().unwrap_or("")
+                );
+            }
+            return;
+        }
         // First, check if this is a response to a pending co-sign request
         // For error responses, don't remove - keep waiting for success from actual quorum member
         let is_cosign_request = self.cosign_collector_for(&response.request_id).is_some();
@@ -644,6 +665,29 @@ impl Node {
             threshold,
             std::time::Instant::now(),
         );
+        // The set the update's cosignatures are judged against (`validate_signed_update`).
+        {
+            use deposits_core::TlvDecode;
+            let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+            if let Some(arc) = arc {
+                let l = arc.read().unwrap();
+                let who = if !l.state.quorum_members.is_empty() {
+                    &l.state.quorum_members
+                } else {
+                    &l.state.next_quorum_members
+                };
+                let judged = !l.state.quorum_members.is_empty()
+                    || matches!(
+                        deposits_core::LedgerOperation::tlv_decode(&update.message),
+                        Ok(deposits_core::LedgerOperation::QuorumBegin { .. })
+                    );
+                if judged {
+                    let _ = collector
+                        .eligible
+                        .set(who.iter().map(|m| m.pubkey).collect());
+                }
+            }
+        }
         if collector.count() >= threshold {
             tracing::info!(
                 "[COSIGN] seq={} {}/{} cosigs already held from an earlier attempt",

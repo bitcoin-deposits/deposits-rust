@@ -746,6 +746,11 @@ impl LedgerWallet {
             .map_err(|e| Error::Wallet(format!("write address_index.txt: {}", e)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn taproot_reserves_file(&self) -> PathBuf {
+        Self::taproot_reserves_path(&self.data_dir)
+    }
+
     fn taproot_reserves_path(dir: &Path) -> PathBuf {
         dir.join("taproot_reserves.json")
     }
@@ -942,9 +947,8 @@ impl LedgerWallet {
         };
         let json = serde_json::to_string_pretty(&serde)
             .map_err(|e| Error::Wallet(format!("serialize taproot_reserves: {}", e)))?;
-        fs::write(Self::taproot_reserves_path(dir), json)
-            .map_err(|e| Error::Wallet(format!("write taproot_reserves.json: {}", e)))?;
-        Ok(())
+        crate::write_durably(&Self::taproot_reserves_path(dir), json.as_bytes())
+            .map_err(|e| Error::Wallet(format!("write taproot_reserves.json: {}", e)))
     }
 }
 

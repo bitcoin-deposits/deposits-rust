@@ -445,6 +445,7 @@ impl Node {
         membership_until: Option<u32>,
         member_response: Option<Vec<u8>>,
         member_signature: Option<[u8; 64]>,
+        (dormancy_blocks, dormancy_notice_blocks): (Option<u32>, Option<u32>),
     ) -> Result<String, Error> {
         // Pre-validate. QuorumAddMember is a *stage* — it appends to (or
         // updates an entry in) `next_quorum_members`, never touches the
@@ -476,8 +477,8 @@ impl Node {
 
         let operation = deposits_core::messages::LedgerOperation::QuorumAddMember {
             min_collateral_bps: None,
-            dormancy_blocks: None,
-            dormancy_notice_blocks: None,
+            dormancy_blocks,
+            dormancy_notice_blocks,
             quorum_member,
             quorum_member_signature: signature,
             member_ledger_id: member_ledger_id.to_string(),

@@ -3,6 +3,10 @@
 
 use super::super::*;
 
+/// Least time between two relay reads of one ledger that consent requests cause (cl-deposits'
+/// `*consent-catchup-min-interval-ms*`).
+const CONSENT_FETCH_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl Node {
     pub(crate) async fn process_quorum_add_request(
         &self,
@@ -126,6 +130,17 @@ impl Node {
                 .unwrap_or_else(|| deposits_core::types::NEW_LEDGER_RULESET.to_string())
         };
 
+        // DEP-20 §8: the depositors' dormancy terms are the members' declarations; a quorum that
+        // declares none resets them to the defaults.
+        let blocks = |k: &str| {
+            request
+                .params
+                .get(k)
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+        };
+        let dormancy = (blocks("dormancy_blocks"), blocks("dormancy_notice_blocks"));
+
         let proposed_terms = crate::node::coordination::ConsentProposedTerms {
             chosen_ruleset: &chosen_ruleset,
             min_fee_bps,
@@ -162,6 +177,7 @@ impl Node {
                 membership_until,
                 consent_result.member_response,
                 consent_result.member_signature,
+                dormancy,
             )
             .await
         {
@@ -363,6 +379,19 @@ impl Node {
                 (false, None, Some(e.to_string()))
             }
         }
+    }
+
+    /// Whether a consent request about `ledger_id` may read the relays now: at most once per
+    /// ledger per [`CONSENT_FETCH_MIN_INTERVAL`], as the cosign catch-up gate does.
+    fn admit_consent_fetch(&self, ledger_id: &str) -> bool {
+        let mut last = self.consent_fetches.lock().unwrap();
+        let now = std::time::Instant::now();
+        last.retain(|_, t| now.duration_since(*t) < CONSENT_FETCH_MIN_INTERVAL);
+        if last.contains_key(ledger_id) {
+            return false;
+        }
+        last.insert(ledger_id.to_string(), now);
+        true
     }
 
     /// Handle a consent_request from an operator wanting us to join their quorum.
@@ -586,6 +615,18 @@ impl Node {
                     .map(|l| l.state.operator_key)
             };
             if holder(self) != Some(operator_pubkey) {
+                // A stranger can ask about any ledger it likes, and each such question would walk
+                // that ledger's whole relay history: once per ledger in a while, whoever asks.
+                if !self.admit_consent_fetch(&operator_ledger_id) {
+                    return (
+                        false,
+                        None,
+                        Some(format!(
+                            "not yet: we read the relays for {}... moments ago; retry",
+                            &operator_ledger_id[..16]
+                        )),
+                    );
+                }
                 if let Err(e) = self.reimport_joined_ledger(&operator_ledger_id).await {
                     tracing::warn!(
                         "consent_request for {}...: following its custody: {}",
