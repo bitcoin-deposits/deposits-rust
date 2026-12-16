@@ -91,6 +91,21 @@ fn the_second_dispute_is_the_custodians() {
     check_dispute(&v["second"], &then(&v, "second"), "second");
 }
 
+/// A custodian that rotated twice and then equivocated (`custodian_cycle.json`): the vault disputed
+/// is the second rotation's, the key in its script the custodian's, and so from every update since.
+#[test]
+fn a_cheating_custodians_dispute_is_of_its_latest_vault() {
+    let v: Value = serde_json::from_str(include_str!("vectors/custodian_cycle.json")).unwrap();
+    let e = &v["dispute"];
+    check_dispute(e, &then(&v, "dispute"), "cycle");
+    assert_eq!(e["quorum_begin"], v["quorum_begins"][1]);
+    let op = Custody::of(&then(&v, "dispute"))
+        .unwrap()
+        .operator_before(e["quorum_begin"].as_u64().unwrap());
+    assert_eq!(hex::encode(op.serialize()), e["operator"].as_str().unwrap());
+    assert_eq!(e["operator"], v["custodians"][0]);
+}
+
 /// The custodian's rotation, recorded and (an operator that restarted knows no more) rebuilt from
 /// the ledger replayed from genesis: the very rungs the QuorumBegin names.
 #[test]

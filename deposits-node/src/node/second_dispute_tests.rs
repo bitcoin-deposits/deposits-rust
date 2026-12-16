@@ -46,6 +46,16 @@ impl Fixture {
         Self::of(v)
     }
 
+    /// A custodian that rotated twice, equivocated and was confiscated.
+    fn cycle() -> Self {
+        Self::of(
+            serde_json::from_str(include_str!(
+                "../../../deposits-core/tests/vectors/custodian_cycle.json"
+            ))
+            .unwrap(),
+        )
+    }
+
     /// The updates and the chain `v` records.
     fn of(v: Value) -> Self {
         let all = v["updates"].as_array().unwrap().iter().map(update).collect();
@@ -85,7 +95,7 @@ impl Fixture {
     }
 
     fn impostor(&self) -> Vec<SignedLedgerUpdate> {
-        self.v["impostor"].as_array().unwrap().iter().map(update).collect()
+        self.v["impostor"].as_array().into_iter().flatten().map(update).collect()
     }
 
     /// The updates below `tip` by its hash links, oldest first.
@@ -212,7 +222,7 @@ impl ChainBackend for VectorChain<'_> {
     }
 }
 
-/// Both confiscations are the ones the rules build, each against the operator whose vault it
+/// The confiscations are the ones the rules build, each against the operator whose vault it
 /// spends: judged as it landed, from all the ledger became since, and with an impostor's acquire in
 /// the list. One that is a sat short is not.
 #[test]
@@ -270,6 +280,51 @@ fn each_confiscation_is_judged_against_the_operator_of_its_vault() {
         let mut want = strings(&e["armers"]);
         want.sort();
         assert_eq!(got, want, "{which}: armers");
+    }
+}
+
+/// A custodian that rotated twice and equivocated: a member, judging the proof its disputants carry
+/// itself, rebuilds the confiscation of the second rotation's vault, and from all that followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cheating_custodians_confiscation_is_rebuilt() {
+    let f = Fixture::cycle();
+    let e = &f.v["dispute"];
+    let lid: [u8; 32] =
+        hex::decode(f.v["ledger_id"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let tx: Transaction =
+        bitcoin::consensus::deserialize(&hex::decode(e["confiscation"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(tx.compute_txid().to_string(), e["landed"]["txid"].as_str().unwrap());
+    assert_eq!(tx.input[0].previous_output, f.vault("dispute"));
+    let landed = e["landed"]["height"].as_u64().unwrap() as u32;
+    let net = super::test_net::TestNet::new(landed).await;
+    let judge = net.node(3).await;
+    let id = f.v["ledger_id"].as_str().unwrap();
+    let mut base = f.chain_to(&f.arms("dispute")[0]);
+    base.retain(|u| u.sequence_number <= e["fork_point"].as_u64().unwrap());
+    let logs = net.config(3).data_dir.join("ledgers");
+    std::fs::create_dir_all(&logs).unwrap();
+    let held = f.reload(&logs, id, &base);
+    let held = std::sync::Arc::new(std::sync::RwLock::new(held));
+    judge.node.handler.ledgers.lock().unwrap().insert(id.into(), held);
+    let mut short = tx.clone();
+    short.output[0].value -= bitcoin::Amount::from_sat(1);
+    for (name, ups, tip) in
+        [("then", f.then("dispute"), landed), ("later", f.all.clone(), u32::MAX - 1)]
+    {
+        let scope = super::confiscation_rebuild::before_custody_left(&ups, &tx).into_owned();
+        let grounds = judge.node.grounds_verdicts(&scope).await;
+        let rebuild = |t: &Transaction| {
+            rebuild_arm_set(&f.at(tip), &lid, &ups, Network::Signet, t, Some(landed), &grounds)
+        };
+        let mut got: Vec<String> = rebuild(&tx)
+            .unwrap_or_else(|why| panic!("{name}: {why}"))
+            .iter()
+            .map(|(k, _)| k.x_only_public_key().0.to_string())
+            .collect();
+        got.sort();
+        assert_eq!(got, strings(&e["armers"]), "{name}");
+        assert!(rebuild(&short).is_err(), "{name}: a sat short");
     }
 }
 
