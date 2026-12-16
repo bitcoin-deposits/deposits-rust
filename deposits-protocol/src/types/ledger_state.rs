@@ -617,6 +617,10 @@ pub struct AcceptState {
     #[serde(default)]
     pub resolved: bool,
     pub outpoint: Option<([u8; 32], u32)>,
+    /// Made after the last DisputeAcquire that names a confiscation, so nothing of it is that
+    /// confiscation's ([`LedgerState::accept_taken_over`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub since_acquire: bool,
 }
 
 /// The confiscation's feerate (both implementations build it at the DEP-03 default).
@@ -1717,6 +1721,7 @@ impl LedgerState {
                     source: *source_ledger_id,
                     resolved: false,
                     outpoint: None,
+                    since_acquire: next.confiscation_txid.is_some(),
                 });
             }
             LedgerOperation::MigrationCredit {
@@ -1735,6 +1740,7 @@ impl LedgerState {
                 if a.resolved {
                     return Err(bad("the accept is already resolved"));
                 }
+                let taken_over = next.accept_taken_over().is_some();
                 let ev =
                     migration_evidence(&next.ledger_id, source_notice_update, source_qb_update)
                         .map_err(|e| bad(&e))?;
@@ -1748,7 +1754,7 @@ impl LedgerState {
                         return Err(bad("the migration exceeds the accepted total"));
                     }
                     // DEP-06: after a custody change only what the confiscation did not pay.
-                    let entries = match next.confiscation_txid {
+                    let entries = match next.confiscation_txid.filter(|_| taken_over) {
                         None => ev.migrated.clone(),
                         Some(txid) => {
                             let bytes = confiscation_tx.as_ref().ok_or_else(|| {
@@ -1783,7 +1789,7 @@ impl LedgerState {
                         let after = d.balance;
                         next.add_balance_delta(before, after);
                     }
-                    if premium > 0 && next.confiscation_txid.is_none() {
+                    if premium > 0 && !taken_over {
                         if let Some(d) = a.premium_deposit.and_then(|id| next.deposits.get_mut(&id))
                         {
                             let before = d.balance;
@@ -1792,11 +1798,10 @@ impl LedgerState {
                             next.add_balance_delta(before, after);
                         }
                     }
-                    let swept = next.confiscation_txid.is_some();
                     let st = next.dormancy_accept.as_mut().unwrap();
                     st.resolved = true;
-                    // a confiscation swept the output: nothing left to splice
-                    st.outpoint = (!swept).then_some((ev.txid, ev.vout));
+                    // the confiscation swept the output: nothing left to splice
+                    st.outpoint = (!taken_over).then_some((ev.txid, ev.vout));
                 } else {
                     // Consumed without migrating to us: resolved, nothing credited.
                     next.dormancy_accept = None;
@@ -2393,6 +2398,13 @@ impl LedgerState {
                 next.confiscation_txid = *confiscation_txid;
                 next.vault_current = false;
                 next.dormancy_notice = None;
+                // DEP-20 §8.3 Splice: an output credited and not spliced yet pays the vault the
+                // confiscation spent, which swept it; confirmed too late for that, it is at a
+                // script no rotation spends any more.
+                if let Some(a) = &mut next.dormancy_accept {
+                    a.outpoint = None;
+                    a.since_acquire = false;
+                }
                 next.migration = None;
                 next.notice_id = None;
                 next.operator_key = *new_custodian;
@@ -3687,6 +3699,14 @@ impl LedgerState {
     }
 
     /// DEP-20 §8.3: "an accepted total counts against the receiver's capacity". A credit of
+    /// The `DormancyAccept` this ledger's operator took over with custody: one made before the
+    /// last `DisputeAcquire` that names a confiscation. DEP-06 §Residue says what it is still
+    /// credited; one the operator made since is any receiver's (DEP-20 §8.3).
+    pub fn accept_taken_over(&self) -> Option<&AcceptState> {
+        self.confiscation_txid?;
+        self.dormancy_accept.as_ref().filter(|a| !a.since_acquire)
+    }
+
     /// `amount` at `height`, whichever way the value came in, must leave an outstanding
     /// `DormancyAccept` its total.
     fn check_reservation(&self, amount: u64, height: u32) -> crate::DepositsResult<()> {
