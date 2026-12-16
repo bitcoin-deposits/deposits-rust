@@ -823,6 +823,38 @@ fn chain_payment(
     }
 }
 
+/// DEP-10 §Depth: the confirmations at which a payment on `network` is credited, and its credit
+/// cosigned.
+pub const fn deposit_depth(network: bitcoin::Network) -> u32 {
+    match network {
+        bitcoin::Network::Bitcoin => 6,
+        bitcoin::Network::Regtest => 1,
+        _ => 3,
+    }
+}
+
+/// [`deposit_depth`] of the network an offer's `funding_address` is written for: what a judge, who
+/// is told no network, has to go by.
+fn address_deposit_depth(address: &str) -> u32 {
+    deposit_depth(match address {
+        a if a.starts_with("bcrt1") => bitcoin::Network::Regtest,
+        a if a.starts_with("bc1") => bitcoin::Network::Bitcoin,
+        _ => bitcoin::Network::Signet,
+    })
+}
+
+/// DEP-06 §The payment: how long past the depth a credit waits for an operator always has: the
+/// blocks a member's tip may be behind or ahead of its own (DEP-02).
+pub const CREDIT_MARGIN_BLOCKS: u32 = 6;
+
+/// DEP-06 §The payment: the blocks after a payment confirmed by which its credit must be on the
+/// ledger: the ledger's own `terms`, never fewer than its `depth` and [`CREDIT_MARGIN_BLOCKS`].
+/// Terms shorter than that would convict an operator for waiting as DEP-10 §Depth has it wait.
+/// Mirrors cl-deposits' `credit-terms`.
+pub fn credit_terms(terms: u32, depth: u32) -> u32 {
+    terms.max(depth + CREDIT_MARGIN_BLOCKS)
+}
+
 /// The scriptPubKey of an offer's `funding_address`: a segwit address, as DEP-10 writes one.
 pub fn offer_address_script(address: &str) -> Result<Vec<u8>, String> {
     let segwit = ["bc1", "tb1", "bcrt1"]
@@ -3599,8 +3631,12 @@ pub fn judge_uncredited_onchain(
     }
 
     // (4) the payment, from our own chain, and the ledger's own terms (governing
-    //     service_response_blocks at proof_sequence) after the block it confirmed in.
-    let terms = governing_service_response_blocks(accused_history, *proof_sequence);
+    //     service_response_blocks at proof_sequence) after the block it confirmed in, or the
+    //     time a credit takes when they are shorter.
+    let terms = credit_terms(
+        governing_service_response_blocks(accused_history, *proof_sequence),
+        address_deposit_depth(funding_address),
+    );
     let (confirmed, paid_script, sats) = chain_payment(
         block_oracle,
         &txid_bytes,

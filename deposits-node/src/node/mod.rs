@@ -852,6 +852,8 @@ mod acquisition_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod deposit_depth_tests;
+#[cfg(test)]
 mod offer_evidence_tests;
 #[cfg(test)]
 mod vault_spend_tests;

@@ -748,7 +748,20 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     println!("Send {} sats to:", amount_sats);
                     println!("  {}", address);
                     println!();
-                    println!("After funding, the deposit will be automatically completed.");
+                    // DEP-10 §Depth; an operator from before it says nothing.
+                    match result
+                        .and_then(|r| r.get("credit_confirmations"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        Some(n) => println!(
+                            "Your deposit is credited, with nothing more to do, once the payment \
+                             has {n} confirmation{}.",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        None => println!(
+                            "After funding, the deposit will be automatically completed."
+                        ),
+                    }
                 }
                 if let Some(ref id) = offer_id {
                     println!("Offer ID: {}", id);
