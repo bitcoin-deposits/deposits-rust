@@ -61,7 +61,8 @@ fn main() {
     // preimage with deposit_id = 0xCC..., so it doesn't satisfy the
     // preimage built with deposit_id = 0xDD....
     let other_deposit_id = [0xDD; 16];
-    let replayed = authorizer.authorize_receive(&descriptor, &other_deposit_id, None, &witness, None);
+    let replayed =
+        authorizer.authorize_receive(&descriptor, &other_deposit_id, None, &witness, None);
     assert!(!replayed, "replay across deposit_ids must be rejected");
     println!("=== cross-deposit replay ===\nverdict: REJECTED ✓ (signature bound to original deposit_id)\n");
 

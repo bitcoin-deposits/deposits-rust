@@ -21,8 +21,8 @@
 
 use bitcoin::PublicKey;
 use deposits_protocol::messages::LedgerOperation;
-use deposits_protocol::types::DescriptorWitness;
 use deposits_protocol::signing_form::BoundLedger;
+use deposits_protocol::types::DescriptorWitness;
 use deposits_protocol::Authorizer;
 
 use super::{
@@ -70,12 +70,7 @@ impl Dep16Authorizer {
 }
 
 impl Authorizer for Dep16Authorizer {
-    fn authorize(
-        &self,
-        descriptor: &str,
-        operation: &LedgerOperation,
-        bound: BoundLedger,
-    ) -> bool {
+    fn authorize(&self, descriptor: &str, operation: &LedgerOperation, bound: BoundLedger) -> bool {
         let verifier = InForm(&self.verifier, bound);
         authorize_inner(&verifier, descriptor, operation).unwrap_or(false)
     }

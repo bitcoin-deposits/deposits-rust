@@ -12,9 +12,9 @@
 //! builders) live in `deposits_protocol::signature_utils`.
 
 use crate::error::DepositsError;
-use deposits_protocol::messages::LedgerOperation;
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{schnorr::Signature, Keypair, Message, PublicKey, Secp256k1, SecretKey};
+use deposits_protocol::messages::LedgerOperation;
 
 /// Create a deposit guarantee signature (Bob's commitment to credit specific deposit)
 /// Bob's private key signs: "DEPOSIT_GUARANTEE:{invoice}:{deposit_pubkey}"

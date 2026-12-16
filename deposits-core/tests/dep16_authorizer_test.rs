@@ -446,7 +446,8 @@ fn sign_op_deposit_key_rotate_authorized_by_dep16() {
         expiry: u32::MAX,
         witness: DescriptorWitness::new(),
     };
-    let op = deposits_core::signing::sign_op(proto, &sk, None).expect("DepositKeyRotate is signable");
+    let op =
+        deposits_core::signing::sign_op(proto, &sk, None).expect("DepositKeyRotate is signable");
     assert_authorizer_accepts(&state, &op, "DepositKeyRotate");
 }
 
