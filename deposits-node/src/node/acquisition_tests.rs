@@ -684,6 +684,8 @@ async fn in_step(w: &World) {
                     .node
                     .cosign_catch_up_from_relay(&w.id, l.state.sequence + 1)
                     .await;
+                // That spans a few updates only: one lost before a burst is the main loop's.
+                let _ = m.node.reimport_joined_ledger(&w.id).await;
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

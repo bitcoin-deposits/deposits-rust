@@ -470,6 +470,7 @@ impl TestNode {
                         LedgerOutbound::RequestCosig { update, reply, .. } => {
                             let _ = reply.send(node.request_cosign_typed(&lid, &update).await);
                         }
+                        LedgerOutbound::Conflict { update } => node.report_conflict(&lid, &update),
                         _ => {}
                     }
                 });

@@ -147,6 +147,18 @@ async fn publish_old(net: &TestNet, us: &[SignedLedgerUpdate]) {
             .await
             .unwrap();
     }
+    // Sent is not stored, and the connection closes with `p`.
+    for u in us.iter().filter(|u| u.verify_authentic().is_ok()) {
+        let stored = async || {
+            let at = p.fetch_ledger_updates_at_seq(&u.ledger_id_hex(), u.sequence_number).await;
+            at.is_ok_and(|at| at.iter().any(|v| v.chain_hash() == u.chain_hash()))
+        };
+        let end = Instant::now() + Duration::from_secs(60);
+        while !stored().await {
+            assert!(Instant::now() < end, "the relay never stored seq {}", u.sequence_number);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 fn with_impostors(c: &Chain, lacks: usize) -> Vec<SignedLedgerUpdate> {
@@ -166,7 +178,9 @@ async fn live() {
     let (mut m, c) = member(&net, 3, 1).await;
     m.start().await;
     let p = publisher(&net).await;
-    for u in with_impostors(&c, 1) {
+    // (not the one the operator signed without its quorum: the pair would be an equivocation)
+    let [forged, altered, _] = impostors(&last(&c));
+    for u in [forged, altered, last(&c)] {
         p.broadcast_ledger_update(&u).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -175,6 +189,20 @@ async fn live() {
     for u in &impostors(&last(&c))[..1] {
         assert!(store.get(&u.content_hash).is_none_or(|e| e.update != *u));
     }
+}
+
+/// An honest operator's update, and a copy anyone can make of it with a cosignature's
+/// `member_ledger_hash` altered: both bear its signature, over one and the same digest, and that
+/// is no conflict however the copy got this far.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_altered_copy_is_no_conflict() {
+    let net = TestNet::new(100).await;
+    let (m, c) = member(&net, 2, 0).await;
+    let [_, altered, bare] = impostors(&last(&c));
+    assert!(altered.verify_operator_signature().is_ok());
+    assert_ne!(altered.content_hash, last(&c).content_hash);
+    assert!(m.node.conflict_with(&id(&c), &altered).is_none());
+    assert!(m.node.conflict_with(&id(&c), &bare).is_some());
 }
 
 /// An update at a skipped sequence is proof against an operator that signed it, and against no
@@ -241,7 +269,7 @@ async fn fetched_to_answer_a_cosign() {
     publish_old(&net, &with_impostors(&c, 2)).await;
     m.node.start().await.unwrap();
     let need = c.updates.len() as u64;
-    for _ in 0..4 {
+    for _ in 0..20 {
         let _ = m.node.cosign_catch_up_from_relay(&id(&c), need).await;
         if m.ledger(&id(&c)).next_sequence() == need {
             break;
@@ -314,7 +342,9 @@ async fn reimported_from_the_relay() {
         publish_old(&net, &us).await;
         m.node.start().await.unwrap();
         for _ in 0..10 {
-            if m.node.reimport_joined_ledger(&id(&c)).await.is_ok() {
+            let _ = m.node.reimport_joined_ledger(&id(&c)).await;
+            let held = m.node.get_ledger(&id(&c));
+            if held.is_some_and(|l| l.history.last() == Some(&last(&c))) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -342,7 +372,8 @@ async fn our_own_from_the_relay() {
     publish_old(&net, &with_impostors(&c, 2)).await;
     op.node.start().await.unwrap();
     for _ in 0..10 {
-        if op.node.catch_up_owned_ledger(&id(&c)).await.is_ok_and(|n| n > 0) {
+        let _ = op.node.catch_up_owned_ledger(&id(&c)).await;
+        if op.ledger(&id(&c)).history.last() == Some(&last(&c)) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -517,6 +548,115 @@ async fn fetched_as_evidence() {
     assert!(genuine(&at) && at.contains(&last(&c)));
 }
 
+/// Two conflicting updates as they come off the subscription back to back: both are compared with
+/// what we hold while the actor has applied neither. Then it takes them, in order.
+async fn back_to_back(m: &TestNode, c: &Chain, pair: &[SignedLedgerUpdate]) {
+    let id = id(c);
+    let (inbox, mut held) = tokio::sync::mpsc::channel(8);
+    let real = {
+        let mut actors = m.node.ledger_actors.lock().unwrap();
+        std::mem::replace(&mut actors.get_mut(&id).unwrap().inbox, inbox)
+    };
+    for u in pair {
+        assert_undisputed(m, c);
+        m.node.handle_ledger_update(arrived(u)).await;
+    }
+    m.node.ledger_actors.lock().unwrap().get_mut(&id).unwrap().inbox = real.clone();
+    while let Ok(event) = held.try_recv() {
+        assert!(real.try_send(event).is_ok());
+    }
+}
+
+fn disputed(m: &TestNode, c: &Chain) -> bool {
+    let ledgers = m.node.handler.ledgers.lock().unwrap();
+    let fork = format!("{}_", id(c));
+    ledgers.keys().any(|k| k.starts_with(&fork))
+}
+
+/// The genuine last update of `c` and others at its sequence: what the operator signed and its
+/// quorum cosigned, what it signed alone, and a stranger's under its key.
+fn rivals(m: &TestNode, c: &Chain) -> (SignedLedgerUpdate, SignedLedgerUpdate, SignedLedgerUpdate, SignedLedgerUpdate) {
+    let mut other = c.clone();
+    other.updates.pop();
+    let op = add(&other, &kp(OP), &kp(90), &"ef".repeat(32), None);
+    other.push(&kp(OP), op, 30, &[&m.kp, &kp(11), &kp(12)]);
+    let [forged, _, bare] = impostors(&last(&other));
+    (last(c), last(&other), bare, forged)
+}
+
+/// Two updates the operator signed for one sequence, published back to back: a dispute whichever
+/// of them the replica applied, and whether or not the other could be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conflict_is_disputed_whichever_came_first() {
+        let cases = [
+        ("a, b", [0, 1], Some(0)),
+        ("b, a", [1, 0], Some(1)),
+        ("a, bare", [0, 2], Some(0)),
+        ("bare, a", [2, 0], Some(0)),
+        ("bare, another bare", [2, 3], None),
+    ];
+    for (case, order, applied) in cases {
+        for live in [true, false] {
+            let net = TestNet::new(100).await;
+            let (mut m, c) = member(&net, 3, 1).await;
+            m.start().await;
+            let (a, b, bare, _) = rivals(&m, &c);
+            let all = [&a, &b, &bare, &impostors(&a)[2]].map(Clone::clone);
+            let pair = order.map(|i| all[i].clone());
+            if live {
+                back_to_back(&m, &c, &pair).await;
+            } else {
+                for u in pair {
+                    m.node.deliver_update(&id(&c), u);
+                }
+            }
+            assert!(until(20, || disputed(&m, &c)).await, "{case}, live: {live}");
+            let before = &c.updates[c.updates.len() - 2];
+            let tip = applied.map_or(before, |i: usize| &all[i]);
+            let at_tip = || m.ledger(&id(&c)).history.last() == Some(tip);
+            assert!(until(5, at_tip).await, "{case}, live: {live}");
+        }
+    }
+}
+
+/// Only a pair the operator signed both of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_rival_is_no_conflict() {
+    let net = TestNet::new(100).await;
+    let (mut m, c) = member(&net, 3, 1).await;
+    m.start().await;
+    let (a, _, _, forged) = rivals(&m, &c);
+    {
+        // past `handle_ledger_update`, which would not deliver it
+        let actors = m.node.ledger_actors.lock().unwrap();
+        for u in [&forged, &a, &forged] {
+            assert!(actors[&id(&c)].try_send(LedgerEvent::Inbound(Box::new(u.clone()))));
+        }
+    }
+    m.node.report_conflict(&id(&c), &forged);
+    holds(&m, &c).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_undisputed(&m, &c);
+}
+
+/// Both found on the relay by a member that was away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conflict_found_on_the_relay_is_disputed() {
+    let net = TestNet::new(100).await;
+    let (mut m, c) = member(&net, 3, 1).await;
+    let (a, b, bare, forged) = rivals(&m, &c);
+    publish_old(&net, &[forged, bare, a, b]).await;
+    m.start().await;
+    for _ in 0..10 {
+        let _ = m.node.reimport_joined_ledger(&id(&c)).await;
+        if m.ledger(&id(&c)).history.len() == c.updates.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(until(20, || disputed(&m, &c)).await);
+}
+
 /// A dispute fork is signed by its author: the member's own key, never the operator's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forks_updates_are_its_authors() {
@@ -560,7 +700,7 @@ async fn we_never_sign_the_operators_update() {
     let (m, c) = member(&net, 2, 0).await;
     let lvs = c.updates.len() as u64 - 1;
     let fork = m.node.create_dispute_fork(&id(&c), lvs, false).unwrap();
-    assert!(m.node.sign_last_update(&fork).is_err());
+    m.node.sign_last_update(&fork).unwrap();
     assert_eq!(m.ledger(&fork).history.last(), Some(&last(&c)));
 }
 

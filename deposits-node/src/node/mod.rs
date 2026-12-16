@@ -695,6 +695,8 @@ pub struct Node {
     /// When we last asked each joined ledger's operator to publish again what we lack
     /// ([`Node::resync_due`]).
     last_resync_requests: Mutex<HashMap<String, std::time::Instant>>,
+    /// Equivocations (ledger, sequence) a dispute is being armed on ([`Node::report_conflict`]).
+    conflicts_in_hand: Mutex<std::collections::HashSet<(String, u64)>>,
     /// Cosign-driven relay catch-up gate, by ledger: in flight, and when the last started
     /// (`request_handlers::cosign::catchup_admit`).
     cosign_catchup_gates: Mutex<HashMap<String, request_handlers::cosign::CatchupGate>>,

@@ -2358,6 +2358,7 @@ impl DepositsHandler {
                         LedgerOperation::tlv_decode(&u.message),
                         Ok(LedgerOperation::QuorumBegin { .. })
                     )
+                    && u.verify_authentic().is_ok()
                 {
                     by_seq.entry(u.sequence_number).or_insert(u);
                 }
@@ -2415,7 +2416,9 @@ impl DepositsHandler {
                             }
                         }
                     }
-                    if by_seq.len() as u64 == n {
+                    // Genuine rows after a forged end are further on.
+                    let ended = |u: &SignedLedgerUpdate| u.verify_authentic().is_ok();
+                    if by_seq.len() as u64 == n && by_seq.values().last().is_some_and(ended) {
                         break;
                     }
                 }

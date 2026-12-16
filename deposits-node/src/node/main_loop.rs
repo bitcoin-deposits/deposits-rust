@@ -1182,6 +1182,17 @@ impl Node {
                             applied,
                             new_updates.last().map(|u| u.sequence_number).unwrap_or(0),
                         );
+                        // Two the operator signed for one of the sequences just filled.
+                        for u in all_fetched
+                            .into_iter()
+                            .filter(|u| u.sequence_number >= local_next_seq)
+                            .filter(|u| self.conflict_with(ledger_id, u).is_some())
+                        {
+                            let conflict = super::ledger_actor::LedgerOutbound::Conflict {
+                                update: Box::new(u),
+                            };
+                            let _ = self.actor_outbox_tx.send((ledger_id.to_string(), conflict));
+                        }
                         return Ok(());
                     }
                     Err(e) => {
@@ -1737,6 +1748,7 @@ impl Node {
                             );
                             node.dispute_wakeup.notify_one();
                         }
+                        LedgerOutbound::Conflict { update } => node.report_conflict(&lid, &update),
                         LedgerOutbound::Broadcast { update, reply } => {
                             // Fire-and-forget when reply is None;
                             // sync (await event id) when set. Always

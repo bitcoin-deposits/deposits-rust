@@ -58,11 +58,6 @@ fn judge(path: &std::path::Path) -> Seen {
     };
     use deposits_core::tlv::TlvDecode;
     seen.rows = l.history.len();
-    if let Ok(dir) = std::env::var("DUMP") {
-        use deposits_core::tlv::TlvEncode;
-        let hex: Vec<String> = l.history.iter().map(|u| hex::encode(u.tlv_encode())).collect();
-        std::fs::write(format!("{dir}/{id}.hex"), hex.join("\n")).unwrap();
-    }
     let mut state = match l.history.first() {
         Some(u) if u.sequence_number == 0 => {
             match deposits_core::messages::LedgerOperation::tlv_decode(&u.message) {
@@ -154,5 +149,58 @@ fn recorded_histories() {
                 println!("      {a}");
             }
         }
+    }
+}
+
+/// `v` with its arrays sorted: some are sets, written in an order of their own each time.
+fn in_order(v: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => {
+            let mut a: Vec<Value> = a.into_iter().map(in_order).collect();
+            a.sort_by_cached_key(|v| v.to_string());
+            Value::Array(a)
+        }
+        Value::Object(o) => o.into_iter().map(|(k, v)| (k, in_order(v))).collect(),
+        v => v,
+    }
+}
+
+/// What each log of `RECORDED` loads to, one line per log, to compare two builds: how many updates,
+/// a digest of their chain hashes, and one of the state they replay to.
+#[test]
+#[ignore = "reads the ledger directories named by RECORDED"]
+fn loaded_histories() {
+    use bitcoin::hashes::{sha256, Hash};
+    for dir in std::env::var("RECORDED").unwrap().split(':') {
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .collect();
+        paths.sort_by_key(|p| std::cmp::Reverse(p.metadata().map_or(0, |m| m.len())));
+        let queue = std::sync::Mutex::new(paths.into_iter());
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| loop {
+                    let Some(p) = queue.lock().unwrap().next() else {
+                        return;
+                    };
+                    let id = p.file_stem().unwrap().to_string_lossy().into_owned();
+                    let Some(l) = DepositsHandler::load_ledger_log(&id, &p, false) else {
+                        println!("LOADED {id} nothing");
+                        continue;
+                    };
+                    let chain: Vec<u8> = l.history.iter().flat_map(|u| u.chain_hash()).collect();
+                    let state = in_order(serde_json::to_value(&l.state).unwrap()).to_string();
+                    println!(
+                        "LOADED {id} {} {} {}",
+                        l.history.len(),
+                        sha256::Hash::hash(&chain),
+                        sha256::Hash::hash(state.as_bytes())
+                    );
+                });
+            }
+        });
     }
 }

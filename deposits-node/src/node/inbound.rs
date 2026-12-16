@@ -348,6 +348,11 @@ impl Node {
                     return;
                 }
 
+                if let Some(why) = self.handler.unvouched(&request.ledger_id, u64::MAX) {
+                    tracing::info!("DROP {}: {}", request.action, why);
+                    return;
+                }
+
                 let result = if request.action == "cosign_offer" {
                     self.process_cosign_offer_request(&request).await
                 } else {
@@ -775,6 +780,81 @@ impl Node {
         delivered == Some(true)
     }
 
+    /// The update we hold, applied or not, that `update` conflicts with, if the two prove the operator signed one
+    /// sequence twice (both bear its BIP-340 signature) on a ledger we may dispute. We never
+    /// accuse ourselves: operator-side guards (catch-up and the cosign gate) handle
+    /// self-correction. Nor do we accuse on a row we keep without vouching for it.
+    pub(crate) fn conflict_with(
+        &self,
+        ledger_id: &str,
+        update: &deposits_core::SignedLedgerUpdate,
+    ) -> Option<deposits_core::SignedLedgerUpdate> {
+        if update.operator_id == self.node_id {
+            return None;
+        }
+        let ledger = self
+            .handler
+            .ledgers
+            .lock()
+            .unwrap()
+            .get(ledger_id)
+            .cloned()?;
+        let committed = {
+            let l = ledger.read().unwrap();
+            if update.operator_id != l.state.parent_pubkey {
+                return None;
+            }
+            let binds = |u: &deposits_core::SignedLedgerUpdate| {
+                inbound_binds_to_ledger(u, &l.state.ledger_id, &l.history)
+            };
+            if !binds(update) {
+                return None;
+            }
+            let held = deposits_core::ledger::updates_at_seq(&l.history, update.sequence_number);
+            let held = held.iter().rev().find(|u| inbound_equivocates(u, update));
+            held.cloned().or_else(|| {
+                // not applied yet, or refused
+                let rivals = self.handler.event_store.lock().unwrap().rivals(update);
+                let mut rivals = rivals.into_iter();
+                rivals.find(|u| binds(u) && inbound_equivocates(u, update))
+            })
+        }?;
+        self.handler
+            .unvouched(ledger_id, update.sequence_number)
+            .is_none()
+            .then_some(committed)
+    }
+
+    /// Dispute `ledger_id` if `update` conflicts with one we hold. The emit (arming, which waits
+    /// on the chain) is spawned so it never blocks ingest; one pair met twice, here and by the
+    /// actor, starts one.
+    pub(crate) fn report_conflict(
+        self: &std::sync::Arc<Self>,
+        ledger_id: &str,
+        update: &deposits_core::SignedLedgerUpdate,
+    ) {
+        let Some(committed) = self.conflict_with(ledger_id, update) else {
+            return;
+        };
+        let key = (ledger_id.to_string(), update.sequence_number);
+        if !self.conflicts_in_hand.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        tracing::warn!(
+            "EQUIVOCATION detected on {}... seq {}: operator double-signed ({} vs {}) — emitting fraud proof",
+            &ledger_id[..16.min(ledger_id.len())],
+            update.sequence_number,
+            &hex::encode(committed.content_hash)[..8],
+            &hex::encode(update.content_hash)[..8],
+        );
+        let node = std::sync::Arc::clone(self);
+        let incoming = update.clone();
+        tokio::spawn(async move {
+            node.emit_equivocation_proof(committed, incoming).await;
+            node.conflicts_in_hand.lock().unwrap().remove(&key);
+        });
+    }
+
     /// Handle an incoming ledger update - validate and auto-dispute if invalid
     #[tracing::instrument(
         name = "handle_ledger_update",
@@ -875,48 +955,10 @@ impl Node {
         }
 
         // ── Equivocation detection ──────────────────────────────────────
-        // If the operator signed a DIFFERENT update at a sequence we already
-        // hold, that's provable double-signing (both bear the operator's
-        // BIP-340 signature). Cheap synchronous check here; the emit (build
-        // proof + DEP-12 embed + kind:9101 broadcast, which cosigns on our
-        // own ledger) is spawned so it never blocks ingest. We never accuse
-        // ourselves — operator-side guards (catch-up + the cosign gate)
-        // handle self-correction; this path is for cosigners reporting a
-        // faulty operator.
-        if inbound.update.operator_id != self.node_id {
-            let conflict = {
-                let l = ledger_arc.read().unwrap();
-                if inbound.update.operator_id == l.state.parent_pubkey {
-                    deposits_core::ledger::updates_at_seq(
-                        &l.history,
-                        inbound.update.sequence_number,
-                    )
-                    .iter()
-                    .rev()
-                    .find(|u| inbound_equivocates(u, &inbound.update))
-                    .cloned()
-                    .filter(|_| {
-                        inbound_binds_to_ledger(&inbound.update, &l.state.ledger_id, &l.history)
-                    })
-                } else {
-                    None
-                }
-            };
-            if let Some(committed) = conflict {
-                tracing::warn!(
-                    "EQUIVOCATION detected on {}... seq {}: operator double-signed ({} vs {}) — emitting fraud proof",
-                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
-                    inbound.update.sequence_number,
-                    &hex::encode(committed.content_hash)[..8],
-                    &hex::encode(inbound.update.content_hash)[..8],
-                );
-                let node = std::sync::Arc::clone(self);
-                let incoming = inbound.update.clone();
-                tokio::spawn(async move {
-                    node.emit_equivocation_proof(committed, incoming).await;
-                });
-            }
-        }
+        // Against what we hold now, including what the actor has not applied yet. What comes in
+        // another way, or binds to the ledger only once a gap closes, the actor reports when it
+        // meets it (`LedgerOutbound::Conflict`).
+        self.report_conflict(&inbound.ledger_id, &inbound.update);
 
         // ── Non-conforming-cosignature detection ────────────────────────
         // A quorum-cosigned update from the operator that FAILS our conformance
@@ -2935,8 +2977,10 @@ pub(crate) fn inbound_equivocates(
 }
 
 /// Two updates double-sign the same slot: same ledger + sequence + operator,
-/// but different `content_hash`. That's provable equivocation (each bears the
+/// but different things signed. That's provable equivocation (each bears the
 /// operator's signature, which this does NOT check: [`inbound_equivocates`] does).
+/// Compared by what the operator signs, not by `content_hash`, which also covers each
+/// cosignature's `member_ledger_hash`: anyone can alter that in a copy of an honest update.
 pub(crate) fn updates_equivocate(
     a: &deposits_core::types::SignedLedgerUpdate,
     b: &deposits_core::types::SignedLedgerUpdate,
@@ -2944,7 +2988,7 @@ pub(crate) fn updates_equivocate(
     a.ledger_id == b.ledger_id
         && a.sequence_number == b.sequence_number
         && a.operator_id == b.operator_id
-        && a.content_hash != b.content_hash
+        && a.operator_digest() != b.operator_digest()
 }
 
 #[cfg(test)]
@@ -3348,7 +3392,7 @@ mod equivocation_detection_tests {
 
     fn upd(ledger: [u8; 32], seq: u64, op: PublicKey, content: [u8; 32]) -> SignedLedgerUpdate {
         SignedLedgerUpdate {
-            message: Vec::new(),
+            message: content.to_vec(),
             message_type: 0,
             operator_id: op,
             ledger_id: ledger,

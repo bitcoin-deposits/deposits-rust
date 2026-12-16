@@ -57,6 +57,8 @@ pub struct EventStore {
     events: HashMap<[u8; 32], StoredEvent>,
     /// Secondary index: (ledger_id, operator_id_bytes, seq) → content_hash.
     by_seq: HashMap<SeqKey, [u8; 32]>,
+    /// Every update held at that key, `by_seq`'s among them.
+    all_at_seq: HashMap<SeqKey, Vec<[u8; 32]>>,
     /// `chain_hash` → content_hash: what a child's `previous_hash` names (DEP-02 §Hash Chain).
     by_chain: HashMap<[u8; 32], [u8; 32]>,
     /// Reverse index: previous_hash → list of child content_hashes.
@@ -79,6 +81,7 @@ impl EventStore {
         Self {
             events: HashMap::new(),
             by_seq: HashMap::new(),
+            all_at_seq: HashMap::new(),
             by_chain: HashMap::new(),
             by_parent: HashMap::new(),
             validated_tips: HashMap::new(),
@@ -95,6 +98,7 @@ impl EventStore {
         Self {
             events: HashMap::new(),
             by_seq: HashMap::new(),
+            all_at_seq: HashMap::new(),
             by_chain: HashMap::new(),
             by_parent: HashMap::new(),
             validated_tips: HashMap::new(),
@@ -162,6 +166,7 @@ impl EventStore {
         if validity == Validity::Valid || !self.by_seq.get(&seq_key).is_some_and(linked) {
             self.by_seq.insert(seq_key, hash);
         }
+        self.all_at_seq.entry(seq_key).or_default().push(hash);
         self.by_chain.insert(chain, hash);
         self.by_parent.entry(parent_hash).or_default().push(hash);
         self.insertion_order.push_back(hash);
@@ -202,6 +207,17 @@ impl EventStore {
             }
             _ => false,
         }
+    }
+
+    /// The other updates held at `update`'s sequence under its operator's key.
+    pub fn rivals(&self, update: &SignedLedgerUpdate) -> Vec<SignedLedgerUpdate> {
+        self.all_at_seq
+            .get(&Self::seq_key(update))
+            .into_iter()
+            .flatten()
+            .filter(|h| **h != update.content_hash)
+            .filter_map(|h| self.events.get(h).map(|e| e.update.clone()))
+            .collect()
     }
 
     /// Secondary lookup by (ledger_id, operator_id, seq).
@@ -346,6 +362,12 @@ impl EventStore {
             let seq_key = Self::seq_key(&stored.update);
             if self.by_seq.get(&seq_key) == Some(&hash) {
                 self.by_seq.remove(&seq_key);
+            }
+            if let Some(all) = self.all_at_seq.get_mut(&seq_key) {
+                all.retain(|h| h != &hash);
+                if all.is_empty() {
+                    self.all_at_seq.remove(&seq_key);
+                }
             }
             self.by_chain.remove(&stored.update.chain_hash());
 
