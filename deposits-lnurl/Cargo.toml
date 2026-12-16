@@ -26,6 +26,10 @@ tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compressi
 # touch NostrTransport's operator-side methods) so deposits-signer-api
 # stays out of the lnurl gateway's build.
 deposits-nostr = { path = "../deposits-nostr", default-features = false }
+# The verified read of a ledger's chain (who operates it, what is on it): the gateway serves
+# an invoice only from that operator, and a zap receipt only for a credit on that chain.
+deposits-core = { path = "../deposits-core" }
+deposits-wallet = { path = "../deposits-wallet" }
 
 # Nostr transport. nip04 is required for the NIP-59-shaped gift-wrap envelope
 # the operator daemon uses (see deposits-nostr send_admin_request).

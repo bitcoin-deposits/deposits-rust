@@ -2571,6 +2571,7 @@ impl NostrTransport {
         let _ = rumor_id;
 
         // Subscribe BEFORE publishing so a fast response isn't missed.
+        self.await_from(&wrap_id, recipient_hex);
         self.subscribe_to_response(&wrap_id).await?;
 
         self.send_event_with_timeout(wrap)
