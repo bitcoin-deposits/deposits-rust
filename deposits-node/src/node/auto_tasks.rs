@@ -1002,6 +1002,19 @@ impl Node {
             if current_block.saturating_add(threshold_blocks) < snap.quorum_expiry && !inherited() {
                 continue;
             }
+            // Nobody to rotate to: no seated and no staged member (signet ref6's red-team
+            // ledgers asked every minute, each answered "No quorum members to rotate to").
+            if snap.active_members.is_empty() && snap.pending_members.is_empty() {
+                tracing::debug!(
+                    "auto_quorum_refresh: ledger {}... has no quorum members; nothing to rotate to",
+                    &snap.ledger_id[..16]
+                );
+                continue;
+            }
+            // A rotation that keeps failing for the same reason is retried on a backoff.
+            if self.rotation_backing_off(&snap.ledger_id) {
+                continue;
+            }
             // Idempotency: don't double-launch per-ledger work. Same set
             // used by the rotation-in-flight guard further down.
             {
@@ -1058,6 +1071,24 @@ impl Node {
             Ok(h) => h,
             Err(_) => return,
         };
+        // DEP-03 §Rotation ordering: the latest QuorumBegin recorded a rotation none of whose
+        // rungs was ever broadcast. Its vault is the one to spend, by completing THAT rotation
+        // (the rotation pass signs and broadcasts its rungs); a new one would be built over a
+        // ladder that does not exist, and refreshing consents for it only commits a consent
+        // update per member per cycle on a ledger that cannot rotate (signet D, past its expiry
+        // since 17628: op=43 every ~20 h). After it executes, the ordinary path (post-expiry
+        // self-rescue included) applies.
+        if let crate::node::rung_recovery::RecordedRotation::Unexecuted(qb) =
+            self.recorded_rotation(&snap.ledger_id)
+        {
+            tracing::info!(
+                "auto_quorum_refresh: ledger {}... the rotation its QuorumBegin at seq {} recorded \
+                 was never executed; completing it before any new rotation",
+                &snap.ledger_id[..16],
+                qb.sequence_number
+            );
+            return;
+        }
         {
             // Past expiry: behaviour depends on the ledger's ruleset.
             //
@@ -1359,14 +1390,19 @@ impl Node {
             };
             let (success, _, error) = self.process_quorum_begin_request(&begin_req).await;
             if success {
+                self.note_rotation_attempt(&snap.ledger_id, true);
                 tracing::info!(
                     "auto_quorum_refresh: ledger {}... rotated",
                     &snap.ledger_id[..16]
                 );
             } else {
+                let n = self.note_rotation_attempt(&snap.ledger_id, false);
                 tracing::warn!(
-                    "auto_quorum_refresh: ledger {}... rotate failed: {}",
+                    "auto_quorum_refresh: ledger {}... rotate failed ({} in a row, backing off {}s): {}",
                     &snap.ledger_id[..16],
+                    n,
+                    crate::node::rung_recovery::rotation_backoff_delay(n.saturating_sub(1))
+                        .as_secs(),
                     error.unwrap_or_default()
                 );
             }

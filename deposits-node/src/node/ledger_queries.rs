@@ -1147,14 +1147,14 @@ impl Node {
                     None => latest_qb_rungs(&self.handler.complete_history(ledger_id, history)),
                 }
                 .unwrap_or_default()
-                    .into_iter()
-                    .map(|t| {
-                        bitcoin::OutPoint::new(
-                            bitcoin::Txid::from_byte_array(t),
-                            existing.outpoint.vout,
-                        )
-                    })
-                    .collect()
+                .into_iter()
+                .map(|t| {
+                    bitcoin::OutPoint::new(
+                        bitcoin::Txid::from_byte_array(t),
+                        existing.outpoint.vout,
+                    )
+                })
+                .collect()
             };
             // The ledger names the vault, not the wallet's record of it: a rotation planned but
             // never recorded (its QuorumBegin refused) once left the record on that plan's
@@ -1178,10 +1178,9 @@ impl Node {
                         (o, sats)
                     }
                     None => {
-                        return Err(Error::Protocol(format!(
-                            "no rung of the governing QuorumBegin's ladder is unspent on chain \
-                             (rung 0 {}); not rotating a vault the ledger does not name",
-                            rungs[0]
+                        return Err(Error::Protocol(self.explain_no_unspent_rung(
+                            ledger_id,
+                            &rungs.iter().map(|o| o.txid).collect::<Vec<_>>(),
                         )))
                     }
                 }
@@ -1376,117 +1375,122 @@ impl Node {
                 .bip340_sign(&SignContext::no_ledger(SigPurpose::OnchainSighash), h)
                 .map_err(|e| Error::Protocol(format!("operator rung sign: {}", e)))
         };
-        // signer -> (per-rung signatures, per-rung splice signatures)
-        let mut sigs: std::collections::HashMap<PublicKey, (Vec<[u8; 64]>, Vec<[u8; 64]>)> =
-            std::collections::HashMap::new();
-        sigs.insert(
-            operator_key,
-            (
-                h0.iter().map(sign).collect::<Result<_, _>>()?,
-                h1.iter().map(sign).collect::<Result<_, _>>()?,
-            ),
-        );
-        if !plan.operator_alone {
-            let params = serde_json::json!({
-                "quorum_begin": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, qb.tlv_encode()),
-                "unsigned_rungs": plan.rungs.iter().map(bitcoin::consensus::encode::serialize_hex).collect::<Vec<_>>(),
-                "tier_index": plan.tier_index,
-                "splice_in_outpoint": plan.splice.as_ref().map(|(t, v, _)| format!("{}:{}", hex::encode(t), v)),
+        // DEP-03 §Rotation ordering: the signatures are gathered ACROSS rounds, keyed by the
+        // recording QuorumBegin, and an answer to any request we sent for it counts however late
+        // it arrives (rung_signatures.rs: members answered 60-90 s after a 45 s round, for days).
+        let key = crate::node::rung_signatures::RungSigKey {
+            ledger_id: ledger_id.to_string(),
+            qb_seq: qb.sequence_number,
+            rungs: plan
+                .rungs
+                .iter()
+                .map(|r| r.compute_txid().to_byte_array())
+                .collect(),
+        };
+        let need = if plan.operator_alone {
+            1
+        } else {
+            plan.cosigner_threshold + 1
+        };
+        let mut eligible = plan.active_set.clone();
+        eligible.retain(|pk| *pk != operator_key);
+        let held = |node: &Self| -> usize {
+            node.handler
+                .rung_signatures
+                .lock()
+                .unwrap()
+                .get(ledger_id)
+                .map_or(0, |a| a.sigs.len())
+        };
+        {
+            let ours = (
+                h0.iter().map(sign).collect::<Result<Vec<_>, _>>()?,
+                h1.iter().map(sign).collect::<Result<Vec<_>, _>>()?,
+            );
+            let mut all = self.handler.rung_signatures.lock().unwrap();
+            let acc = all.entry(ledger_id.to_string()).or_insert_with(|| {
+                crate::node::rung_signatures::RungSigAccumulator::new(key.clone())
             });
-            let request_id = self
-                .nostr
-                .send_ledger_request(ledger_id, "rotation_sign", params)
-                .await
-                .map_err(|e| Error::Protocol(format!("publish rotation_sign: {:?}", e)))?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-            let secp = bitcoin::secp256k1::Secp256k1::verification_only();
-            let verify_all = |pk: &PublicKey, hs: &[[u8; 32]], ss: &[[u8; 64]]| {
-                hs.len() == ss.len()
-                    && hs.iter().zip(ss).all(|(h, sg)| {
-                        bitcoin::secp256k1::schnorr::Signature::from_slice(sg)
-                            .map(|sig| {
-                                secp.verify_schnorr(
-                                    &sig,
-                                    &bitcoin::secp256k1::Message::from_digest(*h),
-                                    &pk.x_only_public_key().0,
-                                )
-                                .is_ok()
-                            })
-                            .unwrap_or(false)
-                    })
-            };
-            while std::time::Instant::now() < deadline && sigs.len() <= plan.cosigner_threshold {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                let filter = Filter::new()
-                    .kind(Kind::Custom(crate::nostr::KIND_LEDGER_RESPONSE))
-                    .since(nostr_sdk::Timestamp::now() - 120);
-                let events = self
+            if acc.key != key {
+                *acc = crate::node::rung_signatures::RungSigAccumulator::new(key.clone());
+            }
+            acc.retain_valid(&h0, &h1, splice_vault);
+            acc.sigs.entry(operator_key).or_insert(ours);
+            acc.drain_inbox(&h0, &h1, splice_vault, &eligible);
+        }
+        if held(self) < need {
+            self.harvest_rung_signatures(ledger_id, &h0, &h1, splice_vault, &eligible)
+                .await;
+        }
+        if held(self) < need {
+            let now = nostr_sdk::Timestamp::now().as_u64();
+            let due = self
+                .handler
+                .rung_signatures
+                .lock()
+                .unwrap()
+                .get(ledger_id)
+                .is_none_or(|a| a.request_due(now));
+            if due {
+                let params = serde_json::json!({
+                    "quorum_begin": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, qb.tlv_encode()),
+                    "unsigned_rungs": plan.rungs.iter().map(bitcoin::consensus::encode::serialize_hex).collect::<Vec<_>>(),
+                    "tier_index": plan.tier_index,
+                    "splice_in_outpoint": plan.splice.as_ref().map(|(t, v, _)| format!("{}:{}", hex::encode(t), v)),
+                });
+                let request_id = self
                     .nostr
-                    .client()
-                    .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+                    .send_ledger_request(ledger_id, "rotation_sign", params)
                     .await
-                    .map_err(|e| {
-                        Error::Protocol(format!("fetch rotation_sign responses: {}", e))
-                    })?;
-                for event in events.iter() {
-                    let ours = event.tags.iter().any(|t| {
-                        t.kind() == nostr_sdk::TagKind::SingleLetter(crate::nostr::TAG_EVENT_REF)
-                            && t.content() == Some(request_id.as_str())
-                    });
-                    if !ours {
-                        continue;
-                    }
-                    let Ok(resp) =
-                        serde_json::from_str::<crate::nostr::LedgerResponse>(&event.content)
-                    else {
-                        continue;
-                    };
-                    if !resp.success {
-                        tracing::info!(
-                            "auto_rotation: member refused the rungs: {}",
-                            resp.error.clone().unwrap_or_default()
-                        );
-                        continue;
-                    }
-                    let Some(result) = resp.result.as_ref() else {
-                        continue;
-                    };
-                    let Some(pk) = result
-                        .get("signer")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<PublicKey>().ok())
-                    else {
-                        continue;
-                    };
-                    if !plan.active_set.contains(&pk) || sigs.contains_key(&pk) {
-                        continue;
-                    }
-                    let list = |k: &str| -> Vec<[u8; 64]> {
-                        result
-                            .get(k)
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|x| x.as_str())
-                                    .filter_map(|h| hex::decode(h).ok())
-                                    .filter_map(|b| b.try_into().ok())
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    let (ss, ss1) = (list("signatures"), list("splice_signatures"));
-                    if verify_all(&pk, &h0, &ss) && (!splice_vault || verify_all(&pk, &h1, &ss1)) {
-                        sigs.insert(pk, (ss, ss1));
-                    }
+                    .map_err(|e| Error::Protocol(format!("publish rotation_sign: {:?}", e)))?;
+                if let Some(acc) = self
+                    .handler
+                    .rung_signatures
+                    .lock()
+                    .unwrap()
+                    .get_mut(ledger_id)
+                {
+                    acc.note_request(request_id, now);
                 }
             }
-            if sigs.len() <= plan.cosigner_threshold {
-                return Err(Error::Protocol(format!(
-                    "rotation: only {}/{} member signatures on its rungs",
-                    sigs.len() - 1,
-                    plan.cosigner_threshold
-                )));
+            // Wait for answers (to this request or any earlier one), returning as soon as the
+            // threshold is met: the subscription delivers them into the inbox; the relay is asked
+            // too, for any the subscription missed.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+            let mut polls = 0u32;
+            while std::time::Instant::now() < deadline && held(self) < need {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                polls += 1;
+                if let Some(acc) = self
+                    .handler
+                    .rung_signatures
+                    .lock()
+                    .unwrap()
+                    .get_mut(ledger_id)
+                {
+                    acc.drain_inbox(&h0, &h1, splice_vault, &eligible);
+                }
+                if polls % 3 == 0 && held(self) < need {
+                    self.harvest_rung_signatures(ledger_id, &h0, &h1, splice_vault, &eligible)
+                        .await;
+                }
             }
+        }
+        let (sigs, requests) = {
+            let all = self.handler.rung_signatures.lock().unwrap();
+            let acc = all
+                .get(ledger_id)
+                .ok_or_else(|| Error::Protocol("rung signatures dropped".to_string()))?;
+            (acc.sigs.clone(), acc.requests.len())
+        };
+        if sigs.len() < need {
+            return Err(Error::Protocol(format!(
+                "rotation: only {}/{} member signatures on its rungs (gathered over {} request(s); \
+                 later answers still count)",
+                sigs.len().saturating_sub(1),
+                plan.cosigner_threshold,
+                requests
+            )));
         }
         // Assemble every rung: [sig_N .. sig_0, leaf, control] (empty where absent).
         let sorted = plan.cur_voter_set.sorted_x_only_pubkeys();
@@ -1565,7 +1569,79 @@ impl Node {
             .lock()
             .unwrap()
             .remove(ledger_id);
+        self.handler
+            .rung_signatures
+            .lock()
+            .unwrap()
+            .remove(ledger_id);
         Ok(signed)
+    }
+
+    /// Ask the relay for answers to the `rotation_sign` requests we sent for `ledger_id`'s
+    /// recorded rotation since the last time we asked, and keep every signature that verifies.
+    async fn harvest_rung_signatures(
+        &self,
+        ledger_id: &str,
+        h0: &[[u8; 32]],
+        h1: &[[u8; 32]],
+        splice_vault: bool,
+        eligible: &[PublicKey],
+    ) {
+        use nostr_sdk::{Filter, Kind};
+        let Some(since) = self
+            .handler
+            .rung_signatures
+            .lock()
+            .unwrap()
+            .get(ledger_id)
+            .and_then(|a| a.harvest_since())
+        else {
+            return;
+        };
+        let started = nostr_sdk::Timestamp::now().as_u64();
+        let filter = Filter::new()
+            .kind(Kind::Custom(crate::nostr::KIND_LEDGER_RESPONSE))
+            .since(nostr_sdk::Timestamp::from(since));
+        let events = match self
+            .nostr
+            .client()
+            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+            .await
+        {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::debug!("fetch rotation_sign responses: {}", e);
+                return;
+            }
+        };
+        let mut all = self.handler.rung_signatures.lock().unwrap();
+        let Some(acc) = all.get_mut(ledger_id) else {
+            return;
+        };
+        acc.last_harvest = started;
+        for event in events.iter() {
+            let ours = event.tags.iter().any(|t| {
+                t.kind() == nostr_sdk::TagKind::SingleLetter(crate::nostr::TAG_EVENT_REF)
+                    && t.content().is_some_and(|c| acc.owns_request(c))
+            });
+            if !ours {
+                continue;
+            }
+            let Ok(resp) = serde_json::from_str::<crate::nostr::LedgerResponse>(&event.content)
+            else {
+                continue;
+            };
+            if !resp.success {
+                tracing::debug!(
+                    "auto_rotation: member refused the rungs: {}",
+                    resp.error.clone().unwrap_or_default()
+                );
+                continue;
+            }
+            if let Some(result) = resp.result.as_ref() {
+                acc.offer(result, h0, h1, splice_vault, eligible);
+            }
+        }
     }
 
     // ========================================================================
@@ -1970,6 +2046,49 @@ impl Node {
     pub(crate) async fn rebroadcast_inflight_rotations(&self) {
         use bitcoin::hashes::Hash;
         use deposits_core::TlvDecode;
+        // Ours, recorded and never executed: complete it, whether or not its plan survived (a
+        // restart loses it) and whether or not its QuorumBegin is still in the in-memory history
+        // (signet L and D: the retries stopped when it aged out). The ladder is rebuilt from the
+        // ledger on disk when needed (rung_recovery.rs).
+        let owned: Vec<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(k, arc)| k.len() == 64 && arc.read().unwrap().operator_key() == self.node_id)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for ledger_id in &owned {
+            if self.rotation_backing_off(ledger_id) {
+                continue;
+            }
+            match self.complete_recorded_rotation(ledger_id).await {
+                Ok(Some(txid)) => {
+                    self.note_rotation_attempt(ledger_id, true);
+                    tracing::info!(
+                        "rotation of {}... completed: rung 0 {} signed and broadcast",
+                        &ledger_id[..16],
+                        txid
+                    );
+                }
+                Ok(None) => {}
+                Err(crate::node::rung_recovery::RebuildError::Signing(e)) => tracing::info!(
+                    "rotation of {}... still awaits its rung signatures: {}",
+                    &ledger_id[..16],
+                    e
+                ),
+                Err(e) => {
+                    let n = self.note_rotation_attempt(ledger_id, false);
+                    tracing::warn!(
+                        "rotation of {}... recorded but never executed, and it cannot be completed \
+                         ({} attempt(s), backing off): {}",
+                        &ledger_id[..16],
+                        n,
+                        e
+                    );
+                }
+            }
+        }
         // (ledger, its latest QuorumBegin update, rungs)
         let wanted: Vec<(
             String,
@@ -2002,22 +2121,15 @@ impl Node {
         for (ledger_id, qb, rungs) in wanted {
             let Some(first) = rungs.first() else { continue };
             let rung0 = bitcoin::Txid::from_byte_array(*first);
-            // ours, recorded but unsigned: sign it now
-            let ours = self
+            // ours, recorded and not yet signed: the completion pass above signs it
+            if self
                 .handler
                 .pending_rotation_plans
                 .lock()
                 .unwrap()
                 .get(&ledger_id)
-                .is_some_and(|p| p.rungs.first().map(|r| r.compute_txid()) == Some(rung0));
-            if ours {
-                if let Err(e) = self.sign_rotation_rungs(&ledger_id, &qb).await {
-                    tracing::info!(
-                        "rotation of {}... still awaits its rung signatures: {}",
-                        &ledger_id[..16],
-                        e
-                    );
-                }
+                .is_some_and(|p| p.rungs.first().map(|r| r.compute_txid()) == Some(rung0))
+            {
                 continue;
             }
             if self

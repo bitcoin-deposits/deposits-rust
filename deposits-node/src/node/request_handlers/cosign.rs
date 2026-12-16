@@ -1232,8 +1232,26 @@ impl Node {
                                 .get_tip_height()
                                 .unwrap_or(0)
                                 .saturating_sub(1008);
+                            let spend = backend.confirmed_spend(&o, &spk, from);
+                            // A vault in no block was never created: the rotation recorded to
+                            // create it never executed. Refused as before, but not as a
+                            // confiscation (P1 decides which vault such a ledger names).
+                            if matches!(spend, Ok(crate::chain_backend::ConfirmedSpend::Unknown)) {
+                                let msg = format!(
+                                    "the vault {} the ledger names is not on chain (the rotation \
+                                     recorded to create it never executed): no rotation of it can \
+                                     be spent",
+                                    o
+                                );
+                                tracing::warn!(
+                                    "Refusing cosign: {} (ledger {})",
+                                    msg,
+                                    &request.ledger_id[..16]
+                                );
+                                return (false, None, Some(msg));
+                            }
                             if matches!(
-                                backend.confirmed_spend(&o, &spk, from),
+                                spend,
                                 Ok(crate::chain_backend::ConfirmedSpend::SpentAt(_))
                                     | Ok(crate::chain_backend::ConfirmedSpend::SpentBefore(_))
                             ) {

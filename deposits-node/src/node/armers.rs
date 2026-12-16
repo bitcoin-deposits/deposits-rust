@@ -1266,6 +1266,7 @@ pub fn vault_spent_on_chain(chain: &dyn ChainBackend, vault: &OutPoint) -> Optio
         .ok()?
     {
         crate::chain_backend::ConfirmedSpend::Unspent => Some(false),
+        crate::chain_backend::ConfirmedSpend::Unknown => None,
         _ => Some(true),
     }
 }
