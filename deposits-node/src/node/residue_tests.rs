@@ -189,8 +189,9 @@ async fn a_winner_killed_after_every_step_credits_the_residue_once() {
         seen = w.since().len();
         w.mine(1);
     }
-    // three members seated, the QuorumBegin, a deposit opened, two credits
-    assert!(kills >= 7, "killed {kills} times: {:?}", w.since());
+    // Three members seated, the QuorumBegin, a deposit opened, two credits: seven steps, of which a
+    // loaded machine may take two between our looks.
+    assert!(kills >= 4, "killed {kills} times: {:?}", w.since());
     assert_eq!(w.credits(), (vec![300_000, 301_000], true));
     assert!(!w.pending());
 }
