@@ -171,6 +171,22 @@ async fn an_honest_operator_is_not_framed() {
     }
 }
 
+/// OPEN FAULT, expected to fail until offers carry the operator's signature (cl-deposits
+/// docs/RULINGS.md 3, branch signed-offers); then this stops panicking, and `should_panic` goes. A
+/// seated member cosigns an offer its operator never made, naming an address somebody else was paid at:
+/// the evidence shows neither that the operator made the offer nor that anybody paid it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[should_panic(expected = "a payment between strangers")]
+async fn an_operator_is_not_convicted_of_a_payment_between_strangers() {
+    let mut w = World::new().await;
+    let payee = kp(88).x_only_public_key().0;
+    w.address = Address::p2tr(&Secp256k1::new(), payee, None, Network::Regtest);
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    let p = w.proof(&kp(11), paid, 9000);
+    assert!(!w.receives(&p).await, "a payment between strangers");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_payment_never_credited_still_convicts() {
     let w = World::new().await;
