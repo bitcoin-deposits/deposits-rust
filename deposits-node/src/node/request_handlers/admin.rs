@@ -295,7 +295,7 @@ impl Node {
             &lock_proto,
             self.signing_form(&entry.ledger_id),
         )
-            .ok_or_else(|| "dep-16 lock sighash failed".to_string())?;
+        .ok_or_else(|| "dep-16 lock sighash failed".to_string())?;
         let lock_ctx = deposits_signer_api::SignContext::deposit(
             index,
             deposits_signer_api::SigPurpose::PaymentAuthorization,

@@ -934,11 +934,7 @@ async fn fetch_advertisements(
         };
         // which form of the operation preimage the ledger takes (DEP-17)
         let ruleset = ad.get("ruleset").and_then(|v| v.as_str()).unwrap_or("");
-        deposits_core::signing_form::note_ruleset(
-            &ledger_id,
-            ruleset,
-            event.created_at.as_u64(),
-        );
+        deposits_core::signing_form::note_ruleset(&ledger_id, ruleset, event.created_at.as_u64());
 
         let relay = ad
             .get("relay_url")

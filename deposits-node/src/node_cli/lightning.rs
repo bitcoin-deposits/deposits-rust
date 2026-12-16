@@ -770,8 +770,8 @@ async fn lightning_send(args: &[String]) -> Result<(), Box<dyn std::error::Error
     // fresh op_nonce and an op_expiry of chain tip + margin (clamped by the
     // ledger's recorded window).
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let lid = super::resolve_to_ledger_id(&node, reserves_id)
-        .unwrap_or_else(|_| reserves_id.to_string());
+    let lid =
+        super::resolve_to_ledger_id(&node, reserves_id).unwrap_or_else(|_| reserves_id.to_string());
     let op_expiry = node.self_op_expiry(&lid);
     let lock_proto = deposits_core::messages::LedgerOperation::InvoiceLock {
         deposit_id,
@@ -786,8 +786,9 @@ async fn lightning_send(args: &[String]) -> Result<(), Box<dyn std::error::Error
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let lock_signed = deposits_core::signing::sign_op(lock_proto, &secret_key, node.signing_form(&lid))
-        .ok_or("sign_op failed: unsignable variant")?;
+    let lock_signed =
+        deposits_core::signing::sign_op(lock_proto, &secret_key, node.signing_form(&lid))
+            .ok_or("sign_op failed: unsignable variant")?;
     let lock_witness = match &lock_signed {
         deposits_core::messages::LedgerOperation::InvoiceLock { witness, .. } => witness.clone(),
         _ => unreachable!("sign_op preserves variant"),

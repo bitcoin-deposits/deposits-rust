@@ -6,13 +6,16 @@ use deposits_core::dep16::operations::{in_form, operation_sighash, receive_op, t
 use deposits_core::dep16::{Dep16Authorizer, ReceiveWitness};
 use deposits_core::messages::LedgerOperation;
 use deposits_core::signing_form::{bound_under, BoundLedger};
-use deposits_core::types::DescriptorWitness;
 use deposits_core::types::Authorizer;
+use deposits_core::types::DescriptorWitness;
 use deposits_core::TlvDecode;
 use serde_json::Value;
 
 fn b32(v: &Value) -> [u8; 32] {
-    hex::decode(v.as_str().unwrap()).unwrap().try_into().unwrap()
+    hex::decode(v.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap()
 }
 
 fn sign_with(op: LedgerOperation, sig: Vec<u8>) -> LedgerOperation {
@@ -61,7 +64,11 @@ fn operation_preimage_v2_vector() {
         let v1 = miniscript::calculus::operation_preimage(&dep16);
         for f in ["v1", "ledger_a", "ledger_b"] {
             let p = in_form(&v1, form(f));
-            assert_eq!(hex::encode(&p), c[f]["preimage"].as_str().unwrap(), "{name}, {f}");
+            assert_eq!(
+                hex::encode(&p),
+                c[f]["preimage"].as_str().unwrap(),
+                "{name}, {f}"
+            );
             let h = miniscript::calculus::operation_sighash(&p);
             assert_eq!(h, b32(&c[f]["sighash"]), "{name}, {f}");
             if let Some(op) = &op {

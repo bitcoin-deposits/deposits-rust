@@ -75,7 +75,9 @@ fn ledger(kp: &Keypair, reserves: &str, ruleset: &str) -> Chain {
     for op in ops {
         let op = state.fill_balance_commitments_at(op, 10);
         c.push(kp, op, 10, &[]);
-        state.apply_update_in_place(c.updates.last().unwrap()).unwrap();
+        state
+            .apply_update_in_place(c.updates.last().unwrap())
+            .unwrap();
     }
     c
 }
@@ -261,5 +263,35 @@ fn a_batch_hides_no_signature() {
         };
         assert!(judge(state.bound_ledger()), "{ruleset}");
         assert_eq!(judge(Some([0xee; 32])), !v10, "{ruleset}: another ledger's");
+        // Alice's 50000, spent by an operator that asked her for nothing.
+        let payment_id = sha256::Hash::hash(&PREIMAGE).to_byte_array();
+        let theft = LedgerOperation::Batch(vec![
+            LedgerOperation::InvoiceLock {
+                deposit_id: deposit(&key(0x55)),
+                amount: 50_000,
+                payment_id,
+                sequence_number: 0,
+                nonce: 1,
+                expiry: 1144,
+                timeout_height: None,
+                fee: None,
+                witness: DescriptorWitness::new(),
+                commitment: None,
+            },
+            LedgerOperation::InvoiceFulfill {
+                deposit_id: deposit(&key(0x55)),
+                amount: 50_000,
+                payment_id,
+                preimage: PREIMAGE,
+                sequence_number: 0,
+                witness: DescriptorWitness::new(),
+                commitment: None,
+            },
+        ]);
+        let theft = state.fill_balance_commitments_at(theft, 1000);
+        let after = state.apply(&theft).unwrap();
+        assert_eq!(after.deposits[&deposit(&key(0x55))].balance, 50_000);
+        let found = state.check_speculative(&theft, &authorizer, 1000);
+        assert_eq!(found.is_empty(), !v10, "{ruleset}: {found:?}");
     }
 }
