@@ -1,0 +1,467 @@
+//! What one key, or one member, made others believe (sweep 3, 2026-12-16), through a member's own
+//! handlers and over a whole confiscation. The rules themselves: deposits-core's
+//! `migration_evidence_vector`. (As cl-deposits' `inspect/sweep-3-test.lisp`.)
+
+use bitcoin::hashes::{sha256, Hash};
+use bitcoin::secp256k1::{Keypair, PublicKey};
+use bitcoin::{OutPoint, ScriptBuf, Transaction};
+use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+use deposits_core::messages::{encode_manifest, LedgerOperation, ManifestEntry, QuorumMemberRef};
+use deposits_core::types::SignedLedgerUpdate;
+use deposits_core::{TlvDecode, TlvEncode};
+
+use super::acquisition_rules::VaultSpec;
+use super::acquisition_tests::{add, begin, kp, with_vault};
+use super::test_net::{Chain, FakeChain, TestNet, TestNode};
+use crate::chain_backend::ChainBackend as _;
+
+const RES: u64 = 20_000_000_000;
+const COL: u64 = 30_000_000_000;
+
+/// A deposit of the key of seed `of`.
+pub(super) fn entry(of: u8, amount: u64) -> ManifestEntry {
+    let descriptor = format!("pk({})", kp(of).public_key());
+    ManifestEntry {
+        deposit_id: deposits_core::compute_deposit_id(&descriptor),
+        amount,
+        fees: Default::default(),
+        descriptor,
+    }
+}
+
+pub(super) fn manifest_hash(m: &[ManifestEntry]) -> [u8; 32] {
+    sha256::Hash::hash(&encode_manifest(m)).to_byte_array()
+}
+
+fn seats() -> Vec<(Keypair, String)> {
+    (41..44).map(|s| (kp(s), "cd".repeat(32))).collect()
+}
+
+/// `seats` staged on `c`, for which a deposit is dormant at once.
+fn stage(c: &mut Chain, by: &Keypair, height: u32, signers: &[&Keypair]) {
+    for (m, lid) in seats() {
+        let mut op = add(c, by, &m, &lid, None);
+        if let LedgerOperation::QuorumAddMember {
+            dormancy_blocks,
+            dormancy_notice_blocks,
+            ..
+        } = &mut op
+        {
+            *dormancy_blocks = Some(1);
+            *dormancy_notice_blocks = Some(1);
+        }
+        c.push(by, op, height, signers);
+    }
+}
+
+/// What a `QuorumBegin` of `c`'s declares under `by`: its spec, its vault's output, its members.
+fn vault(c: &Chain, by: &Keypair) -> (VaultSpec, String, ScriptBuf, Vec<QuorumMemberRef>) {
+    let spec = VaultSpec {
+        members: seats().iter().map(|(m, _)| m.public_key().to_string()).collect(),
+        quorum_expiry: 9000,
+        ledger_hash: hex::encode(c.tip()),
+        protocol_version: deposits_core::ruleset::CURRENT.into(),
+    };
+    let out = spec.output(&by.public_key(), bitcoin::Network::Regtest).unwrap();
+    let refs = seats()
+        .iter()
+        .map(|(m, l)| QuorumMemberRef::new(m.public_key(), l.clone()))
+        .collect();
+    (spec, out.address.to_string(), out.script_pubkey(), refs)
+}
+
+/// A source ledger that holds `e` for its dormant depositor, up to its vault at block 21.
+pub(super) fn source(net: &TestNet, op: &Keypair, e: &ManifestEntry) -> Chain {
+    let mut c = Chain::open(op, "bcrt1qsource", RES, COL);
+    stage(&mut c, op, 20, &[]);
+    let (spec, address, script, refs) = vault(&c, op);
+    let at = net.chain.fund_at(21, script, (RES + COL) / 1000);
+    let keys: Vec<Keypair> = seats().into_iter().map(|(k, _)| k).collect();
+    let signers: Vec<&Keypair> = keys.iter().collect();
+    c.push(op, begin(address, at, &spec, refs, RES, COL), 21, &signers);
+    let open = LedgerOperation::DepositOpen {
+        deposit_id: e.deposit_id,
+        descriptor: e.descriptor.clone(),
+        fees: None,
+        transfer_fees: None,
+        payment_hash: None,
+        invoice: None,
+        cosigner_guarantee_signature: None,
+        receive_requires_sig: false,
+        fee_change_after_blocks: None,
+        fee_change_notice_blocks: None,
+        fee_change_limit_bps: None,
+        commitment: Some(deposits_core::messages::BalanceCommitment {
+            balance_after: 0,
+            locked_after: 0,
+        }),
+    };
+    c.push(op, open, 22, &signers);
+    let credit = LedgerOperation::OnchainCredit {
+        txid: [0x51; 32],
+        vout: 0,
+        deposit_id: e.deposit_id,
+        amount: e.amount,
+        funding_address: "bcrt1qfund".into(),
+        commitment: Some(deposits_core::messages::BalanceCommitment {
+            balance_after: e.amount,
+            locked_after: 0,
+        }),
+    };
+    c.push(op, credit, 23, &signers);
+    c
+}
+
+/// `src` notices with `accept` (of the ledger whose vault `rqb` opened) and rotates, migrating `e`,
+/// in the tip's block: a migration as a source makes one, every cosignature and rule in place.
+pub(super) fn migrates(
+    net: &TestNet,
+    src: &mut Chain,
+    op: &Keypair,
+    accept: &SignedLedgerUpdate,
+    rqb: &SignedLedgerUpdate,
+    e: &ManifestEntry,
+) -> OutPoint {
+    let Ok(LedgerOperation::DormancyAccept { exit_address, .. }) =
+        LedgerOperation::tlv_decode(&accept.message)
+    else {
+        panic!("not an accept")
+    };
+    let keys: Vec<Keypair> = seats().into_iter().map(|(k, _)| k).collect();
+    let signers: Vec<&Keypair> = keys.iter().collect();
+    let tip = net.chain.tip();
+    let notice = LedgerOperation::DormancyNotice {
+        rotation_height: tip - 1,
+        migration_receiver: Some(accept.operator_id),
+        manifest_hash: Some(manifest_hash(std::slice::from_ref(e))),
+        migration_manifest: vec![e.clone()],
+        dormancy_accept: Some(accept.tlv_encode()),
+        premium: None,
+        receiver_quorum_begin: Some(rqb.tlv_encode()),
+    };
+    src.push(op, notice, tip - 3, &signers);
+    let noticed = sha256::Hash::hash(&src.updates.last().unwrap().message).to_byte_array();
+    stage(src, op, tip - 1, &signers);
+    let (spec, address, script, refs) = vault(src, op);
+    let pays = |sats: u64, script_pubkey: ScriptBuf| bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(sats),
+        script_pubkey,
+    };
+    let made = net.chain.confirm(Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::from_consensus(7),
+        input: Vec::new(),
+        output: vec![
+            pays((RES + COL) / 1000, script),
+            pays(e.amount / 1000, ScriptBuf::from_bytes(exit_address)),
+        ],
+    });
+    let mut qb = begin(address, OutPoint::new(made, 0), &spec, refs, RES, COL);
+    if let LedgerOperation::QuorumBegin {
+        consumed_notice,
+        migration_manifest,
+        migration_receiver,
+        migration_vout,
+        exit_cutoff_height,
+        ..
+    } = &mut qb
+    {
+        *consumed_notice = Some(noticed);
+        *migration_manifest = vec![e.clone()];
+        *migration_receiver = Some(accept.operator_id);
+        *migration_vout = Some(1);
+        *exit_cutoff_height = Some(tip);
+    }
+    src.push(op, qb, tip, &signers);
+    let proved = deposits_core::chain::verified_ledger(&src.updates, &hex::encode(src.id));
+    let reach = proved.map(|l| l.history.len());
+    assert_eq!(reach, Ok(src.updates.len()), "a chain anybody verifies");
+    OutPoint::new(made, 1)
+}
+
+/// The notice and `QuorumBegin` anybody can sign under a ledger id `id`: `offered` noticed with
+/// `accept`, `migrated` migrated at `out`, the source's vault said to be output 0 beside it.
+pub(super) fn forged(
+    id: [u8; 32],
+    accept: &SignedLedgerUpdate,
+    offered: &[ManifestEntry],
+    migrated: &[ManifestEntry],
+    out: OutPoint,
+) -> Chain {
+    let Ok(LedgerOperation::DormancyAccept { manifest_hash, .. }) =
+        LedgerOperation::tlv_decode(&accept.message)
+    else {
+        panic!("not an accept")
+    };
+    let liar = kp(77);
+    let mut c = Chain::open(&liar, "bcrt1qliar", 0, 0);
+    c.id = id;
+    let notice = LedgerOperation::DormancyNotice {
+        rotation_height: 5,
+        migration_receiver: Some(accept.operator_id),
+        manifest_hash: Some(manifest_hash),
+        migration_manifest: offered.to_vec(),
+        dormancy_accept: Some(accept.tlv_encode()),
+        premium: None,
+        receiver_quorum_begin: None,
+    };
+    c.push(&liar, notice, 1, &[]);
+    let (spec, address, _, refs) = vault(&c, &liar);
+    let mut qb = begin(address, OutPoint::new(out.txid, 0), &spec, refs, 0, 0);
+    if let LedgerOperation::QuorumBegin {
+        consumed_notice,
+        migration_manifest,
+        migration_receiver,
+        migration_vout,
+        ..
+    } = &mut qb
+    {
+        let nu = c.updates.last().unwrap();
+        *consumed_notice = Some(sha256::Hash::hash(&nu.message).to_byte_array());
+        *migration_manifest = migrated.to_vec();
+        *migration_receiver = Some(accept.operator_id);
+        *migration_vout = Some(out.vout);
+    }
+    c.push(&liar, qb, 2, &[]);
+    c
+}
+
+/// The notice and `QuorumBegin` `c` ends with.
+pub(super) fn pair(c: &Chain) -> (Vec<u8>, Vec<u8>) {
+    let is = |u: &&SignedLedgerUpdate| {
+        matches!(
+            LedgerOperation::tlv_decode(&u.message),
+            Ok(LedgerOperation::DormancyNotice { .. })
+        )
+    };
+    let notice = c.updates.iter().rfind(is).unwrap();
+    (notice.tlv_encode(), c.updates.last().unwrap().tlv_encode())
+}
+
+/// A receiver's ledger, member `m` (and two who run no node) in its quorum, that has accepted `e`
+/// of the source's, and the source's chain before it migrates.
+struct Receiver {
+    net: TestNet,
+    m: TestNode,
+    chain: Chain,
+    src: Chain,
+    e: ManifestEntry,
+}
+
+impl Receiver {
+    async fn new() -> Self {
+        let net = TestNet::new(100).await;
+        let mut m = net.node(10).await;
+        let seats: Vec<(Keypair, String)> = [m.kp, kp(11), kp(12)]
+            .iter()
+            .map(|k| (*k, hex::encode(Chain::open(k, "bcrt1qown", 0, 0).id)))
+            .collect();
+        let mut chain = with_vault(&net, &kp(1), "bcrt1qop", &seats, 5000, RES, COL);
+        let e = entry(94, 420_000);
+        let src = source(&net, &kp(40), &e);
+        let LedgerOperation::QuorumBegin { reserves_id, .. } = chain.ops().pop().unwrap() else {
+            panic!("no vault")
+        };
+        let spk = reserves_id
+            .parse::<bitcoin::Address<_>>()
+            .unwrap()
+            .assume_checked()
+            .script_pubkey();
+        let accept = LedgerOperation::DormancyAccept {
+            premium_deposit: None,
+            exit_address: spk.to_bytes(),
+            expires_at_height: 400,
+            manifest_hash: manifest_hash(std::slice::from_ref(&e)),
+            offer_event_id: [0; 32],
+            accepted_total: e.amount,
+            source_ledger_id: Some(src.id),
+        };
+        chain.push(&kp(1), accept, 90, &[&m.kp, &kp(11), &kp(12)]);
+        let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+        own.push(
+            &m.kp,
+            LedgerOperation::QuorumJoin {
+                operator_id: kp(1).public_key(),
+                ledger_id: hex::encode(chain.id),
+                membership_expires: 5000,
+            },
+            20,
+            &[],
+        );
+        m.hold(&own);
+        m.hold(&chain);
+        m.start().await;
+        Receiver { net, m, chain, src, e }
+    }
+
+    fn accept(&self) -> SignedLedgerUpdate {
+        let is = |u: &&SignedLedgerUpdate| {
+            matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::DormancyAccept { .. })
+            )
+        };
+        self.chain.updates.iter().rfind(is).unwrap().clone()
+    }
+
+    fn migrates(&mut self) -> OutPoint {
+        let (accept, rqb) = (self.accept(), self.chain.updates[4].clone());
+        let e = self.e.clone();
+        migrates(&self.net, &mut self.src, &kp(40), &accept, &rqb, &e)
+    }
+
+    fn signs(&mut self, op: LedgerOperation, height: u32) {
+        let m = self.m.kp;
+        self.chain.push(&kp(1), op, height, &[&m, &kp(11), &kp(12)]);
+    }
+
+    /// An update the receiver signs long after the migration, which everyone holds.
+    fn goes_on(&mut self) {
+        self.net.mine(80, &[&self.m]);
+        self.signs(
+            LedgerOperation::QuorumJoin {
+                operator_id: kp(1).public_key(),
+                ledger_id: "x".into(),
+                membership_expires: 5000,
+            },
+            180,
+        );
+        self.m.hold(&self.chain);
+    }
+
+    fn proof(&self, (notice, qb): (Vec<u8>, Vec<u8>)) -> FraudProof {
+        FraudProof {
+            proof_type: FraudProofType::UncreditedOnchainPayment,
+            accused: kp(1).public_key().to_string(),
+            ledger_id: hex::encode(self.chain.id),
+            evidence: FraudEvidence::UncreditedMigration {
+                source_notice_update: hex::encode(notice),
+                source_qb_update: hex::encode(qb),
+                proof_update: hex::encode(self.chain.updates.last().unwrap().tlv_encode()),
+                confirmed_at_block_hash: FakeChain::hash_at(100),
+                source_chain: Vec::new(),
+            },
+        }
+    }
+
+    async fn receives(&self, proof: &FraudProof) -> bool {
+        let said = crate::nostr::FraudProofEvent {
+            broadcast: FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof: proof.clone(),
+            },
+            event_id: String::new(),
+            sender: String::new(),
+        };
+        self.m.node.handle_fraud_proof(said).await;
+        let id = hex::encode(self.chain.id);
+        let ledgers = self.m.node.handler.ledgers.lock().unwrap();
+        ledgers.keys().any(|k| k.starts_with(&id) && *k != id)
+    }
+
+    fn parked(&self) -> usize {
+        self.m.node.parked_fraud_proofs.lock().unwrap().len()
+    }
+
+    async fn publish(&self, c: &Chain) {
+        for u in &c.updates {
+            let sent = self.m.node.nostr.broadcast_ledger_update_at(u, None).await;
+            sent.unwrap();
+        }
+    }
+}
+
+/// A receiver that credited its migration, and a stranger's own notice and `QuorumBegin` carrying
+/// the same accept: each was enough to have every member confiscate the receiver's vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_honest_receiver_is_not_framed() {
+    let mut w = Receiver::new().await;
+    let made = w.migrates();
+    let (source_notice_update, source_qb_update) = pair(&w.src);
+    let credit = LedgerOperation::MigrationCredit {
+        source_notice_update,
+        source_qb_update,
+        confiscation_tx: None,
+    };
+    w.signs(credit, 100);
+    let tx = w.net.chain.get_tx(&made.txid).unwrap().unwrap();
+    let spk = tx.output[1].script_pubkey.clone();
+    let own = w.net.chain.fund(spk, 400);
+    w.goes_on();
+    w.publish(&w.src).await;
+    let (accept, real, lie) = (w.accept(), [w.e.clone()], [entry(77, 400_000)]);
+    for (what, c) in [
+        ("a ledger of its own", forged([0xba; 32], &accept, &lie, &lie, own)),
+        ("the source's id", forged(w.src.id, &accept, &lie, &lie, own)),
+        ("the accepted manifest", forged(w.src.id, &accept, &real, &lie, own)),
+        ("the real output, signed for again", forged(w.src.id, &accept, &real, &lie, made)),
+    ] {
+        assert!(!w.receives(&w.proof(pair(&c))).await, "{what}");
+        assert_eq!(w.parked(), 0, "{what}: refused, not kept");
+    }
+    assert!(!w.receives(&w.proof(pair(&w.src))).await, "credited");
+}
+
+/// One that did not credit it is convicted, on the source ledger's own chain: from the relays, or
+/// brought with the proof when they withhold it. Without either there is no verdict, and the proof
+/// is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_that_credits_nothing_is_convicted_on_its_sources_chain() {
+    for carried in [false, true] {
+        let mut w = Receiver::new().await;
+        w.migrates();
+        w.goes_on();
+        let mut p = w.proof(pair(&w.src));
+        assert!(!w.receives(&p).await, "the source is not read");
+        assert_eq!(w.parked(), 1);
+        if carried {
+            let hash = p.proof_hash();
+            if let FraudEvidence::UncreditedMigration { source_chain, .. } = &mut p.evidence {
+                let all = w.src.updates.iter();
+                *source_chain = all.map(|u| hex::encode(u.tlv_encode())).collect();
+            }
+            assert_eq!(p.proof_hash(), hash);
+        } else {
+            w.publish(&w.src).await;
+        }
+        assert!(w.receives(&p).await, "carried: {carried}");
+    }
+}
+
+/// The chain the relays give of a ledger its reader holds no replica of is its operator's, whatever
+/// a stranger that "acquired" it added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strangers_custody_change_does_not_move_the_chain_read() {
+    let mut w = Receiver::new().await;
+    w.migrates();
+    let mut c = w.src.clone();
+    let liar = kp(77);
+    let qb = c.ops().pop().unwrap();
+    let seq = c.updates.last().unwrap().sequence_number;
+    for op in [
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: seq,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        LedgerOperation::DisputeAcquire {
+            new_custodian: liar.public_key(),
+            claim_txid: [0xc1; 32],
+            new_reserves_address: "bcrt1qx".into(),
+            confiscation_txid: None,
+        },
+        qb,
+    ] {
+        c.push(&liar, op, 100, &[]);
+    }
+    w.publish(&c).await;
+    let id = hex::encode(c.id);
+    let all = w.m.node.fetch_ledger_updates_paginated_filtered(&id, &[]).await;
+    assert_eq!(all.len(), c.updates.len(), "the relays serve the stranger's too");
+    let hashes = |c: &[SignedLedgerUpdate]| c.iter().map(|u| u.chain_hash()).collect::<Vec<_>>();
+    assert_eq!(hashes(&w.m.node.receiver_history(&id).await), hashes(&w.src.updates));
+}

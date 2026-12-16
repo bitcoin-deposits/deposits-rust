@@ -14,28 +14,98 @@ fn err(msg: impl std::fmt::Display) -> Reply {
     (false, None, Some(msg.to_string()))
 }
 
-/// The chain of a ledger we hold no replica of, out of everything the relays hold under its tag,
-/// ascending: the updates its custodians signed, from the `LedgerOpen` its id derives from
-/// ([`deposits_core::custody::Custody`]). Never the whole set: anyone signs a `DormancyNotice`, a
-/// `QuorumBegin` or a `MigrationCredit` under the tag, and what picked "the notice carrying our
-/// accept", "the receiver's latest QuorumBegin" or "a credit of this migration" out of the set
-/// took a stranger's (a `MigrationCredit` committed for a stranger's manifest; an honest notice
-/// refused; an uncredited migration never proven). Empty when the set does not hold the
-/// `LedgerOpen`: nothing is read from a set whose chain cannot be told.
-pub(crate) fn relay_chain(
-    updates: Vec<deposits_core::SignedLedgerUpdate>,
+/// The chain of `ledger_id` that `settled` proves, ascending; empty when it proves none (DEP-02 §A
+/// reader without a replica). `settled` is whatever the relays hold under the ledger's tag, without
+/// what follows a `DisputeAcquire` our chain does not uphold ([`Node::settled_updates`]): the
+/// custodians' own updates of it, folded from the `LedgerOpen` the id derives from, every
+/// cosignature and rule checked. The custodians' signatures alone were not enough: an operator
+/// alone signs any `QuorumBegin`, and a stranger's `DisputeEnter`, `DisputeAcquire` and copied
+/// `QuorumBegin` made it the custodian (sweep 3, 2026-12-16). Never the whole set: anyone signs a
+/// `DormancyNotice`, a `QuorumBegin` or a `MigrationCredit` under the tag.
+pub(crate) fn proved_chain(
+    settled: &[deposits_core::SignedLedgerUpdate],
+    ledger_id: &str,
 ) -> Vec<deposits_core::SignedLedgerUpdate> {
-    let Some(custody) = deposits_core::custody::Custody::of(&updates) else {
+    let Some(custody) = deposits_core::custody::Custody::of(settled) else {
         return Vec::new();
     };
-    let mut chain: Vec<_> = updates.into_iter().filter(|u| custody.on_chain(u)).collect();
-    chain.sort_by_key(|u| u.sequence_number);
-    chain
+    let own: Vec<_> = settled
+        .iter()
+        .filter(|u| custody.on_chain(u))
+        .cloned()
+        .collect();
+    deposits_core::chain::verified_ledger(&own, ledger_id)
+        .map(|l| l.history)
+        .unwrap_or_default()
+}
+
+/// What a migration proof's verifier asks beyond the accused's history: the source ledger's
+/// verified chains, and the vault a `QuorumBegin` declares.
+pub(crate) struct MigrationView(pub Vec<Vec<deposits_core::SignedLedgerUpdate>>);
+
+impl deposits_core::fraud::LedgerProvider for MigrationView {
+    fn ledger_history(&self, _: &str) -> Option<Vec<deposits_core::SignedLedgerUpdate>> {
+        None
+    }
+    fn source_chains(
+        &self,
+        _: &[u8; 32],
+        _: &[deposits_core::SignedLedgerUpdate],
+    ) -> Vec<Vec<deposits_core::SignedLedgerUpdate>> {
+        self.0.clone()
+    }
+    fn vault_script(
+        &self,
+        qb: &deposits_core::SignedLedgerUpdate,
+    ) -> Result<Vec<u8>, deposits_core::fraud::Unproven> {
+        deposits_core::vault_spend::vault_script(qb)
+    }
+}
+
+/// [`deposits_core::fraud::migration_fault`] on `chain`: nothing when `ev` is a migration that paid
+/// `accept`; else why not, or that our chain cannot say yet.
+pub(crate) fn migration_on_chain(
+    chain: &dyn crate::chain_backend::ChainBackend,
+    accept: &deposits_core::types::AcceptState,
+    ev: &deposits_core::types::MigrationEvidence,
+) -> Result<(), deposits_core::fraud::Unproven> {
+    let oracle = crate::chain_backend::ChainOracle(chain);
+    deposits_core::fraud::migration_fault(
+        accept,
+        ev,
+        &|vout| deposits_core::fraud::migration_output(&oracle, ev, vout),
+        &deposits_core::vault_spend::vault_script,
+    )
+    .map(|_| ())
 }
 
 impl Node {
+    /// `ledger_id`'s chain as `updates` (anyone's) prove it ([`proved_chain`]).
+    pub(crate) async fn chain_proved_by(
+        &self,
+        ledger_id: &str,
+        updates: Vec<deposits_core::SignedLedgerUpdate>,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        let settled = self.settled_updates(ledger_id, updates).await;
+        let id = ledger_id.to_string();
+        tokio::task::spawn_blocking(move || proved_chain(&settled, &id))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The chain the relays prove of a ledger we hold no replica of.
+    pub(crate) async fn relay_chain(
+        &self,
+        ledger_id: &str,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        let updates = self
+            .fetch_ledger_updates_paginated_filtered(ledger_id, &[])
+            .await;
+        self.chain_proved_by(ledger_id, updates).await
+    }
+
     /// A receiver ledger's history, ascending: our replica if we hold one, else its chain as the
-    /// relays give it ([`relay_chain`]).
+    /// relays prove it ([`Self::relay_chain`]).
     pub(crate) async fn receiver_history(
         &self,
         ledger_id: &str,
@@ -48,10 +118,89 @@ impl Node {
         };
         match local {
             Some(h) => h,
-            None => relay_chain(
-                self.fetch_ledger_updates_paginated_filtered(ledger_id, &[])
-                    .await,
-            ),
+            None => self.relay_chain(ledger_id).await,
+        }
+    }
+
+    /// The verified chains of the source ledger `source`: our replica's, and what `carried`, the
+    /// updates a proof brought of it, proves alone and with the relays'. A relay that withholds the
+    /// ledger so hides nothing from whoever is given its chain.
+    pub(crate) async fn source_chains(
+        &self,
+        source: &str,
+        carried: Vec<deposits_core::SignedLedgerUpdate>,
+    ) -> Vec<Vec<deposits_core::SignedLedgerUpdate>> {
+        let held = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .get(source)
+                .map(|a| a.read().unwrap().history.clone())
+        };
+        let mut out: Vec<_> = held
+            .map(|h| self.handler.complete_history(source, h))
+            .into_iter()
+            .collect();
+        if !carried.is_empty() {
+            out.push(self.chain_proved_by(source, carried.clone()).await);
+        }
+        let mut all = self
+            .fetch_ledger_updates_paginated_filtered(source, &[])
+            .await;
+        if !all.is_empty() {
+            all.extend(carried);
+            out.push(self.chain_proved_by(source, all).await);
+        }
+        out.retain(|c| !c.is_empty());
+        out
+    }
+
+    /// Whether this ledger's members may stand behind a `MigrationCredit` of `notice` and `qb` in
+    /// `state`. The fold asks only that its evidence be signed by one key, and anyone has one: a
+    /// credit of invented deposits, or one that ends the accept with nothing credited while the
+    /// real migration is on its way, passed (sweep 3). A migration must be borne out by the accept
+    /// and our chain ([`migration_on_chain`]); and, unless `conf`, the confiscation, swept it, its
+    /// evidence stand on `chains`, those of the ledger the accept names as its source.
+    pub(crate) fn check_migration_credit(
+        &self,
+        state: &deposits_core::LedgerState,
+        notice: &[u8],
+        qb: &[u8],
+        conf: Option<&bitcoin::Transaction>,
+        chains: &[Vec<deposits_core::SignedLedgerUpdate>],
+    ) -> Result<(), String> {
+        use deposits_core::fraud::{on_source_chain, OnChain};
+        let a = state
+            .dormancy_accept
+            .as_ref()
+            .ok_or("no accept to resolve")?;
+        let ev = deposits_core::types::migration_evidence(&state.ledger_id, notice, qb)?;
+        let migrates = ev.to_us && ev.qb_update.block_height < a.expires;
+        if migrates {
+            migration_on_chain(&*self.wallet.chain_backend(), a, &ev).map_err(|e| match e {
+                deposits_core::fraud::Unproven::NoVerdict(e) => format!("not yet: {e}"),
+                e => e.to_string(),
+            })?;
+        }
+        let swept = conf.is_some_and(|tx| {
+            tx.input.iter().any(|i| {
+                i.previous_output.txid.to_byte_array() == ev.txid
+                    && i.previous_output.vout == ev.vout
+            })
+        });
+        // An accept that names no source: its migration rests on the chain alone.
+        if (ev.to_us && swept) || (migrates && a.source.is_none()) {
+            return Ok(());
+        }
+        if a.source != Some(ev.qb_update.ledger_id) {
+            return Err("the evidence is not of the source ledger the accept names".into());
+        }
+        match on_source_chain(chains, &[&ev.notice_update, &ev.qb_update]) {
+            OnChain::On => Ok(()),
+            OnChain::Off => Err("the evidence is not on the source ledger's chain".into()),
+            OnChain::Unknown => Err(format!(
+                "not yet: the source ledger's chain is not read as far as seq {}",
+                ev.qb_update.sequence_number
+            )),
         }
     }
 
@@ -355,5 +504,38 @@ impl Node {
             }
             a => err(format!("unknown dormancy action {a}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deposits_core::{SignedLedgerUpdate, TlvDecode};
+
+    /// `stranger_custody.json`, cl-deposits' inspect/vectors/ file byte for byte: one key's claim to a
+    /// ledger's custody, its acquire one our chain does not uphold, leaves the chain read what it was.
+    #[test]
+    fn a_strangers_custody_change_moves_no_ledger_we_hold_no_replica_of() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/vectors/stranger_custody.json"
+        ))
+        .unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let hexes = |k: &str| -> Vec<Vec<u8>> {
+                let all = c[k].as_array().unwrap().iter();
+                all.map(|h| hex::decode(h.as_str().unwrap()).unwrap())
+                    .collect()
+            };
+            let updates: Vec<SignedLedgerUpdate> = hexes("updates")
+                .iter()
+                .map(|b| SignedLedgerUpdate::tlv_decode(b).unwrap())
+                .collect();
+            let settled = deposits_core::custody::settled(&updates, |_| false);
+            let chain = super::proved_chain(&settled, c["ledger_id"].as_str().unwrap());
+            let got: Vec<Vec<u8>> = chain.iter().map(|u| u.chain_hash().to_vec()).collect();
+            assert_eq!(got, hexes("chain"), "{name}");
+        }
+        assert_eq!(cases.len(), 5);
     }
 }

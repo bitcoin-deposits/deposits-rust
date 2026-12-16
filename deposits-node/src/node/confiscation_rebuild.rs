@@ -1435,7 +1435,7 @@ mod tests {
         let mut with = updates.clone();
         with.push(z);
         // and a ledger not held is read as its chain, not as the set under its tag
-        let chain = crate::node::request_handlers::dormancy::relay_chain(with.clone());
+        let chain = crate::node::request_handlers::dormancy::proved_chain(&with, &hex::encode(with[0].ledger_id));
         assert!(!chain.is_empty() && chain.iter().all(|u| u.operator_id != kp.public_key()));
         assert!(chain.windows(2).all(|w| w[0].sequence_number <= w[1].sequence_number));
         let headless: Vec<SignedLedgerUpdate> = with
@@ -1443,7 +1443,7 @@ mod tests {
             .filter(|u| u.sequence_number != 0)
             .cloned()
             .collect();
-        assert!(crate::node::request_handlers::dormancy::relay_chain(headless).is_empty());
+        assert!(crate::node::request_handlers::dormancy::proved_chain(&headless, &hex::encode(headless[0].ledger_id)).is_empty());
         assert_eq!(crate::node::vault_watch::current_vault(&with), Some(vault));
         assert_eq!(crate::node::rearm::rearm_feerate(&with), feerate);
         assert_ne!(feerate, 999);

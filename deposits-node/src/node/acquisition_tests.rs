@@ -1110,8 +1110,14 @@ async fn a_custodian_rotates_again_like_any_operator() {
 async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
     let w = World::new(4, 2_000_000_000, 49_000_000).await;
     let qb = rotates_again(&w).await;
+    cheats_and_is_confiscated(&w, &qb).await;
+}
+
+/// The custodian signs two updates of one sequence; its members dispute it and confiscate the vault
+/// of `qb`: that confiscation, once any judge has rebuilt it with all three armed.
+async fn cheats_and_is_confiscated(w: &World, qb: &LedgerOperation) -> bitcoin::Transaction {
     let held = w.w.ledger(&w.id);
-    let seated = w.vault_of(&qb).3;
+    let seated = w.vault_of(qb).3;
     let members: Vec<&TestNode> = w.ms.iter().filter(|m| seated.contains(&m.pk())).collect();
     for m in &members {
         let key = m.pk().x_only_public_key().0;
@@ -1145,7 +1151,7 @@ async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
-    let vault = w.vault_of(&qb).0;
+    let vault = w.vault_of(qb).0;
     for m in &members {
         let key = crate::handler::DepositsHandler::fork_tracking_key(&w.id, fork_point, &m.pk());
         let mut seen = None;
@@ -1225,6 +1231,7 @@ async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
         &grounds,
     );
     assert_eq!(arms.map(|a| a.len()), Ok(3));
+    tx
 }
 
 /// A loser of the lottery that names the winner's claim (and pays a vault out of it, as it could

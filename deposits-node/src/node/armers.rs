@@ -458,7 +458,24 @@ pub fn confiscation_obligations(
     }
     let mut out = ConfiscationObligations::default();
     let accept = state.dormancy_accept.clone();
-    if let Some((t, v)) = accept.as_ref().and_then(|a| a.outpoint) {
+    // Only what pays the vault's script can be spent beside it: any other input would leave a
+    // confiscation nobody can sign.
+    let vault = deposits_core::fraud::offer_address_script(&state.reserves_key).ok();
+    let unspendable = |t: [u8; 32], v: u32| -> Result<bool, String> {
+        use deposits_core::fraud::{BlockOracle, ChainOutput};
+        match crate::chain_backend::ChainOracle(chain).output_confirmed(&t, v) {
+            ChainOutput::Paid { script, .. } => Ok(Some(script) != vault),
+            ChainOutput::Absent | ChainOutput::NoBlock(_) => Ok(true),
+            ChainOutput::Unread(e) => Err(format!("not yet: {}:{v}: {e}", hex::encode(t))),
+        }
+    };
+    if let Some((t, v)) = accept
+        .as_ref()
+        .and_then(|a| a.outpoint)
+        .map_or(Ok(None), |(t, v)| {
+            unspendable(t, v).map(|no| (!no).then_some((t, v)))
+        })?
+    {
         if let Some(sats) = outpoint_at_snapshot(chain, Txid::from_byte_array(t), v, set.snapshot)?
         {
             out.swept
@@ -467,7 +484,9 @@ pub fn confiscation_obligations(
     }
     let mut outs: Vec<(deposits_core::types::DepositId, bitcoin::ScriptBuf, u64)> = Vec::new();
     // A ledger that never accepted a migration can still owe an uncredited payment (below).
-    if let Some(a) = accept.filter(|a| !a.resolved) {
+    // A record is one member's word, and anyone can sign its evidence: it counts as the accept and
+    // our chain bear it out (`migration_fault`), and one that fails is passed over.
+    if let Some(a) = accept.filter(|a| !a.resolved && Some(&a.spk) == vault.as_ref()) {
         let mut seen: Vec<([u8; 32], u32)> = Vec::new();
         for p in &set.participants {
             for u in updates.iter().filter(|u| {
@@ -488,12 +507,15 @@ pub fn confiscation_obligations(
                 ) else {
                     continue;
                 };
-                if !ev.to_us
-                    || ev.manifest_hash != a.manifest_hash
-                    || ev.qb_update.block_height >= a.expires
-                    || seen.contains(&(ev.txid, ev.vout))
-                {
+                if !ev.to_us || seen.contains(&(ev.txid, ev.vout)) {
                     continue;
+                }
+                use deposits_core::fraud::Unproven;
+                match super::request_handlers::dormancy::migration_on_chain(chain, &a, &ev) {
+                    Ok(()) => {}
+                    Err(Unproven::Invalid(_)) => continue,
+                    // no reason to leave it out: the others' confiscation would differ
+                    Err(e) => return Err(format!("a recorded migration: {e}")),
                 }
                 let Some(sats) = outpoint_at_snapshot(
                     chain,

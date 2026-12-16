@@ -1053,6 +1053,51 @@ impl Node {
                             return (false, None, Some(msg));
                         }
                     }
+                    // DEP-20 §8.3: a MigrationCredit is one its members stand behind only when the
+                    // accept, our chain and its source's own ledger bear it out.
+                    let credits = match &operation {
+                        LedgerOperation::Batch(ops) => ops.iter().collect::<Vec<_>>(),
+                        op => vec![op],
+                    };
+                    for op in credits {
+                        let LedgerOperation::MigrationCredit {
+                            source_notice_update,
+                            source_qb_update,
+                            confiscation_tx,
+                        } = op
+                        else {
+                            continue;
+                        };
+                        let state = {
+                            let ledgers = self.handler.ledgers.lock().unwrap();
+                            ledgers
+                                .get(&request.ledger_id)
+                                .map(|arc| arc.read().unwrap().state.clone())
+                        };
+                        let Some(state) = state else {
+                            return (false, None, Some("ledger not locally held".into()));
+                        };
+                        // Of an accept it took over with custody, the confiscation may have swept it.
+                        let conf: Option<bitcoin::Transaction> = confiscation_tx
+                            .as_ref()
+                            .filter(|_| state.accept_taken_over().is_some())
+                            .and_then(|b| bitcoin::consensus::deserialize(b).ok());
+                        let source = state.dormancy_accept.as_ref().and_then(|a| a.source);
+                        let chains = match source {
+                            Some(s) => self.source_chains(&hex::encode(s), Vec::new()).await,
+                            None => Vec::new(),
+                        };
+                        if let Err(msg) = self.check_migration_credit(
+                            &state,
+                            source_notice_update,
+                            source_qb_update,
+                            conf.as_ref(),
+                            &chains,
+                        ) {
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
+                        }
+                    }
                     // DEP-20 §8.3: a receiver's DormancyAccept carries the manifest; it must hash
                     // to the accept's, and every deposit's fees must meet each member's floor.
                     if let LedgerOperation::DormancyAccept {

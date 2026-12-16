@@ -1,7 +1,8 @@
-//! The chain a vector gives its verifiers: its blocks, and the one output its `output` line names
+//! The chain a vector gives its verifiers: its blocks, and the outputs its `output` lines name
 //! ("output txid vout block_hash script sats", the txid in internal byte order).
 #![allow(dead_code)]
-use deposits_core::fraud::{BlockOracle, ChainOutput};
+use deposits_core::fraud::{BlockOracle, ChainOutput, LedgerProvider, Unproven};
+use deposits_core::SignedLedgerUpdate;
 use std::collections::HashMap;
 
 #[derive(Clone)]
@@ -26,7 +27,26 @@ impl Output {
     }
 }
 
-pub struct Chain<'a>(pub &'a HashMap<[u8; 32], u32>, pub Option<Output>);
+pub struct Chain<'a>(pub &'a HashMap<[u8; 32], u32>, pub Vec<Output>);
+
+/// The source ledgers' verified chains a vector takes as read, and our own vault scripts.
+pub struct Sources(pub Vec<Vec<SignedLedgerUpdate>>);
+
+impl LedgerProvider for Sources {
+    fn ledger_history(&self, _: &str) -> Option<Vec<SignedLedgerUpdate>> {
+        None
+    }
+    fn source_chains(
+        &self,
+        _: &[u8; 32],
+        _: &[SignedLedgerUpdate],
+    ) -> Vec<Vec<SignedLedgerUpdate>> {
+        self.0.clone()
+    }
+    fn vault_script(&self, qb: &SignedLedgerUpdate) -> Result<Vec<u8>, Unproven> {
+        deposits_core::vault_spend::vault_script(qb)
+    }
+}
 
 impl BlockOracle for Chain<'_> {
     fn confirms(&self, b: &[u8; 32]) -> Option<u32> {
@@ -36,13 +56,20 @@ impl BlockOracle for Chain<'_> {
         let Some(height) = self.confirms(b) else {
             return ChainOutput::NoBlock(1_000_000);
         };
-        match &self.1 {
-            Some(o) if o.txid == *txid && o.vout == vout && o.block == *b => ChainOutput::Paid {
+        let at = |o: &&Output| o.txid == *txid && o.vout == vout && o.block == *b;
+        match self.1.iter().find(at) {
+            Some(o) => ChainOutput::Paid {
                 height,
                 script: o.script.clone(),
                 sats: o.sats,
             },
-            _ => ChainOutput::Absent,
+            None => ChainOutput::Absent,
+        }
+    }
+    fn output_confirmed(&self, txid: &[u8; 32], vout: u32) -> ChainOutput {
+        match self.1.iter().find(|o| o.txid == *txid && o.vout == vout) {
+            Some(o) => self.output_in_block(txid, vout, &o.block),
+            None => ChainOutput::Absent,
         }
     }
 }

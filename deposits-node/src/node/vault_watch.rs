@@ -738,17 +738,15 @@ impl crate::Node {
                     .map(|arc| arc.read().unwrap().history.clone())
             };
             let receiver = match local {
-                Some(h) => h,
-                None => {
-                    super::request_handlers::dormancy::relay_chain(
-                        self.fetch_ledger_updates_paginated_filtered(&rid, &[])
-                            .await,
-                    )
-                }
+                Some(h) => self.handler.complete_history(&rid, h),
+                None => self.relay_chain(&rid).await,
             };
+            let view = super::request_handlers::dormancy::MigrationView(vec![self
+                .handler
+                .complete_history(&id, source.clone())]);
             match uncredited_migration_proof(&source, &receiver, confirmed_hash, confirmed) {
                 Some(proof) => {
-                    if let Err(e) = verify_uncredited_migration(&proof, &receiver, &*self.wallet) {
+                    if let Err(e) = verify_uncredited_migration(&proof, &receiver, &*self.wallet, &view) {
                         tracing::warn!(
                             "uncredited-migration proof against {} does not verify: {}",
                             &rid[..8],
@@ -897,7 +895,7 @@ impl crate::Node {
                 let Some(proof) = proof else {
                     continue;
                 };
-                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet) {
+                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet, &super::request_handlers::dormancy::MigrationView(Vec::new())) {
                     tracing::warn!(
                         "unhonoured-obligation proof on {} does not verify: {}",
                         &id[..8],
