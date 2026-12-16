@@ -1784,9 +1784,9 @@ impl Node {
                     if challenge_update.is_some() {
                         match self
                             .nostr
-                            .fetch_spend_challenge_events(
-                                deposits_nostr::KIND_CHALLENGE_ANSWER,
+                            .fetch_challenge_answers(
                                 spent_ledger_id,
+                                &self.parties_held(spent_ledger_id),
                             )
                             .await
                         {

@@ -179,7 +179,21 @@ impl Node {
                     .ok()
                     .and_then(|b| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b).ok())
                 {
-                    crate::node::Node::queue_confiscation_manifest(&request.ledger_id, tx);
+                    // The proposer's, which we checked, now: rebuilt later from our own view, an
+                    // entry signed since may have moved it, and the proposer may publish none.
+                    match request
+                        .params
+                        .get("arms")
+                        .and_then(crate::node::armers::parse_manifest)
+                    {
+                        Some(arms) => {
+                            self.publish_arm_manifest(&request.ledger_id, &tx, 1, &arms)
+                                .await
+                        }
+                        None => {
+                            crate::node::Node::queue_confiscation_manifest(&request.ledger_id, tx)
+                        }
+                    }
                 }
             }
         }
@@ -1248,8 +1262,20 @@ impl Node {
         if updates.is_empty() {
             return Err("fetch updates: relay returned no events".to_string());
         }
-        // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
-        updates = deposits_core::rotation_order::dispute_scope(&updates);
+        // DEP-03 §Arm manifests: the dispute is the one the proposer's arms name, as any judge will
+        // read it. A proposer from before the manifest sends none: the current dispute as we see it.
+        let grounds;
+        match request.params.get("arms") {
+            Some(v) => {
+                let m = crate::node::armers::parse_manifest(v).ok_or("malformed arms")?;
+                (updates, grounds) = Box::pin(self.dispute_proposed(&updates, &m)).await?;
+            }
+            None => {
+                // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
+                updates = deposits_core::rotation_order::dispute_scope(&updates);
+                grounds = Box::pin(self.grounds_verdicts(&updates)).await;
+            }
+        }
         updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
 
         // The operator the vault's quorum began under (DEP-06 §Phase 4).
@@ -1323,8 +1349,6 @@ impl Node {
         let obligations_sats = state.total_deposit_balance() / 1000;
 
         // 6. Lottery participants: the DEP-03 eligibility cut.
-        // DEP-03 §Grounded arms: each disputant's grounds, judged before the cut.
-        let grounds = self.grounds_verdicts(&updates).await;
         let armer_set = crate::node::armers::eligible_armers_grounded(
             &*self.wallet.chain_backend(),
             &updates,
@@ -1351,11 +1375,10 @@ impl Node {
         }
 
         // DEP-06: the recovery voters of the vault's governing QuorumBegin (≤ the fork point).
-        let (recovery_voters, recovery_threshold) = Box::pin(self.lottery_voters(&updates))
-            .await
-            .ok_or_else(|| {
-            "no QuorumBegin by the operator at or before the fork point".to_string()
-        })?;
+        let (recovery_voters, recovery_threshold) =
+            crate::node::armers::lottery_voters_with(&updates, &grounds).ok_or_else(|| {
+                "no QuorumBegin by the operator at or before the fork point".to_string()
+            })?;
 
         tracing::info!(
             "lottery inputs (verifier) for {}: {}",

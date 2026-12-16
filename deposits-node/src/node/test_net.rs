@@ -102,6 +102,22 @@ impl FakeChain {
     pub fn forget(&self, txid: Txid) {
         self.state.lock().unwrap().txs.remove(&txid);
     }
+    /// `tx` as already confirmed in the block at `at`.
+    pub fn confirm_at(&self, tx: Transaction, at: u32) {
+        let id = tx.compute_txid();
+        self.state.lock().unwrap().txs.insert(id, (tx, Some(at)));
+    }
+    /// Every confirmed transaction and its block.
+    pub fn confirmed(&self) -> Vec<(Transaction, u32)> {
+        let s = self.state.lock().unwrap();
+        let mut out: Vec<_> = s
+            .txs
+            .values()
+            .filter_map(|(t, h)| Some((t.clone(), (*h)?)))
+            .collect();
+        out.sort_by_key(|(t, h)| (*h, t.compute_txid()));
+        out
+    }
     pub fn spender(&self, o: OutPoint) -> Option<Transaction> {
         let s = self.state.lock().unwrap();
         s.txs
@@ -368,8 +384,21 @@ pub(crate) async fn spawn_relay() -> String {
                                     if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
                                 }
                                 Ok(ClientMessage::Req { subscription_id, filters }) => {
-                                    let had: Vec<Event> = stored.lock().unwrap().iter()
-                                        .filter(|e| filters.iter().any(|f| f.match_event(e))).cloned().collect();
+                                    // Each filter's newest `limit`, as a relay answers it.
+                                    let had: Vec<Event> = {
+                                        let stored = stored.lock().unwrap();
+                                        let mut take = std::collections::HashSet::new();
+                                        for f in &filters {
+                                            let mut hits: Vec<&Event> = stored.iter()
+                                                .filter(|e| f.match_event(e)).collect();
+                                            if let Some(n) = f.limit {
+                                                hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
+                                                hits.truncate(n);
+                                            }
+                                            take.extend(hits.into_iter().map(|e| e.id));
+                                        }
+                                        stored.iter().filter(|e| take.contains(&e.id)).cloned().collect()
+                                    };
                                     for e in had {
                                         let m = RelayMessage::event(subscription_id.clone(), e);
                                         if out.send(Ws::Text(m.as_json().into())).await.is_err() { return }
