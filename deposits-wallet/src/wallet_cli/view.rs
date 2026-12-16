@@ -37,6 +37,12 @@ pub fn nostr_key(pk: &PublicKey) -> nostr_sdk::PublicKey {
     nostr_sdk::PublicKey::from_slice(&pk.serialize()[1..]).expect("32 bytes")
 }
 
+/// What tells one update from every other: the hash of its whole encoding.
+fn encoding_id(u: &SignedLedgerUpdate) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash};
+    sha256::Hash::hash(&u.tlv_encode()).to_byte_array()
+}
+
 impl LedgerView {
     /// Read the ledger off the relays and say who may answer for it: from here on `transport`
     /// drops a response about this ledger that its operator (or the delegate the operator's own
@@ -88,7 +94,10 @@ impl LedgerView {
     ) -> Vec<SignedLedgerUpdate> {
         let mut fresh = Vec::new();
         for u in updates {
-            if self.seen.insert(u.chain_hash()) {
+            // By the whole encoding, never by a hash: a copy with a key's parity byte flipped has
+            // the update's hashes and verifies, and kept under the hash it kept the update out
+            // (the wallet stopped short of the tip, or went on naming an ousted operator).
+            if self.seen.insert(encoding_id(&u)) {
                 fresh.push(u.clone());
                 self.read.push(u);
             }
@@ -182,12 +191,14 @@ impl LedgerView {
             return;
         };
         let at = std::fs::read_to_string(path.with_extension("at")).ok();
-        let (Some(newest), Ok(text)) = (
-            at.and_then(|t| t.trim().parse::<u64>().ok()),
-            std::fs::read_to_string(&path),
-        ) else {
+        let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
+        // "2 <created_at>". A file that holds the number alone was kept by a wallet that kept
+        // updates by chain hash: an altered copy in it may have kept the update itself out, and
+        // asking only for what is new would never bring that back. Its updates are still read,
+        // and the whole history is asked for once more.
+        let newest = at.and_then(|t| t.trim().strip_prefix("2 ")?.parse::<u64>().ok());
         // Ours, written after each was checked; checked again, since a file is only a file.
         let updates: Vec<_> = text
             .lines()
@@ -195,7 +206,7 @@ impl LedgerView {
             .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
             .collect();
         self.take(updates);
-        self.newest = Some(newest);
+        self.newest = newest;
     }
 
     fn store(&self, fresh: &[SignedLedgerUpdate]) {
@@ -219,7 +230,7 @@ impl LedgerView {
                     .open(path)
             })
             .and_then(|mut f| f.write_all(text.as_bytes()))
-            .and_then(|_| std::fs::write(path.with_extension("at"), newest.to_string()));
+            .and_then(|_| std::fs::write(path.with_extension("at"), format!("2 {newest}")));
         if let Err(e) = written {
             tracing::debug!("could not keep {}: {e}", path.display());
         }

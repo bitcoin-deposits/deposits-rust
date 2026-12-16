@@ -1160,6 +1160,47 @@ mod tests {
                 &grounds,
             );
             assert_eq!(v.is_ok(), excused, "{name}: {v:?}");
+            // A stranger's own update at sequence 0 under the ledger's id, wherever the relay
+            // puts it, changes no verdict. It used to say whose ledger this is: an honest
+            // confiscation no longer rebuilt, and its signers stood to be convicted of an
+            // unauthorised spend (review 2026-12-16; cl-deposits inspect/reader-poison-test.lisp).
+            let stranger = strangers_seq0(&updates[0]);
+            for first in [true, false] {
+                let mut poisoned = updates.clone();
+                poisoned.insert(if first { 0 } else { poisoned.len() }, stranger.clone());
+                let p = rebuild_matching(
+                    &chain,
+                    &lid,
+                    &poisoned,
+                    bitcoin::Network::Signet,
+                    &tx,
+                    Some(h),
+                    &grounds,
+                );
+                assert_eq!(
+                    p.is_ok(),
+                    excused,
+                    "{name}, a stranger's sequence 0 {}: {p:?}",
+                    if first { "first" } else { "last" }
+                );
+            }
         }
+    }
+
+    fn strangers_seq0(like: &SignedLedgerUpdate) -> SignedLedgerUpdate {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        let s = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&s, &SecretKey::from_slice(&[0x55; 32]).unwrap());
+        let mut z = like.clone();
+        z.sequence_number = 0;
+        z.previous_hash = [0; 32];
+        z.operator_id = kp.public_key();
+        z.cosignatures.clear();
+        z.content_hash = z.compute_hash();
+        z.operator_signature = *s
+            .sign_schnorr_no_aux_rand(&Message::from_digest(z.operator_digest()), &kp)
+            .as_ref();
+        assert!(z.verify_authentic().is_ok());
+        z
     }
 }

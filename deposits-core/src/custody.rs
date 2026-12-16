@@ -87,9 +87,60 @@ fn enter_lvs(u: &SignedLedgerUpdate) -> Option<u64> {
     }
 }
 
+/// The first operator of the ledger `updates` belong to: the signer of the `LedgerOpen` the
+/// ledger id derives from, and of nothing else. Anyone can sign an update at sequence 0 under
+/// any ledger's id and publish it; taking the first operator from whichever came first judged
+/// the ledger by a stranger's chain (found by review 2026-12-16; cl-deposits `ledger-open-in`,
+/// vector `reader_poison.json`). The signature is not asked for here: a copy of that
+/// `LedgerOpen` with a forged one names the same operator.
+fn origin_of(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
+    genuine_origin(updates).or_else(|| {
+        if SYNTHETIC_ORIGIN.load(std::sync::atomic::Ordering::Relaxed) {
+            updates
+                .iter()
+                .find(|u| u.sequence_number == 0)
+                .map(|u| u.operator_id)
+        } else {
+            None
+        }
+    })
+}
+
+/// For tests only, and never set outside them: fixtures written before 2026-12-16 (shared
+/// vectors re-signed with test keys, chains built with arbitrary ledger ids) open with an update
+/// that does not derive the id it carries. With this set, a list that holds NO `LedgerOpen`
+/// deriving its id is read as it used to be, from its first update at sequence 0. A list that
+/// holds one is always read from that one. To be removed with those fixtures.
+#[doc(hidden)]
+pub static SYNTHETIC_ORIGIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn genuine_origin(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
+    updates
+        .iter()
+        .filter(|u| u.sequence_number == 0)
+        .find_map(|u| match decode(u) {
+            Some(LedgerOperation::LedgerOpen {
+                operator_id,
+                reserves_id,
+                genesis_block,
+                ..
+            }) if operator_id == u.operator_id
+                && crate::types::LedgerState::compute_ledger_id(
+                    &operator_id,
+                    &reserves_id,
+                    genesis_block,
+                ) == u.ledger_id =>
+            {
+                Some(operator_id)
+            }
+            _ => None,
+        })
+}
+
 impl Custody {
     /// The custody of the ledger `updates` (any order, every signer's) belong to; `None` without
-    /// its sequence 0. A custody change counts once it is complete: the winner's `DisputeAcquire`
+    /// its `LedgerOpen` ([`origin_of`]). A custody change counts once it is complete: the winner's `DisputeAcquire`
     /// is followed on its fork by a `QuorumBegin`, or by another's `DisputeEnter` forking off that
     /// fork at or past the acquire (a dispute of a custodian that has seated no quorum). Before
     /// that the dispute the acquire ends is still the current one.
@@ -102,10 +153,7 @@ impl Custody {
         updates: &'a [SignedLedgerUpdate],
         mut binds: impl FnMut(&Acquisition<'a>) -> bool,
     ) -> Option<Self> {
-        let origin = updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id)?;
+        let origin = origin_of(updates)?;
         let mut custody = Custody {
             spans: vec![Span {
                 custodian: origin,

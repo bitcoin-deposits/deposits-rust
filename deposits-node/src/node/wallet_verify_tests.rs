@@ -247,6 +247,68 @@ async fn only_the_operator_answers_for_its_ledger() {
     assert_eq!(heard.result, said(5));
 }
 
+/// A node answers with its delegate key, and a ledger just opened has no advertisement naming it
+/// (regtest 1216-smoke4: the answer came in 50 ms and the wallet said "timeout"). The answer
+/// carries the operator's signed word for the delegate (DEP-04 §Delegated responders), and a
+/// wallet takes it; without that word it says why it took no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegate_answers_with_the_operators_word_and_without_it_the_wallet_says_why() {
+    use nostr_sdk::{EventBuilder, Keys, Kind, Tag};
+    let net = TestNet::new(100).await;
+    let c = funded(&net);
+    publish_old(&net, &c.updates).await;
+    let w = wallet(&net).await;
+    let delegate = publisher(&net).await;
+    let said = |sats: u64| Some(serde_json::json!({ "balance_msats": sats }));
+    let word = |by: &Keypair, ledger: &str, of: &Keypair| {
+        let event = EventBuilder::new(Kind::Custom(crate::nostr::KIND_RESPONDER_DELEGATION), "")
+            .tags([
+                Tag::identifier(ledger),
+                Tag::public_key(Keys::new(of.secret_key().into()).public_key()),
+            ])
+            .sign_with_keys(&Keys::new(by.secret_key().into()))
+            .unwrap();
+        serde_json::to_value(&event).unwrap()
+    };
+    let lid = id(&c);
+
+    // No word: not taken, and the error says so.
+    let asked = w.request(&lid, "balance_query", serde_json::json!({})).await.unwrap();
+    delegate
+        .send_ledger_response(&asked, &lid, "balance_query", true, said(1), None, None)
+        .await
+        .unwrap();
+    let e = w.wait_for_response(&asked, 3000).await.unwrap_err().to_string();
+    assert!(e.contains("does not vouch") && !e.to_lowercase().contains("timeout"), "{e}");
+
+    // A stranger's word for it, the operator's word for another ledger, the operator's word for
+    // another key: none of them is the operator's word for this key on this ledger.
+    for (name, bad) in [
+        ("a stranger's", word(&kp(66), &lid, &kp(77))),
+        ("for another ledger", word(&kp(OP), &"ab".repeat(32), &kp(77))),
+        ("for another key", word(&kp(OP), &lid, &kp(78))),
+    ] {
+        delegate.set_responder_delegation(&lid, bad);
+        let asked = w.request(&lid, "balance_query", serde_json::json!({})).await.unwrap();
+        delegate
+            .send_ledger_response(&asked, &lid, "balance_query", true, said(2), None, None)
+            .await
+            .unwrap();
+        let heard = w.wait_for_response(&asked, 3000).await;
+        assert!(heard.is_err(), "{name}: took {:?}", heard.map(|r| r.result));
+    }
+
+    // The operator's word: taken.
+    delegate.set_responder_delegation(&lid, word(&kp(OP), &lid, &kp(77)));
+    let asked = w.request(&lid, "balance_query", serde_json::json!({})).await.unwrap();
+    delegate
+        .send_ledger_response(&asked, &lid, "balance_query", true, said(5), None, None)
+        .await
+        .unwrap();
+    let heard = w.wait_for_response(&asked, 20_000).await.unwrap();
+    assert_eq!(heard.result, said(5));
+}
+
 /// A ledger whose chain the relay does not return from its genesis is unverified, and says so:
 /// nothing on it is shown as the ledger's, and no request that moves value is sent about it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -501,4 +563,104 @@ async fn a_funding_address_needs_the_offers_cosignature() {
         &deposit(US)
     )
     .is_err());
+}
+
+/// A node's own answers carry the word: signed with its operator key, for the delegate key its
+/// transport signs with, for the ledger asked about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_vouches_for_its_delegate_in_its_answers() {
+    let net = TestNet::new(100).await;
+    let n = net.node(1).await;
+    let lid = "cd".repeat(32);
+    let word = n.node.nostr.responder_delegation(&lid).await;
+    let operator = nostr_sdk::PublicKey::from_slice(&n.kp.x_only_public_key().0.serialize()).unwrap();
+    match n.node.nostr.delegate_pubkey() {
+        Some(delegate) if delegate.x_only_public_key().0 != n.kp.x_only_public_key().0 => {
+            let delegate =
+                nostr_sdk::PublicKey::from_slice(&delegate.x_only_public_key().0.serialize())
+                    .unwrap();
+            let word = word.expect("a node that answers with a delegate key vouches for it");
+            assert!(crate::nostr::delegation_names(&word, &operator, &lid, &delegate));
+            assert!(!crate::nostr::delegation_names(&word, &operator, &"ab".repeat(32), &delegate));
+        }
+        // it answers with the operator's own key: nothing to vouch for
+        _ => assert!(word.is_none()),
+    }
+}
+
+fn delegation_vector() -> serde_json::Value {
+    use nostr_sdk::{EventBuilder, Keys, Kind, Tag, Timestamp};
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/verified_chain.json")).unwrap();
+    let lid = v["cases"][0]["ledger_id"].as_str().unwrap().to_string();
+    let x = |k: &Keypair| Keys::new(k.secret_key().into()).public_key();
+    let word = |kind: u16, by: &Keypair, ledger: &str, of: &Keypair| {
+        let event = EventBuilder::new(Kind::Custom(kind), "")
+            .tags([Tag::identifier(ledger), Tag::public_key(x(of))])
+            .custom_created_at(Timestamp::from(1_797_000_000))
+            .sign_with_keys(&Keys::new(by.secret_key().into()))
+            .unwrap();
+        serde_json::to_value(&event).unwrap()
+    };
+    let k = crate::nostr::KIND_RESPONDER_DELEGATION;
+    let good = word(k, &kp(OP), &lid, &kp(77));
+    let mut forged = good.clone();
+    forged["sig"] = serde_json::json!("00".repeat(64));
+    let cases = vec![
+        ("the operator's word for the delegate on this ledger", good.clone(), true),
+        ("a stranger's word", word(k, &kp(66), &lid, &kp(77)), false),
+        ("the delegate's own word", word(k, &kp(77), &lid, &kp(77)), false),
+        ("the operator's word for another ledger", word(k, &kp(OP), &"ab".repeat(32), &kp(77)), false),
+        ("the operator's word for another key", word(k, &kp(OP), &lid, &kp(78)), false),
+        ("another kind of event", word(1, &kp(OP), &lid, &kp(77)), false),
+        ("a signature that does not verify", forged, false),
+        ("no delegation", serde_json::Value::Null, false),
+    ];
+    let response = crate::nostr::LedgerResponse {
+        success: true,
+        result: Some(serde_json::json!({ "balance_msats": 5 })),
+        error: None,
+        request_id: String::new(),
+        ledger_id: String::new(),
+        event_id: String::new(),
+        timestamp: 0,
+        responder_pubkey: None,
+        delegation: Some(good),
+    };
+    serde_json::json!({
+        "description": "DEP-04 Delegated responders (shared deposits-rust / cl-deposits; generated by deposits-rust, wallet_verify_tests::write_delegation_vector). A response signed by `delegate` (x-only) about `ledger_id`, whose operator is `operator` (x-only; the ledger is verified_chain.json's first case), counts when its content carries a delegation: a Nostr event of kind 9115 signed by the operator, tags d = the ledger id and p = the delegate. delegate_secret is the test key that signs such a response. response_content is the content of a real response, as deposits-rust sends it.",
+        "ledger_id": lid,
+        "operator": x(&kp(OP)).to_hex(),
+        "delegate": x(&kp(77)).to_hex(),
+        "delegate_secret": hex::encode(kp(77).secret_key().secret_bytes()),
+        "response_content": serde_json::to_string(&response).unwrap(),
+        "cases": cases.into_iter().map(|(name, delegation, counts)| serde_json::json!({
+            "name": name, "delegation": delegation, "counts": counts,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `WRITE_DELEGATION_VECTOR=1` rewrites tests/vectors/delegated_response.json.
+#[test]
+fn delegation_vector_matches() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/delegated_response.json");
+    if std::env::var("WRITE_DELEGATION_VECTOR").is_ok() {
+        std::fs::write(path, serde_json::to_string_pretty(&delegation_vector()).unwrap()).unwrap();
+    }
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let key = |k: &str| nostr_sdk::PublicKey::from_hex(v[k].as_str().unwrap()).unwrap();
+    let lid = v["ledger_id"].as_str().unwrap();
+    assert_eq!(v["cases"].as_array().unwrap().len(), 8);
+    for c in v["cases"].as_array().unwrap() {
+        assert_eq!(
+            crate::nostr::delegation_names(&c["delegation"], &key("operator"), lid, &key("delegate")),
+            c["counts"].as_bool().unwrap(),
+            "{}",
+            c["name"]
+        );
+    }
+    // the content of a real response parses, and its delegation is the first case's
+    let r: crate::nostr::LedgerResponse =
+        serde_json::from_str(v["response_content"].as_str().unwrap()).unwrap();
+    assert!(crate::nostr::delegation_names(&r.delegation.unwrap(), &key("operator"), lid, &key("delegate")));
 }
