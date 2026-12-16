@@ -152,11 +152,16 @@ pub async fn health_chains(args: &[String]) -> Result<(), Box<dyn std::error::Er
         }
 
         let mut chain_ok = true;
-        let mut prev_hash = [0u8; 32];
+        // The node holds the newest entries only: the chain is checked from the first one held.
+        let first = &ledger.history[0];
+        let mut prev_hash = match first.sequence_number {
+            0 => [0u8; 32],
+            _ => first.previous_hash,
+        };
 
-        for (i, update) in ledger.history.iter().enumerate() {
+        for (i, update) in (first.sequence_number..).zip(ledger.history.iter()) {
             // Check sequence
-            if update.sequence_number != i as u64 {
+            if update.sequence_number != i {
                 println!(
                     "  Chain:      BREAK at seq {} (expected {})",
                     update.sequence_number, i
@@ -190,7 +195,7 @@ pub async fn health_chains(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 break;
             }
 
-            prev_hash = update.content_hash;
+            prev_hash = update.chain_hash();
         }
 
         if chain_ok {

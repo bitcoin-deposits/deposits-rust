@@ -478,7 +478,10 @@ impl Ledger {
     /// Returns the number of updates added (1 for normal, 1+N for gap fill with N pending).
     pub fn append_signed_update(&mut self, update: SignedLedgerUpdate) -> usize {
         let seq = update.sequence_number;
-        let expected_seq = self.history.len() as u64;
+        // By sequence, never by position: the history may have lost its front (a node keeps the
+        // newest entries in memory), and its length then says nothing of the tip.
+        let first = self.history.first().map_or(0, |u| u.sequence_number);
+        let expected_seq = self.history.last().map_or(0, |u| u.sequence_number + 1);
 
         // Normal case: appending in order
         if seq == expected_seq {
@@ -490,7 +493,11 @@ impl Ledger {
         // Already have this update (duplicate)
         if seq < expected_seq {
             // Update in place if this has better signatures
-            if let Some(existing) = self.history.get_mut(seq as usize) {
+            let at = seq.checked_sub(first).map(|i| i as usize);
+            if let Some(existing) = at
+                .and_then(|i| self.history.get_mut(i))
+                .filter(|u| u.sequence_number == seq)
+            {
                 // Preserve existing cosignatures if the new copy has none
                 if !update.cosignatures.is_empty() || existing.cosignatures.is_empty() {
                     *existing = update;
@@ -512,7 +519,7 @@ impl Ledger {
     fn flush_pending_updates(&mut self) -> usize {
         let mut flushed = 0;
         loop {
-            let next_seq = self.history.len() as u64;
+            let next_seq = self.history.last().map_or(0, |u| u.sequence_number + 1);
             if let Some(update) = self.protocol.pending_updates.remove(&next_seq) {
                 self.history.push(update);
                 flushed += 1;
@@ -2717,6 +2724,33 @@ mod tests {
         let secp = bitcoin::secp256k1::Secp256k1::new();
         let sk = bitcoin::secp256k1::SecretKey::from_slice(&[2u8; 32]).unwrap();
         PublicKey::from_secret_key(&secp, &sk)
+    }
+
+    /// A node keeps the newest updates in memory: the tail it holds is indexed by sequence, not by
+    /// position, when an update is appended, repeated or fills a gap.
+    #[test]
+    fn a_history_that_lost_its_front_is_appended_to_by_sequence() {
+        let update = |seq: u64, mark: u8| SignedLedgerUpdate {
+            message: vec![mark],
+            message_type: 0,
+            operator_id: test_pubkey(),
+            ledger_id: [0; 32],
+            sequence_number: seq,
+            previous_hash: [0; 32],
+            content_hash: [mark; 32],
+            block_height: 0,
+            block_hash: [0; 32],
+            operator_signature: [0; 64],
+            cosignatures: Vec::new(),
+        };
+        let mut l = Ledger::new_as_operator(test_pubkey(), "r".into(), 0);
+        l.history = (7..10).map(|s| update(s, 0)).collect();
+        assert_eq!(l.append_signed_update(update(11, 0)), 0, "ahead of a gap");
+        assert_eq!(l.append_signed_update(update(10, 0)), 2, "fills it");
+        l.append_signed_update(update(8, 1));
+        l.append_signed_update(update(1, 1));
+        let held: Vec<_> = l.history.iter().map(|u| (u.sequence_number, u.message[0])).collect();
+        assert_eq!(held, [(7, 0), (8, 1), (9, 0), (10, 0), (11, 0)]);
     }
 
     /// DEP-05 "When a quorum_expired dispute ends" / DEP-06 "Losers yield": where a
