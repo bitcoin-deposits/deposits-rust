@@ -35,6 +35,13 @@ impl Node {
         // DEP-10 §Obligation Limits: an offer or an invoice is a promise to credit. Once it
         // is paid the credit is owed, and the state machine refuses a credit past reserves, so
         // the room is checked now against every promise still open: never after the payer paid.
+        // A ledger that has not begun a quorum and declared no reserves is not held to it:
+        // nothing is bonded and no one cosigns it. One with a quorum always is.
+        if ledger.state.reserves_amount == 0
+            && ledger.state.quorum_state == deposits_core::types::QuorumState::PreQuorum
+        {
+            return None;
+        }
         let promised = self.promised_msats(ledger_id, &ledger.state);
         refuse_promise(
             ledger.state.reserves_amount,
@@ -81,8 +88,8 @@ impl Node {
 }
 
 /// Why a promise of `additional` msats may not be made on a ledger with `reserves`, `owed` to
-/// its deposits and `promised` in promises still open; `None` when it fits. No ledger is exempt:
-/// one that declared no reserves can promise nothing. Vector: `reserve_rules.json` (`promises`).
+/// its deposits and `promised` in promises still open; `None` when it fits. Vector:
+/// `reserve_rules.json` (`promises`).
 pub(crate) fn refuse_promise(
     reserves: u64,
     owed: u64,

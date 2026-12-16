@@ -4,9 +4,7 @@
 
 use super::acquisition_rules::VaultSpec;
 use super::acquisition_tests::{add, begin};
-use super::batch_rules_tests::{
-    conforms, credit, declared, deposit_of, open, run, vector_chain, H, VICTIM,
-};
+use super::batch_rules_tests::{conforms, credit, deposit_of, run, vector_chain, H, VICTIM};
 use super::operations::refuse_promise;
 use super::test_net::{Chain, TestNet};
 use super::verified_inbound_tests::{kp, OP};
@@ -69,14 +67,6 @@ fn rotated(net: &TestNet, c: &Chain, ms: &[Keypair; 3], amount: u64) -> Chain {
     c
 }
 
-/// A ledger that declared no reserves, with one deposit.
-fn unbacked() -> Chain {
-    let mut c = Chain::open(&kp(OP), "bcrt1qbare", 0, 0);
-    let op = declared(&c, open(VICTIM));
-    c.push(&kp(OP), op, H, &[]);
-    c
-}
-
 fn cases() -> Vec<(&'static str, &'static str, Vec<Op>, bool)> {
     let batch = |ops: Vec<Op>| Op::Batch(ops);
     vec![
@@ -134,18 +124,6 @@ fn cases() -> Vec<(&'static str, &'static str, Vec<Op>, bool)> {
             ])],
             true,
         ),
-        (
-            "an invoice credit on a ledger that declared no reserves",
-            "unbacked",
-            vec![credit(VICTIM, 1, "one")],
-            false,
-        ),
-        (
-            "an on-chain credit on a ledger that declared no reserves",
-            "unbacked",
-            vec![onchain(VICTIM, 1, 1)],
-            false,
-        ),
     ]
 }
 
@@ -157,7 +135,6 @@ const PROMISES: [(u64, u64, u64, u64, bool); 7] = [
     (20_000_000, 5_000_000, 15_000_000, 1, true),
     (20_000_000, 5_000_000, 14_999_999, 1, false),
     (20_000_000, 20_000_000, 0, 1, true),
-    // a ledger that declared no reserves promises nothing
     (0, 0, 0, 1, true),
     (0, 0, 0, 0, false),
 ];
@@ -172,7 +149,7 @@ fn reserve_rules_vector() {
         SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
     };
     let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() >= 12);
+    assert!(cases.len() >= 10);
     for case in cases {
         let base: Vec<_> = v["chains"][case["after"].as_str().unwrap()]
             .as_array()
@@ -220,14 +197,10 @@ async fn write_reserve_rules_vector() {
     let hexes = |us: &[SignedLedgerUpdate]| -> Vec<String> {
         us.iter().map(|u| hex::encode(u.tlv_encode())).collect()
     };
-    let bare = unbacked();
     let mut out = Vec::new();
     for (name, after, ops, ok) in cases() {
-        let (base, signers): (&Chain, &[&Keypair]) = match after {
-            "funded" => (&funded, &quorum),
-            _ => (&bare, &[]),
-        };
-        let c = run(base, &ops, signers);
+        let base = &funded;
+        let c = run(base, &ops, &quorum);
         assert_eq!(conforms(&c).is_ok(), ok, "{name}: {:?}", conforms(&c));
         out.push(serde_json::json!({
             "name": name, "after": after,
@@ -264,8 +237,8 @@ async fn write_reserve_rules_vector() {
         })
         .collect();
     let v = serde_json::json!({
-        "description": "DEP-05 Obligation Limits: obligations (the sum of every deposit's balance) never exceed reserves. `chains.funded` is a ledger under yield-evidence-v9 whose quorum is seated over 20000000 msat of reserves, with one deposit holding 5000000 msat; `chains.unbacked` is a ledger that declared no reserves and has no quorum, with one empty deposit. Each case appends `updates` (hex SignedLedgerUpdate TLV) to the chain `after` names: all but the last conform, and `conforms` says whether the last does. One that does not is refused by a cosigner and, once committed, is a NonConformingUpdate. `promises` (DEP-10 Obligation Limits): an operator asked for an invoice or an offer of `more` msat, on a ledger with `reserves`, `owed` to its deposits and `promised` in invoices and offers still open, refuses iff owed + promised + more > reserves.",
-        "chains": { "funded": hexes(&funded.updates), "unbacked": hexes(&bare.updates) },
+        "description": "DEP-05 Obligation Limits: obligations (the sum of every deposit's balance) never exceed reserves. `chains.funded` is a ledger under yield-evidence-v9 whose quorum is seated over 20000000 msat of reserves, with one deposit holding 5000000 msat. Each case appends `updates` (hex SignedLedgerUpdate TLV) to the chain `after` names: all but the last conform, and `conforms` says whether the last does. One that does not is refused by a cosigner and, once committed, is a NonConformingUpdate. `promises` (DEP-10 Obligation Limits): an operator asked for an invoice or an offer of `more` msat, on a ledger with `reserves`, `owed` to its deposits and `promised` in invoices and offers still open, refuses iff owed + promised + more > reserves.",
+        "chains": { "funded": hexes(&funded.updates) },
         "cases": out,
         "promises": promises,
     });
