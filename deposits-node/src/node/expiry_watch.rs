@@ -243,12 +243,52 @@ pub(crate) fn rungs_seen(
 }
 
 /// Our expiry forks (by key) whose re-establishment after the fork point has its rotation spend
-/// confirmed, as the stand-down pass found it (strict-lottery-v8). A fork's ground does not
-/// un-answer, so an entry is never removed. Read by `Node::our_fork_kinds`; a fork not in it
-/// counts as unconfirmed until the next pass, which is also the pass that yields it.
+/// confirmed, as the stand-down pass last found it (strict-lottery-v8): one confirmation in the
+/// best chain as it is now, so every pass judges it again and a reorganisation that takes the
+/// spend out of its block takes the fork out of the set ([`note_reestablishment`]). Read by
+/// `Node::our_fork_kinds`; a fork not in it counts as unconfirmed until the next pass, which is
+/// also the pass that yields it.
 pub(crate) static REESTABLISHMENT_CONFIRMED: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::OnceLock::new();
+
+/// Whether some rung of some QuorumBegin in `rungs_after` is in a block of the best chain now, as
+/// `block_of` answers: `None` if no rung is known to be and the chain did not answer for one.
+pub(crate) fn rotation_spend_confirmed_now<E>(
+    rungs_after: &[Vec<[u8; 32]>],
+    block_of: impl Fn(bitcoin::Txid) -> Result<Option<u32>, E>,
+) -> Option<bool> {
+    use bitcoin::hashes::Hash as _;
+    let mut unanswered = false;
+    for t in rungs_after.iter().flatten() {
+        match block_of(bitcoin::Txid::from_byte_array(*t)) {
+            Ok(Some(_)) => return Some(true),
+            Ok(None) => {}
+            Err(_) => unanswered = true,
+        }
+    }
+    (!unanswered).then_some(false)
+}
+
+/// One pass's answer for our expiry fork `fork_key`, into `confirmed` (see
+/// [`REESTABLISHMENT_CONFIRMED`]): in when its re-establishment's spend is in a block now, out
+/// when it is not (never re-established, or reorganised out); as it was when the chain did not say.
+pub(crate) fn note_reestablishment(
+    confirmed: &mut std::collections::HashSet<String>,
+    fork_key: &str,
+    reestablished: bool,
+    spend_confirmed: Option<bool>,
+) {
+    match spend_confirmed {
+        Some(true) if reestablished => {
+            confirmed.insert(fork_key.to_string());
+        }
+        Some(_) => {
+            confirmed.remove(fork_key);
+        }
+        None => {}
+    }
+}
 
 /// `QuorumBegin` rungs after a fork point, per (base ledger id, fork point): (every update after the
 /// fork point and below this sequence has been seen, in memory or read from the persisted log;
@@ -484,7 +524,9 @@ impl Node {
         // its persisted log: read once per base and fork point, then kept current from the
         // window itself (see PERSISTED_RUNGS), so the log is not re-read as the window scrolls.
         let mut live = live;
-        for (_, base_id, _, _, _, _, _, rungs_after, below_window) in live.iter_mut() {
+        // Forks whose rungs could not be read this pass: their answer stays as it was.
+        let mut unread = std::collections::HashSet::new();
+        for (fork_key, base_id, _, _, _, _, _, rungs_after, below_window) in live.iter_mut() {
             let Some((lvs, window_start, window_end)) = *below_window else {
                 continue;
             };
@@ -506,6 +548,7 @@ impl Node {
             })
             .await;
             let Ok((entry, rungs)) = judged else {
+                unread.insert(fork_key.clone());
                 continue;
             };
             if let Some(entry) = entry {
@@ -522,29 +565,31 @@ impl Node {
         // Under v8 a stand-down also needs the re-establishment's spend confirmed: some rung of
         // some QuorumBegin after the fork point in a block (regtest, 2026-11-15: we yielded our
         // armed stake while our own confiscation sat in the mempool, and it then confirmed).
-        use bitcoin::hashes::Hash as _;
-        let rotation_spend_confirmed = |rungs_after: &Vec<Vec<[u8; 32]>>| {
-            rungs_after.iter().any(|rungs| {
-                rungs.iter().any(|t| {
-                    matches!(
-                        self.wallet
-                            .tx_block_height(bitcoin::Txid::from_byte_array(*t)),
-                        Ok(Some(_))
-                    )
-                })
-            })
-        };
+        // One confirmation in the best chain as it is now (DEP-05 sets no deeper depth), so the
+        // answer is this pass's and no earlier one's: a reorganisation un-answers it.
         let candidates: Vec<Live> = live
             .into_iter()
             .filter(|(fork_key, _, reason, expiry, _, reestablished, on_spend, rungs_after, _)| {
-                let spent = !*on_spend || rotation_spend_confirmed(rungs_after);
-                if *on_spend && *reestablished && spent {
-                    // For the fork choice (`Node::our_fork_kinds`): this fork's ground is answered.
-                    REESTABLISHMENT_CONFIRMED
-                        .get_or_init(Default::default)
-                        .lock()
-                        .unwrap()
-                        .insert(fork_key.clone());
+                let confirmed = if !*on_spend {
+                    Some(true)
+                } else if unread.contains(fork_key) {
+                    None
+                } else {
+                    rotation_spend_confirmed_now(rungs_after, |t| self.wallet.tx_block_height(t))
+                };
+                let spent = confirmed == Some(true);
+                if *on_spend {
+                    // For the fork choice (`Node::our_fork_kinds`): whether this fork's ground is
+                    // answered, as of this pass.
+                    note_reestablishment(
+                        &mut REESTABLISHMENT_CONFIRMED
+                            .get_or_init(Default::default)
+                            .lock()
+                            .unwrap(),
+                        fork_key,
+                        *reestablished,
+                        confirmed,
+                    );
                 }
                 (*reestablished || expiry_dispute_stands_down(reason, *expiry, height)) && spent
             })

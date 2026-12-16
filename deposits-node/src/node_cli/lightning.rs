@@ -267,8 +267,8 @@ async fn lightning_open_locks(args: &[String]) -> Result<(), Box<dyn std::error:
 /// lock. Recovery for locks whose payment never settled and whose fund-timeout
 /// is still far off.
 ///
-/// Safety: by default only releases locks the LN backend reports as FAILED or
-/// NOT-FOUND (definitely not in-flight). PENDING locks — or all locks when the
+/// Safety: by default only releases locks the LN backend reports as FAILED.
+/// PENDING locks, locks the backend has no record of — or all locks when the
 /// backend is unreachable — require `--force` (the operator asserting, after
 /// checking their LN node, that the payment did not settle; force-failing a
 /// settled payment refunds the depositor while the operator already paid out).
@@ -338,10 +338,12 @@ async fn lightning_release_locks(args: &[String]) -> Result<(), Box<dyn std::err
     let mut skipped = 0u64;
     for (lid, pid, deposit_id, amount) in targets {
         let hex_id = hex::encode(pid);
+        // Decided over all the attempts the backend lists for the hash (a failed part beside
+        // a pending one is in flight).
         let status = payments
             .as_ref()
-            .and_then(|ps| ps.iter().find(|p| p.id == hex_id));
-        let in_flight = matches!(status, Some(p) if p.status == PaymentStatus::Pending);
+            .and_then(|ps| crate::node::ln_settle::decisive(ps, &hex_id));
+        let failed = matches!(status, Some(p) if p.status == PaymentStatus::Failed);
         let succeeded = matches!(status, Some(p) if p.status == PaymentStatus::Succeeded);
 
         if succeeded {
@@ -352,10 +354,17 @@ async fn lightning_release_locks(args: &[String]) -> Result<(), Box<dyn std::err
             skipped += 1;
             continue;
         }
-        if in_flight && !force {
+        // Only a FAILED on record is released unasked. No record is not "never sent": the
+        // backend may have pruned the payment, or be about to send it.
+        if !failed && !force {
             println!(
-                "  skip {}… — PENDING in backend; use --force to release anyway",
-                &hex_id[..16]
+                "  skip {}… — {} in backend; use --force to release anyway",
+                &hex_id[..16],
+                if status.is_some() {
+                    "PENDING"
+                } else {
+                    "no record (forgotten is not never sent)"
+                }
             );
             skipped += 1;
             continue;

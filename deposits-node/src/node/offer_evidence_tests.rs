@@ -228,10 +228,10 @@ async fn what_the_chain_cannot_show_yet_is_judged_again() {
     assert_eq!(w.parked(), 0);
 }
 
-/// The winner of the ledger credits what its confiscation left unpaid: a payment its own chain shows,
-/// declaring the balances each update leaves, and nothing on a fork's record alone.
+/// The winner of the ledger owes what its confiscation left unpaid: a payment its own chain shows,
+/// and nothing on a fork's record alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_winner_credits_the_payments_its_chain_shows() {
+async fn the_winner_owes_the_payments_its_chain_shows() {
     let w = World::new().await;
     let paid = w.pay(9000);
     w.net.mine(80, &[&w.m]);
@@ -281,26 +281,14 @@ async fn the_winner_credits_the_payments_its_chain_shows() {
     }
     w.m.hold(&won);
     let id = hex::encode(won.id);
-    assert_eq!(w.m.node.credit_residue(&id, &id, conf).await.unwrap(), 2);
-    let held = w.m.ledger(&id).history;
-    let ops = super::test_net::ops(&held[won.updates.len()..]);
-    let declared = |c: &Option<deposits_core::messages::BalanceCommitment>, sats: u64| {
-        c.as_ref()
-            .is_some_and(|c| (c.balance_after, c.locked_after) == (sats * 1000, 0))
-    };
-    match &ops[..] {
-        [LedgerOperation::DepositOpen {
-            commitment: opened, ..
-        }, LedgerOperation::OnchainCredit {
-            txid,
-            amount,
-            commitment,
-            ..
-        }] => {
-            assert_eq!((txid, *amount), (paid.txid.as_byte_array(), 9_000_000));
-            assert!(declared(opened, 0) && declared(commitment, 9000), "{ops:?}");
-        }
-        _ => panic!("{ops:?}"),
+    let (owed, _) = w.m.node.residue_owed(&id).await.unwrap().unwrap();
+    match &owed.items[..] {
+        [super::residue::Item {
+            msats: 9_000_000,
+            duty: true,
+            kind: super::residue::ItemKind::Payment { out, .. },
+        }] => assert_eq!(*out, paid),
+        _ => panic!("{owed:?}"),
     }
 }
 

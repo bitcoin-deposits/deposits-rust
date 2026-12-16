@@ -169,7 +169,9 @@ impl ClnBackend {
             ))
         })?;
         if let Some(err) = resp.error {
-            return Err(Error::Wallet(format!(
+            // CLN's own answer (for `pay`: it ran the payment and gave up, or declined it),
+            // unlike every error above, which says nothing about what CLN did.
+            return Err(crate::lightning_backend::refused(format!(
                 "CLN {} returned error {}: {}",
                 method, err.code, err.message
             )));
@@ -280,6 +282,24 @@ struct ClnSendPay {
     amount_msat: Option<u64>,
     #[serde(default)]
     payment_preimage: Option<String>,
+    /// Unix seconds the attempt was made.
+    #[serde(default)]
+    created_at: u64,
+}
+
+/// How long after its newest attempt a payment whose every attempt failed is still taken as
+/// pending: `listsendpays` lists attempts, and between two attempts of one `pay` (which retries
+/// for 60 s by default) every listed attempt has failed while the payment has not.
+const CLN_FAILED_QUIET_SECS: u64 = 180;
+
+/// A listed attempt's status as far as the payment is concerned (see
+/// [`CLN_FAILED_QUIET_SECS`]).
+fn cln_attempt_status(status: &str, created_at: u64, now: u64) -> PaymentStatus {
+    match status {
+        "complete" => PaymentStatus::Succeeded,
+        "failed" if now.saturating_sub(created_at) > CLN_FAILED_QUIET_SECS => PaymentStatus::Failed,
+        _ => PaymentStatus::Pending,
+    }
 }
 
 #[derive(Deserialize)]
@@ -293,6 +313,9 @@ struct ClnInvoice {
     status: String,
     #[serde(default)]
     payment_preimage: Option<String>,
+    /// What was paid to it: a number of msat, or "123msat" on older versions.
+    #[serde(default)]
+    amount_received_msat: Option<serde_json::Value>,
 }
 
 /// Boltz `holdinvoice` response — `{"bolt11": "..."}` (observed v0.3.3).
@@ -425,9 +448,24 @@ impl LightningBackend for ClnBackend {
         // CLN's `pay` is sync — returns when the payment terminates.
         let resp: ClnPayResp = self.call("pay", serde_json::json!({ "bolt11": invoice }))?;
         if resp.status == "failed" {
-            return Err(Error::Wallet(format!(
+            return Err(crate::lightning_backend::refused(format!(
                 "CLN pay failed: payment_hash={} preimage={}",
                 resp.payment_hash, resp.payment_preimage
+            )));
+        }
+        Ok(resp.payment_hash)
+    }
+
+    fn pay_invoice_with_fee_cap(&self, invoice: &str, max_fee_msat: u64) -> Result<String, Error> {
+        // DEP-10 §Operator-direct pay step 3: routing capped at the depositor's fee budget.
+        let resp: ClnPayResp = self.call(
+            "pay",
+            serde_json::json!({ "bolt11": invoice, "maxfee": max_fee_msat }),
+        )?;
+        if resp.status == "failed" {
+            return Err(crate::lightning_backend::refused(format!(
+                "CLN pay failed: payment_hash={}",
+                resp.payment_hash
             )));
         }
         Ok(resp.payment_hash)
@@ -439,7 +477,7 @@ impl LightningBackend for ClnBackend {
             serde_json::json!({ "bolt11": invoice, "amount_msat": amount_msat }),
         )?;
         if resp.status == "failed" {
-            return Err(Error::Wallet(format!(
+            return Err(crate::lightning_backend::refused(format!(
                 "CLN pay_with_amount failed: payment_hash={}",
                 resp.payment_hash
             )));
@@ -475,20 +513,50 @@ impl LightningBackend for ClnBackend {
 
     fn list_payments(&self) -> Result<Vec<PaymentInfo>, Error> {
         let resp: ClnListsendpays = self.call("listsendpays", serde_json::json!({}))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // One entry per attempt: the caller decides a payment over all of a hash's entries
+        // (`ln_settle::decisive`).
         Ok(resp
             .payments
             .into_iter()
             .map(|p| PaymentInfo {
                 id: p.payment_hash,
-                status: match p.status.as_str() {
-                    "complete" => PaymentStatus::Succeeded,
-                    "failed" => PaymentStatus::Failed,
-                    _ => PaymentStatus::Pending,
-                },
+                status: cln_attempt_status(&p.status, p.created_at, now),
                 amount_msat: p.amount_msat,
                 preimage_hex: p.payment_preimage,
             })
             .collect())
+    }
+
+    fn invoice_states(
+        &self,
+        payment_hashes_hex: &[String],
+    ) -> Result<Vec<crate::lightning_backend::InvoiceState>, Error> {
+        use crate::lightning_backend::InvoiceState;
+        // `listinvoices` per hash: `listsendpays` is what this node paid, never what it was paid.
+        payment_hashes_hex
+            .iter()
+            .map(|h| {
+                let resp: ClnListinvoices =
+                    self.call("listinvoices", serde_json::json!({ "payment_hash": h }))?;
+                Ok(match resp.invoices.into_iter().next() {
+                    None => InvoiceState::Unknown,
+                    Some(i) if i.status == "paid" => InvoiceState::Settled {
+                        received_msat: i.amount_received_msat.and_then(|v| match v {
+                            serde_json::Value::Number(n) => n.as_u64(),
+                            serde_json::Value::String(s) => s.trim_end_matches("msat").parse().ok(),
+                            _ => None,
+                        }),
+                    },
+                    // CLN marks an invoice expired only with nothing held for it.
+                    Some(i) if i.status == "expired" => InvoiceState::Gone,
+                    Some(_) => InvoiceState::Open,
+                })
+            })
+            .collect()
     }
 
     fn get_payment_preimage(&self, payment_id_hex: &str) -> Result<Option<[u8; 32]>, Error> {

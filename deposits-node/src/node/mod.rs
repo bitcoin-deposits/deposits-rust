@@ -470,6 +470,8 @@ pub struct Node {
     /// ledger; each is asked once before we settle for fewer.
     pub(crate) acquisition_asked:
         Mutex<HashMap<String, std::collections::HashSet<bitcoin::secp256k1::PublicKey>>>,
+    /// DEP-06 §Residue: the last pass over each acquired ledger's residue since we started.
+    pub(crate) residue_passes: Mutex<HashMap<String, residue::Pass>>,
     /// Answers to the `acquisition_sign` requests in flight, by request id.
     pub(crate) acquisition_answers:
         Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>,
@@ -826,6 +828,12 @@ mod reserve_rules_tests;
 #[cfg(test)]
 mod promise_policy_tests;
 #[cfg(test)]
+mod ln_settle_tests;
+#[cfg(test)]
+mod rung_finality_tests;
+#[cfg(test)]
+mod ln_credit_tests;
+#[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;
@@ -845,8 +853,10 @@ pub mod lottery_recovery;
 pub mod main_loop;
 pub mod operations;
 pub(crate) mod promise_policy;
+pub(crate) mod ln_settle;
 pub mod parked_proofs;
 pub mod rearm;
+pub mod residue;
 pub mod replacement_collateral;
 pub(crate) mod request_auth;
 pub mod request_handlers;

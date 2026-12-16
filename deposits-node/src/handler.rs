@@ -397,7 +397,8 @@ pub struct DepositsHandler {
     /// Per ledger whose latest `QuorumBegin` has left the in-memory history: that update, read
     /// once from the disk log (a newer one would be in memory).
     pub latest_quorum_begins: Mutex<HashMap<String, Option<SignedLedgerUpdate>>>,
-    /// Rung-0 txids of recorded rotations a rung of which the chain has seen (executed).
+    /// Rung-0 txids of recorded rotations a rung of which has the confirmations a QuorumBegin's
+    /// spend is asked for (executed, for good).
     pub executed_rotations: Mutex<std::collections::HashSet<bitcoin::Txid>>,
     /// Per ledger: consecutive automatic-rotation failures and when the next attempt is due.
     pub rotation_backoff: Mutex<HashMap<String, (u32, std::time::Instant)>>,

@@ -162,6 +162,11 @@ impl Node {
                 let Some(total) = p.get("total_msats").and_then(|v| v.as_u64()) else {
                     return err("total_msats required");
                 };
+                // The accept it took over may still wait for what the confiscation left (DEP-06
+                // §Residue).
+                if self.residue_held(&ledger_id) != Ok(0) {
+                    return err("the residue of its confiscation is not credited yet");
+                }
                 let hash = sha256::Hash::hash(&bytes).to_byte_array();
                 // DEP-20 §8.3: the migration pays our current vault script.
                 let Some(spk) = state

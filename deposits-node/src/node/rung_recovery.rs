@@ -284,15 +284,24 @@ impl Node {
         {
             return RecordedRotation::Executed;
         }
-        if rotation_rungs
-            .iter()
-            .any(|t| self.tx_known_to_chain(bitcoin::Txid::from_byte_array(*t)))
-        {
-            self.handler
-                .executed_rotations
-                .lock()
-                .unwrap()
-                .insert(rung0);
+        let rungs = || {
+            rotation_rungs
+                .iter()
+                .map(|t| bitcoin::Txid::from_byte_array(*t))
+        };
+        if rungs().any(|t| self.tx_known_to_chain(t)) {
+            // Remembered only once a rung has the confirmations a QuorumBegin's spend is asked
+            // for (its vault spent since or not). A rung in the mempool can be evicted or
+            // replaced, one in a shallow block reorganised out: until then the chain is asked
+            // each time, and a rotation it no longer knows is unexecuted again.
+            let settled = self.acquisition_confs().max(1);
+            if rungs().any(|t| self.tx_confs(t) >= settled) {
+                self.handler
+                    .executed_rotations
+                    .lock()
+                    .unwrap()
+                    .insert(rung0);
+            }
             return RecordedRotation::Executed;
         }
         RecordedRotation::Unexecuted(qb)

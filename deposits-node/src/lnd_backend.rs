@@ -56,7 +56,14 @@ impl LndBackend {
         tls_cert_pem: Option<&[u8]>,
         insecure: bool,
     ) -> Result<Self, Error> {
-        let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30));
+        // How long we wait for LND's answer. `LND_HTTP_TIMEOUT_SECS` overrides the 30 s. Our
+        // giving up says nothing about what LND did with the request: a pay call blocks for as
+        // long as its HTLC is held.
+        let secs = std::env::var("LND_HTTP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
+        let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(secs));
         if insecure {
             builder = builder.danger_accept_invalid_certs(true);
         } else if let Some(pem) = tls_cert_pem {
@@ -323,6 +330,9 @@ struct LndInvoice {
     /// gateway produces (modern gateways emit the name).
     #[serde(default)]
     state: String,
+    /// What was paid to it, msat (int64 as a JSON string).
+    #[serde(default)]
+    amt_paid_msat: String,
     /// Per-HTLC detail; populated once HTLCs arrive. `expiry_height` is the
     /// CLTV height at which the HTLC times out — the bridge's upper bound
     /// for its on-ledger lock timeout.
@@ -437,7 +447,24 @@ impl LightningBackend for LndBackend {
         let body = serde_json::json!({ "payment_request": invoice });
         let resp: LndSendResp = self.post("/v1/channels/transactions", &body)?;
         if !resp.payment_error.is_empty() {
-            return Err(Error::Wallet(format!(
+            return Err(crate::lightning_backend::refused(format!(
+                "LND pay_invoice failed: {}",
+                resp.payment_error
+            )));
+        }
+        Ok(resp.payment_hash)
+    }
+
+    fn pay_invoice_with_fee_cap(&self, invoice: &str, max_fee_msat: u64) -> Result<String, Error> {
+        // DEP-10 §Operator-direct pay step 3: routing capped at the depositor's fee budget.
+        // (Without `fee_limit` LND's own default applied, whatever was locked.)
+        let body = serde_json::json!({
+            "payment_request": invoice,
+            "fee_limit": { "fixed_msat": max_fee_msat.to_string() },
+        });
+        let resp: LndSendResp = self.post("/v1/channels/transactions", &body)?;
+        if !resp.payment_error.is_empty() {
+            return Err(crate::lightning_backend::refused(format!(
                 "LND pay_invoice failed: {}",
                 resp.payment_error
             )));
@@ -452,7 +479,7 @@ impl LightningBackend for LndBackend {
         });
         let resp: LndSendResp = self.post("/v1/channels/transactions", &body)?;
         if !resp.payment_error.is_empty() {
-            return Err(Error::Wallet(format!(
+            return Err(crate::lightning_backend::refused(format!(
                 "LND pay_invoice_with_amount failed: {}",
                 resp.payment_error
             )));
@@ -496,6 +523,40 @@ impl LightningBackend for LndBackend {
                     .then_some(p.payment_preimage),
             })
             .collect())
+    }
+
+    fn invoice_states(
+        &self,
+        payment_hashes_hex: &[String],
+    ) -> Result<Vec<crate::lightning_backend::InvoiceState>, Error> {
+        use crate::lightning_backend::InvoiceState;
+        // LookupInvoice per hash: `/v1/payments` is what this node paid, never what it was paid.
+        payment_hashes_hex
+            .iter()
+            .map(|h| {
+                Ok(match self.lookup_invoice(h)? {
+                    None => InvoiceState::Unknown,
+                    Some(i) if i.settled || i.state == "SETTLED" => InvoiceState::Settled {
+                        received_msat: i.amt_paid_msat.parse().ok(),
+                    },
+                    Some(i) if i.state == "CANCELED" => InvoiceState::Gone,
+                    Some(i) if i.state == "ACCEPTED" => InvoiceState::Accepted,
+                    Some(_) => InvoiceState::Open,
+                })
+            })
+            .collect()
+    }
+
+    fn own_invoice_preimage(&self, payment_hash_hex: &str) -> Result<Option<[u8; 32]>, Error> {
+        // LND holds the preimage of an invoice it issued from the start, settled or not.
+        let Some(invoice) = self.lookup_invoice(payment_hash_hex)? else {
+            return Ok(None);
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let bytes = STANDARD
+            .decode(&invoice.r_preimage)
+            .map_err(|e| Error::Wallet(format!("LND r_preimage base64: {}", e)))?;
+        Ok(<[u8; 32]>::try_from(bytes.as_slice()).ok())
     }
 
     fn get_payment_preimage(&self, payment_id_hex: &str) -> Result<Option<[u8; 32]>, Error> {
