@@ -4540,6 +4540,25 @@ pub fn migration_output(
     }
 }
 
+/// The most hex of a source ledger's chain a proof we make carries: a relay takes events up to
+/// 70 kB, and a proof it refuses convicts nobody.
+const CARRIED_CHAIN_HEX: usize = 40_000;
+
+impl FraudProof {
+    /// This migration proof with `chain`, its source ledger's updates, beside it, for judges whose
+    /// relays withhold that ledger; unchanged when they are too long.
+    pub fn with_source_chain(mut self, chain: &[crate::types::SignedLedgerUpdate]) -> Self {
+        use crate::tlv::TlvEncode;
+        let hexes: Vec<String> = chain.iter().map(|u| hex::encode(u.tlv_encode())).collect();
+        if let FraudEvidence::UncreditedMigration { source_chain, .. } = &mut self.evidence {
+            if hexes.iter().map(String::len).sum::<usize>() <= CARRIED_CHAIN_HEX {
+                *source_chain = hexes;
+            }
+        }
+        self
+    }
+}
+
 /// The most updates of a source ledger's chain a proof may carry.
 pub const MAX_SOURCE_CHAIN: usize = 10_000;
 

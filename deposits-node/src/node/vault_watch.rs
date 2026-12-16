@@ -761,7 +761,7 @@ impl crate::Node {
                     );
                     self.migrations_done.lock().unwrap().insert(key);
                     let b = FraudBroadcast {
-                        proof,
+                        proof: proof.with_source_chain(&view.0[0]),
                         embedding: None,
                         causal_chain: Vec::new(),
                     };

@@ -417,10 +417,11 @@ async fn a_receiver_that_credits_nothing_is_convicted_on_its_sources_chain() {
         assert_eq!(w.parked(), 1);
         if carried {
             let hash = p.proof_hash();
-            if let FraudEvidence::UncreditedMigration { source_chain, .. } = &mut p.evidence {
-                let all = w.src.updates.iter();
-                *source_chain = all.map(|u| hex::encode(u.tlv_encode())).collect();
-            }
+            p = p.with_source_chain(&w.src.updates);
+            let FraudEvidence::UncreditedMigration { source_chain, .. } = &p.evidence else {
+                panic!("a migration proof")
+            };
+            assert_eq!(source_chain.len(), w.src.updates.len());
             assert_eq!(p.proof_hash(), hash);
         } else {
             w.publish(&w.src).await;
