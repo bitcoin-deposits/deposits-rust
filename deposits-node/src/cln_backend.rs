@@ -302,6 +302,15 @@ fn cln_attempt_status(status: &str, created_at: u64, now: u64) -> PaymentStatus 
     }
 }
 
+fn cln_preimage(hex_str: &str) -> Result<[u8; 32], Error> {
+    let bytes =
+        hex::decode(hex_str).map_err(|e| Error::Wallet(format!("CLN preimage hex: {}", e)))?;
+    let n = bytes.len();
+    bytes
+        .try_into()
+        .map_err(|_| Error::Wallet(format!("CLN preimage wrong length: {n} bytes")))
+}
+
 #[derive(Deserialize)]
 struct ClnListinvoices {
     invoices: Vec<ClnInvoice>,
@@ -337,6 +346,15 @@ struct ClnHoldInvoiceEntry {
     state: String,
     #[serde(default)]
     htlcs: Vec<ClnHoldHtlc>,
+}
+
+/// The hold plugin cancels a held invoice this many blocks before its HTLC expires
+/// (`hold-expiry-deadline`, 3 by default). `CLN_HOLD_EXPIRY_DEADLINE` for one set otherwise.
+fn hold_expiry_deadline() -> u32 {
+    std::env::var("CLN_HOLD_EXPIRY_DEADLINE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3)
 }
 
 #[derive(Deserialize)]
@@ -584,37 +602,35 @@ impl LightningBackend for ClnBackend {
             .collect()
     }
 
-    fn get_payment_preimage(&self, payment_id_hex: &str) -> Result<Option<[u8; 32]>, Error> {
-        // Trait's get_payment_preimage is "given a payment_hash, give me the
-        // preimage" — used on the self-pay path where the daemon settles an
-        // invoice it issued. For CLN: listinvoices, filter by payment_hash,
-        // return preimage if status=paid.
+    fn own_invoice_preimage(&self, payment_hash_hex: &str) -> Result<Option<[u8; 32]>, Error> {
+        // listinvoices, by payment_hash: CLN gives the preimage once status=paid.
         let resp: ClnListinvoices = self.call(
             "listinvoices",
-            serde_json::json!({ "payment_hash": payment_id_hex }),
+            serde_json::json!({ "payment_hash": payment_hash_hex }),
         )?;
-        let inv = match resp.invoices.into_iter().next() {
-            Some(i) => i,
-            None => return Ok(None),
-        };
-        if inv.status != "paid" {
-            return Ok(None);
+        resp.invoices
+            .into_iter()
+            .find(|i| i.status == "paid")
+            .and_then(|i| i.payment_preimage)
+            .map(|p| cln_preimage(&p))
+            .transpose()
+    }
+
+    fn get_payment_preimage(&self, payment_id_hex: &str) -> Result<Option<[u8; 32]>, Error> {
+        // Two places it can live: an invoice we issued, and a payment we made (listsendpays,
+        // status=complete). Only the first was looked at: a payment this node made never gave its
+        // preimage, and a bridge on CLN paid invoices and claimed none of the locks.
+        if let Some(p) = self.own_invoice_preimage(payment_id_hex)? {
+            return Ok(Some(p));
         }
-        let hex_str = match inv.payment_preimage {
-            Some(p) => p,
-            None => return Ok(None),
-        };
-        let bytes =
-            hex::decode(&hex_str).map_err(|e| Error::Wallet(format!("CLN preimage hex: {}", e)))?;
-        if bytes.len() != 32 {
-            return Err(Error::Wallet(format!(
-                "CLN preimage wrong length: {} bytes",
-                bytes.len()
-            )));
-        }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&bytes);
-        Ok(Some(out))
+        self.list_payments()?
+            .into_iter()
+            .filter(|p| {
+                p.id.eq_ignore_ascii_case(payment_id_hex) && p.status == PaymentStatus::Succeeded
+            })
+            .find_map(|p| p.preimage_hex)
+            .map(|p| cln_preimage(&p))
+            .transpose()
     }
 
     // ── Hold invoices — via the BoltzExchange hold plugin (see module docs) ─
@@ -696,14 +712,16 @@ impl LightningBackend for ClnBackend {
             "paid" => Ok(HoldInvoiceState::Settled),
             "cancelled" | "canceled" => Ok(HoldInvoiceState::Canceled),
             "accepted" => Ok(HoldInvoiceState::Accepted {
-                // Min across held HTLCs — the earliest expiry is the binding
+                // Min across held HTLCs — the earliest expiry, less the blocks
+                // before it at which the plugin cancels, is the binding
                 // deadline for the bridge's on-ledger lock.
                 htlc_expiry_height: inv
                     .htlcs
                     .iter()
                     .filter(|h| h.state.eq_ignore_ascii_case("accepted"))
                     .map(|h| h.cltv_expiry)
-                    .min(),
+                    .min()
+                    .map(|h| h.saturating_sub(hold_expiry_deadline())),
             }),
             _ => Ok(HoldInvoiceState::Open),
         }
@@ -744,6 +762,56 @@ mod tests {
     fn cln_backend_implements_lightning_backend() {
         fn assert_backend<T: LightningBackend>() {}
         assert_backend::<ClnBackend>();
+    }
+
+    /// A CLN that answers each method with a fixed result.
+    fn fake_cln(dir: &std::path::Path, answers: serde_json::Value) -> ClnBackend {
+        let path = dir.join("lightning-rpc");
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let mut line = String::new();
+                BufReader::new(&c).read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let result = &answers[req["method"].as_str().unwrap()];
+                writeln!(c, "{}", serde_json::json!({ "id": 1, "result": result })).unwrap();
+            }
+        });
+        ClnBackend::new(path)
+    }
+
+    /// The preimage of a payment this node made is in `listsendpays`. (Only `listinvoices` was
+    /// read: a bridge on CLN paid, and never had a preimage to claim the lock with.)
+    #[test]
+    fn a_payment_we_made_gives_its_preimage() {
+        let (hash, own) = ("aa".repeat(32), "bb".repeat(32));
+        let dir = tempfile::tempdir().unwrap();
+        let cln = fake_cln(
+            dir.path(),
+            serde_json::json!({
+                "listinvoices": { "invoices": [] },
+                "listsendpays": { "payments": [
+                    { "payment_hash": own, "status": "complete", "payment_preimage": "02".repeat(32) },
+                    { "payment_hash": hash, "status": "failed", "created_at": 1 },
+                    { "payment_hash": hash, "status": "complete", "payment_preimage": "01".repeat(32) },
+                ] },
+                "listholdinvoices": { "holdinvoices": [ { "state": "accepted", "htlcs": [
+                    { "state": "accepted", "cltv_expiry": 230 },
+                    { "state": "cancelled", "cltv_expiry": 110 },
+                ] } ] },
+            }),
+        );
+        assert_eq!(cln.get_payment_preimage(&hash).unwrap(), Some([1; 32]));
+        assert_eq!(cln.get_payment_preimage(&"cc".repeat(32)).unwrap(), None);
+        assert_eq!(cln.own_invoice_preimage(&hash).unwrap(), None);
+        // And a held HTLC is ours until the plugin lets it go, 3 blocks before it expires.
+        assert_eq!(
+            cln.lookup_hold_invoice(&hash).unwrap(),
+            HoldInvoiceState::Accepted {
+                htlc_expiry_height: Some(227)
+            }
+        );
     }
 
     /// CLN's `getinfo` shape — we parse a small subset.

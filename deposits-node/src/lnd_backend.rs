@@ -340,8 +340,36 @@ struct LndInvoice {
     htlcs: Vec<LndInvoiceHtlc>,
 }
 
+/// LND refuses a `cltv_limit` above its `max-cltv-expiry` (2016 by default).
+const MAX_CLTV_LIMIT: u32 = 2016;
+
+/// LND cancels an accepted hold invoice this many blocks before its HTLC expires, so as not to be
+/// force-closed on (`invoices.holdexpirydelta`: 12 by default, 18 from v0.21): past that height
+/// the preimage claims nothing. `LND_HOLD_EXPIRY_DELTA` for a node configured otherwise.
+fn hold_expiry_delta() -> u32 {
+    std::env::var("LND_HOLD_EXPIRY_DELTA")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(18)
+}
+
+/// The height at which LND lets go of what it holds for an invoice: the earliest expiry among
+/// the HTLCs still held, less [`hold_expiry_delta`].
+fn held_until(htlcs: &[LndInvoiceHtlc], delta: u32) -> Option<u32> {
+    htlcs
+        .iter()
+        .filter(|h| h.state != "CANCELED")
+        .map(|h| h.expiry_height)
+        .filter(|&h| h > 0)
+        .min()
+        .map(|h| h.saturating_sub(delta))
+}
+
 #[derive(Deserialize)]
 struct LndInvoiceHtlc {
+    /// "ACCEPTED" | "SETTLED" | "CANCELED".
+    #[serde(default)]
+    state: String,
     #[serde(default)]
     expiry_height: u32,
 }
@@ -485,7 +513,7 @@ impl LightningBackend for LndBackend {
         // `cltv_limit`: the most blocks of timelock the whole route may carry.
         let mut body = serde_json::json!({
             "payment_request": invoice,
-            "cltv_limit": max_cltv_blocks,
+            "cltv_limit": max_cltv_blocks.min(MAX_CLTV_LIMIT),
         });
         if let Some(fee) = max_fee_msat {
             body["fee_limit"] = serde_json::json!({ "fixed_msat": fee.to_string() });
@@ -697,12 +725,7 @@ impl LightningBackend for LndBackend {
             "SETTLED" => Ok(HoldInvoiceState::Settled),
             "CANCELED" => Ok(HoldInvoiceState::Canceled),
             "ACCEPTED" => Ok(HoldInvoiceState::Accepted {
-                htlc_expiry_height: invoice
-                    .htlcs
-                    .iter()
-                    .map(|h| h.expiry_height)
-                    .filter(|&h| h > 0)
-                    .min(),
+                htlc_expiry_height: held_until(&invoice.htlcs, hold_expiry_delta()),
             }),
             // "OPEN", "", or anything unrecognized: no HTLCs parked yet.
             _ => Ok(HoldInvoiceState::Open),
@@ -750,6 +773,21 @@ mod tests {
     fn lnd_backend_implements_lightning_backend() {
         fn assert_backend<T: LightningBackend>() {}
         assert_backend::<LndBackend>();
+    }
+
+    /// A held HTLC is ours to claim until LND cancels the invoice, not until it expires: 18 blocks
+    /// before (12 until v0.21). The bridge locked up to 6 before the expiry, and a reveal in the
+    /// blocks between settled nothing.
+    #[test]
+    fn a_hold_ends_before_its_htlc_does() {
+        let htlcs: Vec<LndInvoiceHtlc> = serde_json::from_str(
+            r#"[{"state":"ACCEPTED","expiry_height":230},{"state":"ACCEPTED","expiry_height":225},
+                {"state":"CANCELED","expiry_height":110}]"#,
+        )
+        .unwrap();
+        assert_eq!(held_until(&htlcs, 18), Some(207));
+        assert_eq!(held_until(&[], 18), None);
+        assert_eq!(hold_expiry_delta(), 18);
     }
 
     /// LND emits balance fields as strings (grpc-gateway convention). Parse
