@@ -86,7 +86,7 @@ async fn sign_once_guard(
         .map_err(|e| format!("Failed to fetch events: {}", e))?;
     for event in events.iter() {
         let Ok(bytes) = BASE64.decode(&event.content) else { continue };
-        let Ok(u) = SignedLedgerUpdate::tlv_decode(&bytes) else { continue };
+        let Ok(u) = SignedLedgerUpdate::decode_authentic(&bytes) else { continue };
         if u.operator_id == draft.operator_id
             && u.ledger_id == draft.ledger_id
             && (u.sequence_number == draft.sequence_number
@@ -2954,7 +2954,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             let updates: Vec<SignedLedgerUpdate> = events
                 .iter()
                 .filter_map(|e| BASE64.decode(&e.content).ok())
-                .filter_map(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+                .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
                 .collect();
             judge_own_yield(&config, &updates, &our_pubkey, &our_latest, &operation, current_block_height)
                 .map_err(|e| format!("{e} (give the reason with `recovery release`)"))?;

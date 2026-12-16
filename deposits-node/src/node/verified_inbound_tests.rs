@@ -756,7 +756,7 @@ async fn we_never_sign_the_operators_update() {
     let (m, c) = member(&net, 2, 0).await;
     let lvs = c.updates.len() as u64 - 1;
     let fork = m.node.create_dispute_fork(&id(&c), lvs, false).unwrap();
-    m.node.sign_last_update(&fork).unwrap();
+    assert!(m.node.sign_last_update(&fork).is_err());
     assert_eq!(m.ledger(&fork).history.last(), Some(&last(&c)));
 }
 
