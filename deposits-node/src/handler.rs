@@ -2134,12 +2134,9 @@ impl DepositsHandler {
         completed: &[SignedLedgerUpdate],
         first: u64,
     ) -> Option<Vec<SignedLedgerUpdate>> {
-        let file = self
-            .data_dir
-            .join("ledgers")
-            .join(format!("{ledger_id}.jsonl"));
-        let rows =
-            Self::read_persisted_history_at(&self.data_dir, ledger_id).filter(|_| file.exists())?;
+        let file = self.data_dir.join("ledgers").join(format!("{ledger_id}.jsonl"));
+        let rows = Self::read_persisted_history_at(&self.data_dir, ledger_id)
+            .filter(|_| file.exists())?;
         let mut by_hash: HashMap<[u8; 32], SignedLedgerUpdate> = rows
             .into_iter()
             .filter(|u| u.sequence_number < first)
@@ -4416,10 +4413,7 @@ mod tests {
         arc.write().unwrap().history.push(mk_update(us, 10, 0x53));
         arc.write().unwrap().state.sequence = 10;
         assert!(!handler.promote_dispute_fork_to_base(&id).unwrap());
-        assert_eq!(
-            arc.read().unwrap().history.last().unwrap().sequence_number,
-            10
-        );
+        assert_eq!(arc.read().unwrap().history.last().unwrap().sequence_number, 10);
     }
 
     /// Regression: the Nostr `created_at` recorded on first broadcast must
