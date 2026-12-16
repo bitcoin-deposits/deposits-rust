@@ -239,11 +239,23 @@ async fn only_the_operator_answers_for_its_ledger() {
         "took a stranger's answer: {:?}",
         heard.map(|r| r.result)
     );
-    operator
-        .send_ledger_response(&asked, &id(&c), "balance_query", true, said(5), None, None)
-        .await
-        .unwrap();
-    let heard = w.wait_for_response(&asked, 20_000).await.unwrap();
+    // Listening before it is sent: an answer that arrives between two waits is heard by neither
+    // (the transport listens only while it waits), and under load this one did.
+    let c_id = id(&c);
+    let (heard, sent) = tokio::join!(
+        w.wait_for_response(&asked, 20_000),
+        operator.send_ledger_response(
+            &asked,
+            &c_id,
+            "balance_query",
+            true,
+            said(5),
+            None,
+            None
+        ),
+    );
+    sent.unwrap();
+    let heard = heard.unwrap();
     assert_eq!(heard.result, said(5));
 }
 
