@@ -370,6 +370,23 @@ pub(crate) struct VaultWatchState {
     pub done: std::collections::BTreeSet<String>,
 }
 
+/// The last `cap` of `have` of each `owner`, in order.
+fn keep_newest<T, K: std::hash::Hash + Eq>(
+    have: &mut Vec<T>,
+    cap: usize,
+    owner: impl Fn(&T) -> K,
+) {
+    let mut left: std::collections::HashMap<K, usize> = Default::default();
+    for t in have.iter() {
+        *left.entry(owner(t)).or_default() += 1;
+    }
+    have.retain(|t| {
+        let n = left.get_mut(&owner(t)).expect("counted");
+        *n -= 1;
+        *n < cap
+    });
+}
+
 impl crate::Node {
     /// Scan the blocks that are now `VAULT_SPEND_GRACE_BLOCKS` deep for spends
     /// of any replicated ledger's vault, and report each theft found.
@@ -953,7 +970,10 @@ impl crate::Node {
         pool.extend(relay);
         match self
             .nostr
-            .fetch_spend_challenge_events(deposits_nostr::KIND_CHALLENGE_ANSWER, &theft.ledger_id)
+            .fetch_challenge_answers(
+                &theft.ledger_id,
+                &super::confiscation_rebuild::ledger_parties(&history),
+            )
             .await
         {
             Ok(answers) => self.keep_challenge_answers(&theft.ledger_id, &answers),
@@ -980,12 +1000,26 @@ impl crate::Node {
         (answered, readable)
     }
 
-    /// Kind 9112 contents: keep the answering updates of `ledger_id`.
-    pub(crate) fn keep_challenge_answers(&self, ledger_id: &str, answers: &[serde_json::Value]) {
+    /// The keys of everyone seated on or operating `ledger_id`, as our replica has it.
+    pub(crate) fn parties_held(&self, ledger_id: &str) -> Vec<[u8; 32]> {
+        let l = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+        l.map(|l| super::confiscation_rebuild::ledger_parties(&l.read().unwrap().history))
+            .unwrap_or_default()
+    }
+
+    /// Kind 9112 contents: keep the answering updates of `ledger_id`, the newest 64 of each key
+    /// seated on or operating it and 64 of everyone else's together. One bound for all let any
+    /// key push an honest member's out.
+    pub(crate) fn keep_challenge_answers<A>(
+        &self,
+        ledger_id: &str,
+        answers: &[(A, serde_json::Value)],
+    ) {
         use base64::Engine;
+        let parties = self.parties_held(ledger_id);
         let mut map = self.handler.spend_answers.lock().unwrap();
         let have = map.entry(ledger_id.to_string()).or_default();
-        for a in answers {
+        for (_, a) in answers {
             for b in a
                 .get("updates")
                 .and_then(|u| u.as_array())
@@ -1009,10 +1043,10 @@ impl crate::Node {
                 }
             }
         }
-        let n = have.len();
-        if n > 64 {
-            have.drain(..n - 64);
-        }
+        keep_newest(have, 64, |u| {
+            let x = u.operator_id.x_only_public_key().0.serialize();
+            parties.contains(&x).then_some(x)
+        });
     }
 
     /// DEP-06 §Spend challenge: record a `QuorumChallenge` of `theft`'s spend on a ledger we
