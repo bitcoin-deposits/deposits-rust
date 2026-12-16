@@ -452,6 +452,23 @@ impl LightningBackend for LndBackend {
         Ok(resp.payment_hash)
     }
 
+    fn pay_invoice_with_fee_cap(&self, invoice: &str, max_fee_msat: u64) -> Result<String, Error> {
+        // DEP-10 §Operator-direct pay step 3: routing capped at the depositor's fee budget.
+        // (Without `fee_limit` LND's own default applied, whatever was locked.)
+        let body = serde_json::json!({
+            "payment_request": invoice,
+            "fee_limit": { "fixed_msat": max_fee_msat.to_string() },
+        });
+        let resp: LndSendResp = self.post("/v1/channels/transactions", &body)?;
+        if !resp.payment_error.is_empty() {
+            return Err(crate::lightning_backend::refused(format!(
+                "LND pay_invoice failed: {}",
+                resp.payment_error
+            )));
+        }
+        Ok(resp.payment_hash)
+    }
+
     fn pay_invoice_with_amount(&self, invoice: &str, amount_msat: u64) -> Result<String, Error> {
         let body = serde_json::json!({
             "payment_request": invoice,

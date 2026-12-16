@@ -453,6 +453,21 @@ impl LightningBackend for ClnBackend {
         Ok(resp.payment_hash)
     }
 
+    fn pay_invoice_with_fee_cap(&self, invoice: &str, max_fee_msat: u64) -> Result<String, Error> {
+        // DEP-10 §Operator-direct pay step 3: routing capped at the depositor's fee budget.
+        let resp: ClnPayResp = self.call(
+            "pay",
+            serde_json::json!({ "bolt11": invoice, "maxfee": max_fee_msat }),
+        )?;
+        if resp.status == "failed" {
+            return Err(crate::lightning_backend::refused(format!(
+                "CLN pay failed: payment_hash={}",
+                resp.payment_hash
+            )));
+        }
+        Ok(resp.payment_hash)
+    }
+
     fn pay_invoice_with_amount(&self, invoice: &str, amount_msat: u64) -> Result<String, Error> {
         let resp: ClnPayResp = self.call(
             "pay",

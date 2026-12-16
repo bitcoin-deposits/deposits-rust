@@ -43,6 +43,8 @@ struct Lnd {
     pays: HashMap<String, Pay>,
     /// Answers nothing: every connection is dropped.
     down: bool,
+    /// The `fee_limit.fixed_msat` of each pay call.
+    fee_limits: Vec<Option<String>>,
 }
 
 fn fake_lnd() -> Arc<Mutex<Lnd>> {
@@ -94,6 +96,8 @@ fn fake_lnd() -> Arc<Mutex<Lnd>> {
                         .unwrap_or_default();
                     let pay = {
                         let mut st = st.lock().unwrap();
+                        st.fee_limits
+                            .push(req["fee_limit"]["fixed_msat"].as_str().map(str::to_string));
                         let pay = st.pays.entry(hash.clone()).or_default();
                         if pay.becomes.is_some() {
                             pay.listed = pay.becomes;
@@ -160,6 +164,8 @@ struct World {
     deposit: [u8; 16],
     lnd: Arc<Mutex<Lnd>>,
     nonce: u64,
+    /// The fee budget of the next locks.
+    fee: Option<u64>,
 }
 
 impl World {
@@ -234,7 +240,7 @@ impl World {
             nonce: self.nonce,
             expiry: 100_000,
             timeout_height: None,
-            fee: None,
+            fee: self.fee,
             witness: deposits_core::types::DescriptorWitness { stack: vec![] },
             commitment: None,
         };
@@ -253,7 +259,7 @@ impl World {
             serde_json::json!({
                 "descriptor": format!("pk({})", self.owner.public_key()), "invoice": invoice,
                 "payment_hash": hash.to_string(), "amount_msats": 4_000_000, "nonce": self.nonce,
-                "expiry": 100_000, "witness": witness,
+                "expiry": 100_000, "witness": witness, "fee_msats": self.fee,
             }),
         );
         self.op.node.process_pay_invoice_request(&r).await
@@ -319,6 +325,7 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
         deposit,
         lnd,
         nonce: 0,
+        fee: None,
     };
     let seed = w.request(
         0xaa,
@@ -453,8 +460,15 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
     //    released at once.
     let refused = [10u8; 32];
     w.set(refused, |p| p.error = "invoice expired");
+    w.fee = Some(40_000);
     let (ok, _, why) = w.pay(refused).await;
+    w.fee = None;
     assert!(!ok && why.unwrap().contains("invoice expired"));
+    assert_eq!(
+        w.lnd.lock().unwrap().fee_limits.last().unwrap().as_deref(),
+        Some("40000"),
+        "routing is capped at the depositor's fee budget (DEP-10 step 3)"
+    );
     assert_eq!(
         w.payer().1,
         0,
