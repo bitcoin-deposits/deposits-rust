@@ -219,12 +219,13 @@ impl crate::Node {
             w.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
         for (faulted_ledger_id, watch) in watches {
-            let (members, chain) = {
+            let (members, chain, custody_start) = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 match ledgers.get(&faulted_ledger_id) {
                     Some(arc) => {
                         let l = arc.read().unwrap();
-                        (l.state.quorum_members.clone(), l.history.clone())
+                        let start = l.state.custody_start();
+                        (l.state.quorum_members.clone(), l.history.clone(), start)
                     }
                     None => continue,
                 }
@@ -235,7 +236,13 @@ impl crate::Node {
             let updates = self
                 .fetch_all_ledger_updates_paginated(&faulted_ledger_id)
                 .await;
-            let acted = collect_acting_members(&updates);
+            // In this dispute: what a member did in one the ledger has left behind is no answer.
+            let current: Vec<SignedLedgerUpdate> = updates
+                .iter()
+                .filter(|u| custody_start == 0 || u.sequence_number > custody_start)
+                .cloned()
+                .collect();
+            let acted = collect_acting_members(&current);
             let mut all = chain.clone();
             all.extend(updates.iter().cloned());
             let hash_hex = hex::encode(watch.original.proof_hash());

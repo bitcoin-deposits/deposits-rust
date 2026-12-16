@@ -15,7 +15,7 @@ use deposits_protocol::fraud::{
     verify_non_conforming_update, FraudEvidence, FraudProof, FraudProofType,
 };
 use deposits_protocol::messages::{LedgerOperation, QuorumMemberRef};
-use deposits_protocol::tlv::TlvEncode;
+use deposits_protocol::tlv::{TlvDecode, TlvEncode};
 // This crate has no descriptor evaluator, so these verifier calls pass
 // `AllowAll`: witnesses are not judged here. Nodes pass deposits-core's
 // `Dep16Authorizer`; the witness cases are tested in
@@ -1076,6 +1076,183 @@ fn a_custodians_faults_are_found() {
         find_non_conforming_update(&over, &successor, &AllowAll).map(|f| f.0),
         Some(7)
     );
+}
+
+/// A member of the custodian's quorum that saw the custodian's fraud and did nothing is derelict, as
+/// one of a first operator's is (DEP-19 §6): the fraud verifies on the whole chain, and what the
+/// member did in the dispute the custodian won is no answer to this one.
+#[test]
+fn a_custodians_quorum_member_can_be_derelict() {
+    use deposits_protocol::fraud::{verify_equivocation, verify_inactive_quorum_member};
+    use deposits_protocol::types::CosignEntry;
+    const DISCLOSER: u8 = 11;
+    let enter = |lvs: u64, reason: &str, proof: Option<[u8; 32]>| LedgerOperation::DisputeEnter {
+        last_valid_sequence: lvs,
+        reason: reason.into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: proof,
+        fraud_proof: None,
+    };
+    let LedgerOperation::QuorumBegin {
+        reserves_id,
+        amount,
+        quorum_expiry,
+        collateral_amount,
+        protocol_version,
+        ..
+    } = LedgerOperation::tlv_decode(&ledger_c_prefix()[1].message).unwrap()
+    else {
+        panic!("seq 1 is the QuorumBegin")
+    };
+    let begin = LedgerOperation::QuorumBegin {
+        exit_cutoff_height: None,
+        exit_outputs: Vec::new(),
+        splice_in_outpoint: None,
+        splice_in_amount: None,
+        reference_feerate: None,
+        dormancy_outputs: Vec::new(),
+        migration_manifest: Vec::new(),
+        migration_receiver: None,
+        migration_vout: None,
+        consumed_notice: None,
+        rotation_rungs: vec![],
+        max_op_expiry_blocks: None,
+        reserves_id,
+        spending_txid: [0; 32],
+        new_outpoint_txid: [5; 32],
+        new_outpoint_vout: 0,
+        amount,
+        quorum_expiry,
+        ledger_hash: [0; 32],
+        quorum_members: vec![
+            QuorumMemberRef::pubkey_only(pubkey(MEMBER)),
+            QuorumMemberRef::pubkey_only(pubkey(DISCLOSER)),
+        ],
+        collateral_amount,
+        protocol_version,
+    };
+    let after = |u: &SignedLedgerUpdate, by: u8, op: &LedgerOperation| {
+        let seq = u.sequence_number + 1;
+        signed_update(seq, ledger(), u.chain_hash(), by, &op.tlv_encode(), false)
+    };
+    let mut held = taken_over();
+    let qb = after(held.last().unwrap(), SUCCESSOR, &begin);
+    held.push(qb.clone());
+    let mut seen = after(&qb, SUCCESSOR, &credit(30, 1));
+    let other = after(&qb, SUCCESSOR, &credit(31, 1));
+    let secp = Secp256k1::new();
+    let member = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[MEMBER; 32]).unwrap());
+    seen.cosignatures = vec![CosignEntry {
+        cosigner_pubkey: pubkey(MEMBER),
+        cosign_signature: secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(seen.cosign_digest(&[0; 32])), &member)
+            .serialize(),
+        member_ledger_hash: [0; 32],
+    }];
+    // the operator's signature covers the cosignatures
+    let operator =
+        Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[SUCCESSOR; 32]).unwrap());
+    seen.operator_signature = secp
+        .sign_schnorr_no_aux_rand(&Message::from_digest(seen.operator_digest()), &operator)
+        .serialize();
+    let fraud = equivocation(&seen, &other);
+    held.extend([seen.clone(), other]);
+    verify_equivocation(&fraud, &held).unwrap();
+
+    let disclosure = after(
+        &qb,
+        DISCLOSER,
+        &enter(qb.sequence_number, "fraud_proof", Some(fraud.proof_hash())),
+    );
+    held.push(disclosure.clone());
+    // the member fought the first operator, not this one
+    let first = held[3].clone();
+    held.push(after(&first, MEMBER, &enter(3, "fraud_proof", None)));
+
+    // and kept operating its own ledger past the default window
+    let mut own = signed_update(
+        0,
+        [8; 32],
+        [0; 32],
+        MEMBER,
+        &genesis_op().tlv_encode(),
+        false,
+    );
+    own.block_height = deposits_protocol::fraud::DEFAULT_DISPUTE_RESPONSE_BLOCKS;
+    own.content_hash = own.compute_hash();
+    own.operator_signature = secp
+        .sign_schnorr_no_aux_rand(&Message::from_digest(own.operator_digest()), &member)
+        .serialize();
+    let own = [own];
+    let proof = FraudProof {
+        proof_type: FraudProofType::DisputeDereliction,
+        accused: hex::encode(pubkey(MEMBER).serialize()),
+        ledger_id: hex::encode([8; 32]),
+        evidence: FraudEvidence::DisputeDereliction {
+            original_fraud_hash: hex::encode(fraud.proof_hash()),
+            original_proof: Box::new(fraud),
+            disclosure_update: hex::encode(disclosure.tlv_encode()),
+            quorum_begin_update: hex::encode(qb.tlv_encode()),
+            visibility_update: hex::encode(seen.tlv_encode()),
+            member_ledger_id: hex::encode([8; 32]),
+            member_active_sequence: 0,
+            member_pubkey: hex::encode(pubkey(MEMBER).serialize()),
+        },
+    };
+    let judge = |held: &[SignedLedgerUpdate]| {
+        verify_inactive_quorum_member(&proof, &own, held, &no_blocks, &AllowAll)
+    };
+    judge(&held).unwrap();
+    // one that did dispute the custodian is not
+    held.push(after(
+        &qb,
+        MEMBER,
+        &enter(qb.sequence_number, "fraud_proof", None),
+    ));
+    assert_eq!(
+        judge(&held).unwrap_err(),
+        "the accused disputed within its window"
+    );
+}
+
+/// The same judged on cl-deposits' ledger (inspect/gen-second-dispute.lisp), byte for byte.
+#[test]
+fn a_custodians_derelict_member_matches_cl() {
+    use deposits_protocol::fraud::verify_inactive_quorum_member;
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/custodian_dereliction.json")).unwrap();
+    let updates = |v: &serde_json::Value| -> Vec<SignedLedgerUpdate> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
+            })
+            .collect()
+    };
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for c in cases {
+        let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
+        assert_eq!(
+            hex::encode(proof.proof_hash()),
+            c["proof_hash"].as_str().unwrap()
+        );
+        let verdict = verify_inactive_quorum_member(
+            &proof,
+            &updates(&c["member_ledger"]),
+            &updates(&c["defrauded_updates"]),
+            &no_blocks,
+            &AllowAll,
+        );
+        assert_eq!(
+            verdict.is_ok(),
+            c["expect"] == "ok",
+            "{}: {verdict:?}",
+            c["name"]
+        );
+    }
 }
 
 /// After a DisputeAcquire the operator is the new custodian, by the replayed

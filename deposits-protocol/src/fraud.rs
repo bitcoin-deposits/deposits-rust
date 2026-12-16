@@ -1146,11 +1146,35 @@ pub fn verify_inactive_quorum_member_rooted(
         .and_then(|b| b.try_into().ok())
         .ok_or("invalid original ledger_id")?;
 
-    // The defrauded ledger's own chain: its operator's updates, one per sequence.
+    let (qb, qb_op) = decode(quorum_begin_update, "QuorumBegin")?;
+
+    // The defrauded ledger's own chain: its operator's updates, one per sequence. One that acquired
+    // the ledger (DEP-06 §Phase 4) signed only the end of it: up to its QuorumBegin the chain is
+    // what that one's hash links reach, whoever signed it.
+    let acquired = defrauded_updates
+        .iter()
+        .any(|u| u.ledger_id == d_id && u.sequence_number == 0 && u.operator_id != accused_op);
     let mut by_seq: std::collections::BTreeMap<u64, SignedLedgerUpdate> = Default::default();
+    if acquired {
+        let by_hash: std::collections::HashMap<[u8; 32], &SignedLedgerUpdate> = defrauded_updates
+            .iter()
+            .filter(|u| u.ledger_id == d_id && u.verify_operator_signature().is_ok())
+            .map(|u| (u.chain_hash(), u))
+            .collect();
+        let mut at = by_hash.get(&qb.chain_hash()).copied();
+        while let Some(u) = at {
+            by_seq.insert(u.sequence_number, u.clone());
+            at = by_hash
+                .get(&u.previous_hash)
+                .copied()
+                .filter(|p| p.sequence_number < u.sequence_number);
+        }
+    }
+    let reached = by_seq.keys().next_back().copied();
     for u in defrauded_updates {
         if u.ledger_id == d_id
             && u.operator_id == accused_op
+            && reached.is_none_or(|r| u.sequence_number > r)
             && u.verify_operator_signature().is_ok()
         {
             by_seq.entry(u.sequence_number).or_insert_with(|| u.clone());
@@ -1205,7 +1229,6 @@ pub fn verify_inactive_quorum_member_rooted(
     }
     let anchor = disc.block_height;
 
-    let (qb, qb_op) = decode(quorum_begin_update, "QuorumBegin")?;
     let LedgerOperation::QuorumBegin { quorum_members, .. } = qb_op else {
         return Err("the QuorumBegin is not one".into());
     };
@@ -1298,6 +1321,8 @@ pub fn verify_inactive_quorum_member_rooted(
     let acted = defrauded_updates.iter().any(|u| {
         u.operator_id == mk
             && u.ledger_id == d_id
+            // not in a dispute of an operator before the one this fraud is of
+            && (!acquired || u.sequence_number > qb.sequence_number)
             && u.block_height <= deadline
             && u.verify_operator_signature().is_ok()
             && match LedgerOperation::tlv_decode(&u.message) {
