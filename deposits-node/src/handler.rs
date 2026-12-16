@@ -637,6 +637,7 @@ impl DepositsHandler {
             Mutex::new(next)
         };
 
+        let flagged_non_conforming = Self::load_flagged_non_conforming(&data_dir);
         let handler = Self {
             our_node_id,
             signer,
@@ -651,7 +652,7 @@ impl DepositsHandler {
             persist_locks: Mutex::new(HashMap::new()),
             fork_create_locks: Mutex::new(HashMap::new()),
             damaged_ledgers,
-            flagged_non_conforming: Mutex::new(HashMap::new()),
+            flagged_non_conforming: Mutex::new(flagged_non_conforming),
             pending_rotation_txs: Mutex::new(HashMap::new()),
             pending_migration_manifests: Mutex::new(HashMap::new()),
             pending_rotation_cutoffs: Mutex::new(HashMap::new()),
@@ -2711,10 +2712,52 @@ impl DepositsHandler {
     /// Record that the replica flagged the update at `seq` on `ledger_id` as
     /// non-conforming while applying it. Takes no ledger lock, so the ledger
     /// actor can call it while holding the ledger's write lock.
+    ///
+    /// The flag is kept on disk too (`ledgers/<id>.rulebreak`, the sequence as text): the
+    /// replica's tip is past the fault, so after a restart nothing else says the chain it holds
+    /// is one a member must not cosign on (DEP-05 §Co-signing).
     pub(crate) fn note_non_conforming(&self, ledger_id: &str, seq: u64) {
         let mut flagged = self.flagged_non_conforming.lock().unwrap();
-        let first = flagged.entry(ledger_id.to_string()).or_insert(seq);
-        *first = (*first).min(seq);
+        let known = flagged.get(ledger_id).copied();
+        if known.is_some_and(|k| k <= seq) {
+            return;
+        }
+        flagged.insert(ledger_id.to_string(), seq);
+        let path = Self::flagged_path(&self.data_dir, ledger_id);
+        let written = path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(&path, seq.to_string()));
+        if let Err(e) = written {
+            tracing::error!(
+                "could not record the rule break at seq {} of {}: {} (it is forgotten on restart)",
+                seq,
+                ledger_id,
+                e
+            );
+        }
+    }
+
+    fn flagged_path(data_dir: &std::path::Path, ledger_id: &str) -> PathBuf {
+        data_dir.join("ledgers").join(format!("{ledger_id}.rulebreak"))
+    }
+
+    /// What [`Self::note_non_conforming`] recorded before this start.
+    fn load_flagged_non_conforming(data_dir: &std::path::Path) -> HashMap<String, u64> {
+        let Ok(entries) = fs::read_dir(data_dir.join("ledgers")) else {
+            return HashMap::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension()? != "rulebreak" {
+                    return None;
+                }
+                let seq = fs::read_to_string(&path).ok()?.trim().parse().ok()?;
+                Some((path.file_stem()?.to_str()?.to_string(), seq))
+            })
+            .collect()
     }
 
     /// The lowest sequence this replica flagged while applying `ledger_id`'s chain, since it
@@ -5135,6 +5178,35 @@ mod tests {
     /// holds, not at its tip: found by scanning the history (what the JSONL
     /// loader applied without judging) and by what the actor flags on apply,
     /// whichever is lower.
+    /// A restart keeps the flag: the tip of a replica that applied a rule break is past it, so
+    /// only the flag stops a member cosigning on that chain.
+    #[test]
+    fn a_flagged_rule_break_survives_a_restart() {
+        let temp_dir = TempDir::new().unwrap();
+        let start = || {
+            DepositsHandler::new(
+                test_local_signer(),
+                create_mock_wallet(&temp_dir),
+                temp_dir.path().to_path_buf(),
+                false,
+            )
+            .0
+        };
+        let handler = start();
+        assert_eq!(handler.flagged_non_conforming("aa"), None);
+        handler.note_non_conforming("aa", 9);
+        handler.note_non_conforming("aa", 12);
+        handler.note_non_conforming("bb_7_02ab", 3);
+        drop(handler);
+        let handler = start();
+        assert_eq!(handler.flagged_non_conforming("aa"), Some(9));
+        assert_eq!(handler.flagged_non_conforming("bb_7_02ab"), Some(3));
+        handler.note_non_conforming("aa", 4);
+        drop(handler);
+        assert_eq!(start().flagged_non_conforming("aa"), Some(4));
+        assert_eq!(start().flagged_non_conforming("cc"), None);
+    }
+
     #[test]
     fn the_first_non_conforming_update_bounds_the_dispute_base() {
         let temp_dir = TempDir::new().unwrap();

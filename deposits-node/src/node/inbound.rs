@@ -989,6 +989,18 @@ impl Node {
                         node.repair_replica(&ledger_id);
                         return;
                     }
+                    // The proof itself, for whoever does not hold the history to find the
+                    // fault in: until now only the dispute and the proofs against the signers'
+                    // other ledgers went out, and the fault on this ledger was left for each
+                    // reader to work out (cl-deposits publishes it).
+                    if let Err(e) = node.publish_fraud_proof(&ncu).await {
+                        tracing::error!(
+                            "Non-conforming-cosig on {}... seq {}: could not publish the proof: {}",
+                            &ledger_id[..16.min(ledger_id.len())],
+                            fault.sequence_number,
+                            e
+                        );
+                    }
                     if let Err(e) = node
                         .auto_arm_for_dispute_on_proof(
                             &ledger_id,
