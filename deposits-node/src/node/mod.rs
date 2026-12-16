@@ -785,6 +785,8 @@ mod acquisition_tests;
 #[cfg(test)]
 mod ledger_bound_tests;
 #[cfg(test)]
+mod sign_once_tests;
+#[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;

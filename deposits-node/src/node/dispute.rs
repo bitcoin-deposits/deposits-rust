@@ -1345,8 +1345,8 @@ impl Node {
             }
         }
 
-        // Sign the dispute update on the fork
-        self.sign_last_update(&fork_key)?;
+        // (Each update appended above was signed under the lock it was appended in; signing
+        // "the last" here again re-signed an old DisputeEnter whenever this pass appended none.)
 
         // A fresh DisputeEnter goes out NOW, before anything below can fail: entering is what
         // acting on a proof means (DEP-19 §6 counts a non-expiry DisputeEnter whether or not it
@@ -2006,8 +2006,7 @@ impl Node {
             }
         }
 
-        // Sign the armed update on the fork
-        self.sign_last_update(&fork_key)?;
+        // (Signed where appended, as above: no second signature on an earlier arm.)
 
         // Persist the fork (new JSONL file with compound key as filename). Write-ahead: what we
         // signed in this pass is durable before `publish_fork` below sends it, or not sent.
@@ -2879,105 +2878,109 @@ impl Node {
             .map_err(|_| Error::Protocol("Ledger ID must be 32 bytes".to_string()))?;
 
         // A retry (a broadcast that failed after the write-ahead, or a restart) publishes the
-        // acquire we already signed at this sequence; it never signs a second one there.
-        if let Some(stored) = self
-            .handler
-            .find_our_fork(ledger_id)
-            .and_then(|k| self.own_update_at(&k, sequence))
-            .or_else(|| self.journaled_at(ledger_id, sequence))
-        {
-            if !matches!(
-                LedgerOperation::tlv_decode(&stored.message),
-                Ok(LedgerOperation::DisputeAcquire { .. })
-            ) {
-                return Err(Error::Protocol(format!(
-                    "seq {} of {} already holds another update of ours; not signing an acquire there",
-                    sequence,
-                    &ledger_id[..16.min(ledger_id.len())]
-                )));
-            }
-            self.nostr
-                .broadcast_ledger_update(&stored)
-                .await
-                .map_err(|e| Error::Protocol(format!("Failed to rebroadcast DisputeAcquire: {:?}", e)))?;
-            if let Some(k) = self.handler.find_our_fork(ledger_id) {
-                self.published_all(&k);
-            }
-            tracing::info!("DisputeAcquire already signed at seq {}: republished those bytes", sequence);
-            return Ok(true);
+        // acquire we already signed at this sequence; it never signs a second one there. The
+        // look, the signing and the write-ahead are one step under the per-ledger fork lock the
+        // arm, enter and yield paths take, so two passes cannot both find nothing and both sign.
+        enum Plan {
+            Rebroadcast(SignedLedgerUpdate),
+            Signed(SignedLedgerUpdate, Option<std::path::PathBuf>, Option<String>, bool),
         }
-
-        let mut signed_update = SignedLedgerUpdate {
-            message: message_bytes,
-            message_type: 0x8001,
-            operator_signature: [0u8; 64],
-            cosignatures: Vec::new(),
-            operator_id: our_pubkey,
-            ledger_id: ledger_id_bytes,
-            sequence_number: sequence,
-            previous_hash: parent_chain_hash,
-            content_hash: [0u8; 32],
-            block_height: deposits_core::ledger::signing_header_after(
-                Some((parent.block_height, parent.block_hash)),
-                current_block,
-                current_block_hash,
-            )
-            .0,
-            block_hash: deposits_core::ledger::signing_header_after(
-                Some((parent.block_height, parent.block_hash)),
-                current_block,
-                current_block_hash,
-            )
-            .1,
-        };
-        signed_update.content_hash = signed_update.compute_hash();
-        signed_update.operator_signature = self
-            .handler
-            .signer
-            .bip340_sign(
-                &SignContext::operator_update(ledger_id_bytes, sequence),
-                &signed_update.operator_digest(),
-            )
-            .map_err(|e| Error::Protocol(format!("operator sign: {}", e)))?;
-
-        // WRITE-AHEAD (node::write_ahead): the acquire is durable before any relay sees it, and
-        // a failed persist means it is not published. It used to be broadcast first and recorded
-        // after, so a kill in between left it on the relays and not on our disk, and the claim's
-        // retry signed another at this sequence under a later header.
-        //
-        // Our own fork (stored under `<ledger_id>_<seq>_<pk16>`, via `find_our_fork`) takes it
-        // through `commit_self_authored_update` (allowlisted, lock-serialized, no mid-apply
-        // awaits, fsync'd), so `state.operator_key` rotates to us, the dispute clears and the
-        // fork file records the resolution. With no fork of ours (a manual-recovery operator)
-        // it is journaled under `signed/` instead.
-        let own_fork = self.handler.find_our_fork(ledger_id);
-        let mut fresh = false;
-        if let Some(fork_key) = &own_fork {
-            match self.handler.commit_self_authored_update(
-                fork_key,
-                &operation,
-                signed_update.clone(),
-                current_block,
-            ) {
-                Ok(true) => fresh = true,
-                Ok(false) => tracing::debug!(
-                    "DisputeAcquire already present on fork {}",
-                    &fork_key[..16.min(fork_key.len())],
-                ),
-                Err(e) => {
+        let plan = self.handler.creating_fork(ledger_id, || -> Result<Plan, Error> {
+            if let Some(stored) = self
+                .handler
+                .find_our_fork(ledger_id)
+                .and_then(|k| self.own_update_at(&k, sequence))
+                .or_else(|| self.journaled_at(ledger_id, sequence))
+            {
+                if !matches!(
+                    LedgerOperation::tlv_decode(&stored.message),
+                    Ok(LedgerOperation::DisputeAcquire { .. })
+                ) {
                     return Err(Error::Protocol(format!(
-                        "DisputeAcquire not persisted to fork {}: {}; not publishing it",
-                        &fork_key[..16.min(fork_key.len())],
-                        e
-                    )))
+                        "seq {} of {} already holds another update of ours; not signing an acquire there",
+                        sequence,
+                        &ledger_id[..16.min(ledger_id.len())]
+                    )));
                 }
+                return Ok(Plan::Rebroadcast(stored));
             }
-        } else {
-            self.journal_signed(ledger_id, &signed_update)?;
-        }
-        let pending = match &own_fork {
-            Some(k) => Some(self.write_ahead(k, &signed_update, true)?),
-            None => None,
+            let (block_height, block_hash) = deposits_core::ledger::signing_header_after(
+                Some((parent.block_height, parent.block_hash)),
+                current_block,
+                current_block_hash,
+            );
+            let mut signed_update = SignedLedgerUpdate {
+                message: message_bytes.clone(),
+                message_type: 0x8001,
+                operator_signature: [0u8; 64],
+                cosignatures: Vec::new(),
+                operator_id: our_pubkey,
+                ledger_id: ledger_id_bytes,
+                sequence_number: sequence,
+                previous_hash: parent_chain_hash,
+                content_hash: [0u8; 32],
+                block_height,
+                block_hash,
+            };
+            signed_update.content_hash = signed_update.compute_hash();
+            signed_update.operator_signature = self
+                .handler
+                .signer
+                .bip340_sign(
+                    &SignContext::operator_update(ledger_id_bytes, sequence),
+                    &signed_update.operator_digest(),
+                )
+                .map_err(|e| Error::Protocol(format!("operator sign: {}", e)))?;
+
+            // WRITE-AHEAD (node::write_ahead): the acquire is durable before any relay sees it,
+            // and a failed persist means it is not published. Our own fork takes it through
+            // `commit_self_authored_update` (allowlisted, lock-serialized, fsync'd), so
+            // `state.operator_key` rotates to us and the fork file records the resolution; with
+            // no fork of ours (a manual-recovery operator) it is journaled under `signed/`.
+            let own_fork = self.handler.find_our_fork(ledger_id);
+            let mut fresh = false;
+            if let Some(fork_key) = &own_fork {
+                match self.handler.commit_self_authored_update(
+                    fork_key,
+                    &operation,
+                    signed_update.clone(),
+                    current_block,
+                ) {
+                    Ok(true) => fresh = true,
+                    Ok(false) => tracing::debug!(
+                        "DisputeAcquire already present on fork {}",
+                        &fork_key[..16.min(fork_key.len())],
+                    ),
+                    Err(e) => {
+                        return Err(Error::Protocol(format!(
+                            "DisputeAcquire not persisted to fork {}: {}; not publishing it",
+                            &fork_key[..16.min(fork_key.len())],
+                            e
+                        )))
+                    }
+                }
+            } else {
+                self.journal_signed(ledger_id, &signed_update)?;
+            }
+            let pending = match &own_fork {
+                Some(k) => Some(self.write_ahead(k, &signed_update, true)?),
+                None => None,
+            };
+            Ok(Plan::Signed(signed_update, pending, own_fork, fresh))
+        })?;
+        let (signed_update, pending, own_fork, fresh) = match plan {
+            Plan::Rebroadcast(stored) => {
+                self.nostr
+                    .broadcast_ledger_update(&stored)
+                    .await
+                    .map_err(|e| Error::Protocol(format!("Failed to rebroadcast DisputeAcquire: {:?}", e)))?;
+                if let Some(k) = self.handler.find_our_fork(ledger_id) {
+                    self.published_all(&k);
+                }
+                tracing::info!("DisputeAcquire already signed at seq {}: republished those bytes", sequence);
+                return Ok(true);
+            }
+            Plan::Signed(u, p, f, fr) => (u, p, f, fr),
         };
 
         self.nostr
@@ -3175,6 +3178,7 @@ impl Node {
                         if let Some(update) = fork.history.last_mut() {
                             update.operator_id = our_pubkey;
                         }
+                        self.sign_last_update_held(&mut fork, fork_key)?;
                         true
                     }
                     Err(e) => {
@@ -3188,7 +3192,6 @@ impl Node {
                 }
             };
             if appended {
-                self.sign_last_update(fork_key)?;
                 n += 1;
             }
         }
@@ -3249,8 +3252,8 @@ impl Node {
             if let Some(update) = fork.history.last_mut() {
                 update.operator_id = self.node_id;
             }
+            self.sign_last_update_held(&mut fork, fork_key)?;
         }
-        self.sign_last_update(fork_key)?;
         let update = fork_arc.read().unwrap().history.last().cloned();
         if let Some(update) = update {
             // Write-ahead: durable (fsync'd), or not published. A broadcast that fails leaves
@@ -3510,98 +3513,102 @@ impl Node {
         }
 
         // Already signed at arm+1 (on a fork of ours, or journaled fork-less): publish those
-        // bytes; never sign a second update at that sequence.
+        // bytes; never sign a second update at that sequence. The look and the signing (and the
+        // journal entry that makes it visible to the next look) are one step under the
+        // per-ledger fork lock the arm and enter paths take: two passes (the expiry watch and a
+        // re-arm round, say) could otherwise both find nothing and both sign.
         let seq = our_armed.sequence_number + 1;
-        let stored = {
-            let keys: Vec<String> = self
-                .handler
-                .ledgers
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|k| k.len() > ledger_id.len() && k.starts_with(ledger_id))
-                .cloned()
-                .collect();
-            keys.iter()
-                .filter_map(|k| self.own_update_at(k, seq))
-                .find(|u| u.previous_hash == our_armed.chain_hash())
-                .or_else(|| self.journaled_at(ledger_id, seq))
-        };
-        if let Some(stored) = stored {
-            if !matches!(LedgerOperation::tlv_decode(&stored.message), Ok(LedgerOperation::DisputeYield { .. })) {
-                return Err(Error::Protocol(format!(
-                    "seq {} of {} already holds another update of ours; not signing a yield there",
-                    seq,
-                    &ledger_id[..16.min(ledger_id.len())]
-                )));
-            }
-            self.nostr
-                .broadcast_ledger_update(&stored)
-                .await
-                .map_err(|e| Error::Protocol(format!("Failed to rebroadcast DisputeYield: {:?}", e)))?;
-            return Ok(());
+        enum Plan {
+            Rebroadcast(SignedLedgerUpdate),
+            Signed(SignedLedgerUpdate),
         }
+        let plan = self.handler.creating_fork(ledger_id, || -> Result<Plan, Error> {
+            let stored = {
+                let keys: Vec<String> = self
+                    .handler
+                    .ledgers
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .filter(|k| k.len() > ledger_id.len() && k.starts_with(ledger_id))
+                    .cloned()
+                    .collect();
+                keys.iter()
+                    .filter_map(|k| self.own_update_at(k, seq))
+                    .find(|u| u.previous_hash == our_armed.chain_hash())
+                    .or_else(|| self.journaled_at(ledger_id, seq))
+            };
+            if let Some(stored) = stored {
+                if !matches!(
+                    LedgerOperation::tlv_decode(&stored.message),
+                    Ok(LedgerOperation::DisputeYield { .. })
+                ) {
+                    return Err(Error::Protocol(format!(
+                        "seq {} of {} already holds another update of ours; not signing a yield there",
+                        seq,
+                        &ledger_id[..16.min(ledger_id.len())]
+                    )));
+                }
+                return Ok(Plan::Rebroadcast(stored));
+            }
 
-        // DEP-06 "What a yield must say": our own judge first.
-        self.yield_self_check_or_hold(
-            ledger_id,
-            std::slice::from_ref(our_armed),
-            &our_pubkey,
-            our_armed,
-            &reason,
-            current_block,
-        )?;
-        // Create DisputeYield operation
-        let operation = reason;
-        let message_bytes = operation.tlv_encode();
-
-        // Build update continuing from our DisputeArmed. Chain on the
-        // parent's `chain_hash()` (= SHA256(content_hash ||
-        // operator_signature)), the same convention as every normal op and
-        // the winner's DisputeAcquire — so the whole recovered chain uses
-        // ONE convention and `validate_hash_chain` stays strict.
-        let parent_chain_hash = our_armed.chain_hash();
-        let sequence = our_armed.sequence_number + 1;
-        let ledger_id_bytes: [u8; 32] = hex::decode(ledger_id)
-            .map_err(|e| Error::Protocol(format!("Invalid ledger_id: {}", e)))?
-            .try_into()
-            .map_err(|_| Error::Protocol("Ledger ID must be 32 bytes".to_string()))?;
-
-        let mut signed_update = SignedLedgerUpdate {
-            message: message_bytes,
-            message_type: 0x8001,
-            operator_signature: [0u8; 64],
-            cosignatures: Vec::new(),
-            operator_id: our_pubkey,
-            ledger_id: ledger_id_bytes,
-            sequence_number: sequence,
-            previous_hash: parent_chain_hash,
-            content_hash: [0u8; 32],
-            block_height: deposits_core::ledger::signing_header_after(
+            // DEP-06 "What a yield must say": our own judge first.
+            self.yield_self_check_or_hold(
+                ledger_id,
+                std::slice::from_ref(our_armed),
+                &our_pubkey,
+                our_armed,
+                &reason,
+                current_block,
+            )?;
+            let message_bytes = reason.tlv_encode();
+            // Chain on the parent's `chain_hash()`, the convention of every op.
+            let parent_chain_hash = our_armed.chain_hash();
+            let ledger_id_bytes: [u8; 32] = hex::decode(ledger_id)
+                .map_err(|e| Error::Protocol(format!("Invalid ledger_id: {}", e)))?
+                .try_into()
+                .map_err(|_| Error::Protocol("Ledger ID must be 32 bytes".to_string()))?;
+            let (block_height, block_hash) = deposits_core::ledger::signing_header_after(
                 Some((our_armed.block_height, our_armed.block_hash)),
                 current_block,
                 current_block_hash,
-            )
-            .0,
-            block_hash: deposits_core::ledger::signing_header_after(
-                Some((our_armed.block_height, our_armed.block_hash)),
-                current_block,
-                current_block_hash,
-            )
-            .1,
+            );
+            let mut signed_update = SignedLedgerUpdate {
+                message: message_bytes,
+                message_type: 0x8001,
+                operator_signature: [0u8; 64],
+                cosignatures: Vec::new(),
+                operator_id: our_pubkey,
+                ledger_id: ledger_id_bytes,
+                sequence_number: seq,
+                previous_hash: parent_chain_hash,
+                content_hash: [0u8; 32],
+                block_height,
+                block_hash,
+            };
+            signed_update.content_hash = signed_update.compute_hash();
+            signed_update.operator_signature = self
+                .handler
+                .signer
+                .bip340_sign(
+                    &SignContext::operator_update(ledger_id_bytes, seq),
+                    &signed_update.operator_digest(),
+                )
+                .map_err(|e| Error::Protocol(format!("operator sign: {}", e)))?;
+            // No ledger of ours holds it: journal it (fsync'd, kept) before any relay sees it.
+            self.journal_signed(ledger_id, &signed_update)?;
+            Ok(Plan::Signed(signed_update))
+        })?;
+        let signed_update = match plan {
+            Plan::Rebroadcast(stored) => {
+                self.nostr
+                    .broadcast_ledger_update(&stored)
+                    .await
+                    .map_err(|e| Error::Protocol(format!("Failed to rebroadcast DisputeYield: {:?}", e)))?;
+                return Ok(());
+            }
+            Plan::Signed(u) => u,
         };
-        signed_update.content_hash = signed_update.compute_hash();
-        signed_update.operator_signature = self
-            .handler
-            .signer
-            .bip340_sign(
-                &SignContext::operator_update(ledger_id_bytes, sequence),
-                &signed_update.operator_digest(),
-            )
-            .map_err(|e| Error::Protocol(format!("operator sign: {}", e)))?;
-
-        // No ledger of ours holds it: journal it (fsync'd, kept) before any relay sees it.
-        self.journal_signed(ledger_id, &signed_update)?;
         self.nostr
             .broadcast_ledger_update(&signed_update)
             .await
