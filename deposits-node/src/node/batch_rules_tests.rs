@@ -1,0 +1,535 @@
+//! DEP-02 §Batch: every inner operation is judged exactly as if it stood alone, in order, against
+//! the state the ones before it left. The theft these tests are named for: a `Batch` of an
+//! `InvoiceLock` the depositor never signed and the `InvoiceFulfill` that spends it.
+
+use super::test_net::{Chain, TestNet};
+use super::verified_inbound_tests::{
+    arrived, disputed, id, kp, last, member, request, state_of, until, OP,
+};
+use super::*;
+use bitcoin::hashes::{sha256, Hash};
+use bitcoin::secp256k1::Keypair;
+use deposits_core::dep16::Dep16Authorizer;
+use deposits_core::fraud::{
+    find_non_conforming_update, verify_non_conforming_update, FraudEvidence, FraudProof,
+    FraudProofType,
+};
+use deposits_core::messages::LedgerOperation as Op;
+use deposits_core::types::{DepositId, DescriptorWitness};
+use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
+
+const VICTIM: u8 = 60;
+/// The height the updates under test carry.
+const H: u32 = 100;
+
+fn deposit_of(seed: u8) -> (String, DepositId) {
+    let d = format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
+    let id = deposits_core::types::compute_deposit_id(&d);
+    (d, id)
+}
+
+fn open(seed: u8) -> Op {
+    let (descriptor, deposit_id) = deposit_of(seed);
+    Op::DepositOpen {
+        deposit_id,
+        descriptor,
+        fees: None,
+        transfer_fees: None,
+        payment_hash: None,
+        invoice: None,
+        cosigner_guarantee_signature: None,
+        receive_requires_sig: false,
+        fee_change_after_blocks: None,
+        fee_change_notice_blocks: None,
+        fee_change_limit_bps: None,
+        commitment: None,
+    }
+}
+
+fn credit(seed: u8, amount: u64, invoice: &str) -> Op {
+    Op::InvoiceCredit {
+        payment_hash: sha256::Hash::hash(invoice.as_bytes()).to_byte_array(),
+        deposit_id: deposit_of(seed).1,
+        amount,
+        invoice_id: invoice.into(),
+        sequence_number: 0,
+        wallet_authorization: None,
+        commitment: None,
+    }
+}
+
+/// An `InvoiceLock` of the victim's deposit that nobody signed.
+fn lock(amount: u64, preimage: [u8; 32], nonce: u64) -> Op {
+    Op::InvoiceLock {
+        deposit_id: deposit_of(VICTIM).1,
+        amount,
+        payment_id: sha256::Hash::hash(&preimage).to_byte_array(),
+        sequence_number: 0,
+        nonce,
+        expiry: H + 144,
+        timeout_height: None,
+        fee: None,
+        witness: DescriptorWitness { stack: Vec::new() },
+        commitment: None,
+    }
+}
+
+fn signed(op: Op) -> Op {
+    deposits_core::signing::sign_op(op, &kp(VICTIM).secret_key()).unwrap()
+}
+
+fn fulfill(amount: u64, preimage: [u8; 32]) -> Op {
+    Op::InvoiceFulfill {
+        deposit_id: deposit_of(VICTIM).1,
+        amount,
+        payment_id: sha256::Hash::hash(&preimage).to_byte_array(),
+        sequence_number: 0,
+        witness: DescriptorWitness { stack: Vec::new() },
+        preimage,
+        commitment: None,
+    }
+}
+
+/// `op` with the balances an honest operator declares after `c` (inside a Batch: on each
+/// inner operation).
+fn declared(c: &Chain, op: Op) -> Op {
+    state_of(&c.updates).fill_balance_commitments_at(op, H)
+}
+
+/// `c` with the victim's deposit opened and holding 5000 sats, cosigned by `quorum`.
+fn funded(c: &mut Chain, quorum: &[&Keypair]) {
+    for op in [open(VICTIM), credit(VICTIM, 5_000_000, "paid-in")] {
+        let op = declared(c, op);
+        c.push(&kp(OP), op, H, quorum);
+    }
+}
+
+/// What the cosigner `m` answers the operator asking it to cosign `op` next on `c`.
+async fn cosign(m: &super::test_net::TestNode, c: &Chain, op: &Op) -> Result<(), String> {
+    let mut next = c.clone();
+    next.push(&kp(OP), op.clone(), H, &[]);
+    let u = last(&next);
+    let params = serde_json::json!({
+        "sequence_number": u.sequence_number,
+        "cosign_data_hex": hex::encode(u.cosign_data()),
+        "content_hash_hex": hex::encode(u.content_hash),
+        "message_type": u.message_type,
+    });
+    let (ok, _, e) = m
+        .node
+        .process_cosign_request(&request("cosign_update", c, params))
+        .await;
+    if ok {
+        Ok(())
+    } else {
+        Err(e.unwrap_or_default())
+    }
+}
+
+fn proof_of(u: &SignedLedgerUpdate) -> FraudProof {
+    FraudProof {
+        proof_type: FraudProofType::NonConformingUpdate,
+        accused: hex::encode(u.operator_id.serialize()),
+        ledger_id: u.ledger_id_hex(),
+        evidence: FraudEvidence::NonConformingUpdate {
+            fault_sequence: u.sequence_number,
+            fault_update_hex: hex::encode(u.tlv_encode()),
+        },
+    }
+}
+
+/// Whether the last update of `c` conforms: what a cosigner asked for it answers, and what a
+/// verifier of the whole history finds once it is committed. The two always agree.
+fn conforms(c: &Chain) -> Result<(), String> {
+    let auth = Dep16Authorizer::new();
+    let u = last(c);
+    let before = state_of(&c.updates[..c.updates.len() - 1]);
+    let asked = match Op::tlv_decode(&u.message) {
+        Ok(op) => before.check_speculative_at(&op, &auth, u.block_height, u.block_height),
+        Err(e) => panic!("{e}"),
+    };
+    let found = find_non_conforming_update(&c.updates, &kp(OP).public_key(), &auth);
+    let proven = verify_non_conforming_update(&proof_of(&u), &c.updates, &auth);
+    assert_eq!(asked.is_empty(), found.is_none(), "{asked:?} / {found:?}");
+    assert_eq!(found.is_some(), proven.is_ok(), "{found:?} / {proven:?}");
+    match found {
+        None => Ok(()),
+        Some((seq, why)) => {
+            assert_eq!(seq, u.sequence_number);
+            Err(why)
+        }
+    }
+}
+
+/// The theft, on whole nodes: a member asked to cosign it refuses, and a member that sees it
+/// committed by the rest of the quorum disputes it; the update is a `NonConformingUpdate`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_cannot_carry_a_lock_its_depositor_never_signed() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    m.hold(&c);
+    m.start().await;
+    let theft = declared(
+        &c,
+        Op::Batch(vec![
+            lock(4_000_000, [7; 32], 1),
+            fulfill(4_000_000, [7; 32]),
+        ]),
+    );
+
+    let refused = cosign(&m, &c, &theft).await.unwrap_err();
+    assert!(refused.contains("InvalidWitness"), "{refused}");
+    assert_eq!(m.ledger(&id(&c)).state.total_deposit_balance(), 5_000_000);
+
+    // The other two members collude and commit it.
+    let mut stolen = c.clone();
+    stolen.push(&kp(OP), theft, H, &[&kp(11), &kp(12)]);
+    let why = conforms(&stolen).unwrap_err();
+    assert!(why.contains("InvalidWitness"), "{why}");
+    m.node.handle_ledger_update(arrived(&last(&stolen))).await;
+    assert!(until(20, || disputed(&m, &c)).await);
+}
+
+/// The same batch with the depositor's signature on the lock is cosigned: what the buffer drain
+/// builds (`internal_buffer_drain`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_whose_lock_is_signed_is_cosigned() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    m.hold(&c);
+    m.start().await;
+    let paid = Op::Batch(vec![
+        signed(lock(4_000_000, [7; 32], 1)),
+        fulfill(4_000_000, [7; 32]),
+    ]);
+    // An operator that declares no balances on the inner operations is refused, as for a
+    // bare one under this ruleset.
+    let undeclared = cosign(&m, &c, &paid).await.unwrap_err();
+    assert!(
+        undeclared.contains("MissingBalanceCommitment"),
+        "{undeclared}"
+    );
+    cosign(&m, &c, &declared(&c, paid)).await.unwrap();
+    // And what `internal_buffer_open_and_fund` builds.
+    let net = TestNet::new(H).await;
+    let (mut m, c) = member(&net, 0, 0).await;
+    m.start().await;
+    let opened = Op::Batch(vec![open(VICTIM), credit(VICTIM, 5_000_000, "paid-in")]);
+    cosign(&m, &c, &declared(&c, opened)).await.unwrap();
+}
+
+/// A lock's limits are a member's to refuse whether or not it rides in a batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_applies_its_lock_limits_inside_a_batch() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    m.hold(&c);
+    m.start().await;
+    let with = |f: &dyn Fn(&mut Option<u32>, &mut u32)| {
+        let Op::InvoiceLock {
+            deposit_id,
+            amount,
+            payment_id,
+            sequence_number,
+            nonce,
+            mut expiry,
+            mut timeout_height,
+            fee,
+            witness,
+            commitment,
+        } = lock(1_000_000, [7; 32], 1)
+        else {
+            unreachable!()
+        };
+        f(&mut timeout_height, &mut expiry);
+        signed(Op::InvoiceLock {
+            deposit_id,
+            amount,
+            payment_id,
+            sequence_number,
+            nonce,
+            expiry,
+            timeout_height,
+            fee,
+            witness,
+            commitment,
+        })
+    };
+    // held longer than any member agreed to (max_transfer_timeout_blocks, default 1008)
+    let long = with(&|timeout, _| *timeout = Some(H + 5000));
+    for op in [long.clone(), Op::Batch(vec![long])] {
+        let why = cosign(&m, &c, &declared(&c, op)).await.unwrap_err();
+        assert!(
+            why.contains("lock_timeout_exceeds_max") || why.contains("exceeds quorum max"),
+            "{why}"
+        );
+    }
+    // signed for longer than the quorum's operation expiry window, when it records one
+    if let Some(window) = m.ledger(&id(&c)).state.max_op_expiry_blocks {
+        let far = with(&|_, expiry| *expiry = H + window + 1);
+        for op in [far.clone(), Op::Batch(vec![far])] {
+            let why = cosign(&m, &c, &declared(&c, op)).await.unwrap_err();
+            assert!(why.contains("past the quorum's window"), "{why}");
+        }
+    }
+}
+
+/// The cases of `batch_rules.json`, each a run of updates after the funded ledger; all but
+/// the last conform, and the last is what the case is about.
+fn cases(c: &Chain) -> Vec<(&'static str, Vec<Op>, bool)> {
+    let p = [7; 32];
+    let q = [8; 32];
+    let pay = |nonce| signed(lock(1_000_000, p, nonce));
+    let batch = |ops: Vec<Op>| Op::Batch(ops);
+    let other = Op::InvoiceFail {
+        deposit_id: deposit_of(VICTIM).1,
+        payment_id: sha256::Hash::hash(&p).to_byte_array(),
+        sequence_number: 0,
+        commitment: None,
+    };
+    let _ = c;
+    vec![
+        (
+            "a lock the depositor never signed, and its fulfill",
+            vec![batch(vec![lock(4_000_000, p, 1), fulfill(4_000_000, p)])],
+            false,
+        ),
+        (
+            "the same with the depositor's signature",
+            vec![batch(vec![
+                signed(lock(4_000_000, p, 1)),
+                fulfill(4_000_000, p),
+            ])],
+            true,
+        ),
+        (
+            "a deposit opened and credited",
+            vec![batch(vec![open(61), credit(61, 1_000_000, "first")])],
+            true,
+        ),
+        (
+            "a signed lock for more than the deposit holds",
+            vec![batch(vec![
+                signed(lock(6_000_000, p, 1)),
+                fulfill(6_000_000, p),
+            ])],
+            false,
+        ),
+        (
+            "a fulfill whose preimage is not the lock's",
+            vec![batch(vec![pay(1), fulfill(1_000_000, q)])],
+            false,
+        ),
+        (
+            "one signed lock twice in a batch",
+            vec![batch(vec![pay(1), pay(1)])],
+            false,
+        ),
+        (
+            "a signed lock in a batch, then again alone",
+            vec![batch(vec![pay(1), fulfill(1_000_000, p)]), pay(1)],
+            false,
+        ),
+        (
+            "a signed lock alone, then again in a batch",
+            vec![pay(1), batch(vec![pay(1)])],
+            false,
+        ),
+        (
+            "one payment credited twice in a batch",
+            vec![batch(vec![
+                credit(VICTIM, 1_000_000, "one"),
+                credit(VICTIM, 1_000_000, "one"),
+            ])],
+            false,
+        ),
+        (
+            "one payment credited by two batches",
+            vec![
+                batch(vec![credit(VICTIM, 1_000_000, "one")]),
+                batch(vec![credit(VICTIM, 1_000_000, "one")]),
+            ],
+            false,
+        ),
+        (
+            "one payment credited by a batch, then alone",
+            vec![
+                batch(vec![credit(VICTIM, 1_000_000, "one")]),
+                credit(VICTIM, 1_000_000, "one"),
+            ],
+            false,
+        ),
+        (
+            "one payment credited alone, then by a batch",
+            vec![
+                credit(VICTIM, 1_000_000, "one"),
+                batch(vec![credit(VICTIM, 1_000_000, "one")]),
+            ],
+            false,
+        ),
+        (
+            "two different payments credited in a batch",
+            vec![batch(vec![
+                credit(VICTIM, 1_000_000, "one"),
+                credit(VICTIM, 1_000_000, "two"),
+            ])],
+            true,
+        ),
+        (
+            "one lock fulfilled twice in a batch",
+            vec![batch(vec![
+                pay(1),
+                fulfill(1_000_000, p),
+                fulfill(1_000_000, p),
+            ])],
+            false,
+        ),
+        (
+            "one lock fulfilled by a batch, then alone",
+            vec![
+                batch(vec![pay(1), fulfill(1_000_000, p)]),
+                fulfill(1_000_000, p),
+            ],
+            false,
+        ),
+        (
+            "two signed locks that together exceed the deposit",
+            vec![batch(vec![
+                signed(lock(3_000_000, p, 1)),
+                signed(lock(3_000_000, q, 2)),
+            ])],
+            false,
+        ),
+        (
+            "an operation a batch may not carry",
+            vec![batch(vec![pay(1), other])],
+            false,
+        ),
+    ]
+}
+
+/// `c` after `ops`, each declared as an honest operator would and cosigned by the quorum.
+fn run(c: &Chain, ops: &[Op], quorum: &[&Keypair]) -> Chain {
+    let mut c = c.clone();
+    for op in ops {
+        let op = declared(&c, op.clone());
+        c.push(&kp(OP), op, H, quorum);
+    }
+    c
+}
+
+fn vector_chain(net: &TestNet) -> (Chain, [Keypair; 3]) {
+    let ms = [kp(10), kp(11), kp(12)];
+    let mut c = super::verified_inbound_tests::ledger(net, &ms, 0);
+    funded(&mut c, &[&ms[0], &ms[1], &ms[2]]);
+    (c, ms)
+}
+
+const VECTOR: &str = include_str!("../../tests/vectors/batch_rules.json");
+
+/// `batch_rules.json`, shared with cl-deposits and the spec.
+#[test]
+fn batch_rules_vector() {
+    let v: serde_json::Value = serde_json::from_str(VECTOR).unwrap();
+    let update = |h: &serde_json::Value| {
+        SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
+    };
+    let base: Vec<_> = v["chain"].as_array().unwrap().iter().map(update).collect();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 19);
+    for case in cases {
+        let mut c = Chain {
+            id: base[0].ledger_id,
+            opener: base[0].operator_id,
+            reserves: String::new(),
+            updates: base.clone(),
+        };
+        c.updates
+            .extend(case["updates"].as_array().unwrap().iter().map(update));
+        let got = conforms(&c);
+        assert_eq!(
+            got.is_ok(),
+            case["conforms"].as_bool().unwrap(),
+            "{}: {got:?}",
+            case["name"]
+        );
+        // Everything before the last update conforms.
+        c.updates.pop();
+        if c.updates.len() > base.len() {
+            conforms(&c).unwrap();
+        }
+    }
+}
+
+/// Write the vector: `cargo test -p deposits-node --lib write_batch_rules -- --ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "writes tests/vectors/batch_rules.json"]
+async fn write_batch_rules_vector() {
+    let net = TestNet::new(H).await;
+    let (c, ms) = vector_chain(&net);
+    let quorum = [&ms[0], &ms[1], &ms[2]];
+    let hexes = |us: &[SignedLedgerUpdate]| -> Vec<String> {
+        us.iter().map(|u| hex::encode(u.tlv_encode())).collect()
+    };
+    let mut out = Vec::new();
+    for (name, ops, ok) in cases(&c) {
+        let after = run(&c, &ops, &quorum);
+        assert_eq!(
+            conforms(&after).is_ok(),
+            ok,
+            "{name}: {:?}",
+            conforms(&after)
+        );
+        out.push(serde_json::json!({
+            "name": name, "updates": hexes(&after.updates[c.updates.len()..]), "conforms": ok,
+        }));
+    }
+    // Declarations an honest operator would not make.
+    let paid = Op::Batch(vec![
+        signed(lock(1_000_000, [7; 32], 1)),
+        fulfill(1_000_000, [7; 32]),
+    ]);
+    let mut bare = c.clone();
+    bare.push(&kp(OP), paid.clone(), H, &quorum);
+    assert!(conforms(&bare)
+        .unwrap_err()
+        .contains("MissingBalanceCommitment"));
+    out.push(serde_json::json!({
+        "name": "inner operations that declare no balances",
+        "updates": hexes(&bare.updates[c.updates.len()..]), "conforms": false,
+    }));
+    let Op::Batch(mut inner) = declared(&c, paid) else {
+        unreachable!()
+    };
+    // the lock declares the state after the whole batch, not the state right after itself
+    let after = match &inner[1] {
+        Op::InvoiceFulfill { commitment, .. } => *commitment,
+        _ => unreachable!(),
+    };
+    if let Op::InvoiceLock { commitment, .. } = &mut inner[0] {
+        assert_ne!(*commitment, after);
+        *commitment = after;
+    }
+    let mut wrong = c.clone();
+    wrong.push(&kp(OP), Op::Batch(inner), H, &quorum);
+    assert!(conforms(&wrong)
+        .unwrap_err()
+        .contains("BalanceCommitmentMismatch"));
+    out.push(serde_json::json!({
+        "name": "a lock that declares the balances after the whole batch",
+        "updates": hexes(&wrong.updates[c.updates.len()..]), "conforms": false,
+    }));
+    let v = serde_json::json!({
+        "description": "DEP-02 Batch: every inner operation is judged exactly as if it stood alone, in order, against the state the ones before it left. `chain` is a ledger under yield-evidence-v9 whose quorum is seated, with one deposit (descriptor pk of the key 3c repeated 32 times) holding 5000000 msat. Each case appends `updates` (hex SignedLedgerUpdate TLV, cosigned by the whole quorum): all but the last conform, and `conforms` says whether the last does. One that does not is refused by a cosigner and, once committed, is a NonConformingUpdate.",
+        "chain": hexes(&c.updates),
+        "cases": out,
+    });
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/batch_rules.json"
+    );
+    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}

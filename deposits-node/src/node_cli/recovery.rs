@@ -2965,7 +2965,7 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                    if let LedgerOperation::DepositOpen { deposit_id, .. } = op {
+                    for deposit_id in opened_deposit_ids(&op) {
                         if !original_deposit_ids.contains(&deposit_id) {
                             original_deposit_ids.push(deposit_id);
                         }
@@ -7121,4 +7121,41 @@ pub(crate) fn recovery_ledger_facts(
             .map(|m| hex::encode(m.pubkey.serialize()))
             .collect(),
     ))
+}
+
+/// The deposits `op` opens: its own when it is a `DepositOpen`, and every one a `Batch` carries.
+fn opened_deposit_ids(op: &LedgerOperation) -> Vec<deposits_core::types::DepositId> {
+    op.leaves()
+        .iter()
+        .filter_map(|leaf| match leaf {
+            LedgerOperation::DepositOpen { deposit_id, .. } => Some(*deposit_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod batch_open_tests {
+    use super::*;
+
+    #[test]
+    fn a_deposit_opened_inside_a_batch_is_found() {
+        let open = |n: u8| LedgerOperation::DepositOpen {
+            deposit_id: [n; 16],
+            descriptor: String::new(),
+            fees: None,
+            transfer_fees: None,
+            payment_hash: None,
+            invoice: None,
+            cosigner_guarantee_signature: None,
+            receive_requires_sig: false,
+            fee_change_after_blocks: None,
+            fee_change_notice_blocks: None,
+            fee_change_limit_bps: None,
+            commitment: None,
+        };
+        assert_eq!(opened_deposit_ids(&open(1)), vec![[1; 16]]);
+        let batch = LedgerOperation::Batch(vec![open(1), LedgerOperation::LedgerClose, open(2)]);
+        assert_eq!(opened_deposit_ids(&batch), vec![[1; 16], [2; 16]]);
+    }
 }

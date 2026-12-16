@@ -1204,15 +1204,15 @@ impl Ledger {
         use crate::tlv::TlvDecode;
 
         for update in &self.history {
-            if update.message_type == crate::messages::consts::RECEIVING_CREDIT_PAYMENT {
+            if update.message_type == crate::messages::consts::RECEIVING_CREDIT_PAYMENT
+                || update.message_type == crate::messages::consts::BATCH
+            {
                 if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                    if let LedgerOperation::InvoiceCredit {
-                        payment_hash: hash, ..
-                    } = op
-                    {
-                        if &hash == payment_hash {
-                            return true;
-                        }
+                    if op.leaves().iter().any(|o| {
+                        matches!(o, LedgerOperation::InvoiceCredit { payment_hash: hash, .. }
+                            if hash == payment_hash)
+                    }) {
+                        return true;
                     }
                 }
             }
@@ -1627,6 +1627,12 @@ impl Ledger {
                 return Err(DepositsError::ProtocolViolation {
                     violation_type: "batch_nested".to_string(),
                     details: "Batch operations MUST NOT contain another Batch".to_string(),
+                });
+            }
+            if let Some(why) = deposits_protocol::messages::batch_refusal(ops) {
+                return Err(DepositsError::ProtocolViolation {
+                    violation_type: "batch_shape".to_string(),
+                    details: why,
                 });
             }
         }
@@ -2109,14 +2115,19 @@ impl Ledger {
         // with no `timeout_height` (None) and pre-sync state (height 0).
         {
             use deposits_protocol::messages::LedgerOperation as Op;
-            let lock_timeout = match operation {
-                Op::InvoiceLock {
-                    timeout_height: Some(t),
-                    ..
-                } => Some(*t),
-                Op::TransferLock { timeout_height, .. } => Some(*timeout_height),
-                _ => None,
-            };
+            // The latest timeout of the locks it carries (a Batch: any inner lock).
+            let lock_timeout = operation
+                .leaves()
+                .iter()
+                .filter_map(|o| match o {
+                    Op::InvoiceLock {
+                        timeout_height: Some(t),
+                        ..
+                    } => Some(*t),
+                    Op::TransferLock { timeout_height, .. } => Some(*timeout_height),
+                    _ => None,
+                })
+                .max();
             if let Some(t) = lock_timeout {
                 if current_block_height > 0 {
                     let max_timeout = self
