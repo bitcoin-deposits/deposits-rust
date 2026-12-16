@@ -58,11 +58,17 @@ pub(crate) struct RearmView {
     pub feerate: u64,
 }
 
-/// The newest `QuorumBegin`'s `reference_feerate_sat_vb`, else the default.
+/// The chain's newest `QuorumBegin`'s `reference_feerate_sat_vb`, else the default.
 pub(crate) fn rearm_feerate(updates: &[deposits_core::SignedLedgerUpdate]) -> u64 {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::tlv::TlvDecode;
-    let mut by_seq: Vec<&deposits_core::SignedLedgerUpdate> = updates.iter().collect();
+    // Of the ledger's own chain only: anyone's QuorumBegin in a relay set named the feerate
+    // of every re-arm transaction built and checked.
+    let custody = deposits_core::custody::Custody::of(updates);
+    let mut by_seq: Vec<&deposits_core::SignedLedgerUpdate> = updates
+        .iter()
+        .filter(|u| custody.as_ref().is_none_or(|c| c.on_chain(u)))
+        .collect();
     by_seq.sort_by_key(|u| u.sequence_number);
     by_seq
         .iter()
