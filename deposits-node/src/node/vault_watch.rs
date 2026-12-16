@@ -1565,9 +1565,21 @@ mod tests {
             }
         }
         fn vault_at_full(history: &[SignedLedgerUpdate], seq: u64) -> Option<Vec<OutPoint>> {
+            let acquired = history
+                .iter()
+                .filter(|u| u.sequence_number <= seq)
+                .filter(|u| {
+                    matches!(
+                        LedgerOperation::tlv_decode(&u.message),
+                        Ok(LedgerOperation::DisputeAcquire { .. })
+                    )
+                })
+                .map(|u| u.sequence_number)
+                .max();
             history
                 .iter()
                 .filter(|u| u.sequence_number <= seq)
+                .filter(|u| acquired.is_none_or(|a| u.sequence_number > a))
                 .filter_map(|u| Some((u.sequence_number, qb_vault(&u.message)?)))
                 .max_by_key(|(s, _)| *s)
                 .map(|(_, v)| v)

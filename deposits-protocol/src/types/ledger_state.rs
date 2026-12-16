@@ -2418,7 +2418,11 @@ impl LedgerState {
                 }
                 next.quorum_state = QuorumState::PreQuorum;
                 next.custody_fork_sequence = Some(next.dispute_fork_sequence);
-                next.custody_acquired_sequence = Some(next.sequence + 1);
+                // the carrying update's: a replay's `sequence` already reads its last update's
+                next.custody_acquired_sequence = Some(match apply_ctx().seq {
+                    0 => next.sequence + 1,
+                    seq => seq,
+                });
                 next.dispute_fork_sequence = 0;
             }
             LedgerOperation::DisputeYield { .. } => {
