@@ -57,7 +57,7 @@ impl Fixture {
     }
 
     /// The updates and the chain `v` records.
-    fn of(v: Value) -> Self {
+    pub(crate) fn of(v: Value) -> Self {
         let all = v["updates"].as_array().unwrap().iter().map(update).collect();
         let txs = v["txs"]
             .as_array()
@@ -82,7 +82,7 @@ impl Fixture {
     }
 
     /// The updates that existed when the dispute `which` had armed.
-    fn then(&self, which: &str) -> Vec<SignedLedgerUpdate> {
+    pub(crate) fn then(&self, which: &str) -> Vec<SignedLedgerUpdate> {
         self.all[..self.v[which]["updates"].as_u64().unwrap() as usize].to_vec()
     }
 
@@ -126,7 +126,7 @@ impl Fixture {
         DepositsHandler::load_single_ledger_from_jsonl(key, &path).expect("the log loads")
     }
 
-    fn at(&self, height: u32) -> VectorChain<'_> {
+    pub(crate) fn at(&self, height: u32) -> VectorChain<'_> {
         VectorChain { f: self, height }
     }
 
@@ -160,9 +160,9 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 /// The chain the vector records, with its tip at `height`.
-struct VectorChain<'a> {
+pub(crate) struct VectorChain<'a> {
     f: &'a Fixture,
-    height: u32,
+    pub height: u32,
 }
 
 impl VectorChain<'_> {
@@ -182,8 +182,11 @@ impl ChainBackend for VectorChain<'_> {
     fn get_block_hash(&self, _: u32) -> Result<BlockHash, Error> {
         Err(Error::Wallet("no blocks".into()))
     }
-    fn get_block_height_if_in_best_chain(&self, _: &BlockHash) -> Result<Option<u32>, Error> {
-        Ok(None)
+    /// Only the blocks of the payments it names are known by their hash.
+    fn get_block_height_if_in_best_chain(&self, b: &BlockHash) -> Result<Option<u32>, Error> {
+        let b = hex::encode(AsRef::<[u8]>::as_ref(b));
+        let mut named = self.f.v["payments"].as_array().into_iter().flatten();
+        Ok(named.find(|p| p["block"] == b).map(|p| p["height"].as_u64().unwrap() as u32))
     }
     fn get_tx(&self, t: &Txid) -> Result<Option<Transaction>, Error> {
         Ok(self.confirmed().find(|(_, x)| x.compute_txid() == *t).map(|x| x.1.clone()))

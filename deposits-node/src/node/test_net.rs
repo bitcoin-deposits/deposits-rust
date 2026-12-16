@@ -38,6 +38,8 @@ pub(crate) struct FakeChain {
     state: Mutex<ChainState>,
     /// Transactions this chain view does not answer for (a pruned or lagging backend).
     pub hidden: Mutex<std::collections::HashSet<Txid>>,
+    /// Whether it reads no block's transactions (a pruned block, a backend that is down).
+    pub blind: std::sync::atomic::AtomicBool,
 }
 
 impl FakeChain {
@@ -117,6 +119,18 @@ impl ChainBackend for FakeChain {
     }
     fn get_tx_block_height(&self, txid: &Txid) -> Result<Option<u32>, Error> {
         Ok(self.state.lock().unwrap().txs.get(txid).and_then(|t| t.1))
+    }
+    fn tx_in_block(
+        &self,
+        txid: &Txid,
+        _: &BlockHash,
+        height: u32,
+    ) -> Result<Option<Transaction>, Error> {
+        if self.blind.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Wallet("the block was pruned".into()));
+        }
+        let at = self.get_tx_block_height(txid)?;
+        Ok(self.get_tx(txid)?.filter(|_| at == Some(height)))
     }
     fn is_output_unspent(&self, txid: &Txid, vout: u32) -> Result<Option<bool>, Error> {
         if self.get_tx(txid)?.is_none() {
@@ -328,6 +342,7 @@ impl TestNet {
                 txs: HashMap::new(),
             }),
             hidden: Default::default(),
+            blind: Default::default(),
         });
         let chain_url = format!(
             "http://127.0.0.1:9/fake{}",
