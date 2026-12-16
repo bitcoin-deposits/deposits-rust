@@ -869,19 +869,25 @@ fn cosigners_of_operator(
     Some((operator, seats))
 }
 
-/// The offer or invoice is the accused's debt, and one of its quorum vouched for it: the accused
-/// operated the ledger at `pu`, which it signed, and `cosigner` is one of
+/// The offer or invoice is the accused's debt on this ledger, and one of its quorum vouched for it:
+/// the accused operated the ledger at `pu`, which it signed, and `cosigner` is one of
 /// [`cosigners_of_operator`].
 fn check_cosigner(
     history: &[crate::types::SignedLedgerUpdate],
-    accused: &str,
+    proof: &FraudProof,
     cosigner: &bitcoin::secp256k1::PublicKey,
     pu: &crate::types::SignedLedgerUpdate,
     height: Option<u32>,
 ) -> Result<(), Unproven> {
+    // The digest holds the id as text, so only the one spelling of it counts.
+    if proof.ledger_id != hex::encode(pu.ledger_id) {
+        return Err("the proof names another ledger".into());
+    }
     let (operator, seats) = cosigners_of_operator(history, pu.sequence_number, height)
         .ok_or_else(|| Unproven::NoVerdict("the ledger's chain is not held from its start".into()))?;
-    if !accused.eq_ignore_ascii_case(&hex::encode(operator.serialize()))
+    if !proof
+        .accused
+        .eq_ignore_ascii_case(&hex::encode(operator.serialize()))
         || pu.operator_id != operator
     {
         return Err("the accused did not operate the ledger at proof_sequence".into());
@@ -1179,7 +1185,7 @@ pub fn verify_uncredited_lightning(
         use std::str::FromStr;
         let cosigner = bitcoin::secp256k1::PublicKey::from_str(cosigner_pubkey)
             .map_err(|e| format!("invalid cosigner_pubkey: {}", e))?;
-        check_cosigner(accused_history, &proof.accused, &cosigner, proof_update, None)
+        check_cosigner(accused_history, proof, &cosigner, proof_update, None)
             .map_err(|e| e.to_string())?;
     }
 
@@ -3464,7 +3470,7 @@ pub fn judge_uncredited_onchain(
     // (2) who cosigned, before anything is asked of the chain.
     check_cosigner(
         accused_history,
-        &proof.accused,
+        proof,
         &cosigner_pk,
         proof_update,
         None,
@@ -3526,7 +3532,7 @@ pub fn judge_uncredited_onchain(
     // (5) the cosigner was seated by the time of the payment: no offer precedes its signer.
     check_cosigner(
         accused_history,
-        &proof.accused,
+        proof,
         &cosigner_pk,
         proof_update,
         Some(confirmed),

@@ -3248,6 +3248,10 @@ impl Node {
             let hash = self.wallet.get_block_hash().unwrap_or([0u8; 32]);
             let appended = {
                 let mut fork = fork_arc.write().unwrap();
+                // DEP-02 §Balance Commitments: a credit that declares none is non-conforming, and
+                // this append does not fill them.
+                let (height, hash) = fork.signing_header(height, hash);
+                let op = fork.state.fill_balance_commitments_at(op, height);
                 match fork.append_operation_with_block(op, height, hash) {
                     Ok(_) => {
                         if let Some(update) = fork.history.last_mut() {

@@ -228,6 +228,82 @@ async fn what_the_chain_cannot_show_yet_is_judged_again() {
     assert_eq!(w.parked(), 0);
 }
 
+/// The winner of the ledger credits what its confiscation left unpaid: a payment its own chain shows,
+/// declaring the balances each update leaves, and nothing on a fork's record alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_winner_credits_the_payments_its_chain_shows() {
+    let w = World::new().await;
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    let never = OutPoint::new(Txid::from_byte_array([0xde; 32]), 0);
+    let conf = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1000),
+            script_pubkey: w.m.script(),
+        }],
+    };
+    let conf = w.net.chain.confirm(conf);
+    let mut won = w.chain.clone();
+    let record = |p: FraudProof| LedgerOperation::ObligationRecord {
+        source_notice_update: None,
+        source_qb_update: None,
+        uncredited_proof: Some(serde_json::to_vec(&p).unwrap()),
+    };
+    for op in [
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: won.updates.last().unwrap().sequence_number,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        record(w.proof(&kp(11), never, 5000)),
+        record(w.proof(&kp(11), paid, 9000)),
+        LedgerOperation::DisputeArmed {
+            armed_block: 180,
+            commitment_hash: [1; 20],
+            target_reserves: "t".into(),
+            replacement_collateral: None,
+            rearm_round: None,
+        },
+        LedgerOperation::DisputeAcquire {
+            new_custodian: w.m.pk(),
+            claim_txid: [3; 32],
+            new_reserves_address: "bcrt1qclaim".into(),
+            confiscation_txid: Some(conf.to_byte_array()),
+        },
+    ] {
+        won.push(&w.m.kp, op, 180, &[]);
+    }
+    w.m.hold(&won);
+    let id = hex::encode(won.id);
+    assert_eq!(w.m.node.credit_residue(&id, &id, conf).await.unwrap(), 2);
+    let held = w.m.ledger(&id).history;
+    let ops = super::test_net::ops(&held[won.updates.len()..]);
+    let declared = |c: &Option<deposits_core::messages::BalanceCommitment>, sats: u64| {
+        c.as_ref()
+            .is_some_and(|c| (c.balance_after, c.locked_after) == (sats * 1000, 0))
+    };
+    match &ops[..] {
+        [LedgerOperation::DepositOpen {
+            commitment: opened, ..
+        }, LedgerOperation::OnchainCredit {
+            txid,
+            amount,
+            commitment,
+            ..
+        }] => {
+            assert_eq!((txid, *amount), (paid.txid.as_byte_array(), 9_000_000));
+            assert!(declared(opened, 0) && declared(commitment, 9000), "{ops:?}");
+        }
+        _ => panic!("{ops:?}"),
+    }
+}
+
 /// `offer_confiscation.json`: three payments proven uncredited, two of them to one deposit, on a
 /// ledger that never accepted a migration. cl-deposits' confiscation, byte for byte.
 #[test]
