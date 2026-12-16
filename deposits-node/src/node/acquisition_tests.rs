@@ -671,10 +671,20 @@ async fn cosign_refusal(w: &World, op: &LedgerOperation) -> Option<String> {
 
 /// Until every replica is at the winner's tip.
 async fn in_step(w: &World) {
-    for _ in 0..200 {
-        let tip = w.w.ledger(&w.id).hash();
+    for n in 1..=500 {
+        let l = w.w.ledger(&w.id);
+        let tip = l.hash();
         if w.ms.iter().all(|m| m.ledger(&w.id).hash() == tip) {
             return;
+        }
+        // No main loop runs here to fill a gap: catch up as a member asked to cosign does.
+        if n % 50 == 0 {
+            for m in w.ms.iter().filter(|m| m.ledger(&w.id).hash() != tip) {
+                let _ = m
+                    .node
+                    .cosign_catch_up_from_relay(&w.id, l.state.sequence + 1)
+                    .await;
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -967,6 +977,13 @@ async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
         };
         c.push(&w.w.kp, credit, w.net.chain.tip(), &[]);
         w.publish(&w.w, c.updates.last().unwrap()).await;
+        // The second once everyone holds the first: what they compare it with.
+        for _ in 0..500 {
+            if w.ms.iter().all(|m| m.ledger(&w.id).state.sequence > fork_point) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
     let vault = w.vault_of(&qb).0;
     for m in &members {
@@ -983,12 +1000,14 @@ async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let fork = seen.unwrap_or_else(|| {
+        let mut fork = seen.unwrap_or_else(|| {
             panic!(
                 "no dispute of {fork_point}: {:?}",
                 m.node.handler.ledgers.lock().unwrap().keys().collect::<Vec<_>>()
             )
         });
+        // Whole: a node holds the newest updates only.
+        fork.history = m.node.handler.complete_history(&w.id, fork.history);
         let own = super::armers::own_dispute(&fork.history, &m.pk());
         assert_eq!(
             fork.state.dispute_state,
