@@ -1624,7 +1624,7 @@ mod tests {
             }
             let got: Vec<_> = acquires_in(h, usize::MAX, None)
                 .into_iter()
-                .map(|a| (a.vault, a.claim))
+                .map(|a| (a.vault, a.claim.txid))
                 .collect();
             assert_eq!(got, acquires_full(h), "acquires_in at {n}");
             found_acquire |= !got.is_empty() && got.iter().all(|(v, _)| v.is_some());

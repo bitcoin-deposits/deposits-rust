@@ -186,7 +186,10 @@ pub(crate) fn pending_acquires(
         String,
         std::sync::Arc<std::sync::RwLock<deposits_core::Ledger>>,
     >,
-) -> Vec<(super::acquire_binding::Vault, [u8; 32])> {
+) -> Vec<(
+    super::acquire_binding::Vault,
+    super::acquire_binding::NamedClaim,
+)> {
     let mut out = Vec::new();
     for (k, arc) in ledgers.iter() {
         let Ok(l) = arc.read() else { continue };
@@ -222,7 +225,7 @@ pub(crate) fn pending_acquires(
             }
         }
     }
-    out.sort_unstable_by_key(|(v, c)| (format!("{v:?}"), *c));
+    out.sort_unstable_by_key(|(v, c)| format!("{v:?} {c:?}"));
     out.dedup();
     out
 }

@@ -1384,6 +1384,86 @@ pub fn lottery_subset_indices(k: usize) -> Vec<Vec<usize>> {
     out
 }
 
+/// Whose claim a confirmed spend of a lottery output is (DEP-06 §Phase 4 "An acquire binds once its
+/// claim confirms"): the sole participant's, or the winner of the draw over the members the leaf
+/// `witness` (input 0's) reveals names. The leaf and the preimages beside it say who could sign, and
+/// consensus checked both; nothing the claimant or anyone else declared is read. `None` when it
+/// spent through no claim leaf: a recovery leaf pays whom the voters choose, and any other script
+/// is no lottery's. Shared with cl-deposits' `claim-claimant`; vector `acquire_author.json`.
+pub fn claim_claimant(witness: &bitcoin::Witness) -> Option<XOnlyPublicKey> {
+    let mut items: Vec<&[u8]> = witness.iter().collect();
+    // BIP-341: a last element starting 0x50 is the annex
+    if items.len() >= 2 && items.last().is_some_and(|l| l.first() == Some(&0x50)) {
+        items.pop();
+    }
+    let [stack @ .., leaf, _control] = items.as_slice() else {
+        return None;
+    };
+    if let [0x20, key @ .., last] = leaf {
+        if key.len() == 32 && *last == OP_CHECKSIG.to_u8() {
+            return (!stack.is_empty())
+                .then(|| XOnlyPublicKey::from_slice(key).ok())
+                .flatten();
+        }
+    }
+    let keys = claim_body_keys(after_attestation(leaf)?)?;
+    // <sig> <preimage_{m-1}> .. <preimage_0>, then any attestations
+    let preimages: Vec<Vec<u8>> = stack
+        .get(1..=keys.len())?
+        .iter()
+        .map(|p| p.to_vec())
+        .collect();
+    let winner = LotteryOutput::calculate_winner(&preimages).ok()?;
+    keys.get(winner).copied()
+}
+
+/// `leaf` past a subset leaf's CSV and voters' attestation; `leaf` itself without one.
+fn after_attestation(leaf: &[u8]) -> Option<&[u8]> {
+    let csv = Builder::new()
+        .push_int(LOTTERY_REVEAL_CSV_BLOCKS as i64)
+        .push_opcode(OP_CSV)
+        .push_opcode(OP_DROP)
+        .into_script();
+    let Some(mut rest) = leaf.strip_prefix(csv.as_bytes()) else {
+        return Some(leaf);
+    };
+    while rest.first() == Some(&0x20)
+        && rest
+            .get(33)
+            .is_some_and(|o| [OP_CHECKSIG.to_u8(), OP_CHECKSIGADD.to_u8()].contains(o))
+    {
+        rest = &rest[34..];
+    }
+    // <threshold> GREATERTHANOREQUAL VERIFY: a quorum is far below 128 keys, so at most two bytes
+    let end = [OP_GREATERTHANOREQUAL.to_u8(), OP_VERIFY.to_u8()];
+    [1, 2]
+        .into_iter()
+        .find(|n| rest.get(*n..n + 2) == Some(&end[..]))
+        .map(|n| &rest[n + 2..])
+}
+
+/// The members' keys of `body`, in order, when it is byte for byte a [`build_claim_body`].
+fn claim_body_keys(body: &[u8]) -> Option<Vec<XOnlyPublicKey>> {
+    (1..=MAX_LOTTERY_PARTICIPANTS).find_map(|m| {
+        let members = (0..m)
+            .map(|i| {
+                // each member's check is 40 bytes, its hash 3 in; each arm of the final switch is 40,
+                // its key 6 in (alone, <key> CHECKSIG)
+                let commitment_hash = body.get(40 * i + 3..40 * i + 23)?.try_into().ok()?;
+                let at = if m == 1 {
+                    body.len().checked_sub(33)?
+                } else {
+                    body.len().checked_sub(2 + m + 40 * (m - i))? + 6
+                };
+                let pubkey = XOnlyPublicKey::from_slice(body.get(at..at + 32)?).ok()?;
+                Some(LotteryParticipant::new(pubkey, commitment_hash, String::new()))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (build_claim_body(&members).as_bytes() == body)
+            .then(|| members.iter().map(|p| p.pubkey).collect())
+    })
+}
+
 /// The claim body for `members` in canonical order: verify each preimage
 /// (hash, `17..=76` bytes), sum the contributions, and let only member
 /// `sum mod m` spend.

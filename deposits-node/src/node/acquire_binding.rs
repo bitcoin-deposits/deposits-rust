@@ -6,8 +6,15 @@
 //! while its own lottery output 1d89bd45:0 stayed unspent. Any armer could likewise name any
 //! confirmed transaction. Judged from the chain alone, from the claim back; vector
 //! `tests/vectors/acquire_binding.json`, shared with cl-deposits.
+//!
+//! And only for the participant whose claim it is: the winner's claim, named by a loser's acquire,
+//! confirms and spends the lottery as well. Who claimed is read from the claim's own witness
+//! ([`claim_claimant`]), never from a target or a collateral an arm declared: those are public, and
+//! a later arm can declare the winner's. Vector `deposits-core/tests/vectors/acquire_author.json`.
 
+use bitcoin::secp256k1::PublicKey;
 use bitcoin::{OutPoint, Transaction, Txid};
+use deposits_core::tapscript_reserves::claim_claimant;
 
 /// The recovery tiers' CSVs: a re-arm spend's one input carries one of them (DEP-06 Phase 4
 /// step 4); a claim's input 0 carries `0xfffffffd` or `LOTTERY_REVEAL_CSV` (DEP-03).
@@ -26,6 +33,19 @@ pub(crate) enum AcquireVerdict {
     NotAClaim,
     /// The claim spends something other than this dispute's lottery.
     NotThisLottery,
+    /// Another participant's claim, or one that makes someone else custodian.
+    OthersClaim,
+}
+
+/// A claim as a `DisputeAcquire` names it: what its verdict is remembered by (with the vault). Two
+/// participants can name one claim, and it is only one's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NamedClaim {
+    pub txid: [u8; 32],
+    /// Who signed the acquire.
+    pub author: PublicKey,
+    /// Its `new_custodian`.
+    pub custodian: PublicKey,
 }
 
 impl AcquireVerdict {
@@ -36,6 +56,7 @@ impl AcquireVerdict {
             AcquireVerdict::Unconfirmed => "unconfirmed",
             AcquireVerdict::NotAClaim => "not-a-claim",
             AcquireVerdict::NotThisLottery => "not-this-lottery",
+            AcquireVerdict::OthersClaim => "others-claim",
         }
     }
     /// A verdict that cannot change: worth remembering.
@@ -96,6 +117,33 @@ pub(crate) fn judge_acquire_round(
         spent = t.input[0].previous_output;
     }
     (AcquireVerdict::NotThisLottery, 0)
+}
+
+/// [`judge_acquire_round`] for the `DisputeAcquire` that names `claim`: it binds only when the claim
+/// is its author's own and makes the author custodian. `NotAClaim` when the lottery was spent through
+/// no claim leaf; a transaction given without its witness gives no verdict.
+pub(crate) fn judge_own_acquire(
+    tx: impl Fn(&Txid) -> Option<(Transaction, bool)>,
+    vaults: &[OutPoint],
+    claim: &NamedClaim,
+) -> (AcquireVerdict, u32) {
+    use bitcoin::hashes::Hash;
+    let txid = Txid::from_byte_array(claim.txid);
+    let (v, round) = judge_acquire_round(&tx, vaults, &txid);
+    if v != AcquireVerdict::Binds {
+        return (v, 0);
+    }
+    let claimed = tx(&txid).and_then(|(t, _)| Some(t.input.first()?.witness.clone()));
+    let Some(witness) = claimed.filter(|w| !w.is_empty()) else {
+        return (AcquireVerdict::Unconfirmed, 0);
+    };
+    match claim_claimant(&witness) {
+        None => (AcquireVerdict::NotAClaim, 0),
+        Some(k) if k == claim.author.x_only_public_key().0 && claim.author == claim.custodian => {
+            (AcquireVerdict::Binds, round)
+        }
+        Some(_) => (AcquireVerdict::OthersClaim, 0),
+    }
 }
 
 /// DEP-06 "What a yield must say" (`yield-evidence-v9`, ruled 2026-11-23): the verdict on a
@@ -231,7 +279,9 @@ pub(crate) fn judge_yield(
         let (v, round) = judge_acquire_round(confirmed, ctx.vaults, &t);
         return match v {
             AcquireVerdict::Unconfirmed => (Pending, "unconfirmed"),
-            AcquireVerdict::NotAClaim | AcquireVerdict::NotThisLottery => (Invalid, v.reason()),
+            AcquireVerdict::NotAClaim
+            | AcquireVerdict::NotThisLottery
+            | AcquireVerdict::OthersClaim => (Invalid, v.reason()),
             AcquireVerdict::Binds if round < ctx.arm_round => (Invalid, "earlier-round"),
             AcquireVerdict::Binds => {
                 let own_target = claim
@@ -312,22 +362,13 @@ fn superseded_judge_find<'a>(enters: &'a [EnterRef], h: &[u8; 32]) -> Option<&'a
     enters.iter().find(|e| e.hash == *h)
 }
 
-/// [`judge_acquire`] against a chain backend.
-pub(crate) fn judge_acquire_on(
+/// [`judge_own_acquire`] against a chain backend.
+pub(crate) fn judge_own_acquire_on(
     backend: &dyn crate::chain_backend::ChainBackend,
     vaults: &[OutPoint],
-    claim: &Txid,
-) -> AcquireVerdict {
-    judge_acquire_round_on(backend, vaults, claim).0
-}
-
-/// [`judge_acquire_round`] against a chain backend.
-pub(crate) fn judge_acquire_round_on(
-    backend: &dyn crate::chain_backend::ChainBackend,
-    vaults: &[OutPoint],
-    claim: &Txid,
+    claim: &NamedClaim,
 ) -> (AcquireVerdict, u32) {
-    judge_acquire_round(
+    judge_own_acquire(
         |t| {
             let tx = backend.get_tx(t).ok().flatten()?;
             let confirmed = matches!(backend.get_tx_block_height(t), Ok(Some(_)));
@@ -344,8 +385,7 @@ pub(crate) struct AcquireRef {
     /// The vault of the latest `QuorumBegin` before the acquire not authored by the acquirer
     /// (an acquirer rotates only after it acquired), or `fallback` when the history holds none.
     pub vault: Option<Vault>,
-    pub claim: [u8; 32],
-    pub custodian: bitcoin::secp256k1::PublicKey,
+    pub claim: NamedClaim,
     /// DEP-06 "A claim after the claimant's own yield" (the advantage rule): when the acquirer
     /// yielded after its latest arm, the round its claim must bind (that arm's or a later one);
     /// 0 when there is no bound ([`min_round`]).
@@ -442,6 +482,33 @@ fn qb_vault(op: &deposits_core::messages::LedgerOperation) -> Option<Vault> {
     }
 }
 
+/// What `u` stands on in `sorted` (by sequence, anyone's updates): its chain by hash links, then, where
+/// a link is missing, everything below. Another fork's `QuorumBegin` says nothing about the vault `u`
+/// is judged against.
+fn ancestry<'a>(
+    sorted: &[&'a deposits_core::SignedLedgerUpdate],
+    u: &deposits_core::SignedLedgerUpdate,
+) -> Vec<&'a deposits_core::SignedLedgerUpdate> {
+    let (mut seq, mut prev) = (u.sequence_number, u.previous_hash);
+    let mut chain = Vec::new();
+    while seq > 0 {
+        let from = sorted.partition_point(|p| p.sequence_number < seq - 1);
+        let parent = sorted[from..]
+            .iter()
+            .take_while(|p| p.sequence_number == seq - 1)
+            .find(|p| p.chain_hash() == prev);
+        let Some(p) = parent else {
+            let mut all = sorted[..sorted.partition_point(|p| p.sequence_number < seq)].to_vec();
+            all.extend(chain.into_iter().rev());
+            return all;
+        };
+        chain.push(*p);
+        (seq, prev) = (seq - 1, p.previous_hash);
+    }
+    chain.reverse();
+    chain
+}
+
 /// Every `DisputeAcquire` among the newest `tail` updates of `history` (any order), each
 /// with its vault: searched back from the acquire, else `fallback`.
 pub(crate) fn acquires_in(
@@ -450,28 +517,29 @@ pub(crate) fn acquires_in(
     fallback: Option<Vault>,
 ) -> Vec<AcquireRef> {
     use deposits_core::messages::LedgerOperation;
-    use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE, QUORUM_BEGIN};
+    use deposits_core::vault_spend::{op_is, QUORUM_BEGIN};
     use deposits_core::TlvDecode;
     let mut sorted: Vec<&deposits_core::SignedLedgerUpdate> = history.iter().collect();
     sorted.sort_by_key(|u| u.sequence_number);
     let start = sorted.len().saturating_sub(tail);
+    // Everyone's forks, as a relay holds them, not one chain.
+    let mixed = sorted
+        .windows(2)
+        .any(|w| w[0].sequence_number == w[1].sequence_number);
     let mut out = Vec::new();
     for i in start..sorted.len() {
         let u = sorted[i];
         // discriminants before a full decode: this and `vault_at` run over a fork's whole
         // history once it holds an acquire (`cosign_policy::refusal_for`, per cosign)
-        if !op_is(&u.message, DISPUTE_ACQUIRE) {
-            continue;
-        }
-        let Ok(LedgerOperation::DisputeAcquire {
-            claim_txid,
-            new_custodian,
-            ..
-        }) = LedgerOperation::tlv_decode(&u.message)
-        else {
+        let Some((claim_txid, new_custodian)) = acquire_of(u) else {
             continue;
         };
-        let vault = sorted[..i]
+        let own = mixed.then(|| ancestry(&sorted, u));
+        let before: &[&deposits_core::SignedLedgerUpdate] = match &own {
+            Some(a) => a,
+            None => &sorted[..i],
+        };
+        let vault = before
             .iter()
             .rev()
             .filter(|q| q.operator_id != u.operator_id && op_is(&q.message, QUORUM_BEGIN))
@@ -479,8 +547,11 @@ pub(crate) fn acquires_in(
             .or_else(|| fallback.clone());
         out.push(AcquireRef {
             vault,
-            claim: claim_txid,
-            custodian: new_custodian,
+            claim: NamedClaim {
+                txid: claim_txid,
+                author: u.operator_id,
+                custodian: new_custodian,
+            },
             min_round: min_round_at(&sorted, i),
         });
     }
@@ -516,10 +587,10 @@ pub(crate) fn vault_at(history: &[deposits_core::SignedLedgerUpdate], seq: u64) 
         .map(|(_, v)| v)
 }
 
-/// (the vault's rung 0, claim).
-type VerdictKey = (OutPoint, [u8; 32]);
+/// (the vault's rung 0, the claim as its acquire names it).
+type VerdictKey = (OutPoint, NamedClaim);
 
-fn key(vault: &[OutPoint], claim: &[u8; 32]) -> Option<VerdictKey> {
+fn key(vault: &[OutPoint], claim: &NamedClaim) -> Option<VerdictKey> {
     vault.first().map(|v| (*v, *claim))
 }
 
@@ -532,7 +603,7 @@ fn verdicts() -> &'static std::sync::Mutex<std::collections::HashMap<VerdictKey,
     M.get_or_init(Default::default)
 }
 
-/// The round each binding (vault, claim) closes ([`judge_acquire_round`]).
+/// The round each binding (vault, claim) closes ([`judge_own_acquire`]).
 fn rounds() -> &'static std::sync::Mutex<std::collections::HashMap<VerdictKey, u32>> {
     static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<VerdictKey, u32>>> =
         std::sync::OnceLock::new();
@@ -540,7 +611,7 @@ fn rounds() -> &'static std::sync::Mutex<std::collections::HashMap<VerdictKey, u
 }
 
 /// The round the acquire naming `claim` closes, when it is known to bind against `vault`.
-pub(crate) fn binds_round(vault: &[OutPoint], claim: &[u8; 32]) -> Option<u32> {
+pub(crate) fn binds_round(vault: &[OutPoint], claim: &NamedClaim) -> Option<u32> {
     let k = key(vault, claim)?;
     rounds().lock().ok()?.get(&k).copied()
 }
@@ -556,11 +627,23 @@ fn retry_after(
     M.get_or_init(Default::default)
 }
 
+/// Remember a final verdict.
+fn remember(vault: &[OutPoint], claim: &NamedClaim, v: AcquireVerdict, round: u32) {
+    let Some(k) = key(vault, claim).filter(|_| v.is_final()) else {
+        return;
+    };
+    // the round first: whoever reads that it binds may ask which it closes
+    if v == AcquireVerdict::Binds {
+        rounds().lock().unwrap().insert(k, round);
+    }
+    verdicts().lock().unwrap().insert(k, v);
+}
+
 /// At most this many acquires judged per pass; the rest wait for the next.
 const JUDGED_PER_PASS: usize = 16;
 
 /// Whether the acquire naming `claim`, judged against `vault`, is known to bind.
-pub(crate) fn binds(vault: &[OutPoint], claim: &[u8; 32]) -> bool {
+pub(crate) fn binds(vault: &[OutPoint], claim: &NamedClaim) -> bool {
     let Some(k) = key(vault, claim) else {
         return false;
     };
@@ -571,7 +654,7 @@ pub(crate) fn binds(vault: &[OutPoint], claim: &[u8; 32]) -> bool {
 }
 
 /// Whether `(vault, claim)` still needs judging.
-pub(crate) fn pending(vault: &[OutPoint], claim: &[u8; 32]) -> bool {
+pub(crate) fn pending(vault: &[OutPoint], claim: &NamedClaim) -> bool {
     let Some(k) = key(vault, claim) else {
         return false;
     };
@@ -584,11 +667,11 @@ pub(crate) fn pending(vault: &[OutPoint], claim: &[u8; 32]) -> bool {
 /// Judge `acquires` (from [`acquires_in`]) against the chain and remember the final verdicts.
 pub(crate) fn note_verdicts(
     backend: &dyn crate::chain_backend::ChainBackend,
-    acquires: &[(Vault, [u8; 32])],
+    acquires: &[(Vault, NamedClaim)],
 ) {
     use bitcoin::hashes::Hash;
     let now = std::time::Instant::now();
-    let due: Vec<(Vault, [u8; 32], VerdictKey)> = {
+    let due: Vec<(Vault, NamedClaim, VerdictKey)> = {
         let seen = retry_after().lock().unwrap();
         acquires
             .iter()
@@ -603,20 +686,18 @@ pub(crate) fn note_verdicts(
             .collect()
     };
     for (vault, claim, k) in due {
-        let (v, round) = judge_acquire_round_on(backend, &vault, &Txid::from_byte_array(claim));
-        if v == AcquireVerdict::Binds {
-            rounds().lock().unwrap().insert(k, round);
-        }
+        let (v, round) = judge_own_acquire_on(backend, &vault, &claim);
         if v.is_final() {
             if v != AcquireVerdict::Binds {
                 tracing::warn!(
-                    "DisputeAcquire claim {} does not bind for vault {}: {}",
-                    Txid::from_byte_array(claim),
+                    "DisputeAcquire by {} naming claim {} does not bind for vault {}: {}",
+                    claim.author,
+                    Txid::from_byte_array(claim.txid),
                     k.0,
                     v.reason()
                 );
             }
-            verdicts().lock().unwrap().insert(k, v);
+            remember(&vault, &claim, v, round);
             retry_after().lock().unwrap().remove(&k);
         } else {
             retry_after().lock().unwrap().insert(k, now);
@@ -624,40 +705,123 @@ pub(crate) fn note_verdicts(
     }
 }
 
-/// Whether `a` moved custody, as [`deposits_core::custody::settled`] asks: its claim is confirmed,
-/// spends that dispute's lottery ([`judge_acquire`]), and is the acquirer's own, paying a
-/// `target_reserves` one of its arms in `updates` declared. The last because a loser can name the
-/// winner's claim, which binds under its name as well as under the winner's.
+/// The claim `a` names.
+fn named(a: &deposits_core::custody::Acquisition<'_>) -> NamedClaim {
+    NamedClaim {
+        txid: a.claim_txid,
+        author: a.acquire.operator_id,
+        // `Acquisition` is only made of an acquire that makes its author custodian
+        custodian: a.acquire.operator_id,
+    }
+}
+
+/// Whether `a` moved custody, as [`deposits_core::custody::settled`] asks ([`judge_own_acquire`]).
 pub(crate) fn acquired(
     tx: impl Fn(&Txid) -> Option<(Transaction, bool)>,
-    updates: &[deposits_core::SignedLedgerUpdate],
     a: &deposits_core::custody::Acquisition<'_>,
 ) -> bool {
-    use bitcoin::address::{Address, NetworkUnchecked};
-    use bitcoin::hashes::Hash;
+    judge_own_acquire(&tx, &a.vault, &named(a)).0 == AcquireVerdict::Binds
+}
+
+/// The chain hashes of the `DisputeAcquire`s in `updates` (a whole ledger, everyone's forks) that a
+/// replica must not follow: not known to bind where the ruleset they stand on asks it (DEP-06: "a
+/// non-binding acquire is treated as absent: it is not adopted as the ledger's chain").
+/// `trusted` (chain hashes) are the ones our replica already followed: kept while no verdict says
+/// otherwise, so that a chain we cannot read for a moment does not take the ledger back to its
+/// deposed operator.
+pub(crate) fn unbound_acquires(
+    updates: &[deposits_core::SignedLedgerUpdate],
+    trusted: &std::collections::HashSet<[u8; 32]>,
+    binds_on: impl Fn(&AcquireRef) -> bool,
+    undecided: impl Fn(&AcquireRef) -> bool,
+) -> std::collections::HashSet<[u8; 32]> {
+    let mut sorted: Vec<&deposits_core::SignedLedgerUpdate> = updates.iter().collect();
+    sorted.sort_by_key(|u| u.sequence_number);
+    // in the same order `acquires_in` gives them
+    let acquires: Vec<_> = sorted
+        .iter()
+        .filter(|u| acquire_of(u).is_some())
+        .copied()
+        .collect();
+    let refs = acquires_in(updates, usize::MAX, None);
+    debug_assert_eq!(refs.len(), acquires.len());
+    acquires
+        .into_iter()
+        .zip(refs)
+        .filter(|(u, a)| {
+            let judged =
+                a.min_round > 0 || deposits_core::types::ruleset_acquire_on_confirm(&ruleset_below(&sorted, u));
+            let held = trusted.contains(&u.chain_hash()) && undecided(a);
+            judged && !binds_on(a) && !held
+        })
+        .map(|(u, _)| u.chain_hash())
+        .collect()
+}
+
+/// [`unbound_acquires`], each not judged yet judged on the chain now.
+pub(crate) fn unbound_acquires_on(
+    backend: &dyn crate::chain_backend::ChainBackend,
+    updates: &[deposits_core::SignedLedgerUpdate],
+    trusted: &std::collections::HashSet<[u8; 32]>,
+) -> std::collections::HashSet<[u8; 32]> {
+    let due: Vec<(Vault, NamedClaim)> = acquires_in(updates, usize::MAX, None)
+        .into_iter()
+        .filter_map(|a| Some((a.vault?, a.claim)))
+        .collect();
+    if due.is_empty() {
+        return Default::default();
+    }
+    note_verdicts(backend, &due);
+    unbound_acquires(
+        updates,
+        trusted,
+        |a| a.vault.as_ref().is_some_and(|v| a.binds_on(v)),
+        |a| a.vault.as_ref().is_none_or(|v| pending(v, &a.claim)),
+    )
+}
+
+/// The claim and custodian of a `DisputeAcquire`.
+fn acquire_of(u: &deposits_core::SignedLedgerUpdate) -> Option<([u8; 32], PublicKey)> {
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE};
+    use deposits_core::TlvDecode;
+    if !op_is(&u.message, DISPUTE_ACQUIRE) {
+        return None;
+    }
+    match LedgerOperation::tlv_decode(&u.message).ok()? {
+        LedgerOperation::DisputeAcquire {
+            claim_txid,
+            new_custodian,
+            ..
+        } => Some((claim_txid, new_custodian)),
+        _ => None,
+    }
+}
+
+/// The ruleset in force on the chain `u` stands on; "" when nothing below it names one.
+fn ruleset_below(
+    sorted: &[&deposits_core::SignedLedgerUpdate],
+    u: &deposits_core::SignedLedgerUpdate,
+) -> String {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
-    let claim = Txid::from_byte_array(a.claim_txid);
-    if judge_acquire(&tx, &a.vault, &claim) != AcquireVerdict::Binds {
-        return false;
-    }
-    let Some(paid) = tx(&claim).and_then(|(t, _)| Some(t.output.first()?.script_pubkey.clone()))
-    else {
-        return false;
-    };
-    updates
-        .iter()
-        .filter(|u| {
-            u.operator_id == a.acquire.operator_id && u.sequence_number < a.acquire.sequence_number
+    ancestry(sorted, u)
+        .into_iter()
+        .rev()
+        .find_map(|u| match LedgerOperation::tlv_decode(&u.message).ok()? {
+            LedgerOperation::LedgerOpen {
+                protocol_version, ..
+            }
+            | LedgerOperation::QuorumBegin {
+                protocol_version, ..
+            } => protocol_version,
+            LedgerOperation::QuorumUpgrade {
+                new_protocol_version,
+                ..
+            } => Some(new_protocol_version),
+            _ => None,
         })
-        .any(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::DisputeArmed {
-                target_reserves, ..
-            }) => target_reserves
-                .parse::<Address<NetworkUnchecked>>()
-                .is_ok_and(|t| t.assume_checked().script_pubkey() == paid),
-            _ => false,
-        })
+        .unwrap_or_default()
 }
 
 impl crate::node::Node {
@@ -671,10 +835,10 @@ impl crate::node::Node {
         self.settled_updates(ledger_id, updates).await
     }
 
-    /// [`deposits_core::custody::settled`] on what we know: an acquire on our own replica's chain
-    /// moved custody (it was judged before the replica followed it); any other is judged on the
-    /// chain now ([`acquired`]), and one that cannot be judged yet has not. Asks nothing of the
-    /// chain for a ledger that has never changed hands.
+    /// [`deposits_core::custody::settled`] on what we know: each acquire is judged on the chain
+    /// ([`judge_own_acquire`], final verdicts remembered); one the chain says nothing of yet moved
+    /// custody only if our own replica follows it. Asks nothing of the chain for a ledger that has
+    /// never changed hands.
     pub(crate) async fn settled_updates(
         &self,
         ledger_id: &str,
@@ -707,7 +871,22 @@ impl crate::node::Node {
                 Some((tx, confirmed))
             };
             let kept = match deposits_core::custody::settled(&updates, |a| {
-                followed.contains(&a.acquire.content_hash) || acquired(tx, &updates, a)
+                let claim = named(a);
+                if binds(&a.vault, &claim) {
+                    return true;
+                }
+                if !pending(&a.vault, &claim) {
+                    return false;
+                }
+                match judge_own_acquire(tx, &a.vault, &claim) {
+                    (AcquireVerdict::Unconfirmed, _) => {
+                        followed.contains(&a.acquire.content_hash)
+                    }
+                    (v, round) => {
+                        remember(&a.vault, &claim, v, round);
+                        v == AcquireVerdict::Binds
+                    }
+                }
             }) {
                 std::borrow::Cow::Borrowed(_) => None,
                 std::borrow::Cow::Owned(v) => Some(v),
@@ -910,8 +1089,11 @@ mod tests {
                 .collect();
             let a = AcquireRef {
                 vault: None,
-                claim,
-                custodian: key_of(1),
+                claim: NamedClaim {
+                    txid: claim,
+                    author: key_of(1),
+                    custodian: key_of(1),
+                },
                 min_round: min_round(&ops),
             };
             assert_eq!(a.min_round as u64, c["min_round"].as_u64().unwrap(), "{name}: min_round");
@@ -939,7 +1121,7 @@ mod tests {
             );
             // The production predicate agrees, once the verdict is cached as `note_verdicts` would.
             if verdict.is_final() {
-                if let Some(k) = key(&vaults, &claim) {
+                if let Some(k) = key(&vaults, &a.claim) {
                     verdicts().lock().unwrap().insert(k, verdict);
                     if verdict == AcquireVerdict::Binds {
                         rounds().lock().unwrap().insert(k, round);

@@ -197,15 +197,21 @@ pub(crate) fn foreign_acquire_claims(
     fetched: &[deposits_core::SignedLedgerUpdate],
     operator: &bitcoin::secp256k1::PublicKey,
     fallback: Option<super::acquire_binding::Vault>,
-    keep: impl Fn(Option<&super::acquire_binding::Vault>, &[u8; 32]) -> bool,
-) -> Vec<(Option<super::acquire_binding::Vault>, [u8; 32])> {
-    let mut out: Vec<(Option<super::acquire_binding::Vault>, [u8; 32])> =
+    keep: impl Fn(
+        Option<&super::acquire_binding::Vault>,
+        &super::acquire_binding::NamedClaim,
+    ) -> bool,
+) -> Vec<(
+    Option<super::acquire_binding::Vault>,
+    super::acquire_binding::NamedClaim,
+)> {
+    let mut out: Vec<_> =
         super::acquire_binding::acquires_in(fetched, usize::MAX, fallback)
             .into_iter()
-            .filter(|a| a.custodian != *operator && keep(a.vault.as_ref(), &a.claim))
+            .filter(|a| a.claim.custodian != *operator && keep(a.vault.as_ref(), &a.claim))
             .map(|a| (a.vault, a.claim))
             .collect();
-    out.sort_unstable_by_key(|(v, c)| (format!("{v:?}"), *c));
+    out.sort_unstable_by_key(|(v, c)| format!("{v:?} {c:?}"));
     out.dedup();
     out
 }
@@ -220,13 +226,13 @@ pub(crate) fn acquire_moves_custody_away(
     operator: &bitcoin::secp256k1::PublicKey,
     fallback: Option<super::acquire_binding::Vault>,
     on_confirm: bool,
-    binds: impl Fn(&[bitcoin::OutPoint], &[u8; 32]) -> bool,
+    binds: impl Fn(&[bitcoin::OutPoint], &super::acquire_binding::NamedClaim) -> bool,
 ) -> bool {
     // An acquire after its author's own yield (DEP-06 "A claim after the claimant's own yield")
     // moves custody only by the binding judgment with its round bound, under every ruleset.
     super::acquire_binding::acquires_in(fetched, usize::MAX, fallback)
         .iter()
-        .filter(|a| a.custodian != *operator)
+        .filter(|a| a.claim.custodian != *operator)
         .any(|a| {
             if a.min_round > 0 {
                 a.vault.as_ref().is_some_and(|v| {
@@ -560,8 +566,13 @@ impl Node {
                     dropped,
                 );
             }
+            let unbound = super::acquire_binding::unbound_acquires_on(
+                self.wallet.chain_backend().as_ref(),
+                &updates,
+                &Default::default(),
+            );
             let filtered: Vec<deposits_core::SignedLedgerUpdate> =
-                best_chain_from_genesis(&updates, &Default::default(), Some(&operator_id));
+                best_chain_from_genesis(&updates, &unbound, Some(&operator_id));
 
             if filtered.is_empty() {
                 tracing::warn!("No valid chain found for ledger {}", &ledger_id[..16]);
@@ -970,6 +981,8 @@ impl Node {
             ledger_id,
             prior: None,
         };
+        // The DisputeAcquires that view follows, when a full reimport replaces it.
+        let mut followed: std::collections::HashSet<[u8; 32]> = Default::default();
 
         if let Some(ledger_arc) = existing {
             // --- Fast path: existing ledger, incremental update ---
@@ -1019,7 +1032,10 @@ impl Node {
                 .get_ledger(ledger_id)
                 .and_then(|l| super::acquire_binding::vault_at(&l.history, u64::MAX));
             if on_confirm {
-                let pending: Vec<(super::acquire_binding::Vault, [u8; 32])> =
+                let pending: Vec<(
+                    super::acquire_binding::Vault,
+                    super::acquire_binding::NamedClaim,
+                )> =
                     foreign_acquire_claims(
                         &all_fetched,
                         &main_chain_operator,
@@ -1036,13 +1052,42 @@ impl Node {
                     );
                 }
             }
+            // One our chain already holds moved custody before its present operator's did.
+            let held: std::collections::HashSet<super::acquire_binding::NamedClaim> =
+                super::acquire_binding::acquires_in(
+                    &ledger_arc.read().unwrap().history,
+                    usize::MAX,
+                    None,
+                )
+                .into_iter()
+                .map(|a| a.claim)
+                .collect();
             let relay_transfers_custody_away = acquire_moves_custody_away(
                 &all_fetched,
                 &main_chain_operator,
                 local_vault,
                 on_confirm,
-                crate::node::acquire_binding::binds,
+                |v, c| !held.contains(c) && crate::node::acquire_binding::binds(v, c),
             );
+            let followed_by = || -> std::collections::HashSet<[u8; 32]> {
+                let l = ledger_arc.read().unwrap();
+                if l.state.custody_start() == 0 {
+                    return Default::default();
+                }
+                let history = l.history.clone();
+                drop(l);
+                self.handler
+                    .complete_history(ledger_id, history)
+                    .iter()
+                    .filter(|u| {
+                        deposits_core::vault_spend::op_is(
+                            &u.message,
+                            deposits_core::vault_spend::DISPUTE_ACQUIRE,
+                        )
+                    })
+                    .map(|u| u.chain_hash())
+                    .collect()
+            };
 
             // A ledger deeper than the fetch: the part before the winner's branch is the history
             // we already hold on disk, from its LedgerOpen.
@@ -1074,6 +1119,7 @@ impl Node {
                 // rebuild from genesis, preferring the resolved branch.
                 // The full history is refetched from the relay below, so
                 // the loser converges onto — never loses — the ledger.
+                followed = followed_by();
                 prior.prior = self.handler.ledgers.lock().unwrap().remove(ledger_id);
                 // The chain from genesis replaces this one: rewrite the file.
                 self.handler.forget_persisted(ledger_id);
@@ -1130,6 +1176,7 @@ impl Node {
                     local_next_seq,
                 );
                 // Remove the corrupted ledger so the slow path can rebuild
+                followed = followed_by();
                 prior.prior = self.handler.ledgers.lock().unwrap().remove(ledger_id);
                 // The chain from genesis replaces this one: rewrite the file.
                 self.handler.forget_persisted(ledger_id);
@@ -1206,7 +1253,15 @@ impl Node {
             // and failed identically: ~200 times an hour per ledger, holding the gap-fill slot.
             // An update that fails its state transition is excluded and the walk re-run, so the
             // import takes the valid branch, or the valid prefix of the only one.
-            let mut banned: std::collections::HashSet<[u8; 32]> = Default::default();
+            //
+            // The walk also prefers a branch that carries a DisputeAcquire, so one that does not bind
+            // (a loser's, naming the winner's claim or none) is excluded before it starts.
+            let mut banned = super::acquire_binding::unbound_acquires_on(
+                self.wallet.chain_backend().as_ref(),
+                &updates,
+                &followed,
+            );
+            let unbound = banned.len();
             let mut filtered: Vec<deposits_core::SignedLedgerUpdate>;
             let ledger_id_bytes: [u8; 32] = hex::decode(ledger_id)
                 .map_err(|e| Error::Protocol(format!("Bad hex: {}", e)))
@@ -1239,7 +1294,7 @@ impl Node {
                 ) else {
                     break;
                 };
-                if banned.len() >= Self::REIMPORT_MAX_EXCLUSIONS {
+                if banned.len() - unbound >= Self::REIMPORT_MAX_EXCLUSIONS {
                     break;
                 }
                 tracing::info!(
@@ -3473,6 +3528,12 @@ mod pagination_tests {
             0,
         );
         let v = Some(vec![vault]);
+        // Each acquire here makes its author custodian.
+        let named = |custodian, claim: u8| super::super::acquire_binding::NamedClaim {
+            txid: [claim; 32],
+            author: custodian,
+            custodian,
+        };
         let mut fetched: Vec<_> = (1..9).map(|s| upd(s, operator)).collect();
         assert!(!acquire_moves_custody_away(
             &fetched,
@@ -3511,14 +3572,14 @@ mod pagination_tests {
             &operator,
             v.clone(),
             true,
-            |o, c| o == [vault] && *c == [2; 32]
+            |o, c| o == [vault] && *c == named(winner, 2)
         ));
         assert!(!acquire_moves_custody_away(
             &fetched,
             &operator,
             v.clone(),
             true,
-            |_, c| *c == [1; 32]
+            |_, c| *c == named(winner, 1)
         ));
         // Binding is judged per vault: the same confirmed claim for another dispute's vault
         // (regtest 1120-090836's shape) moves nothing.
@@ -3527,7 +3588,7 @@ mod pagination_tests {
             &operator,
             v.clone(),
             true,
-            |o, c| o != [vault] && *c == [2; 32]
+            |o, c| o != [vault] && *c == named(winner, 2)
         ));
         // No vault to judge against (no QuorumBegin in the fetch, no local view): never binds.
         assert!(!acquire_moves_custody_away(
@@ -3539,7 +3600,7 @@ mod pagination_tests {
         ));
         assert_eq!(
             foreign_acquire_claims(&fetched, &operator, v.clone(), |_, _| true),
-            vec![(v, [2; 32])]
+            vec![(v, named(winner, 2))]
         );
     }
 

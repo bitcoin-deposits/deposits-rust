@@ -1365,7 +1365,7 @@ pub fn cli_dispute(
         Some((tx, matches!(chain.get_tx_block_height(t), Ok(Some(_)))))
     };
     let updates = deposits_core::custody::settled(&updates, |a| {
-        super::acquire_binding::acquired(tx, &updates, a)
+        super::acquire_binding::acquired(tx, a)
     })
     .into_owned();
     let updates = match spend {

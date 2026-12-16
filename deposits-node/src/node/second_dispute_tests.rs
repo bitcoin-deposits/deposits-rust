@@ -43,6 +43,11 @@ impl Fixture {
         ))
         .unwrap();
         assert_eq!(v["ledger_id"], LEDGER);
+        Self::of(v)
+    }
+
+    /// The updates and the chain `v` records.
+    fn of(v: Value) -> Self {
         let all = v["updates"].as_array().unwrap().iter().map(update).collect();
         let txs = v["txs"]
             .as_array()
@@ -233,7 +238,7 @@ fn each_confiscation_is_judged_against_the_operator_of_its_vault() {
                 let tx = chain.get_tx(t).unwrap()?;
                 Some((tx, true))
             };
-            let kept = deposits_core::custody::settled(&ups, |a| acquired(look, &ups, a));
+            let kept = deposits_core::custody::settled(&ups, |a| acquired(look, a));
             kept.into_owned()
         };
         for (name, ups, tip) in [
@@ -299,7 +304,7 @@ fn an_acquire_naming_anothers_claim_moves_nothing() {
             panic!("not an acquire")
         };
         let vault = vec![f.vault(which)];
-        acquired(look, &ups, &Acquisition { acquire, vault, claim_txid })
+        acquired(look, &Acquisition { acquire, vault, claim_txid })
     };
     let winners = strings(&f.v["custodians"]);
     for (i, which) in ["first", "second"].into_iter().enumerate() {
@@ -429,4 +434,196 @@ fn a_win_belongs_to_the_dispute_it_ended() {
     assert!(!acquired_in(&f.all, &winners[0], start));
     assert!(acquired_in(&f.all, &winners[1], start));
     assert!(!acquired_in(&f.then("second"), &winners[1], 0));
+}
+
+fn author_vector() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../deposits-core/tests/vectors/acquire_author.json"
+    ))
+    .unwrap()
+}
+
+/// Whose `DisputeAcquire` a confirmed claim binds (DEP-06 §Phase 4 "An acquire binds once its claim
+/// confirms"), against the vector shared with cl-deposits: its claimant's, whatever others declared.
+#[test]
+fn an_acquire_binds_only_its_claims_own_claimant() {
+    use super::acquire_binding::{judge_own_acquire, AcquireVerdict, NamedClaim};
+    use bitcoin::hashes::Hash;
+    use deposits_core::tapscript_reserves::claim_claimant;
+    let v = author_vector();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 34);
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let txs: HashMap<Txid, (Transaction, bool)> = c["txs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let tx: Transaction =
+                    bitcoin::consensus::encode::deserialize_hex(t["hex"].as_str().unwrap()).unwrap();
+                (tx.compute_txid(), (tx, t["confirmed"].as_bool().unwrap()))
+            })
+            .collect();
+        let vaults: Vec<OutPoint> = c["vaults"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| {
+                let vout = o["vout"].as_u64().unwrap() as u32;
+                OutPoint::new(o["txid"].as_str().unwrap().parse().unwrap(), vout)
+            })
+            .collect();
+        let claim: Txid = c["claim_txid"].as_str().unwrap().parse().unwrap();
+        let named = NamedClaim {
+            txid: claim.to_byte_array(),
+            author: c["author"].as_str().unwrap().parse().unwrap(),
+            custodian: c["new_custodian"].as_str().unwrap().parse().unwrap(),
+        };
+        let (verdict, round) = judge_own_acquire(|t| txs.get(t).cloned(), &vaults, &named);
+        assert_eq!(verdict.reason(), c["reason"].as_str().unwrap(), "{name}");
+        assert_eq!(round as u64, c["round"].as_u64().unwrap(), "{name}: round");
+        assert_eq!(
+            verdict == AcquireVerdict::Binds && round as u64 >= c["min_round"].as_u64().unwrap(),
+            c["moves_custody"].as_bool().unwrap(),
+            "{name}: custody"
+        );
+        let who = claim_claimant(&txs[&claim].0.input[0].witness);
+        assert_eq!(
+            who.map(|k| k.to_string()).unwrap_or_default(),
+            c["claimant"].as_str().unwrap(),
+            "{name}: claimant"
+        );
+    }
+}
+
+/// A claim leaf with any byte changed outside a key or a hash, or cut short, names nobody.
+#[test]
+fn a_witness_that_is_no_claims_names_nobody() {
+    use deposits_core::tapscript_reserves::claim_claimant;
+    let v = author_vector();
+    let tx: Transaction = bitcoin::consensus::encode::deserialize_hex(
+        v["cases"][0]["txs"][1]["hex"].as_str().unwrap(),
+    )
+    .unwrap();
+    let items: Vec<Vec<u8>> = tx.input[0].witness.iter().map(|i| i.to_vec()).collect();
+    let claimant = |items: &[Vec<u8>]| claim_claimant(&bitcoin::Witness::from_slice(items));
+    assert!(claimant(&items).is_some());
+    let with_annex: Vec<Vec<u8>> = items.iter().cloned().chain([vec![0x50, 1]]).collect();
+    assert_eq!(claimant(&with_annex), claimant(&items));
+    let at = items.len() - 2;
+    let with_leaf = |leaf: Vec<u8>| {
+        let mut changed = items.clone();
+        changed[at] = leaf;
+        claimant(&changed)
+    };
+    let mut named = 0;
+    for i in 0..items[at].len() {
+        let mut leaf = items[at].clone();
+        leaf[i] ^= 1;
+        named += with_leaf(leaf).is_some() as usize;
+        assert_eq!(with_leaf(items[at][..i].to_vec()), None, "cut at {i}");
+    }
+    // three hashes of 20 bytes and three keys of 32; a changed key may be no point at all
+    assert!((60..=60 + 96).contains(&named), "{named}");
+}
+
+/// A loser yields, then signs a `DisputeAcquire` naming the winner's claim and builds on it: the
+/// deeper branch. A replica that rebuilds the ledger from the relays follows the winner, before and
+/// after its rotation, and whoever fetched first.
+#[test]
+fn a_loser_naming_the_winners_claim_takes_no_replica() {
+    use super::acquire_binding::{acquires_in, binds, unbound_acquires_on};
+    use super::main_loop::{acquire_moves_custody_away, best_chain_from_genesis};
+    let v = author_vector()["ledger"].clone();
+    let key = |k: &str| v[k].as_str().unwrap().parse::<PublicKey>().unwrap();
+    let (winner, thief) = (key("custodian"), key("thief"));
+    let false_updates: Vec<SignedLedgerUpdate> =
+        v["false_updates"].as_array().unwrap().iter().map(update).collect();
+    let f = Fixture::of(v.clone());
+    let chain = f.at(u32::MAX);
+    let genesis = f.all[0].operator_id;
+    let held = v["at_acquire"].as_u64().unwrap() as usize;
+    for n in [held, f.all.len()] {
+        let mut ups = f.all[..n].to_vec();
+        ups.extend(false_updates.clone());
+        // What it was: the branch with an acquire, the deeper.
+        let before = best_chain_from_genesis(&ups, &Default::default(), Some(&genesis));
+        assert_eq!(before.last().unwrap().operator_id, thief, "the attack, {n} updates");
+
+        let unbound = unbound_acquires_on(&chain, &ups, &Default::default());
+        assert_eq!(unbound, [false_updates[0].chain_hash()].into());
+        let after = best_chain_from_genesis(&ups, &unbound, Some(&genesis));
+        let tip = f.all[..n]
+            .iter()
+            .filter(|u| u.operator_id == winner)
+            .max_by_key(|u| u.sequence_number)
+            .unwrap();
+        assert_eq!(after.last().unwrap().chain_hash(), tip.chain_hash(), "{n} updates");
+
+        // A replica of the winner's is not moved away from it; one the thief took comes back.
+        assert!(!acquire_moves_custody_away(&ups, &winner, None, true, binds));
+        assert!(acquire_moves_custody_away(&ups, &thief, None, true, binds));
+    }
+    // While the chain cannot be read, a replica keeps the custodian it follows and takes no other.
+    let mut ups = f.all.clone();
+    ups.extend(false_updates.clone());
+    let unseen: std::collections::HashSet<[u8; 32]> = ups
+        .iter()
+        .filter(|u| deposits_core::vault_spend::op_is(&u.message, 55))
+        .map(|u| u.chain_hash())
+        .collect();
+    assert_eq!(unseen.len(), 2);
+    let refs = acquires_in(&ups, usize::MAX, None);
+    assert_eq!(refs.len(), 2);
+    let trusted = unseen
+        .iter()
+        .copied()
+        .filter(|h| *h != false_updates[0].chain_hash())
+        .collect();
+    let unread = super::acquire_binding::unbound_acquires(&ups, &trusted, |_| false, |_| true);
+    assert_eq!(unread, [false_updates[0].chain_hash()].into());
+}
+
+/// Two acquires naming one claim are two candidates, whichever a member reads first: the winner's
+/// ends the losers' arms, the loser's frees nobody's pledge.
+#[test]
+fn the_winners_acquire_is_not_hidden_by_a_losers() {
+    use super::acquire_binding::{binds_round, note_verdicts};
+    use super::dispute::dispute_acquire_candidates;
+    let v = author_vector()["ledger"].clone();
+    let key = |k: &str| v[k].as_str().unwrap().parse::<PublicKey>().unwrap();
+    let (winner, thief) = (key("custodian"), key("thief"));
+    let false_updates: Vec<SignedLedgerUpdate> =
+        v["false_updates"].as_array().unwrap().iter().map(update).collect();
+    let f = Fixture::of(v.clone());
+    // the third member, and its own fork
+    let other = f
+        .all
+        .iter()
+        .filter(|u| {
+            matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::DisputeArmed { .. })
+            )
+        })
+        .map(|u| u.operator_id)
+        .find(|k| *k != winner && *k != thief)
+        .unwrap();
+    let last = f
+        .all
+        .iter()
+        .filter(|u| u.operator_id == other)
+        .max_by_key(|u| u.sequence_number)
+        .unwrap();
+    let mut mine = f.chain_to(last);
+    mine.push(last.clone());
+    let (vault, found) =
+        dispute_acquire_candidates(&mine, &[&false_updates, &f.all], &other).unwrap();
+    let authors: Vec<PublicKey> = found.iter().map(|(c, _)| c.author).collect();
+    assert_eq!(authors, [thief, winner]);
+    let due: Vec<_> = found.iter().map(|(c, _)| (vault.clone(), *c)).collect();
+    note_verdicts(&f.at(u32::MAX), &due);
+    assert_eq!(binds_round(&vault, &found[0].0), None, "the thief's");
+    assert_eq!(binds_round(&vault, &found[1].0), Some(1), "the winner's");
 }

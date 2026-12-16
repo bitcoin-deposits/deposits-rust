@@ -5908,7 +5908,7 @@ pub(crate) fn committed_outpoints(
 /// The dispute our fork (`fork_history`) is in: its vault (the latest QuorumBegin at or below
 /// our DisputeEnter) and every `DisputeAcquire` in `histories` (the ledger's base and the forks
 /// we hold, ours included) after that DisputeEnter, by someone other than `me` and naming
-/// someone other than `me`, as (acquirer, claim), each claim once. `None` when we never
+/// someone other than `me`, each claim once for each that names it. `None` when we never
 /// entered on this fork or no vault precedes the entry. Whether each binds is
 /// `acquire_binding`'s to judge.
 /// The vault the dispute our fork (`fork_history`) is in confiscates: the latest QuorumBegin at or
@@ -5939,7 +5939,7 @@ pub(crate) fn dispute_acquire_candidates(
     me: &bitcoin::secp256k1::PublicKey,
 ) -> Option<(
     super::acquire_binding::Vault,
-    Vec<(bitcoin::secp256k1::PublicKey, [u8; 32], u32)>,
+    Vec<(super::acquire_binding::NamedClaim, u32)>,
 )> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
@@ -5957,7 +5957,7 @@ pub(crate) fn dispute_acquire_candidates(
     let vault = super::acquire_binding::vault_at(fork_history, enter_seq)?;
     // Each with its round bound (DEP-06 "A claim after the claimant's own yield":
     // `acquire_binding::min_round`), read off the history that carries it.
-    let mut candidates: Vec<(bitcoin::secp256k1::PublicKey, [u8; 32], u32)> = Vec::new();
+    let mut candidates: Vec<(super::acquire_binding::NamedClaim, u32)> = Vec::new();
     for h in histories {
         let all: Vec<&deposits_core::SignedLedgerUpdate> = h.iter().collect();
         for u in h
@@ -5970,9 +5970,14 @@ pub(crate) fn dispute_acquire_candidates(
                 ..
             }) = LedgerOperation::tlv_decode(&u.message)
             {
-                if new_custodian != *me && !candidates.iter().any(|(_, c, _)| *c == claim_txid) {
+                let claim = super::acquire_binding::NamedClaim {
+                    txid: claim_txid,
+                    author: u.operator_id,
+                    custodian: new_custodian,
+                };
+                if new_custodian != *me && !candidates.iter().any(|(c, _)| *c == claim) {
                     let min = super::acquire_binding::min_round_for(&all, u);
-                    candidates.push((u.operator_id, claim_txid, min));
+                    candidates.push((claim, min));
                 }
             }
         }
@@ -6706,17 +6711,17 @@ impl Node {
         if candidates.is_empty() {
             return Vec::new();
         }
-        let due: Vec<(ab::Vault, [u8; 32])> =
-            candidates.iter().map(|(_, c, _)| (vault.clone(), *c)).collect();
+        let due: Vec<(ab::Vault, ab::NamedClaim)> =
+            candidates.iter().map(|(c, _)| (vault.clone(), *c)).collect();
         ab::note_verdicts(backend, &due);
         candidates
             .into_iter()
-            .filter_map(|(acquirer, claim, min)| {
+            .filter_map(|(claim, min)| {
                 ab::binds_round(&vault, &claim)
                     .filter(|r| *r >= min)
                     .map(|round| OtherAcquire {
-                    acquirer,
-                    claim,
+                    acquirer: claim.author,
+                    claim: claim.txid,
                     round,
                 })
             })
@@ -7095,13 +7100,13 @@ mod pledge_pick_vector {
             "6556e3bc21d138c52f50188fa0ba2edf546632b388783f5ee1e3dc9956b9cb8b:0"
         );
         assert_eq!(cands.len(), 1, "{cands:?}");
-        let mut claim = cands[0].1;
+        let mut claim = cands[0].0.txid;
         claim.reverse();
         assert_eq!(
             hex::encode(claim),
             "fa26e5147cc81c3c5305418156671aed674bf303ccfd3774b99359e1829cc843"
         );
-        assert_eq!(&hex::encode(cands[0].0.serialize())[..16], "023d42a6c1ace983");
+        assert_eq!(&hex::encode(cands[0].0.author.serialize())[..16], "023d42a6c1ace983");
         // Our own fork alone holds no one else's acquire.
         let (_, alone) =
             super::dispute_acquire_candidates(&fork.history, &[&fork.history], &ref6).unwrap();
