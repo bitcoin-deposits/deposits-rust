@@ -2721,6 +2721,12 @@ impl DepositsHandler {
         *first = (*first).min(seq);
     }
 
+    /// The lowest sequence this replica flagged while applying `ledger_id`'s chain, since it
+    /// started: no scan, so it is cheap enough to ask on every cosign request.
+    pub(crate) fn flagged_non_conforming(&self, ledger_id: &str) -> Option<u64> {
+        self.flagged_non_conforming.lock().unwrap().get(ledger_id).copied()
+    }
+
     /// The first sequence on `ledger_id`'s original operator chain known to be
     /// non-conforming: the lowest this replica flagged on apply, or found by a
     /// one-time scan of its history. A dispute must fork before it: the

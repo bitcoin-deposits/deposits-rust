@@ -12,6 +12,34 @@ use super::{COLORS, RESET};
 /// Relay's max events per request (strfry default)
 const RELAY_PAGE_SIZE: usize = 500;
 
+/// What a relay's `events` under a ledger's tag say of the ledger. With `chain_only`: its
+/// verified chain (`super::view`) and nothing else, since anyone can publish an update of its
+/// own there (a `DisputeAcquire` naming itself custodian, say). When the chain cannot be built,
+/// or without `chain_only`, the authentic updates (each signed by the key it names), under a
+/// line that says they are not verified to be the ledger's.
+fn updates_to_show(
+    ledger_id: &str,
+    events: &[nostr_sdk::Event],
+    chain_only: bool,
+) -> Vec<SignedLedgerUpdate> {
+    let authentic: Vec<SignedLedgerUpdate> = events
+        .iter()
+        .filter_map(|e| BASE64.decode(&e.content).ok())
+        .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
+        .filter(|u| u.ledger_id_hex() == ledger_id)
+        .collect();
+    let view = super::view::LedgerView::of(ledger_id, &authentic);
+    println!("Chain: {}", view.standing());
+    if view.verified().is_some() && chain_only {
+        return authentic.into_iter().filter(|u| view.holds(u)).collect();
+    }
+    println!(
+        "  What follows is every update under this ledger's tag that the key it names signed, \
+         on the ledger's chain or not: UNVERIFIED as the ledger's."
+    );
+    authentic
+}
+
 /// Fetch all events matching a filter using pagination.
 async fn fetch_all_events_paginated(
     client: &Client,
@@ -276,14 +304,7 @@ async fn ledger_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
 
     // Decode and sort updates
-    let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
-    for event in &events {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
-                updates.push(update);
-            }
-        }
-    }
+    let mut updates = updates_to_show(&ledger_id, &events, true);
 
     updates.sort_by_key(|u| u.sequence_number);
     updates.dedup_by_key(|u| (u.sequence_number, u.content_hash));
@@ -475,14 +496,7 @@ async fn ledger_validate(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     }
 
     // Decode and sort updates
-    let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
-    for event in &events {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
-                updates.push(update);
-            }
-        }
-    }
+    let mut updates = updates_to_show(&ledger_id, &events, false);
 
     updates.sort_by_key(|u| u.sequence_number);
 
@@ -637,14 +651,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
     // (`DisputeAcquire`) ahead of everything else at the same sequence so the
     // dedup keeps it — mirroring the daemon's reimport, which prefers the
     // DisputeAcquire branch when a fork contests a sequence.
-    let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
-    for event in &events {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
-                updates.push(update);
-            }
-        }
-    }
+    let mut updates = updates_to_show(&ledger_id, &events, true);
     // Priority: DisputeAcquire (0) > everything else (1). Lower sorts first.
     let acquire_priority = |u: &SignedLedgerUpdate| -> u8 {
         match LedgerOperation::tlv_decode(&u.message) {

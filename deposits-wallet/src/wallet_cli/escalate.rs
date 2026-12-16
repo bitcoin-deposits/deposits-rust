@@ -25,6 +25,7 @@
 //! iteration adds a `payment_commitment` parameter (e.g., a signed
 //! `TransferLock` from the wallet's deposit on the member's ledger).
 
+use super::WalletRequests;
 use super::{parse_config, NostrTransportBuilder};
 
 pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -122,7 +123,7 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     });
 
     let request_id = transport
-        .send_ledger_request(&member_ledger, "delivery_embed", params)
+        .request(&member_ledger, "delivery_embed", params)
         .await?;
     println!("  Request id: {}...", &request_id[..16]);
     println!("Waiting for member response...");

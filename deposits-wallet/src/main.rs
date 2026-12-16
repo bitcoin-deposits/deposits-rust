@@ -20,7 +20,7 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
-mod wallet_cli;
+use deposits_wallet::wallet_cli;
 
 use wallet_cli::print_usage;
 

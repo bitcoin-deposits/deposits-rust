@@ -162,7 +162,7 @@ pub(super) fn request(
     }
 }
 
-async fn publisher(net: &TestNet) -> crate::nostr::NostrTransport {
+pub(super) async fn publisher(net: &TestNet) -> crate::nostr::NostrTransport {
     crate::nostr::NostrTransport::new(kp(77).secret_key(), vec![net.relay.clone()])
         .await
         .unwrap()
@@ -170,7 +170,7 @@ async fn publisher(net: &TestNet) -> crate::nostr::NostrTransport {
 
 /// Published an hour ago, newest first as given: a relay has them, a live subscription does not
 /// deliver them.
-async fn publish_old(net: &TestNet, us: &[SignedLedgerUpdate]) {
+pub(super) async fn publish_old(net: &TestNet, us: &[SignedLedgerUpdate]) {
     let p = publisher(net).await;
     let hour_ago = nostr_sdk::Timestamp::now().as_u64() - 3600;
     for (i, u) in us.iter().enumerate() {

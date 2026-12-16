@@ -6,6 +6,7 @@
 //!
 //! Negotiation and execution (bilateral HTLC) are handled in a follow-up.
 
+use super::WalletRequests;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::tlv::TlvDecode;
 use deposits_core::types::{compute_deposit_id, TransferFeeSchedule};
@@ -26,8 +27,7 @@ async fn current_block_for(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
 ) -> Result<u32, Box<dyn std::error::Error>> {
-    let ad = transport
-        .fetch_ledger_advertisement(ledger_id)
+    let ad = super::operator_ad(transport, ledger_id)
         .await?
         .ok_or_else(|| format!("No advertisement for {}", &ledger_id[..16]))?;
     if ad.current_block == 0 {
@@ -119,7 +119,7 @@ async fn submit_transfer_complete(
         "preimage": hex::encode(preimage),
     });
     let req_id = transport
-        .send_ledger_request(ledger_id, "transfer_complete", params)
+        .request(ledger_id, "transfer_complete", params)
         .await?;
     let resp = transport.wait_for_response(&req_id, 10_000).await?;
     if !resp.success {
@@ -132,87 +132,75 @@ async fn submit_transfer_complete(
     Ok(())
 }
 
-/// Poll `ledger_id` until a TransferLock matching (hash, dest, amount) lands,
-/// returning its transfer_id.
-async fn watch_for_lock(
+/// How many blocks short of the agreed timeout a counterparty's lock may be (the time it took
+/// to lock, and the operator's view of the tip).
+const SWAP_TIMEOUT_SLACK: u32 = 12;
+
+/// Poll `ledger_id` until its verified chain holds a pending lock matching (hash, dest, amount),
+/// returning its transfer_id. The caller reveals its preimage against this (or locks its own
+/// funds on the strength of it), so nothing less than a lock on the chain counts
+/// ([`super::view`]), and only one that pays the agreed deposit the agreed amount behind the
+/// agreed hash and stays open until `min_timeout_height`.
+pub async fn watch_for_lock(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
     hash_hex: &str,
     dest_deposit_id: [u8; 16],
     expected_amount: u64,
+    min_timeout_height: u32,
     timeout_sec: u64,
 ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let expected_script = format!("sha256({})", hash_hex);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
+    let mut view = super::ledger_view(transport, ledger_id).await;
     loop {
-        let updates = transport.fetch_ledger_updates(ledger_id).await?;
-        for update in updates.iter().rev() {
-            if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                if let LedgerOperation::TransferLock {
-                    destination_deposit_id,
-                    amount,
-                    completion_script,
-                    transfer_id,
-                    ..
-                } = op
-                {
-                    if destination_deposit_id == dest_deposit_id
-                        && amount == expected_amount
-                        && completion_script == expected_script
-                    {
-                        return Ok(transfer_id);
-                    }
-                }
-            }
+        let lock = view.pending_lock(|t| {
+            t.destination_deposit_id == dest_deposit_id
+                && t.amount == expected_amount
+                && t.completion_script == expected_script
+                // one about to lapse is refunded to its sender while our reveal is in flight
+                && t.timeout_height >= min_timeout_height
+        });
+        if let Some(transfer_id) = lock {
+            return Ok(transfer_id);
         }
         if std::time::Instant::now() >= deadline {
-            return Err(
-                format!("timeout waiting for transfer_lock on {}", &ledger_id[..16]).into(),
-            );
+            return Err(format!(
+                "timeout waiting for transfer_lock on {} ({})",
+                &ledger_id[..16],
+                view.standing()
+            )
+            .into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        view.refresh(transport).await;
     }
 }
 
-/// Poll `ledger_id` for the TransferComplete matching `transfer_id`, extract
-/// the revealed preimage.
-async fn watch_for_reveal(
+/// Poll `ledger_id` for the TransferComplete of `transfer_id` on its verified chain, and
+/// return the preimage it revealed.
+pub async fn watch_for_reveal(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
     transfer_id: [u8; 32],
     timeout_sec: u64,
 ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
+    let mut view = super::ledger_view(transport, ledger_id).await;
     loop {
-        let updates = transport.fetch_ledger_updates(ledger_id).await?;
-        for update in updates.iter().rev() {
-            if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                if let LedgerOperation::TransferComplete {
-                    transfer_id: tid,
-                    script_witness,
-                    ..
-                } = op
-                {
-                    if tid == transfer_id {
-                        if let Some(preimage_bytes) = script_witness.stack.first() {
-                            if preimage_bytes.len() == 32 {
-                                let mut preimage = [0u8; 32];
-                                preimage.copy_from_slice(preimage_bytes);
-                                return Ok(preimage);
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(preimage) = view.revealed(&transfer_id) {
+            return Ok(preimage);
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "timeout waiting for TransferComplete on {}",
-                &ledger_id[..16]
+                "timeout waiting for TransferComplete on {} ({})",
+                &ledger_id[..16],
+                view.standing()
             )
             .into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        view.refresh(transport).await;
     }
 }
 
@@ -837,6 +825,10 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         &hex::encode(hash.as_byte_array()),
         recv_deposit_id,
         amount_msats,
+        // as agreed, less a dozen blocks for the time the maker took to lock
+        current_block_for(&transport, &ad.source_ledger)
+            .await?
+            .saturating_add(resp.timeout_left_blocks.saturating_sub(SWAP_TIMEOUT_SLACK)),
         120,
     )
     .await?;
@@ -1279,6 +1271,12 @@ async fn execute_maker_swap(
         &req.hash_hex,
         maker_dest_deposit_id,
         right_amount,
+        current_block_for(transport, &req.taker_source_ledger)
+            .await
+            .map_err(|e| format!("fetch right block: {}", e))?
+            // it must outlast our own lock on the left, which the taker may claim at its last
+            // block, by long enough for us to claim this one with what that reveals
+            .saturating_add(timeout_left_blocks.saturating_add(SWAP_TIMEOUT_SLACK)),
         180,
     )
     .await

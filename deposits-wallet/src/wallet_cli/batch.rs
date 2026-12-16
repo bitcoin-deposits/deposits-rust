@@ -1,3 +1,4 @@
+use super::WalletRequests;
 use bitcoin::secp256k1::Secp256k1;
 use std::io::Write;
 
@@ -350,7 +351,7 @@ async fn batch_transfer_complete(
 
     // Send request
     let request_id = match transport
-        .send_ledger_request(ledger_id, "transfer_complete", request_params)
+        .request(ledger_id, "transfer_complete", request_params)
         .await
     {
         Ok(id) => id,

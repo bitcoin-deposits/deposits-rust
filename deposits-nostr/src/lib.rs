@@ -440,6 +440,12 @@ pub struct NostrTransport {
     /// Set via set_response_ledger_filter() before calling subscribe_to_response().
     response_ledger_filter: RwLock<Vec<String>>,
 
+    /// Who may answer: the keys a response must be signed by, per ledger id (a request about
+    /// that ledger) or per addressee (a request with a `p` tag). See [`Self::expect_responders`].
+    responders: RwLock<HashMap<String, (Vec<nostr_sdk::PublicKey>, bool)>>,
+    /// For each request sent while its ledger or addressee had an entry above, who may answer it.
+    awaited: std::sync::Mutex<HashMap<String, Vec<nostr_sdk::PublicKey>>>,
+
     /// Ledger IDs to filter polling requests by (relay-side #l tag filtering).
     /// If non-empty, fetch_recent_requests uses per-ledger filters.
     /// Set via set_request_ledger_filter().
@@ -1754,6 +1760,8 @@ impl NostrTransport {
             peer_keys: RwLock::new(HashMap::new()),
             active_subscriptions: RwLock::new(std::collections::HashSet::new()),
             response_ledger_filter: RwLock::new(Vec::new()),
+            responders: RwLock::new(HashMap::new()),
+            awaited: std::sync::Mutex::new(HashMap::new()),
             request_ledger_filter: RwLock::new(Vec::new()),
             daemon_notification_rx: std::sync::Mutex::new(None),
             seen_events: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1766,6 +1774,39 @@ impl NostrTransport {
     /// Get our secp256k1 public key (node ID)
     pub fn our_pubkey(&self) -> PublicKey {
         self.our_pubkey
+    }
+
+    /// From now on, a response to a request about ledger `about` (its id), or to one addressed to
+    /// `about` (an x-only key, the `p` tag), counts only if one of `keys` signed it. Any other
+    /// is dropped as if it never came: a response is matched to its request by an id that is
+    /// public the moment the request is, so without this anyone on the relay answers for the
+    /// operator (a balance, a funding address, "your exit is confirmed"). No keys: nobody may
+    /// answer.
+    ///
+    /// `proven` says how the caller knows: `true` when `keys[0]` is the operator the ledger's
+    /// verified chain names (the rest being keys that one vouched for) or the very key a
+    /// request is addressed to, `false` when the keys are only what an unauthenticated
+    /// advertisement says.
+    pub fn expect_responders(&self, about: &str, keys: Vec<nostr_sdk::PublicKey>, proven: bool) {
+        self.responders
+            .write()
+            .unwrap()
+            .insert(about.to_string(), (keys, proven));
+    }
+
+    /// What [`Self::expect_responders`] was last told of `about`: the keys, and whether proven.
+    pub fn responders(&self, about: &str) -> Option<(Vec<nostr_sdk::PublicKey>, bool)> {
+        self.responders.read().unwrap().get(about).cloned()
+    }
+
+    /// Note who may answer the request `event_id`, if `about` has an entry.
+    fn await_from(&self, event_id: &str, about: &str) {
+        if let Some((keys, _)) = self.responders.read().unwrap().get(about) {
+            self.awaited
+                .lock()
+                .unwrap()
+                .insert(event_id.to_string(), keys.clone());
+        }
     }
 
     /// Set ledger IDs for response subscription filtering.
@@ -2341,6 +2382,7 @@ impl NostrTransport {
         // can respond within milliseconds, well before a post-publish subscribe
         // would complete setup. Without this the wallet would silently miss the
         // response and fall through to a timeout.
+        self.await_from(&event_id, ledger_id);
         self.subscribe_to_response(&event_id).await?;
 
         self.send_event_with_timeout(event)
@@ -2423,6 +2465,7 @@ impl NostrTransport {
 
         // Subscribe to the response BEFORE publishing so a fast reply isn't
         // missed — same race as send_ledger_request handles.
+        self.await_from(&event_id, &p_tag_value);
         self.subscribe_to_response(&event_id).await?;
 
         self.send_event_with_timeout(event)
@@ -2549,6 +2592,7 @@ impl NostrTransport {
         let _ = rumor_id;
 
         // Subscribe BEFORE publishing so a fast response isn't missed.
+        self.await_from(&wrap_id, recipient_hex);
         self.subscribe_to_response(&wrap_id).await?;
 
         self.send_event_with_timeout(wrap)
@@ -4512,27 +4556,6 @@ impl NostrTransport {
         }
     }
 
-    /// Find the most recent `QuorumBegin` operation on `ledger_id` and
-    /// return its `quorum_expiry` block height. Used by wallets to
-    /// refuse opening a deposit on an operator whose quorum has
-    /// already lapsed without trusting the operator's own
-    /// advertisement.
-    pub async fn fetch_latest_quorum_expiry(&self, ledger_id: &str) -> Result<Option<u32>, Error> {
-        use deposits_protocol::LedgerOperation;
-
-        let updates = self.fetch_ledger_updates(ledger_id).await?;
-        // updates is sorted asc by sequence_number; walk from the tail
-        // for the most recent QuorumBegin.
-        for update in updates.iter().rev() {
-            if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                if let LedgerOperation::QuorumBegin { quorum_expiry, .. } = op {
-                    return Ok(Some(quorum_expiry));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     /// Fetch disputes for a ledger
     pub async fn fetch_disputes(&self, ledger_id: &str) -> Result<Vec<LedgerDispute>, Error> {
         let filter = Filter::new()
@@ -4628,12 +4651,74 @@ impl NostrTransport {
         Ok(all)
     }
 
+    /// [`Self::fetch_ledger_updates`] from `since` (a `created_at`, inclusive) on, with the newest
+    /// `created_at` seen: what a reader that keeps the updates it has read asks for next.
+    pub async fn fetch_ledger_updates_since(
+        &self,
+        ledger_id: &str,
+        since: Option<u64>,
+    ) -> Result<
+        (
+            Vec<deposits_protocol::types::SignedLedgerUpdate>,
+            Option<u64>,
+        ),
+        Error,
+    > {
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
+        if let Some(ts) = since {
+            filter = filter.since(Timestamp::from(ts));
+        }
+        let events = self.fetch_events_paginated(filter).await?;
+        let newest = events.iter().map(|e| e.created_at.as_u64()).max();
+        let mut updates: Vec<_> = events
+            .iter()
+            .filter_map(|e| authentic_update_of(e, ledger_id))
+            .collect();
+        updates.sort_by_key(|u| u.sequence_number);
+        Ok((updates, newest))
+    }
+
+    /// The newest advertisement of `ledger_id` that `author` itself signed. Anyone may publish
+    /// an advertisement under a ledger's tag, naming any operator and any delegate; one signed
+    /// by the operator's own key is the operator's word (DEP-04 §Wallet trust path).
+    pub async fn fetch_ledger_advertisement_by(
+        &self,
+        ledger_id: &str,
+        author: nostr_sdk::PublicKey,
+    ) -> Result<Option<LedgerAdvertisement>, Error> {
+        let filter = Filter::new()
+            .kind(Kind::Custom(KIND_LEDGER_ADVERTISE))
+            .custom_tag(TAG_LEDGER_ID, [ledger_id])
+            .author(author);
+        let events = self
+            .client
+            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
+            .await
+            .map_err(|e| Error::Nostr(format!("Failed to fetch advertisement: {}", e)))?;
+        let newest = events
+            .iter()
+            .filter(|e| e.pubkey == author && e.verify().is_ok())
+            .max_by_key(|e| e.created_at.as_u64());
+        Ok(newest.and_then(|event| {
+            let mut ad = serde_json::from_str::<LedgerAdvertisement>(&event.content).ok()?;
+            (ad.ledger_id == ledger_id).then(|| {
+                ad.event_id = event.id.to_hex();
+                ad.timestamp = event.created_at.as_u64();
+                ad
+            })
+        }))
+    }
+
+    /// Every authentic update published under `ledger_id`'s tag: its hash, its operator signature
+    /// and its cosignatures verify, and it names this ledger. That is all: anyone can sign an
+    /// update of their own for any ledger, so these are candidates, and which of them are the
+    /// ledger is `deposits_core::chain::verified_ledger`'s to say.
     pub async fn fetch_ledger_updates(
         &self,
         ledger_id: &str,
     ) -> Result<Vec<deposits_protocol::types::SignedLedgerUpdate>, Error> {
-        use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_UPDATE))
             .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
@@ -4645,12 +4730,8 @@ impl NostrTransport {
 
         let mut updates = Vec::new();
         for event in events.iter() {
-            // Updates are base64-encoded SignedLedgerUpdate
-            if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
-                {
-                    updates.push(update);
-                }
+            if let Some(update) = authentic_update_of(event, ledger_id) {
+                updates.push(update);
             }
         }
 
@@ -4669,17 +4750,16 @@ impl NostrTransport {
     /// operator's expected signing pubkey (almost always
     /// `LedgerAdvertisement::expected_responder()`).
     ///
-    /// Returns updates sorted by sequence number; same TLV-decode
-    /// pattern as `fetch_ledger_updates`. Updates whose body fails to
-    /// decode are silently dropped.
+    /// Returns the authentic ones sorted by sequence number. The author
+    /// filter is the relay's to honour and a relay may not: as with
+    /// `fetch_ledger_updates`, these are candidates until they are found on
+    /// the ledger's verified chain.
     pub async fn fetch_deposit_updates(
         &self,
         ledger_id: &str,
         deposit_id_hex: &str,
         operator_pubkey: nostr_sdk::PublicKey,
     ) -> Result<Vec<deposits_protocol::types::SignedLedgerUpdate>, Error> {
-        use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_UPDATE))
             .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
@@ -4692,11 +4772,8 @@ impl NostrTransport {
 
         let mut updates = Vec::new();
         for event in events.iter() {
-            if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
-                {
-                    updates.push(update);
-                }
+            if let Some(update) = authentic_update_of(event, ledger_id) {
+                updates.push(update);
             }
         }
 
@@ -5823,6 +5900,7 @@ impl NostrTransport {
         // gift_wrap_to set, e.g. replies to admin-class requests): decrypt
         // the outer layer, pull the rumor out of the seal, then parse the
         // rumor's content as LedgerResponse.
+        let mut responder = event.pubkey;
         let response_text: String = match serde_json::from_str::<LedgerResponse>(&event.content) {
             Ok(_) => event.content.clone(),
             Err(_) => {
@@ -5852,6 +5930,9 @@ impl NostrTransport {
                 let rumor: serde_json::Value = serde_json::from_str(&rumor_json).map_err(|e| {
                     Error::Nostr(format!("response gift unwrap rumor parse failed: {}", e))
                 })?;
+                // The wrap is signed by a throwaway key: who answered is the seal's key, which
+                // the decryption above proves (only it and we derive that shared secret).
+                responder = seal_pubkey;
                 // The rumor carries the response payload as `content` (see
                 // send_ledger_response's gift-wrap branch).
                 rumor["content"].as_str().unwrap_or_default().to_string()
@@ -5876,7 +5957,17 @@ impl NostrTransport {
         response.timestamp = event.created_at.as_u64();
         // Nostr-SDK has already verified the event signature on the
         // way in, so `event.pubkey` is the trustworthy responder ID.
-        response.responder_pubkey = Some(event.pubkey);
+        response.responder_pubkey = Some(responder);
+        if let Some(keys) = self.awaited.lock().unwrap().get(&request_id) {
+            if !keys.contains(&responder) {
+                tracing::warn!(
+                    "dropped a response to {}... from {}: not who we asked",
+                    &request_id[..16.min(request_id.len())],
+                    &responder.to_hex()[..16]
+                );
+                return Err(Error::Nostr("response from a stranger".to_string()));
+            }
+        }
 
         tracing::trace!(
             "Received ledger response: request={}, status={}, event={}",
@@ -6014,6 +6105,17 @@ impl NostrTransport {
 }
 
 /// Builder for NostrTransport with configuration options
+/// The update a Kind 9100 `event` carries, if it is authentic and of `ledger_id`.
+fn authentic_update_of(
+    event: &Event,
+    ledger_id: &str,
+) -> Option<deposits_protocol::types::SignedLedgerUpdate> {
+    use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    let bytes = BASE64.decode(&event.content).ok()?;
+    let update = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes).ok()?;
+    (update.ledger_id_hex() == ledger_id).then_some(update)
+}
+
 pub struct NostrTransportBuilder {
     secret_key: SecretKey,
     relays: Vec<String>,
