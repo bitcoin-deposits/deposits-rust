@@ -1388,6 +1388,31 @@ impl Node {
         }
     }
 
+    /// Whether a Kind 9103 notice is signed by a member of the quorum that may dispute the ledger.
+    fn notice_is_a_members(&self, d: &crate::nostr::LedgerDispute) -> Result<(), String> {
+        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        use std::str::FromStr;
+        let by = PublicKey::from_str(&d.disputer_pubkey).map_err(|e| e.to_string())?;
+        let seated = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(&d.ledger_id).is_some_and(|arc| {
+                let l = arc.read().unwrap();
+                l.state.disputing_quorum().iter().any(|m| m.pubkey == by)
+            })
+        };
+        if !seated {
+            return Err(format!("{by} is not a member of that ledger's quorum"));
+        }
+        let sig = Signature::from_str(&d.signature).map_err(|e| e.to_string())?;
+        Secp256k1::verification_only()
+            .verify_schnorr(
+                &sig,
+                &Message::from_digest(d.signing_digest()?),
+                &by.x_only_public_key().0,
+            )
+            .map_err(|_| "its signature does not verify".to_string())
+    }
+
     /// Handle a dispute notification from Nostr
     #[tracing::instrument(name = "handle_dispute", skip(self, dispute), fields(ledger = &dispute.ledger_id[..16.min(dispute.ledger_id.len())]))]
     pub(crate) async fn handle_dispute(&self, dispute: crate::nostr::LedgerDispute) {
@@ -1407,6 +1432,20 @@ impl Node {
         let is_member = self.is_quorum_member_of_ledger(&dispute.ledger_id);
         if !is_member {
             tracing::info!("Not a quorum member of this ledger, skipping auto-arm");
+            return;
+        }
+
+        // A notice is a lead, never a ground: anyone can publish one, and acting on it forks the
+        // ledger where it says. Only a member's counts, and where arms need grounds (DEP-03
+        // §Grounded arms) only once we hold a proof to cite; without one we would not enter.
+        if let Err(why) = self.notice_is_a_members(&dispute) {
+            tracing::warn!("Ignoring the dispute notice: {why}");
+            return;
+        }
+        if self.ledger_grounds_arms(&dispute.ledger_id)
+            && self.cited_grounds(&dispute.ledger_id).await.is_none()
+        {
+            tracing::info!("Ignoring the dispute notice: no proof we can cite");
             return;
         }
 

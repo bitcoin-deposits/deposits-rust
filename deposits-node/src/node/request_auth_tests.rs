@@ -378,31 +378,92 @@ async fn a_member_cosigns_offers_and_invoices_for_the_operator_only() {
     assert!(q.ms.iter().any(|m| m.pk() == got.cosigner_pubkey));
 }
 
+/// The same file is cl-deposits' inspect/vectors/request_auth.json.
 #[test]
-fn an_attestation_is_the_operators_and_for_that_sender() {
-    use bitcoin::secp256k1::{Message, Secp256k1};
-    let x = |k: &Keypair| hex::encode(k.x_only_public_key().0.serialize());
-    let (op, delegate, other) = (kp(1), kp(2), kp(3));
-    let sign = |by: &Keypair, whom: &Keypair| {
-        Secp256k1::new()
-            .sign_schnorr_no_aux_rand(&Message::from_digest(attestation_digest(&x(whom))), by)
-            .to_string()
+fn whose_word_a_request_is() {
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../deposits-core/tests/vectors/request_auth.json"
+    ))
+    .unwrap();
+    let operator: PublicKey = v["operator"].as_str().unwrap().parse().unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 8);
+    for c in cases {
+        let s = |k: &str| c[k].as_str();
+        assert_eq!(
+            speaks_for(&operator, s("sender").unwrap(), s("v").zip(s("va"))),
+            c["operators"].as_bool().unwrap(),
+            "{}",
+            c["name"]
+        );
+    }
+}
+
+/// A Kind 9103 notice from anyone: it used to fork the ledger where the notice said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispute_notice_is_no_ground() {
+    let q = Quorum::new().await;
+    let (judge, member, stranger) = (&q.ms[0], q.ms[1].kp, kp(0x51));
+    let notice = |claimed: &Keypair, signer: &Keypair| {
+        use bitcoin::secp256k1::{Message, Secp256k1};
+        let mut d = crate::nostr::LedgerDispute {
+            disputer_pubkey: claimed.public_key().to_string(),
+            ledger_id: q.id.clone(),
+            reason: "hash_chain_broken".into(),
+            details: String::new(),
+            last_valid_hash: "00".repeat(32),
+            last_valid_sequence: 1,
+            violation_sequence: None,
+            signature: String::new(),
+            event_id: String::new(),
+            timestamp: 0,
+        };
+        d.signature = Secp256k1::new()
+            .sign_schnorr_no_aux_rand(&Message::from_digest(d.signing_digest().unwrap()), signer)
+            .to_string();
+        d
     };
-    let good = sign(&op, &delegate);
-    let says = |sender: &Keypair, v: &Keypair, va: &str| {
-        speaks_for(&op.public_key(), &x(sender), Some((&x(v), va)))
+    let forks = || {
+        let l = judge.node.handler.ledgers.lock().unwrap();
+        l.keys().filter(|k| k.len() > 64).count()
     };
-    assert!(speaks_for(&op.public_key(), &x(&op), None));
-    assert!(!speaks_for(&op.public_key(), &x(&delegate), None));
-    assert!(says(&delegate, &op, &good));
-    assert!(!says(&other, &op, &good), "another sender");
+    judge.node.handle_dispute(notice(&member, &member)).await;
+    assert_eq!(forks(), 0, "a member's, with no proof to cite");
+    // Under a ruleset that does not ask for grounds a member's word still counts, a stranger's not.
+    judge.node.handler.ledgers.lock().unwrap()[&q.id]
+        .write()
+        .unwrap()
+        .state
+        .active_ruleset_name = "balance-anchor-v6".into();
+    judge
+        .node
+        .handle_dispute(notice(&stranger, &stranger))
+        .await;
+    judge.node.handle_dispute(notice(&member, &stranger)).await;
+    assert_eq!(forks(), 0, "a stranger's");
+    judge.node.handle_dispute(notice(&member, &member)).await;
+    assert_eq!(forks(), 1, "a member's");
+    // And having disputed its operator, the member signs no invoice of its, as no offer.
+    let (ok, _, why) = judge
+        .node
+        .process_cosign_invoice_request(&LedgerRequest {
+            action: "cosign_invoice".into(),
+            ledger_id: q.id.clone(),
+            params: serde_json::json!({
+                "payment_hash": "33".repeat(32), "deposit_id": q.deposit, "amount_msat": 5000,
+            }),
+            event_id: "ab".repeat(32),
+            sender: hex::encode(q.op.pk().x_only_public_key().0.serialize()),
+            timestamp: now(),
+            gift_wrap_sender: None,
+            subkey_account: None,
+            subkey_attestation: None,
+            addressee: None,
+        })
+        .await;
     assert!(
-        !says(&delegate, &other, &sign(&other, &delegate)),
-        "another account"
-    );
-    assert!(
-        !says(&delegate, &op, &sign(&other, &delegate)),
-        "another's signature"
+        !ok && why.as_deref().unwrap_or("").contains("deposed"),
+        "{why:?}"
     );
 }
 

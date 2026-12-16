@@ -1239,6 +1239,27 @@ impl Node {
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
 
+        // As for an offer (DEP-05 §Deposed operator).
+        {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            if let Some(arc) = ledgers.get(&request.ledger_id) {
+                if let Some(why) = crate::node::cosign_policy::refusal_for(
+                    &ledgers,
+                    &request.ledger_id,
+                    &arc.read().unwrap(),
+                    &self.node_id_hex,
+                ) {
+                    return (
+                        false,
+                        None,
+                        Some(format!(
+                            "Ledger operator is deposed ({why}) - cannot co-sign invoices"
+                        )),
+                    );
+                }
+            }
+        }
+
         // Extract parameters
         let payment_hash_hex = match request.params.get("payment_hash").and_then(|v| v.as_str()) {
             Some(h) => h.to_string(),
