@@ -713,6 +713,71 @@ impl Node {
             );
         }
 
+        // One payment per hash, on all our ledgers: the backend pays a hash once, so a second
+        // lock for it would be a second debit for the one payment.
+        let Some(_paying) = self.begin_paying(payment_id) else {
+            return (
+                false,
+                None,
+                Some(
+                    "this invoice is already being paid; its lock stays until it settles or fails"
+                        .to_string(),
+                ),
+            );
+        };
+        // Nor a hash the backend already holds as in flight or paid (by anyone: another ledger,
+        // an earlier lock since fulfilled, the operator's own use of the node). It would refuse
+        // to send, and its record of the other payment would then settle this lock. And with
+        // the backend unreachable nothing is locked: the lock could only wait.
+        let own_invoice = self
+            .pending_invoices
+            .lock()
+            .unwrap()
+            .contains_key(&payment_id);
+        let mut retry_of_failed = false;
+        if own_invoice {
+            if let Some(why) = self.self_pay_refusal(ledger_id, payment_id) {
+                return (false, None, Some(why));
+            }
+            self.mark_ln_self(&hex::encode(payment_id));
+        } else {
+            use crate::lightning_backend::PaymentStatus;
+            let listed = crate::lightning_backend::from_env().list_payments();
+            match listed.as_ref().map(|ps| {
+                crate::node::ln_settle::decisive(ps, payment_hash_hex).map(|p| p.status.clone())
+            }) {
+                Err(e) => {
+                    return (
+                        false,
+                        None,
+                        Some(format!("Lightning node unavailable: {e}")),
+                    );
+                }
+                Ok(Some(PaymentStatus::Pending)) => {
+                    return (
+                        false,
+                        None,
+                        Some(
+                            "the operator's Lightning node is already paying this invoice"
+                                .to_string(),
+                        ),
+                    );
+                }
+                Ok(Some(PaymentStatus::Succeeded)) => {
+                    return (
+                        false,
+                        None,
+                        Some(
+                            "the operator's Lightning node has already paid this invoice"
+                                .to_string(),
+                        ),
+                    );
+                }
+                Ok(Some(PaymentStatus::Failed)) => retry_of_failed = true,
+                Ok(None) => {}
+            }
+        }
+
         // The wallet must cover the operator's minimum fee (its advertised
         // invoice margin); a request that doesn't is rejected up front. The LN
         // routing cap is then `fee_msats`, so the operator never pays more
@@ -843,11 +908,7 @@ impl Node {
 
         // A payment to an invoice we issued ourselves never goes over Lightning: both deposits
         // are on this operator's books, and one update settles both sides (`settle_self_pay`).
-        let self_pay = self
-            .pending_invoices
-            .lock()
-            .unwrap()
-            .contains_key(&payment_id);
+        let self_pay = own_invoice;
 
         if self_pay {
             tracing::info!(
@@ -900,6 +961,7 @@ impl Node {
         // Cap routing at the depositor's fee budget so the operator never pays
         // more routing than was locked. fee=0 (legacy/None) → uncapped, the
         // backend's own default applies.
+        let mut retry_unanswered = false;
         let pay_result = if fee_msats > 0 {
             cli.pay_invoice_with_fee_cap(invoice_str, fee_msats)
         } else {
@@ -921,6 +983,12 @@ impl Node {
                 // sweep after it). The one prompt refund: the backend itself answered the
                 // request with an error and holds no record of the hash, so nothing was sent.
                 let payment_hex = hex::encode(payment_id);
+                if retry_of_failed && !crate::lightning_backend::is_refusal(&e) {
+                    // The backend lists an earlier attempt as failed and we cannot tell
+                    // whether it took this one: its FAILED decides nothing for now.
+                    self.mark_ln_retry(&payment_hex);
+                    retry_unanswered = true;
+                }
                 let never_sent = crate::lightning_backend::is_refusal(&e)
                     && matches!(
                         cli.list_payments(),
@@ -998,11 +1066,12 @@ impl Node {
             };
             if let Some(p) = crate::node::ln_settle::decisive(&payments, &payment_hex) {
                 use crate::lightning_backend::PaymentStatus;
-                self.mark_ln_seen(&payment_hex);
+                self.note_ln_status(&payment_hex, &p.status);
                 match p.status {
                     PaymentStatus::Succeeded => break Some(Ok(p.preimage_hex.clone())),
-                    PaymentStatus::Failed => break Some(Err(())),
-                    PaymentStatus::Pending => continue,
+                    // (A FAILED that may be an earlier attempt's decides nothing yet.)
+                    PaymentStatus::Failed if !retry_unanswered => break Some(Err(())),
+                    _ => continue,
                 }
             }
         };

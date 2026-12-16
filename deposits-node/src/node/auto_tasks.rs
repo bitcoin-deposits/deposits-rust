@@ -822,9 +822,48 @@ impl Node {
 
         for (ledger_id, payment_id, lock, current_block) in open_locks {
             let payment_hex = hex::encode(payment_id);
+            let expired = matches!(
+                (lock.timeout_height, current_block),
+                (Some(t), cb) if cb > 0 && cb >= t
+            );
+            // A lock for an invoice of our own: nothing went over Lightning, and what the
+            // backend lists for the hash is the invoice. Settled on the ledger, or released
+            // once that can no longer happen.
+            if self.ln_self(&payment_hex) {
+                let ours = self
+                    .pending_invoices
+                    .lock()
+                    .unwrap()
+                    .contains_key(&payment_id);
+                let settled = if ours {
+                    match self.settle_self_pay(&ledger_id, payment_id).await {
+                        Ok(s) => s.is_some(),
+                        Err(e) => {
+                            tracing::warn!(
+                                "auto_complete_outbound: self-pay {}…: {}",
+                                &payment_hex[..16],
+                                e
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !settled && (!ours || expired) {
+                    self.release_unsent_lock(
+                        &ledger_id,
+                        lock.deposit_id,
+                        payment_id,
+                        "our own invoice, no longer payable here",
+                    )
+                    .await;
+                }
+                continue;
+            }
             let matching = crate::node::ln_settle::decisive(&payments, &payment_hex);
-            if matching.is_some() {
-                self.mark_ln_seen(&payment_hex);
+            if let Some(p) = matching {
+                self.note_ln_status(&payment_hex, &p.status);
             }
 
             match matching {
@@ -1009,7 +1048,14 @@ impl Node {
                         ),
                     }
                 }
-                Some(p) if p.status == PaymentStatus::Failed => {
+                Some(p)
+                    if p.status == PaymentStatus::Failed
+                        && self.ln_failure_is_final(
+                            &payment_hex,
+                            lock.timeout_height,
+                            current_block,
+                        ) =>
+                {
                     // Failed — commit InvoiceFail
                     let sequence = {
                         let ledgers = self.handler.ledgers.lock().unwrap();
@@ -1049,32 +1095,11 @@ impl Node {
                     );
                 }
                 None => {
-                    // The backend answers and has no record of this hash.
-                    // An invoice of our own: settle both sides on the ledger.
-                    if self
-                        .pending_invoices
-                        .lock()
-                        .unwrap()
-                        .contains_key(&payment_id)
-                    {
-                        match self.settle_self_pay(&ledger_id, payment_id).await {
-                            Ok(Some(_)) => continue,
-                            Ok(None) => {}
-                            Err(e) => tracing::warn!(
-                                "auto_complete_outbound: self-pay {}…: {}",
-                                &payment_hex[..16],
-                                e
-                            ),
-                        }
-                    }
-                    // Never sent, or forgotten? Released only when it cannot be either: we
-                    // never saw a record of it (nor had its dispatch accepted), and the lock's
-                    // timeout, which lies past the invoice's own expiry, is behind us, so no
-                    // backend would begin paying it now. A lock without a timeout stays.
-                    let expired = matches!(
-                        (lock.timeout_height, current_block),
-                        (Some(t), cb) if cb > 0 && cb >= t
-                    );
+                    // The backend answers and has no record of this hash. Never sent, or
+                    // forgotten? Released only when it cannot be either: we never saw a record
+                    // of it (nor had its dispatch accepted), and the lock's timeout, which lies
+                    // past the invoice's own expiry, is behind us, so no backend would begin
+                    // paying it now. A lock without a timeout stays.
                     if !expired || self.ln_seen(&payment_hex) {
                         tracing::debug!(
                             "auto_complete_outbound: payment {}... unknown to the backend; the lock waits",
@@ -1082,34 +1107,13 @@ impl Node {
                         );
                         continue;
                     }
-                    let sequence = {
-                        let ledgers = self.handler.ledgers.lock().unwrap();
-                        match ledgers.get(&ledger_id) {
-                            Some(arc) => arc.read().unwrap().next_sequence(),
-                            None => continue,
-                        }
-                    };
-                    let op = deposits_core::messages::LedgerOperation::InvoiceFail {
-                        deposit_id: lock.deposit_id,
+                    self.release_unsent_lock(
+                        &ledger_id,
+                        lock.deposit_id,
                         payment_id,
-                        sequence_number: sequence,
-                        commitment: None,
-                    };
-                    match self.commit_operation(&ledger_id, op).await {
-                        Ok(_) => tracing::warn!(
-                            "auto_complete_outbound: lock {}… was never sent (no record at the \
-                             backend, timeout {} passed at {}) — released {} msat",
-                            &payment_hex[..16],
-                            lock.timeout_height.unwrap_or(0),
-                            current_block,
-                            lock.amount
-                        ),
-                        Err(e) => tracing::error!(
-                            "auto_complete_outbound: failed to release unsent lock {}…: {}",
-                            &payment_hex[..16],
-                            e
-                        ),
-                    }
+                        "no record at the backend, and the invoice has expired",
+                    )
+                    .await;
                 }
             }
         }

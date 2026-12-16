@@ -27,6 +27,9 @@ struct Pay {
     answer_after: u64,
     /// `payment_error` of the pay call's answer; empty: none.
     error: &'static str,
+    /// The status it is listed under once a pay call for it arrives (LND registers a payment
+    /// before it sends).
+    becomes: Option<&'static str>,
     /// The status `/v1/payments` lists it under; `None`: not listed.
     listed: Option<&'static str>,
     /// The preimage `/v1/payments` gives once it succeeded.
@@ -89,13 +92,14 @@ fn fake_lnd() -> Arc<Mutex<Lnd>> {
                         .and_then(|s| s.parse::<lightning_invoice::Bolt11Invoice>().ok())
                         .map(|i| i.payment_hash().to_string())
                         .unwrap_or_default();
-                    let pay = st
-                        .lock()
-                        .unwrap()
-                        .pays
-                        .get(&hash)
-                        .cloned()
-                        .unwrap_or_default();
+                    let pay = {
+                        let mut st = st.lock().unwrap();
+                        let pay = st.pays.entry(hash.clone()).or_default();
+                        if pay.becomes.is_some() {
+                            pay.listed = pay.becomes;
+                        }
+                        pay.clone()
+                    };
                     std::thread::sleep(std::time::Duration::from_secs(pay.answer_after));
                     (
                         200,
@@ -330,7 +334,7 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
     let held = [7u8; 32];
     w.set(held, |p| {
         p.answer_after = 5;
-        p.listed = Some("IN_FLIGHT");
+        p.becomes = Some("IN_FLIGHT");
     });
     let (ok, _, why) = w.pay(held).await;
     assert!(
@@ -374,6 +378,17 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
         "forgotten is not never sent"
     );
 
+    // While it is out, a second request to pay the same invoice (a new nonce, so a new lock)
+    // is refused before anything is locked: one payment per hash.
+    w.set(held, |p| p.listed = Some("IN_FLIGHT"));
+    let (ok, _, why) = w.pay(held).await;
+    assert!(!ok && why.unwrap().contains("already being paid"));
+    assert_eq!(
+        w.payer(),
+        (balance, 4_000_000, 1),
+        "no second lock for a payment in flight"
+    );
+
     // The payee settles at last: the payment is paid for, once.
     w.set(held, |p| {
         p.listed = Some("SUCCEEDED");
@@ -386,11 +401,27 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
         matches!(w.last(), LedgerOperation::InvoiceFulfill { preimage, .. } if preimage == held)
     );
 
+    // Nor is an invoice the backend has already paid locked for again: the backend would
+    // refuse to send, and its record of the first payment would then settle the second lock.
+    let (ok, _, why) = w.pay(held).await;
+    assert!(!ok && why.unwrap().contains("already paid"));
+    assert_eq!(
+        w.payer(),
+        (balance, 0, 0),
+        "no second debit for the one payment"
+    );
+    // And nothing is locked while the backend cannot be asked.
+    w.lnd.lock().unwrap().down = true;
+    let (ok, _, why) = w.pay([20u8; 32]).await;
+    assert!(!ok && why.unwrap().contains("unavailable"));
+    assert_eq!(w.payer(), (balance, 0, 0));
+    w.lnd.lock().unwrap().down = false;
+
     // 5. A definitive failure on the backend's record releases the lock.
     let failed = [8u8; 32];
     w.set(failed, |p| {
         p.answer_after = 5;
-        p.listed = Some("IN_FLIGHT");
+        p.becomes = Some("IN_FLIGHT");
     });
     w.pay(failed).await;
     assert_eq!(w.payer(), (balance, 4_000_000, 1));
@@ -398,6 +429,25 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
     w.sweep().await;
     assert_eq!(w.payer().1, 0, "FAILED on the backend's record releases it");
     assert!(matches!(w.last(), LedgerOperation::InvoiceFail { .. }));
+
+    // 5a. A retry of that failed payment whose dispatch we get no answer to: the FAILED the
+    //     backend lists may be the first attempt's, so it decides nothing until the backend
+    //     shows it took the retry up, or the invoice has expired.
+    w.set(failed, |p| p.becomes = None);
+    let (ok, _, _) = w.pay(failed).await;
+    assert!(!ok);
+    assert_eq!(
+        w.payer().1,
+        4_000_000,
+        "a stale FAILED does not release a retry"
+    );
+    w.sweep().await;
+    assert_eq!(w.payer().1, 4_000_000);
+    w.set(failed, |p| p.listed = Some("IN_FLIGHT"));
+    w.sweep().await;
+    w.set(failed, |p| p.listed = Some("FAILED"));
+    w.sweep().await;
+    assert_eq!(w.payer().1, 0, "taken up, then failed: released");
 
     // 6. The backend answers the request with an error and has no record of it: never sent,
     //    released at once.
@@ -413,12 +463,11 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
     assert!(matches!(w.last(), LedgerOperation::InvoiceFail { .. }));
     balance = w.payer().0;
 
-    // 7. The backend answers with an error, yet lists the payment in flight ("payment is in
-    //    transition": an earlier attempt is out): no refund.
+    // 7. The backend answers with an error, yet lists the payment in flight: no refund.
     let transit = [11u8; 32];
     w.set(transit, |p| {
         p.error = "payment is in transition";
-        p.listed = Some("IN_FLIGHT");
+        p.becomes = Some("IN_FLIGHT");
     });
     let (ok, _, _) = w.pay(transit).await;
     assert!(!ok);
@@ -430,12 +479,12 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
     w.set(transit, |p| p.listed = Some("FAILED"));
     w.sweep().await;
     assert_eq!(w.payer().1, 0);
-    balance = w.payer().0;
 
     // 8. Our request times out and the backend has no record of the hash. Unknown: the lock
     //    waits. Only once its timeout (past the invoice's expiry) is behind us, with still no
     //    record ever seen, is it released: nothing was sent and nothing can be now.
     let unknown = [12u8; 32];
+    let mut balance = w.payer().0;
     w.set(unknown, |p| p.answer_after = 5);
     let (ok, _, _) = w.pay(unknown).await;
     assert!(!ok);
@@ -532,7 +581,8 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
             .contains_key(&own_hash),
         "and only then is the invoice dropped"
     );
-    // 9c. Without the preimage nothing is committed either: no all-zero preimage.
+    // 9c. Without the invoice's preimage it cannot be settled here, and nothing is locked: no
+    //     all-zero preimage, no lock that could only wait.
     let blind = [14u8; 32];
     let blind_hash = sha256::Hash::hash(&blind).to_byte_array();
     let mut inv = invoice(payee_deposit);
@@ -542,20 +592,42 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
         .lock()
         .unwrap()
         .insert(blind_hash, inv);
-    let (ok, _, _) = w.pay(blind).await;
-    assert!(!ok);
-    assert_eq!(w.payer(), (balance, 4_000_000, 1));
-    assert!(
-        matches!(w.last(), LedgerOperation::InvoiceLock { .. }),
-        "no fulfil without the preimage"
+    let (ok, _, why) = w.pay(blind).await;
+    assert!(!ok && why.unwrap().contains("cannot be settled"));
+    assert_eq!(
+        w.payer(),
+        (balance, 0, 0),
+        "nothing locked without the preimage"
     );
-    assert!(w
-        .op
-        .node
+    // 9d. A lock for our own invoice whose invoice is gone meanwhile (it expired, or was paid
+    //     over Lightning by someone else): released, whatever the backend lists for the hash.
+    let gone = [15u8; 32];
+    let gone_hash = sha256::Hash::hash(&gone).to_byte_array();
+    let mut inv = invoice([0xee; 16]);
+    inv.payment_hash_hex = hex::encode(gone_hash);
+    w.set(gone, |p| p.own_invoice = Some(gone));
+    w.op.node
         .pending_invoices
         .lock()
         .unwrap()
-        .contains_key(&blind_hash));
+        .insert(gone_hash, inv);
+    w.pay(gone).await;
+    assert_eq!(w.payer(), (balance, 4_000_000, 1));
+    w.op.node
+        .pending_invoices
+        .lock()
+        .unwrap()
+        .remove(&gone_hash);
+    w.set(gone, |p| {
+        p.listed = Some("SUCCEEDED");
+        p.preimage = Some(gone);
+    });
+    w.sweep().await;
+    assert_eq!(w.payer().1, 0);
+    assert!(
+        matches!(w.last(), LedgerOperation::InvoiceFail { .. }),
+        "not fulfilled from the invoice's own record"
+    );
 }
 
 /// CLN lists every attempt of a payment. One that succeeded decides it; else one pending; only
