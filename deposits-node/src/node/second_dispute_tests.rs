@@ -8,6 +8,7 @@ use std::path::Path;
 
 use bitcoin::secp256k1::{PublicKey, SecretKey};
 use bitcoin::{BlockHash, Network, OutPoint, Script, Transaction, Txid};
+use deposits_core::custody::Acquisition;
 use deposits_core::ledger::Ledger;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::types::DisputeState;
@@ -68,6 +69,14 @@ impl Fixture {
     /// The updates that existed when the dispute `which` had armed.
     fn then(&self, which: &str) -> Vec<SignedLedgerUpdate> {
         self.all[..self.v[which]["updates"].as_u64().unwrap() as usize].to_vec()
+    }
+
+    fn vault(&self, which: &str) -> OutPoint {
+        let vault = &self.v[which]["vault"];
+        OutPoint::new(
+            vault["txid"].as_str().unwrap().parse().unwrap(),
+            vault["vout"].as_u64().unwrap() as u32,
+        )
     }
 
     fn impostor(&self) -> Vec<SignedLedgerUpdate> {
@@ -283,17 +292,28 @@ fn an_acquire_naming_anothers_claim_moves_nothing() {
     ups.extend(f.impostor());
     let chain = f.at(u32::MAX);
     let look = |t: &Txid| Some((chain.get_tx(t).unwrap()?, true));
-    let mut judged: Vec<([u8; 32], bool)> = Vec::new();
-    let _ = deposits_core::custody::settled(&ups, |a| {
-        let ok = acquired(look, &ups, a);
-        judged.push((a.acquire.content_hash, ok));
-        ok
-    });
-    // (the impostor won the second dispute later: the same key, another acquire)
-    let impostor = f.impostor()[0].content_hash;
-    assert!(judged.contains(&(impostor, false)), "it was asked about, and refused");
-    assert_eq!(judged.iter().filter(|(_, ok)| *ok).count(), 2);
-    assert!(judged.iter().all(|(h, ok)| *ok == (*h != impostor)));
+    let judge = |acquire: &SignedLedgerUpdate, which: &str| {
+        let Ok(LedgerOperation::DisputeAcquire { claim_txid, .. }) =
+            LedgerOperation::tlv_decode(&acquire.message)
+        else {
+            panic!("not an acquire")
+        };
+        let vault = vec![f.vault(which)];
+        acquired(look, &ups, &Acquisition { acquire, vault, claim_txid })
+    };
+    let winners = strings(&f.v["custodians"]);
+    for (i, which) in ["first", "second"].into_iter().enumerate() {
+        let real = f
+            .all
+            .iter()
+            .find(|u| {
+                u.sequence_number == f.v["acquires"][i].as_u64().unwrap()
+                    && hex::encode(u.operator_id.serialize()) == winners[i + 1]
+            })
+            .unwrap();
+        assert!(judge(real, which), "{which}");
+    }
+    assert!(!judge(&f.impostor()[0], "first"));
 }
 
 /// A disputant's fork of the second dispute carries the custodian's whole fork of the first (its
@@ -316,11 +336,10 @@ fn a_second_disputes_fork_does_not_inherit_the_custodians_arm() {
         assert!(latest_dispute_armed(own).is_none());
         assert_eq!(arm_count(own), 0);
 
-        let vault = OutPoint::new(
-            f.v["second"]["vault"]["txid"].as_str().unwrap().parse().unwrap(),
-            f.v["second"]["vault"]["vout"].as_u64().unwrap() as u32,
+        assert_eq!(
+            vault_at(&before, own[0].sequence_number).unwrap()[0],
+            f.vault("second")
         );
-        assert_eq!(vault_at(&before, own[0].sequence_number).unwrap()[0], vault);
     }
     // between the acquire and the custodian's QuorumBegin there is no vault
     let w = &f.v["window"];
