@@ -334,6 +334,11 @@ impl Wallet {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn block_height_for_test(&self) -> std::sync::MutexGuard<'_, u32> {
+        self.block_height.lock().unwrap()
+    }
+
     /// Get the current block hash (fetches from chain if not yet known)
     pub fn get_block_hash(&self) -> Result<[u8; 32], Error> {
         let cached = *self.block_hash.lock().unwrap();

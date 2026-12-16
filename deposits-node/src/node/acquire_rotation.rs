@@ -15,11 +15,11 @@ use super::*;
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, TxOut, Txid};
-use deposits_signer_api::{SigPurpose, SignContext};
 use deposits_core::ledger::LedgerRole;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::types::{collateral_floor_bps, DisputeState, LedgerState, QuorumState};
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
+use deposits_signer_api::{SigPurpose, SignContext};
 
 /// Blocks an unconfirmed acquisition spend waits before its fee is raised.
 const BUMP_BLOCKS: u32 = 6;
@@ -142,7 +142,10 @@ pub(crate) fn spend_fee(
 }
 
 /// The index of the tier of `vault` open at `height` that takes the fewest signatures.
-fn open_tier(vault: &deposits_core::tapscript_reserves::TaprootReservesOutput, height: u32) -> usize {
+fn open_tier(
+    vault: &deposits_core::tapscript_reserves::TaprootReservesOutput,
+    height: u32,
+) -> usize {
     let tiers = &vault.config.tiers;
     let mut best = 0;
     for (i, t) in tiers.iter().enumerate() {
@@ -569,7 +572,10 @@ impl Node {
                 continue;
             }
             let begins = self
-                .fetch_ledger_updates_paginated_filtered(&id, &[deposits_core::vault_spend::QUORUM_BEGIN])
+                .fetch_ledger_updates_paginated_filtered(
+                    &id,
+                    &[deposits_core::vault_spend::QUORUM_BEGIN],
+                )
                 .await;
             if let Some(op) = newest_quorum_begin(&begins, Some(operator)) {
                 vaults.insert(id, op);
@@ -634,7 +640,7 @@ impl Node {
     }
 
     /// Ask `who` into the next quorum, all at once: a member's silence costs its own wait only.
-    async fn ask_consents(
+    pub(crate) async fn ask_consents(
         self: &Arc<Self>,
         ledger_id: &str,
         who: &[(PublicKey, String)],
@@ -680,7 +686,7 @@ impl Node {
     /// fewer; strangers only for the seats those leave short of three, each with
     /// [`outsider_collateral_floor`] of `sats` verified on chain before it is asked and again
     /// before it is seated. Fails, and is retried, while it cannot be met.
-    async fn stage_acquisition(
+    pub(crate) async fn stage_acquisition(
         self: &Arc<Self>,
         ledger_id: &str,
         former: &[(PublicKey, String)],
@@ -732,7 +738,11 @@ impl Node {
         if seat_acquisition(&live_former()?, &worthy).1 > 0 {
             let known = self.known_operators(ledger_id).await;
             let others = candidates(&former, &known, &self.node_id, deposed).1;
-            let mut pool: Vec<_> = others.iter().filter(|(p, _)| !was_asked(p)).cloned().collect();
+            let mut pool: Vec<_> = others
+                .iter()
+                .filter(|(p, _)| !was_asked(p))
+                .cloned()
+                .collect();
             if pool.is_empty() {
                 // All asked: round again.
                 if let Some(s) = self.acquisition_asked.lock().unwrap().get_mut(ledger_id) {
@@ -889,7 +899,7 @@ impl Node {
         let feerate = self.wallet.median_feerate(height).unwrap_or(2).max(2);
         let (mut fee, need) = spend_fee(plan.sats, least, feerate, vbytes, plan.fee);
         let coin = match need {
-            Some(n) => self.acquisition_coin(ledger_id, n).await?,
+            Some(n) => self.acquisition_coin(ledger_id, plan, n).await?,
             None => None,
         };
         let mut value = match (need, coin) {
@@ -900,7 +910,8 @@ impl Node {
             (Some(n), None) => {
                 fee = fee_allowance(plan.sats).min(plan.sats.saturating_sub(least));
                 if fee < plan.fee + vbytes {
-                    let address = bitcoin::Address::from_script(&ours, network).map_err(protocol)?;
+                    let address =
+                        bitcoin::Address::from_script(&ours, network).map_err(protocol)?;
                     return Err(Error::Protocol(format!(
                         "its {} sats must leave {least} in the new vault, and a coin of ours must \
                          pay the rest: send {n} sats or more to {address}",
@@ -1119,6 +1130,7 @@ impl Node {
     async fn acquisition_coin(
         &self,
         ledger_id: &str,
+        plan: &Plan,
         need: u64,
     ) -> Result<Option<(OutPoint, u64)>, Error> {
         use super::dispute::{pick_pledge, without_custody_coins, PledgeExclusion};
@@ -1141,6 +1153,7 @@ impl Node {
             .flat_map(|t| t.input.iter().skip(1).map(|i| i.previous_output))
             .collect();
         taken.retain(|o| !own.contains(o));
+        taken.extend([plan.source, plan.claim].map(|t| OutPoint::new(t, 0)));
         let exclude = PledgeExclusion {
             taken,
             ..Default::default()
@@ -1665,7 +1678,10 @@ mod tests {
         assert!(!inherited_exits_due(&s, 1000), "custody never changed");
         s.custody_fork_sequence = Some(3);
         s.pending_exits.get_mut(&[9; 32]).unwrap().seq = 8;
-        assert!(!inherited_exits_due(&s, 1000), "asked of us: the next refresh");
+        assert!(
+            !inherited_exits_due(&s, 1000),
+            "asked of us: the next refresh"
+        );
     }
 
     /// Our acquire stands unrotated until a QuorumBegin follows it, and only ours.

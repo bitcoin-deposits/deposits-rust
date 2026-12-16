@@ -165,7 +165,9 @@ impl Node {
         let short = &request.ledger_id[..16.min(request.ledger_id.len())];
         match self.sign_lapsed_vault_move(request) {
             Ok(result) => {
-                tracing::info!("signing {short}...'s move of its lapsed vault to its next quorum's");
+                tracing::info!(
+                    "signing {short}...'s move of its lapsed vault to its next quorum's"
+                );
                 (true, Some(result), None)
             }
             Err(e) => {
@@ -246,7 +248,9 @@ impl Node {
             return Err("input 0 is not the vault named".into());
         }
         if cur.quorum_expiry > height {
-            return Err("the vault's quorum has not lapsed: its QuorumBegin can be recorded".into());
+            return Err(
+                "the vault's quorum has not lapsed: its QuorumBegin can be recorded".into(),
+            );
         }
         if tx.lock_time.to_consensus_u32() != tier.timelock_blocks || tier.timelock_blocks > height
         {

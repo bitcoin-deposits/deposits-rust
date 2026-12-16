@@ -176,6 +176,11 @@ impl ChainBackend for FakeChain {
         if tx.lock_time.to_consensus_u32() > s.tip {
             return no("non-final");
         }
+        let ins: std::collections::HashSet<_> =
+            tx.input.iter().map(|i| i.previous_output).collect();
+        if ins.len() != tx.input.len() {
+            return no("bad-txns-inputs-duplicate");
+        }
         let fee = |t: &Transaction, s: &ChainState| -> Option<i64> {
             let mut v = 0i64;
             for i in &t.input {
@@ -253,7 +258,9 @@ pub(crate) async fn spawn_relay() -> String {
                             let Ws::Text(text) = m else { continue };
                             match ClientMessage::from_json(text.as_str()) {
                                 Ok(ClientMessage::Event(e)) => {
-                                    if !(20000..30000).contains(&e.kind.as_u16()) {
+                                    // Requests are ephemeral; answers are kept, for an asker
+                                    // that subscribes after they were sent (as the CLI polls).
+                                    if e.kind.as_u16() != 20101 {
                                         stored.lock().unwrap().push((*e).clone());
                                     }
                                     let ok = RelayMessage::ok(e.id, true, "");
@@ -583,6 +590,9 @@ pub(crate) async fn ask(
             if r.request_id == id {
                 return Some(r);
             }
+        }
+        if let Ok(Some(r)) = t.fetch_response(&id).await {
+            return Some(r);
         }
     }
     None

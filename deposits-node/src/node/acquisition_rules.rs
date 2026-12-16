@@ -182,9 +182,9 @@ impl VaultSpec {
                     .collect(),
                 quorum_expiry: *quorum_expiry,
                 ledger_hash: hex::encode(ledger_hash),
-                protocol_version: protocol_version
-                    .clone()
-                    .unwrap_or_else(|| deposits_core::ruleset::resolve_or_current(None).name.into()),
+                protocol_version: protocol_version.clone().unwrap_or_else(|| {
+                    deposits_core::ruleset::resolve_or_current(None).name.into()
+                }),
             }),
             _ => None,
         }
