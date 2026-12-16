@@ -12,6 +12,8 @@ use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
 
 #[path = "residue_tests.rs"]
 mod residue_tests;
+#[path = "swept_migration_tests.rs"]
+mod swept_migration_tests;
 
 const RES: u64 = 20_000_000_000;
 const COL: u64 = 30_000_000_000;
@@ -167,14 +169,19 @@ pub(crate) fn with_vault(
     c
 }
 
-/// The confiscation of `vault`, `sats` of it in a lottery's output, confirmed.
-fn confiscated(net: &TestNet, vault: OutPoint, sats: u64) -> OutPoint {
-    let tx = spend_of(
+/// The confiscation of `vault` and of `also`, `sats` in a lottery's output, confirmed.
+fn confiscated(net: &TestNet, vault: OutPoint, also: &[OutPoint], sats: u64) -> OutPoint {
+    let mut tx = spend_of(
         vault,
         bitcoin::Witness::new(),
         kp(97).x_only_public_key().0,
         sats,
     );
+    for o in also {
+        let mut i = tx.input[0].clone();
+        i.previous_output = *o;
+        tx.input.push(i);
+    }
     OutPoint::new(net.chain.confirm(tx), 0)
 }
 
@@ -248,6 +255,19 @@ impl World {
         residue: &[(u8, u64)],
         alone: impl FnOnce(&[deposits_core::fraud::FraudProof]) -> Vec<LedgerOperation>,
     ) -> World {
+        Self::after(members, owed, sats, residue, |_, _, _, _| Vec::new(), alone).await
+    }
+
+    /// The same after what `before` has the deposed operator record with its quorum, whose outputs
+    /// it returns the confiscation swept too.
+    async fn after(
+        members: u8,
+        owed: u64,
+        sats: u64,
+        residue: &[(u8, u64)],
+        before: impl FnOnce(&TestNet, &mut Chain, &Keypair, &[&Keypair]) -> Vec<OutPoint>,
+        alone: impl FnOnce(&[deposits_core::fraud::FraudProof]) -> Vec<LedgerOperation>,
+    ) -> World {
         let net = TestNet::new(2000).await;
         let w = net.node(2).await;
         let mut ms = Vec::new();
@@ -296,6 +316,7 @@ impl World {
             301,
             &signers,
         );
+        let swept = before(&net, &mut c, &op, &signers);
         let lvs = c.updates.len() as u64 - 1;
         let proofs: Vec<_> = residue
             .iter()
@@ -304,7 +325,7 @@ impl World {
                 offer_proof_of(&c, &op, &ms[0].kp, *paid.txid.as_ref(), lvs, *to, *sats)
             })
             .collect();
-        let lottery = confiscated(&net, OutPoint::new(c_vault(&c), 0), sats + 500);
+        let lottery = confiscated(&net, OutPoint::new(c_vault(&c), 0), &swept, sats + 500);
         let claim = claimed(&net, lottery, &w.kp, w.script(), sats);
         let mut steps = vec![
             (
@@ -1015,6 +1036,27 @@ async fn rotates_again(w: &World) -> LedgerOperation {
     let first = w.settle(6).await.unwrap();
     w.mine(3);
     in_step(w).await;
+    rotated(w).await.unwrap();
+    in_step(w).await;
+    let history = w.w.ledger(&w.id).history;
+    let qb = ops(&history)
+        .into_iter()
+        .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+        .unwrap();
+    assert_ne!(w.vault_of(&qb).0, w.vault_of(&first).0);
+    assert_eq!(
+        w.net
+            .chain
+            .spender(w.vault_of(&first).0)
+            .map(|t| t.compute_txid()),
+        Some(w.vault_of(&qb).0.txid),
+        "the first vault went whole into the second"
+    );
+    qb
+}
+
+/// One ordinary rotation of the winner's, into the same members' next vault.
+async fn rotated(w: &World) -> Result<(), String> {
     let seated: Vec<_> = w
         .w
         .ledger(&w.id)
@@ -1039,23 +1081,8 @@ async fn rotates_again(w: &World) -> LedgerOperation {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         w.mine(1);
     }
-    rotation.await.unwrap().unwrap();
-    in_step(w).await;
-    let history = w.w.ledger(&w.id).history;
-    let qb = ops(&history)
-        .into_iter()
-        .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
-        .unwrap();
-    assert_ne!(w.vault_of(&qb).0, w.vault_of(&first).0);
-    assert_eq!(
-        w.net
-            .chain
-            .spender(w.vault_of(&first).0)
-            .map(|t| t.compute_txid()),
-        Some(w.vault_of(&qb).0.txid),
-        "the first vault went whole into the second"
-    );
-    qb
+    let done = rotation.await.unwrap();
+    done.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// The rungs of a custodian's ordinary rotation, and the vault they pay, are rebuilt by every

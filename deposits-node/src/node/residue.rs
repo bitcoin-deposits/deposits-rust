@@ -182,7 +182,7 @@ impl Node {
         through: u64,
     ) -> Residue {
         let mut out = Residue::default();
-        let accept = state.dormancy_accept.as_ref().filter(|a| !a.resolved);
+        let accept = state.accept_taken_over().filter(|a| !a.resolved);
         if let (Some(a), Some((n, q))) = (accept, source) {
             if let Ok(ev) = migration_evidence(&state.ledger_id, &n, &q) {
                 let unpaid = self.migration_unpaid(&q, conf);
@@ -311,7 +311,7 @@ impl Node {
         let conf = self.confiscation_of(txid).map_err(Error::Protocol)?;
         let forks = self.held_forks(ledger_id);
         let mut missing = false;
-        let source = match state.dormancy_accept.as_ref().filter(|a| !a.resolved) {
+        let source = match state.accept_taken_over().filter(|a| !a.resolved) {
             None => None,
             Some(a) => {
                 let known = recorded_source(
@@ -458,8 +458,7 @@ impl Node {
         let records =
             deposits_core::fraud::recorded_payments(history, acquire.sequence_number, forks);
         let source = state
-            .dormancy_accept
-            .as_ref()
+            .accept_taken_over()
             .filter(|a| !a.resolved)
             .and_then(|a| recorded_source(history.iter(), &state.ledger_id, &a.manifest_hash));
         self.residue_of(
