@@ -302,6 +302,51 @@ impl CosignCollector {
     }
 }
 
+/// A consent request on its way: what an answer must prove to be taken for `member`'s.
+pub(crate) struct ConsentWait {
+    pub member: PublicKey,
+    /// The ledger it was asked at (the request's `l` tag).
+    pub asked_at: String,
+    /// The ledger it was asked into.
+    pub ledger_id: String,
+    /// Its consent, or its own words for no.
+    pub tx: tokio::sync::oneshot::Sender<Result<ConsentResult, String>>,
+}
+
+impl ConsentWait {
+    /// Whether `sig` is the member's consent to a seat under `operator` (DEP-05 §Consent).
+    fn consented(&self, operator: &PublicKey, sig: &[u8; 64]) -> bool {
+        use bitcoin::hashes::{sha256, Hash};
+        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        let mut content = b"COLLATERAL_CONSENT".to_vec();
+        content.extend_from_slice(&operator.serialize());
+        content.extend_from_slice(self.ledger_id.as_bytes());
+        let digest = Message::from_digest(sha256::Hash::hash(&content).to_byte_array());
+        Signature::from_slice(sig).is_ok_and(|s| {
+            Secp256k1::verification_only()
+                .verify_schnorr(&s, &digest, &self.member.x_only_public_key().0)
+                .is_ok()
+        })
+    }
+
+    /// Whether `response` is the member's word: signed by its key, or by one the response
+    /// carries its delegation for (DEP-04 §Delegated responders). A request's id is public, so
+    /// anyone can answer it; an answer nobody vouches for neither ends the wait nor speaks for
+    /// the member.
+    fn said(&self, response: &crate::nostr::LedgerResponse) -> bool {
+        let Ok(member) = nostr_sdk::PublicKey::from_hex(&self.member.x_only_public_key().0.to_string())
+        else {
+            return false;
+        };
+        response.responder_pubkey.is_some_and(|by| {
+            by == member
+                || response.delegation.as_ref().is_some_and(|d| {
+                    deposits_nostr::delegation_names(d, &member, &self.asked_at, &by)
+                })
+        })
+    }
+}
+
 /// Result of a consent request from a quorum member
 #[derive(Debug, Clone)]
 pub struct ConsentResult {
@@ -447,10 +492,9 @@ pub struct Node {
     /// so late cosignatures land and a retry of the same update reuses them.
     cosign_rounds: Arc<Mutex<cosign_rounds::CosignRounds>>,
 
-    /// Pending consent requests: request_id -> oneshot sender for consent result
+    /// Pending consent requests: request_id -> who was asked for what, and who waits for it.
     /// Used by quorum_add to await the member's consent signature
-    pending_consent_requests:
-        Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<ConsentResult>>>>,
+    pending_consent_requests: Arc<Mutex<HashMap<String, ConsentWait>>>,
 
     /// Per-ledger staging lock. Only one update can be in-flight at a time per ledger.
     /// Prevents concurrent state mutations and ensures cosign requests are serialized.
