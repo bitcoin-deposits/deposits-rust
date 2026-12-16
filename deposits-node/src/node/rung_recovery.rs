@@ -15,6 +15,7 @@
 
 use super::*;
 use bitcoin::hashes::Hash;
+use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
 use deposits_core::TlvDecode;
 
 /// Backoff of automatic rotation work that keeps failing for the same reason: from one minute,
@@ -87,6 +88,117 @@ pub(crate) fn ended_by_custody_change(
         || state
             .custody_fork_sequence
             .is_some_and(|fork| qb.sequence_number <= fork)
+}
+
+/// The plan of the rotation the `QuorumBegin` `qb` recorded, rebuilt from the ledger before it
+/// (`history`, `state`): `gov` the `QuorumBegin` whose vault, with script `reserves_script`, its
+/// rungs spend, `vault` that vault's unspent rung and value.
+#[allow(clippy::too_many_arguments)]
+fn recorded_plan(
+    history: &[deposits_core::types::SignedLedgerUpdate],
+    state: &deposits_core::LedgerState,
+    qb: &deposits_core::types::SignedLedgerUpdate,
+    gov: &LedgerOperation,
+    network: bitcoin::Network,
+    reserves_script: bitcoin::ScriptBuf,
+    vault: (bitcoin::OutPoint, u64),
+    splice_prevout: Option<bitcoin::TxOut>,
+) -> Result<crate::handler::RotationPlan, String> {
+    let op = LedgerOperation::tlv_decode(&qb.message)
+        .map_err(|e| format!("QuorumBegin decode: {e:?}"))?;
+    let LedgerOperation::QuorumBegin {
+        splice_in_outpoint,
+        rotation_rungs,
+        ..
+    } = &op
+    else {
+        return Err("not a QuorumBegin".into());
+    };
+    let LedgerOperation::QuorumBegin {
+        quorum_members: gov_members,
+        protocol_version: gov_ruleset,
+        ledger_hash: gov_hash,
+        quorum_expiry: gov_expiry,
+        ..
+    } = gov.clone()
+    else {
+        return Err("no vault to rotate before the QuorumBegin".into());
+    };
+    // The spent vault's tiers; the rungs' nLockTime is the CLTV of the tier they were planned
+    // at, which the QuorumBegin does not carry: the one whose ladder has the recorded txids.
+    let voter_set = VoterSet::new(
+        state.operator_key,
+        gov_members
+            .iter()
+            .map(|m| m.pubkey)
+            .filter(|pk| *pk != state.operator_key)
+            .collect(),
+    );
+    let ruleset = deposits_core::ruleset::resolve_or_current(gov_ruleset.as_deref());
+    let config = (ruleset.tier_config_factory)(voter_set.all_voters().len(), gov_expiry);
+    let (tier_index, ladder) = deposits_core::rotation_order::find_recorded_ladder(
+        history,
+        state,
+        qb.block_height,
+        &op,
+        network,
+        splice_prevout.clone(),
+        Some(vault),
+        qb.previous_hash,
+    )
+    .map_err(|e| {
+        format!(
+            "the recorded ladder (rung 0 {}) cannot be rebuilt: {}",
+            bitcoin::Txid::from_byte_array(rotation_rungs[0]),
+            e
+        )
+    })?;
+    let tier = config
+        .tiers
+        .get(tier_index)
+        .cloned()
+        .ok_or_else(|| format!("tier {tier_index} out of range"))?;
+    if ladder.vault_spk != reserves_script {
+        return Err(
+            "the governing QuorumBegin's vault script is not the ledger's reserves_id".into(),
+        );
+    }
+    let builder = TapscriptReservesBuilder::new(voter_set.clone(), config, network, gov_hash);
+    let leaf_script = builder
+        .build_threshold_leaf(&tier)
+        .map_err(|e| format!("tier-{tier_index} leaf: {e:?}"))?;
+    let control_block = builder
+        .build()
+        .map_err(|e| format!("spent vault: {e:?}"))?
+        .control_block_for_tier(tier_index)
+        .ok_or_else(|| format!("no control block for tier {tier_index}"))?;
+    let operator_alone = tier.threshold == 1 && tier.requires_tie_breaker;
+    Ok(crate::handler::RotationPlan {
+        params: ladder.params,
+        rungs: ladder.rungs,
+        max_rungs: ladder.max_rungs,
+        tier_index,
+        operator_alone,
+        cosigner_threshold: if operator_alone {
+            0
+        } else {
+            tier.threshold.saturating_sub(1)
+        },
+        answer_floor: deposits_core::vault_spend::answer_cosign_need(
+            &builder,
+            &tier,
+            &state.operator_key,
+        ),
+        cur_voter_set: voter_set.clone(),
+        prev_script_pubkey: reserves_script,
+        leaf_script,
+        control_block: control_block.serialize(),
+        splice: match (splice_in_outpoint, splice_prevout) {
+            (Some((t, v)), Some(p)) => Some((*t, *v, p)),
+            _ => None,
+        },
+        active_set: voter_set.all_voters(),
+    })
 }
 
 impl Node {
@@ -265,7 +377,6 @@ impl Node {
         ledger_id: &str,
         qb: &deposits_core::types::SignedLedgerUpdate,
     ) -> Result<crate::handler::RotationPlan, RebuildError> {
-        use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
         let other = RebuildError::Other;
         let op = LedgerOperation::tlv_decode(&qb.message)
             .map_err(|e| other(format!("QuorumBegin decode: {e:?}")))?;
@@ -287,20 +398,8 @@ impl Node {
             .and_then(|g| history.iter().find(|u| u.sequence_number == g))
             .and_then(|u| LedgerOperation::tlv_decode(&u.message).ok());
         let Some(
-            gov @ LedgerOperation::QuorumBegin {
-                ledger_hash: gov_hash,
-                quorum_expiry: gov_expiry,
-                ..
-            },
-        ) = gov_op.clone()
-        else {
-            return Err(other("no vault to rotate before the QuorumBegin".into()));
-        };
-        let LedgerOperation::QuorumBegin {
-            quorum_members: gov_members,
-            protocol_version: gov_ruleset,
-            ..
-        } = gov.clone()
+            gov @ LedgerOperation::QuorumBegin { .. },
+        ) = gov_op
         else {
             return Err(other("no vault to rotate before the QuorumBegin".into()));
         };
@@ -345,81 +444,17 @@ impl Node {
             }
             None => None,
         };
-        // The spent vault's tiers; the rungs' nLockTime is the CLTV of the tier they were planned
-        // at, which the QuorumBegin does not carry: the one whose ladder has the recorded txids.
-        let voter_set = VoterSet::new(
-            state.operator_key,
-            gov_members
-                .iter()
-                .map(|m| m.pubkey)
-                .filter(|pk| *pk != state.operator_key)
-                .collect(),
-        );
-        let ruleset = deposits_core::ruleset::resolve_or_current(gov_ruleset.as_deref());
-        let config = (ruleset.tier_config_factory)(voter_set.all_voters().len(), gov_expiry);
-        let (tier_index, ladder) = deposits_core::rotation_order::find_recorded_ladder(
+        recorded_plan(
             &history,
             &state,
-            qb.block_height,
-            &op,
+            qb,
+            &gov,
             network,
-            splice_prevout.clone(),
-            Some(vault),
-            qb.previous_hash,
+            reserves_script,
+            vault,
+            splice_prevout,
         )
-        .map_err(|e| {
-            other(format!(
-                "the recorded ladder (rung 0 {}) cannot be rebuilt: {}",
-                bitcoin::Txid::from_byte_array(rotation_rungs[0]),
-                e
-            ))
-        })?;
-        let tier = config
-            .tiers
-            .get(tier_index)
-            .cloned()
-            .ok_or_else(|| other(format!("tier {tier_index} out of range")))?;
-        if ladder.vault_spk != reserves_script {
-            return Err(other(
-                "the governing QuorumBegin's vault script is not the ledger's reserves_id".into(),
-            ));
-        }
-        let builder = TapscriptReservesBuilder::new(voter_set.clone(), config, network, gov_hash);
-        let leaf_script = builder
-            .build_threshold_leaf(&tier)
-            .map_err(|e| other(format!("tier-{tier_index} leaf: {e:?}")))?;
-        let control_block = builder
-            .build()
-            .map_err(|e| other(format!("spent vault: {e:?}")))?
-            .control_block_for_tier(tier_index)
-            .ok_or_else(|| other(format!("no control block for tier {tier_index}")))?;
-        let operator_alone = tier.threshold == 1 && tier.requires_tie_breaker;
-        Ok(crate::handler::RotationPlan {
-            params: ladder.params,
-            rungs: ladder.rungs,
-            max_rungs: ladder.max_rungs,
-            tier_index,
-            operator_alone,
-            cosigner_threshold: if operator_alone {
-                0
-            } else {
-                tier.threshold.saturating_sub(1)
-            },
-            answer_floor: deposits_core::vault_spend::answer_cosign_need(
-                &builder,
-                &tier,
-                &state.operator_key,
-            ),
-            cur_voter_set: voter_set.clone(),
-            prev_script_pubkey: reserves_script,
-            leaf_script,
-            control_block: control_block.serialize(),
-            splice: match (splice_in_outpoint, splice_prevout) {
-                (Some((t, v)), Some(p)) => Some((*t, *v, p)),
-                _ => None,
-            },
-            active_set: voter_set.all_voters(),
-        })
+        .map_err(other)
     }
 
     /// Complete the rotation `ledger_id`'s latest `QuorumBegin` recorded and nothing executed:
@@ -600,6 +635,78 @@ mod tests {
         let mut before = upd(6);
         before.operator_id = winner;
         assert!(ended_by_custody_change(&before, &state));
+    }
+
+    /// A custodian that restarts after recording a rotation and before executing it: its log read
+    /// back from disk, the plan rebuilds, signs under the custodian's own vault and is the rungs the
+    /// QuorumBegin names. Rebuilt under the operator it took the ledger from, the script was not the
+    /// ledger's `reserves_id`, the rebuild was refused, and every later rotation waited on it until
+    /// the quorum lapsed. Vector `second_dispute.json`.
+    #[test]
+    fn a_custodians_recorded_rotation_is_rebuilt_from_its_log() {
+        use crate::node::second_dispute_tests::{Fixture, LEDGER};
+        let f = Fixture::load();
+        let r = &f.v["rotation"];
+        let qb_seq = r["quorum_begin"].as_u64().unwrap();
+        let custodian = r["operator"].as_str().unwrap();
+        let recorded = f
+            .all
+            .iter()
+            .find(|u| {
+                u.sequence_number == qb_seq && hex::encode(u.operator_id.serialize()) == custodian
+            })
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut chain = f.chain_to(recorded);
+        chain.push(recorded.clone());
+        let ledger = f.reload(dir.path(), LEDGER, &chain);
+        let qb = ledger.history.last().unwrap();
+        assert_eq!(qb, recorded, "the loader kept the custodian's chain");
+        let (seq, state) = ledger.pre_quorum_begin.as_ref().unwrap();
+        assert_eq!(*seq, qb_seq);
+        assert_eq!(hex::encode(state.operator_key.serialize()), custodian);
+        let history = &ledger.history[..ledger.history.len() - 1];
+        let governing = r["governing"].as_u64().unwrap();
+        assert_eq!(
+            deposits_core::rotation_order::rotating_quorum_begin_seq(history),
+            Some(governing)
+        );
+        let gov = history
+            .iter()
+            .find(|u| u.sequence_number == governing)
+            .unwrap();
+        let gov = LedgerOperation::tlv_decode(&gov.message).unwrap();
+        let LedgerOperation::QuorumBegin { amount, .. } = &gov else {
+            panic!("the governing update is a QuorumBegin")
+        };
+        let (vault, _) = crate::node::vault_watch::current_vault(history).unwrap();
+        let sats = f.tx(&vault.txid).output[vault.vout as usize].value.to_sat();
+        assert!(*amount > 0);
+        let reserves_script = state
+            .reserves_key
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .unwrap()
+            .assume_checked()
+            .script_pubkey();
+        let plan = recorded_plan(
+            history,
+            state,
+            qb,
+            &gov,
+            bitcoin::Network::Signet,
+            reserves_script,
+            (vault, sats),
+            None,
+        )
+        .expect("the plan rebuilds");
+        let rungs: Vec<String> = plan
+            .rungs
+            .iter()
+            .map(|t| t.compute_txid().to_string())
+            .collect();
+        assert_eq!(serde_json::json!(rungs), r["rungs"]);
+        assert!(plan.active_set.contains(&state.operator_key));
+        assert!(!ended_by_custody_change(qb, &ledger.state));
     }
 
     /// A QuorumBegin seen in memory replaces one read from disk earlier, and still stands once it

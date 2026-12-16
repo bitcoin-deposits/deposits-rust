@@ -334,59 +334,67 @@ pub(crate) fn fork_for_dispute(
     ForkChoice::Create { bypassed }
 }
 
+/// The forks of `ledger_id` in `ledgers` that are `me`'s (excluding a base promoted to a resolved
+/// fork), each with its [`OwnForkKind`], live punitive ones first.
+pub(crate) fn own_fork_kinds(
+    ledgers: &HashMap<String, Arc<std::sync::RwLock<deposits_core::ledger::Ledger>>>,
+    ledger_id: &str,
+    me: &bitcoin::secp256k1::PublicKey,
+) -> Vec<(String, OwnForkKind)> {
+    let pk16 = hex::encode(me.serialize())[..16].to_string();
+    let base = ledgers.get(ledger_id).cloned();
+    let base_expiry = base
+        .as_ref()
+        .and_then(|b| b.read().unwrap().state.quorum_expiry);
+    let start = crate::handler::custody_start(ledgers, ledger_id);
+    let base_qb = base.as_ref().and_then(|b| {
+        let b = b.read().unwrap();
+        super::expiry_watch::base_latest_quorum_begin_seq(b.state.quorum_begin_sequence, &b.history)
+    });
+    let mut out: Vec<(String, OwnForkKind)> = ledgers
+        .iter()
+        .filter(|(k, _)| {
+            k.len() > ledger_id.len() && k.starts_with(ledger_id) && k.ends_with(&pk16)
+        })
+        .filter(|(_, a)| !base.as_ref().is_some_and(|b| Arc::ptr_eq(b, a)))
+        .map(|(k, a)| {
+            let l = a.read().unwrap();
+            use deposits_core::types::DisputeState;
+            let state = l.state.dispute_state;
+            let expiry_lvs = matches!(state, DisputeState::Disputed | DisputeState::Armed)
+                .then(|| {
+                    (super::expiry_watch::dispute_enter_is_expiry(&l.history, base_expiry)
+                        == Some(true))
+                    .then(|| super::expiry_watch::dispute_enter_last_valid(&l.history))
+                    .flatten()
+                })
+                .flatten();
+            let kind = match (state, expiry_lvs) {
+                (DisputeState::Tombstoned, _) => OwnForkKind::Tombstoned,
+                // of a dispute that ended with a custody change
+                _ if super::dispute_era::left_behind(k, start) => OwnForkKind::Tombstoned,
+                (_, Some(lvs)) => own_expiry_fork_kind(
+                    &l.state.active_ruleset_name,
+                    lvs,
+                    state == DisputeState::Armed,
+                    base_qb,
+                    super::expiry_watch::REESTABLISHMENT_CONFIRMED
+                        .get()
+                        .is_some_and(|s| s.lock().unwrap().contains(k)),
+                ),
+                _ => OwnForkKind::Live,
+            };
+            (k.clone(), kind)
+        })
+        .collect();
+    out.sort_by_key(|(k, kind)| (*kind != OwnForkKind::Live, k.clone()));
+    out
+}
+
 impl Node {
-    /// Our forks of `ledger_id` (excluding a base promoted to a resolved fork),
-    /// each with its [`OwnForkKind`], live punitive ones first.
+    /// [`own_fork_kinds`] over what we hold.
     pub(crate) fn our_fork_kinds(&self, ledger_id: &str) -> Vec<(String, OwnForkKind)> {
-        let pk16 = hex::encode(self.node_id.serialize())[..16].to_string();
-        let ledgers = self.handler.ledgers.lock().unwrap();
-        let base = ledgers.get(ledger_id).cloned();
-        let base_expiry = base
-            .as_ref()
-            .and_then(|b| b.read().unwrap().state.quorum_expiry);
-        let start = crate::handler::custody_start(&ledgers, ledger_id);
-        let base_qb = base.as_ref().and_then(|b| {
-            let b = b.read().unwrap();
-            super::expiry_watch::base_latest_quorum_begin_seq(b.state.quorum_begin_sequence, &b.history)
-        });
-        let mut out: Vec<(String, OwnForkKind)> = ledgers
-            .iter()
-            .filter(|(k, _)| {
-                k.len() > ledger_id.len() && k.starts_with(ledger_id) && k.ends_with(&pk16)
-            })
-            .filter(|(_, a)| !base.as_ref().is_some_and(|b| Arc::ptr_eq(b, a)))
-            .map(|(k, a)| {
-                let l = a.read().unwrap();
-                use deposits_core::types::DisputeState;
-                let state = l.state.dispute_state;
-                let expiry_lvs = matches!(state, DisputeState::Disputed | DisputeState::Armed)
-                    .then(|| {
-                        (super::expiry_watch::dispute_enter_is_expiry(&l.history, base_expiry)
-                            == Some(true))
-                        .then(|| super::expiry_watch::dispute_enter_last_valid(&l.history))
-                        .flatten()
-                    })
-                    .flatten();
-                let kind = match (state, expiry_lvs) {
-                    (DisputeState::Tombstoned, _) => OwnForkKind::Tombstoned,
-                    // of a dispute that ended with a custody change
-                    _ if super::dispute_era::left_behind(k, start) => OwnForkKind::Tombstoned,
-                    (_, Some(lvs)) => own_expiry_fork_kind(
-                        &l.state.active_ruleset_name,
-                        lvs,
-                        state == DisputeState::Armed,
-                        base_qb,
-                        super::expiry_watch::REESTABLISHMENT_CONFIRMED
-                            .get()
-                            .is_some_and(|s| s.lock().unwrap().contains(k)),
-                    ),
-                    _ => OwnForkKind::Live,
-                };
-                (k.clone(), kind)
-            })
-            .collect();
-        out.sort_by_key(|(k, kind)| (*kind != OwnForkKind::Live, k.clone()));
-        out
+        own_fork_kinds(&self.handler.ledgers.lock().unwrap(), ledger_id, &self.node_id)
     }
 }
 
