@@ -1362,7 +1362,7 @@ mod dispatch {
         )
         .unwrap_err();
         assert!(
-            err.contains("offer cosignature failed BIP-340"),
+            err.contains("the operator's signature on the offer does not verify"),
             "wrong error: {}",
             err
         );
@@ -2207,7 +2207,7 @@ mod uncredited_onchain {
         }
         let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
         assert!(
-            err.contains("offer cosignature failed BIP-340 verification"),
+            err.contains("the operator's signature on the offer does not verify"),
             "wrong error: {}",
             err
         );
@@ -2224,7 +2224,7 @@ mod uncredited_onchain {
         }
         let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
         assert!(
-            err.contains("offer cosignature failed BIP-340 verification"),
+            err.contains("the operator's signature on the offer does not verify"),
             "wrong error: {}",
             err
         );
