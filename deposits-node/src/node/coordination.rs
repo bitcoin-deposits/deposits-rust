@@ -144,6 +144,78 @@ impl Node {
         }
     }
 
+    /// A member that refuses a cosign as BEHIND ("expected seq N" from cl, "Stale: have seq N"
+    /// from us) while we hold N has missed our updates N..: a publish is fire-and-forget, so a
+    /// lost one is never sent again and every later draft is refused the same way (signet ledger
+    /// F froze at committed seq 722066, 2026-12-12). Republish them, at most
+    /// [`REPUBLISH_FOR_REFUSAL_MAX`] from N, at most once a minute per (ledger, N). Mirrors
+    /// cl-deposits' REPUBLISH-MISSED.
+    async fn republish_for_behind_member(&self, response: &crate::nostr::LedgerResponse) {
+        let Some(n) = response
+            .error
+            .as_deref()
+            .and_then(missing_seq_from_refusal)
+        else {
+            return;
+        };
+        let Some(ledger_id) = self
+            .cosign_collector_for(&response.request_id)
+            .and_then(|c| c.cosign_data.as_ref().and_then(|d| d.get(8..40).map(hex::encode)))
+        else {
+            return;
+        };
+        {
+            let mut seen = self.handler.republished_for_refusal.lock().unwrap();
+            let key = (ledger_id.clone(), n);
+            if seen
+                .get(&key)
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60))
+            {
+                return;
+            }
+            seen.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(3600));
+            seen.insert(key, std::time::Instant::now());
+        }
+        let updates: Vec<deposits_core::types::SignedLedgerUpdate> = {
+            let history = {
+                let ledgers = self.handler.ledgers.lock().unwrap();
+                let Some(arc) = ledgers.get(&ledger_id) else {
+                    return;
+                };
+                let l = arc.read().unwrap();
+                if l.operator_key() != self.node_id {
+                    return;
+                }
+                l.history.clone()
+            };
+            let history = if history.first().is_some_and(|u| u.sequence_number > n) {
+                self.handler.complete_history(&ledger_id, history)
+            } else {
+                history
+            };
+            history
+                .into_iter()
+                .filter(|u| u.sequence_number >= n && u.sequence_number < n + REPUBLISH_FOR_REFUSAL_MAX)
+                .collect()
+        };
+        if updates.is_empty() {
+            return;
+        }
+        let mut sent = 0usize;
+        for u in &updates {
+            if self.nostr.broadcast_ledger_update_at(u, None).await.is_ok() {
+                sent += 1;
+            }
+        }
+        tracing::info!(
+            "republished {} update(s) of {}... from seq {}: a member expected seq {}",
+            sent,
+            &ledger_id[..16.min(ledger_id.len())],
+            n,
+            n
+        );
+    }
+
     /// Handle a ledger response (for auto-recording attestations and co-sign responses)
     pub(crate) async fn handle_ledger_response(&self, response: crate::nostr::LedgerResponse) {
         // DEP-03 §Rotation ordering: an answer to a `rotation_sign` request we sent, kept for the
@@ -192,6 +264,7 @@ impl Node {
                 // another member may still sign), but its reason is logged and a stale-height
                 // refusal is counted, so the draft is re-staged instead of resent.
                 self.note_cosign_refusal(&response);
+                self.republish_for_behind_member(&response).await;
                 return;
             }
 
@@ -1157,5 +1230,49 @@ mod piggyback_tests {
                 .collect::<Vec<_>>(),
             (25..30).collect::<Vec<_>>()
         );
+    }
+}
+
+/// Most updates republished for one "expected seq N" refusal (cl-deposits: 64).
+pub(crate) const REPUBLISH_FOR_REFUSAL_MAX: u64 = 64;
+
+/// The sequence a member refusing a cosign as behind says it is missing: cl-deposits'
+/// "expected seq N", or ours "Stale: have seq N, need M" (N is its next sequence).
+pub(crate) fn missing_seq_from_refusal(reason: &str) -> Option<u64> {
+    let num_after = |key: &str| -> Option<u64> {
+        let at = reason.find(key)? + key.len();
+        let digits: String = reason[at..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse().ok()
+    };
+    if reason.contains("expected seq ") {
+        return num_after("expected seq ");
+    }
+    if reason.contains(super::request_handlers::cosign::COSIGN_STALE_PREFIX) {
+        return num_after("have seq ");
+    }
+    None
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::missing_seq_from_refusal;
+
+    #[test]
+    fn the_missing_sequence_is_read_from_both_implementations() {
+        // signet ledger F, 2026-12-12, refused by cl members
+        assert_eq!(
+            missing_seq_from_refusal("node: expected seq 722066"),
+            Some(722066)
+        );
+        assert_eq!(
+            missing_seq_from_refusal("Stale: have seq 722066, need 722067"),
+            Some(722066)
+        );
+        assert_eq!(missing_seq_from_refusal("block_height 5 is more than 6 below our tip 20"), None);
+        assert_eq!(missing_seq_from_refusal("not a member"), None);
     }
 }
