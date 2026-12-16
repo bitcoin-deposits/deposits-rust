@@ -1,6 +1,7 @@
 # A replica refuses a cosigned update that breaks a rule
 
-Status: design only, nothing built. Branch `rust-refuse-apply`, on top of `rule-break`.
+Status: BUILT on this branch (2026-12-16), for the next release; see "What was built" at the
+end. The sections before it are the design as approved, kept for the reasoning.
 Spec text: DEP-02 §Co-signing, "An update that breaks a rule" (proposed on the spec's
 `rust-refuse-apply` branch).
 
@@ -125,3 +126,69 @@ recorded ledgers, with the truncation written and tested but applied only when a
 
 Make `Ledger::history` refuse a push of an update whose application returned a proven violation
 (a debug assertion), run the workspace tests and the regtest soak, and read every panic.
+
+## What was built
+
+- `Ledger::apply_unless_rule_break_at` (deposits-core): the state is not replaced when a violation
+  proves non-conformance. The actor's inbound apply and `apply_updates_to_ledger` use it, and both
+  refuse on `header_violation` too.
+- The refused update is evidence, not history: `DepositsHandler::note_refused`, `refused_at`,
+  `stopped_before`, on disk as `ledgers/<id>.refused` (one hex TLV a line), read back at start.
+- Stopped is not behind. `stopped_before(ledger)` is the next sequence when what stands there, on
+  our tip, is an update we refused. A cosign request above it is refused at once with the reason
+  and no catch-up; `cosign_catch_up_from_relay` stops at that sequence when the relay holds
+  nothing else there; `reimport_joined_ledger` asks the relay for that one sequence, at most once
+  in `STOPPED_RECHECK_SECS` (30), and walks the history only if something else stands there.
+- A second copy of a refused update is not a second fault (`rule_breaks_acted_on`, and the actor
+  drops what is already in the evidence).
+- Equivocation: `conflict_with` also looks in the evidence, so the operator's other update at a
+  refused sequence is an equivocation after a restart too (item 15, confirmed by test: without
+  the lookup the restarted case fails).
+- Custody: unchanged code. A replica stopped at N-1 follows the custodian whose fork leaves from
+  N-1 through the existing "relay carries a DisputeAcquire" reimport, and holds it across a restart.
+- `deposits_core::chain::conforming_chain_from_genesis`: the chain an import from genesis takes
+  steps around a rule break. The reader's replay (`conforming_until`) now judges
+  `header_violation` as a replica does.
+- Old logs are left: a ledger with a `.rulebreak` flag keeps the old chain reading and the old
+  cosign refusal.
+
+### What looking for missed places found
+
+Done by listing every site that pushes onto a history or folds a state (`history.push`,
+`apply_update_in_place`, `apply_state_changes`, `from_export`, `recompute_state`), not by the
+debug assertion proposed above.
+
+- MISSED by the list: the import from genesis (`main_loop.rs`, both `valid_chain_from_genesis`
+  calls) chose its chain without judging conformance, so a replica that held nothing, or that
+  rebuilt after a chain break, imported the operator's chain with the fault in it. Fixed; test
+  `an_import_from_genesis_ends_before_a_rule_break` fails without the fix.
+- MISSED by the list: with the replica staying at N-1, the non-conforming-cosignature detection in
+  `handle_ledger_update` fires again for every copy of the fault the relay hands over. Fixed
+  (`rule_breaks_acted_on`).
+- Not changed: `commit_self_authored_update` (our own update; item 4 of the list, a separate
+  rule), `load_ledger_log` (old logs, by decision), and the scratch replays in
+  `acquire_rotation.rs`, `rung_recovery.rs`, `request_handlers/custody.rs`, `inbound.rs` (they
+  replay histories, which no longer receive a refused update).
+
+### Known limits
+
+- A log that holds a rule break but has no `.rulebreak` file (written before the `rule-break`
+  release) is not recognised as an old log: an import from genesis would shorten it to before the
+  fault. The eight recorded signet ledgers of this kind are dead attack ledgers.
+- Items 10 (what `resync` and `previous_updates` serve) and 13 (checkpoints) needed no change and
+  have no test of their own: a history no longer holds a refused update.
+- The conformance replay in `conforming_chain_from_genesis` is a second pass over the chain; on a
+  ledger of several hundred thousand updates an import from genesis takes about a minute longer.
+  Not measured on a node.
+
+### Tests (`deposits-node/src/node/rule_break_tests.rs`)
+
+`a_replica_refuses_a_cosigned_update_that_breaks_a_rule`,
+`a_member_cosigns_nothing_built_on_a_rule_break` (with a whole-node restart),
+`a_member_disputes_arms_and_proves_a_rule_break_off_the_relay`,
+`a_second_update_at_a_refused_sequence_is_an_equivocation` (live and restarted),
+`a_stopped_replica_does_not_chase_the_chain_built_on_a_rule_break` (60 updates built on the fault),
+`a_stopped_replica_follows_the_custodian_that_forks_before_the_rule_break` (with a restart),
+`an_import_from_genesis_ends_before_a_rule_break`,
+`an_old_log_that_holds_a_rule_break_is_left_and_flagged`,
+`replica_state_vector` (`tests/vectors/replica_state.json`, shared with cl-deposits).
