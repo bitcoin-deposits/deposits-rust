@@ -437,6 +437,51 @@ impl Node {
         Ok(signed.first().map(|t| t.compute_txid()))
     }
 
+    /// Why no rung of `ledger_id`'s governing ladder (`rungs`, its latest `QuorumBegin`'s) is
+    /// unspent, for the refusal to rotate. Two different situations used to share one message
+    /// ("no rung ... is unspent"): a recorded rotation never executed (none of its rungs exists;
+    /// the vault it spends is unspent, so the right action is to COMPLETE it, which spends that
+    /// vault), and a ladder that did confirm and has since been spent (the real end state).
+    pub(crate) fn explain_no_unspent_rung(
+        &self,
+        ledger_id: &str,
+        rungs: &[bitcoin::Txid],
+    ) -> String {
+        let rung0 = rungs.first().map_or("?".to_string(), |t| t.to_string());
+        if let Some(t) = rungs.iter().find(|t| self.tx_known_to_chain(**t)) {
+            return format!(
+                "the governing QuorumBegin's rotation executed (rung {t} is on chain) and its \
+                 vault has been spent since: there is no vault the ledger names to rotate"
+            );
+        }
+        match self.recorded_rotation(ledger_id) {
+            RecordedRotation::Unexecuted(qb) => match self.rebuild_rotation_plan(ledger_id, &qb) {
+                Ok(plan) => format!(
+                    "the governing QuorumBegin (seq {}) recorded a rotation whose rungs were never \
+                     broadcast (rung 0 {rung0}); the vault they spend ({}) is unspent: completing \
+                     that rotation first (its rungs are signed and broadcast by the rotation pass), \
+                     not rotating again",
+                    qb.sequence_number, plan.params.vault
+                ),
+                Err(RebuildError::VaultGone(e)) => format!(
+                    "the governing QuorumBegin (seq {}) recorded a rotation whose rungs were never \
+                     broadcast (rung 0 {rung0}), and the vault they spend is gone ({e}): there is \
+                     no vault the ledger names to rotate",
+                    qb.sequence_number
+                ),
+                Err(e) => format!(
+                    "the governing QuorumBegin (seq {}) recorded a rotation whose rungs were never \
+                     broadcast (rung 0 {rung0}); it cannot be rebuilt to complete it: {e}",
+                    qb.sequence_number
+                ),
+            },
+            _ => format!(
+                "no rung of the governing QuorumBegin's ladder is unspent on chain (rung 0 \
+                 {rung0}); not rotating a vault the ledger does not name"
+            ),
+        }
+    }
+
     /// Whether automatic rotation work on `ledger_id` is backing off, and record the outcome of
     /// an attempt (`ok`) for the next.
     pub(crate) fn rotation_backing_off(&self, ledger_id: &str) -> bool {

@@ -1804,10 +1804,9 @@ impl Node {
                         (o, sats)
                     }
                     None => {
-                        return Err(Error::Protocol(format!(
-                            "no rung of the governing QuorumBegin's ladder is unspent on chain \
-                             (rung 0 {}); not rotating a vault the ledger does not name",
-                            rungs[0]
+                        return Err(Error::Protocol(self.explain_no_unspent_rung(
+                            ledger_id,
+                            &rungs.iter().map(|o| o.txid).collect::<Vec<_>>(),
                         )))
                     }
                 }
