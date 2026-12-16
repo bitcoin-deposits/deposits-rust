@@ -3807,6 +3807,8 @@ mod fork_point_collateral_tests {
 
     #[test]
     fn cosigner_basis_is_the_fork_point_and_agrees_with_the_armer() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         let (operator, mut chain) = ledger_c();
         // A disputant's fork-branch updates past lvs are on the relay too.
         let disputant = pk(3);

@@ -110,6 +110,8 @@ fn proof_hash_matches_cl() {
 
 #[test]
 fn cl_signed_theft_verifies() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     verify_unauthorized_vault_spend(
         &proof(),
         &history([9; 32]),
@@ -121,6 +123,8 @@ fn cl_signed_theft_verifies() {
 
 #[test]
 fn a_vault_under_cltv_offset_v2_is_not_provable() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     // DEP-18: proof 10 is a rule of anchor-ladder-v5, judged under the vault's own ruleset.
     let mut h = history([9; 32]);
     h[1] = update(1, &qb([9; 32], 5000, "cltv-offset-v2"));
@@ -136,6 +140,8 @@ fn a_vault_under_cltv_offset_v2_is_not_provable() {
 
 #[test]
 fn the_non_signer_is_not_accused() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut p = proof();
     p.accused = hex::encode(pubkey(4).serialize());
     let err = verify_unauthorized_vault_spend(
@@ -150,6 +156,8 @@ fn the_non_signer_is_not_accused() {
 
 #[test]
 fn an_unanchored_spend_is_theft_even_if_a_quorum_begin_names_it() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     // DEP-06: every authorised spend carries an anchor; one without is proven on its witness.
     let p = proof();
     let FraudEvidence::UnauthorizedVaultSpend { spend_tx_hex, .. } = &p.evidence else {

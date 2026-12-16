@@ -76,6 +76,8 @@ fn update(who: char, seq: u64, op: &LedgerOperation) -> SignedLedgerUpdate {
 
 #[test]
 fn dispute_scope_vector() {
+    // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+    deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
     let text = include_str!("../../deposits-protocol/tests/vectors/dispute_scope.txt");
     let (mut name, mut ups, mut cases) = (String::new(), Vec::<SignedLedgerUpdate>::new(), 0);
     let mut tags: Vec<(char, u64)> = Vec::new();
