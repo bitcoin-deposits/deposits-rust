@@ -407,6 +407,20 @@ impl Node {
         self.cosign_member_cache.lock().unwrap().clear();
     }
 
+    /// Ledger ids (64 hex, one a line, `#` comments) the operator has retired, from
+    /// `<data_dir>/retired_ledgers.txt`: joined ledgers we no longer fetch. Read each time, so
+    /// the file can be changed under a running node; absent, nothing is retired.
+    pub(crate) fn retired_ledgers(&self) -> std::collections::HashSet<String> {
+        std::fs::read_to_string(self.data_dir.join("retired_ledgers.txt"))
+            .map(|s| {
+                s.lines()
+                    .map(|l| l.split('#').next().unwrap_or("").trim().to_lowercase())
+                    .filter(|l| l.len() == 64)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Auto-import joined ledgers from Nostr so we can validate their updates.
     /// Called from the reload cycle when we discover joined ledger IDs not in our local map.
     pub(crate) async fn auto_import_joined_ledgers(&self, joined_ids: &[String]) {
@@ -437,6 +451,12 @@ impl Node {
                 if imported.contains(ledger_id) {
                     continue;
                 }
+            }
+
+            // Retired by the operator (`retired_ledgers.txt`): a ledger moved aside is not
+            // fetched again, or we would hold it afresh as a member and dispute its expiry.
+            if self.retired_ledgers().contains(ledger_id) {
+                continue;
             }
 
             tracing::info!(
@@ -773,6 +793,10 @@ impl Node {
                 "not a ledger id: {}",
                 &ledger_id[..ledger_id.len().min(80)]
             )));
+        }
+        // Retired by the operator: an inbound update or proof naming it does not bring it back.
+        if self.retired_ledgers().contains(&ledger_id.to_lowercase()) {
+            return Ok(());
         }
 
         // Skip our own ledgers — they're managed via open_ledger, not reimport
