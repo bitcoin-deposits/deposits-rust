@@ -199,6 +199,15 @@ tests/
 | Deposit ID 128-bit collision | Low | Protocol | 2^64 birthday — infeasible but not 256-bit |
 | Lottery liveness (all withhold) | Low | Node-policy | Liveness proofs + quorum slashing for non-reveals |
 
+Open (2026-12-16): **two conflicting updates published back to back can go undetected by a member.**
+`handle_ledger_update` hands each update to the ledger's actor and then compares it with the replica's
+history. When the second version arrives before the actor has applied the first, the comparison finds
+nothing; the actor then meets the conflict and only logs it ("equivocation at seq"), so that member
+builds no proof. It still disputes on another member's proof, so the operator escapes only if every
+member is raced. Seen with whole nodes under CPU load (`acquisition_tests.rs`, about a third of runs
+until the test waited for the first version to land). A fix would have the actor hand the pair back
+for `emit_equivocation_proof`.
+
 ## Adding a new attack tier
 
 The tiers from the adversarial testing roadmap:

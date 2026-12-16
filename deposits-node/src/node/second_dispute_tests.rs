@@ -302,7 +302,7 @@ async fn a_cheating_custodians_confiscation_is_rebuilt() {
     let id = f.v["ledger_id"].as_str().unwrap();
     let mut base = f.chain_to(&f.arms("dispute")[0]);
     base.retain(|u| u.sequence_number <= e["fork_point"].as_u64().unwrap());
-    let logs = net.config(3).data_dir.join("ledgers");
+    let logs = judge.node.handler.data_dir.join("ledgers");
     std::fs::create_dir_all(&logs).unwrap();
     let held = f.reload(&logs, id, &base);
     let held = std::sync::Arc::new(std::sync::RwLock::new(held));

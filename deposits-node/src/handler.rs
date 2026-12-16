@@ -533,6 +533,13 @@ pub(crate) fn custody_start(
         .map_or(0, |b| b.read().unwrap().state.custody_start())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own `history_retain`: the environment is every test's, and would trim the ledgers
+    /// of whole nodes another test runs.
+    static TEST_RETAIN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 impl DepositsHandler {
     /// DEP-06 §Spend challenge: the answers published to challenges of `ledger_id`'s spends.
     pub fn spend_answers_for(
@@ -2210,10 +2217,8 @@ impl DepositsHandler {
         completed: &[SignedLedgerUpdate],
         first: u64,
     ) -> Option<Vec<SignedLedgerUpdate>> {
-        let file = self.data_dir.join("ledgers").join(format!("{ledger_id}.jsonl"));
-        let rows = Self::read_persisted_history_at(&self.data_dir, ledger_id)
-            .filter(|_| file.exists())?;
-        let mut by_hash: HashMap<[u8; 32], SignedLedgerUpdate> = rows
+        let mut by_hash: HashMap<[u8; 32], SignedLedgerUpdate> =
+            Self::read_persisted_history_at(&self.data_dir, ledger_id)?
             .into_iter()
             .filter(|u| u.sequence_number < first)
             .map(|u| (u.chain_hash(), u))
@@ -3080,6 +3085,10 @@ impl DepositsHandler {
     /// default [`Self::HISTORY_RETAIN`] (50_000). A value of 0 or an unparseable
     /// value falls back to the default (retain must be >= 1 for chain continuity).
     fn history_retain() -> usize {
+        #[cfg(test)]
+        if let Some(n) = TEST_RETAIN.get() {
+            return n;
+        }
         std::env::var("DEPOSITS_HISTORY_RETAIN")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -4873,11 +4882,11 @@ mod tests {
         struct RetainGuard;
         impl Drop for RetainGuard {
             fn drop(&mut self) {
-                std::env::remove_var("DEPOSITS_HISTORY_RETAIN");
+                TEST_RETAIN.set(None);
             }
         }
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DEPOSITS_HISTORY_RETAIN", "3");
+        TEST_RETAIN.set(Some(3));
         let _guard = RetainGuard;
         assert_eq!(DepositsHandler::history_retain(), 3);
 
@@ -5157,13 +5166,13 @@ mod tests {
     struct RetainEnv;
     impl RetainEnv {
         fn set(n: &str) -> Self {
-            std::env::set_var("DEPOSITS_HISTORY_RETAIN", n);
+            TEST_RETAIN.set(Some(n.parse().unwrap()));
             RetainEnv
         }
     }
     impl Drop for RetainEnv {
         fn drop(&mut self) {
-            std::env::remove_var("DEPOSITS_HISTORY_RETAIN");
+            TEST_RETAIN.set(None);
         }
     }
 
@@ -5489,11 +5498,11 @@ mod tests {
         struct RetainGuard;
         impl Drop for RetainGuard {
             fn drop(&mut self) {
-                std::env::remove_var("DEPOSITS_HISTORY_RETAIN");
+                TEST_RETAIN.set(None);
             }
         }
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DEPOSITS_HISTORY_RETAIN", "3");
+        TEST_RETAIN.set(Some(3));
         let _guard = RetainGuard;
 
         let temp_dir = TempDir::new().unwrap();
