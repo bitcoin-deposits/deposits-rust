@@ -59,9 +59,25 @@ impl std::fmt::Display for RebuildError {
     }
 }
 
+/// The latest `QuorumBegin` of `ledger_id` without reading the disk: the in-memory one, which is
+/// remembered for when it ages out of the window (else an older one read from disk earlier would
+/// stand for it, and its unexecuted rotation would silently stop being completed), or the one
+/// remembered. `None` when the disk has to be read.
+#[allow(clippy::option_option)]
+fn known_quorum_begin(
+    cache: &mut std::collections::HashMap<String, Option<deposits_core::types::SignedLedgerUpdate>>,
+    ledger_id: &str,
+    in_memory: Option<deposits_core::types::SignedLedgerUpdate>,
+) -> Option<Option<deposits_core::types::SignedLedgerUpdate>> {
+    if in_memory.is_some() {
+        cache.insert(ledger_id.to_string(), in_memory);
+    }
+    cache.get(ledger_id).cloned()
+}
+
 impl Node {
     /// The latest `QuorumBegin` of `ledger_id`: from the in-memory history, else from the disk
-    /// log (once per process: a newer one would be in memory).
+    /// log (once per process: a newer one is seen in memory first, and remembered from there).
     pub(crate) fn latest_quorum_begin(
         &self,
         ledger_id: &str,
@@ -73,28 +89,22 @@ impl Node {
                     Ok(LedgerOperation::QuorumBegin { .. })
                 )
         };
-        let history = {
+        let (in_memory, history) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let l = ledgers.get(ledger_id)?.read().unwrap();
-            if let Some(u) = l.history.iter().rev().find(|u| is_qb(u)) {
-                return Some(u.clone());
+            match l.history.iter().rev().find(|u| is_qb(u)) {
+                Some(u) => (Some(u.clone()), Vec::new()),
+                // Below the in-memory window: only worth a disk read when the window does not
+                // start at genesis.
+                None if l.history.first().is_none_or(|u| u.sequence_number == 0) => return None,
+                None => (None, l.history.first().cloned().into_iter().collect()),
             }
-            // Below the in-memory window: only worth a disk read when the window does not start
-            // at genesis.
-            if l.history.first().is_none_or(|u| u.sequence_number == 0) {
-                return None;
-            }
-            l.history.first().cloned().into_iter().collect::<Vec<_>>()
         };
-        if let Some(cached) = self
-            .handler
-            .latest_quorum_begins
-            .lock()
-            .unwrap()
-            .get(ledger_id)
-        {
-            return cached.clone();
+        let mut cache = self.handler.latest_quorum_begins.lock().unwrap();
+        if let Some(known) = known_quorum_begin(&mut cache, ledger_id, in_memory) {
+            return known;
         }
+        drop(cache);
         let found = self
             .handler
             .complete_history(ledger_id, history)
@@ -522,5 +532,49 @@ mod tests {
         assert_eq!(rotation_backoff_delay(5).as_secs(), 1920);
         assert_eq!(rotation_backoff_delay(6).as_secs(), 3600);
         assert_eq!(rotation_backoff_delay(40).as_secs(), 3600);
+    }
+
+    fn upd(seq: u64) -> deposits_core::types::SignedLedgerUpdate {
+        use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        deposits_core::types::SignedLedgerUpdate {
+            message: vec![seq as u8],
+            message_type: 1,
+            operator_id: PublicKey::from_secret_key(
+                &Secp256k1::new(),
+                &SecretKey::from_slice(&[1u8; 32]).unwrap(),
+            ),
+            ledger_id: [0; 32],
+            sequence_number: seq,
+            previous_hash: [0; 32],
+            content_hash: [seq as u8; 32],
+            block_height: 0,
+            block_hash: [0; 32],
+            operator_signature: [0; 64],
+            cosignatures: Vec::new(),
+        }
+    }
+
+    /// A QuorumBegin seen in memory replaces one read from disk earlier, and still stands once it
+    /// ages out of the in-memory window: its unexecuted rotation keeps being completed.
+    #[test]
+    fn a_newer_quorum_begin_outlives_the_in_memory_window() {
+        let mut cache = std::collections::HashMap::new();
+        let seq = |k: Option<Option<deposits_core::types::SignedLedgerUpdate>>| {
+            k.map(|u| u.map(|u| u.sequence_number))
+        };
+        assert_eq!(seq(known_quorum_begin(&mut cache, "l", None)), None);
+        cache.insert("l".to_string(), Some(upd(5))); // read from disk at start
+        assert_eq!(
+            seq(known_quorum_begin(&mut cache, "l", None)),
+            Some(Some(5))
+        );
+        assert_eq!(
+            seq(known_quorum_begin(&mut cache, "l", Some(upd(9)))),
+            Some(Some(9))
+        );
+        assert_eq!(
+            seq(known_quorum_begin(&mut cache, "l", None)),
+            Some(Some(9))
+        );
     }
 }
