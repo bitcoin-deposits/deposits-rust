@@ -1346,6 +1346,68 @@ async fn a_loser_gets_no_signature_for_a_vault_of_its_own() {
     }
 }
 
+/// What ends a member's walk back over the relay: the winner's branch, whole. Not a loser's that
+/// names the winner's claim or a spend of its own, though anyone can sign and publish one, and not
+/// the two together while the winner's is in part on the page to come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_winners_branch_ends_a_walk() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let (thief, ms) = w.ms.split_first().unwrap();
+    let stray = w.net.chain.fund(thief.script(), 49_000_500);
+    let like_a_claim = claimed(&w.net, stray, &thief.kp, thief.script(), 49_000_000);
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    // a member that holds the deposed operator's chain and nothing of the dispute
+    let mut deposed = w.chain.clone();
+    let theirs = deposed.updates.split_off(lvs);
+    let acquire = ops(&theirs)
+        .iter()
+        .position(|o| matches!(o, LedgerOperation::DisputeAcquire { .. }))
+        .unwrap();
+    let winners = &theirs[..=acquire];
+    let m = &ms[0];
+    m.hold(&deposed);
+    assert_eq!(m.ledger(&w.id).state.operator_key, w.chain.opener);
+    let ends = |us: &[deposits_core::SignedLedgerUpdate]| {
+        m.node.walk_reached_winner(&w.id, &w.chain.opener, us)
+    };
+    let branch = |by: &TestNode, custodian, claim: OutPoint| {
+        let mut c = deposed.clone();
+        for op in ops(winners) {
+            let op = match op {
+                LedgerOperation::DisputeAcquire {
+                    new_reserves_address,
+                    confiscation_txid,
+                    ..
+                } => LedgerOperation::DisputeAcquire {
+                    new_custodian: custodian,
+                    claim_txid: *claim.txid.as_ref(),
+                    new_reserves_address,
+                    confiscation_txid,
+                },
+                op => op,
+            };
+            c.push(&by.kp, op, 1990, &[]);
+        }
+        c.updates.split_off(lvs)
+    };
+    let strangers = [
+        branch(thief, thief.pk(), w.claim),
+        branch(thief, w.w.pk(), w.claim),
+        branch(thief, thief.pk(), like_a_claim),
+    ];
+    for s in &strangers {
+        assert!(!ends(s));
+        // the winner's acquire with it, its own branch not whole yet
+        let both: Vec<_> = s.iter().chain(&winners[1..]).cloned().collect();
+        assert!(!ends(&both), "a stranger's branch stands in for the winner's");
+    }
+    assert!(!ends(&winners[1..]));
+    assert!(ends(winners));
+    let all: Vec<_> = strangers.iter().flatten().chain(winners).cloned().collect();
+    assert!(ends(&all), "nor do they keep the walk going");
+}
+
 /// The same, with the first spend never mined: it is outbid, and whichever confirms is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spend_still_unmined_when_its_quorum_lapses_is_outbid() {

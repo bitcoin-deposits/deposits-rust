@@ -190,43 +190,50 @@ pub(crate) fn reimport_reached_tip(
             .any(|u| u.sequence_number == local_next_seq && u.operator_id == *operator)
 }
 
-/// Whether a backward reimport walk holds, whole, a branch on which custody left `operator`: a
-/// `DisputeAcquire` naming another custodian, and every update it stands on down to one we hold
-/// (`holds(sequence, chain hash)`). A deposed operator's update at our next sequence never comes,
-/// so a walk that waited for that one ran to its last page: on signet's ledgers, 300 000 updates
-/// deep, for longer than the two minutes it is given, and every member stayed with the deposed
-/// operator and could consent to no winner's quorum.
-pub(crate) fn reimport_reached_branch(
+/// The `DisputeAcquire`s a backward reimport walk holds with the whole branch they stand on: each
+/// names a custodian other than `operator`, and every update below it is its author's own, down to
+/// one we hold (`holds(sequence, chain hash)`). With each, that sequence. Anyone can sign such a
+/// branch: what it says is judged by [`crate::Node::walk_reached_winner`].
+pub(crate) fn whole_branches(
     fetched: &[deposits_core::SignedLedgerUpdate],
     operator: &bitcoin::secp256k1::PublicKey,
     holds: impl Fn(u64, &[u8; 32]) -> bool,
-) -> bool {
+) -> Vec<(super::acquire_binding::NamedClaim, u64)> {
     let acquires: Vec<_> = fetched
         .iter()
-        .filter(|u| {
-            super::acquire_binding::acquire_of(u).is_some_and(|(_, custodian)| custodian != *operator)
+        .filter_map(|u| {
+            let (txid, custodian) = super::acquire_binding::acquire_of(u)?;
+            let author = u.operator_id;
+            (custodian != *operator).then_some((
+                u,
+                super::acquire_binding::NamedClaim {
+                    txid,
+                    author,
+                    custodian,
+                },
+            ))
         })
         .collect();
     if acquires.is_empty() {
-        return false;
+        return Vec::new();
     }
     let by_hash: std::collections::HashMap<[u8; 32], &deposits_core::SignedLedgerUpdate> =
         fetched.iter().map(|u| (u.chain_hash(), u)).collect();
-    acquires.into_iter().any(|acquire| {
-        let mut u = acquire;
-        loop {
-            let Some(below) = u.sequence_number.checked_sub(1) else {
-                return false;
-            };
-            if holds(below, &u.previous_hash) {
-                return true;
+    acquires
+        .into_iter()
+        .filter_map(|(acquire, claim)| {
+            let mut u = acquire;
+            loop {
+                let below = u.sequence_number.checked_sub(1)?;
+                if holds(below, &u.previous_hash) {
+                    return Some((claim, below));
+                }
+                u = by_hash
+                    .get(&u.previous_hash)
+                    .filter(|p| p.sequence_number == below && p.operator_id == claim.author)?;
             }
-            match by_hash.get(&u.previous_hash) {
-                Some(p) if p.sequence_number == below => u = p,
-                _ => return false,
-            }
-        }
-    })
+        })
+        .collect()
 }
 
 /// The fetched `DisputeAcquire`s that name a custodian other than `operator`, each with the
@@ -825,6 +832,60 @@ impl Node {
         (all, newest_ts)
     }
 
+    /// Whether a backward reimport walk of `ledger_id` holds, whole, the branch of a winner that
+    /// custody moved to from `operator`, our replica's. A deposed operator's update at our next
+    /// sequence never comes, so a walk that waited for that one ran to its last page: on signet's
+    /// ledgers, 300 000 updates deep, for longer than it is given, and every member stayed with the
+    /// deposed operator and could consent to no winner's quorum.
+    ///
+    /// The relay's word ends nothing: one and the same acquire has its whole branch here, is not
+    /// one our chain already stands on, and binds on our own chain, under every ruleset, for the
+    /// vault OUR replica names where that branch forks off it. A stranger's acquire, of the winner's
+    /// claim or of one of another lottery, is a page like any other.
+    pub(crate) fn walk_reached_winner(
+        &self,
+        ledger_id: &str,
+        operator: &bitcoin::secp256k1::PublicKey,
+        fetched: &[deposits_core::SignedLedgerUpdate],
+    ) -> bool {
+        let Some(arc) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return false;
+        };
+        let branches = {
+            let l = arc.read().unwrap();
+            let first = l.history.first().map_or(0, |u| u.sequence_number);
+            whole_branches(fetched, operator, |seq, hash| {
+                seq.checked_sub(first)
+                    .and_then(|i| l.history.get(i as usize))
+                    .is_some_and(|u| u.sequence_number == seq && u.chain_hash() == *hash)
+            })
+        };
+        if branches.is_empty() {
+            return false;
+        }
+        self.remember_deep_vault(ledger_id);
+        let claims: Vec<_> = {
+            let l = arc.read().unwrap();
+            let held: std::collections::HashSet<_> =
+                super::acquire_binding::acquires_in(&l.history, usize::MAX, None)
+                    .into_iter()
+                    .map(|a| a.claim)
+                    .collect();
+            branches
+                .into_iter()
+                .filter(|(c, _)| !held.contains(c))
+                .filter_map(|(c, fork)| {
+                    let vault = super::acquire_binding::replica_vault_at(ledger_id, &l, fork)?;
+                    Some((vault, c))
+                })
+                .collect()
+        };
+        super::acquire_binding::note_verdicts(self.wallet.chain_backend().as_ref(), &claims);
+        claims
+            .iter()
+            .any(|(v, c)| super::acquire_binding::binds(v, c))
+    }
+
     /// Whether `fetched` moves custody of `ledger_id` away from `operator`, its operator as our
     /// replica `ledger_arc` has it. Under strict-lottery-v8 that asks our chain about the claims
     /// not yet judged.
@@ -1028,26 +1089,10 @@ impl Node {
                 break;
             }
 
-            // Nor does the walk go on once it holds the branch of a winner whose acquire binds.
-            let replica = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
-            if let (Some(op), Some(arc)) = (local_operator, replica) {
-                let (linked, ruleset) = {
-                    let l = arc.read().unwrap();
-                    let first = l.history.first().map_or(0, |u| u.sequence_number);
-                    let holds = |seq: u64, hash: &[u8; 32]| {
-                        seq.checked_sub(first)
-                            .and_then(|i| l.history.get(i as usize))
-                            .is_some_and(|u| u.chain_hash() == *hash)
-                    };
-                    (
-                        reimport_reached_branch(&all_fetched, &op, holds),
-                        l.state.active_ruleset_name.clone(),
-                    )
-                };
-                if linked && self.relay_moves_custody_away(ledger_id, &arc, &op, &ruleset, &all_fetched)
-                {
-                    break;
-                }
+            // Nor does the walk go on once it holds the branch of the winner custody moved to.
+            if local_operator.is_some_and(|op| self.walk_reached_winner(ledger_id, &op, &all_fetched))
+            {
+                break;
             }
 
             // A page with no new events means we've walked the whole chain (or
@@ -2266,6 +2311,26 @@ impl Node {
                                     node.answer_spend_challenges().await;
                                     node.drive_migration_watch().await;
                                     node.drive_obligation_watch().await;
+                                });
+                            }
+                        }
+                        // On its own: behind the watches above it waited many minutes for its turn
+                        // on a node with long ledgers (signet D, H and J: not once in 17 minutes),
+                        // and a rotation recorded and not executed is the most urgent thing here.
+                        {
+                            static ROTATIONS_RUNNING: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !ROTATIONS_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                let node = Arc::clone(&node);
+                                tokio::spawn(async move {
+                                    struct Done;
+                                    impl Drop for Done {
+                                        fn drop(&mut self) {
+                                            ROTATIONS_RUNNING
+                                                .store(false, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                    let _done = Done;
                                     node.rebroadcast_inflight_rotations().await;
                                 });
                             }

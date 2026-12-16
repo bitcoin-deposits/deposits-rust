@@ -893,7 +893,7 @@ async fn the_vault_of_a_quorum_begun_below_the_window_is_found() {
 /// 300 000 updates cut off at two minutes, every time, and no winner could seat its former quorum).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_walk_ends_at_the_winners_branch() {
-    use super::main_loop::{reimport_reached_branch, reimport_reached_tip};
+    use super::main_loop::{reimport_reached_tip, whole_branches};
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvEncode as _;
     let net = TestNet::new(2000).await;
@@ -934,11 +934,18 @@ async fn a_walk_ends_at_the_winners_branch() {
     };
     let next = ours.last().unwrap().sequence_number + 1;
     assert!(!reimport_reached_tip(&branch, next, &operator), "it never comes");
-    assert!(reimport_reached_branch(&branch, &operator, holds));
+    let at = |us: &[deposits_core::SignedLedgerUpdate]| -> Vec<u64> {
+        let found = whole_branches(us, &operator, holds);
+        found.into_iter().map(|(_, seq)| seq).collect()
+    };
+    assert_eq!(at(&branch), [fork_point.sequence_number]);
     // newest first: not before the branch is whole
-    assert!(!reimport_reached_branch(&branch[1..], &operator, holds));
-    assert!(!reimport_reached_branch(&branch[..2], &operator, holds));
-    // nor for one that stands on what we do not hold, or for our operator's own acquire
-    assert!(!reimport_reached_branch(&branch, &operator, |_, _| false));
-    assert!(!reimport_reached_branch(&branch, &winner, holds));
+    assert!(at(&branch[1..]).is_empty());
+    assert!(at(&branch[..2]).is_empty());
+    // nor for one that stands on what we do not hold, on another's update, or for our operator's own
+    assert!(whole_branches(&branch, &operator, |_, _| false).is_empty());
+    assert!(whole_branches(&branch, &winner, holds).is_empty());
+    let mut stitched = branch.clone();
+    stitched[0].operator_id = kp(12).public_key();
+    assert!(at(&stitched).is_empty());
 }
