@@ -1012,9 +1012,15 @@ impl Node {
         let mut notification_rx = self.nostr.create_notification_receiver();
 
         // Send the multicast request to quorum members
+        let attested = self.operator_attestation()?;
         let request_id = self
             .nostr
-            .send_ledger_request(ledger_id, "cosign_offer", params)
+            .send_ledger_request_ext(
+                ledger_id,
+                "cosign_offer",
+                params,
+                Some((&attested.0, &attested.1)),
+            )
             .await
             .map_err(|e| {
                 Error::Protocol(format!("Failed to send cosign_offer request: {:?}", e))
@@ -1141,7 +1147,8 @@ impl Node {
                     // Process cosign_offer requests extracted inline from notifications.
                     for request in inline_offer_requests {
                         if request.sender != our_x_only
-                            && self.is_quorum_member_of_ledger(&request.ledger_id) {
+                            && self.is_quorum_member_of_ledger(&request.ledger_id)
+                            && self.authorize_request(&request).is_ok() {
                                 // Mark as processed to prevent polling fallback from re-processing
                                 self.processed_requests.lock().unwrap().insert(request.event_id.clone());
                                 let (success, result, error) = self.process_cosign_offer_request(&request).await;

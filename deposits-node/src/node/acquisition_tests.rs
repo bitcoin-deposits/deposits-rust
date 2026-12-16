@@ -109,7 +109,7 @@ fn begin(
     }
 }
 
-fn kp(seed: u8) -> Keypair {
+pub(crate) fn kp(seed: u8) -> Keypair {
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     Keypair::from_secret_key(
         &Secp256k1::new(),
@@ -118,7 +118,7 @@ fn kp(seed: u8) -> Keypair {
 }
 
 /// A chain of `by`'s with a funded vault of `members`, until `expiry`.
-fn with_vault(
+pub(crate) fn with_vault(
     net: &TestNet,
     by: &Keypair,
     name: &str,

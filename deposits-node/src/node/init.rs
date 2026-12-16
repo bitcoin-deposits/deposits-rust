@@ -281,6 +281,7 @@ impl Node {
             pending_invoices: Arc::new(Mutex::new(Self::load_pending_invoices(&config.data_dir))),
             processed_requests: Mutex::new(std::collections::HashSet::new()),
             processed_requests_prev: Mutex::new(std::collections::HashSet::new()),
+            taken_requests: Mutex::new(None),
             sent_events: Mutex::new(std::collections::HashSet::new()),
             sent_events_prev: Mutex::new(std::collections::HashSet::new()),
             revealed_ledgers: Mutex::new(std::collections::HashSet::new()),
