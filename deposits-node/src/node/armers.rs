@@ -1206,38 +1206,13 @@ pub fn shape_by_grounds(ruleset: &str, entries: &[(String, Verdict)]) -> Result<
             .all(|r| r.replace('-', "_") == "quorum_expired"))
 }
 
-/// The ruleset in force at `seq` on the ledger's chain: its latest `QuorumBegin` or
-/// `QuorumUpgrade` at or below it, else its `LedgerOpen`'s; "" when none names one.
+/// The ruleset in force at `seq` on the ledger's chain: its effective `QuorumBegin`'s (DEP-05 §When a
+/// rotation takes effect) or a later `QuorumUpgrade`'s, else its `LedgerOpen`'s; "" when none names
+/// one.
 pub fn ruleset_at(updates: &[SignedLedgerUpdate], seq: u64) -> String {
-    let Some(custody) = Custody::of(updates) else {
-        return String::new();
-    };
-    let mut chain: Vec<&SignedLedgerUpdate> = updates
-        .iter()
-        .filter(|u| u.sequence_number <= seq && custody.on_chain(u))
-        .collect();
-    chain.sort_by_key(|u| u.sequence_number);
-    let mut ruleset = String::new();
-    for u in chain {
-        match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::LedgerOpen {
-                protocol_version, ..
-            })
-            | Ok(LedgerOperation::QuorumBegin {
-                protocol_version, ..
-            }) => {
-                if let Some(p) = protocol_version {
-                    ruleset = p;
-                }
-            }
-            Ok(LedgerOperation::QuorumUpgrade {
-                new_protocol_version,
-                ..
-            }) => ruleset = new_protocol_version,
-            _ => {}
-        }
-    }
-    ruleset
+    Custody::of(updates)
+        .map(|c| c.effective_at(updates, seq).1)
+        .unwrap_or_default()
 }
 
 /// The `quorum_expiry` of the `QuorumBegin` governing at `seq` ([`Custody::quorum_begin_at`]);

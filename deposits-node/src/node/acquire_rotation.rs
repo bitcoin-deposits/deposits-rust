@@ -413,10 +413,14 @@ impl Node {
         // The quorum the dispute ended, and the operators custody was taken from.
         let mut former = Vec::new();
         let mut deposed: Vec<PublicKey> = Vec::new();
+        // The quorum in effect: one a rotation still pending names never sat (DEP-05).
+        let effective = deposits_core::fraud::effective_quorum_begin_seq(&history, u64::MAX);
         for u in &history {
             match LedgerOperation::tlv_decode(&u.message) {
                 Ok(LedgerOperation::LedgerOpen { operator_id, .. }) => deposed.push(operator_id),
-                Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
+                Ok(LedgerOperation::QuorumBegin { quorum_members, .. })
+                    if effective.is_none_or(|e| u.sequence_number <= e) =>
+                {
                     former = quorum_members
                         .into_iter()
                         .map(|m| (m.pubkey, m.member_ledger_id))
@@ -630,7 +634,7 @@ impl Node {
             .collect())
     }
 
-    fn ledger_state(&self, ledger_id: &str) -> Result<LedgerState, Error> {
+    pub(crate) fn ledger_state(&self, ledger_id: &str) -> Result<LedgerState, Error> {
         let ledgers = self.handler.ledgers.lock().unwrap();
         let arc = ledgers
             .get(ledger_id)

@@ -1137,10 +1137,12 @@ impl Node {
                         // QuorumBegin is judged as a fresh one whose new outpoint must already be
                         // on chain (signet soak, 2026-11-14: every reference rotation refused).
                         snap.and_then(|(history, state)| {
-                            let history = if deposits_core::rotation_order::rotating_quorum_begin_seq(
-                                &history,
-                            )
-                            .is_some()
+                            // Whole enough only if it holds the one in effect: pending rotations lie
+                            // above that one (DEP-05 §When a rotation takes effect).
+                            let effective = state.quorum_begin_sequence;
+                            let history = if history
+                                .iter()
+                                .any(|u| Some(u.sequence_number) == effective)
                             {
                                 history
                             } else {

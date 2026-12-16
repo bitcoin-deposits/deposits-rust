@@ -27,12 +27,26 @@ const VAULT_SCAN_DEPTH: u32 = 30;
 /// Blocks one pass reads at most; a long gap is caught up over several passes.
 const VAULT_SCAN_CHUNK: u32 = 50;
 
-/// The vault outpoint of the newest `QuorumBegin` in `history`, with its
-/// sequence.
+/// The vault outpoint of the `QuorumBegin` in effect at the end of `history` (a ledger's chain, with or
+/// without its disputants' forks), with its sequence: the newest, but never a rotation still
+/// pending under `confirmed-vault-v10`, whose vault need not exist (DEP-05 §When a rotation takes
+/// effect).
 pub(crate) fn current_vault(history: &[SignedLedgerUpdate]) -> Option<(OutPoint, u64)> {
+    let newest = newest_vault(history, u64::MAX)?;
+    let effective = deposits_core::custody::Custody::of(history)
+        .and_then(|c| c.effective_at(history, u64::MAX).0)
+        .filter(|e| *e < newest.1);
+    match effective {
+        Some(e) => newest_vault(history, e).filter(|(_, seq)| *seq == e),
+        None => Some(newest),
+    }
+}
+
+/// The vault outpoint of the newest `QuorumBegin` at or below `at`, with its sequence.
+fn newest_vault(history: &[SignedLedgerUpdate], at: u64) -> Option<(OutPoint, u64)> {
     history
         .iter()
-        .filter(|u| op_is(&u.message, QUORUM_BEGIN))
+        .filter(|u| u.sequence_number <= at && op_is(&u.message, QUORUM_BEGIN))
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::QuorumBegin {
                 new_outpoint_txid,
@@ -50,7 +64,9 @@ pub(crate) fn current_vault(history: &[SignedLedgerUpdate]) -> Option<(OutPoint,
         .max_by_key(|(_, seq)| *seq)
 }
 
-/// The vaults of the newest two `QuorumBegin`s in `history`, newest first. A QuorumBegin is
+/// The vaults of the newest two `QuorumBegin`s in `history` (a ledger's chain), newest first, and of any
+/// more down to the one in effect: under `confirmed-vault-v10` several rotations can be pending
+/// above it, and it is its vault that holds the reserves. A QuorumBegin is
 /// recorded before its rotation confirms (DEP-03), so the previous vault stays watched until
 /// it is spent by that rotation (authorised) or by anything else (theft under the old quorum).
 pub(crate) fn recent_vaults(history: &[SignedLedgerUpdate]) -> Vec<(OutPoint, u64)> {
@@ -75,7 +91,9 @@ pub(crate) fn recent_vaults(history: &[SignedLedgerUpdate]) -> Vec<(OutPoint, u6
         })
         .collect();
     qbs.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
-    qbs.truncate(2);
+    let effective = deposits_core::fraud::effective_quorum_begin_seq(history, u64::MAX);
+    let pending = effective.map_or(0, |e| qbs.iter().filter(|(seq, _)| *seq > e).count());
+    qbs.truncate((pending + 1).max(2));
     qbs.into_iter()
         .flat_map(|(seq, outs)| outs.into_iter().map(move |o| (o, seq)))
         .collect()

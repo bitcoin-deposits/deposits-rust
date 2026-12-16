@@ -803,6 +803,8 @@ mod sign_once_tests;
 #[cfg(test)]
 mod sibling_tests;
 #[cfg(test)]
+mod rotation_confirm_tests;
+#[cfg(test)]
 mod offer_evidence_tests;
 #[cfg(test)]
 mod verified_inbound_tests;

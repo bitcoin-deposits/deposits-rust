@@ -37,17 +37,12 @@ pub fn check_relayable(tx: &Transaction) -> Result<(), String> {
 }
 
 pub fn rotating_quorum_begin_seq(history: &[SignedLedgerUpdate]) -> Option<u64> {
-    let mut ordered: Vec<&SignedLedgerUpdate> = history.iter().collect();
-    ordered.sort_by_key(|u| u.sequence_number);
-    let mut seq = None;
-    for u in ordered {
-        match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::QuorumBegin { .. }) => seq = Some(u.sequence_number),
-            Ok(LedgerOperation::DisputeAcquire { .. }) => seq = None,
-            _ => {}
-        }
-    }
-    seq
+    let effective = deposits_protocol::fraud::effective_quorum_begin_seq(history, u64::MAX)?;
+    let acquired_since = history.iter().any(|u| {
+        u.sequence_number > effective
+            && crate::vault_spend::op_is(&u.message, crate::vault_spend::DISPUTE_ACQUIRE)
+    });
+    (!acquired_since).then_some(effective)
 }
 
 /// DEP-03 §Rotation ordering, step 2: `rungs` (unsigned, rung order) are, byte for byte, the

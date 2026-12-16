@@ -424,8 +424,7 @@ impl Node {
                 })
                 .collect();
         let vault = match self
-            .wallet
-            .vault_utxo_rungs(&rung_outpoints, &reserves_script)
+            .vault_to_rotate(&state, &rung_outpoints, &reserves_script)
         {
             Ok(Some(v)) => v,
             Ok(None) => {

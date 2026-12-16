@@ -3337,14 +3337,31 @@ pub fn governing_quorum_begin_seq(
 /// voids what is pending; before it, the latest QuorumBegin. Agrees with the fold's
 /// `quorum_begin_sequence` (checked against rotation_effect.json); mirrors cl-deposits'
 /// `fr:effective-quorum-begin-seq`.
+///
+/// `history` is one chain. Over a list that also holds disputants' forks, which reuse its
+/// sequences, ask `Custody::effective_at` (deposits-core), which leaves them out.
 pub fn effective_quorum_begin_seq(
     history: &[crate::types::SignedLedgerUpdate],
     at: u64,
 ) -> Option<u64> {
+    effective_quorum(history, at).0
+}
+
+/// [`effective_quorum_begin_seq`], and the ruleset in force at `at`: a pending rotation's
+/// `protocol_version` takes effect with it. "" when none is named.
+pub fn effective_quorum<'a>(
+    history: impl IntoIterator<Item = &'a crate::types::SignedLedgerUpdate>,
+    at: u64,
+) -> (Option<u64>, String) {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
-    let mut us: Vec<&crate::types::SignedLedgerUpdate> =
-        history.iter().filter(|u| u.sequence_number <= at).collect();
+    // only these five kinds matter: skip decoding, and sorting, the rest (LedgerOpen 1,
+    // QuorumBegin 12, QuorumUpgrade 45, RotationConfirm 48, DisputeAcquire 55)
+    let mut us: Vec<&crate::types::SignedLedgerUpdate> = history
+        .into_iter()
+        .filter(|u| u.sequence_number <= at)
+        .filter(|u| matches!(u.message.get(..3), Some([0, 1, 1 | 12 | 45 | 48 | 55])))
+        .collect();
     us.sort_by_key(|u| u.sequence_number);
     us.dedup_by_key(|u| u.sequence_number);
     let mut ruleset = String::new();
@@ -3352,11 +3369,6 @@ pub fn effective_quorum_begin_seq(
     let mut effective = None;
     let mut pending: Vec<([u8; 32], u64, String)> = Vec::new();
     for u in us {
-        // only these five kinds matter: skip decoding the rest (LedgerOpen 1, QuorumBegin 12,
-        // QuorumUpgrade 45, RotationConfirm 48, DisputeAcquire 55)
-        if !matches!(u.message.get(..3), Some([0, 1, 1 | 12 | 45 | 48 | 55])) {
-            continue;
-        }
         match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::LedgerOpen {
                 protocol_version, ..
@@ -3397,7 +3409,7 @@ pub fn effective_quorum_begin_seq(
             _ => {}
         }
     }
-    effective
+    (effective, ruleset)
 }
 
 /// Contagion (DEP-19 §5–6): everyone who signed a non-conforming update is

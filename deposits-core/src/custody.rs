@@ -59,7 +59,8 @@ impl Span {
 pub struct Acquisition<'a> {
     pub acquire: &'a SignedLedgerUpdate,
     /// The vault it disputed: output `vout` of every rung of the `QuorumBegin` in force at its fork
-    /// point (DEP-03 §Fee ladder), rung 0 first.
+    /// point (DEP-03 §Fee ladder), rung 0 first, then of any rotation pending there
+    /// ([`spendable_vaults`]).
     pub vault: Vec<OutPoint>,
     pub claim_txid: [u8; 32],
 }
@@ -192,7 +193,7 @@ impl Custody {
 
     fn vault_at(&self, updates: &[SignedLedgerUpdate], seq: u64) -> Option<Vec<OutPoint>> {
         let qb = self.quorum_begin_at(updates, seq)?;
-        vault_outpoints(&decode(qb)?)
+        spendable_vaults(updates.iter().filter(|u| self.on_chain(u)), qb, seq)
     }
 
     /// The `QuorumBegin` governing at `seq`: the chain's latest at or below it, never one from
@@ -206,7 +207,7 @@ impl Custody {
     ) -> Option<&'a SignedLedgerUpdate> {
         let span = self.span_at(seq);
         // DEP-05 (confirmed-vault-v10): a rotation still pending at `seq` governs nothing.
-        let effective = deposits_protocol::fraud::effective_quorum_begin_seq(updates, seq);
+        let effective = self.effective_at(updates, seq).0;
         updates
             .iter()
             .filter(|u| {
@@ -219,6 +220,16 @@ impl Custody {
             })
             // the last of equals, as a scan that keeps the latest reads it
             .max_by_key(|u| u.sequence_number)
+    }
+
+    /// DEP-05 §When a rotation takes effect, over the ledger's chain alone: the sequence of the
+    /// `QuorumBegin` in effect after `seq`, and the ruleset. A disputant's fork reuses the chain's
+    /// sequences, and would hide what stands there.
+    pub fn effective_at(&self, updates: &[SignedLedgerUpdate], seq: u64) -> (Option<u64>, String) {
+        deposits_protocol::fraud::effective_quorum(
+            updates.iter().filter(|u| self.on_chain(u)),
+            seq,
+        )
     }
 
     fn span_at(&self, seq: u64) -> &Span {
@@ -321,6 +332,38 @@ pub fn vault_outpoints(op: &LedgerOperation) -> Option<Vec<OutPoint>> {
             .map(|t| OutPoint::new(Txid::from_byte_array(t), *new_outpoint_vout))
             .collect(),
     )
+}
+
+/// The vaults a confiscation of `chain` forked at `at` may spend, `effective` (the `QuorumBegin` in
+/// effect there) first: its rungs, then those of every rotation pending above it. A pending
+/// rotation's rung that confirmed spent the effective vault, and the dispute's vault is then that
+/// rung's output 0 (DEP-05 §When a rotation takes effect, "Disputes"); only one of them ever exists
+/// on chain. Mirrors cl's `spendable-vaults`.
+pub fn spendable_vaults<'a>(
+    chain: impl IntoIterator<Item = &'a SignedLedgerUpdate>,
+    effective: &SignedLedgerUpdate,
+    at: u64,
+) -> Option<Vec<OutPoint>> {
+    let mut pending: Vec<&SignedLedgerUpdate> = chain
+        .into_iter()
+        .filter(|u| {
+            u.sequence_number > effective.sequence_number
+                && u.sequence_number <= at
+                && op_is(&u.message, QUORUM_BEGIN)
+        })
+        .collect();
+    pending.sort_by_key(|u| u.sequence_number);
+    let mut out = vault_outpoints(&decode(effective)?)?;
+    for v in pending
+        .into_iter()
+        .filter_map(|u| vault_outpoints(&decode(u)?))
+        .flatten()
+    {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    Some(out)
 }
 
 /// The winner's fork up to its acquire `a`, oldest first, and its fork point: back by

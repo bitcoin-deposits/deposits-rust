@@ -5,6 +5,7 @@
 //! pending rotation only after its ladder's window, never once a rung of it confirmed.
 
 use super::Node;
+use crate::Error;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::types::{rotation_confirm_verdict, CosignVerdict, LedgerState};
 
@@ -71,6 +72,113 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// The vault of the `QuorumBegin` in effect on `ledger_id`, which we operate, rebuilt from the
+    /// ledger: what the next rotation spends under `confirmed-vault-v10`. `None` under an earlier
+    /// ruleset or with no vault to rotate.
+    pub(crate) fn vault_in_effect(
+        &self,
+        ledger_id: &str,
+    ) -> Result<Option<crate::wallet::TaprootReservesInfo>, Error> {
+        use bitcoin::hashes::Hash;
+        use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
+        use deposits_core::TlvDecode;
+        let protocol = |e: String| Error::Protocol(format!("the vault in effect: {e}"));
+        let (history, state) = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let Some(l) = ledgers.get(ledger_id) else {
+                return Ok(None);
+            };
+            let l = l.read().unwrap();
+            if l.state.quorum_state != deposits_core::QuorumState::Active
+                || !deposits_core::types::ruleset_confirmed_rotation(&l.state.active_ruleset_name)
+            {
+                return Ok(None);
+            }
+            (l.history.clone(), l.state.clone())
+        };
+        let Some(seq) = state.quorum_begin_sequence else {
+            return Ok(None);
+        };
+        let history = if history.iter().any(|u| u.sequence_number == seq) {
+            history
+        } else {
+            self.handler.complete_history(ledger_id, history)
+        };
+        let op = history
+            .iter()
+            .find(|u| u.sequence_number == seq)
+            .and_then(|u| LedgerOperation::tlv_decode(&u.message).ok());
+        let Some(LedgerOperation::QuorumBegin {
+            new_outpoint_txid,
+            new_outpoint_vout,
+            amount,
+            collateral_amount,
+            quorum_members,
+            quorum_expiry,
+            ledger_hash,
+            protocol_version,
+            ..
+        }) = op
+        else {
+            return Err(protocol(format!("no QuorumBegin at seq {seq}")));
+        };
+        let members: Vec<_> = quorum_members.iter().map(|m| m.pubkey).collect();
+        let others = members
+            .iter()
+            .filter(|k| **k != self.node_id)
+            .copied()
+            .collect();
+        let voters = VoterSet::new(self.node_id, others);
+        let ruleset_name = protocol_version.unwrap_or_default();
+        let ruleset = deposits_core::ruleset::resolve_or_current(Some(&ruleset_name));
+        let config = (ruleset.tier_config_factory)(voters.all_voters().len(), quorum_expiry);
+        let network = self.wallet.network();
+        let taproot_output = TapscriptReservesBuilder::new(voters, config, network, ledger_hash)
+            .build()
+            .map_err(|e| protocol(format!("{e:?}")))?;
+        if taproot_output.address.to_string() != state.reserves_key {
+            return Err(protocol(format!(
+                "its QuorumBegin (seq {seq}) does not rebuild {}",
+                state.reserves_key
+            )));
+        }
+        Ok(Some(crate::wallet::TaprootReservesInfo {
+            outpoint: bitcoin::OutPoint::new(
+                bitcoin::Txid::from_byte_array(new_outpoint_txid),
+                new_outpoint_vout,
+            ),
+            amount: (amount + collateral_amount) / 1000,
+            operator: self.node_id,
+            quorum_members: members,
+            quorum_expiry,
+            ledger_hash,
+            taproot_output,
+            ruleset_name,
+            confirmed: true,
+        }))
+    }
+
+    /// The vault the next rotation of `state` spends: the unspent one of `rungs`, paying `script`,
+    /// with its value. While another rotation is pending, the confirmed one: a rung of the rotation
+    /// superseded may wait in the mempool, where the vault then reads as spent.
+    pub(crate) fn vault_to_rotate(
+        &self,
+        state: &LedgerState,
+        rungs: &[bitcoin::OutPoint],
+        script: &bitcoin::ScriptBuf,
+    ) -> Result<Option<(bitcoin::OutPoint, u64)>, Error> {
+        let unspent = self.wallet.vault_utxo_rungs(rungs, script)?;
+        if unspent.is_some() || state.pending_rotations.is_empty() {
+            return Ok(unspent);
+        }
+        Ok(rungs.iter().find_map(|o| {
+            self.wallet.tx_block_height(o.txid).ok().flatten()?;
+            let tx = self.wallet.chain_backend().get_tx(&o.txid).ok().flatten()?;
+            let out = tx.output.get(o.vout as usize)?;
+            (out.script_pubkey == *script).then(|| (*o, out.value.to_sat()))
+        }))
     }
 
     /// The RotationConfirm `state` is owed: a rung of a pending rotation our chain holds at our

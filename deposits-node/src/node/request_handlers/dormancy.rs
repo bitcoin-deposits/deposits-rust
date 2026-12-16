@@ -14,6 +14,15 @@ fn err(msg: impl std::fmt::Display) -> Reply {
     (false, None, Some(msg.to_string()))
 }
 
+/// The `QuorumBegin` in effect after `at` on the chain `hist` (DEP-05 §When a rotation takes effect).
+fn quorum_begin_in_effect(
+    hist: &[deposits_core::SignedLedgerUpdate],
+    at: u64,
+) -> Option<&deposits_core::SignedLedgerUpdate> {
+    let seq = deposits_core::fraud::effective_quorum_begin_seq(hist, at)?;
+    hist.iter().find(|u| u.sequence_number == seq)
+}
+
 impl Node {
     /// A receiver ledger's history, ascending: our replica if we hold one, else the relays'.
     pub(crate) async fn receiver_history(
@@ -50,12 +59,8 @@ impl Node {
         }) {
             return Err("the accept is not in the receiver's history".into());
         }
-        let latest = hist.iter().rfind(|u| {
-            matches!(
-                LedgerOperation::tlv_decode(&u.message),
-                Ok(LedgerOperation::QuorumBegin { .. })
-            )
-        });
+        // the one in effect: a pending rotation's quorum is not yet the receiver's (DEP-05)
+        let latest = quorum_begin_in_effect(&hist, u64::MAX);
         if latest.map(|u| u.chain_hash()) != Some(qb.chain_hash()) {
             return Err("the carried QuorumBegin is not the receiver's current one".into());
         }
@@ -246,7 +251,7 @@ impl Node {
                     .get("accept")
                     .and_then(|v| v.as_str())
                     .and_then(|h| hex::decode(h).ok());
-                // L4: the receiver's governing QuorumBegin (the latest before the accept).
+                // L4: the receiver's governing QuorumBegin (the one in effect before the accept).
                 let receiver_quorum_begin =
                     match &dormancy_accept {
                         None => None,
@@ -256,13 +261,8 @@ impl Node {
                                 return err("accept does not decode");
                             };
                             let hist = self.receiver_history(&hex::encode(au.ledger_id)).await;
-                            match hist.iter().rfind(|u| {
-                                u.sequence_number < au.sequence_number
-                                    && matches!(
-                                        LedgerOperation::tlv_decode(&u.message),
-                                        Ok(LedgerOperation::QuorumBegin { .. })
-                                    )
-                            }) {
+                            let before = au.sequence_number.saturating_sub(1);
+                            match quorum_begin_in_effect(&hist, before) {
                                 Some(q) => Some(q.tlv_encode()),
                                 None => return err(
                                     "the receiver's ledger has no QuorumBegin before the accept",

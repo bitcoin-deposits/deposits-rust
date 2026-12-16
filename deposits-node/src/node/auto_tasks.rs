@@ -975,6 +975,11 @@ impl Node {
                     if l.state.quorum_state != deposits_core::types::QuorumState::Active {
                         return None;
                     }
+                    // A rotation of it is pending: the expiry read here is still the old
+                    // quorum's, and no other rotation is due before the ladder had its window.
+                    if self.check_supersession(&l.state).is_err() {
+                        return None;
+                    }
                     Some(LedgerRefreshSnapshot {
                         ledger_id: id.clone(),
                         quorum_expiry: expiry,

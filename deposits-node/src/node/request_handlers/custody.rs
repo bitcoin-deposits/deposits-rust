@@ -967,8 +967,7 @@ impl Node {
             })
             .collect();
         let (vault_outpoint, vault_sats) = match self
-            .wallet
-            .vault_utxo_rungs(&rung_outpoints, &reserves_script)
+            .vault_to_rotate(&state, &rung_outpoints, &reserves_script)
         {
             Ok(Some(u)) => u,
             Ok(None) => return refuse("vault outpoint is spent or unknown".into()),

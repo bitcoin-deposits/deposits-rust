@@ -536,6 +536,51 @@ fn ancestry<'s, 'a>(
     })
 }
 
+/// The vaults a dispute forked after `latest`, the newest `QuorumBegin` there, may confiscate:
+/// `latest`'s, or, while it is a rotation still pending, that of the one in effect and of every
+/// rotation pending above it (`deposits_core::custody::spendable_vaults`). `below` is the chain under
+/// `latest`.
+fn vaults_under<'a>(
+    latest: &'a deposits_core::SignedLedgerUpdate,
+    below: impl Iterator<Item = &'a deposits_core::SignedLedgerUpdate>,
+) -> Option<Vault> {
+    let at = latest.sequence_number;
+    let mut chain = vec![latest];
+    chain.extend(below);
+    let effective = deposits_core::fraud::effective_quorum(chain.iter().copied(), at).0?;
+    let effective = chain
+        .iter()
+        .copied()
+        .find(|u| u.sequence_number == effective)?;
+    deposits_core::custody::spendable_vaults(chain, effective, at)
+}
+
+/// Whether any of `history` names a ruleset under which a rotation waits for its `RotationConfirm`:
+/// with none, the latest `QuorumBegin` is the one in effect and no chain needs walking.
+fn names_confirmed_rotation<'a>(
+    history: impl IntoIterator<Item = &'a deposits_core::SignedLedgerUpdate>,
+) -> bool {
+    use deposits_core::messages::LedgerOperation as Op;
+    use deposits_core::TlvDecode;
+    history.into_iter().any(|u| {
+        // LedgerOpen 1, QuorumBegin 12, QuorumUpgrade 45
+        matches!(u.message.get(..3), Some([0, 1, 1 | 12 | 45]))
+            && match Op::tlv_decode(&u.message) {
+                Ok(Op::LedgerOpen {
+                    protocol_version, ..
+                })
+                | Ok(Op::QuorumBegin {
+                    protocol_version, ..
+                }) => protocol_version
+                    .is_some_and(|v| deposits_core::types::ruleset_confirmed_rotation(&v)),
+                Ok(Op::QuorumUpgrade {
+                    new_protocol_version,
+                }) => deposits_core::types::ruleset_confirmed_rotation(&new_protocol_version),
+                _ => false,
+            }
+    })
+}
+
 /// Every `DisputeAcquire` among the newest `tail` updates of `history` (any order), each
 /// with its vault: searched back from the acquire, else `fallback`.
 pub(crate) fn acquires_in(
@@ -553,6 +598,7 @@ pub(crate) fn acquires_in(
     let mixed = sorted
         .windows(2)
         .any(|w| w[0].sequence_number == w[1].sequence_number);
+    let mut confirmed_rotation = None;
     let mut out = Vec::new();
     for i in start..sorted.len() {
         let u = sorted[i];
@@ -561,14 +607,26 @@ pub(crate) fn acquires_in(
         let Some((claim_txid, new_custodian)) = acquire_of(u) else {
             continue;
         };
-        let before: Box<dyn Iterator<Item = &deposits_core::SignedLedgerUpdate>> = if mixed {
+        let mut before: Box<dyn Iterator<Item = &deposits_core::SignedLedgerUpdate>> = if mixed {
             Box::new(ancestry(&sorted, u))
         } else {
             Box::new(sorted[..i].iter().rev().copied())
         };
         let vault = before
-            .filter(|q| q.operator_id != u.operator_id && op_is(&q.message, QUORUM_BEGIN))
-            .find_map(|q| qb_vault(&LedgerOperation::tlv_decode(&q.message).ok()?))
+            .find(|q| {
+                q.operator_id != u.operator_id
+                    && op_is(&q.message, QUORUM_BEGIN)
+                    && LedgerOperation::tlv_decode(&q.message).is_ok()
+            })
+            .and_then(|q| {
+                if *confirmed_rotation
+                    .get_or_insert_with(|| names_confirmed_rotation(sorted.iter().copied()))
+                {
+                    vaults_under(q, before)
+                } else {
+                    qb_vault(&LedgerOperation::tlv_decode(&q.message).ok()?)
+                }
+            })
             .or_else(|| fallback.clone());
         out.push(AcquireRef {
             vault,
@@ -583,7 +641,8 @@ pub(crate) fn acquires_in(
     out
 }
 
-/// The vault of the latest `QuorumBegin` in `history` at or below `seq`, never one from before the
+/// The vault of the latest `QuorumBegin` in `history` at or below `seq` ([`vaults_under`] while it is
+/// a rotation still pending), never one from before the
 /// latest `DisputeAcquire` at or below it: the confiscation spent that vault, and until the
 /// custodian's first `QuorumBegin` there is none (DEP-06 §Phase 4 "The acquirer's rotation").
 pub(crate) fn vault_at(history: &[deposits_core::SignedLedgerUpdate], seq: u64) -> Option<Vault> {
@@ -595,21 +654,24 @@ pub(crate) fn vault_at(history: &[deposits_core::SignedLedgerUpdate], seq: u64) 
         .filter(|u| u.sequence_number <= seq && op_is(&u.message, DISPUTE_ACQUIRE))
         .map(|u| u.sequence_number)
         .max();
-    history
+    let (latest, vault) = history
         .iter()
         .filter(|u| {
             u.sequence_number <= seq
                 && acquired.is_none_or(|a| u.sequence_number > a)
                 && op_is(&u.message, QUORUM_BEGIN)
         })
-        .filter_map(|u| {
-            Some((
-                u.sequence_number,
-                qb_vault(&LedgerOperation::tlv_decode(&u.message).ok()?)?,
-            ))
-        })
-        .max_by_key(|(s, _)| *s)
-        .map(|(_, v)| v)
+        .filter_map(|u| Some((u, qb_vault(&LedgerOperation::tlv_decode(&u.message).ok()?)?)))
+        .max_by_key(|(u, _)| u.sequence_number)?;
+    if !names_confirmed_rotation(history) {
+        return Some(vault);
+    }
+    vaults_under(
+        latest,
+        history
+            .iter()
+            .filter(|u| u.sequence_number < latest.sequence_number),
+    )
 }
 
 /// (the vault's rung 0, the claim as its acquire names it).

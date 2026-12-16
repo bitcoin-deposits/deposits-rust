@@ -431,13 +431,23 @@ impl Node {
 
         let (is_active, pre_quorum, committed_reserves_key) = {
             let l = ledger_arc.read().unwrap();
+            // DEP-05 §When a rotation takes effect: a pending rotation is superseded only after its
+            // ladder's window, and never once a rung of it confirmed.
+            self.check_supersession(&l.state)
+                .map_err(Error::Protocol)?;
             (
                 l.state.quorum_state == QuorumState::Active,
                 l.state.quorum_state == QuorumState::PreQuorum,
                 l.state.reserves_key.clone(),
             )
         };
-        let recorded = ledger_wallet.taproot_reserves();
+        // Under `confirmed-vault-v10` the ledger's vault is the one in effect, while our record is
+        // of the latest rotation recorded, still pending or superseded: never "broadcast but not
+        // committed" below.
+        let recorded = match self.vault_in_effect(ledger_id)? {
+            Some(vault) => Some(vault),
+            None => ledger_wallet.taproot_reserves(),
+        };
 
         // A rotation broadcast but never committed: the refresh branch below
         // persists the new vault right after broadcast, so on an Active ledger
@@ -1146,8 +1156,18 @@ impl Node {
         // confirmed; the wallet records rung 0.
         let (vault_outpoint, vault_sats) = {
             let rungs: Vec<bitcoin::OutPoint> = {
+                // the one in effect, as the fold has it: the latest may be a rotation still pending
+                let effective = {
+                    let ledgers = self.handler.ledgers.lock().unwrap();
+                    ledgers
+                        .get(ledger_id)
+                        .and_then(|l| l.read().unwrap().state.quorum_begin_sequence)
+                };
                 let latest_qb_rungs = |h: &[deposits_core::SignedLedgerUpdate]| {
                     h.iter().rev().find_map(|u| {
+                        if effective.is_some_and(|e| u.sequence_number > e) {
+                            return None;
+                        }
                         match deposits_core::LedgerOperation::tlv_decode(&u.message) {
                             Ok(op @ deposits_core::LedgerOperation::QuorumBegin { .. }) => {
                                 Some(deposits_core::vault_spend::quorum_begin_rungs(&op))
@@ -1189,7 +1209,8 @@ impl Node {
             if rungs.is_empty() {
                 (existing.outpoint, existing.amount)
             } else {
-                match self.wallet.vault_utxo_rungs(&rungs, &prev_script_pubkey)? {
+                let state = self.ledger_state(ledger_id)?;
+                match self.vault_to_rotate(&state, &rungs, &prev_script_pubkey)? {
                     Some((o, sats)) => {
                         if o != existing.outpoint {
                             tracing::warn!(
@@ -2143,6 +2164,28 @@ impl Node {
                 })
                 .collect()
         };
+        // Under `confirmed-vault-v10` a later rotation can supersede one still pending: of the two we
+        // push the later alone (DEP-03 §Rotation ordering), or they would outbid each other.
+        let superseded: std::collections::HashSet<bitcoin::Txid> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            wanted
+                .iter()
+                .filter_map(|(id, qb, _)| Some((ledgers.get(id)?, qb.sequence_number)))
+                .flat_map(|(arc, latest)| {
+                    let l = arc.read().unwrap();
+                    let pending = l.state.pending_rotations.iter();
+                    pending
+                        .filter(|p| p.seq < latest)
+                        .filter_map(|p| p.rungs.first())
+                        .map(|t| bitcoin::Txid::from_byte_array(*t))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        if !superseded.is_empty() {
+            let mut inflight = self.handler.inflight_rotations.lock().unwrap();
+            inflight.retain(|rung0, _| !superseded.contains(rung0));
+        }
         for (ledger_id, qb, rungs) in wanted {
             let Some(first) = rungs.first() else { continue };
             let rung0 = bitcoin::Txid::from_byte_array(*first);

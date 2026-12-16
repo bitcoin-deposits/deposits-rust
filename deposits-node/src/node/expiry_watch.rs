@@ -201,6 +201,11 @@ pub(crate) fn judge_reestablishment(
     if !on_spend {
         return (reestablished, Vec::new(), None);
     }
+    // Recorded and not yet in effect, a rotation answers the ground once its rung confirms (DEP-05
+    // "Expiry disputes and re-establishment"), with or without its RotationConfirm: the caller asks
+    // the chain of the rungs.
+    let rungs_after = quorum_begin_rungs_after(base_history, lvs);
+    let reestablished = reestablished || !rungs_after.is_empty();
     let below = (!history_covers_after(base_history, lvs)).then(|| {
         (
             lvs,
@@ -208,7 +213,7 @@ pub(crate) fn judge_reestablishment(
             base_history.last().map_or(0, |u| u.sequence_number),
         )
     });
-    (reestablished, quorum_begin_rungs_after(base_history, lvs), below)
+    (reestablished, rungs_after, below)
 }
 
 /// One stand-down pass's rungs of the QuorumBegins after fork point `lvs`, for a base whose
