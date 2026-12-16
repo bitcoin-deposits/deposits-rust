@@ -70,14 +70,18 @@ pub fn lookup(name: &str) -> Option<&'static Ruleset> {
 }
 
 /// The ruleset new ledgers and rotations commit to when every member supports it.
-pub const CURRENT: &str = "strict-lottery-v8";
+pub const CURRENT: &str = "yield-evidence-v9";
+
+/// What [`CURRENT`] named before 2026-12-16: the default for records written while it did that
+/// carry no ruleset name (a ledger wallet's vault entries, a sweep file). Not a policy.
+pub const CURRENT_BEFORE_V9: &str = "strict-lottery-v8";
 
 /// Resolve a name to a ruleset, falling back to [`CURRENT`] for a missing or
 /// unknown name. Acceptance paths reject unknown names before calling this
 /// (a `QuorumBegin` without `protocol_version` is refused at apply), so the
 /// fallback only covers display and pre-`QuorumBegin` state.
 pub fn resolve_or_current(name: Option<&str>) -> &'static Ruleset {
-    name.and_then(lookup).unwrap_or(&STRICT_LOTTERY_V8)
+    name.and_then(lookup).unwrap_or(&YIELD_EVIDENCE_V9)
 }
 
 /// All ruleset names this binary knows how to enforce. Order is the

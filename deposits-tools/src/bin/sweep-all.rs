@@ -937,7 +937,8 @@ fn summarize_from_snapshot(
     let ruleset_name = v
         .get("ruleset_name")
         .and_then(|x| x.as_str())
-        .unwrap_or(deposits_core::ruleset::CURRENT)
+        // a file written with no ruleset name predates CURRENT = yield-evidence-v9
+        .unwrap_or(deposits_core::ruleset::CURRENT_BEFORE_V9)
         .to_string();
     let quorum_expiry = v.get("quorum_expiry").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let outpoint = match (
