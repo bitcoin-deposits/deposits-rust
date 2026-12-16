@@ -32,24 +32,73 @@ impl Node {
         // ledger_obligation_msats) — adding it would double-count and previously
         // wedged make_invoice once in-flight locks accumulated.
         let all_deposits: u64 = ledger_obligation_msats(&ledger.state);
-        let new_total_all = all_deposits.saturating_add(additional_msats);
-
-        // Check reserves limit: reserves cover everything (including collateral deposits)
-        let reserves_limit_msats = ledger.state.reserves_amount;
-        if reserves_limit_msats > 0 && new_total_all > reserves_limit_msats {
-            return Some(format!(
-                "Would exceed reserves: {} + {} = {} msats > {} msats (reserves {} msats)",
-                all_deposits,
-                additional_msats,
-                new_total_all,
-                reserves_limit_msats,
-                ledger.state.reserves_amount
-            ));
-        }
-
-        None
+        // DEP-10 §Obligation Limits: an offer or an invoice is a promise to credit. Once it
+        // is paid the credit is owed, and the state machine refuses a credit past reserves, so
+        // the room is checked now against every promise still open: never after the payer paid.
+        let promised = self.promised_msats(ledger_id, &ledger.state);
+        refuse_promise(
+            ledger.state.reserves_amount,
+            all_deposits,
+            promised,
+            additional_msats,
+        )
     }
 
+    /// What `ledger_id`'s open promises could still add to its obligations: unpaid invoices
+    /// we still watch, offers awaiting funding or confirmation, and an outstanding
+    /// `DormancyAccept`'s total (DEP-20 §8.3).
+    fn promised_msats(&self, ledger_id: &str, state: &deposits_core::LedgerState) -> u64 {
+        let invoices: u64 = self
+            .pending_invoices
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|i| i.ledger_id == ledger_id)
+            .map(|i| i.amount_msat)
+            .sum();
+        let offers: u64 = self
+            .deposit_offers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(o, _)| o.ledger_id == ledger_id)
+            .map(|(o, status)| match status {
+                deposits_core::types::DepositOfferStatus::Pending => o.max_amount_sats * 1000,
+                deposits_core::types::DepositOfferStatus::FundingReceived {
+                    amount_sats, ..
+                } => (*amount_sats).min(o.max_amount_sats) * 1000,
+                _ => 0,
+            })
+            .sum();
+        let height = self.wallet.get_block_height().unwrap_or(0);
+        let accepted = state
+            .dormancy_accept
+            .as_ref()
+            .filter(|a| a.outstanding(height))
+            .map_or(0, |a| a.total);
+        invoices.saturating_add(offers).saturating_add(accepted)
+    }
+}
+
+/// Why a promise of `additional` msats may not be made on a ledger with `reserves`, `owed` to
+/// its deposits and `promised` in promises still open; `None` when it fits. No ledger is exempt:
+/// one that declared no reserves can promise nothing. Vector: `reserve_rules.json` (`promises`).
+pub(crate) fn refuse_promise(
+    reserves: u64,
+    owed: u64,
+    promised: u64,
+    additional: u64,
+) -> Option<String> {
+    let total = owed.saturating_add(promised).saturating_add(additional);
+    (total > reserves).then(|| {
+        format!(
+            "Would exceed reserves: {} owed + {} promised + {} = {} msats > {} msats",
+            owed, promised, additional, total, reserves
+        )
+    })
+}
+
+impl Node {
     /// Check if crediting `additional_msats` to `deposit_id` on `ledger_id` would
     /// exceed the per-deposit balance limit (MAX_DEPOSIT_BALANCE_MSATS).
     /// Returns an error string if the limit would be exceeded, None if ok.

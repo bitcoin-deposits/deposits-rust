@@ -1993,6 +1993,7 @@ impl LedgerState {
                         details: format!("Payment {} already credited", &hash_hex[..16]),
                     });
                 }
+                next.check_reservation(*amount, apply_ctx().height)?;
                 let deposit = next
                     .deposits
                     .get_mut(deposit_id)
@@ -2132,19 +2133,7 @@ impl LedgerState {
             LedgerOperation::OnchainCredit {
                 deposit_id, amount, ..
             } => {
-                // An outstanding DormancyAccept reserves its total (DEP-20 §8.3).
-                let h = apply_ctx().height;
-                let room = next
-                    .reserves_amount
-                    .saturating_sub(next.total_deposit_balance());
-                if let Some(a) = next.dormancy_accept.as_ref().filter(|a| a.outstanding(h)) {
-                    if amount.saturating_add(a.total) > room {
-                        return Err(crate::DepositsError::ProtocolViolation {
-                            violation_type: "over_obligation".to_string(),
-                            details: "the credit would eat a migration's reservation".to_string(),
-                        });
-                    }
-                }
+                next.check_reservation(*amount, apply_ctx().height)?;
                 let deposit = next
                     .deposits
                     .get_mut(deposit_id)
@@ -3053,8 +3042,22 @@ impl LedgerState {
             }
         }
 
-        // DEP-05: obligations never exceed reserves. Collateral is not a cap on
-        // credits; it is a floor on the vault's split, checked at QuorumBegin.
+        // DEP-05: obligations never exceed reserves, after any operation that raises the one
+        // (a credit, whichever way the value came in) or sets the other (a QuorumBegin).
+        // Collateral is not a cap on credits; it is a floor on the vault's split, checked at
+        // QuorumBegin.
+        if matches!(
+            operation,
+            LedgerOperation::MigrationCredit { .. } | LedgerOperation::QuorumBegin { .. }
+        ) {
+            let obligations = self.total_deposit_balance();
+            if self.reserves_amount < obligations {
+                violations.push(ConformanceViolation::InsufficientReserves {
+                    reserves: self.reserves_amount,
+                    obligations,
+                });
+            }
+        }
         match operation {
             LedgerOperation::InvoiceCredit { .. }
             | LedgerOperation::OnchainCredit { .. }
@@ -3683,6 +3686,28 @@ impl LedgerState {
     /// Get total locked balance across all deposits.
     pub fn total_locked_balance(&self) -> u64 {
         self.deposits.values().map(|d| d.locked_balance).sum()
+    }
+
+    /// DEP-20 §8.3: "an accepted total counts against the receiver's capacity". A credit of
+    /// `amount` at `height`, whichever way the value came in, must leave an outstanding
+    /// `DormancyAccept` its total.
+    fn check_reservation(&self, amount: u64, height: u32) -> crate::DepositsResult<()> {
+        let room = self
+            .reserves_amount
+            .saturating_sub(self.total_deposit_balance());
+        if let Some(a) = self
+            .dormancy_accept
+            .as_ref()
+            .filter(|a| a.outstanding(height))
+        {
+            if amount.saturating_add(a.total) > room {
+                return Err(crate::DepositsError::ProtocolViolation {
+                    violation_type: "over_obligation".to_string(),
+                    details: "the credit would eat a migration's reservation".to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Check if reserves are sufficient.
