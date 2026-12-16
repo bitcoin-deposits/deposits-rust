@@ -61,6 +61,11 @@ impl FakeChain {
     }
     /// A confirmed coin from nowhere.
     pub fn fund(&self, script: ScriptBuf, sats: u64) -> OutPoint {
+        let at = self.tip();
+        self.fund_at(at, script, sats)
+    }
+    /// The same, confirmed in the block at `at`.
+    pub fn fund_at(&self, at: u32, script: ScriptBuf, sats: u64) -> OutPoint {
         let mut s = self.state.lock().unwrap();
         let n = s.txs.len() as u32;
         let tx = Transaction {
@@ -76,7 +81,6 @@ impl FakeChain {
             }],
         };
         let id = tx.compute_txid();
-        let at = s.tip;
         s.txs.insert(id, (tx, Some(at)));
         OutPoint::new(id, 0)
     }
