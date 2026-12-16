@@ -30,9 +30,14 @@ const VAULT_SCAN_CHUNK: u32 = 50;
 /// The vault outpoint of the newest `QuorumBegin` in `history`, with its
 /// sequence.
 pub(crate) fn current_vault(history: &[SignedLedgerUpdate]) -> Option<(OutPoint, u64)> {
+    // Of the ledger's own chain only (every custodian's part of it): callers hand this relay
+    // sets too, where anyone's QuorumBegin at a high sequence named "the vault", and a re-arm
+    // round waited for ever on an outpoint that was never the ledger's.
+    let custody = deposits_core::custody::Custody::of(history);
     history
         .iter()
         .filter(|u| op_is(&u.message, QUORUM_BEGIN))
+        .filter(|u| custody.as_ref().is_none_or(|c| c.on_chain(u)))
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::QuorumBegin {
                 new_outpoint_txid,

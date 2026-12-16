@@ -351,3 +351,150 @@ fn recorded_parity() {
         );
     }
 }
+
+/// Whether the judge of a confiscation reads any recorded dispute differently since its chain is
+/// found back from the dispute's `DisputeEnter` (`confiscation_rebuild::dispute_view`) and its
+/// fork point from the seated members' entries (`Custody::fork_point`). For every recorded
+/// ledger with a dispute, over every update this node holds of it (its log and its forks'), in
+/// the dispute's scope: the view and the fork point as they were (forward from the `LedgerOpen`
+/// until the chain forks; the lowest entry of anyone) against what they are now. Where both are
+/// equal the rebuild has the same inputs, so the verdict on any spend is the same.
+/// `RECORDED=dir:dir cargo test --release -p deposits-node --lib recorded_dispute_views -- --ignored --nocapture`
+#[test]
+#[ignore = "reads the ledger directories named by RECORDED"]
+fn recorded_dispute_views() {
+    use crate::node::confiscation_rebuild::dispute_view;
+    use deposits_core::custody::Custody;
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvDecode;
+    use std::collections::{BTreeMap, HashSet};
+    let is_enter = |u: &SignedLedgerUpdate| {
+        matches!(
+            LedgerOperation::tlv_decode(&u.message),
+            Ok(LedgerOperation::DisputeEnter { .. })
+        )
+    };
+    // as it was before
+    let forward = |id: &[u8; 32], updates: &[SignedLedgerUpdate]| {
+        let open = updates
+            .iter()
+            .find(|u| deposits_core::fraud::update_opens_ledger(u, id))?;
+        let custody = Custody::of(updates)?;
+        let mut out = vec![open.clone()];
+        loop {
+            let tip = out.last().unwrap();
+            let mut next: Vec<&SignedLedgerUpdate> = updates
+                .iter()
+                .filter(|u| {
+                    u.sequence_number == tip.sequence_number + 1
+                        && custody.on_chain(u)
+                        && u.previous_hash == tip.chain_hash()
+                })
+                .collect();
+            next.sort_by_key(|u| u.chain_hash());
+            next.dedup_by_key(|u| u.chain_hash());
+            if next.len() != 1 {
+                break;
+            }
+            out.push(next[0].clone());
+        }
+        let mut disputants: Vec<_> = updates
+            .iter()
+            .filter(|u| custody.disputant(u) && is_enter(u))
+            .map(|u| u.operator_id)
+            .collect();
+        disputants.sort_by_key(|k| k.serialize());
+        disputants.dedup();
+        for d in disputants {
+            let mut mine: Vec<SignedLedgerUpdate> = updates
+                .iter()
+                .filter(|u| u.operator_id == d && custody.disputant(u))
+                .cloned()
+                .collect();
+            mine.sort_by_key(|u| u.sequence_number);
+            mine.dedup_by_key(|u| u.chain_hash());
+            out.extend(mine);
+        }
+        let fork = Custody::of(&out)
+            .and_then(|c| out.iter().filter_map(|u| c.dispute_enter(u)).min());
+        Some((out, fork))
+    };
+    for dir in std::env::var("RECORDED").unwrap().split(':') {
+        let mut by_ledger: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
+        for p in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()) {
+            if p.extension().is_some_and(|e| e == "jsonl") {
+                let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+                by_ledger
+                    .entry(stem.chars().take(64).collect())
+                    .or_default()
+                    .push(p);
+            }
+        }
+        let (mut ledgers, mut disputed, mut same, mut forked) = (0, 0, 0, 0);
+        let mut differ = Vec::new();
+        for (id, paths) in by_ledger {
+            if paths.len() < 2 {
+                ledgers += 1;
+                continue; // no fork recorded: no dispute this node took part in or followed
+            }
+            let Ok(id32) = <[u8; 32]>::try_from(hex::decode(&id).unwrap_or_default()) else {
+                continue;
+            };
+            let mut seen = HashSet::new();
+            let mut updates = Vec::new();
+            for p in &paths {
+                let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+                if let Some(l) = DepositsHandler::load_ledger_log(&stem, p, false) {
+                    for u in l.history {
+                        if seen.insert((u.operator_id.serialize(), u.chain_hash())) {
+                            updates.push(u);
+                        }
+                    }
+                }
+            }
+            ledgers += 1;
+            if !updates.iter().any(is_enter) {
+                continue;
+            }
+            disputed += 1;
+            let scoped = deposits_core::rotation_order::dispute_scope(&updates);
+            for set in [&scoped, &updates] {
+                let was = forward(&id32, set);
+                let now = dispute_view(&id32, set).map(|v| {
+                    let f = crate::node::armers::dispute_last_valid_sequence(&v);
+                    (v, f)
+                });
+                if let Some(c) = Custody::of(set) {
+                    let mut at: BTreeMap<u64, HashSet<[u8; 32]>> = BTreeMap::new();
+                    for u in set.iter().filter(|u| c.on_chain(u)) {
+                        at.entry(u.sequence_number).or_default().insert(u.chain_hash());
+                    }
+                    if at.values().any(|h| h.len() > 1) {
+                        forked += 1;
+                    }
+                }
+                if was == now {
+                    same += 1;
+                } else {
+                    differ.push(format!(
+                        "{} ({}): was {:?} updates, fork point {:?}; now {:?}, {:?}",
+                        &id[..16],
+                        if std::ptr::eq(set, &scoped) { "scope" } else { "every enter" },
+                        was.as_ref().map(|w| w.0.len()),
+                        was.as_ref().and_then(|w| w.1),
+                        now.as_ref().map(|n| n.0.len()),
+                        now.as_ref().and_then(|n| n.1),
+                    ));
+                }
+            }
+        }
+        println!(
+            "{dir}: {ledgers} ledgers, {disputed} with a dispute; of {} readings (the scope's and every entry's) {same} are the same as before, {} differ; {forked} readings hold two updates of the chain at one sequence",
+            2 * disputed,
+            differ.len()
+        );
+        for d in differ {
+            println!("  DIFFERS {d}");
+        }
+    }
+}

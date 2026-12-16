@@ -30,7 +30,9 @@ pub fn dispute_view(
         .iter()
         .find(|u| deposits_core::fraud::update_opens_ledger(u, ledger_id))?;
     let custody = Custody::of(updates)?;
-    let mut base = vec![open.clone()];
+    let mut base =
+        base_to_fork_point(&custody, open, updates).unwrap_or_else(|| vec![open.clone()]);
+    // On from there while the chain does not fork (with no entry to go by, from the LedgerOpen).
     loop {
         let tip = base.last().unwrap();
         let mut next: Vec<&SignedLedgerUpdate> = updates
@@ -73,6 +75,61 @@ pub fn dispute_view(
         out.extend(mine);
     }
     Some(out)
+}
+
+/// The operator's chain up to the dispute's last fork point, found from the dispute and not from
+/// the `LedgerOpen`: the update the `DisputeEnter` with the highest `last_valid_sequence` chains
+/// to (its `previous_hash`), and back from it by hash links to `open`. What the operator signs
+/// beside that chain, at any sequence and at any time, is not on it: walking forward from the
+/// `LedgerOpen` stopped at the first sequence with two updates, so the accused could void an
+/// honest confiscation after the fact by signing a second update below the fork point
+/// (review 2026-12-16; vector confiscation_sibling.txt). `None`, and the forward walk decides as
+/// before, when no entry names an update of the chain, when the entries with the highest fork
+/// point name different ones, or when a link back is missing.
+fn base_to_fork_point(
+    custody: &Custody,
+    open: &SignedLedgerUpdate,
+    updates: &[SignedLedgerUpdate],
+) -> Option<Vec<SignedLedgerUpdate>> {
+    let entries: Vec<(u64, [u8; 32])> = updates
+        .iter()
+        .filter(|u| custody.disputant(u))
+        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::DisputeEnter {
+                last_valid_sequence,
+                ..
+            }) => Some((last_valid_sequence, u.previous_hash)),
+            _ => None,
+        })
+        .collect();
+    let on_chain_at = |seq: u64, hash: &[u8; 32]| {
+        updates
+            .iter()
+            .find(|u| u.sequence_number == seq && custody.on_chain(u) && u.chain_hash() == *hash)
+    };
+    // Only an entry that chains to an update of the chain at its own fork point picks a base.
+    let naming: Vec<&(u64, [u8; 32])> = entries
+        .iter()
+        .filter(|(lvs, prev)| on_chain_at(*lvs, prev).is_some())
+        .collect();
+    let top = naming.iter().map(|e| e.0).max()?;
+    let mut named: Vec<[u8; 32]> = naming.iter().filter(|e| e.0 == top).map(|e| e.1).collect();
+    named.sort();
+    named.dedup();
+    if named.len() != 1 {
+        return None;
+    }
+    let mut back = vec![on_chain_at(top, &named[0])?.clone()];
+    while back.last().unwrap().sequence_number > 0 {
+        let tip = back.last().unwrap();
+        let prev = on_chain_at(tip.sequence_number - 1, &tip.previous_hash)?.clone();
+        back.push(prev);
+    }
+    if back.last().unwrap().chain_hash() != open.chain_hash() {
+        return None;
+    }
+    back.reverse();
+    Some(back)
 }
 
 /// DEP-06: a confiscation is respectful iff every `DisputeEnter` of the dispute is for a lapsed
@@ -919,6 +976,14 @@ mod tests {
         }
     }
 
+    /// What the accused signs beside its chain, whenever and wherever, changes no verdict.
+    #[test]
+    fn confiscation_sibling_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_sibling.txt");
+        assert_eq!(text.lines().filter(|l| l.starts_with("sibling ")).count(), 9);
+        authorised_confiscation_cases(text, 6);
+    }
+
     /// DEP-06 "Authorised confiscation", against the vector cl-deposits generates
     /// (inspect/vectors/authorised_confiscation.txt): from the relay's updates alone, as a node
     /// that never saw the dispute, the real confiscation (and a lottery over a set the cut
@@ -1092,6 +1157,8 @@ mod tests {
         let mut updates = Vec::new();
         let mut pledges = HashMap::new();
         let mut cases = Vec::new();
+        // updates the accused signed beside its chain: every case again with each one added
+        let mut siblings: Vec<(&str, SignedLedgerUpdate)> = Vec::new();
         for line in text
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
@@ -1113,6 +1180,10 @@ mod tests {
                     );
                 }
                 "case" => cases.push((w[1], w[2] == "1", w[3])),
+                "sibling" => siblings.push((
+                    w[1],
+                    SignedLedgerUpdate::tlv_decode(&hex::decode(w[2]).unwrap()).unwrap(),
+                )),
                 k => {
                     kv.insert(k, w[1]);
                 }
@@ -1160,10 +1231,50 @@ mod tests {
                 &grounds,
             );
             assert_eq!(v.is_ok(), excused, "{name}: {v:?}");
+            for (which, sibling) in &siblings {
+                assert!(sibling.verify_authentic().is_ok() && sibling.operator_id == origin);
+                for first in [true, false] {
+                    let mut with = updates.clone();
+                    with.insert(if first { 0 } else { with.len() }, sibling.clone());
+                    let p = rebuild_matching(
+                        &chain,
+                        &lid,
+                        &with,
+                        bitcoin::Network::Signet,
+                        &tx,
+                        Some(h),
+                        &grounds,
+                    );
+                    assert_eq!(p.is_ok(), excused, "{name}, with the sibling {which}: {p:?}");
+                }
+            }
             // A stranger's own update at sequence 0 under the ledger's id, wherever the relay
             // puts it, changes no verdict. It used to say whose ledger this is: an honest
             // confiscation no longer rebuilt, and its signers stood to be convicted of an
             // unauthorised spend (review 2026-12-16; cl-deposits inspect/reader-poison-test.lisp).
+            // Nor does a stranger's own DisputeEnter, below, at or above the dispute's fork point.
+            let fork = dispute_last_valid_sequence(&updates).unwrap();
+            for lvs in [fork.saturating_sub(1), fork, fork + 1, 1] {
+                let Some(enter) = strangers_enter(&updates, lvs) else {
+                    continue;
+                };
+                let mut poisoned = updates.clone();
+                poisoned.push(enter);
+                let p = rebuild_matching(
+                    &chain,
+                    &lid,
+                    &poisoned,
+                    bitcoin::Network::Signet,
+                    &tx,
+                    Some(h),
+                    &grounds,
+                );
+                assert_eq!(
+                    p.is_ok(),
+                    excused,
+                    "{name}, a stranger's DisputeEnter naming {lvs} (fork point {fork}): {p:?}"
+                );
+            }
             let stranger = strangers_seq0(&updates[0]);
             for first in [true, false] {
                 let mut poisoned = updates.clone();
@@ -1185,6 +1296,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A stranger's own `QuorumBegin` at a high sequence, naming its own outpoint and feerate,
+    /// names neither the ledger's vault nor the feerate of its re-arm transactions.
+    #[test]
+    fn a_strangers_quorum_begin_names_no_vault_and_no_feerate() {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        use deposits_core::TlvEncode;
+        let updates: Vec<SignedLedgerUpdate> =
+            include_str!("../../tests/vectors/authorised_confiscation.txt")
+                .lines()
+                .filter_map(|l| l.strip_prefix("update "))
+                .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap())
+                .collect();
+        let vault = crate::node::vault_watch::current_vault(&updates).unwrap();
+        let feerate = crate::node::rearm::rearm_feerate(&updates);
+        let (mut z, mut op) = updates
+            .iter()
+            .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                Ok(op @ LedgerOperation::QuorumBegin { .. }) => Some((u.clone(), op)),
+                _ => None,
+            })
+            .unwrap();
+        if let LedgerOperation::QuorumBegin {
+            new_outpoint_txid,
+            reference_feerate,
+            ..
+        } = &mut op
+        {
+            *new_outpoint_txid = [0x77; 32];
+            *reference_feerate = Some(999);
+        }
+        let s = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&s, &SecretKey::from_slice(&[0x57; 32]).unwrap());
+        z.message = op.tlv_encode();
+        z.sequence_number = 1_000_000;
+        z.operator_id = kp.public_key();
+        z.cosignatures.clear();
+        z.content_hash = z.compute_hash();
+        z.operator_signature = *s
+            .sign_schnorr_no_aux_rand(&Message::from_digest(z.operator_digest()), &kp)
+            .as_ref();
+        assert!(z.verify_authentic().is_ok());
+        let mut with = updates.clone();
+        with.push(z);
+        assert_eq!(crate::node::vault_watch::current_vault(&with), Some(vault));
+        assert_eq!(crate::node::rearm::rearm_feerate(&with), feerate);
+        assert_ne!(feerate, 999);
+    }
+
+    /// A stranger's own `DisputeEnter` naming `lvs`, chained to the chain's update there.
+    fn strangers_enter(updates: &[SignedLedgerUpdate], lvs: u64) -> Option<SignedLedgerUpdate> {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        use deposits_core::TlvEncode;
+        let s = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&s, &SecretKey::from_slice(&[0x56; 32]).unwrap());
+        let custody = Custody::of(updates)?;
+        let at = updates
+            .iter()
+            .find(|u| u.sequence_number == lvs && custody.on_chain(u))?;
+        let (mut z, mut op) = updates.iter().find_map(|u| {
+            match LedgerOperation::tlv_decode(&u.message) {
+                Ok(op @ LedgerOperation::DisputeEnter { .. }) => Some((u.clone(), op)),
+                _ => None,
+            }
+        })?;
+        if let LedgerOperation::DisputeEnter {
+            last_valid_sequence,
+            ..
+        } = &mut op
+        {
+            *last_valid_sequence = lvs;
+        }
+        z.message = op.tlv_encode();
+        z.sequence_number = lvs + 1;
+        z.previous_hash = at.chain_hash();
+        z.operator_id = kp.public_key();
+        z.cosignatures.clear();
+        z.content_hash = z.compute_hash();
+        z.operator_signature = *s
+            .sign_schnorr_no_aux_rand(&Message::from_digest(z.operator_digest()), &kp)
+            .as_ref();
+        assert!(z.verify_authentic().is_ok());
+        Some(z)
     }
 
     fn strangers_seq0(like: &SignedLedgerUpdate) -> SignedLedgerUpdate {
