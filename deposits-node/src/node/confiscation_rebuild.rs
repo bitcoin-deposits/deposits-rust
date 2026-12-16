@@ -30,18 +30,23 @@ pub fn dispute_view(
         .iter()
         .find(|u| deposits_core::fraud::update_opens_ledger(u, ledger_id))?;
     let custody = Custody::of(updates)?;
-    let mut base =
-        base_to_fork_point(&custody, open, updates).unwrap_or_else(|| vec![open.clone()]);
+    // The chain's updates by sequence (a scan of every update per link was quadratic).
+    let mut at: std::collections::HashMap<u64, Vec<&SignedLedgerUpdate>> = Default::default();
+    for u in updates.iter().filter(|u| custody.on_chain(u)) {
+        at.entry(u.sequence_number).or_default().push(u);
+    }
+    let mut base = base_to_fork_point(&custody, open, updates, &at)
+        .unwrap_or_else(|| vec![open.clone()]);
     // On from there while the chain does not fork (with no entry to go by, from the LedgerOpen).
     loop {
         let tip = base.last().unwrap();
-        let mut next: Vec<&SignedLedgerUpdate> = updates
-            .iter()
-            .filter(|u| {
-                u.sequence_number == tip.sequence_number + 1
-                    && custody.on_chain(u)
-                    && u.previous_hash == tip.chain_hash()
-            })
+        let link = tip.chain_hash();
+        let mut next: Vec<&SignedLedgerUpdate> = at
+            .get(&(tip.sequence_number + 1))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|u| u.previous_hash == link)
             .collect();
         next.sort_by_key(|u| u.chain_hash());
         next.dedup_by_key(|u| u.chain_hash());
@@ -90,6 +95,7 @@ fn base_to_fork_point(
     custody: &Custody,
     open: &SignedLedgerUpdate,
     updates: &[SignedLedgerUpdate],
+    at: &std::collections::HashMap<u64, Vec<&SignedLedgerUpdate>>,
 ) -> Option<Vec<SignedLedgerUpdate>> {
     let entries: Vec<(u64, [u8; 32])> = updates
         .iter()
@@ -103,9 +109,11 @@ fn base_to_fork_point(
         })
         .collect();
     let on_chain_at = |seq: u64, hash: &[u8; 32]| {
-        updates
-            .iter()
-            .find(|u| u.sequence_number == seq && custody.on_chain(u) && u.chain_hash() == *hash)
+        at.get(&seq)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|u| u.chain_hash() == *hash)
     };
     // Only an entry that chains to an update of the chain at its own fork point picks a base.
     let naming: Vec<&(u64, [u8; 32])> = entries
@@ -976,6 +984,15 @@ mod tests {
         }
     }
 
+    /// Two seated entries naming different sequences: the fork point and every verdict, as
+    /// cl-deposits reads them.
+    #[test]
+    fn confiscation_entries_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_entries.txt");
+        assert_eq!(text.lines().filter(|l| l.starts_with("entry ")).count(), 2);
+        authorised_confiscation_cases(text, 6);
+    }
+
     /// What the accused signs beside its chain, whenever and wherever, changes no verdict.
     #[test]
     fn confiscation_sibling_vector() {
@@ -1159,6 +1176,8 @@ mod tests {
         let mut cases = Vec::new();
         // updates the accused signed beside its chain: every case again with each one added
         let mut siblings: Vec<(&str, SignedLedgerUpdate)> = Vec::new();
+        // a seated member's further DisputeEnter, and the fork point with it added
+        let mut entries: Vec<(&str, u64, SignedLedgerUpdate)> = Vec::new();
         for line in text
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
@@ -1180,6 +1199,11 @@ mod tests {
                     );
                 }
                 "case" => cases.push((w[1], w[2] == "1", w[3])),
+                "entry" => entries.push((
+                    w[1],
+                    w[2].parse::<u64>().unwrap(),
+                    SignedLedgerUpdate::tlv_decode(&hex::decode(w[3]).unwrap()).unwrap(),
+                )),
                 "sibling" => siblings.push((
                     w[1],
                     SignedLedgerUpdate::tlv_decode(&hex::decode(w[2]).unwrap()).unwrap(),
@@ -1231,6 +1255,32 @@ mod tests {
                 &grounds,
             );
             assert_eq!(v.is_ok(), excused, "{name}: {v:?}");
+            for (which, fork_with, entry) in &entries {
+                let base_fork = dispute_last_valid_sequence(&updates).unwrap();
+                let mut with = updates.clone();
+                with.push(entry.clone());
+                let scoped = deposits_core::rotation_order::dispute_scope_final(&with, Some(h));
+                let view = dispute_view(&lid, &scoped).unwrap();
+                assert_eq!(
+                    dispute_last_valid_sequence(&view),
+                    Some(*fork_with),
+                    "the fork point with the entry {which}"
+                );
+                let p = rebuild_matching(
+                    &chain,
+                    &lid,
+                    &with,
+                    bitcoin::Network::Signet,
+                    &tx,
+                    Some(h),
+                    &grounds,
+                );
+                assert_eq!(
+                    p.is_ok(),
+                    excused && *fork_with == base_fork,
+                    "{name}, with the entry {which}: {p:?}"
+                );
+            }
             for (which, sibling) in &siblings {
                 assert!(sibling.verify_authentic().is_ok() && sibling.operator_id == origin);
                 for first in [true, false] {
@@ -1341,6 +1391,16 @@ mod tests {
         assert!(z.verify_authentic().is_ok());
         let mut with = updates.clone();
         with.push(z);
+        // and a ledger not held is read as its chain, not as the set under its tag
+        let chain = crate::node::request_handlers::dormancy::relay_chain(with.clone());
+        assert!(!chain.is_empty() && chain.iter().all(|u| u.operator_id != kp.public_key()));
+        assert!(chain.windows(2).all(|w| w[0].sequence_number <= w[1].sequence_number));
+        let headless: Vec<SignedLedgerUpdate> = with
+            .iter()
+            .filter(|u| u.sequence_number != 0)
+            .cloned()
+            .collect();
+        assert!(crate::node::request_handlers::dormancy::relay_chain(headless).is_empty());
         assert_eq!(crate::node::vault_watch::current_vault(&with), Some(vault));
         assert_eq!(crate::node::rearm::rearm_feerate(&with), feerate);
         assert_ne!(feerate, 999);

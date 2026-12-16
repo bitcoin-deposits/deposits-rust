@@ -740,8 +740,10 @@ impl crate::Node {
             let receiver = match local {
                 Some(h) => h,
                 None => {
-                    self.fetch_ledger_updates_paginated_filtered(&rid, &[])
-                        .await
+                    super::request_handlers::dormancy::relay_chain(
+                        self.fetch_ledger_updates_paginated_filtered(&rid, &[])
+                            .await,
+                    )
                 }
             };
             match uncredited_migration_proof(&source, &receiver, confirmed_hash, confirmed) {
