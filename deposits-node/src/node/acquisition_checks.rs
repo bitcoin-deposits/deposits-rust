@@ -6,8 +6,8 @@
 //! These run when a member is asked to sign, never when a recorded chain is replayed.
 
 use super::acquisition_rules::{
-    before_quorum_op, claim_descent, declared_vault_script, fee_allowance, least_vault_sats,
-    value_refusal, Descent, VaultSpec,
+    claim_descent, declared_vault_script, fee_allowance, least_vault_sats, value_refusal, Descent,
+    VaultSpec,
 };
 use super::*;
 use bitcoin::hashes::Hash;
@@ -29,36 +29,6 @@ pub(crate) fn open_acquire(history: &[SignedLedgerUpdate]) -> Option<(Txid, u64)
         }
     }
     found
-}
-
-/// No value moved since the acquire at `acquired`: with no quorum to cosign it, the custodian's
-/// signature alone would have moved it, and cosigning its `QuorumBegin` would accept it.
-pub(crate) fn check_chain_since(
-    history: &[SignedLedgerUpdate],
-    acquired: u64,
-    tip: u64,
-) -> Result<(), String> {
-    let mut next = acquired + 1;
-    for u in history.iter().filter(|u| u.sequence_number > acquired) {
-        if u.sequence_number != next {
-            break;
-        }
-        next += 1;
-        match LedgerOperation::tlv_decode(&u.message) {
-            Ok(op) if before_quorum_op(&op) => {}
-            _ => {
-                return Err(format!(
-                    "seq {} was recorded before the custodian's QuorumBegin, with no quorum to \
-                     cosign it",
-                    u.sequence_number
-                ))
-            }
-        }
-    }
-    if next <= tip {
-        return Err(format!("not yet: our replica lacks seq {next}"));
-    }
-    Ok(())
 }
 
 impl Node {
@@ -117,7 +87,7 @@ impl Node {
         let script = declared_vault_script(op, &state.operator_key, self.wallet.network())?;
         let acquire = open_acquire(history);
         if let Some((_, seq)) = acquire {
-            check_chain_since(history, seq, state.sequence)?;
+            self.check_chain_since(state, history, seq)?;
         }
         let txid = Txid::from_byte_array(*new_outpoint_txid);
         let funding = self
@@ -156,7 +126,7 @@ impl Node {
                 )
             }
         };
-        let owed = state.total_deposit_balance();
+        let owed = self.recorded_owed(state, history)?;
         match value_refusal(claim_sats, hops, out.value.to_sat(), *amount, owed) {
             None => Ok(()),
             Some("vault_below_claim") => Err(format!(
@@ -164,7 +134,8 @@ impl Node {
                 out.value.to_sat()
             )),
             Some(_) => Err(format!(
-                "reserves {amount} are below the {owed} msat the ledger owes"
+                "reserves {amount} are below the {owed} msat the ledger owes, its confiscation's \
+                 residue included"
             )),
         }
     }
@@ -228,7 +199,7 @@ impl Node {
         let history = self.handler.complete_history(&request.ledger_id, history);
         let (claim, seq) = open_acquire(&history)
             .ok_or("its custody did not change, or its custodian has begun a quorum")?;
-        check_chain_since(&history, seq, state.sequence)?;
+        self.check_chain_since(&state, &history, seq)?;
         self.check_acquire_binds(&history)?;
         let vault = |k: &str| -> Result<VaultSpec, String> {
             serde_json::from_value(p.get(k).cloned().unwrap_or_default())
@@ -313,7 +284,7 @@ impl Node {
         }
         let sats = prevouts[0].value.to_sat();
         let least = (sats - fee_allowance(sats).min(sats)).max(least_vault_sats(
-            state.total_deposit_balance(),
+            self.recorded_owed(&state, &history)?,
             collateral_floor_bps(&state.next_quorum_members),
         ));
         if out0.value.to_sat() < least {

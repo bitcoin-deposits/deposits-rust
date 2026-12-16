@@ -713,6 +713,71 @@ impl Node {
             );
         }
 
+        // One payment per hash, on all our ledgers: the backend pays a hash once, so a second
+        // lock for it would be a second debit for the one payment.
+        let Some(_paying) = self.begin_paying(payment_id) else {
+            return (
+                false,
+                None,
+                Some(
+                    "this invoice is already being paid; its lock stays until it settles or fails"
+                        .to_string(),
+                ),
+            );
+        };
+        // Nor a hash the backend already holds as in flight or paid (by anyone: another ledger,
+        // an earlier lock since fulfilled, the operator's own use of the node). It would refuse
+        // to send, and its record of the other payment would then settle this lock. And with
+        // the backend unreachable nothing is locked: the lock could only wait.
+        let own_invoice = self
+            .pending_invoices
+            .lock()
+            .unwrap()
+            .contains_key(&payment_id);
+        let mut retry_of_failed = false;
+        if own_invoice {
+            if let Some(why) = self.self_pay_refusal(ledger_id, payment_id) {
+                return (false, None, Some(why));
+            }
+            self.mark_ln_self(&hex::encode(payment_id));
+        } else {
+            use crate::lightning_backend::PaymentStatus;
+            let listed = crate::lightning_backend::from_env().list_payments();
+            match listed.as_ref().map(|ps| {
+                crate::node::ln_settle::decisive(ps, payment_hash_hex).map(|p| p.status.clone())
+            }) {
+                Err(e) => {
+                    return (
+                        false,
+                        None,
+                        Some(format!("Lightning node unavailable: {e}")),
+                    );
+                }
+                Ok(Some(PaymentStatus::Pending)) => {
+                    return (
+                        false,
+                        None,
+                        Some(
+                            "the operator's Lightning node is already paying this invoice"
+                                .to_string(),
+                        ),
+                    );
+                }
+                Ok(Some(PaymentStatus::Succeeded)) => {
+                    return (
+                        false,
+                        None,
+                        Some(
+                            "the operator's Lightning node has already paid this invoice"
+                                .to_string(),
+                        ),
+                    );
+                }
+                Ok(Some(PaymentStatus::Failed)) => retry_of_failed = true,
+                Ok(None) => {}
+            }
+        }
+
         // The wallet must cover the operator's minimum fee (its advertised
         // invoice margin); a request that doesn't is rejected up front. The LN
         // routing cap is then `fee_msats`, so the operator never pays more
@@ -841,125 +906,47 @@ impl Node {
             hex::encode(&payment_id[..8])
         );
 
-        // Check for self-pay: if this invoice was created by us (exists in pending_invoices),
-        // settle internally without touching LDK. This handles the case where a depositor
-        // pays an invoice created for another depositor on the same operator.
-        let self_pay = self
-            .pending_invoices
-            .lock()
-            .unwrap()
-            .contains_key(&payment_id);
+        // A payment to an invoice we issued ourselves never goes over Lightning: both deposits
+        // are on this operator's books, and one update settles both sides (`settle_self_pay`).
+        let self_pay = own_invoice;
 
         if self_pay {
             tracing::info!(
                 "Self-pay detected for payment {}... — settling internally",
                 hex::encode(&payment_id[..8])
             );
-
-            // Look up the pending invoice to find the destination deposit
-            let pending = self.pending_invoices.lock().unwrap().remove(&payment_id);
-            self.save_pending_invoices();
-            if let Some(pending) = pending {
-                // We never route this payment through Lightning — both
-                // sides are on this operator's books — but LDK *does*
-                // know the preimage because it generated the invoice
-                // when `make_invoice` called `bolt11-receive`. Pull it
-                // via `get-payment-details <payment_hash>` (NOT
-                // list-payments, which only enumerates OUTBOUND
-                // payments and never finds receive-side invoices) so
-                // the on-ledger InvoiceFulfill is real proof-of-payment
-                // hashing to the BOLT11's payment_hash.
-                let payment_hex = hex::encode(payment_id);
-                let preimage = {
-                    let cli = crate::lightning_backend::from_env();
-                    match cli.get_payment_preimage(&payment_hex) {
-                        Ok(Some(p)) => p,
-                        Ok(None) => {
-                            tracing::warn!(
-                                "Self-pay {}: LDK has no payment record for this hash; \
-                                 committing zero-preimage InvoiceFulfill",
-                                &payment_hex[..16]
-                            );
-                            [0u8; 32]
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Self-pay {}: get-payment-details failed: {}; \
-                                 committing zero-preimage InvoiceFulfill",
-                                &payment_hex[..16],
-                                e
-                            );
-                            [0u8; 32]
-                        }
-                    }
-                };
-
-                // Fulfill the lock (debit sender)
-                let fulfill_sequence = {
-                    let ledger = ledger_arc.read().unwrap();
-                    ledger.next_sequence()
-                };
-
-                let fulfill_operation = LedgerOperation::InvoiceFulfill {
-                    deposit_id,
-                    amount: amount_msat,
-                    payment_id,
-                    sequence_number: fulfill_sequence,
-                    witness: witness.clone(),
-                    preimage,
-                    commitment: None,
-                };
-
-                if let Err(e) = self.commit_operation(ledger_id, fulfill_operation).await {
-                    return (
-                        false,
-                        None,
-                        Some(format!("Failed to fulfill self-pay: {}", e)),
-                    );
+            return match self.settle_self_pay(ledger_id, payment_id).await {
+                Ok(Some(preimage)) => {
+                    let result = serde_json::json!({
+                        "payment_id": hex::encode(payment_id),
+                        "deposit_id": hex::encode(deposit_id),
+                        "amount_msat": amount_msat,
+                        "preimage": hex::encode(preimage),
+                        "status": "succeeded",
+                        "self_pay": true,
+                    });
+                    (true, Some(result.to_string()), None)
                 }
-
-                // Credit the destination deposit
-                let credit_sequence = {
-                    let ledger = ledger_arc.read().unwrap();
-                    ledger.next_sequence()
-                };
-
-                let credit_operation = LedgerOperation::InvoiceCredit {
-                    payment_hash: payment_id,
-                    deposit_id: pending.deposit_id,
-                    amount: amount_msat,
-                    invoice_id: pending.invoice.clone(),
-                    sequence_number: credit_sequence,
-                    // Settlement-atomic wallet auth (DEP-07 §"Tiered receive")
-                    // is pre-cosigned by the wallet during the receive
-                    // negotiation, not synthesized here. Until that wallet
-                    // flow lands (task #177), every operator-side credit is
-                    // deterrence-only — fraud-proof recourse covers it.
-                    wallet_authorization: None,
-                    commitment: None,
-                };
-
-                if let Err(e) = self.commit_operation(ledger_id, credit_operation).await {
-                    tracing::error!("Failed to credit destination deposit: {}", e);
-                }
-
-                tracing::info!(
-                    "Self-pay settled: {} msat from {} to {}",
-                    amount_msat,
-                    hex::encode(&deposit_id[..4]),
-                    hex::encode(&pending.deposit_id[..4])
-                );
-
-                let result = serde_json::json!({
-                    "payment_id": payment_hex,
-                    "deposit_id": hex::encode(deposit_id),
-                    "amount_msat": amount_msat,
-                    "preimage": hex::encode(preimage),
-                    "status": "succeeded",
-                    "self_pay": true,
-                });
-                return (true, Some(result.to_string()), None);
-            }
+                // Nothing was committed: the lock and the invoice stand, and the sweep
+                // (`auto_complete_outbound_payments`) settles them or, past the lock's timeout,
+                // releases the lock.
+                Ok(None) => (
+                    false,
+                    None,
+                    Some(
+                        "Payment is still reconciling on the operator — do not retry. \
+                         Run `deposits-wallet sync` shortly to pick up the final outcome."
+                            .to_string(),
+                    ),
+                ),
+                Err(e) => (
+                    false,
+                    None,
+                    Some(format!(
+                        "Self-pay not settled ({e}); the lock stays until it settles or times out"
+                    )),
+                ),
+            };
         }
 
         // Pay invoice via LdkBackend, then wait synchronously for LDK to
@@ -974,6 +961,7 @@ impl Node {
         // Cap routing at the depositor's fee budget so the operator never pays
         // more routing than was locked. fee=0 (legacy/None) → uncapped, the
         // backend's own default applies.
+        let mut retry_unanswered = false;
         let pay_result = if fee_msats > 0 {
             cli.pay_invoice_with_fee_cap(invoice_str, fee_msats)
         } else {
@@ -981,30 +969,37 @@ impl Node {
         };
         match pay_result {
             Ok(_) => {
+                self.mark_ln_seen(&hex::encode(payment_id));
                 tracing::info!(
                     "LDK payment dispatched for {}..., waiting for resolution",
                     hex::encode(&payment_id[..8])
                 );
             }
             Err(e) => {
-                let err_str = e.to_string();
-                if err_str.contains("already been initiated")
-                    || err_str.contains("already initiated")
-                {
-                    // Cross-node self-pay (shared LDK node, invoice
-                    // already known to LDK). Fall through to the
-                    // resolution poll below — LDK already has it.
-                    tracing::info!(
-                        "Cross-node self-pay detected for {}..., polling LDK for resolution",
-                        hex::encode(&payment_id[..8])
+                // An error from the pay call is not a failed payment. Our own timeout (the
+                // call blocks while an HTLC is held), a dropped connection, "already in
+                // flight": each can leave the payment out, and a refund then pays the
+                // depositor twice. Only the backend's records decide (the poll below, and the
+                // sweep after it). The one prompt refund: the backend itself answered the
+                // request with an error and holds no record of the hash, so nothing was sent.
+                let payment_hex = hex::encode(payment_id);
+                if retry_of_failed && !crate::lightning_backend::is_refusal(&e) {
+                    // The backend lists an earlier attempt as failed and we cannot tell
+                    // whether it took this one: its FAILED decides nothing for now.
+                    self.mark_ln_retry(&payment_hex);
+                    retry_unanswered = true;
+                }
+                let never_sent = crate::lightning_backend::is_refusal(&e)
+                    && matches!(
+                        cli.list_payments(),
+                        Ok(ps) if crate::node::ln_settle::decisive(&ps, &payment_hex).is_none()
                     );
-                } else {
+                if never_sent {
                     tracing::warn!(
-                        "LDK pay_invoice failed for {}...: {}, failing lock",
-                        hex::encode(&payment_id[..8]),
+                        "pay_invoice {}...: refused by the backend, which has no record of it: {}; releasing the lock",
+                        &payment_hex[..16],
                         e
                     );
-
                     let fail_sequence = {
                         let ledger = ledger_arc.read().unwrap();
                         ledger.next_sequence()
@@ -1020,6 +1015,11 @@ impl Node {
                     }
                     return (false, None, Some(format!("Payment failed: {}", e)));
                 }
+                tracing::warn!(
+                    "pay_invoice {}...: {}; the lock stays until the backend reports the payment's outcome",
+                    &payment_hex[..16],
+                    e
+                );
             }
         }
 
@@ -1049,7 +1049,8 @@ impl Node {
         };
 
         let payment_hex = hex::encode(payment_id);
-        let resolve_deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(60);
+        let resolve_deadline = tokio::time::Instant::now()
+            + tokio::time::Duration::from_secs(if cfg!(test) { 3 } else { 60 });
         let poll_interval = tokio::time::Duration::from_secs(1);
         let resolution = loop {
             if tokio::time::Instant::now() >= resolve_deadline {
@@ -1063,12 +1064,14 @@ impl Node {
                     continue;
                 }
             };
-            if let Some(p) = payments.iter().find(|p| p.id == payment_hex) {
+            if let Some(p) = crate::node::ln_settle::decisive(&payments, &payment_hex) {
                 use crate::lightning_backend::PaymentStatus;
+                self.note_ln_status(&payment_hex, &p.status);
                 match p.status {
                     PaymentStatus::Succeeded => break Some(Ok(p.preimage_hex.clone())),
-                    PaymentStatus::Failed => break Some(Err(())),
-                    PaymentStatus::Pending => continue,
+                    // (A FAILED that may be an earlier attempt's decides nothing yet.)
+                    PaymentStatus::Failed if !retry_unanswered => break Some(Err(())),
+                    _ => continue,
                 }
             }
         };

@@ -30,9 +30,14 @@ const VAULT_SCAN_CHUNK: u32 = 50;
 /// The vault outpoint of the newest `QuorumBegin` in `history`, with its
 /// sequence.
 pub(crate) fn current_vault(history: &[SignedLedgerUpdate]) -> Option<(OutPoint, u64)> {
+    // Of the ledger's own chain only (every custodian's part of it): callers hand this relay
+    // sets too, where anyone's QuorumBegin at a high sequence named "the vault", and a re-arm
+    // round waited for ever on an outpoint that was never the ledger's.
+    let custody = deposits_core::custody::Custody::of(history);
     history
         .iter()
         .filter(|u| op_is(&u.message, QUORUM_BEGIN))
+        .filter(|u| custody.as_ref().is_none_or(|c| c.on_chain(u)))
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::QuorumBegin {
                 new_outpoint_txid,
@@ -781,7 +786,7 @@ impl crate::Node {
     /// lookup succeeded and every proof found was published.
     /// DEP-06 §Confiscation obligations: for each ledger we hold whose custody changed after a
     /// confiscation while a migration to it dangled, once the new operator signs an update its
-    /// service_response_blocks past the acquire without crediting the residue, broadcast
+    /// residue's deadline past without crediting it, broadcast
     /// `UnhonouredObligation` (once). Mirrors cl-deposits' `drive-obligation-watch`.
     pub(crate) async fn drive_obligation_watch(&self) {
         use deposits_core::fraud::{
@@ -857,21 +862,17 @@ impl crate::Node {
                     }
                 }
             }
-            for u in history
-                .iter()
-                .filter(|u| u.sequence_number < acquire.sequence_number)
-            {
-                if let Ok(LedgerOperation::ObligationRecord {
-                    uncredited_proof: Some(json),
-                    ..
-                }) = LedgerOperation::tlv_decode(&u.message)
-                {
-                    let key = format!(
-                        "obligation:{id}:{}",
-                        hex::encode(bitcoin::hashes::sha256::Hash::hash(&json).to_byte_array())
-                    );
-                    owed.push((key, None, String::from_utf8(json).ok()));
-                }
+            let forks = self.held_forks(&id);
+            for json in deposits_core::fraud::recorded_payments(
+                &history,
+                acquire.sequence_number,
+                &forks,
+            ) {
+                let key = format!(
+                    "obligation:{id}:{}",
+                    hex::encode(bitcoin::hashes::sha256::Hash::hash(&json).to_byte_array())
+                );
+                owed.push((key, None, String::from_utf8(json).ok()));
             }
             // A payment's cosigner is looked up in the quorums since the chain's start.
             let history = if owed.iter().any(|(_, _, p)| p.is_some()) {
@@ -890,11 +891,12 @@ impl crate::Node {
                     mig.as_ref().map(|(n, _)| n),
                     mig.as_ref().map(|(_, q)| q),
                     payment.as_deref(),
+                    &forks,
                 );
                 let Some(proof) = proof else {
                     continue;
                 };
-                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &*self.wallet) {
+                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet) {
                     tracing::warn!(
                         "unhonoured-obligation proof on {} does not verify: {}",
                         &id[..8],

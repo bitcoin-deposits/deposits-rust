@@ -1714,12 +1714,22 @@ impl crate::node::Node {
         if raw.is_empty() {
             return Err("failed to fetch ledger updates from relay".into());
         }
+        // Settled, as every other reader of the relay's set (`fetch_settled_updates`): a
+        // DisputeAcquire that binds nothing moves no custody. Unsettled, anyone's own
+        // DisputeEnter, DisputeAcquire and QuorumBegin under the ledger's tag made the signer
+        // the custodian here, the scope dropped every member's entry, and no claim or subset
+        // attestation found an arm.
+        let raw = self.settled_updates(ledger_id, raw.to_vec()).await;
         let chain = self.wallet.chain_backend();
         let t = std::time::Instant::now();
         // DEP-03 "When the set is final": once the confiscation confirmed, arms above its
         // block do not count (a restarted member's late re-arm moved E past it), and neither do
         // DisputeEnters (their grounds convict nobody: regtest 12bc96d2, 2026-11-21).
-        let confiscated_at = super::lottery_recovery::confiscation_height(&*chain, &raw);
+        let confiscated_at = super::lottery_recovery::confiscation_height(
+            &*chain,
+            &raw,
+            self.acquisition_confs().max(1),
+        );
         let updates = deposits_core::rotation_order::dispute_scope_final(&raw, confiscated_at);
         let updates: &[SignedLedgerUpdate] = &updates;
         // DEP-03 §Grounded arms: each disputant's grounds, judged here.

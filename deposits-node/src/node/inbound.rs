@@ -1860,8 +1860,12 @@ impl Node {
             String,
             Vec<deposits_core::types::SignedLedgerUpdate>,
         > = std::collections::HashMap::new();
-        if let deposits_core::fraud::FraudEvidence::UnhonouredObligation { proof_update, .. } =
-            &broadcast.proof.evidence
+        let mut fork_pool: Vec<deposits_core::types::SignedLedgerUpdate> = Vec::new();
+        if let deposits_core::fraud::FraudEvidence::UnhonouredObligation {
+            proof_update,
+            uncredited_proof,
+            ..
+        } = &broadcast.proof.evidence
         {
             use deposits_core::TlvDecode;
             let lid = broadcast.proof.ledger_id.clone();
@@ -1877,11 +1881,16 @@ impl Node {
                         .flat_map(|(_, a)| a.read().unwrap().history.clone())
                         .collect()
                 };
-                if deposits_core::fraud::chain_through(&pool, &tip).is_none() {
+                // A payment is judged by what is on record (DEP-06 §Residue), perhaps on the fork
+                // of a participant we do not hold.
+                if !uncredited_proof.is_empty()
+                    || deposits_core::fraud::chain_through(&pool, &tip).is_none()
+                {
                     pool.extend(self.fetch_all_ledger_updates_paginated(&lid).await);
                 }
                 match deposits_core::fraud::chain_through(&pool, &tip) {
                     Some(chain) => {
+                        fork_pool = pool;
                         overrides.insert(lid, chain);
                     }
                     None => tracing::warn!(
@@ -1924,6 +1933,7 @@ impl Node {
         // Structural + embedding + causal chain + per-type evidence — all in
         // the protocol-layer verifier so unit tests exercise the same path.
         struct DaemonLedgers<'a> {
+            fork_pool: &'a [deposits_core::types::SignedLedgerUpdate],
             handler: &'a Arc<crate::handler::DepositsHandler>,
             overrides: &'a std::collections::HashMap<
                 String,
@@ -1947,6 +1957,9 @@ impl Node {
                 &self,
                 ledger_id: &str,
             ) -> Vec<deposits_core::types::SignedLedgerUpdate> {
+                if !self.fork_pool.is_empty() {
+                    return self.fork_pool.to_vec();
+                }
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 ledgers
                     .iter()
@@ -1983,6 +1996,7 @@ impl Node {
         // an await — keeps this helper usable from spawned (Send) tasks like
         // the confiscation driver.
         let provider = DaemonLedgers {
+            fork_pool: &fork_pool,
             handler: &self.handler,
             overrides: &overrides,
         };
@@ -2325,6 +2339,7 @@ impl Node {
                     super::lottery_recovery::confiscation_height(
                         &*self.wallet.chain_backend(),
                         &updates,
+                        self.acquisition_confs().max(1),
                     )
                     .is_some()
                 };

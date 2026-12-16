@@ -55,7 +55,8 @@ fn cached_list_payments(ttl: std::time::Duration) -> Result<PaymentsSnapshot, cr
 
 /// How stale a `list_payments` snapshot may be before a refresh. Decouples the
 /// LN poll from the (fast) periodic cadence so we don't re-dump every 5s.
-const LN_PAYMENTS_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+const LN_PAYMENTS_TTL: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 20 });
 
 impl Node {
     // Auto-Response Tasks
@@ -644,105 +645,122 @@ impl Node {
 
         tracing::info!("auto_credit: checking {} pending invoice(s)", pending.len());
 
-        // Query the Lightning backend for payment status (cached snapshot, so we
-        // don't re-dump the whole payment history every tick).
-        let payments = match cached_list_payments(LN_PAYMENTS_TTL) {
-            Ok(payments) => {
-                tracing::debug!(
-                    "auto_credit: matching against {} payment(s) (cached snapshot)",
-                    payments.len()
-                );
-                payments
+        // Ask the backend about each invoice, from its own invoice records. (This read the
+        // payments list, which on LND and CLN holds only what the node itself paid: an invoice
+        // paid from outside was never credited there, and paid and uncredited convicts.)
+        use crate::lightning_backend::InvoiceState;
+        let hashes: Vec<String> = pending.iter().map(|(h, _)| hex::encode(h)).collect();
+        let states = match crate::chain_backend::off_budget(|| {
+            crate::lightning_backend::from_env().invoice_states(&hashes)
+        }) {
+            Ok(states) if states.len() == pending.len() => states,
+            Ok(_) => {
+                tracing::warn!("auto_credit: the backend answered for another number of invoices");
+                return;
             }
             Err(e) => {
-                tracing::warn!("auto_credit: Failed to list payments: {}", e);
+                // It cannot be asked: nothing is credited and nothing is dropped.
+                tracing::warn!("auto_credit: could not read the invoices: {}", e);
                 return;
             }
         };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
 
-        // Check each pending invoice against payments
-        for (payment_hash, invoice) in pending {
+        for ((payment_hash, invoice), state) in pending.into_iter().zip(states) {
             let payment_hash_hex = hex::encode(payment_hash);
-
-            // Find matching payment by ID (payment hash)
-            let matching_payment = payments.iter().find(|p| p.id == payment_hash_hex);
-
-            if let Some(payment) = matching_payment {
-                match payment.status {
-                    PaymentStatus::Succeeded => {
-                        // Payment succeeded - credit the deposit
-                        tracing::info!(
-                            "Invoice paid! Crediting deposit {}... with {} msat (hash: {}...)",
-                            hex::encode(&invoice.deposit_id[..8]),
-                            invoice.amount_msat,
-                            &payment_hash_hex[..16]
+            // An invoice is kept until the backend says it is settled (and it is credited), or
+            // that it can no longer be paid: cancelled, or expired with nothing in flight.
+            let drop_it = match state {
+                InvoiceState::Settled { received_msat } => {
+                    if received_msat.is_some_and(|r| r < invoice.amount_msat) {
+                        tracing::error!(
+                            "Invoice {}... settled for {:?} msat, less than the {} it asked: not credited",
+                            &payment_hash_hex[..16],
+                            received_msat,
+                            invoice.amount_msat
                         );
-
-                        // Generate invoice_id from the invoice string
-                        let invoice_id = format!(
-                            "bolt11:{}",
-                            &invoice.invoice[..32.min(invoice.invoice.len())]
-                        );
-
-                        match self
-                            .credit_deposit(
-                                &invoice.ledger_id,
-                                invoice.deposit_id,
-                                invoice.amount_msat,
-                                payment_hash,
-                                invoice_id,
-                            )
-                            .await
-                        {
-                            Ok(new_balance) => {
-                                tracing::info!(
-                                    "Deposit credited! New balance: {} msat",
-                                    new_balance
-                                );
-                                // Remove from pending and persist
-                                self.pending_invoices.lock().unwrap().remove(&payment_hash);
-                                self.save_pending_invoices();
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "Failed to credit deposit for invoice {}...: {}",
-                                    &payment_hash_hex[..16],
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    PaymentStatus::Failed => {
-                        // Payment failed - remove from pending (invoice expired or rejected)
-                        tracing::warn!(
-                            "Invoice {}... payment failed, removing from pending",
-                            &payment_hash_hex[..16]
-                        );
-                        self.pending_invoices.lock().unwrap().remove(&payment_hash);
-                    }
-                    PaymentStatus::Pending => {
-                        // Still pending, do nothing
+                        false
+                    } else {
+                        self.credit_paid_invoice(payment_hash, &invoice).await
                     }
                 }
-            }
-
-            // Drop an invoice once it can no longer be paid. (It was dropped an hour after it
-            // was made whatever its expiry: one paid later was neither credited nor counted.)
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if !invoice.open(now) {
-                tracing::debug!(
-                    "Removing expired pending invoice {}...",
-                    &payment_hash_hex[..16]
-                );
+                // A payment is in flight, whatever the clock says.
+                InvoiceState::Accepted => false,
+                InvoiceState::Gone => true,
+                // Still open, or unknown to the backend: once it has been expired for a while
+                // (a payment that arrived in its last moment has settled by then) it cannot be
+                // paid any more.
+                InvoiceState::Open | InvoiceState::Unknown => !invoice.open(now),
+            };
+            if drop_it {
                 self.pending_invoices.lock().unwrap().remove(&payment_hash);
             }
         }
 
         // Persist after any changes
         self.save_pending_invoices();
+    }
+
+    /// Credit an invoice the backend holds as settled, once. `true` when it is on the ledger
+    /// (by this call or an earlier one) and the pending invoice is done with.
+    async fn credit_paid_invoice(&self, payment_hash: [u8; 32], invoice: &PendingInvoice) -> bool {
+        let payment_hash_hex = hex::encode(payment_hash);
+        // Decided and committed as one step (`credit_lock`): a second pass, or another path
+        // crediting the same payment, reads this one's credit.
+        let lock = self.credit_lock(&invoice.ledger_id);
+        let _one = lock.lock().await;
+        let credited = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            match ledgers.get(&invoice.ledger_id) {
+                Some(arc) => arc
+                    .read()
+                    .unwrap()
+                    .state
+                    .credited_payments
+                    .contains(&payment_hash_hex),
+                None => false,
+            }
+        };
+        if credited {
+            return true;
+        }
+        tracing::info!(
+            "Invoice paid! Crediting deposit {}... with {} msat (hash: {}...)",
+            hex::encode(&invoice.deposit_id[..8]),
+            invoice.amount_msat,
+            &payment_hash_hex[..16]
+        );
+        let invoice_id = format!(
+            "bolt11:{}",
+            &invoice.invoice[..32.min(invoice.invoice.len())]
+        );
+        match self
+            .credit_deposit(
+                &invoice.ledger_id,
+                invoice.deposit_id,
+                invoice.amount_msat,
+                payment_hash,
+                invoice_id,
+            )
+            .await
+        {
+            Ok(new_balance) => {
+                tracing::info!("Deposit credited! New balance: {} msat", new_balance);
+                true
+            }
+            Err(e) => {
+                // Kept: owed, and tried again on the next pass.
+                tracing::error!(
+                    "Failed to credit deposit for invoice {}...: {}",
+                    &payment_hash_hex[..16],
+                    e
+                );
+                false
+            }
+        }
     }
 
     /// Resolve open outbound invoice locks by checking the Lightning
@@ -799,57 +817,71 @@ impl Node {
         let payments = match cached_list_payments(LN_PAYMENTS_TTL) {
             Ok(payments) => payments,
             Err(e) => {
-                // The LN node is unreachable — exactly when locks pile up. We
-                // can't reconcile succeeded/failed, but a lock past its
-                // fund-timeout can still be released: if the node is down the
-                // payment certainly isn't settling. Run a timeout-only sweep
-                // instead of bailing (which would leave funds locked forever
-                // whenever the backend is down).
+                // The Lightning node cannot be asked. That says nothing about a payment that
+                // is out (its HTLC is with the node's peers, not with our connection to the
+                // node), so nothing is released: a lock past its timeout was released here, and
+                // a payment settling meanwhile was then paid for twice.
                 tracing::warn!(
-                    "auto_complete_outbound: list_payments failed ({}); timeout-only sweep",
-                    e
+                    "auto_complete_outbound: list_payments failed ({}); {} lock(s) wait for the backend",
+                    e,
+                    open_locks.len()
                 );
-                for (ledger_id, payment_id, lock, current_block) in open_locks {
-                    let expired = matches!(
-                        (lock.timeout_height, current_block),
-                        (Some(t), cb) if cb > 0 && cb >= t
-                    );
-                    if !expired {
-                        continue;
-                    }
-                    let sequence = {
-                        let ledgers = self.handler.ledgers.lock().unwrap();
-                        match ledgers.get(&ledger_id) {
-                            Some(arc) => arc.read().unwrap().next_sequence(),
-                            None => continue,
-                        }
-                    };
-                    let op = deposits_core::messages::LedgerOperation::InvoiceFail {
-                        deposit_id: lock.deposit_id,
-                        payment_id,
-                        sequence_number: sequence,
-                        commitment: None,
-                    };
-                    match self.commit_operation(&ledger_id, op).await {
-                        Ok(_) => tracing::warn!(
-                            "auto_complete_outbound: lock {}… expired (LN down) — released {} msat",
-                            &hex::encode(payment_id)[..16],
-                            lock.amount
-                        ),
-                        Err(e) => tracing::error!(
-                            "auto_complete_outbound: failed to release expired lock {}…: {}",
-                            &hex::encode(payment_id)[..16],
-                            e
-                        ),
-                    }
-                }
                 return;
             }
         };
 
+        self.prune_ln_seen(
+            &open_locks
+                .iter()
+                .map(|(_, payment_id, _, _)| hex::encode(payment_id))
+                .collect(),
+        );
+
         for (ledger_id, payment_id, lock, current_block) in open_locks {
             let payment_hex = hex::encode(payment_id);
-            let matching = payments.iter().find(|p| p.id == payment_hex);
+            let expired = matches!(
+                (lock.timeout_height, current_block),
+                (Some(t), cb) if cb > 0 && cb >= t
+            );
+            // A lock for an invoice of our own: nothing went over Lightning, and what the
+            // backend lists for the hash is the invoice. Settled on the ledger, or released
+            // once that can no longer happen.
+            if self.ln_self(&payment_hex) {
+                let ours = self
+                    .pending_invoices
+                    .lock()
+                    .unwrap()
+                    .contains_key(&payment_id);
+                let settled = if ours {
+                    match self.settle_self_pay(&ledger_id, payment_id).await {
+                        Ok(s) => s.is_some(),
+                        Err(e) => {
+                            tracing::warn!(
+                                "auto_complete_outbound: self-pay {}…: {}",
+                                &payment_hex[..16],
+                                e
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !settled && (!ours || expired) {
+                    self.release_unsent_lock(
+                        &ledger_id,
+                        lock.deposit_id,
+                        payment_id,
+                        "our own invoice, no longer payable here",
+                    )
+                    .await;
+                }
+                continue;
+            }
+            let matching = crate::node::ln_settle::decisive(&payments, &payment_hex);
+            if let Some(p) = matching {
+                self.note_ln_status(&payment_hex, &p.status);
+            }
 
             match matching {
                 Some(p) if p.status == PaymentStatus::Succeeded => {
@@ -1033,7 +1065,14 @@ impl Node {
                         ),
                     }
                 }
-                Some(p) if p.status == PaymentStatus::Failed => {
+                Some(p)
+                    if p.status == PaymentStatus::Failed
+                        && self.ln_failure_is_final(
+                            &payment_hex,
+                            lock.timeout_height,
+                            current_block,
+                        ) =>
+                {
                     // Failed — commit InvoiceFail
                     let sequence = {
                         let ledgers = self.handler.ledgers.lock().unwrap();
@@ -1063,52 +1102,35 @@ impl Node {
                         ),
                     }
                 }
-                _ => {
-                    // Not succeeded in LDK (pending or unknown). If the lock's
-                    // fund-lock timeout has passed, the invoice can no longer
-                    // settle, so release the depositor's funds with InvoiceFail
-                    // rather than leaving them locked forever. Only acts when the
-                    // lock carries a timeout_height (legacy None locks are left
-                    // alone) and the chain is past it.
-                    let expired = matches!(
-                        (lock.timeout_height, current_block),
-                        (Some(t), cb) if cb > 0 && cb >= t
+                Some(_) => {
+                    // In flight. Whatever the height: the payee, or a hop, can hold the HTLC
+                    // for as long as the route's timelocks allow, which the lock's timeout
+                    // does not bound. The lock waits for the backend's verdict.
+                    tracing::debug!(
+                        "auto_complete_outbound: payment {}... still in flight",
+                        &payment_hex[..16]
                     );
-                    if expired {
-                        let sequence = {
-                            let ledgers = self.handler.ledgers.lock().unwrap();
-                            match ledgers.get(&ledger_id) {
-                                Some(arc) => arc.read().unwrap().next_sequence(),
-                                None => continue,
-                            }
-                        };
-                        let op = deposits_core::messages::LedgerOperation::InvoiceFail {
-                            deposit_id: lock.deposit_id,
-                            payment_id,
-                            sequence_number: sequence,
-                            commitment: None,
-                        };
-                        match self.commit_operation(&ledger_id, op).await {
-                            Ok(_) => tracing::warn!(
-                                "auto_complete_outbound: lock {}… expired at height {} \
-                                 (current {}), LDK shows not-succeeded — released {} msat",
-                                &payment_hex[..16],
-                                lock.timeout_height.unwrap_or(0),
-                                current_block,
-                                lock.amount
-                            ),
-                            Err(e) => tracing::error!(
-                                "auto_complete_outbound: failed to release expired lock {}…: {}",
-                                &payment_hex[..16],
-                                e
-                            ),
-                        }
-                    } else {
+                }
+                None => {
+                    // The backend answers and has no record of this hash. Never sent, or
+                    // forgotten? Released only when it cannot be either: we never saw a record
+                    // of it (nor had its dispatch accepted), and the lock's timeout, which lies
+                    // past the invoice's own expiry, is behind us, so no backend would begin
+                    // paying it now. A lock without a timeout stays.
+                    if !expired || self.ln_seen(&payment_hex) {
                         tracing::debug!(
-                            "auto_complete_outbound: payment {}... still pending",
+                            "auto_complete_outbound: payment {}... unknown to the backend; the lock waits",
                             &payment_hex[..16]
                         );
+                        continue;
                     }
+                    self.release_unsent_lock(
+                        &ledger_id,
+                        lock.deposit_id,
+                        payment_id,
+                        "no record at the backend, and the invoice has expired",
+                    )
+                    .await;
                 }
             }
         }

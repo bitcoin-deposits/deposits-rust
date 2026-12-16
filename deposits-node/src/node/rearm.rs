@@ -58,11 +58,17 @@ pub(crate) struct RearmView {
     pub feerate: u64,
 }
 
-/// The newest `QuorumBegin`'s `reference_feerate_sat_vb`, else the default.
+/// The chain's newest `QuorumBegin`'s `reference_feerate_sat_vb`, else the default.
 pub(crate) fn rearm_feerate(updates: &[deposits_core::SignedLedgerUpdate]) -> u64 {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::tlv::TlvDecode;
-    let mut by_seq: Vec<&deposits_core::SignedLedgerUpdate> = updates.iter().collect();
+    // Of the ledger's own chain only: anyone's QuorumBegin in a relay set named the feerate
+    // of every re-arm transaction built and checked.
+    let custody = deposits_core::custody::Custody::of(updates);
+    let mut by_seq: Vec<&deposits_core::SignedLedgerUpdate> = updates
+        .iter()
+        .filter(|u| custody.as_ref().is_none_or(|c| c.on_chain(u)))
+        .collect();
     by_seq.sort_by_key(|u| u.sequence_number);
     by_seq
         .iter()
@@ -265,8 +271,11 @@ impl Node {
         // stale fork's round-2 arms (cld364 on 8082521c, regtest 2026-11-20) are no arms.
         // DEP-03 §When the set is final: a DisputeEnter signed above the confiscation's block
         // takes no part (its grounds convict no later round's armer: regtest 12bc96d2).
-        let confiscated_at =
-            super::lottery_recovery::confiscation_height(&*self.wallet.chain_backend(), &updates);
+        let confiscated_at = super::lottery_recovery::confiscation_height(
+            &*self.wallet.chain_backend(),
+            &updates,
+            self.acquisition_confs().max(1),
+        );
         let updates = deposits_core::rotation_order::dispute_scope_final(&updates, confiscated_at);
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
         let (voters, threshold) = super::armers::lottery_voters_with(&updates, &grounds)
@@ -472,7 +481,8 @@ impl Node {
         // it pays). A bitcoind scan walks at most 4320 blocks from there; it used to refuse any
         // range to the tip longer than that, so a dispute armed at 582 failed every pass and
         // every lottery_rearm_sign at tip 19166 (regtest rearm-rust 1119-013201).
-        let landed = super::lottery_recovery::confiscation_height(&*chain, &view.updates)
+        let settled = self.acquisition_confs().max(1);
+        let landed = super::lottery_recovery::confiscation_height(&*chain, &view.updates, settled)
             .or_else(|| super::armers::first_arm_height(&view.updates))
             .unwrap_or(0);
         let confiscation = match round1_confiscation(&*chain, ledger_id, &vault, landed)? {

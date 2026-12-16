@@ -691,27 +691,31 @@ impl Node {
         // rotation).
         let total_msats = result.amount.saturating_mul(1000);
         // DEP-06 §Phase 4: an acquirer's first QuorumBegin divides what is left of the claim, with
-        // reserves never below what the ledger owes nor collateral below the members' floor.
+        // reserves never below what the ledger owes (the residue included) nor collateral below the members' floor.
         let acquired = {
             let l = ledger_arc.read().unwrap();
             let s = &l.state;
-            (pre_quorum && s.custody_fork_sequence.is_some()).then(|| {
-                let floor = deposits_core::types::collateral_floor_bps(&s.next_quorum_members);
-                let owed = s.total_deposit_balance();
-                super::acquisition_rules::divide_vault(
+            (pre_quorum && s.custody_fork_sequence.is_some()).then(|| s.clone())
+        };
+        let acquired = match acquired {
+            None => None,
+            Some(s) => {
+                let (owed, hold) = self.acquisition_owed(ledger_id).await?;
+                let split = super::acquisition_rules::size_vault(
                     total_msats,
                     s.reserves_amount,
                     s.collateral_amount,
                     owed,
-                    floor,
-                )
-                .ok_or_else(|| {
+                    hold,
+                    deposits_core::types::collateral_floor_bps(&s.next_quorum_members),
+                );
+                Some(split.ok_or_else(|| {
                     Error::Protocol(format!(
                         "a vault of {total_msats} msat cannot hold the {owed} owed and the \
                          collateral floor"
                     ))
-                })
-            })
+                }))
+            }
         };
         let (reserves_msats, collateral_msats) = if let Some(split) = acquired {
             split?
@@ -2185,13 +2189,16 @@ impl Node {
             if !self.handler.rotation_lookups.lock().unwrap().insert(rung0) {
                 continue; // looked up once already
             }
-            let confirmed = rungs.iter().any(|t| {
-                matches!(
-                    self.wallet.get_outpoint_value_and_confs(bitcoin::Txid::from_byte_array(*t), 0),
-                    Ok(Some((_, c))) if c >= 1
-                )
-            });
-            if confirmed {
+            let deepest = rungs
+                .iter()
+                .map(|t| self.tx_confs(bitcoin::Txid::from_byte_array(*t)))
+                .max()
+                .unwrap_or(0);
+            if deepest >= 1 {
+                if deepest < self.acquisition_confs().max(1) {
+                    // In a block a reorganisation may yet replace: look again while it is.
+                    self.handler.rotation_lookups.lock().unwrap().remove(&rung0);
+                }
                 continue;
             }
             if let Ok(candidates) = self.nostr.fetch_rotation_txs(&ledger_id).await {
@@ -2223,7 +2230,22 @@ impl Node {
     /// DEP-03 §Fee ladder: blocks a rung may stay unconfirmed before the next replaces it.
     const RUNG_BUMP_BLOCKS: u32 = 6;
 
-    fn rebroadcast_held_rotations(&self) {
+    /// Confirmations of `txid` itself on the best chain as it is now (0: in no block), whether
+    /// or not its outputs are spent since. A rung is waited on by this, not by its new vault's
+    /// unspent output: a vault spent before its rung settled read as unconfirmed for good, and
+    /// the rung was held and sent again every pass.
+    pub(crate) fn tx_confs(&self, txid: bitcoin::Txid) -> u32 {
+        let backend = self.wallet.chain_backend();
+        match (
+            backend.get_tx_block_height(&txid),
+            backend.get_tip_height(),
+        ) {
+            (Ok(Some(at)), Ok(tip)) if at <= tip => tip - at + 1,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn rebroadcast_held_rotations(&self) {
         let held: Vec<(bitcoin::Txid, crate::handler::InflightRotation)> = self
             .handler
             .inflight_rotations
@@ -2233,20 +2255,27 @@ impl Node {
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         let tip = self.wallet.get_block_height().unwrap_or(0);
+        // DEP-03's confirmations of a QuorumBegin's spend: under them a reorganisation may yet
+        // take the rung out of its block, and its bytes are then wanted again.
+        let settled = self.acquisition_confs().max(1);
         for (rung0, r) in held {
-            let confirmed = r.rungs.iter().flatten().any(|tx| {
-                matches!(
-                    self.wallet.get_outpoint_value_and_confs(tx.compute_txid(), 0),
-                    Ok(Some((_, c))) if c >= 1
-                )
-            });
-            if confirmed {
+            let deepest = r
+                .rungs
+                .iter()
+                .flatten()
+                .map(|tx| self.tx_confs(tx.compute_txid()))
+                .max()
+                .unwrap_or(0);
+            if deepest >= settled {
                 self.handler
                     .inflight_rotations
                     .lock()
                     .unwrap()
                     .remove(&rung0);
                 continue;
+            }
+            if deepest >= 1 {
+                continue; // in a block, kept: nothing to send while it is
             }
             let want = ((tip.saturating_sub(r.qb_height) / Self::RUNG_BUMP_BLOCKS) as usize)
                 .min(r.rungs.len().saturating_sub(1));
@@ -2653,10 +2682,18 @@ impl Node {
                 sats, offer.min_amount_sats
             )));
         }
+        // What was paid before we took custody is the residue's to credit (`drive_residue`), whole,
+        // where the room below may hold less of it. Tried again here once the residue is settled.
+        if self.older_than_custody(&reserves_id, confirmed_at) {
+            return Err(Error::Protocol(
+                "not yet: the payment is older than our custody, whose residue is not credited yet"
+                    .into(),
+            ));
+        }
         let credited_amount = sats.min(offer.max_amount_sats);
         // What the room holds; 1 msat of the slack when it holds nothing (promise_policy).
         let full_msat = credited_amount * 1000;
-        let credit_msat = match self.offer_credit_room(offer) {
+        let credit_msat = match self.offer_credit_room(offer).map_err(Error::Protocol)? {
             Some(room) if full_msat > room => room.max(1),
             _ => full_msat,
         };

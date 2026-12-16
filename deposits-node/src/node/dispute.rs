@@ -3134,292 +3134,11 @@ impl Node {
                 "DisputeAcquire applied + persisted to local fork {} (custody rotated to us, dispute cleared)",
                 &fork_key[..16.min(fork_key.len())],
             );
-            // DEP-06 §Residue: we owe it now, within the ledger's service_response_blocks.
-            let conf_txid = claim_tx.input[0].previous_output.txid;
-            match self.credit_residue(ledger_id, fork_key, conf_txid).await {
-                Ok(n) if n > 0 => {
-                    // Write-ahead for the credits: durable, or not published.
-                    self.write_ahead_fork(fork_key)?;
-                    let _ = self.publish_fork(fork_key).await;
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("residue of {}: {}", &ledger_id[..8], e),
-            }
+            // DEP-06 §Residue: what the confiscation left unpaid is credited once this ledger has
+            // a quorum again (`residue.rs`), driven from what is recorded.
         }
 
         Ok(true)
-    }
-
-    /// Why the migration a source's `QuorumBegin` records never reached this ledger's vault: the
-    /// confiscation did not sweep its output, and our chain has no such output confirmed.
-    fn migration_unpaid(
-        &self,
-        qb: &deposits_core::SignedLedgerUpdate,
-        conf: &bitcoin::Transaction,
-    ) -> Option<String> {
-        use bitcoin::hashes::Hash;
-        let Ok(LedgerOperation::QuorumBegin {
-            new_outpoint_txid,
-            migration_vout: Some(vout),
-            migration_manifest,
-            ..
-        }) = LedgerOperation::tlv_decode(&qb.message)
-        else {
-            return None; // it migrated nothing: the credit only resolves the accept
-        };
-        let out = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array(new_outpoint_txid), vout);
-        if conf.input.iter().any(|i| i.previous_output == out) {
-            return None;
-        }
-        let sats = migration_manifest
-            .iter()
-            .fold(0u64, |a, m| a.saturating_add(m.amount))
-            / 1000;
-        match (
-            self.wallet.tx_block_height(out.txid),
-            self.wallet.get_transaction(out.txid),
-        ) {
-            (Ok(Some(_)), Ok(Some(tx)))
-                if tx
-                    .output
-                    .get(vout as usize)
-                    .is_some_and(|o| o.value.to_sat() >= sats) =>
-            {
-                None
-            }
-            (Err(e), _) | (_, Err(e)) => Some(format!("{out} not read: {e}")),
-            _ => Some(format!("{out} is not confirmed")),
-        }
-    }
-
-    /// DEP-06 §Residue, as the new operator after `DisputeAcquire` on `fork_key`: credit every
-    /// owed entry the confiscation `conf_txid` did not pay. A migration dangling at the acquire:
-    /// one `MigrationCredit` carrying the confiscation (the fold credits only its unpaid entries,
-    /// and resolves the accept). A payment proven uncredited (recorded on the fork, or proved on
-    /// the relays): its deposit opened if need be, then an `OnchainCredit` of its outpoint. Each
-    /// is signed; the caller publishes the fork. Mirrors cl-deposits' `credit-residue`.
-    pub(crate) async fn credit_residue(
-        &self,
-        ledger_id: &str,
-        fork_key: &str,
-        conf_txid: bitcoin::Txid,
-    ) -> Result<usize, Error> {
-        use deposits_core::TlvEncode;
-        // One pass at a time: what is credited already is read from the fork's history below,
-        // and two passes each found a payment uncredited (`credit_lock`).
-        let lock = self.credit_lock(fork_key);
-        let _one = lock.lock().await;
-        let conf = self
-            .wallet
-            .get_transaction(conf_txid)?
-            .ok_or_else(|| Error::Protocol(format!("confiscation {conf_txid} not found")))?;
-        let fork_arc = self
-            .handler
-            .ledgers
-            .lock()
-            .unwrap()
-            .get(fork_key)
-            .cloned()
-            .ok_or_else(|| Error::Protocol(format!("no fork {fork_key}")))?;
-        let our_pubkey = self.handler.signer.pubkey();
-        let (history, migration) = {
-            let l = fork_arc.read().unwrap();
-            let migration = l
-                .state
-                .dormancy_accept
-                .as_ref()
-                .filter(|a| !a.resolved)
-                .and_then(|a| a.source.map(|s| (s, a.manifest_hash)));
-            (l.history.clone(), migration)
-        };
-        // As `arm`'s: a payment credited before what memory holds must not be credited again.
-        let history = self.handler.complete_history(ledger_id, history);
-        let mut ops: Vec<LedgerOperation> = Vec::new();
-        if let Some((source, manifest_hash)) = migration {
-            let src = self.receiver_history(&hex::encode(source)).await;
-            let nu = src.iter().rev().find(|u| {
-                matches!(LedgerOperation::tlv_decode(&u.message),
-                    Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == manifest_hash)
-            });
-            let qu = nu.and_then(|nu| {
-                use bitcoin::hashes::{sha256, Hash};
-                let id = sha256::Hash::hash(&nu.message).to_byte_array();
-                src.iter().find(|u| {
-                    matches!(LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::QuorumBegin { consumed_notice: Some(c), .. }) if c == id)
-                })
-            });
-            if let Some(why) = qu.and_then(|q| self.migration_unpaid(q, &conf)) {
-                tracing::error!("residue of {}: migration not credited: {why}", &ledger_id[..8]);
-            } else if let (Some(nu), Some(qu)) = (nu, qu) {
-                ops.push(LedgerOperation::MigrationCredit {
-                    source_notice_update: nu.tlv_encode(),
-                    source_qb_update: qu.tlv_encode(),
-                    confiscation_tx: Some(bitcoin::consensus::serialize(&conf)),
-                });
-            }
-        }
-        // Payments: recorded on the fork before the acquire, and proved on the relays.
-        let mut jsons: Vec<Vec<u8>> = history
-            .iter()
-            .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-                Ok(LedgerOperation::ObligationRecord {
-                    uncredited_proof: Some(json),
-                    ..
-                }) => Some(json),
-                _ => None,
-            })
-            .collect();
-        jsons.extend(
-            self.fetch_uncredited_payment_proofs(ledger_id, &history)
-                .await,
-        );
-        let mut credited: Vec<([u8; 32], u32)> = history
-            .iter()
-            .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-                Ok(LedgerOperation::OnchainCredit { txid, vout, .. }) => Some((txid, vout)),
-                _ => None,
-            })
-            .collect();
-        let mut opened: Vec<[u8; 16]> = Vec::new();
-        for json in jsons {
-            let Ok(proof) = serde_json::from_slice::<deposits_core::fraud::FraudProof>(&json)
-            else {
-                continue;
-            };
-            let deposits_core::fraud::FraudEvidence::UncreditedOnchain {
-                deposit_id,
-                descriptor,
-                txid,
-                vout,
-                funding_address,
-                ..
-            } = &proof.evidence
-            else {
-                continue;
-            };
-            let (Ok(t), Ok(d)) = (hex::decode(txid), hex::decode(deposit_id)) else {
-                continue;
-            };
-            let (Ok(t), Ok(d)) = (<[u8; 32]>::try_from(t), <[u8; 16]>::try_from(d)) else {
-                continue;
-            };
-            let answered = |(c, v): &([u8; 32], u32)| {
-                deposits_core::fraud::credits_txid(c, &t) && v == vout
-            };
-            if proof.ledger_id != ledger_id || credited.iter().any(answered) {
-                continue;
-            }
-            // A record is only a member's claim: we owe what our chain says was paid. Asked again
-            // while the chain does not answer, since what we leave uncredited convicts us.
-            let mut tries = 0;
-            let verdict = loop {
-                match deposits_core::fraud::verify_uncredited_onchain(
-                    &proof,
-                    &history,
-                    &*self.wallet,
-                ) {
-                    Err(e) if deposits_core::fraud::is_no_verdict(&e) && tries < 10 => {
-                        tries += 1;
-                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    }
-                    v => break v,
-                }
-            };
-            let sats = match verdict {
-                Ok(sats) => sats,
-                Err(why) => {
-                    tracing::error!(
-                        "residue of {}: payment {txid}:{vout} not credited: {why}",
-                        &ledger_id[..8]
-                    );
-                    continue;
-                }
-            };
-            let e = deposits_core::messages::ManifestEntry {
-                deposit_id: d,
-                amount: sats.saturating_mul(1000),
-                fees: Default::default(),
-                descriptor: descriptor.clone(),
-            };
-            // Residue: no output of the confiscation paid it.
-            let paid = deposits_core::types::owed_spk_sats(&e).is_some_and(|(spk, v)| {
-                conf.output
-                    .iter()
-                    .any(|o| o.script_pubkey == spk && o.value.to_sat() == v)
-            });
-            if paid {
-                continue;
-            }
-            let open =
-                fork_arc.read().unwrap().state.deposits.contains_key(&d) || opened.contains(&d);
-            if !open {
-                ops.push(LedgerOperation::DepositOpen {
-                    deposit_id: d,
-                    descriptor: descriptor.clone(),
-                    fees: None,
-                    transfer_fees: None,
-                    payment_hash: None,
-                    invoice: None,
-                    cosigner_guarantee_signature: None,
-                    receive_requires_sig: false,
-                    fee_change_after_blocks: None,
-                    fee_change_notice_blocks: None,
-                    fee_change_limit_bps: None,
-                    commitment: None,
-                });
-                opened.push(d);
-            }
-            ops.push(LedgerOperation::OnchainCredit {
-                txid: t,
-                vout: *vout,
-                deposit_id: d,
-                amount: e.amount,
-                funding_address: funding_address.clone(),
-                commitment: None,
-            });
-            credited.push((t, *vout));
-        }
-        let mut n = 0;
-        for op in ops {
-            let height = self.wallet.get_block_height().unwrap_or(0);
-            let hash = self.wallet.get_block_hash().unwrap_or([0u8; 32]);
-            let appended = {
-                let mut fork = fork_arc.write().unwrap();
-                // DEP-02 §Balance Commitments: a credit that declares none is non-conforming, and
-                // this append does not fill them.
-                let (height, hash) = fork.signing_header(height, hash);
-                let op = fork.state.fill_balance_commitments_at(op, height);
-                match fork.append_operation_with_block(op, height, hash) {
-                    Ok(_) => {
-                        if let Some(update) = fork.history.last_mut() {
-                            update.operator_id = our_pubkey;
-                        }
-                        self.sign_last_update_held(&mut fork, fork_key)?;
-                        true
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "residue of {}: credit not appended: {:?}",
-                            &ledger_id[..8],
-                            e
-                        );
-                        false
-                    }
-                }
-            };
-            if appended {
-                n += 1;
-            }
-        }
-        if n > 0 {
-            tracing::info!(
-                "residue of {}: {} credit operation(s) appended (DEP-06)",
-                &ledger_id[..8],
-                n
-            );
-        }
-        Ok(n)
     }
 
     /// Withdraw our armed dispute on `fork_key`: append `DisputeYield` to the
@@ -4389,8 +4108,10 @@ impl Node {
     }
 
     /// DEP-03 §Confiscation ladder: while no rung of a confiscation we assembled has confirmed,
-    /// broadcast the rung the schedule names (a BIP-125 replacement of the one below). Once one
-    /// confirms, the ladder is dropped.
+    /// broadcast the rung the schedule names (a BIP-125 replacement of the one below). A rung in
+    /// a block is waited on, the ladder kept: a reorganisation may yet take it out, and the
+    /// ladder is then pushed again. Once a rung has the confirmations a QuorumBegin's spend is
+    /// asked for (its lottery output claimed since or not), the ladder is dropped.
     pub(crate) async fn bump_confiscations(&self) {
         let ladders: Vec<(String, Vec<bitcoin::Transaction>, u32)> = self
             .confiscation_ladders
@@ -4400,16 +4121,19 @@ impl Node {
             .map(|(k, (r, h))| (k.clone(), r.clone(), *h))
             .collect();
         let height = self.fresh_height();
+        let settled = self.acquisition_confs().max(1);
         for (prefix, rungs, h_c) in ladders {
-            let confirmed = rungs.iter().any(|r| {
-                matches!(
-                    self.wallet.get_outpoint_value_and_confs(r.compute_txid(), 0),
-                    Ok(Some((_, c))) if c >= 1
-                )
-            });
-            if confirmed {
+            let deepest = rungs
+                .iter()
+                .map(|r| self.tx_confs(r.compute_txid()))
+                .max()
+                .unwrap_or(0);
+            if deepest >= settled {
                 self.confiscation_ladders.lock().unwrap().remove(&prefix);
                 continue;
+            }
+            if deepest >= 1 {
+                continue; // in a block, kept: nothing to send while it is
             }
             let i = ladder_rung_due(rungs.len(), h_c, height);
             self.broadcast_confiscation_rung(&rungs[i], &prefix, i);
@@ -5208,8 +4932,11 @@ impl Node {
         // DEP-03 §When the set is final: a DisputeEnter above the confiscation's block takes no
         // part, in the voters below as in the armer set.
         let fetched = self.fetch_lottery_updates(ledger_id).await;
-        let confiscated_at =
-            super::lottery_recovery::confiscation_height(&*self.wallet.chain_backend(), &fetched);
+        let confiscated_at = super::lottery_recovery::confiscation_height(
+            &*self.wallet.chain_backend(),
+            &fetched,
+            self.acquisition_confs().max(1),
+        );
         let paginated_updates =
             deposits_core::rotation_order::dispute_scope_final(&fetched, confiscated_at);
         if paginated_updates.is_empty() {
@@ -5269,6 +4996,7 @@ impl Node {
         let Some(outpoint) = super::lottery_recovery::landed_lottery_outpoint(
             &*self.wallet.chain_backend(),
             &paginated_updates,
+            self.acquisition_confs().max(1),
         ) else {
             return Ok(false); // not confiscated yet (or the search has not reached it)
         };

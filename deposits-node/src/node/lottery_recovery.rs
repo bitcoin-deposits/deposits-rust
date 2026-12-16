@@ -345,7 +345,8 @@ impl Node {
         // 34651658, 12bc96d2: "no unspent output pays our participant set"). Vector
         // rearm_round_agree.json.
         // DEP-03 §When the set is final: nor a DisputeEnter signed above the confiscation's block.
-        let confiscated_at = confiscation_height(&*self.wallet.chain_backend(), &updates);
+        let settled = self.acquisition_confs().max(1);
+        let confiscated_at = confiscation_height(&*self.wallet.chain_backend(), &updates, settled);
         let updates = deposits_core::rotation_order::dispute_scope_final(&updates, confiscated_at);
 
         let custody = deposits_core::custody::Custody::of(&updates);
@@ -452,7 +453,8 @@ impl Node {
             return Err(Error::Protocol("No LedgerOpen found".to_string()));
         }
 
-        let landed = landed_lottery_outpoint(&*self.wallet.chain_backend(), &updates);
+        let settled = self.acquisition_confs().max(1);
+        let landed = landed_lottery_outpoint(&*self.wallet.chain_backend(), &updates, settled);
         Ok(LotteryContext {
             participants,
             preimages,
@@ -627,7 +629,8 @@ impl Node {
     ) -> Option<Vec<(bitcoin::secp256k1::PublicKey, LotteryParticipant)>> {
         let (vault, _) = super::vault_watch::current_vault(updates)?;
         let backend = self.wallet.chain_backend();
-        let (spk, _, _) = landed_spender(&*backend, &vault, floor)?;
+        let settled = self.acquisition_confs().max(1);
+        let (spk, _, _) = landed_spender(&*backend, &vault, floor, settled)?;
         match_landed_set(
             &spk,
             current,
@@ -1026,9 +1029,11 @@ impl Node {
 }
 
 /// The first output script of the transaction that spent `vault`, once it has.
-/// A spend is final, so once found it is cached. The search starts at `floor`
-/// (a confiscation cannot precede the arms it pays) and advances at most
-/// `LANDED_SCAN_CHUNK` blocks per pass, remembering how far it got, so one slow
+/// A spend `settled` confirmations deep is final, so once found there it is cached; a
+/// shallower one is found again each pass, as the chain has it then. The search starts at
+/// `floor` (a confiscation cannot precede the arms it pays) and advances at most
+/// `LANDED_SCAN_CHUNK` blocks per pass, remembering how far it got (no further than the
+/// blocks `settled` deep), so one slow
 /// or failed RPC costs a pass, not the whole walk; an unspent vault costs one
 /// `gettxout`. (Walking every block from the vault's creation to the tip on
 /// every pass of the 10 s claim task, for every armed fork, took ~60 s on
@@ -1039,8 +1044,9 @@ impl Node {
 pub(crate) fn confiscation_height(
     backend: &dyn crate::chain_backend::ChainBackend,
     updates: &[deposits_core::SignedLedgerUpdate],
+    settled: u32,
 ) -> Option<u32> {
-    dispute_confiscation(backend, updates).map(|(h, _)| h)
+    dispute_confiscation(backend, updates, settled).map(|(h, _)| h)
 }
 
 /// Round 1's lottery outpoint: output 0 of the confirmed confiscation of the dispute's vault
@@ -1048,8 +1054,9 @@ pub(crate) fn confiscation_height(
 pub(crate) fn landed_lottery_outpoint(
     backend: &dyn crate::chain_backend::ChainBackend,
     updates: &[deposits_core::SignedLedgerUpdate],
+    settled: u32,
 ) -> Option<OutPoint> {
-    dispute_confiscation(backend, updates).map(|(_, txid)| OutPoint { txid, vout: 0 })
+    dispute_confiscation(backend, updates, settled).map(|(_, txid)| OutPoint { txid, vout: 0 })
 }
 
 /// The dispute's confiscation, (block C, txid): the confirmed spend of the vault of the
@@ -1072,6 +1079,7 @@ pub(crate) fn landed_lottery_outpoint(
 pub(crate) fn dispute_confiscation(
     backend: &dyn crate::chain_backend::ChainBackend,
     updates: &[deposits_core::SignedLedgerUpdate],
+    settled: u32,
 ) -> Option<(u32, bitcoin::Txid)> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
@@ -1117,7 +1125,7 @@ pub(crate) fn dispute_confiscation(
             continue;
         };
         let (_, vault, _) = &qbs[qi];
-        let Some((_, c, txid)) = landed_spender(backend, vault, floor) else {
+        let Some((_, c, txid)) = landed_spender(backend, vault, floor, settled) else {
             // Unspent: no confiscation of this Q's vault, so the next enter may move Q.
             // Spent but not yet found (the search is chunked): wait, or a later prefix's
             // vault, found first, would answer for this one.
@@ -1146,11 +1154,15 @@ pub(crate) fn dispute_confiscation(
 }
 
 /// The landed spender of `vault` (its first output's script), the block it confirmed
-/// in and its txid, searched from `floor` a chunk per call, progress remembered.
+/// in and its txid, searched from `floor` a chunk per call, progress remembered: a spend
+/// found, and the blocks searched, only once `settled` confirmations deep (DEP-03's of a
+/// QuorumBegin's spend, the caller's `acquisition_confs`). Under them a reorganisation may
+/// yet put another spend, or this one in another block, in its place.
 fn landed_spender(
     backend: &dyn crate::chain_backend::ChainBackend,
     vault: &OutPoint,
     floor: u32,
+    settled: u32,
 ) -> Option<(bitcoin::ScriptBuf, u32, bitcoin::Txid)> {
     use std::sync::{Mutex, OnceLock};
     const LANDED_SCAN_CHUNK: u32 = 50;
@@ -1173,6 +1185,8 @@ fn landed_spender(
         return None;
     }
     let end = tip.min(start.saturating_add(LANDED_SCAN_CHUNK - 1));
+    // The highest block `settled` deep: what is read above it may be read differently later.
+    let deep = (tip + 1).saturating_sub(settled.max(1));
     let height = match backend.spent_within(vault, bitcoin::Script::new(), start, end) {
         Ok(Some(h)) => h,
         Ok(None) => {
@@ -1183,11 +1197,12 @@ fn landed_spender(
                 .ok()
                 .flatten()
                 != Some(true)
+                && end.min(deep) >= start
             {
                 cache
                     .lock()
                     .unwrap()
-                    .insert(*vault, Progress::ScannedTo(end));
+                    .insert(*vault, Progress::ScannedTo(end.min(deep)));
             }
             return None;
         }
@@ -1208,10 +1223,12 @@ fn landed_spender(
         .flatten()?;
     let spk = spender.output.first()?.script_pubkey.clone();
     let txid = spender.compute_txid();
-    cache
-        .lock()
-        .unwrap()
-        .insert(*vault, Progress::Found(spk.clone(), height, txid));
+    if height <= deep {
+        cache
+            .lock()
+            .unwrap()
+            .insert(*vault, Progress::Found(spk.clone(), height, txid));
+    }
     Some((spk, height, txid))
 }
 
@@ -1858,7 +1875,7 @@ mod tests {
             };
             // the search is chunked, a call at a time: poll as the node's passes do
             let settle =
-                |u: &[SignedLedgerUpdate]| (0..200).find_map(|_| dispute_confiscation(&chain, u));
+                |u: &[SignedLedgerUpdate]| (0..200).find_map(|_| dispute_confiscation(&chain, u, 1));
             // the dispute's vault is v1, confiscated at c1
             assert_eq!(settle(&updates), Some((c1, t1.compute_txid())));
             // a DisputeEnter signed after C naming fork point 10 (Q would be 9, vault v2)
@@ -1868,9 +1885,9 @@ mod tests {
                 Some((c1, t1.compute_txid())),
                 "a late enter must not move Q to v2 and C to its spend"
             );
-            assert_eq!(confiscation_height(&chain, &updates), Some(c1));
+            assert_eq!(confiscation_height(&chain, &updates, 1), Some(c1));
             assert_eq!(
-                landed_lottery_outpoint(&chain, &updates),
+                landed_lottery_outpoint(&chain, &updates, 1),
                 Some(OutPoint {
                     txid: t1.compute_txid(),
                     vout: 0
@@ -1890,6 +1907,60 @@ mod tests {
             assert!(
                 unscoped.iter().any(|u| u.operator_id == late),
                 "control: under c2 it counts"
+            );
+        }
+
+        /// A spend of the vault is remembered once it has its confirmations, not before: one
+        /// block deep, the block replaced by one where another transaction spends the vault,
+        /// the answer is that one. (It was the first seen, for good.)
+        #[test]
+        fn a_spend_one_block_deep_is_found_again_after_a_reorganisation() {
+            // unique vault txid: landed_spender's progress cache is process-wide
+            let o = OutPoint::new(Txid::from_byte_array([0xd3; 32]), 0);
+            let (t1, t2) = (spender(11), spender(12));
+            let chain = |tip: u32, tx: &Transaction, at: u32| Chain {
+                tip,
+                spends: HashMap::from([(o, (1_990, tx.clone(), at))]),
+            };
+            let found = |c: &Chain| landed_spender(c, &o, 0, 3).map(|(_, h, t)| (h, t));
+            assert_eq!(
+                found(&chain(2_000, &t1, 2_000)),
+                Some((2_000, t1.compute_txid()))
+            );
+            // reorganised: the vault is spent by another transaction, a block later
+            assert_eq!(
+                found(&chain(2_001, &t2, 2_001)),
+                Some((2_001, t2.compute_txid())),
+                "a spend seen one block deep answers for good"
+            );
+            // three deep: remembered, and the chain not asked again
+            let deep = chain(2_003, &t2, 2_001);
+            assert_eq!(found(&deep), Some((2_001, t2.compute_txid())));
+            let silent = Chain {
+                tip: 2_003,
+                spends: HashMap::new(),
+            };
+            assert_eq!(found(&silent), Some((2_001, t2.compute_txid())));
+        }
+
+        /// The blocks searched are remembered only once they have their confirmations: a vault
+        /// spent in no block yet, then the tip's block replaced by one with the spend in it.
+        #[test]
+        fn a_block_searched_at_the_tip_is_searched_again_after_a_reorganisation() {
+            let o = OutPoint::new(Txid::from_byte_array([0xd4; 32]), 0);
+            let t = spender(13);
+            let chain = |tip: u32, at: u32| Chain {
+                tip,
+                spends: HashMap::from([(o, (1_990, t.clone(), at))]),
+            };
+            let found = |c: &Chain| landed_spender(c, &o, 0, 3).map(|(_, h, t)| (h, t));
+            // spent, and in no block up to the tip (this chain: in one above it)
+            assert_eq!(found(&chain(2_000, 2_001)), None);
+            // the block at 2000 is another now, with the spend
+            assert_eq!(
+                found(&chain(2_001, 2_000)),
+                Some((2_000, t.compute_txid())),
+                "the tip's block, searched once, was never searched again"
             );
         }
     }

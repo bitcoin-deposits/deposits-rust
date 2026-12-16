@@ -5135,8 +5135,11 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         .filter_map(|e| BASE64.decode(&e.content).ok())
         .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
         .collect();
-    let landed = crate::node::lottery_recovery::landed_lottery_outpoint(&*backend, &ledger_updates)
-        .ok_or("No confiscation of this ledger's vault found on chain yet")?;
+    // One process, one lookup: nothing is remembered past it, whatever the depth.
+    let settled = deposits_core::quorum_policy::default_quorum_begin_confs(config.network).max(1);
+    let landed =
+        crate::node::lottery_recovery::landed_lottery_outpoint(&*backend, &ledger_updates, settled)
+            .ok_or("No confiscation of this ledger's vault found on chain yet")?;
     let (lottery_amount, _) =
         crate::chain_backend::unspent_output_paying(&*backend, &landed, &lottery_script)
             .map_err(|e| format!("Failed to query the lottery output: {}", e))?

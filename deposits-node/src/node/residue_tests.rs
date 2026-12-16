@@ -1,0 +1,384 @@
+//! DEP-06 §Residue over whole nodes: what a confiscation left unpaid is credited by the lottery's
+//! winner, after its `QuorumBegin` and cosigned by its new quorum. (As cl-deposits'
+//! `inspect/winner-residue-test.lisp`.)
+
+use super::*;
+use crate::node::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
+use deposits_core::fraud::{FraudEvidence, FraudProof};
+use deposits_core::TlvEncode;
+use std::sync::atomic::Ordering;
+
+/// To the deposit already open, and to one that is not.
+const DUST: [(u8, u64); 2] = [(99, 300), (96, 301)];
+const OWED: u64 = 2_000_000_000;
+
+async fn world(alone: impl FnOnce(&[FraudProof]) -> Vec<LedgerOperation>) -> World {
+    World::owing(4, OWED, 49_000_000, &DUST, alone).await
+}
+
+/// The whole credit of the payment `p` proves, or `more` msats beyond it, its deposit opened.
+fn credit_of(p: &FraudProof, more: u64) -> Vec<LedgerOperation> {
+    let FraudEvidence::UncreditedOnchain {
+        descriptor,
+        txid,
+        amount_sats,
+        funding_address,
+        ..
+    } = &p.evidence
+    else {
+        panic!("not offer evidence")
+    };
+    let deposit_id = deposits_core::compute_deposit_id(descriptor);
+    vec![
+        LedgerOperation::DepositOpen {
+            deposit_id,
+            descriptor: descriptor.clone(),
+            fees: None,
+            transfer_fees: None,
+            payment_hash: None,
+            invoice: None,
+            cosigner_guarantee_signature: None,
+            receive_requires_sig: false,
+            fee_change_after_blocks: None,
+            fee_change_notice_blocks: None,
+            fee_change_limit_bps: None,
+            commitment: None,
+        },
+        LedgerOperation::OnchainCredit {
+            txid: hex::decode(txid).unwrap().try_into().unwrap(),
+            vout: 0,
+            deposit_id,
+            amount: amount_sats * 1000 + more,
+            funding_address: funding_address.clone(),
+            commitment: None,
+        },
+    ]
+}
+
+impl World {
+    /// What the winner recorded since its acquire.
+    fn since(&self) -> Vec<LedgerOperation> {
+        let l = self.w.ledger(&self.id);
+        let mut all = self.w.node.handler.complete_history(&self.id, l.history);
+        let acquired = all
+            .iter()
+            .rfind(|u| {
+                matches!(
+                    LedgerOperation::tlv_decode(&u.message),
+                    Ok(LedgerOperation::DisputeAcquire { .. })
+                )
+            })
+            .unwrap()
+            .sequence_number;
+        all.retain(|u| u.sequence_number > acquired);
+        ops(&all)
+    }
+
+    /// The msats of each credit since the acquire, in order, and whether all follow a `QuorumBegin`.
+    fn credits(&self) -> (Vec<u64>, bool) {
+        let ops = self.since();
+        let qb = ops
+            .iter()
+            .position(|o| matches!(o, LedgerOperation::QuorumBegin { .. }));
+        let credits: Vec<(usize, u64)> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| match o {
+                LedgerOperation::OnchainCredit { amount, .. } => Some((i, *amount)),
+                _ => None,
+            })
+            .collect();
+        (
+            credits.iter().map(|(_, a)| *a).collect(),
+            qb.is_some_and(|q| credits.iter().all(|(i, _)| *i > q)),
+        )
+    }
+
+    fn pending(&self) -> bool {
+        let l = self.w.ledger(&self.id);
+        self.w
+            .node
+            .residue_pending(&self.id, &l, self.net.chain.tip())
+    }
+
+    /// Whole passes, a block apart, until nothing is left to do.
+    async fn drive(&self, passes: usize) {
+        for _ in 0..passes {
+            if let Err(e) = self.w.node.drive_acquired(&self.id).await {
+                tracing::warn!("acquisition pass: {e}");
+            }
+            if self.recorded().is_some() && !self.pending() {
+                return;
+            }
+            self.mine(1);
+        }
+        panic!("not settled: {:?}", self.since());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_winner_credits_the_residue_under_its_new_quorum() {
+    let w = world(|_| Vec::new()).await;
+    let qb = w.settle(6).await.unwrap();
+    let (_, reserves, _, _) = w.vault_of(&qb);
+    assert!(reserves >= OWED + 601_000 + REPEAT_CREDIT_SLACK_MSAT);
+    assert_eq!(w.credits().0, [0u64; 0], "nothing yet");
+    assert!(w.pending());
+    assert_eq!(
+        w.w.node.residue_held(&w.id),
+        Ok(601_000),
+        "promised to nobody"
+    );
+    assert!(
+        w.w.node.older_than_custody(&w.id, 1990) && !w.w.node.older_than_custody(&w.id, 1991),
+        "an offer's payment older than the custody is the residue's"
+    );
+
+    // two passes at once credit each payment once (`credit_lock`)
+    let pass = || w.w.node.credit_residue(&w.id);
+    let (a, b) = tokio::join!(pass(), pass());
+    assert_eq!(a.unwrap().0 + b.unwrap().0, 2);
+    w.drive(6).await;
+    assert_eq!(w.credits(), (vec![300_000, 301_000], true));
+    assert_eq!(w.w.node.residue_held(&w.id), Ok(0));
+    assert!(!w.w.node.older_than_custody(&w.id, 1990));
+    w.w.node.drive_acquired(&w.id).await.unwrap();
+    assert_eq!(w.credits().0.len(), 2, "once");
+    in_step(&w).await;
+    let deposit = deposits_core::compute_deposit_id(&format!("pk({})", kp(96).public_key()));
+    for m in &w.ms {
+        assert_eq!(m.ledger(&w.id).state.deposits[&deposit].balance, 301_000);
+    }
+}
+
+/// The winner is killed as soon as each update is on its log, from its acquire to the last credit,
+/// and goes on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_winner_killed_after_every_step_credits_the_residue_once() {
+    let mut w = world(|_| Vec::new()).await;
+    let (mut kills, mut seen) = (0, w.since().len());
+    for _ in 0..60 {
+        let (node, id) = (w.w.node.clone(), w.id.clone());
+        let pass =
+            tokio::spawn(async move { node.drive_acquired(&id).await.map_err(|e| e.to_string()) });
+        while !pass.is_finished() && w.since().len() == seen {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let killed = !pass.is_finished();
+        pass.abort();
+        let _ = pass.await;
+        if w.since().len() == seen && w.recorded().is_some() && !w.pending() {
+            break;
+        }
+        if killed || w.since().len() != seen {
+            kills += 1;
+            // another node stands in while the dead one's tasks end and its files are let go
+            let dead = std::mem::replace(&mut w.w, w.net.node(200).await);
+            let gone = Arc::downgrade(&dead.node);
+            drop(dead);
+            for _ in 0..500 {
+                if gone.upgrade().is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            w.w = w.net.node(2).await;
+            w.w.start().await;
+        }
+        seen = w.since().len();
+        w.mine(1);
+    }
+    // three members seated, the QuorumBegin, a deposit opened, two credits
+    assert!(kills >= 7, "killed {kills} times: {:?}", w.since());
+    assert_eq!(w.credits(), (vec![300_000, 301_000], true));
+    assert!(!w.pending());
+}
+
+/// An earlier release credited right after the acquire, with no quorum: a chain that did so,
+/// whole, is begun a quorum over, and one that took a millisat more is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn residue_credited_before_the_quorum_begin_stands() {
+    let w = world(|p| credit_of(&p[1], 0)).await;
+    let qb = w.settle(6).await.unwrap();
+    assert!(w.vault_of(&qb).1 >= OWED + 601_000);
+    w.drive(6).await;
+    assert_eq!(w.credits(), (vec![301_000, 300_000], false), "one early");
+
+    let w = world(|p| credit_of(&p[1], 1)).await;
+    w.pass().await.unwrap();
+    w.mine(1);
+    in_step(&w).await;
+    let (vault, sats) = funded(&w);
+    let e = cosign_refusal(&w, &drafted(&w, vault, sats)).await.unwrap();
+    assert!(e.contains("with no quorum to cosign it"), "{e}");
+}
+
+/// The vault the winner's plan funds.
+fn funded(w: &World) -> (OutPoint, u64) {
+    let plan = w.w.node.load_acquisition(&w.id).unwrap();
+    let spend: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&hex::decode(&plan.txs[0]).unwrap()).unwrap();
+    (
+        OutPoint::new(spend.compute_txid(), 0),
+        spend.output[0].value.to_sat(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_hold_the_new_reserves_to_the_residue_on_record() {
+    let w = world(|_| Vec::new()).await;
+    w.pass().await.unwrap();
+    w.mine(1);
+    in_step(&w).await;
+    let (vault, sats) = funded(&w);
+    let with = |reserves: u64| {
+        let mut op = drafted(&w, vault, sats);
+        if let LedgerOperation::QuorumBegin {
+            amount,
+            collateral_amount,
+            ..
+        } = &mut op
+        {
+            (*amount, *collateral_amount) = (reserves, sats * 1000 - reserves);
+        }
+        op
+    };
+    let e = cosign_refusal(&w, &with(OWED + 600_999)).await.unwrap();
+    assert!(e.contains("residue included"), "{e}");
+    assert_eq!(cosign_refusal(&w, &with(OWED + 601_000)).await, None);
+}
+
+/// A chain that is not read says nothing about what is owed: the room is unknown, not free, no
+/// pass ends with the residue done, and it is credited once the chain answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_not_read_is_not_yet_never_nothing_owed() {
+    let w = world(|_| Vec::new()).await;
+    w.settle(6).await.unwrap();
+    let conf = confiscating_acquire_of(&w);
+    for (unread, blind) in [(Some(conf), false), (None, true)] {
+        w.net.chain.unread.lock().unwrap().extend(unread);
+        w.net.chain.blind.store(blind, Ordering::Relaxed);
+        assert!(w.w.node.residue_held(&w.id).is_err());
+        let deposit = [7; 16];
+        let no =
+            w.w.node
+                .check_promise_room(&w.id, "offer", deposit, 1000, true, None);
+        assert!(no.is_some_and(|e| e.contains("not yet")));
+        let _ = w.w.node.drive_acquired(&w.id).await;
+        assert_eq!(w.credits().0, [0u64; 0]);
+        assert!(w.pending());
+        w.net.chain.unread.lock().unwrap().clear();
+        w.net.chain.blind.store(false, Ordering::Relaxed);
+    }
+    w.drive(6).await;
+    assert_eq!(w.credits(), (vec![300_000, 301_000], true));
+}
+
+fn confiscating_acquire_of(w: &World) -> Txid {
+    let h = w.w.ledger(&w.id).history;
+    crate::node::residue::confiscating_acquire(&h)
+        .unwrap()
+        .1
+        .unwrap()
+}
+
+/// The migration an accept waits for, its output confirmed, unknown or not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_whose_output_is_not_read_is_undecided() {
+    let w = world(|_| Vec::new()).await;
+    let l = w.w.ledger(&w.id);
+    let entry = deposits_core::messages::ManifestEntry {
+        deposit_id: [5; 16],
+        amount: 1_000_000,
+        fees: Default::default(),
+        descriptor: "pk(x)".into(),
+    };
+    let made = w.net.chain.fund(w.w.script(), 1000);
+    let mut accept = w.chain.updates.last().unwrap().clone();
+    accept.operator_id = w.w.pk();
+    let source = kp(40);
+    let mut src = Chain::open(&source, "bcrt1qsource", 0, 0);
+    let notice = LedgerOperation::DormancyNotice {
+        rotation_height: 100,
+        migration_receiver: Some(w.w.pk()),
+        manifest_hash: Some([6; 32]),
+        migration_manifest: vec![entry.clone()],
+        dormancy_accept: Some(accept.tlv_encode()),
+        premium: None,
+        receiver_quorum_begin: None,
+    };
+    src.push(&source, notice, 50, &[]);
+    let nu = src.updates.last().unwrap().clone();
+    let spec = VaultSpec {
+        members: vec![kp(41).public_key().to_string()],
+        quorum_expiry: 9000,
+        ledger_hash: hex::encode([1; 32]),
+        protocol_version: deposits_core::ruleset::CURRENT.into(),
+    };
+    let mut qb = begin("bcrt1qnew".into(), made, &spec, Vec::new(), 0, 0);
+    if let LedgerOperation::QuorumBegin {
+        consumed_notice,
+        migration_manifest,
+        migration_receiver,
+        migration_vout,
+        ..
+    } = &mut qb
+    {
+        *consumed_notice = Some(bitcoin::hashes::sha256::Hash::hash(&nu.message).to_byte_array());
+        *migration_manifest = vec![entry];
+        *migration_receiver = Some(w.w.pk());
+        *migration_vout = Some(0);
+    }
+    src.push(&source, qb, 60, &[]);
+    let pair = (nu.tlv_encode(), src.updates.last().unwrap().tlv_encode());
+
+    let mut state = l.state.clone();
+    state.dormancy_accept = Some(deposits_core::types::AcceptState {
+        manifest_hash: [6; 32],
+        expires: 100_000,
+        total: 2_000_000,
+        spk: Vec::new(),
+        premium_deposit: None,
+        source: None,
+        resolved: false,
+        outpoint: None,
+    });
+    let (acquire, conf) = crate::node::residue::confiscating_acquire(&l.history).unwrap();
+    let conf = w.net.chain.get_tx(&conf.unwrap()).unwrap().unwrap();
+    let owed = |conf: &bitcoin::Transaction| {
+        let none: &[Vec<u8>] = &[];
+        let r = w.w.node.residue_of(
+            &state,
+            &l.history,
+            &acquire,
+            conf,
+            Some(pair.clone()),
+            none,
+            none,
+            u64::MAX,
+        );
+        (
+            r.items
+                .iter()
+                .map(|i| (i.msats, i.duty))
+                .collect::<Vec<_>>(),
+            r.undecided.len(),
+        )
+    };
+    assert_eq!(owed(&conf), (vec![(1_000_000, false)], 0), "confirmed");
+    w.net.chain.unread.lock().unwrap().insert(made.txid);
+    assert_eq!(owed(&conf), (vec![], 1), "not read: not yet");
+    let mut swept = conf.clone();
+    swept.input.push(bitcoin::TxIn {
+        previous_output: made,
+        ..Default::default()
+    });
+    assert_eq!(
+        owed(&swept),
+        (vec![(1_000_000, true)], 0),
+        "swept: no need to"
+    );
+    w.net.chain.unread.lock().unwrap().clear();
+    w.net.chain.forget(made.txid);
+    assert_eq!(owed(&conf), (vec![], 0), "never made: nothing");
+}
