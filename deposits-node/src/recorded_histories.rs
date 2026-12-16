@@ -380,16 +380,20 @@ fn recorded_dispute_views() {
             .iter()
             .find(|u| deposits_core::fraud::update_opens_ledger(u, id))?;
         let custody = Custody::of(updates)?;
+        let mut at: std::collections::HashMap<u64, Vec<&SignedLedgerUpdate>> = Default::default();
+        for u in updates.iter().filter(|u| custody.on_chain(u)) {
+            at.entry(u.sequence_number).or_default().push(u);
+        }
         let mut out = vec![open.clone()];
         loop {
             let tip = out.last().unwrap();
-            let mut next: Vec<&SignedLedgerUpdate> = updates
-                .iter()
-                .filter(|u| {
-                    u.sequence_number == tip.sequence_number + 1
-                        && custody.on_chain(u)
-                        && u.previous_hash == tip.chain_hash()
-                })
+            let link = tip.chain_hash();
+            let mut next: Vec<&SignedLedgerUpdate> = at
+                .get(&(tip.sequence_number + 1))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|u| u.previous_hash == link)
                 .collect();
             next.sort_by_key(|u| u.chain_hash());
             next.dedup_by_key(|u| u.chain_hash());
@@ -432,6 +436,7 @@ fn recorded_dispute_views() {
         }
         let (mut ledgers, mut disputed, mut same, mut forked) = (0, 0, 0, 0);
         let mut differ = Vec::new();
+        let mut spread: Vec<String> = Vec::new();
         for (id, paths) in by_ledger {
             if paths.len() < 2 {
                 ledgers += 1;
@@ -458,6 +463,18 @@ fn recorded_dispute_views() {
             }
             disputed += 1;
             let scoped = deposits_core::rotation_order::dispute_scope(&updates);
+            // entries of the current dispute naming different sequences: there "the lowest" (as
+            // deposits-rust reads the fork point) and "the last" (DEP-06, cl-deposits) differ
+            if let Some(c) = Custody::of(&scoped) {
+                let lvs: HashSet<u64> = scoped.iter().filter_map(|u| c.dispute_enter(u)).collect();
+                if lvs.len() > 1 {
+                    spread.push(format!("{} {:?}", &id[..16], {
+                        let mut v: Vec<_> = lvs.into_iter().collect();
+                        v.sort();
+                        v
+                    }));
+                }
+            }
             for set in [&scoped, &updates] {
                 let was = forward(&id32, set);
                 let now = dispute_view(&id32, set).map(|v| {
@@ -476,6 +493,44 @@ fn recorded_dispute_views() {
                 if was == now {
                     same += 1;
                 } else {
+                    if let Some(c) = Custody::of(set) {
+                        let mut on: Vec<&SignedLedgerUpdate> =
+                            set.iter().filter(|u| c.on_chain(u)).collect();
+                        on.sort_by_key(|u| u.sequence_number);
+                        for w in on.windows(2) {
+                            if w[0].sequence_number == w[1].sequence_number {
+                                for u in w {
+                                    println!(
+                                        "    {} seq {} op {} height {} cosigs {} hash {} prev {} content {} cosigners {:?}",
+                                        &id[..8],
+                                        u.sequence_number,
+                                        LedgerOperation::tlv_decode(&u.message)
+                                            .map_or(0, |o| o.discriminant()),
+                                        u.block_height,
+                                        u.cosignatures.len(),
+                                        hex::encode(&u.chain_hash()[..4]),
+                                        hex::encode(&u.previous_hash[..4]),
+                                        hex::encode(&u.content_hash[..4]),
+                                        u.cosignatures
+                                            .iter()
+                                            .map(|c| hex::encode(&c.cosigner_pubkey.serialize()[..3]))
+                                            .collect::<Vec<_>>(),
+                                    );
+                                }
+                            }
+                        }
+                        for u in set.iter().filter(|u| is_enter(u)) {
+                            println!(
+                                "    {} enter by {} seq {} height {} prev {} lvs {:?}",
+                                &id[..8],
+                                hex::encode(&u.operator_id.serialize()[..4]),
+                                u.sequence_number,
+                                u.block_height,
+                                hex::encode(&u.previous_hash[..4]),
+                                c.dispute_enter(u),
+                            );
+                        }
+                    }
                     differ.push(format!(
                         "{} ({}): was {:?} updates, fork point {:?}; now {:?}, {:?}",
                         &id[..16],
@@ -496,5 +551,10 @@ fn recorded_dispute_views() {
         for d in differ {
             println!("  DIFFERS {d}");
         }
+        println!(
+            "  {} disputes whose entries name different sequences{}",
+            spread.len(),
+            spread.iter().take(12).fold(String::new(), |a, s| a + "; " + s)
+        );
     }
 }

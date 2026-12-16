@@ -14,8 +14,28 @@ fn err(msg: impl std::fmt::Display) -> Reply {
     (false, None, Some(msg.to_string()))
 }
 
+/// The chain of a ledger we hold no replica of, out of everything the relays hold under its tag,
+/// ascending: the updates its custodians signed, from the `LedgerOpen` its id derives from
+/// ([`deposits_core::custody::Custody`]). Never the whole set: anyone signs a `DormancyNotice`, a
+/// `QuorumBegin` or a `MigrationCredit` under the tag, and what picked "the notice carrying our
+/// accept", "the receiver's latest QuorumBegin" or "a credit of this migration" out of the set
+/// took a stranger's (a `MigrationCredit` committed for a stranger's manifest; an honest notice
+/// refused; an uncredited migration never proven). Empty when the set does not hold the
+/// `LedgerOpen`: nothing is read from a set whose chain cannot be told.
+pub(crate) fn relay_chain(
+    updates: Vec<deposits_core::SignedLedgerUpdate>,
+) -> Vec<deposits_core::SignedLedgerUpdate> {
+    let Some(custody) = deposits_core::custody::Custody::of(&updates) else {
+        return Vec::new();
+    };
+    let mut chain: Vec<_> = updates.into_iter().filter(|u| custody.on_chain(u)).collect();
+    chain.sort_by_key(|u| u.sequence_number);
+    chain
+}
+
 impl Node {
-    /// A receiver ledger's history, ascending: our replica if we hold one, else the relays'.
+    /// A receiver ledger's history, ascending: our replica if we hold one, else its chain as the
+    /// relays give it ([`relay_chain`]).
     pub(crate) async fn receiver_history(
         &self,
         ledger_id: &str,
@@ -28,10 +48,10 @@ impl Node {
         };
         match local {
             Some(h) => h,
-            None => {
+            None => relay_chain(
                 self.fetch_ledger_updates_paginated_filtered(ledger_id, &[])
-                    .await
-            }
+                    .await,
+            ),
         }
     }
 
