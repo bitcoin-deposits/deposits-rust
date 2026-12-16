@@ -77,7 +77,9 @@ const FORBIDDEN_PATTERNS: &[(&str, &[&str])] = &[
         // creation in handler.rs, which names its block (DEP-02 §Block height and hash):
         // pre-actor at ledger genesis, as above.
         "append_operation_with_block",
-        &["node/dispute.rs", "handler.rs"],
+        // node/sign_once_tests.rs: a #[cfg(test)] module appending to a held ledger directly,
+        // so it can race signers on the update it appended (no actor is involved).
+        &["node/dispute.rs", "handler.rs", "node/sign_once_tests.rs"],
     ),
 ];
 
