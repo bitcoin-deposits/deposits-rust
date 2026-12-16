@@ -691,27 +691,31 @@ impl Node {
         // rotation).
         let total_msats = result.amount.saturating_mul(1000);
         // DEP-06 §Phase 4: an acquirer's first QuorumBegin divides what is left of the claim, with
-        // reserves never below what the ledger owes nor collateral below the members' floor.
+        // reserves never below what the ledger owes (the residue included) nor collateral below the members' floor.
         let acquired = {
             let l = ledger_arc.read().unwrap();
             let s = &l.state;
-            (pre_quorum && s.custody_fork_sequence.is_some()).then(|| {
-                let floor = deposits_core::types::collateral_floor_bps(&s.next_quorum_members);
-                let owed = s.total_deposit_balance();
-                super::acquisition_rules::divide_vault(
+            (pre_quorum && s.custody_fork_sequence.is_some()).then(|| s.clone())
+        };
+        let acquired = match acquired {
+            None => None,
+            Some(s) => {
+                let (owed, hold) = self.acquisition_owed(ledger_id).await?;
+                let split = super::acquisition_rules::size_vault(
                     total_msats,
                     s.reserves_amount,
                     s.collateral_amount,
                     owed,
-                    floor,
-                )
-                .ok_or_else(|| {
+                    hold,
+                    deposits_core::types::collateral_floor_bps(&s.next_quorum_members),
+                );
+                Some(split.ok_or_else(|| {
                     Error::Protocol(format!(
                         "a vault of {total_msats} msat cannot hold the {owed} owed and the \
                          collateral floor"
                     ))
-                })
-            })
+                }))
+            }
         };
         let (reserves_msats, collateral_msats) = if let Some(split) = acquired {
             split?

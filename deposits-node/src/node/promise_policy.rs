@@ -250,6 +250,7 @@ impl Node {
     ) -> Option<String> {
         // Gathered before the ledger is read: the offers' lock is never taken under a ledger's.
         let open = self.open_promises(ledger_id);
+        let residue = self.residue_held(ledger_id);
         let ledger_arc = self.handler.ledgers.lock().unwrap().get(ledger_id)?.clone();
         let ledger = ledger_arc.read().unwrap();
         let state = &ledger.state;
@@ -269,7 +270,7 @@ impl Node {
             what,
             state.reserves_amount,
             super::operations::ledger_obligation_msats(state),
-            self.accepted_msats(state),
+            self.accepted_msats(state).saturating_add(residue),
             &open,
             &|d| state.deposits.get(d).map_or(0, |d| d.balance),
             &request,
@@ -280,6 +281,7 @@ impl Node {
     /// An operator's own credit (an admin command) must leave room for what it has promised.
     pub(crate) fn check_direct_credit_room(&self, ledger_id: &str, amount: u64) -> Option<String> {
         let open = self.open_promises(ledger_id);
+        let residue = self.residue_held(ledger_id);
         let ledger_arc = self.handler.ledgers.lock().unwrap().get(ledger_id)?.clone();
         let ledger = ledger_arc.read().unwrap();
         let state = &ledger.state;
@@ -288,9 +290,10 @@ impl Node {
         {
             return None;
         }
-        let promised = open.iter().fold(self.accepted_msats(state), |a, p| {
-            a.saturating_add(p.amount)
-        });
+        let promised = open.iter().fold(
+            self.accepted_msats(state).saturating_add(residue),
+            |a, p| a.saturating_add(p.amount),
+        );
         refuse_promise(
             "credit",
             state.reserves_amount,

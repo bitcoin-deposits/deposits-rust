@@ -171,6 +171,7 @@ fn unhonoured_obligation_matches_cl() {
     let mut n = 0;
     let mut output = None;
     let mut hashes: HashMap<(String, String), String> = HashMap::new();
+    let mut forks: HashMap<String, Vec<SignedLedgerUpdate>> = HashMap::new();
     let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
     for line in include_str!("vectors/unhonoured_obligation.txt").lines() {
         if line.starts_with('#') || line.is_empty() {
@@ -197,12 +198,24 @@ fn unhonoured_obligation_matches_cl() {
             .map(|u| (u.block_hash, u.block_height))
             .collect();
         let chain = common::Chain(&blocks, output.clone());
+        let fork = |kind: &str| match kind {
+            "late-on-a-fork" => forks["3"].clone(),
+            "late-on-an-unarmed-fork" => forks["5"].clone(),
+            _ => Vec::new(),
+        };
+        let proven = |kind: &str| match kind {
+            "migration" => String::new(),
+            "payment" => kv["payment"].clone(),
+            _ => kv["late"].clone(),
+        };
         match w[0] {
             "update" => history.push(dec(w[1])),
             "output" => output = Some(common::Output::parse(&w)),
-            "payment" => {
-                kv.insert("payment".into(), line[8..].to_string());
+            "payment" | "late" => {
+                kv.insert(w[0].into(), line[w[0].len() + 1..].to_string());
             }
+            // another participant's fork of the dispute, by whose it is
+            "fork" => forks.entry(w[1].to_string()).or_default().push(dec(w[2])),
             "offer" => {
                 let json = &line[line.find(" json ").unwrap() + 6..];
                 let p: FraudProof = serde_json::from_str(json).unwrap();
@@ -250,18 +263,16 @@ fn unhonoured_obligation_matches_cl() {
                     .cloned()
                     .collect();
                 let (nu, qu) = (dec(&kv["notice"]), dec(&kv["qb"]));
-                let p = if w[1] == "migration" {
-                    unhonoured_obligation_proof(&h, &acquire(), &conf(), Some(&nu), Some(&qu), None)
-                } else {
-                    unhonoured_obligation_proof(
-                        &h,
-                        &acquire(),
-                        &conf(),
-                        None,
-                        None,
-                        Some(&kv["payment"]),
-                    )
-                };
+                let (mig, paid) = (w[1] == "migration", proven(w[1]));
+                let p = unhonoured_obligation_proof(
+                    &h,
+                    &acquire(),
+                    &conf(),
+                    mig.then_some(&nu),
+                    mig.then_some(&qu),
+                    (!mig).then_some(paid.as_str()),
+                    &fork(w[1]),
+                );
                 let got = p.map_or("none".to_string(), |p| match p.evidence {
                     FraudEvidence::UnhonouredObligation { proof_update, .. } => {
                         dec(&proof_update).sequence_number.to_string()
@@ -286,11 +297,7 @@ fn unhonoured_obligation_matches_cl() {
                             String::new()
                         },
                         source_qb_update: if mig { kv["qb"].clone() } else { String::new() },
-                        uncredited_proof: if mig {
-                            String::new()
-                        } else {
-                            kv["payment"].clone()
-                        },
+                        uncredited_proof: proven(w[1]),
                         acquire_update: hex::encode(acquire().tlv_encode()),
                         confiscation_tx: kv["confiscation"].clone(),
                         proof_update: hex::encode(pu.tlv_encode()),
@@ -303,7 +310,7 @@ fn unhonoured_obligation_matches_cl() {
                     w[1]
                 );
                 assert!(!proof.requires_embedding());
-                let v = verify_unhonoured_obligation(&proof, &history, &chain);
+                let v = verify_unhonoured_obligation(&proof, &history, &fork(w[1]), &chain);
                 assert_eq!(v.is_ok(), w[4] == "1", "{} verdict at {seq}: {v:?}", w[1]);
                 hashes.insert((w[1].to_string(), w[2].to_string()), w[6].to_string());
                 n += 1;

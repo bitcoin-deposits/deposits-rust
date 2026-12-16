@@ -1684,15 +1684,13 @@ async fn a_credit_older_than_memory_is_still_a_credit() {
         // the deposed operator's last update: what it signed without the credit
         spread(m, &cast(proof(&w.chain, enter - 1)), 1).await;
         trim(&w.w, &w.id, enter);
-        let claim = w.net.chain.get_tx(&w.claim.txid).unwrap().unwrap();
-        let lottery = claim.input[0].previous_output.txid;
-        let n = w
-            .w
-            .node
-            .credit_residue(&w.id, &w.id, lottery)
-            .await
-            .unwrap();
-        assert_eq!(n, expect, "credited by the custodian");
+        let lottery = {
+            let claim = w.net.chain.get_tx(&w.claim.txid).unwrap().unwrap();
+            claim.input[0].previous_output.txid
+        };
+        let (owed, _) = w.w.node.residue_owed(&w.id).await.unwrap().unwrap();
+        assert!(owed.undecided.is_empty(), "{owed:?}");
+        assert_eq!(owed.items.len(), expect, "owed by the custodian");
 
         // The ledger as the dispute met it, its vault unspent, a while after the credits.
         w.net.chain.forget(lottery);

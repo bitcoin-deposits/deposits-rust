@@ -3997,10 +3997,127 @@ pub fn chain_through(
     Some(out)
 }
 
+/// DEP-06 §Residue: the block a new operator's residue is due at. Nothing is credited before its
+/// `QuorumBegin`, so one whose quorum took most of the time keeps half of it from there.
+/// Vector: `winner_residue.json`, `due`.
+pub fn residue_due(
+    acquire_height: u32,
+    service_response_blocks: u32,
+    quorum_begin_height: u32,
+) -> u32 {
+    acquire_height
+        .saturating_add(service_response_blocks)
+        .max(quorum_begin_height.saturating_add(service_response_blocks.div_ceil(2)))
+}
+
+/// The first `QuorumBegin` after the `DisputeAcquire` at `acquired`.
+pub fn acquirer_quorum_begin(
+    history: &[crate::types::SignedLedgerUpdate],
+    acquired: u64,
+) -> Option<&crate::types::SignedLedgerUpdate> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    history
+        .iter()
+        .filter(|u| u.sequence_number > acquired)
+        .filter(|u| {
+            matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::QuorumBegin { .. })
+            )
+        })
+        .min_by_key(|u| u.sequence_number)
+}
+
+/// The uncredited payments on record for the custody change at `acquired`, as proof JSON
+/// (DEP-06 §Residue): on the custodian's own chain since the `QuorumBegin` whose vault was
+/// confiscated, then on `forks`, other forks of the ledger, each author's its own: a participant's
+/// in that dispute, which entered at a fork point since that `QuorumBegin` and armed above the
+/// record.
+pub fn recorded_payments(
+    history: &[crate::types::SignedLedgerUpdate],
+    acquired: u64,
+    forks: &[crate::types::SignedLedgerUpdate],
+) -> Vec<Vec<u8>> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    let vault = history
+        .iter()
+        .filter(|u| u.sequence_number < acquired)
+        .filter(|u| {
+            matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::QuorumBegin { .. })
+            )
+        })
+        .map(|u| u.sequence_number)
+        .max();
+    let since = |seq: u64| vault.is_none_or(|v| seq > v);
+    let record = |u: &crate::types::SignedLedgerUpdate| match LedgerOperation::tlv_decode(
+        &u.message,
+    ) {
+        Ok(LedgerOperation::ObligationRecord {
+            uncredited_proof: Some(json),
+            ..
+        }) => Some(json),
+        _ => None,
+    };
+    let mut out: Vec<Vec<u8>> = history
+        .iter()
+        .filter(|u| u.sequence_number < acquired && since(u.sequence_number))
+        .filter_map(record)
+        .collect();
+    let mut others = std::collections::HashMap::new();
+    for u in forks {
+        match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::DisputeEnter {
+                last_valid_sequence,
+                ..
+            }) => others
+                .entry(u.operator_id)
+                .or_insert_with(|| (Vec::new(), Vec::new()))
+                .0
+                .push((u.sequence_number, last_valid_sequence)),
+            Ok(LedgerOperation::DisputeArmed { .. }) => others
+                .entry(u.operator_id)
+                .or_insert_with(|| (Vec::new(), Vec::new()))
+                .1
+                .push(u.sequence_number),
+            _ => {}
+        }
+    }
+    for u in forks {
+        let Some((enters, arms)) = others.get(&u.operator_id) else {
+            continue;
+        };
+        let seq = u.sequence_number;
+        let entered = enters.iter().filter(|(s, _)| *s < seq).max();
+        if entered.is_some_and(|(_, at)| vault.is_none_or(|v| *at >= v) && *at < acquired)
+            && arms.iter().any(|s| *s > seq)
+        {
+            out.extend(record(u));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|j| seen.insert(j.clone()));
+    out
+}
+
+/// Whether one of `records` ([`recorded_payments`]) is about the payment `txid`:`vout`.
+fn payment_recorded(records: &[Vec<u8>], txid: &[u8; 32], vout: u32) -> bool {
+    records.iter().any(|j| {
+        serde_json::from_slice::<FraudProof>(j).is_ok_and(|p| {
+            matches!(&p.evidence, FraudEvidence::UncreditedOnchain { txid: t, vout: v, .. }
+                if *v == vout && parse_hex32(t, "txid").is_ok_and(|t| t == *txid))
+        })
+    })
+}
+
 /// DEP-06 producer: an `UnhonouredObligation` against the new operator (`acquire`'s custodian)
-/// whose `history` (ascending) has an update its governing service_response_blocks past the
-/// acquire without crediting the residue — of a dangling migration (`notice`, `qb`) or a
-/// proven-uncredited payment (`uncredited_proof`, its JSON) — that `confiscation_tx` did not pay.
+/// whose `history` (ascending) has an update past the residue's deadline ([`residue_due`]) without
+/// crediting it — of a dangling migration (`notice`, `qb`) or a proven-uncredited payment
+/// (`uncredited_proof`, its JSON; on record, with `forks` as for [`recorded_payments`]) — that
+/// `confiscation_tx` did not pay.
 /// Mirrors cl-deposits' `unhonoured-obligation-proof`.
 pub fn unhonoured_obligation_proof(
     history: &[crate::types::SignedLedgerUpdate],
@@ -4009,6 +4126,7 @@ pub fn unhonoured_obligation_proof(
     notice: Option<&crate::types::SignedLedgerUpdate>,
     qb: Option<&crate::types::SignedLedgerUpdate>,
     uncredited_proof: Option<&str>,
+    forks: &[crate::types::SignedLedgerUpdate],
 ) -> Option<FraudProof> {
     use crate::messages::LedgerOperation;
     use crate::tlv::{TlvDecode, TlvEncode};
@@ -4021,10 +4139,18 @@ pub fn unhonoured_obligation_proof(
     {
         return None;
     }
+    if owed.payment {
+        let records = recorded_payments(history, acquire.sequence_number, forks);
+        if !payment_recorded(&records, &owed.txid, owed.vout) {
+            return None;
+        }
+    }
     let srb = governing_service_response_blocks(history, acquire.sequence_number);
+    let begun = acquirer_quorum_begin(history, acquire.sequence_number)?;
+    let due = residue_due(acquire.block_height, srb, begun.block_height);
     let pu = history
         .iter()
-        .rfind(|u| u.block_height >= acquire.block_height.saturating_add(srb))?;
+        .rfind(|u| u.sequence_number > begun.sequence_number && u.block_height >= due)?;
     if obligation_credited(history, &owed, acquire.sequence_number, pu.sequence_number) {
         return None;
     }
@@ -4050,11 +4176,14 @@ pub fn unhonoured_obligation_proof(
 
 /// Verify an `UnhonouredObligation` (DEP-06 §Confiscation obligations): the accused took custody
 /// (a DisputeAcquire naming the confiscation), a dangling migration's residue was not paid by
-/// that confiscation, and the accused signed `proof_update` its governing
-/// service_response_blocks after the acquire without crediting it.
+/// that confiscation, and the accused began a quorum and signed `proof_update` past the residue's
+/// deadline ([`residue_due`]) without crediting it. A payment must be on record
+/// ([`recorded_payments`], with `forks`): one proven later is nothing the accused could have known
+/// of.
 pub fn verify_unhonoured_obligation(
     proof: &FraudProof,
     history: &[crate::types::SignedLedgerUpdate],
+    forks: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
 ) -> Result<(), String> {
     use crate::messages::LedgerOperation;
@@ -4155,8 +4284,31 @@ pub fn verify_unhonoured_obligation(
             "the proof update is fewer than {srb} blocks after the custody change"
         ));
     }
+    let begun = acquirer_quorum_begin(history, au.sequence_number)
+        .filter(|b| b.sequence_number < pu.sequence_number)
+        .ok_or(
+            "the accused has begun no quorum before the proof update: no residue is due yet",
+        )?;
+    if ph < residue_due(ah, srb, begun.block_height) {
+        return Err(format!(
+            "the proof update is fewer than {} blocks after the accused's QuorumBegin",
+            srb.div_ceil(2)
+        ));
+    }
     if obligation_credited(history, &owed, au.sequence_number, pu.sequence_number) {
         return Err("the residue was credited: not fraud".into());
+    }
+    if owed.payment
+        && !payment_recorded(
+            &recorded_payments(history, au.sequence_number, forks),
+            &owed.txid,
+            owed.vout,
+        )
+    {
+        // a fork that carries the record may yet reach us
+        return Err(format!(
+            "{NO_VERDICT}the payment is on no record before the custody change that we hold"
+        ));
     }
     Ok(())
 }
@@ -4703,7 +4855,8 @@ pub fn verify_fraud_evidence(
                     &proof.ledger_id[..16.min(proof.ledger_id.len())]
                 )
             })?;
-            verify_unhonoured_obligation(proof, &accused_history, block_oracle)?;
+            let forks = ledgers.ledger_forks(&proof.ledger_id);
+            verify_unhonoured_obligation(proof, &accused_history, &forks, block_oracle)?;
         }
         FraudProofType::QuorumExpired => {
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
