@@ -392,6 +392,8 @@ struct PendingConfiscation {
     lottery_address: String,
     /// Ledger prefix (for logging)
     ledger_prefix: String,
+    /// The whole ledger id, for what we owe when nobody signs.
+    ledger_id: String,
     /// When we sent the request (for timeout)
     created_at: std::time::Instant,
     /// DEP-03 §Confiscation ladder: a floor for the height the broadcast schedule counts from,
@@ -787,6 +789,8 @@ mod ledger_bound_tests;
 #[cfg(test)]
 mod sign_once_tests;
 #[cfg(test)]
+mod sibling_tests;
+#[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;
@@ -810,6 +814,7 @@ pub mod replacement_collateral;
 pub mod request_handlers;
 pub mod rung_recovery;
 pub mod rung_signatures;
+pub(crate) mod siblings;
 pub mod vault_watch;
 pub mod write_ahead;
 pub mod yield_backfill;

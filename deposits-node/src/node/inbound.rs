@@ -774,6 +774,7 @@ impl Node {
 
         // Index in event store (content-addressed, handles dedup + validation)
         let is_new = self.handler.insert_event(&inbound.update);
+        self.keep_fork_update(&inbound.ledger_id, &inbound.update);
         // Record the Nostr `created_at` we observed so any future
         // resync re-broadcasts pin to the same timestamp and the
         // relay can dedupe by event id. Idempotent at the event-store
@@ -1618,6 +1619,9 @@ impl Node {
                 ..
             } => {
                 needed.insert(fault_ledger_id.clone());
+            }
+            deposits_core::fraud::FraudEvidence::ForkEquivocation { .. } => {
+                needed.extend(broadcast.proof.disputed_ledger());
             }
             deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend {
                 spent_ledger_id, ..
@@ -3769,7 +3773,19 @@ impl crate::node::Node {
             };
             judged.push((k, reason, v));
         }
-        GroundsVerdicts::from_judged(updates, judged)
+        let mut v = GroundsVerdicts::from_judged(updates, judged);
+        // DEP-03 "Conflicting arms": also what we hold of a fork its author has superseded, which
+        // `updates` no longer carry.
+        if deposits_core::types::ruleset_canonical_arms(&v.ruleset) {
+            if let (Some(u), Some(q)) = (
+                updates.first(),
+                deposits_core::rotation_order::dispute_quorum_begin_seq(updates),
+            ) {
+                let held = self.conflicting_armers(&hex::encode(u.ledger_id), q);
+                v.conflicting.extend(held);
+            }
+        }
+        v
     }
 
     /// The lottery's recovery voters and threshold, judged with this node's grounds verdicts

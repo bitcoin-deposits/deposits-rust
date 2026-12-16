@@ -1259,6 +1259,12 @@ impl Node {
             .ok_or_else(|| Error::Protocol("Fork ledger not found after creation".to_string()))?;
         let current_block = self.wallet.get_block_height().unwrap_or(0);
         let block_hash = self.wallet.get_block_hash().unwrap_or([0u8; 32]);
+        if self.own_arms_conflict(ledger_id, last_valid_seq) {
+            return Err(Error::Protocol(format!(
+                "two of our arms of {} conflict: we arm it no more (DEP-03 \"Conflicting arms\")",
+                &ledger_id[..16.min(ledger_id.len())]
+            )));
+        }
 
         // Track whether we actually added new operations (to avoid re-broadcast loops)
         let mut added_new_operations = false;
@@ -4026,6 +4032,8 @@ impl Node {
                             "Confiscation request for {} timed out, will re-initiate",
                             prefix
                         );
+                        // Refused or unanswered: the voters may have counted other arms than we did.
+                        self.owe_counted_arms(&pc.ledger_id);
                         drop(pending);
                         self.pending_confiscations.lock().unwrap().remove(&prefix);
                         continue;
@@ -4886,6 +4894,7 @@ impl Node {
                     taproot_output,
                     lottery_address: lottery_output.address.to_string(),
                     ledger_prefix: ledger_prefix.to_string(),
+                    ledger_id: ledger_id.clone(),
                     created_at: std::time::Instant::now(),
                     h_c,
                 };
@@ -4964,6 +4973,7 @@ impl Node {
                 taproot_output,
                 lottery_address: lottery_output.address.to_string(),
                 ledger_prefix: ledger_prefix.to_string(),
+                ledger_id: ledger_id.clone(),
                 created_at: std::time::Instant::now(),
                 h_c,
             };
@@ -4980,9 +4990,11 @@ impl Node {
                 .unwrap()
                 .insert(ledger_prefix.to_string(), pending);
             // DEP-03 §Arm manifests: the arm set we proposed from.
-            for r in &rungs {
-                self.publish_confiscation_manifest(&ledger_id, r, None)
-                    .await;
+            if deposits_core::types::ruleset_strict_lottery(&grounds.ruleset) {
+                let arms = super::armers::manifest_of(&armer_set, &grounds.ruleset);
+                for r in &rungs {
+                    self.publish_arm_manifest(&ledger_id, r, 1, &arms).await;
+                }
             }
         }
     }
@@ -6922,6 +6934,11 @@ impl Node {
     ) -> Result<(), String> {
         use bitcoin::hashes::{hash160, Hash};
         use deposits_core::messages::LedgerOperation;
+        if super::fork_publish::fork_key_last_valid_seq(fork_key)
+            .is_some_and(|lvs| self.own_arms_conflict(ledger_id, lvs))
+        {
+            return Err("two of our arms conflict (DEP-03 \"Conflicting arms\")".into());
+        }
         let fork_arc = self
             .handler
             .ledgers

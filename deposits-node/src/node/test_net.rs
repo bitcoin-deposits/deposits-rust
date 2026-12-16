@@ -368,7 +368,13 @@ impl TestNet {
 
     /// A node of this net, listening.
     pub async fn node(&self, seed: u8) -> TestNode {
-        let config = self.config(seed);
+        self.node_reading(seed, None).await
+    }
+
+    /// A node that also reads `relay`, which the others do not.
+    pub async fn node_reading(&self, seed: u8, relay: Option<String>) -> TestNode {
+        let mut config = self.config(seed);
+        config.relays.extend(relay);
         std::fs::create_dir_all(&config.data_dir).unwrap();
         let secret = crate::node_cli::derive_operator_secret(&config.seed, config.network).unwrap();
         let node = Arc::new(Node::new(config).await.unwrap());
@@ -510,6 +516,17 @@ pub(crate) struct Chain {
 
 impl Chain {
     pub fn open(kp: &Keypair, reserves: &str, amount: u64, collateral: u64) -> Self {
+        let current = deposits_core::ruleset::CURRENT;
+        Self::open_under(current, kp, reserves, amount, collateral)
+    }
+
+    pub fn open_under(
+        ruleset: &str,
+        kp: &Keypair,
+        reserves: &str,
+        amount: u64,
+        collateral: u64,
+    ) -> Self {
         let id =
             deposits_core::types::LedgerState::compute_ledger_id(&kp.public_key(), reserves, 0);
         let mut c = Chain {
@@ -524,7 +541,7 @@ impl Chain {
             genesis_block: 0,
             reserves_amount: amount,
             collateral_amount: collateral,
-            protocol_version: Some(deposits_core::ruleset::CURRENT.into()),
+            protocol_version: Some(ruleset.into()),
         };
         c.push(kp, op, 10, &[]);
         c

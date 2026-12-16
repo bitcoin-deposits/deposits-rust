@@ -68,7 +68,7 @@ pub fn dispute_view(
             .filter(|u| u.operator_id == d && custody.disputant(u))
             .cloned()
             .collect();
-        mine.sort_by_key(|u| u.sequence_number);
+        mine.sort_by_cached_key(|u| (u.sequence_number, u.chain_hash()));
         mine.dedup_by_key(|u| u.chain_hash());
         out.extend(mine);
     }
@@ -186,7 +186,7 @@ fn rebuild_matching_in(
     spend: &Transaction,
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
-    manifest: Option<&[(bitcoin::secp256k1::PublicKey, u64)]>,
+    manifest: Option<&[super::armers::NamedArm]>,
 ) -> Result<(), String> {
     rebuild_set_in(
         chain,
@@ -210,7 +210,7 @@ pub fn rebuild_arm_set(
     spend: &Transaction,
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
-) -> Result<Vec<(bitcoin::secp256k1::PublicKey, u64)>, String> {
+) -> Result<Vec<super::armers::NamedArm>, String> {
     let updates = &*before_custody_left(updates, spend);
     let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
     rebuild_set_in(
@@ -234,12 +234,31 @@ fn rebuild_set_in(
     spend: &Transaction,
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
-    manifest: Option<&[(bitcoin::secp256k1::PublicKey, u64)]>,
-) -> Result<Vec<(bitcoin::secp256k1::PublicKey, u64)>, String> {
+    manifest: Option<&[super::armers::NamedArm]>,
+) -> Result<Vec<super::armers::NamedArm>, String> {
     use deposits_core::tapscript_reserves::{
         build_confiscation_ladder, confiscation_feerate, ConfiscationTxParams, LotteryScriptBuilder,
     };
     let view = dispute_view(ledger_id, updates).ok_or("no LedgerOpen for this ledger")?;
+    // DEP-03 §"Siblings on a fork": without a manifest, the arms on the branches that count first (a
+    // builder's), then each armer's latest on any branch.
+    if manifest.is_none() && deposits_core::types::ruleset_canonical_arms(&grounds.ruleset) {
+        let counted = deposits_core::siblings::counted_updates(&view);
+        if counted.len() != view.len() {
+            if let Ok(arms) = rebuild_set_in(
+                chain,
+                ledger_id,
+                &counted,
+                network,
+                spend,
+                spend_height,
+                grounds,
+                None,
+            ) {
+                return Ok(arms);
+            }
+        }
+    }
     let custody = Custody::of(&view).ok_or("no LedgerOpen for this ledger")?;
     // The operator the vault's quorum began under, whom the dispute accuses (DEP-06 §Phase 4).
     let operator = custody.operator();
@@ -463,11 +482,7 @@ fn rebuild_set_in(
         );
         let spend_txid = spend.compute_txid();
         if ladder.iter().any(|r| r.compute_txid() == spend_txid) {
-            return Ok(set
-                .participants
-                .iter()
-                .map(|a| (a.key, a.arm_seq))
-                .collect());
+            return Ok(super::armers::manifest_of(&set, &grounds.ruleset));
         }
         let rebuilt = ladder[0].clone();
         if closest.is_none() {
@@ -500,7 +515,7 @@ pub fn rebuild_matching_manifest(
     spend: &Transaction,
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
-    manifests: &[Vec<(bitcoin::secp256k1::PublicKey, u64)>],
+    manifests: &[Vec<super::armers::NamedArm>],
 ) -> Result<usize, String> {
     if !deposits_core::types::ruleset_strict_lottery(&grounds.ruleset) {
         return Err("arm manifests are read only under strict-lottery-v8".into());
@@ -529,9 +544,11 @@ pub fn rebuild_matching_manifest(
     ))
 }
 
-fn manifest_queue() -> &'static std::sync::Mutex<Vec<(String, Transaction)>> {
-    static Q: std::sync::OnceLock<std::sync::Mutex<Vec<(String, Transaction)>>> =
-        std::sync::OnceLock::new();
+/// A ledger, a spend of it we signed, and the arms we judged it by.
+type OwedManifest = (String, Transaction, Vec<super::armers::NamedArm>);
+
+fn manifest_queue() -> &'static std::sync::Mutex<Vec<OwedManifest>> {
+    static Q: std::sync::OnceLock<std::sync::Mutex<Vec<OwedManifest>>> = std::sync::OnceLock::new();
     Q.get_or_init(Default::default)
 }
 
@@ -585,13 +602,13 @@ impl crate::node::Node {
         &self,
         ledger_id: &str,
         round: u32,
-    ) -> Vec<Vec<(bitcoin::secp256k1::PublicKey, u64)>> {
+    ) -> Vec<Vec<super::armers::NamedArm>> {
         let events = self
             .nostr
             .fetch_spend_challenge_events(deposits_nostr::KIND_CHALLENGE_ANSWER, ledger_id)
             .await
             .unwrap_or_default();
-        let mut out: Vec<Vec<(bitcoin::secp256k1::PublicKey, u64)>> = Vec::new();
+        let mut out: Vec<Vec<super::armers::NamedArm>> = Vec::new();
         for v in events {
             if v.get("round").and_then(|r| r.as_u64()).unwrap_or(1) != round as u64 {
                 continue;
@@ -602,7 +619,7 @@ impl crate::node::Node {
             if m.is_empty() {
                 continue;
             }
-            m.sort_by_key(|(k, _)| k.serialize());
+            m.sort_by_key(|(k, _, _)| k.serialize());
             if !out.contains(&m) {
                 out.push(m);
             }
@@ -617,7 +634,7 @@ impl crate::node::Node {
         ledger_id: &str,
         spend: &Transaction,
         round: u32,
-        armers: &[(bitcoin::secp256k1::PublicKey, u64)],
+        armers: &[super::armers::NamedArm],
     ) {
         use std::sync::{Mutex, OnceLock};
         static SENT: OnceLock<Mutex<std::collections::HashSet<bitcoin::Txid>>> = OnceLock::new();
@@ -633,7 +650,13 @@ impl crate::node::Node {
         }
         let arms: Vec<serde_json::Value> = armers
             .iter()
-            .map(|(k, q)| serde_json::json!({"armer": k.to_string(), "seq": q}))
+            .map(|(k, q, digest)| {
+                let mut a = serde_json::json!({"armer": k.to_string(), "seq": q});
+                if let Some(d) = digest {
+                    a["digest"] = hex::encode(d).into();
+                }
+                a
+            })
             .collect();
         let anchor = deposits_core::tapscript_reserves::anchor_of(spend)
             .map(hex::encode)
@@ -729,17 +752,21 @@ impl crate::node::Node {
 
     /// Queue a spend whose manifest we owe (a request handler answers first; the periodic loop
     /// publishes, [`Self::publish_queued_manifests`]).
-    pub(crate) fn queue_confiscation_manifest(ledger_id: &str, spend: Transaction) {
+    pub(crate) fn queue_confiscation_manifest(
+        ledger_id: &str,
+        spend: Transaction,
+        arms: Vec<super::armers::NamedArm>,
+    ) {
         manifest_queue()
             .lock()
             .unwrap()
-            .push((ledger_id.to_string(), spend));
+            .push((ledger_id.to_string(), spend, arms));
     }
 
     pub(crate) async fn publish_queued_manifests(&self) {
-        let q: Vec<(String, Transaction)> = std::mem::take(&mut *manifest_queue().lock().unwrap());
-        for (id, tx) in q {
-            self.publish_confiscation_manifest(&id, &tx, None).await;
+        let q: Vec<OwedManifest> = std::mem::take(&mut *manifest_queue().lock().unwrap());
+        for (id, tx, arms) in q {
+            self.publish_arm_manifest(&id, &tx, 1, &arms).await;
         }
     }
 
@@ -1039,7 +1066,7 @@ mod tests {
                     &grounds,
                 )
             } else {
-                let m: Vec<(bitcoin::secp256k1::PublicKey, u64)> = manifest
+                let m: Vec<crate::node::armers::NamedArm> = manifest
                     .split(',')
                     .map(|e| {
                         let (k, q) = e.split_once(':').unwrap();
@@ -1047,6 +1074,7 @@ mod tests {
                             bitcoin::secp256k1::PublicKey::from_slice(&hex::decode(k).unwrap())
                                 .unwrap(),
                             q.parse().unwrap(),
+                            None,
                         )
                     })
                     .collect();

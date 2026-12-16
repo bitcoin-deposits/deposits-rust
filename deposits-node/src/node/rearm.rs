@@ -356,7 +356,7 @@ impl Node {
         prev_height: u32,
         prev_revealed: bool,
         tip: u32,
-    ) -> Option<Vec<(bitcoin::secp256k1::PublicKey, u64)>> {
+    ) -> Option<Vec<super::armers::NamedArm>> {
         let chain = self.wallet.chain_backend();
         let o = rearm_round_opens(prev_height, prev_revealed);
         let rows = super::armers::arm_rows(&view.updates);
@@ -377,13 +377,10 @@ impl Node {
         };
         let (_, opens, closes) =
             rearm_round_window(o, view.arm_window, tip, |a, b| set_at(a, b).is_some())?;
-        Some(
-            set_at(opens, closes)?
-                .participants
-                .iter()
-                .map(|a| (a.key, a.arm_seq))
-                .collect(),
-        )
+        Some(super::armers::manifest_of(
+            &set_at(opens, closes)?,
+            &view.grounds.ruleset,
+        ))
     }
 
     /// Round `round`'s lottery from a published arm manifest: one valid in a window of the round
@@ -668,6 +665,7 @@ impl Node {
                     ledger_prefix,
                     reason
                 );
+                self.owe_counted_arms(&request.ledger_id);
                 (false, None, Some(reason))
             }
         }
@@ -682,7 +680,7 @@ impl Node {
             u32,
             usize,
             bitcoin::Transaction,
-            Vec<(bitcoin::secp256k1::PublicKey, u64)>,
+            Vec<super::armers::NamedArm>,
         ),
         String,
     > {
@@ -1121,6 +1119,7 @@ impl Node {
     /// a round, not the dispute). cl's `drive-rearms`.
     pub(crate) async fn drive_rearms(&self) {
         self.publish_queued_manifests().await;
+        self.publish_siblings().await;
         // Arming, proposing and claiming re-arm rounds are not yet regtest-verified
         // (cl-deposits redteam/check-rearm-rust.sh): off unless DEPOSITS_REARM_DRIVE=1.
         if std::env::var("DEPOSITS_REARM_DRIVE").ok().as_deref() != Some("1") {

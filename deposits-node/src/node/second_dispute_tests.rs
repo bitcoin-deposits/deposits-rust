@@ -275,7 +275,7 @@ fn each_confiscation_is_judged_against_the_operator_of_its_vault() {
         )
         .unwrap();
         let mut got: Vec<String> =
-            set.iter().map(|(k, _)| k.x_only_public_key().0.to_string()).collect();
+            set.iter().map(|(k, _, _)| k.x_only_public_key().0.to_string()).collect();
         got.sort();
         let mut want = strings(&e["armers"]);
         want.sort();
@@ -320,7 +320,7 @@ async fn a_cheating_custodians_confiscation_is_rebuilt() {
         let mut got: Vec<String> = rebuild(&tx)
             .unwrap_or_else(|why| panic!("{name}: {why}"))
             .iter()
-            .map(|(k, _)| k.x_only_public_key().0.to_string())
+            .map(|(k, _, _)| k.x_only_public_key().0.to_string())
             .collect();
         got.sort();
         assert_eq!(got, strings(&e["armers"]), "{name}");

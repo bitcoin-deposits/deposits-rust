@@ -360,6 +360,8 @@ pub struct DepositsHandler {
     /// DEP-06 §Spend challenge: updates published (Kind 9112) as answers to challenges of a
     /// ledger's vault spends, by ledger id.
     pub spend_answers: Mutex<HashMap<String, Vec<deposits_core::types::SignedLedgerUpdate>>>,
+    /// DEP-03 §"Siblings on a fork": what we hold of members that signed twice on one parent.
+    pub(crate) siblings: Mutex<crate::node::siblings::SiblingStore>,
     /// Challenges we answered (ledger id : txid), and when the answer pass last ran.
     pub answered_challenges: Mutex<std::collections::HashSet<String>>,
     pub challenge_answer_pass: Mutex<Option<std::time::Instant>>,
@@ -531,6 +533,7 @@ impl DepositsHandler {
         // RAM cap (below) so the daemon comes back up in the same steady state
         // it maintains after a compaction: full chain on disk, capped in RAM.
         let ledgers = Self::load_ledgers_from_disk(&data_dir);
+        let siblings = crate::node::siblings::SiblingStore::load(&data_dir);
 
         // Populate event store from the FULL loaded history (before capping RAM)
         // so the resync/heal live cache holds every event up to the store's own
@@ -618,6 +621,7 @@ impl DepositsHandler {
             rotation_backoff: Mutex::new(HashMap::new()),
             republished_for_refusal: Mutex::new(HashMap::new()),
             spend_answers: Mutex::new(HashMap::new()),
+            siblings: Mutex::new(siblings),
             answered_challenges: Mutex::new(std::collections::HashSet::new()),
             challenge_answer_pass: Mutex::new(None),
             rotation_lookups: Mutex::new(std::collections::HashSet::new()),

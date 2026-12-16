@@ -51,6 +51,8 @@ pub struct Armer {
     pub arm_height: u32,
     /// Sequence of that `DisputeArmed` on the armer's fork.
     pub arm_seq: u64,
+    /// Its operator digest: which arm it is among siblings (`confirmed-vault-v10`).
+    pub digest: [u8; 32],
     pub collateral: Option<ReplacementCollateral>,
 }
 
@@ -152,6 +154,37 @@ pub struct ArmRow<K> {
     pub seq: u64,
     pub height: u32,
     pub round: u32,
+    /// Its operator digest; two arms of one armer at one sequence are told apart by it.
+    pub digest: [u8; 32],
+    /// Its place among the arms of its own chain, where its armer signed siblings; else `None`, and
+    /// the sequence gives it.
+    pub position: Option<usize>,
+}
+
+/// DEP-03 §Arm manifests: the arm a spend was built from, by armer, sequence and, under
+/// `confirmed-vault-v10`, operator digest.
+pub type NamedArm<K = PublicKey> = (K, u64, Option<[u8; 32]>);
+
+/// What every armer of the current dispute `updates` (reduced by `dispute_scope`) chained, from its
+/// `DisputeEnter` through the last arm that counts.
+pub fn arms_and_behind(updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> {
+    let custody = Custody::of(updates);
+    let is_arm = |u: &SignedLedgerUpdate| {
+        deposits_core::vault_spend::op_is(&u.message, deposits_core::vault_spend::DISPUTE_ARMED)
+    };
+    let mut by: HashMap<PublicKey, Vec<SignedLedgerUpdate>> = HashMap::new();
+    for u in deposits_core::siblings::counted_updates(updates) {
+        if disputes(custody.as_ref(), &u) {
+            by.entry(u.operator_id).or_default().push(u);
+        }
+    }
+    let mut out = Vec::new();
+    for mut mine in by.into_values() {
+        mine.sort_by_key(|u| u.sequence_number);
+        let n = mine.iter().rposition(is_arm).map_or(0, |i| i + 1);
+        out.extend(mine.into_iter().take(n));
+    }
+    out
 }
 
 /// DEP-06 Phase 4 step 2: of `arms`, the index of each armer's arm for re-arm round `round` in the
@@ -198,6 +231,8 @@ pub fn arm_rows(updates: &[SignedLedgerUpdate]) -> Vec<ArmRow<PublicKey>> {
                 seq: u.sequence_number,
                 height: u.block_height,
                 round: rearm_round.unwrap_or(1),
+                digest: u.operator_digest(),
+                position: None,
             }),
             _ => None,
         })
@@ -205,14 +240,14 @@ pub fn arm_rows(updates: &[SignedLedgerUpdate]) -> Vec<ArmRow<PublicKey>> {
 }
 
 /// DEP-06 §Arm manifests (DEP-03, strict-lottery-v8; ruled 2026-11-15, option A): the indices into
-/// `arms` that `manifest` (a list of (armer, seq)) names, or why it is not a valid arm set for
+/// `arms` that `manifest` (a list of [`NamedArm`]) names, or why it is not a valid arm set for
 /// round `round`'s window `(opens, closes]` (round 1: `(-1, C]`). Valid: every entry names an arm,
 /// no armer twice, each arm among its armer's first [`MAX_ARMS`] by sequence (every round), of
 /// `round`, and signed inside the window. Omitting an armer is not a fault. Mirrors cl's
 /// `manifest-arms`; vector `arm_manifest.json`.
 pub fn manifest_arms<K: std::hash::Hash + Eq + Clone + std::fmt::Debug>(
     arms: &[ArmRow<K>],
-    manifest: &[(K, u64)],
+    manifest: &[NamedArm<K>],
     round: u32,
     opens: i64,
     closes: u32,
@@ -225,19 +260,22 @@ pub fn manifest_arms<K: std::hash::Hash + Eq + Clone + std::fmt::Debug>(
         by.entry(a.armer.clone()).or_default().push(i);
     }
     for v in by.values_mut() {
-        v.sort_by_key(|i| arms[*i].seq);
+        v.sort_by_key(|i| (arms[*i].seq, arms[*i].digest));
     }
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (armer, seq) in manifest {
+    for (armer, seq, digest) in manifest {
         if !seen.insert(armer.clone()) {
             return Err(format!("armer {:?} named twice", armer));
         }
         let list = by.get(armer).map(|v| v.as_slice()).unwrap_or(&[]);
-        let Some(pos) = list.iter().position(|i| arms[*i].seq == *seq) else {
+        // Without a digest, the one at `seq` with the lowest.
+        let Some(pos) = list.iter().position(|i| {
+            arms[*i].seq == *seq && digest.as_ref().is_none_or(|d| *d == arms[*i].digest)
+        }) else {
             return Err(format!("no arm {:?}/{}", armer, seq));
         };
-        if pos >= MAX_ARMS {
+        if arms[list[pos]].position.map_or(pos, |p| p - 1) >= MAX_ARMS {
             return Err(format!(
                 "arm {:?}/{} is past the {}-arm bound",
                 armer, seq, MAX_ARMS
@@ -262,7 +300,7 @@ pub fn manifest_arms<K: std::hash::Hash + Eq + Clone + std::fmt::Debug>(
 /// key), or why the manifest is not valid ([`manifest_arms`]).
 pub fn collect_manifest_armers(
     updates: &[SignedLedgerUpdate],
-    manifest: &[(PublicKey, u64)],
+    manifest: &[NamedArm],
     round: u32,
     opens: i64,
     closes: u32,
@@ -271,6 +309,13 @@ pub fn collect_manifest_armers(
     let mut rows = Vec::new();
     let mut armed = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    // DEP-03 §"Siblings on a fork": a spend signed before a pair was known may name an arm on any
+    // chain of its armer, within four arms of that chain.
+    let mut by: HashMap<PublicKey, Vec<&SignedLedgerUpdate>> = HashMap::new();
+    for u in updates {
+        by.entry(u.operator_id).or_default().push(u);
+    }
+    by.retain(|_, v| deposits_core::siblings::shares_parent(v.iter().copied()));
     for u in updates.iter().filter(|u| disputes(custody.as_ref(), u)) {
         if let Ok(LedgerOperation::DisputeArmed {
             commitment_hash,
@@ -280,7 +325,8 @@ pub fn collect_manifest_armers(
             ..
         }) = LedgerOperation::tlv_decode(&u.message)
         {
-            if !seen.insert((u.operator_id, u.sequence_number)) {
+            let digest = u.operator_digest();
+            if !seen.insert((u.operator_id, u.sequence_number, digest)) {
                 continue;
             }
             rows.push(ArmRow {
@@ -288,6 +334,11 @@ pub fn collect_manifest_armers(
                 seq: u.sequence_number,
                 height: u.block_height,
                 round: rearm_round.unwrap_or(1),
+                digest,
+                position: by
+                    .get(&u.operator_id)
+                    .and_then(|v| deposits_core::siblings::arm_chain(v, &digest))
+                    .map(|c| c.position),
             });
             armed.push(Armer {
                 key: u.operator_id,
@@ -298,6 +349,7 @@ pub fn collect_manifest_armers(
                 ),
                 arm_height: u.block_height,
                 arm_seq: u.sequence_number,
+                digest,
                 collateral: replacement_collateral,
             });
         }
@@ -308,14 +360,27 @@ pub fn collect_manifest_armers(
     Ok(out)
 }
 
-/// A manifest's JSON `arms` ([{armer, seq}]), as (key, seq); `None` when malformed.
-pub fn parse_manifest(v: &serde_json::Value) -> Option<Vec<(PublicKey, u64)>> {
+/// A manifest's JSON `arms` ([{armer, seq, digest}], the digest only under `confirmed-vault-v10`);
+/// `None` when malformed.
+pub fn parse_manifest(v: &serde_json::Value) -> Option<Vec<NamedArm>> {
     v.as_array()?
         .iter()
         .map(|a| {
             let k = PublicKey::from_slice(&hex::decode(a.get("armer")?.as_str()?).ok()?).ok()?;
-            Some((k, a.get("seq")?.as_u64()?))
+            let digest = a
+                .get("digest")
+                .and_then(|d| <[u8; 32]>::try_from(hex::decode(d.as_str()?).ok()?).ok());
+            Some((k, a.get("seq")?.as_u64()?, digest))
         })
+        .collect()
+}
+
+/// `set`'s participants as the manifest its spend's signers publish.
+pub fn manifest_of(set: &ArmerSet, ruleset: &str) -> Vec<NamedArm> {
+    let named = deposits_core::types::ruleset_canonical_arms(ruleset);
+    set.participants
+        .iter()
+        .map(|a| (a.key, a.arm_seq, named.then_some(a.digest)))
         .collect()
 }
 
@@ -373,6 +438,7 @@ fn collect_armers_in(
             ),
             arm_height: u.block_height,
             arm_seq: u.sequence_number,
+            digest: u.operator_digest(),
             collateral: replacement_collateral,
         };
         match latest.get(&u.operator_id) {
@@ -439,6 +505,26 @@ pub fn confiscation_obligations(
     set: &ArmerSet,
 ) -> Result<ConfiscationObligations, String> {
     use bitcoin::hashes::Hash;
+    // DEP-03 §"Siblings on a fork": of an armer that signed siblings, the records on its arm's own
+    // chain.
+    let own_chain: HashMap<PublicKey, std::collections::HashSet<[u8; 32]>> = set
+        .participants
+        .iter()
+        .filter_map(|p| {
+            let mine: Vec<&SignedLedgerUpdate> =
+                updates.iter().filter(|u| u.operator_id == p.key).collect();
+            if !deposits_core::siblings::shares_parent(mine.iter().copied()) {
+                return None;
+            }
+            let chain = deposits_core::siblings::arm_chain(&mine, &p.digest)?;
+            Some((p.key, chain.updates))
+        })
+        .collect();
+    let on_arm_chain = |u: &SignedLedgerUpdate| {
+        own_chain
+            .get(&u.operator_id)
+            .is_none_or(|c| c.contains(&u.chain_hash()))
+    };
     let Some(custody) = Custody::of(updates) else {
         return Ok(ConfiscationObligations::default());
     };
@@ -472,7 +558,10 @@ pub fn confiscation_obligations(
         let mut seen: Vec<([u8; 32], u32)> = Vec::new();
         for p in &set.participants {
             for u in updates.iter().filter(|u| {
-                u.operator_id == p.key && u.sequence_number > lvs && u.sequence_number < p.arm_seq
+                u.operator_id == p.key
+                    && u.sequence_number > lvs
+                    && u.sequence_number < p.arm_seq
+                    && on_arm_chain(u)
             }) {
                 let Ok(LedgerOperation::ObligationRecord {
                     source_notice_update: Some(source_notice_update),
@@ -533,7 +622,10 @@ pub fn confiscation_obligations(
     let mut paid: Vec<([u8; 32], u32)> = Vec::new();
     for p in &set.participants {
         for u in updates.iter().filter(|u| {
-            u.operator_id == p.key && u.sequence_number > lvs && u.sequence_number < p.arm_seq
+            u.operator_id == p.key
+                    && u.sequence_number > lvs
+                    && u.sequence_number < p.arm_seq
+                    && on_arm_chain(u)
         }) {
             let Ok(LedgerOperation::ObligationRecord {
                 uncredited_proof: Some(json),
@@ -839,7 +931,7 @@ pub fn eligible_armers_grounded_at(
         chain,
         updates,
         last_valid_sequence,
-        collect_armers_until(updates, confiscated_at),
+        collect_armers_until(&grounds.counted(updates), confiscated_at),
         confiscated_at,
         grounds,
     )
@@ -857,7 +949,7 @@ pub fn eligible_armers_round(
     closes: u32,
     grounds: &GroundsVerdicts,
 ) -> Result<ArmerSet, String> {
-    let arms = collect_armers_window(updates, round, opens, closes);
+    let arms = collect_armers_window(&grounds.counted(updates), round, opens, closes);
     cut_armers(chain, updates, None, arms, Some(closes), grounds)
 }
 
@@ -881,6 +973,15 @@ fn cut_armers(
     grounds: &GroundsVerdicts,
 ) -> Result<ArmerSet, String> {
     let required = required_sats(updates, last_valid_sequence)?;
+    // DEP-03 "Conflicting arms" (`confirmed-vault-v10`): an armer that signed two is out of every round,
+    // before its grounds and the snapshot. Only here, where we build or vote: a spend that exists is
+    // judged by its manifest.
+    let (conflicting, arms): (Vec<Armer>, Vec<Armer>) = arms
+        .into_iter()
+        .partition(|a| grounds.conflicting.contains(&a.key));
+    let conflicting = conflicting
+        .into_iter()
+        .map(|a| (a, "signed two conflicting arms".to_string()));
     let (armers, ungrounded) = grounds.filter(arms)?;
     // DEP-03 §Lottery: a key the dispute's own grounds convict never wins. Dropped before the
     // cut, so the lottery is the cut of a subset of the arms, which every judge already accepts.
@@ -897,6 +998,7 @@ fn cut_armers(
         .into_iter()
         .partition(|a| !accused.contains(&a.xonly()));
     let mut set = split_at(chain, armers, required, confiscated_at)?;
+    set.excluded.extend(conflicting);
     set.excluded.extend(ungrounded);
     set.excluded.extend(
         convicted
@@ -1209,6 +1311,10 @@ pub struct GroundsVerdicts {
     pub ruleset: String,
     pub by_key: HashMap<PublicKey, (Verdict, String)>,
     pub reasons: HashMap<PublicKey, String>,
+    /// DEP-03 "Conflicting arms" (`confirmed-vault-v10`): the armers two of whose arms conflict, out
+    /// of the cut a builder or a voter makes. From the updates judged, and what the node remembers of
+    /// a superseded fork ([`crate::node::Node::grounds_verdicts`]).
+    pub conflicting: std::collections::HashSet<PublicKey>,
 }
 
 impl GroundsVerdicts {
@@ -1251,7 +1357,28 @@ impl GroundsVerdicts {
             v.by_key.insert(k, verdict);
             v.reasons.insert(k, reason);
         }
+        if deposits_core::types::ruleset_canonical_arms(&v.ruleset) {
+            let q = deposits_core::rotation_order::dispute_quorum_begin_seq(&scoped).unwrap_or(0);
+            v.conflicting = deposits_core::siblings::ledger_siblings(updates, q)
+                .into_iter()
+                .filter(|s| s.excludes())
+                .map(|s| s.author)
+                .collect();
+        }
         v
+    }
+
+    /// `updates` (the current dispute's) as a builder or voter reads them: of siblings, the one that
+    /// counts (DEP-03 §"Siblings on a fork", `confirmed-vault-v10`).
+    fn counted<'a>(
+        &self,
+        updates: &'a [SignedLedgerUpdate],
+    ) -> std::borrow::Cow<'a, [SignedLedgerUpdate]> {
+        if deposits_core::types::ruleset_canonical_arms(&self.ruleset) {
+            deposits_core::siblings::counted_updates(updates).into()
+        } else {
+            updates.into()
+        }
     }
 
     /// The armers with grounds (the cut's grounds step), and those without.
@@ -1699,6 +1826,42 @@ impl crate::node::Node {
         updates
     }
 
+    /// The armers of the published manifest whose lottery the confiscation confirmed at `height` pays.
+    async fn landed_manifest_set(
+        &self,
+        ledger_id: &str,
+        updates: &[SignedLedgerUpdate],
+        grounds: &GroundsVerdicts,
+        height: u32,
+    ) -> Option<Vec<Armer>> {
+        let chain = self.wallet.chain_backend();
+        let at = super::lottery_recovery::landed_lottery_outpoint(&*chain, updates)?;
+        let spk = chain
+            .get_tx(&at.txid)
+            .ok()??
+            .output
+            .get(at.vout as usize)?
+            .script_pubkey
+            .clone();
+        let (voters, threshold) = lottery_voters_with(updates, grounds)?;
+        for m in self.arm_manifests(ledger_id, 1).await {
+            let Ok(named) = collect_manifest_armers(updates, &m, 1, -1, height) else {
+                continue;
+            };
+            let lottery = deposits_core::tapscript_reserves::LotteryScriptBuilder::new(
+                named.iter().map(|a| a.participant.clone()).collect(),
+                voters.clone(),
+                threshold,
+                self.wallet.network(),
+            )
+            .build();
+            if lottery.is_ok_and(|l| l.script_pubkey() == spk) {
+                return Some(named);
+            }
+        }
+        None
+    }
+
     /// The dispute's armer set for `ledger_id`. Once its confiscation has confirmed and is
     /// buried the set cannot change (DEP-03), so it is kept per ledger and the claim and
     /// recovery periodics never refetch whole ledgers; before that a later arm may move E.
@@ -1724,7 +1887,22 @@ impl crate::node::Node {
         let updates: &[SignedLedgerUpdate] = &updates;
         // DEP-03 §Grounded arms: each disputant's grounds, judged here.
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
-        let set = eligible_armers_grounded_at(&*chain, &updates, None, confiscated_at, &grounds)?;
+        let mut set =
+            eligible_armers_grounded_at(&*chain, &updates, None, confiscated_at, &grounds)?;
+        // DEP-03 §"A spend that exists is judged by its manifest": a pair that surfaced after it was signed
+        // takes nobody out of the lottery it pays.
+        if let Some(at) = confiscated_at
+            .filter(|_| deposits_core::types::ruleset_canonical_arms(&grounds.ruleset))
+        {
+            if let Some(landed) = self
+                .landed_manifest_set(ledger_id, updates, &grounds, at)
+                .await
+            {
+                set.excluded
+                    .retain(|(a, _)| landed.iter().all(|l| l.key != a.key));
+                set.participants = landed;
+            }
+        }
         if t.elapsed().as_millis() >= 1000 {
             tracing::warn!(
                 "lottery {}: eligibility took {} ms",
@@ -1768,6 +1946,8 @@ mod window_arms_vector {
                     seq: a["seq"].as_u64().unwrap(),
                     height: a["height"].as_u64().unwrap() as u32,
                     round: a["round"].as_u64().unwrap() as u32,
+                    digest: [0; 32],
+                    position: None,
                 })
                 .collect();
             let mut got: Vec<(String, u64)> = pick_round_arms(
@@ -1817,9 +1997,11 @@ mod arm_manifest_vector {
                     seq: a["seq"].as_u64().unwrap(),
                     height: a["height"].as_u64().unwrap() as u32,
                     round: a["round"].as_u64().unwrap() as u32,
+                    digest: [0; 32],
+                    position: None,
                 })
                 .collect();
-            let manifest: Vec<(String, u64)> = c["manifest"]
+            let manifest: Vec<super::NamedArm<String>> = c["manifest"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1827,6 +2009,7 @@ mod arm_manifest_vector {
                     (
                         e["armer"].as_str().unwrap().to_string(),
                         e["seq"].as_u64().unwrap(),
+                        None,
                     )
                 })
                 .collect();
@@ -1845,9 +2028,9 @@ mod arm_manifest_vector {
                 got
             );
             if let Ok(idx) = got {
-                let mut named: Vec<(String, u64)> = idx
+                let mut named: Vec<super::NamedArm<String>> = idx
                     .iter()
-                    .map(|i| (arms[*i].armer.clone(), arms[*i].seq))
+                    .map(|i| (arms[*i].armer.clone(), arms[*i].seq, None))
                     .collect();
                 named.sort();
                 let mut want = manifest.clone();
@@ -1945,6 +2128,7 @@ mod tests {
             participant: LotteryParticipant::new(key.x_only_public_key().0, [seed; 20], "t".into()),
             arm_height,
             arm_seq: 0,
+            digest: [0; 32],
             collateral: rc,
         }
     }
@@ -2572,7 +2756,7 @@ mod rearm_round_agree_vector {
                     w["closes"]
                 );
             }
-            let manifest_of = |m: &serde_json::Value| -> Vec<(PublicKey, u64)> {
+            let manifest_of = |m: &serde_json::Value| -> Vec<super::NamedArm> {
                 m["arms"]
                     .as_array()
                     .unwrap()
@@ -2581,6 +2765,7 @@ mod rearm_round_agree_vector {
                         (
                             PublicKey::from_str(a[0].as_str().unwrap()).unwrap(),
                             a[1].as_u64().unwrap(),
+                            None,
                         )
                     })
                     .collect()
@@ -2682,7 +2867,7 @@ mod rearm_round_agree_vector {
                 .operator_id
                 .x_only_public_key()
                 .0;
-            let manifest: Vec<(PublicKey, u64)> = c["manifests"][0]["arms"]
+            let manifest: Vec<super::NamedArm> = c["manifests"][0]["arms"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -2690,6 +2875,7 @@ mod rearm_round_agree_vector {
                     (
                         PublicKey::from_str(a[0].as_str().unwrap()).unwrap(),
                         a[1].as_u64().unwrap(),
+                        None,
                     )
                 })
                 .collect();

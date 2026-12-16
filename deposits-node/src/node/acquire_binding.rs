@@ -868,6 +868,7 @@ impl crate::node::Node {
         updates: Vec<deposits_core::SignedLedgerUpdate>,
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
         use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE};
+        let updates = self.with_siblings(ledger_id, updates);
         if !updates.iter().any(|u| op_is(&u.message, DISPUTE_ACQUIRE)) {
             return updates;
         }

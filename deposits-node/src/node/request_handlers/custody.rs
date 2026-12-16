@@ -305,6 +305,7 @@ impl Node {
                 ledger_prefix,
                 reason
             );
+            self.owe_counted_arms(&request.ledger_id);
             return (false, None, Some(reason));
         }
 
@@ -317,7 +318,7 @@ impl Node {
         // reshape outputs to drain the UTXO into their own pubkey while
         // claiming the dispute resolved respectfully. Refuses (and
         // surfaces a structured reason) on any mismatch.
-        let per_rung = match self
+        let (per_rung, arms) = match self
             .verify_proposed_confiscation_tx(request, &sighash_bytes)
             .await
         {
@@ -328,6 +329,7 @@ impl Node {
                     ledger_prefix,
                     reason
                 );
+                self.owe_counted_arms(&request.ledger_id);
                 return (
                     false,
                     None,
@@ -398,7 +400,8 @@ impl Node {
             ledger_prefix
         );
         // DEP-03 §Arm manifests: the arm set of what we signed, published by the periodic loop.
-        {
+        // As we judged it now: an arm that conflicts with one of them may arrive before that.
+        if !arms.is_empty() {
             let txs: Vec<String> = request
                 .params
                 .get("unsigned_rungs")
@@ -422,7 +425,11 @@ impl Node {
                     .ok()
                     .and_then(|b| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b).ok())
                 {
-                    crate::node::Node::queue_confiscation_manifest(&request.ledger_id, tx);
+                    crate::node::Node::queue_confiscation_manifest(
+                        &request.ledger_id,
+                        tx,
+                        arms.clone(),
+                    );
                 }
             }
         }
@@ -611,7 +618,9 @@ impl Node {
         let saw_dispute_enter = custody
             .as_ref()
             .is_some_and(|c| c.fork_point(&updates).is_some());
-        let grounds = self.grounds_verdicts(&updates).await;
+        let mut grounds = self.grounds_verdicts(&updates).await;
+        // This judges a confiscation that exists: who a cut built now leaves out is no matter.
+        grounds.conflicting.clear();
         let participants: Vec<(XOnlyPublicKey, [u8; 20])> =
             match crate::node::armers::eligible_armers_grounded(
                 &*self.wallet.chain_backend(),
@@ -1400,7 +1409,7 @@ impl Node {
         &self,
         request: &crate::nostr::LedgerRequest,
         expected_sighash: &[u8; 32],
-    ) -> Result<Vec<Vec<[u8; 32]>>, String> {
+    ) -> Result<(Vec<Vec<[u8; 32]>>, Vec<crate::node::armers::NamedArm>), String> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use bitcoin::sighash::{SighashCache, TapSighashType};
         use bitcoin::taproot::{LeafVersion, TapLeafHash};
@@ -1796,7 +1805,12 @@ impl Node {
             ));
         }
 
-        Ok(per_rung)
+        let arms = if deposits_core::types::ruleset_strict_lottery(&grounds.ruleset) {
+            crate::node::armers::manifest_of(&armer_set, &grounds.ruleset)
+        } else {
+            Vec::new()
+        };
+        Ok((per_rung, arms))
     }
 
     pub(crate) async fn process_custodian_query_request(

@@ -15,6 +15,17 @@ const COL: u64 = 30_000_000_000;
 
 /// `kp`'s consent to a seat in `c`'s next quorum under `by`.
 fn add(c: &Chain, by: &Keypair, kp: &Keypair, lid: &str, until: Option<u32>) -> LedgerOperation {
+    add_under(deposits_core::ruleset::CURRENT, c, by, kp, lid, until)
+}
+
+pub(super) fn add_under(
+    ruleset: &str,
+    c: &Chain,
+    by: &Keypair,
+    kp: &Keypair,
+    lid: &str,
+    until: Option<u32>,
+) -> LedgerOperation {
     use bitcoin::secp256k1::{Message, Secp256k1};
     use deposits_core::types::{
         quorum_member_response_digest, QuorumMemberResponse, QUORUM_MEMBER_RESPONSE_VERSION,
@@ -25,7 +36,7 @@ fn add(c: &Chain, by: &Keypair, kp: &Keypair, lid: &str, until: Option<u32>) -> 
         member_pubkey: kp.public_key(),
         operator_pubkey: by.public_key(),
         operator_ledger_id: hex::encode(c.id),
-        chosen_ruleset: deposits_core::ruleset::CURRENT.into(),
+        chosen_ruleset: ruleset.into(),
         supported_rulesets: deposits_core::ruleset::all_supported_names()
             .iter()
             .map(|s| s.to_string())
@@ -109,7 +120,7 @@ fn begin(
     }
 }
 
-fn kp(seed: u8) -> Keypair {
+pub(super) fn kp(seed: u8) -> Keypair {
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     Keypair::from_secret_key(
         &Secp256k1::new(),
@@ -127,9 +138,24 @@ fn with_vault(
     amount: u64,
     collateral: u64,
 ) -> Chain {
-    let mut c = Chain::open(by, name, amount, collateral);
+    let current = deposits_core::ruleset::CURRENT;
+    with_vault_under(current, net, by, name, members, expiry, amount, collateral)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn with_vault_under(
+    ruleset: &str,
+    net: &TestNet,
+    by: &Keypair,
+    name: &str,
+    members: &[(Keypair, String)],
+    expiry: u32,
+    amount: u64,
+    collateral: u64,
+) -> Chain {
+    let mut c = Chain::open_under(ruleset, by, name, amount, collateral);
     for (m, lid) in members {
-        let op = add(&c, by, m, lid, None);
+        let op = add_under(ruleset, &c, by, m, lid, None);
         c.push(by, op, 20, &[]);
     }
     let spec = VaultSpec {
@@ -139,7 +165,7 @@ fn with_vault(
             .collect(),
         quorum_expiry: expiry,
         ledger_hash: hex::encode(c.tip()),
-        protocol_version: deposits_core::ruleset::CURRENT.into(),
+        protocol_version: ruleset.into(),
     };
     let out = spec
         .output(&by.public_key(), bitcoin::Network::Regtest)

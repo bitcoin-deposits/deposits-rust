@@ -834,6 +834,28 @@ pub fn dispute_scope(updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> 
         .collect()
 }
 
+/// Q of DEP-03 §"The dispute" over `updates`: the sequence of the `QuorumBegin` (or, for a custodian that
+/// has seated no quorum, its acquire) governing the highest fork point any counted `DisputeEnter` names.
+pub fn dispute_quorum_begin_seq(updates: &[SignedLedgerUpdate]) -> Option<u64> {
+    let custody = Custody::of(updates)?;
+    let top = updates
+        .iter()
+        .filter(|u| custody.disputant(u))
+        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::DisputeEnter {
+                last_valid_sequence,
+                ..
+            }) => Some(last_valid_sequence),
+            _ => None,
+        })
+        .max()?;
+    Some(
+        custody
+            .quorum_begin_at(updates, top)
+            .map_or(custody.start(), |u| u.sequence_number),
+    )
+}
+
 /// The indices of the updates on the chain `updates[at]` is on: back by `previous_hash` through its
 /// author's updates to the first, then every one of the author's updates chained from that one
 /// (continuation entries included), found in one pass in sequence order.
