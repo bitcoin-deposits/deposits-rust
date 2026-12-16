@@ -1652,6 +1652,22 @@ async fn a_rotation_goes_into_the_declared_quorums_vault() {
         let windowed = m.node.process_rotation_sign_request(&req).await.2.unwrap();
         assert_eq!(windowed, whole);
         assert!(!whole.contains("empty replica"), "{whole}");
+        // And its log holds another cosignature variant of the QuorumBegin's parent than the one it
+        // names: the member took the QuorumBegin, so the chain is not judged again (signet B).
+        let mut log = d.updates.clone();
+        let parent = log
+            .iter_mut()
+            .find(|u| u.sequence_number + 1 == qb_seq)
+            .unwrap();
+        let named = parent.chain_hash();
+        parent.cosignatures.pop();
+        parent.content_hash = parent.compute_hash();
+        assert_ne!(parent.chain_hash(), named);
+        let dir = &m.node.handler.data_dir;
+        let _ = std::fs::remove_file(dir.join("ledgers").join(format!("{id}.jsonl")));
+        crate::handler::DepositsHandler::archive_append_updates_at(dir, &id, &log).unwrap();
+        let varied = m.node.process_rotation_sign_request(&req).await.2.unwrap();
+        assert_eq!(varied, whole);
     }
 }
 

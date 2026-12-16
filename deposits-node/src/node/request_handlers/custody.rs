@@ -772,7 +772,7 @@ impl Node {
         };
 
         // Our replica as it stood before the QuorumBegin.
-        let (pre, live, applied, snapshot, holds_qb) = {
+        let (upto, live, applied, snapshot) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let Some(arc) = ledgers.get(&request.ledger_id) else {
                 return refuse("ledger not locally held".into());
@@ -793,20 +793,10 @@ impl Node {
                 .history
                 .last()
                 .is_some_and(|u| u.sequence_number >= qb.sequence_number);
-            // Our replica already took this very QuorumBegin (same operator-signed message).
-            // Its parent may then be another cosignature variant of the same update than the
-            // one the QuorumBegin's previous_hash names (the content hash covers the
-            // cosignatures): the chain was judged when we applied it, not something to judge
-            // again from our copy's hash (signet soak, 2026-10-28: K's rungs refused for good).
-            let holds_qb = l.history.iter().rev().any(|u| {
-                u.sequence_number == qb.sequence_number
-                    && u.operator_signature == qb.operator_signature
-                    && u.message == qb.message
-            });
-            let pre: Vec<deposits_core::types::SignedLedgerUpdate> = l
+            let upto: Vec<deposits_core::types::SignedLedgerUpdate> = l
                 .history
                 .iter()
-                .filter(|u| u.sequence_number < qb.sequence_number)
+                .filter(|u| u.sequence_number <= qb.sequence_number)
                 .cloned()
                 .collect();
             let snapshot = l
@@ -814,14 +804,26 @@ impl Node {
                 .as_ref()
                 .filter(|(seq, _)| *seq == qb.sequence_number)
                 .map(|(_, st)| st.clone());
-            (pre, l.state.clone(), applied, snapshot, holds_qb)
+            (upto, l.state.clone(), applied, snapshot)
         };
         // Disk reads below, outside the ledgers lock. The genesis and the governing QuorumBegin
-        // may have left the capped in-memory history, and so may everything below the QuorumBegin
-        // (signet, 2026-12-16: refs that held B, H and J refused their rungs as "empty replica").
-        let history =
+        // may have left the capped in-memory history, and so may this QuorumBegin and everything
+        // below it (signet, 2026-12-16: refs that held B, H and J refused their rungs as "empty
+        // replica").
+        let mut history =
             self.handler
-                .complete_history_below(&request.ledger_id, qb.sequence_number, pre);
+                .complete_history_below(&request.ledger_id, qb.sequence_number + 1, upto);
+        // Our replica already took this very QuorumBegin (same operator-signed message).
+        // Its parent may then be another cosignature variant of the same update than the
+        // one the QuorumBegin's previous_hash names (the content hash covers the
+        // cosignatures): the chain was judged when we applied it, not something to judge
+        // again from our copy's hash (signet soak, 2026-10-28: K's rungs refused for good).
+        let holds_qb = history.iter().rev().any(|u| {
+            u.sequence_number == qb.sequence_number
+                && u.operator_signature == qb.operator_signature
+                && u.message == qb.message
+        });
+        history.retain(|u| u.sequence_number < qb.sequence_number);
         let state = if !applied {
             live
         } else if let Some(st) = snapshot.or_else(|| {
