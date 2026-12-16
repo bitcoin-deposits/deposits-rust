@@ -35,8 +35,9 @@ impl EarlyUpdates {
     /// Hold `update`. A full ledger gives up the one furthest ahead, this one included.
     fn hold(&mut self, update: InboundLedgerUpdate) {
         let held = self.by_ledger.entry(update.ledger_id.clone()).or_default();
-        let hash = update.update.content_hash;
-        if held.iter().any(|u| u.update.content_hash == hash) {
+        // The same update, not the same hash: a copy with a key's parity byte flipped has the
+        // update's hashes, and held in its place it was all that was replayed when the gap closed.
+        if held.iter().any(|u| u.update == update.update) {
             return;
         }
         held.push(update);

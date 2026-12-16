@@ -247,7 +247,8 @@ pub(crate) fn lottery_updates_complete(updates: &[deposits_core::SignedLedgerUpd
             _ => {}
         }
     }
-    open && qb && entered && armed
+    // the LedgerOpen the id derives from, not anyone's: a stranger's does not stand for it
+    open && deposits_core::custody::Custody::of(updates).is_some() && qb && entered && armed
 }
 
 /// For each participant, the revealed preimage whose HASH160 is its
@@ -352,7 +353,7 @@ impl Node {
         let mut has_ledger_open = false;
         for update in &updates {
             match LedgerOperation::tlv_decode(&update.message) {
-                Ok(LedgerOperation::LedgerOpen { .. }) => has_ledger_open = true,
+                Ok(LedgerOperation::LedgerOpen { .. }) => has_ledger_open = custody.is_some(),
                 Ok(LedgerOperation::DisputeArmed { .. })
                     if update.operator_id == self.node_id
                         && custody.as_ref().is_none_or(|c| c.disputant(update)) =>
@@ -1486,6 +1487,8 @@ mod tests {
     /// and every claim-or-yield pass ended "Could not find our DisputeArmed".
     #[test]
     fn an_arm_counts_only_with_the_fork_updates_before_it_fetched() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         use deposits_core::messages::LedgerOperation;
         let mut n = 0u8;
         let mut at = |op: LedgerOperation, author: u8, seq: u64, prev: [u8; 32]| {
@@ -1563,6 +1566,8 @@ mod tests {
 
     #[test]
     fn a_tag_filtered_fetch_is_used_only_when_complete() {
+        // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+        deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
         use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
         let open = update_with(&LedgerOperation::LedgerOpen {
             operator_id: pubkey(1),
@@ -1819,6 +1824,8 @@ mod tests {
 
         #[test]
         fn a_late_enter_naming_a_higher_fork_point_cannot_redirect_c() {
+            // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
+            deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
             let (op, a, b, late) = (pubkey(0x51), pubkey(0x52), pubkey(0x53), pubkey(0x54));
             // unique vault txids: landed_spender's progress cache is process-wide
             let (v1, v2) = ([0xd1; 32], [0xd2; 32]);

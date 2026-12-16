@@ -132,9 +132,18 @@ impl EventStore {
     pub fn insert(&mut self, update: SignedLedgerUpdate) -> bool {
         let hash = update.content_hash;
 
-        // Duplicate check — already stored
-        if self.events.contains_key(&hash) {
-            return false;
+        // Duplicate check — already stored. The content hash does not cover the parity bytes
+        // of the update's keys: under one hash may arrive the update and copies of it with a
+        // byte flipped, and only one of them is the update the state will take. The store cannot
+        // tell which (callers that hold the ledger drop a copy before it gets here), so it keeps
+        // the one that came last and says it is new: kept first-come, a copy that arrived
+        // before the update kept it out for good.
+        if let Some(stored) = self.events.get_mut(&hash) {
+            if stored.update == update {
+                return false;
+            }
+            stored.update = update;
+            return true;
         }
 
         // Build index keys

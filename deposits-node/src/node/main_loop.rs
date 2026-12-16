@@ -485,6 +485,9 @@ impl Node {
             for event in events.iter() {
                 if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
                     if let Ok(update) = deposits_core::SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
+                        if !crate::nostr::update_is_of(&update, ledger_id) {
+                            continue;
+                        }
                         updates.push(update);
                     }
                 }
@@ -725,7 +728,9 @@ impl Node {
                 newest_ts = newest_ts.max(Some(ts));
                 if let Ok(tlv) = BASE64.decode(&event.content) {
                     if let Ok(u) = deposits_core::types::SignedLedgerUpdate::decode_authentic(&tlv) {
-                        if seen.insert((u.operator_id.serialize(), u.content_hash)) {
+                        if crate::nostr::update_is_of(&u, ledger_id)
+                            && seen.insert((u.operator_id.serialize(), u.content_hash))
+                        {
                             all.push(u);
                             fresh += 1;
                         }
@@ -1522,7 +1527,9 @@ impl Node {
                 }
                 if let Ok(b) = BASE64.decode(&event.content) {
                     if let Ok(u) = deposits_core::SignedLedgerUpdate::decode_authentic(&b) {
-                        if seen.insert((u.operator_id.serialize(), u.content_hash)) {
+                        if crate::nostr::update_is_of(&u, ledger_id)
+                            && seen.insert((u.operator_id.serialize(), u.content_hash))
+                        {
                             all_fetched.push(u);
                             fresh += 1;
                         }

@@ -1,0 +1,297 @@
+//! A copy of an update with one key's parity byte flipped: the byte is in no hash, so the copy
+//! has the genuine update's content and chain hash and its signatures verify, but its key is not
+//! the seated one. Found by review 2026-12-16. Nothing here may stall on such a copy.
+
+use super::test_net::{Chain, TestNet, TestNode};
+use super::verified_inbound_tests::{arrived, id, kp, member, publish_old, request, until, OP};
+use bitcoin::secp256k1::{Keypair, PublicKey};
+use deposits_core::messages::LedgerOperation;
+use deposits_core::SignedLedgerUpdate;
+
+/// `u` with its operator key's parity byte flipped.
+pub(super) fn operator_flipped(u: &SignedLedgerUpdate) -> SignedLedgerUpdate {
+    let mut k = u.operator_id.serialize();
+    k[0] ^= 1;
+    let mut c = u.clone();
+    c.operator_id = PublicKey::from_slice(&k).unwrap();
+    assert!(c.verify_authentic().is_ok());
+    assert_eq!(c.chain_hash(), u.chain_hash());
+    assert_ne!(&c, u);
+    c
+}
+
+/// Every copy of `u` that differs from it only in parity bytes and still verifies: its
+/// operator's, and whichever of its cosigners' leave the signed order standing.
+pub(super) fn copies(u: &SignedLedgerUpdate) -> Vec<SignedLedgerUpdate> {
+    let n = u.cosignatures.len();
+    let mut out = Vec::new();
+    for mask in 1u32..(1 << (n + 1)) {
+        let mut c = u.clone();
+        let flip = |k: &PublicKey| {
+            let mut b = k.serialize();
+            b[0] ^= 1;
+            PublicKey::from_slice(&b).unwrap()
+        };
+        if mask & 1 == 1 {
+            c.operator_id = flip(&c.operator_id);
+        }
+        for (i, sig) in c.cosignatures.iter_mut().enumerate() {
+            if mask >> (i + 1) & 1 == 1 {
+                sig.cosigner_pubkey = flip(&sig.cosigner_pubkey);
+            }
+        }
+        // as it comes off the wire
+        use deposits_core::tlv::{TlvDecode, TlvEncode};
+        let Ok(c) = SignedLedgerUpdate::tlv_decode(&c.tlv_encode()) else {
+            continue;
+        };
+        if c.verify_authentic().is_ok() && c.chain_hash() == u.chain_hash() && &c != u {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Two of the three members of `c` (in wire order) whose cosigned update has a cosigner's copy.
+fn flippable_pair(m: &TestNode, c: &Chain) -> [Keypair; 2] {
+    let mut all = [m.kp, kp(11), kp(12)];
+    all.sort_by_key(|k| k.public_key().serialize());
+    [[all[0], all[1]], [all[0], all[2]], [all[1], all[2]]]
+        .into_iter()
+        .find(|[a, b]| {
+            let mut t = c.clone();
+            t.push(&kp(OP), open(40), 100, &[a, b]);
+            copies(t.updates.last().unwrap()).len() > 1
+        })
+        .expect("a pair of members with a copy")
+}
+
+fn open(seed: u8) -> LedgerOperation {
+    let descriptor = format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
+    LedgerOperation::DepositOpen {
+        deposit_id: deposits_core::compute_deposit_id(&descriptor),
+        descriptor,
+        fees: None,
+        transfer_fees: None,
+        payment_hash: None,
+        invoice: None,
+        cosigner_guarantee_signature: None,
+        receive_requires_sig: false,
+        fee_change_after_blocks: None,
+        fee_change_notice_blocks: None,
+        fee_change_limit_bps: None,
+        commitment: Some(deposits_core::messages::BalanceCommitment {
+            balance_after: 0,
+            locked_after: 0,
+        }),
+    }
+}
+
+fn tip(m: &TestNode, lid: &str) -> Option<SignedLedgerUpdate> {
+    m.ledger(lid).history.last().cloned()
+}
+
+/// Live: the copy arrives first, then the genuine update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_copy_first_then_the_update_live() {
+    let net = TestNet::new(100).await;
+    let (mut m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    m.start().await;
+    // cosigned by a pair one of whose parity bytes can be flipped under the signed order
+    let pair = flippable_pair(&m, &c);
+    c.push(&kp(OP), open(40), 100, &[&pair[0], &pair[1]]);
+    let genuine = c.updates.last().unwrap().clone();
+    let all = copies(&genuine);
+    assert!(all.len() > 1, "a cosigner's copy too: {}", all.len());
+    for copy in &all {
+        m.node.handle_ledger_update(arrived(copy)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    m.node.handle_ledger_update(arrived(&genuine)).await;
+    assert!(
+        until(10, || tip(&m, &lid).as_ref() == Some(&genuine)).await,
+        "the replica is at {} of {}",
+        m.ledger(&lid).state.sequence,
+        genuine.sequence_number
+    );
+    // and the chain goes on
+    c.push(&kp(OP), open(41), 100, &[&kp(11), &kp(12)]);
+    let next = c.updates.last().unwrap().clone();
+    m.node.handle_ledger_update(arrived(&next)).await;
+    assert!(until(10, || tip(&m, &lid).as_ref() == Some(&next)).await);
+}
+
+/// A member that holds `c` as it was, and what the operator recorded since with every copy of
+/// each update: the copies come first in the list, as a relay that got them first returns them.
+async fn behind(net: &TestNet) -> (TestNode, Chain, Vec<SignedLedgerUpdate>) {
+    let (m, mut c) = member(net, 3, 0).await;
+    let held = c.updates.len();
+    let pair = flippable_pair(&m, &c);
+    for seed in 40..44 {
+        c.push(&kp(OP), open(seed), 100, &[&pair[0], &pair[1]]);
+    }
+    let mut us: Vec<SignedLedgerUpdate> = c.updates[held..].iter().flat_map(copies).collect();
+    assert!(us.len() >= 8, "an operator's and a cosigner's copy of each: {}", us.len());
+    us.extend(c.updates[held..].iter().cloned());
+    (m, c, us)
+}
+
+/// Behind, and the relay holds the copies beside the updates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_behind_catches_up_past_the_copies() {
+    let net = TestNet::new(100).await;
+    let (m, c, us) = behind(&net).await;
+    let lid = id(&c);
+    publish_old(&net, &us).await;
+    m.node.start().await.unwrap();
+    for _ in 0..10 {
+        let _ = m.node.reimport_joined_ledger(&lid).await;
+        if tip(&m, &lid).as_ref() == c.updates.last() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert_eq!(tip(&m, &lid).as_ref(), c.updates.last());
+}
+
+/// The same, caught up to answer a cosign request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cosign_catch_up_gets_past_the_copies() {
+    let net = TestNet::new(100).await;
+    let (m, c, us) = behind(&net).await;
+    let lid = id(&c);
+    publish_old(&net, &us).await;
+    m.node.start().await.unwrap();
+    let _ = m.node.cosign_catch_up_from_relay(&lid, c.updates.len() as u64).await;
+    assert!(
+        until(10, || tip(&m, &lid).as_ref() == c.updates.last()).await,
+        "at {} of {}",
+        m.ledger(&lid).state.sequence,
+        c.updates.len() - 1
+    );
+}
+
+/// A replica that holds nothing imports the ledger from genesis, the copies beside every update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_from_genesis_gets_past_the_copies() {
+    let net = TestNet::new(100).await;
+    let (m, c) = member(&net, 3, 8).await;
+    let lid = id(&c);
+    let mut us: Vec<SignedLedgerUpdate> = c.updates.iter().flat_map(copies).collect();
+    us.extend(c.updates.iter().cloned());
+    publish_old(&net, &us).await;
+    m.node.start().await.unwrap();
+    let held = || {
+        let ledgers = m.node.handler.ledgers.lock().unwrap();
+        ledgers.get(&lid).map(|l| l.read().unwrap().history.clone())
+    };
+    for _ in 0..10 {
+        let _ = m.node.reimport_joined_ledger(&lid).await;
+        if held().is_some_and(|h| h.len() >= c.updates.len()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert_eq!(held().unwrap_or_default(), c.updates);
+}
+
+/// Updates that arrive ahead of their predecessors are held; a copy among them does not keep
+/// the update out when the gap closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_early_updates_apply_past_the_copies() {
+    let net = TestNet::new(100).await;
+    let (mut m, c, us) = behind(&net).await;
+    let lid = id(&c);
+    m.start().await;
+    // newest first: every copy of the last update, then the last update, and so back
+    let mut order = us.clone();
+    order.sort_by_key(|u| std::cmp::Reverse(u.sequence_number));
+    for u in &order {
+        m.node.handle_ledger_update(arrived(u)).await;
+    }
+    assert!(
+        until(15, || tip(&m, &lid).as_ref() == c.updates.last()).await,
+        "at {} of {}",
+        m.ledger(&lid).state.sequence,
+        c.updates.len() - 1
+    );
+}
+
+/// The updates a cosign request carries (`previous_updates`), a copy standing where each should.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cosign_request_that_carries_copies_is_answered() {
+    use deposits_core::tlv::TlvEncode;
+    let net = TestNet::new(100).await;
+    let (mut m, mut c, us) = behind(&net).await;
+    let lid = id(&c);
+    m.start().await;
+    c.push(&kp(OP), open(60), 100, &[]);
+    let u = c.updates.last().unwrap();
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    let carried: Vec<String> = us.iter().map(|u| BASE64.encode(u.tlv_encode())).collect();
+    let mut req = request(
+        "cosign_update",
+        &c,
+        serde_json::json!({
+            "sequence_number": u.sequence_number,
+            "cosign_data_hex": hex::encode(u.cosign_data()),
+            "content_hash_hex": hex::encode(u.content_hash),
+            "message_type": u.message_type,
+            "previous_updates": carried,
+        }),
+    );
+    req.sender = kp(OP).x_only_public_key().0.to_string();
+    let _ = m.node.process_cosign_request(&req).await;
+    let prior = &c.updates[c.updates.len() - 2];
+    assert!(
+        until(10, || tip(&m, &lid).as_ref() == Some(prior)).await,
+        "at {} of {}",
+        m.ledger(&lid).state.sequence,
+        prior.sequence_number
+    );
+}
+
+/// A wallet that kept updates by chain hash may have saved a copy in an update's place, and it
+/// asks the relays only for what is new. It reads the whole history once more and recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_that_saved_a_copy_recovers() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use deposits_core::tlv::TlvEncode;
+    use deposits_wallet::wallet_cli::view::LedgerView;
+    let net = TestNet::new(100).await;
+    let (_m, c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    publish_old(&net, &c.updates).await;
+    let w = crate::nostr::NostrTransport::new(kp(88).secret_key(), vec![net.relay.clone()])
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let chains = dir.path().join("chains");
+    std::fs::create_dir_all(&chains).unwrap();
+    // as the wallet of 2026-12 left it: the last update's place taken by its copy
+    let mut kept = c.updates.clone();
+    let last = kept.pop().unwrap();
+    kept.push(operator_flipped(&last));
+    let log: String = kept
+        .iter()
+        .map(|u| BASE64.encode(u.tlv_encode()) + "\n")
+        .collect();
+    std::fs::write(chains.join(format!("{lid}.log")), log).unwrap();
+    let now = nostr_sdk::Timestamp::now().as_u64();
+    std::fs::write(chains.join(format!("{lid}.at")), now.to_string()).unwrap();
+
+    let view = LedgerView::read(&w, &lid, Some(dir.path())).await;
+    assert_eq!(
+        view.standing(),
+        format!("verified through seq {}", last.sequence_number)
+    );
+    // and the next read asks only for what is new, and still holds it
+    let at = std::fs::read_to_string(chains.join(format!("{lid}.at"))).unwrap();
+    assert!(at.starts_with("2 "), "{at}");
+    let view = LedgerView::read(&w, &lid, Some(dir.path())).await;
+    assert_eq!(
+        view.standing(),
+        format!("verified through seq {}", last.sequence_number)
+    );
+}
