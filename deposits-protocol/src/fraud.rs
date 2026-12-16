@@ -2214,6 +2214,23 @@ impl<'a> OperatorIndex<'a> {
         Self::build(history, Some(operator), below_seq)
     }
 
+    /// The index a search for `operator`'s faults walks: its own updates when it opened the ledger,
+    /// else (it acquired the ledger: DEP-06 §Phase 4) everyone's, since its chain starts with the
+    /// updates of those before it. The search then picks out `operator`'s.
+    fn searching(
+        history: &'a [crate::types::SignedLedgerUpdate],
+        operator: &bitcoin::secp256k1::PublicKey,
+    ) -> Self {
+        if history
+            .iter()
+            .any(|u| u.sequence_number == 0 && u.operator_id == *operator)
+        {
+            Self::new(history, operator, u64::MAX)
+        } else {
+            Self::all(history, u64::MAX)
+        }
+    }
+
     /// Every update in `history` below `below_seq` with a correct
     /// `content_hash`, whoever signed it. A ledger's chain changes signer at
     /// a `DisputeAcquire`, so a fault's prefix may hold updates by more than
@@ -2634,7 +2651,7 @@ pub fn find_non_conforming_update(
         verify_non_conforming_update(&proof, history, authorizer).is_ok()
     };
 
-    let index = OperatorIndex::new(history, operator, u64::MAX);
+    let index = OperatorIndex::searching(history, operator);
     let genesis = index.at_seq(0).next()?;
     let ledger_id = genesis.ledger_id;
     let signed = |u: &&crate::types::SignedLedgerUpdate| u.verify_operator_signature().is_ok();
@@ -2663,12 +2680,19 @@ pub fn find_non_conforming_update(
     }
 
     // Rule breaks along the operator's chain.
-    first_rule_break(&index, &ledger_id, authorizer, |_| true, |u| confirm(u))
-        .map(|(u, reason)| (u.sequence_number, reason))
+    first_rule_break(
+        &index,
+        &ledger_id,
+        operator,
+        authorizer,
+        |_| true,
+        |u| confirm(u),
+    )
+    .map(|(u, reason)| (u.sequence_number, reason))
 }
 
-/// The first update, in sequence order, on the chain ending at the newest
-/// signed update by the operator that reaches `ledger_id`'s genesis (or a
+/// The first update by `operator`, in sequence order, on the chain ending at the newest
+/// signed update of its that reaches `ledger_id`'s genesis (or a
 /// signed sibling linking into that chain) that is `eligible`, that the
 /// state before it refuses or flags with a violation that
 /// [`proves_non_conformance`], and that `confirm` accepts. One forward
@@ -2679,13 +2703,19 @@ pub fn find_non_conforming_update(
 fn first_rule_break<'a>(
     index: &OperatorIndex<'a>,
     ledger_id: &[u8; 32],
+    operator: &bitcoin::secp256k1::PublicKey,
     authorizer: &impl crate::types::Authorizer,
     eligible: impl Fn(&crate::types::SignedLedgerUpdate) -> bool,
     confirm: impl Fn(&crate::types::SignedLedgerUpdate) -> bool,
 ) -> Option<(&'a crate::types::SignedLedgerUpdate, String)> {
+    let eligible = |u: &crate::types::SignedLedgerUpdate| u.operator_id == *operator && eligible(u);
     let signed = |u: &&crate::types::SignedLedgerUpdate| u.verify_operator_signature().is_ok();
-    let mut tips: Vec<&crate::types::SignedLedgerUpdate> =
-        index.by_hash.values().copied().collect();
+    let mut tips: Vec<&crate::types::SignedLedgerUpdate> = index
+        .by_hash
+        .values()
+        .copied()
+        .filter(|u| u.operator_id == *operator)
+        .collect();
     tips.sort_by_key(|u| std::cmp::Reverse(u.sequence_number));
     let chain = tips
         .into_iter()
@@ -2759,7 +2789,7 @@ pub fn find_equivocation(
 ) -> Option<u64> {
     use crate::tlv::TlvEncode;
 
-    let index = OperatorIndex::new(history, operator, u64::MAX);
+    let index = OperatorIndex::searching(history, operator);
     let genesis = index
         .at_seq(0)
         .find(|g| update_opens_ledger(g, &g.ledger_id))?;
@@ -2770,7 +2800,8 @@ pub fn find_equivocation(
     for seq in seqs {
         let mut distinct: Vec<&crate::types::SignedLedgerUpdate> = Vec::new();
         for u in index.at_seq(seq) {
-            if update_binds_to_ledger(u, &ledger_id, &bound)
+            if u.operator_id == *operator
+                && update_binds_to_ledger(u, &ledger_id, &bound)
                 && !distinct.iter().any(|d| d.content_hash == u.content_hash)
                 && u.verify_operator_signature().is_ok()
             {
@@ -2810,7 +2841,7 @@ pub fn find_non_conforming_cosignature(
     use crate::messages::LedgerOperation;
     use crate::tlv::{TlvDecode, TlvEncode};
 
-    let index = OperatorIndex::new(history, operator, u64::MAX);
+    let index = OperatorIndex::searching(history, operator);
     let ledger_id = index.at_seq(0).next()?.ledger_id;
     // QuorumBegin sequences by the operator. The governing one for a fault at
     // N is the latest at or before N; the verifier checks it is on the
@@ -2845,6 +2876,7 @@ pub fn find_non_conforming_cosignature(
     let (u, reason) = first_rule_break(
         &index,
         &ledger_id,
+        operator,
         authorizer,
         |u| !u.cosignatures.is_empty() && governing(u.sequence_number).is_some(),
         |u| {

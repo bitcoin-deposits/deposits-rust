@@ -1013,6 +1013,71 @@ fn taken_over() -> Vec<SignedLedgerUpdate> {
     chain
 }
 
+/// The searches a confiscation is grounded by find a custodian's faults too, its chain starting with
+/// its predecessor's updates; and nothing in the disputes around them: its own losing entries from
+/// before it acquired the ledger, or another member's fork off its chain.
+#[test]
+fn a_custodians_faults_are_found() {
+    use deposits_protocol::fraud::find_equivocation;
+    let mut history = taken_over();
+    let tip = history[6].chain_hash();
+    let enter = |seq: u64, prev: [u8; 32], by: u8, reason: &str| {
+        let op = LedgerOperation::DisputeEnter {
+            last_valid_sequence: seq - 1,
+            reason: reason.into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        };
+        signed_update(seq, ledger(), prev, by, &op.tlv_encode(), false)
+    };
+    let fork_point = history[3].chain_hash();
+    history.push(enter(4, fork_point, SUCCESSOR, "an entry it abandoned"));
+    history.push(enter(7, tip, MEMBER, "fraud_proof"));
+    let successor = pubkey(SUCCESSOR);
+    assert_eq!(find_equivocation(&history, &successor), None);
+    assert_eq!(
+        find_non_conforming_update(&history, &successor, &AllowAll),
+        None
+    );
+
+    let one = signed_update(
+        7,
+        ledger(),
+        tip,
+        SUCCESSOR,
+        &credit(3, 1).tlv_encode(),
+        false,
+    );
+    let other = signed_update(
+        7,
+        ledger(),
+        tip,
+        SUCCESSOR,
+        &credit(4, 2).tlv_encode(),
+        false,
+    );
+    let mut two = history.clone();
+    two.extend([one, other]);
+    assert_eq!(find_equivocation(&two, &successor), Some(7));
+    assert_eq!(find_equivocation(&two, &pubkey(OP)), None);
+
+    let mut over = history;
+    over.push(signed_update(
+        7,
+        ledger(),
+        tip,
+        SUCCESSOR,
+        &credit(2, FRAUD).tlv_encode(),
+        false,
+    ));
+    assert_eq!(
+        find_non_conforming_update(&over, &successor, &AllowAll).map(|f| f.0),
+        Some(7)
+    );
+}
+
 /// After a DisputeAcquire the operator is the new custodian, by the replayed
 /// prefix: its faults are proof (they could not be proved before: the index
 /// held only its updates, which do not reach the genesis), and the former

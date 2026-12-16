@@ -2588,11 +2588,9 @@ impl DepositsHandler {
                 let arc = self.ledgers.lock().unwrap().get(ledger_id).cloned();
                 let s = arc.and_then(|arc| {
                     let l = arc.read().unwrap();
-                    let operator = l
-                        .history
-                        .first()
-                        .filter(|g| g.sequence_number == 0)?
-                        .operator_id;
+                    l.history.first().filter(|g| g.sequence_number == 0)?;
+                    // Whoever operates it now: a past custodian's faults were its dispute's.
+                    let operator = l.state.operator_key;
                     // The dep-16 descriptor verifier, as the replica's
                     // apply_and_check uses: a forged witness is a fault.
                     deposits_core::fraud::find_non_conforming_update(
