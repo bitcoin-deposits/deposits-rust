@@ -67,7 +67,10 @@ fn forms(w: &World, paid: OutPoint, sats: u64) -> Vec<(&'static str, FraudProof)
     vec![
         ("unsigned", unsigned),
         ("signed by the member", own),
-        ("under the operator's signature on another address", replayed),
+        (
+            "under the operator's signature on another address",
+            replayed,
+        ),
         ("its signature emptied", emptied),
     ]
 }
@@ -206,5 +209,42 @@ async fn an_offer_no_member_answered_for_is_still_credited() {
     let before = q.balance();
     q.net.chain.fund(address.script_pubkey(), 3000);
     q.op.node.auto_complete_deposits().await;
+    assert_eq!(q.balance(), before + 3_000_000);
+}
+
+/// An offer made before 2026-12-16 and open at the upgrade: stored with its hash for an id and a
+/// signature nothing reads. It is evidence of nothing ("unsigned", above), and the operator still
+/// credits what it is paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsigned_offer_open_at_the_upgrade_is_credited() {
+    let q = Quorum::new().await;
+    let node = &q.op.node;
+    let descriptor = format!("pk({})", kp(99).public_key());
+    let made = node
+        .create_deposit_offer(&q.id, &descriptor, 4000, 1000, 144, None)
+        .unwrap();
+    let file = node.data_dir.join("wallet").join("deposit_offers.json");
+    let mut stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    stored[0][0]["offer_id"] = serde_json::json!([7u8; 32]);
+    stored[0][0]["operator_signature"] = serde_json::json!(vec![9u8; 64]);
+    std::fs::write(&file, stored.to_string()).unwrap();
+    // as a start does
+    *node.deposit_offers.lock().unwrap() =
+        super::Node::load_deposit_offers(&node.data_dir).unwrap();
+
+    let (held, status) = node.get_deposit_offer(&[7; 32]).unwrap();
+    assert_eq!(status, DepositOfferStatus::Pending);
+    assert!(!deposits_core::signature_utils::schnorr_verifies(
+        &q.op.pk(),
+        &held.digest(),
+        &held.operator_signature
+    ));
+    let address = made.funding_address.parse::<Address<_>>().unwrap();
+    let before = q.balance();
+    q.net
+        .chain
+        .fund(address.assume_checked().script_pubkey(), 3000);
+    node.auto_complete_deposits().await;
     assert_eq!(q.balance(), before + 3_000_000);
 }
