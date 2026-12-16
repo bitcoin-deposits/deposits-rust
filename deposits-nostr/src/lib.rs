@@ -2102,15 +2102,7 @@ impl NostrTransport {
             // LNURL gateway publishing NIP-57 zap receipts, third-party
             // monitoring) match a credit back to the originating BOLT11
             // without TLV-decoding the body.
-            // (A Batch: one tag per credit it carries.)
-            for leaf in op.leaves() {
-                let deposits_protocol::messages::LedgerOperation::InvoiceCredit {
-                    payment_hash,
-                    ..
-                } = leaf
-                else {
-                    continue;
-                };
+            for payment_hash in credited_payment_hashes(&op) {
                 builder = builder.tag(Tag::custom(
                     TagKind::custom("payment_hash"),
                     [hex::encode(payment_hash)],
@@ -6048,6 +6040,43 @@ impl NostrTransportBuilder {
             self.skip_nostr_verify,
         )
         .await
+    }
+}
+
+/// The payment hashes `op` credits, for an update's `payment_hash` tags: its own when it is an
+/// `InvoiceCredit`, and one per credit it carries when it is a `Batch`.
+fn credited_payment_hashes(op: &deposits_protocol::messages::LedgerOperation) -> Vec<[u8; 32]> {
+    op.leaves()
+        .iter()
+        .filter_map(|leaf| match leaf {
+            deposits_protocol::messages::LedgerOperation::InvoiceCredit { payment_hash, .. } => {
+                Some(*payment_hash)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod batch_tag_tests {
+    use super::credited_payment_hashes;
+    use deposits_protocol::messages::LedgerOperation;
+
+    #[test]
+    fn a_batch_is_tagged_with_every_payment_it_credits() {
+        let credit = |n: u8| LedgerOperation::InvoiceCredit {
+            payment_hash: [n; 32],
+            deposit_id: [n; 16],
+            amount: 1,
+            invoice_id: String::new(),
+            sequence_number: 0,
+            wallet_authorization: None,
+            commitment: None,
+        };
+        assert_eq!(credited_payment_hashes(&credit(1)), vec![[1; 32]]);
+        let batch = LedgerOperation::Batch(vec![credit(1), LedgerOperation::LedgerClose, credit(2)]);
+        assert_eq!(credited_payment_hashes(&batch), vec![[1; 32], [2; 32]]);
+        assert!(credited_payment_hashes(&LedgerOperation::LedgerClose).is_empty());
     }
 }
 
