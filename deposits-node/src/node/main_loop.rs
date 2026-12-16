@@ -247,11 +247,14 @@ pub(crate) fn acquire_moves_custody_away(
 }
 
 impl Node {
-    /// The worker a request about `ledger_id` goes to: its own for a ledger we hold, and one for
-    /// all the rest. A request addressed to us (`#p`) may name any ledger at all, and a worker for
-    /// each name would be a task, kept for good, for each request a stranger makes up.
+    /// The worker a request about `ledger_id` goes to: its own for a ledger we hold or follow (one
+    /// we cosign may be known by our QuorumJoin alone), and one for all the rest. A request addressed
+    /// to us (`#p`) may name any ledger at all, and a worker for each name would be a task, kept for
+    /// good, for each request a stranger makes up.
     pub(crate) fn worker_key(&self, ledger_id: &str) -> String {
-        if self.handler.ledgers.lock().unwrap().contains_key(ledger_id) {
+        if self.nostr.is_interested_in(ledger_id)
+            || self.handler.ledgers.lock().unwrap().contains_key(ledger_id)
+        {
             ledger_id.to_string()
         } else {
             "none of ours".to_string()

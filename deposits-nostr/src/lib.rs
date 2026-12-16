@@ -2017,6 +2017,14 @@ impl NostrTransport {
             .insert(ledger_tag(&ledger_id).to_string());
     }
 
+    /// Whether `ledger_id` is in the interested set: whether its requests reach us whoever they name.
+    pub fn is_interested_in(&self, ledger_id: &str) -> bool {
+        self.interested_ledgers
+            .read()
+            .unwrap()
+            .contains(ledger_tag(ledger_id))
+    }
+
     /// Remove a ledger ID from the interested set.
     pub fn remove_interested_ledger(&self, ledger_id: &str) {
         self.interested_ledgers

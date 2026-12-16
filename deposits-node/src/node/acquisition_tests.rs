@@ -2098,6 +2098,10 @@ async fn a_consent_request_at_a_ledger_we_do_not_operate_is_answered_when_it_nam
     // and a stranger's made-up names cost one worker between them, not one each
     assert_eq!(m.node.worker_key(&"01".repeat(32)), m.node.worker_key(&"02".repeat(32)));
     assert_eq!(m.node.worker_key(&w.id), w.id);
+    // one we follow and do not hold (we cosign it) waits behind nobody's
+    let followed = "03".repeat(32);
+    m.node.nostr.add_interested_ledger(followed.clone());
+    assert_eq!(m.node.worker_key(&followed), followed);
     // named, at a ledger of ours: handled as before (this one fails further on, on its content)
     req.ledger_id = hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id);
     let (_, _, e) = m.node.process_consent_request(&req).await;
