@@ -236,6 +236,34 @@ impl Node {
                 seqs
             )));
         }
+        // Sign-once (DEP-02 §Signing): what goes out is on our disk first. Every path that signs
+        // on a fork writes ahead itself; this is the guard for one that returned early, whose
+        // signatures the retry queue would otherwise send from memory alone and a restart sign
+        // again.
+        let own_record = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            match (
+                ledgers.get(fork_key),
+                fork_key.get(..64).and_then(|b| ledgers.get(b)),
+            ) {
+                (Some(f), Some(b)) => !Arc::ptr_eq(f, b),
+                (Some(_), None) => true,
+                _ => false,
+            }
+        };
+        if !own_record {
+            // promoted (it is the base's record, saved under the base's name) or gone
+        } else if let Err(e) = self.handler.persist_ledger_durable(fork_key, true) {
+            self.pending_fork_publications
+                .lock()
+                .unwrap()
+                .insert(fork_key.to_string());
+            return Err(Error::Protocol(format!(
+                "fork {} not published: not saved first ({})",
+                &fork_key[..32.min(fork_key.len())],
+                e
+            )));
+        }
         let result = self.publish_fork_tail(fork_key).await;
         let mut pending = self.pending_fork_publications.lock().unwrap();
         match &result {

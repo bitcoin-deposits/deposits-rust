@@ -1408,7 +1408,13 @@ impl Node {
                 .disputing_quorum()
                 .iter()
                 .any(|m| m.pubkey == self.node_id);
-            let quorum_expiry = l.state.quorum_expiry;
+            // A custodian that has begun no quorum: the expiry is the ended quorum's, and no
+            // ground against it (DEP-06 §Phase 4). We do not join a peer's dispute on it.
+            let quorum_expiry = if l.state.awaits_custodian_begin() {
+                None
+            } else {
+                l.state.quorum_expiry
+            };
             let tip_seq = l.state.sequence;
             (we_are_operator, we_are_member, quorum_expiry, tip_seq)
         };
@@ -1563,6 +1569,19 @@ impl Node {
         // §Grounded arms) only once we hold a proof to cite; without one we would not enter.
         if let Err(why) = self.notice_is_a_members(&dispute) {
             tracing::warn!("Ignoring the dispute notice: {why}");
+            return;
+        }
+        // A lapsed quorum is no lead against a custodian that has begun none (DEP-06 §Phase 4).
+        if super::expiry_watch::is_expiry_reason(&dispute.reason)
+            && self
+                .handler
+                .ledgers
+                .lock()
+                .unwrap()
+                .get(&dispute.ledger_id)
+                .is_some_and(|l| l.read().unwrap().state.awaits_custodian_begin())
+        {
+            tracing::info!("Ignoring the dispute notice: its custodian has begun no quorum to lapse");
             return;
         }
         if self.ledger_grounds_arms(&dispute.ledger_id)

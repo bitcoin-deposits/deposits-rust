@@ -417,6 +417,24 @@ impl Node {
                 "Ignoring consent_request for ledger {}... (not our operator ledger)",
                 &request.ledger_id[..16.min(request.ledger_id.len())]
             );
+            // Unless it names US (`#p`): then the asker picked a ledger we do not operate, and
+            // waiting out its timeout tells it nothing (signet rehearsal 2026-12-16: a cl winner
+            // asked at its own ledger's id and could never seat us). Who operates a ledger is
+            // public, so the answer gives a stranger nothing.
+            if request
+                .addressee
+                .as_ref()
+                .is_some_and(|a| self.nostr.is_self_addressed(a))
+            {
+                return (
+                    false,
+                    None,
+                    Some(format!(
+                        "we do not operate ledger {}: ask at a ledger we operate",
+                        &request.ledger_id[..16.min(request.ledger_id.len())]
+                    )),
+                );
+            }
             return (false, None, None);
         }
 

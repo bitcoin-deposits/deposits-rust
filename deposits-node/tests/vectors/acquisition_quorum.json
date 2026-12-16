@@ -1,5 +1,5 @@
 {
- "_doc": "DEP-06 'The acquirer's rotation' and DEP-05 'Consent': whose quorum a ledger has between a DisputeAcquire and the custodian's QuorumBegin. Shared cl-deposits / deposits-rust vector. The ledger (operator op) seats `quorum` with expiry `inherited_expiry`; op then stages `staged_before`; m1 enters a dispute, its fork stages `staged_on_fork`, arms, and acquires as w; w stages `staged_after` and unstages `removed_after`. `operator`: the ledger's operator now, the only key a member consents to. `disputing`: who may dispute it before w's QuorumBegin. `begin`: at `height`, the members whose cosignatures w's QuorumBegin counts and how many it needs; `value_required`: what any other operation needs before it. `after`: the quorum, and who may dispute, once that QuorumBegin (naming every staged member) is applied. Keys are names; lists are sets. `seats`: the members a winner seats, in order, from the `former` members and the `outsiders` (their collateral verified) that consent, or null while it cannot seat a quorum, with how many outsiders are `missing`. `consent_margin`: blocks past the tip a commitment must run to count. `outsider_collateral`: the default min_member_collateral, msats, for a claim output of `claim` sats. `amounts`: how a vault of `vault` msats divides, or null when it cannot hold what is owed and the collateral floor; `least`: the smallest vault, in sats, that can. `descent`: how many spends moved output 0 of `claim` into output 0 of `funding`; each tx lists the outpoints it spends, in order; false: it does not descend from it, \"unknown\": a transaction on the way is not known. `values`: why a member refuses an acquirer's first QuorumBegin over a vault of `vault` sats, `hops` spends from a claim output of `claim` sats, or null. `before_quorum`: the operations that may stand between the DisputeAcquire and that QuorumBegin.",
+ "_doc": "DEP-06 'The acquirer's rotation' and DEP-05 'Consent': whose quorum a ledger has between a DisputeAcquire and the custodian's QuorumBegin. Shared cl-deposits / deposits-rust vector. The ledger (operator op) seats `quorum` with expiry `inherited_expiry`; op then stages `staged_before`; m1 enters a dispute, its fork stages `staged_on_fork`, arms, and acquires as w; w stages `staged_after` and unstages `removed_after`. `operator`: the ledger's operator now, the only key a member consents to. `disputing`: who may dispute it before w's QuorumBegin. `expiry_ground`: whether the ledger's `quorum_expiry` is a ground for a `quorum_expired` dispute: not while it is the one inherited from the quorum the dispute ended (before w's QuorumBegin), and again once w has begun a quorum of its own (`after`). `begin`: at `height`, the members whose cosignatures w's QuorumBegin counts and how many it needs; `value_required`: what any other operation needs before it. `after`: the quorum, and who may dispute, once that QuorumBegin (naming every staged member) is applied. Keys are names; lists are sets. `seats`: the members a winner seats, in order, from the `former` members and the `outsiders` (their collateral verified) that consent, or null while it cannot seat a quorum, with how many outsiders are `missing`. `consent_margin`: blocks past the tip a commitment must run to count. `outsider_collateral`: the default min_member_collateral, msats, for a claim output of `claim` sats. `amounts`: how a vault of `vault` msats divides, or null when it cannot hold what is owed and the collateral floor; `least`: the smallest vault, in sats, that can. `descent`: how many spends moved output 0 of `claim` into output 0 of `funding`; each tx lists the outpoints it spends, in order; false: it does not descend from it, \"unknown\": a transaction on the way is not known. `values`: why a member refuses an acquirer's first QuorumBegin over a vault of `vault` sats, `hops` spends from a claim output of `claim` sats, or null. `before_quorum`: the operations that may stand between the DisputeAcquire and that QuorumBegin.",
  "cases": [
   {
    "name": "the members the winner stages cosign, at the inherited expiry's tier",
@@ -29,6 +29,7 @@
     "m1",
     "m2"
    ],
+   "expiry_ground": false,
    "begin": {
     "signers": [
      "m0",
@@ -48,7 +49,8 @@
      "m0",
      "m2",
      "z0"
-    ]
+    ],
+    "expiry_ground": true
    }
   },
   {
@@ -81,6 +83,7 @@
     "m1",
     "m2"
    ],
+   "expiry_ground": false,
    "begin": {
     "signers": [
      "m0",
@@ -100,7 +103,8 @@
      "m0",
      "m2",
      "z0"
-    ]
+    ],
+    "expiry_ground": true
    }
   },
   {
@@ -132,6 +136,7 @@
     "m1",
     "m2"
    ],
+   "expiry_ground": false,
    "begin": {
     "signers": [
      "m0",
@@ -151,7 +156,8 @@
      "m0",
      "m2",
      "y0"
-    ]
+    ],
+    "expiry_ground": true
    }
   },
   {
@@ -186,6 +192,7 @@
     "m1",
     "m2"
    ],
+   "expiry_ground": false,
    "begin": {
     "signers": [
      "m0",
@@ -205,7 +212,8 @@
      "m0",
      "m2",
      "z0"
-    ]
+    ],
+    "expiry_ground": true
    }
   },
   {
@@ -242,6 +250,7 @@
     "m3",
     "m4"
    ],
+   "expiry_ground": false,
    "begin": {
     "signers": [
      "m0",
@@ -267,7 +276,8 @@
      "m3",
      "m4",
      "z0"
-    ]
+    ],
+    "expiry_ground": true
    }
   },
   {
@@ -298,6 +308,7 @@
     "m1",
     "m2"
    ],
+   "expiry_ground": false,
    "begin": {
     "signers": [
      "m0",
@@ -317,7 +328,8 @@
      "m0",
      "m2",
      "z0"
-    ]
+    ],
+    "expiry_ground": true
    }
   }
  ],

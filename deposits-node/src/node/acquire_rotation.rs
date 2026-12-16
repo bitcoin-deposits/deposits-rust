@@ -678,6 +678,46 @@ impl Node {
         Ok(state)
     }
 
+    /// The ledgers to ask `pk` at, in order: `recorded` (the last quorum's, or a lead's), then
+    /// every other ledger we hold that `pk` operates. Never `asked_for`, the ledger it is asked
+    /// into.
+    pub(crate) fn member_ledgers(
+        &self,
+        pk: &PublicKey,
+        recorded: &str,
+        asked_for: &str,
+    ) -> Vec<String> {
+        let mut at = Vec::new();
+        if recorded.len() == 64 && recorded != asked_for {
+            at.push(recorded.to_string());
+        }
+        let mut held: Vec<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(id, _)| id.len() == 64 && id.as_str() != asked_for)
+                .filter(|(_, arc)| {
+                    let l = arc.read().unwrap();
+                    l.state.parent_pubkey == *pk && l.state.dispute_state == DisputeState::Normal
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        held.sort();
+        for id in held {
+            if !at.contains(&id) {
+                at.push(id);
+            }
+        }
+        // each is a wait of its own when the member's node is down
+        at.truncate(3);
+        if at.is_empty() {
+            // nothing better known: as recorded, and the member's node says what is wrong
+            at.push(recorded.to_string());
+        }
+        at
+    }
+
     /// Ask `who` into the next quorum, all at once: a member's silence costs its own wait only.
     pub(crate) async fn ask_consents(
         self: &Arc<Self>,
@@ -689,26 +729,36 @@ impl Node {
         let state = self.ledger_state(ledger_id)?;
         let mut asks = Vec::new();
         for (pk, lid) in who {
-            let mut params = serde_json::json!({
-                "member_pubkey": pk.to_string(),
-                "member_ledger_id": lid,
-                "membership_until": height.saturating_add(MEMBERSHIP_BLOCKS),
-            });
-            if state.dormancy_blocks != DORMANCY_BLOCKS_DEFAULT {
-                params["dormancy_blocks"] = state.dormancy_blocks.into();
+            // A member answers at a ledger it operates: the one recorded for it, and should that
+            // be closed or lost since, another of its ledgers we hold.
+            let at = self.member_ledgers(pk, lid, ledger_id);
+            let mut reqs = Vec::new();
+            for lid in at {
+                let mut params = serde_json::json!({
+                    "member_pubkey": pk.to_string(),
+                    "member_ledger_id": lid,
+                    "membership_until": height.saturating_add(MEMBERSHIP_BLOCKS),
+                });
+                if state.dormancy_blocks != DORMANCY_BLOCKS_DEFAULT {
+                    params["dormancy_blocks"] = state.dormancy_blocks.into();
+                }
+                if state.dormancy_notice_blocks != DORMANCY_NOTICE_BLOCKS_DEFAULT {
+                    params["dormancy_notice_blocks"] = state.dormancy_notice_blocks.into();
+                }
+                reqs.push(local_request("quorum_add", ledger_id, params));
             }
-            if state.dormancy_notice_blocks != DORMANCY_NOTICE_BLOCKS_DEFAULT {
-                params["dormancy_notice_blocks"] = state.dormancy_notice_blocks.into();
-            }
-            let req = local_request("quorum_add", ledger_id, params);
             let (node, pk) = (Arc::clone(self), *pk);
             asks.push(tokio::spawn(async move {
-                let (ok, _, err) = node.process_quorum_add_request(&req).await;
-                if !ok {
+                for req in reqs {
+                    let (ok, _, err) = node.process_quorum_add_request(&req).await;
+                    if ok {
+                        break;
+                    }
                     tracing::info!(
-                        "acquisition of {}...: no consent from {}: {}",
+                        "acquisition of {}...: no consent from {} at its ledger {:.16}: {}",
                         &req.ledger_id[..16],
                         &pk.to_string()[..16],
+                        req.params["member_ledger_id"].as_str().unwrap_or_default(),
                         err.unwrap_or_default()
                     );
                 }
@@ -1570,6 +1620,11 @@ mod tests {
                 set(&names(&c["disputing"])),
                 "{name}"
             );
+            assert_eq!(
+                !s.awaits_custodian_begin(),
+                c["expiry_ground"].as_bool().unwrap(),
+                "{name}"
+            );
             let signers = names(&c["begin"]["signers"]);
             assert!(s.quorum_members.is_empty(), "{name}");
             assert_eq!(keys(&s.next_quorum_members), set(&signers), "{name}");
@@ -1596,6 +1651,11 @@ mod tests {
             assert_eq!(
                 keys(s.disputing_quorum()),
                 set(&names(&c["after"]["disputing"])),
+                "{name}"
+            );
+            assert_eq!(
+                !s.awaits_custodian_begin(),
+                c["after"]["expiry_ground"].as_bool().unwrap(),
                 "{name}"
             );
         }

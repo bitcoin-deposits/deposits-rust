@@ -1851,3 +1851,205 @@ fn a_record_is_replaced_whole() {
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+/// A member's fork records of `id`, by key.
+fn forks_of(m: &TestNode, id: &str) -> Vec<String> {
+    let ledgers = m.node.handler.ledgers.lock().unwrap();
+    ledgers
+        .keys()
+        .filter(|k| k.len() > 64 && k.starts_with(id))
+        .cloned()
+        .collect()
+}
+
+/// The `quorum_expired` fork an earlier build's sweep entered against a winner yet to begin.
+async fn entered_on_the_inherited_expiry(w: &World, m: &TestNode) -> String {
+    let tip = m.ledger(&w.id).state.sequence;
+    let h = w.net.chain.tip();
+    let _ = m
+        .node
+        .auto_arm_for_dispute_with_anchor(&w.id, tip, Some((w.net.chain.hash_now(h), h)))
+        .await;
+    let forks = forks_of(m, &w.id);
+    assert_eq!(forks.len(), 1, "the fork as the earlier build made it");
+    forks[0].clone()
+}
+
+/// DEP-06 §Phase 4: the `quorum_expiry` a custodian inherits is the ended quorum's and no ground
+/// against it. A former member enters nothing on it (signet rehearsal 2026-12-16: ref6 opened 30
+/// such disputes in 24 minutes), drops one an earlier build entered, and is seated by the winner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_member_enters_no_expiry_dispute_against_a_winner_yet_to_begin() {
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    // the quorum the dispute ended lapsed at 1000, grace and all
+    assert!(w.net.chain.tip() > 1000 + crate::node::expiry_watch::auto_dispute_grace_blocks());
+    for m in &w.ms {
+        let l = m.ledger(&w.id);
+        assert!(l.state.awaits_custodian_begin() && l.state.quorum_expiry == Some(1000));
+        m.node.auto_dispute_expired_quorums().await;
+        assert!(
+            forks_of(m, &w.id).is_empty(),
+            "a dispute entered on the ended quorum's expiry"
+        );
+    }
+    let m = &w.ms[0];
+    let key = entered_on_the_inherited_expiry(&w, m).await;
+    m.node.auto_dispute_expired_quorums().await;
+    assert!(forks_of(m, &w.id).is_empty(), "the mistaken fork is dropped");
+    let dir = m.node.data_dir.join("wallet").join("ledgers");
+    assert!(dir.join(format!("{key}.jsonl.void")).exists());
+    assert!(!dir.join(format!("{key}.jsonl")).exists());
+    // three former members and three seats: the winner needs this one, and it signs
+    let qb = w.settle(8).await.unwrap();
+    let (.., members) = w.vault_of(&qb);
+    assert!(members.contains(&m.pk()), "{members:?}");
+    // seated, the quorum is the winner's own and its expiry a ground again
+    in_step(&w).await;
+    assert!(!m.ledger(&w.id).state.awaits_custodian_begin());
+}
+
+/// A fork of a proven fault is no expiry dispute and is not dropped.
+#[test]
+fn only_an_expiry_dispute_of_an_unseated_custodian_is_mistaken() {
+    let (op, w, m) = (kp(1), kp(2), kp(3));
+    let mut c = Chain::open(&op, "bcrt1qopen", 0, 0);
+    let enter = |reason: &str, lvs: u64, proof: bool| LedgerOperation::DisputeEnter {
+        last_valid_sequence: lvs,
+        reason: reason.into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: proof.then_some([7; 32]),
+        fraud_proof: None,
+    };
+    let acquire = LedgerOperation::DisputeAcquire {
+        new_custodian: w.public_key(),
+        claim_txid: [3; 32],
+        new_reserves_address: "bcrt1qclaim".into(),
+        confiscation_txid: None,
+    };
+    c.push(&w, enter("quorum_expired", 0, false), 10, &[]);
+    c.push(&w, acquire, 11, &[]);
+    let lvs = c.updates.len() as u64 - 1;
+    let fork = |op: LedgerOperation| {
+        let mut f = c.clone();
+        f.push(&m, op, 12, &[]);
+        f.updates
+    };
+    use crate::node::dispute::expiry_enter_of_unseated_custodian as mistaken;
+    assert!(mistaken(&fork(enter("quorum_expired", lvs, false)), lvs));
+    assert!(mistaken(&fork(enter("quorum-expired", lvs, false)), lvs));
+    assert!(!mistaken(&fork(enter("equivocation", lvs, true)), lvs));
+    assert!(!mistaken(&fork(enter("quorum_expired", lvs, true)), lvs));
+    // the dispute that ended with the acquire is not one of the custodian
+    assert!(!mistaken(&c.updates, 0));
+}
+
+/// B, the member's side: a consent request names the ledger to record the join on. One that
+/// names a ledger we do not operate is anybody's broadcast, unless it names us: then the asker
+/// is told, and can ask at a ledger we do operate (a cl winner asked at its own ledger's id).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consent_request_at_a_ledger_we_do_not_operate_is_answered_when_it_names_us() {
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    let m = &w.ms[0];
+    let params = serde_json::json!({
+        "operator_pubkey": w.w.pk().to_string(),
+        "operator_ledger_id": w.id,
+    });
+    let mut req = request("consent_request", &w.id, params);
+    assert_eq!(
+        m.node.process_consent_request(&req).await,
+        (false, None, None),
+        "not ours and not named: silence"
+    );
+    req.addressee = Some(m.pk().x_only_public_key().0.to_string());
+    let (ok, _, e) = m.node.process_consent_request(&req).await;
+    assert!(!ok && e.as_deref().is_some_and(|e| e.contains("do not operate")), "{e:?}");
+    // named, at a ledger of ours: handled as before (this one fails further on, on its content)
+    req.ledger_id = hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id);
+    let (_, _, e) = m.node.process_consent_request(&req).await;
+    assert!(e.is_some_and(|e| !e.contains("do not operate")));
+}
+
+/// C, sign-once: what a fork publishes is on our disk first, and an arm that cannot succeed
+/// signs no members. ref6 signed QuorumAddMembers on forks that could not arm, the publication
+/// retry sent them from memory, and each restart signed them again (53ab052b seq 7-11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_fork_publishes_is_on_disk_first() {
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    let m = &w.ms[0];
+    // a ledger of the member's own, with a quorum: the arm copies its members onto the fork
+    let quorum: Vec<_> = (100..103).map(|s| (kp(s), "cd".repeat(32))).collect();
+    m.hold(&with_vault(&w.net, &m.kp, "bcrt1qmine", &quorum, 9000, 0, 0));
+    let key = entered_on_the_inherited_expiry(&w, m).await;
+    let path = m
+        .node
+        .data_dir
+        .join("wallet")
+        .join("ledgers")
+        .join(format!("{key}.jsonl"));
+    let saved = |seq: u64| {
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("\"sequence_number\":{seq},"))
+    };
+    let arc = m.node.handler.ledgers.lock().unwrap()[&key].clone();
+    let held: Vec<u64> = {
+        let f = arc.read().unwrap();
+        let lvs = f.state.dispute_fork_sequence;
+        f.history
+            .iter()
+            .filter(|u| u.sequence_number > lvs)
+            .map(|u| u.sequence_number)
+            .collect()
+    };
+    // the arm failed (no quorum of the custodian's to arm under): the entry alone, and saved
+    assert_eq!(held.len(), 1, "members signed on a fork that cannot arm");
+    assert!(saved(held[0]));
+    // a signature some path left in memory only
+    let seq = {
+        let mut f = arc.write().unwrap();
+        let h = w.net.chain.tip();
+        let op = LedgerOperation::DisputeYield {
+            lost_to: Some([9; 32]),
+            reestablished: None,
+            excluded_by: None,
+            superseded_by: None,
+        };
+        f.append_operation_with_block(op, h, w.net.chain.hash_now(h))
+            .unwrap();
+        f.history.last_mut().unwrap().operator_id = m.pk();
+        m.node.sign_last_update_held(&mut f, &key).unwrap();
+        f.history.last().unwrap().sequence_number
+    };
+    assert!(!saved(seq));
+    m.node.publish_fork(&key).await.unwrap();
+    assert!(saved(seq), "published from memory alone");
+}
+
+/// B, the winner's side: the ledger recorded for a member may be closed or lost since. It is
+/// asked there first and then at another ledger of its own that we hold, never at the ledger it
+/// is asked into.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_whose_recorded_ledger_is_gone_is_asked_at_another_of_its_ledgers() {
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    let m = &w.ms[0];
+    let own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+    w.w.hold(&own);
+    let (gone, own) = ("ab".repeat(32), hex::encode(own.id));
+    assert_eq!(
+        w.w.node.member_ledgers(&m.pk(), &gone, &w.id),
+        vec![gone.clone(), own.clone()]
+    );
+    assert_eq!(w.w.node.member_ledgers(&m.pk(), &w.id, &w.id), vec![own]);
+    let h = w.net.chain.tip();
+    w.w.node
+        .ask_consents(&w.id, &[(m.pk(), gone)], h)
+        .await
+        .unwrap();
+    let state = w.w.node.ledger_state(&w.id).unwrap();
+    assert!(
+        state.next_quorum_members.iter().any(|x| x.pubkey == m.pk())
+            && !super::acquire_rotation::without_consent(&state, h).contains(&m.pk()),
+        "not staged with a live consent"
+    );
+}
