@@ -369,81 +369,105 @@ impl Node {
 
         if is_consent_request {
             if !response.success {
-                tracing::debug!(
-                    "Ignoring error consent response for {}: {}",
-                    &response.request_id[..16.min(response.request_id.len())],
-                    response.error.clone().unwrap_or_default()
-                );
+                // A no counts when the member said it: then the asker need not wait it out.
+                let no = {
+                    let mut pending = self.pending_consent_requests.lock().unwrap();
+                    match pending.get(&response.request_id) {
+                        Some(w) if w.said(&response) => pending.remove(&response.request_id),
+                        _ => None,
+                    }
+                };
+                let error = response.error.clone().unwrap_or_default();
+                match no {
+                    Some(w) => {
+                        let _ = w.tx.send(Err(error));
+                    }
+                    None => tracing::debug!(
+                        "Ignoring error consent response for {}, not the member's word: {}",
+                        &response.request_id[..16.min(response.request_id.len())],
+                        error
+                    ),
+                }
                 return;
             }
 
-            let consent_sender = {
-                let mut pending = self.pending_consent_requests.lock().unwrap();
-                pending.remove(&response.request_id)
-            };
+            if let Some(result) = &response.result {
+                let result_obj = if result.is_object() {
+                    result.clone()
+                } else if let Some(s) = result.as_str() {
+                    serde_json::from_str(s).unwrap_or_default()
+                } else {
+                    serde_json::Value::Null
+                };
 
-            if let Some(tx) = consent_sender {
-                if let Some(result) = &response.result {
-                    let result_obj = if result.is_object() {
-                        result.clone()
-                    } else if let Some(s) = result.as_str() {
-                        serde_json::from_str(s).unwrap_or_default()
-                    } else {
-                        serde_json::Value::Null
-                    };
+                let sig_hex = result_obj.get("consent_signature").and_then(|v| v.as_str());
+                let expires = result_obj
+                    .get("membership_expires")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
 
-                    let sig_hex = result_obj.get("consent_signature").and_then(|v| v.as_str());
-                    let expires = result_obj
-                        .get("membership_expires")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32;
+                // Q1 fields: optional, present when member runs the new wire.
+                use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+                let member_response = result_obj
+                    .get("member_response")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| BASE64.decode(s).ok());
+                let member_signature = result_obj
+                    .get("member_signature")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| hex::decode(s).ok())
+                    .filter(|v| v.len() == 64)
+                    .map(|v| {
+                        let mut a = [0u8; 64];
+                        a.copy_from_slice(&v);
+                        a
+                    });
 
-                    // Q1 fields: optional, present when member runs the new wire.
-                    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-                    let member_response = result_obj
-                        .get("member_response")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| BASE64.decode(s).ok());
-                    let member_signature = result_obj
-                        .get("member_signature")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| hex::decode(s).ok())
-                        .filter(|v| v.len() == 64)
-                        .map(|v| {
-                            let mut a = [0u8; 64];
-                            a.copy_from_slice(&v);
-                            a
-                        });
-
-                    if let Some(sig_hex) = sig_hex {
-                        if let Ok(sig_vec) = hex::decode(sig_hex) {
-                            if sig_vec.len() == 64 {
-                                let mut sig = [0u8; 64];
-                                sig.copy_from_slice(&sig_vec);
-                                let member_ledger_id = member_response.as_deref().and_then(|b| {
-                                    use deposits_core::TlvDecode;
-                                    deposits_core::types::QuorumMemberResponse::tlv_decode(b)
-                                        .ok()
-                                        .map(|r| r.member_ledger_id)
-                                });
-                                let consent_result = ConsentResult {
-                                    member_ledger_id,
-                                    consent_signature: sig,
-                                    membership_expires: expires,
-                                    member_response,
-                                    member_signature,
-                                };
-                                let _ = tx.send(consent_result);
-                                tracing::info!(
-                                    "Consent response received: signature ok, expires block {}",
-                                    expires
+                if let Some(sig_hex) = sig_hex {
+                    if let Ok(sig_vec) = hex::decode(sig_hex) {
+                        if sig_vec.len() == 64 {
+                            let mut sig = [0u8; 64];
+                            sig.copy_from_slice(&sig_vec);
+                            let member_ledger_id = member_response.as_deref().and_then(|b| {
+                                use deposits_core::TlvDecode;
+                                deposits_core::types::QuorumMemberResponse::tlv_decode(b)
+                                    .ok()
+                                    .map(|r| r.member_ledger_id)
+                            });
+                            let consent_result = ConsentResult {
+                                member_ledger_id,
+                                consent_signature: sig,
+                                membership_expires: expires,
+                                member_response,
+                                member_signature,
+                            };
+                            // Only the member's own signature ends the wait: anyone can
+                            // send a success that carries another.
+                            let wait = {
+                                let mut pending = self.pending_consent_requests.lock().unwrap();
+                                match pending.get(&response.request_id) {
+                                    Some(w) if w.consented(&self.node_id, &sig) => {
+                                        pending.remove(&response.request_id)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            let Some(wait) = wait else {
+                                tracing::debug!(
+                                    "Ignoring a consent response that the member did not sign"
                                 );
                                 return;
-                            }
+                            };
+                            let _ = wait.tx.send(Ok(consent_result));
+                            tracing::info!(
+                                "Consent response received: signature ok, expires block {}",
+                                expires
+                            );
+                            return;
                         }
                     }
-                    tracing::warn!("Consent response missing valid consent_signature");
                 }
+                tracing::warn!("Consent response missing valid consent_signature");
             }
         }
     }
@@ -830,6 +854,7 @@ impl Node {
     /// QuorumJoin on their own ledger as part of handling the request.
     pub(crate) async fn request_consent(
         &self,
+        member: &PublicKey,
         member_ledger_id: &str,
         our_ledger_id: &str,
         proposed_terms: ConsentProposedTerms<'_>,
@@ -924,17 +949,31 @@ impl Node {
         self.nostr
             .add_interested_ledger(member_ledger_id.to_string());
 
+        // The request names the member (`p` tag) as well: one that does not operate the ledger it
+        // is asked at then says so, where an unnamed one is silent.
+        let wait = ConsentWait {
+            member: *member,
+            asked_at: member_ledger_id.to_string(),
+            ledger_id: our_ledger_id.to_string(),
+            tx,
+        };
         let request_id = self
             .nostr
-            .send_ledger_request(member_ledger_id, "consent_request", params)
+            .send_agent_request_noted(
+                &member.x_only_public_key().0.to_string(),
+                member_ledger_id,
+                "consent_request",
+                params,
+                |id| {
+                    let mut pending = self.pending_consent_requests.lock().unwrap();
+                    // what a failed publish, or an asker that gave up, left behind
+                    pending.retain(|_, w| !w.tx.is_closed());
+                    pending.insert(id.to_string(), wait);
+                },
+            )
             .await
             .map_err(|e| Error::Protocol(format!("Failed to send consent request: {:?}", e)))?;
         self.track_sent_event(&request_id);
-
-        {
-            let mut pending = self.pending_consent_requests.lock().unwrap();
-            pending.insert(request_id.clone(), tx);
-        }
 
         tracing::info!(
             "Sent consent request {} to member ledger {}... (waiting for signature)",
@@ -955,10 +994,11 @@ impl Node {
         let result = tokio::select! {
             result = rx => {
                 match result {
-                    Ok(consent_result) => {
+                    Ok(Ok(consent_result)) => {
                         tracing::info!("Received consent signature from member");
                         Ok(consent_result)
                     }
+                    Ok(Err(no)) => Err(Error::Protocol(format!("the member answered: {no}"))),
                     Err(_) => {
                         Err(Error::Protocol("Consent response channel dropped".to_string()))
                     }

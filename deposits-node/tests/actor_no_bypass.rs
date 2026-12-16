@@ -79,7 +79,14 @@ const FORBIDDEN_PATTERNS: &[(&str, &[&str])] = &[
         "append_operation_with_block",
         // node/sign_once_tests.rs: a #[cfg(test)] module appending to a held ledger directly,
         // so it can race signers on the update it appended (no actor is involved).
-        &["node/dispute.rs", "handler.rs", "node/sign_once_tests.rs"],
+        // node/acquisition_tests.rs: a #[cfg(test)] module, appending to a dispute fork (which has
+        // no actor) the update it then shows is saved before it is published.
+        &[
+            "node/dispute.rs",
+            "handler.rs",
+            "node/sign_once_tests.rs",
+            "node/acquisition_tests.rs",
+        ],
     ),
 ];
 
