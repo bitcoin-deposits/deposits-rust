@@ -107,33 +107,34 @@ impl CollateralBasis {
     }
 }
 
-/// Replay the original operator's chain through `last_valid_sequence` and
-/// return the collateral basis there (DEP-06 §Phase 1: obligations are the
+/// Replay the ledger's chain (every custodian's part of it, [`deposits_core::custody`]) through
+/// `last_valid_sequence` and return the collateral basis there (DEP-06 §Phase 1: obligations are the
 /// total owed at the fork point, so the fault itself cannot inflate the
 /// bond an honest disputant must post). `updates` is every update seen for
-/// the ledger, fork branches included, sorted by sequence; only
-/// `original_operator`'s updates at or below `last_valid_sequence` count.
+/// the ledger, fork branches included, sorted by sequence; only the chain's
+/// at or below `last_valid_sequence` count.
 ///
 /// This is the cosigner's basis in `verify_disputants_replacement_collateral`;
 /// the arming disputant's fork state (`fork_state_at`) replays the same prefix,
 /// so both sides size the bond identically.
 pub fn collateral_basis_at(
     updates: &[deposits_core::SignedLedgerUpdate],
-    original_operator: bitcoin::secp256k1::PublicKey,
     last_valid_sequence: u64,
 ) -> Result<CollateralBasis, String> {
+    use deposits_core::custody::Custody;
     use deposits_core::messages::LedgerOperation;
     use deposits_core::types::LedgerState;
     use deposits_core::TlvDecode;
 
     // The initial state's specific fields don't matter: apply(LedgerOpen)
     // at seq 0 overwrites operator_key/reserves_key/etc.
-    let mut state = LedgerState::new(original_operator, String::new(), 0);
+    let custody = Custody::of(updates).ok_or("could not find ledger genesis")?;
+    let mut state = LedgerState::new(custody.first_operator(), String::new(), 0);
+    let governed = custody
+        .quorum_begin_at(updates, last_valid_sequence)
+        .map(|u| u.sequence_number);
     let mut latest_qb: Option<(u64, u64, u64)> = None;
-    for update in updates {
-        if update.operator_id != original_operator {
-            continue;
-        }
+    for update in updates.iter().filter(|u| custody.on_chain(u)) {
         if update.sequence_number > last_valid_sequence {
             break;
         }
@@ -145,7 +146,7 @@ pub fn collateral_basis_at(
             ..
         } = &op
         {
-            if latest_qb.is_none_or(|(seq, _, _)| update.sequence_number >= seq) {
+            if governed == Some(update.sequence_number) {
                 latest_qb = Some((update.sequence_number, *collateral_amount, *amount));
             }
         }

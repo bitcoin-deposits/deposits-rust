@@ -613,6 +613,101 @@ pub(crate) fn note_verdicts(
     }
 }
 
+/// Whether `a` moved custody, as [`deposits_core::custody::settled`] asks: its claim is confirmed,
+/// spends that dispute's lottery ([`judge_acquire`]), and is the acquirer's own, paying a
+/// `target_reserves` one of its arms in `updates` declared. The last because a loser can name the
+/// winner's claim, which binds under its name as well as under the winner's.
+pub(crate) fn acquired(
+    tx: impl Fn(&Txid) -> Option<(Transaction, bool)>,
+    updates: &[deposits_core::SignedLedgerUpdate],
+    a: &deposits_core::custody::Acquisition<'_>,
+) -> bool {
+    use bitcoin::address::{Address, NetworkUnchecked};
+    use bitcoin::hashes::Hash;
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvDecode;
+    let claim = Txid::from_byte_array(a.claim_txid);
+    if judge_acquire(&tx, &a.vault, &claim) != AcquireVerdict::Binds {
+        return false;
+    }
+    let Some(paid) = tx(&claim).and_then(|(t, _)| Some(t.output.first()?.script_pubkey.clone()))
+    else {
+        return false;
+    };
+    updates
+        .iter()
+        .filter(|u| {
+            u.operator_id == a.acquire.operator_id && u.sequence_number < a.acquire.sequence_number
+        })
+        .any(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::DisputeArmed {
+                target_reserves, ..
+            }) => target_reserves
+                .parse::<Address<NetworkUnchecked>>()
+                .is_ok_and(|t| t.assume_checked().script_pubkey() == paid),
+            _ => false,
+        })
+}
+
+impl crate::node::Node {
+    /// Every update the relays hold of `ledger_id`, as a dispute reads them: without what follows a
+    /// `DisputeAcquire` that moved no custody ([`Self::settled_updates`]).
+    pub(crate) async fn fetch_settled_updates(
+        &self,
+        ledger_id: &str,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        let updates = self.fetch_all_ledger_updates_paginated(ledger_id).await;
+        self.settled_updates(ledger_id, updates).await
+    }
+
+    /// [`deposits_core::custody::settled`] on what we know: an acquire on our own replica's chain
+    /// moved custody (it was judged before the replica followed it); any other is judged on the
+    /// chain now ([`acquired`]), and one that cannot be judged yet has not. Asks nothing of the
+    /// chain for a ledger that has never changed hands.
+    pub(crate) async fn settled_updates(
+        &self,
+        ledger_id: &str,
+        updates: Vec<deposits_core::SignedLedgerUpdate>,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE};
+        if !updates.iter().any(|u| op_is(&u.message, DISPUTE_ACQUIRE)) {
+            return updates;
+        }
+        let followed: std::collections::HashSet<[u8; 32]> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .get(ledger_id)
+                .map(|l| {
+                    l.read()
+                        .unwrap()
+                        .history
+                        .iter()
+                        .filter(|u| op_is(&u.message, DISPUTE_ACQUIRE))
+                        .map(|u| u.content_hash)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let chain = self.wallet.chain_backend();
+        tokio::task::spawn_blocking(move || {
+            let tx = |t: &Txid| {
+                let tx = chain.get_tx(t).ok().flatten()?;
+                let confirmed = matches!(chain.get_tx_block_height(t), Ok(Some(_)));
+                Some((tx, confirmed))
+            };
+            let kept = match deposits_core::custody::settled(&updates, |a| {
+                followed.contains(&a.acquire.content_hash) || acquired(tx, &updates, a)
+            }) {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(v) => Some(v),
+            };
+            kept.unwrap_or(updates)
+        })
+        .await
+        .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

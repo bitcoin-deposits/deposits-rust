@@ -3601,7 +3601,7 @@ mod fork_point_collateral_tests {
         chain.push(signed(LVS + 1, disputant, &credit(9, FRAUD), [9; 32]));
         chain.sort_by_key(|u| (u.sequence_number, u.operator_id));
 
-        let basis = collateral_basis_at(&chain, operator, LVS).unwrap();
+        let basis = collateral_basis_at(&chain, LVS).unwrap();
         assert_eq!(basis.obligations_msat, HONEST);
         assert_eq!(
             (
@@ -3644,14 +3644,14 @@ mod fork_point_collateral_tests {
         );
 
         // At the faulted tip the basis would include the fraud.
-        let tip = collateral_basis_at(&chain, operator, LVS + 1).unwrap();
+        let tip = collateral_basis_at(&chain, LVS + 1).unwrap();
         assert_eq!(tip.obligations_msat, HONEST + FRAUD);
     }
 
     #[test]
     fn cosigner_basis_refuses_without_a_quorum_begin() {
         let (operator, chain) = ledger_c();
-        assert!(collateral_basis_at(&chain, operator, 0).is_err());
+        assert!(collateral_basis_at(&chain, 0).is_err());
     }
 }
 

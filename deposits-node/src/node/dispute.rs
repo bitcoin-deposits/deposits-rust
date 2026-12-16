@@ -3594,6 +3594,17 @@ impl Node {
             })
             .collect();
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0)); // newest first
+        // Once the ledger has changed hands, the proofs against whoever it was taken from ground
+        // nothing of the custodian's (and their type would give its confiscation their shape).
+        let custodian = self
+            .get_ledger(ledger_id)
+            .filter(|l| l.state.custody_fork_sequence.is_some())
+            .map(|l| hex::encode(l.state.operator_key.serialize()));
+        candidates.retain(|(_, b)| {
+            custodian
+                .as_ref()
+                .is_none_or(|c| b.proof.accused.eq_ignore_ascii_case(c))
+        });
         for (_ts, broadcast) in &candidates {
             match self.verify_fraud_broadcast_locally(broadcast).await {
                 Ok(()) => return Some(broadcast.proof.proof_type.clone()),
@@ -3641,32 +3652,17 @@ impl Node {
         //    (disputant-authored). Paginated; bloated forks
         //    overflow a single 500-event window.
         let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_all_ledger_updates_paginated(ledger_id).await;
+            self.fetch_settled_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
         updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
 
-        // 2. The original operator owns sequence 0. Their main-chain
-        //    QuorumBegin tells us the ledger's recorded quorum_expiry.
-        let original_operator = updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id)?;
-        let mut ledger_quorum_expiry: Option<u32> = None;
-        for u in &updates {
-            if u.operator_id != original_operator {
-                continue;
-            }
-            if let Ok(LedgerOperation::QuorumBegin {
-                quorum_expiry: e, ..
-            }) = LedgerOperation::tlv_decode(&u.message)
-            {
-                // Latest QuorumBegin wins (rotation extends expiry).
-                ledger_quorum_expiry = Some(e);
-            }
-        }
-        let ledger_quorum_expiry = ledger_quorum_expiry?;
+        // 2. The latest main-chain QuorumBegin of the operator in force
+        //    tells us the ledger's recorded quorum_expiry (a rotation
+        //    extends it). A custodian that has seated no quorum has none.
+        let custody = deposits_core::custody::Custody::of(&updates)?;
+        let ledger_quorum_expiry = super::armers::governing_expiry_at(&updates, u64::MAX)?;
 
         // 3. Build a block oracle that consults our own wallet's
         //    chain view — same pattern as the inbound DisputeEnter
@@ -3687,7 +3683,7 @@ impl Node {
         //    carries inline anchor evidence + reason=quorum_expired.
         //    One valid candidate is enough.
         for u in &updates {
-            if u.operator_id == original_operator {
+            if !custody.disputant(u) {
                 continue;
             }
             let Ok(op) = LedgerOperation::tlv_decode(&u.message) else {
@@ -3703,15 +3699,14 @@ impl Node {
             else {
                 continue;
             };
-            if reason != "quorum_expired" {
+            if reason != "quorum_expired" || last_valid_sequence < custody.start() {
                 continue;
             }
-            // Find the main-chain tip sequence (highest seq from the
-            // original operator) to satisfy validate_*'s fork-point
+            // Find the main-chain tip sequence to satisfy validate_*'s fork-point
             // predicate.
             let main_tip_seq = updates
                 .iter()
-                .filter(|u| u.operator_id == original_operator)
+                .filter(|u| custody.on_chain(u))
                 .map(|u| u.sequence_number)
                 .max()
                 .unwrap_or(0);
@@ -3736,7 +3731,7 @@ impl Node {
     /// needs no embedding/causal-chain: the proof is the operator's own two
     /// conflicting updates, which are already durable on the relay (the
     /// operator broadcast both as kind:9100). We fetch the ledger's full
-    /// history and look for the original operator double-signing — two updates
+    /// history and look for its operator double-signing — two updates
     /// at the same `sequence_number` with different `content_hash`, both
     /// bearing a valid operator signature and both following an update of this
     /// ledger (or opening it). One such pair is unrecoverable proof
@@ -3750,25 +3745,24 @@ impl Node {
         use deposits_core::SignedLedgerUpdate;
 
         let updates: Vec<SignedLedgerUpdate> =
-            self.fetch_all_ledger_updates_paginated(ledger_id).await;
+            self.fetch_settled_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
 
-        // The original operator owns sequence 0 — equivocation is *their*
-        // double-signing (fork-branch updates from disputants don't count).
-        let original_operator = updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id)?;
+        // Equivocation is the double-signing of the operator in force
+        // (fork-branch updates from disputants don't count).
+        let custody = deposits_core::custody::Custody::of(&updates)?;
+        let operator = custody.operator();
+        let updates = custody.operators_record(&updates);
 
         // Two different signed updates at one sequence, both bound to this
         // ledger by the hash chain (ledger_id is signed by no one and the
         // operator's key may run other ledgers, so a relabelled update of
         // another ledger must not count). Confirmed by verify_equivocation.
-        let seq = deposits_core::fraud::find_equivocation(&updates, &original_operator)?;
+        let seq = deposits_core::fraud::find_equivocation(&updates, &operator)?;
         tracing::info!(
-            "Ledger {}: Equivocation by the original operator at seq {}",
+            "Ledger {}: Equivocation by its operator at seq {}",
             &ledger_id[..16.min(ledger_id.len())],
             seq
         );
@@ -3793,21 +3787,20 @@ impl Node {
         use deposits_core::SignedLedgerUpdate;
 
         let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_all_ledger_updates_paginated(ledger_id).await;
+            self.fetch_settled_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
         updates.sort_by_key(|u| u.sequence_number);
 
-        // Equivocation/non-conformance is the original operator's misbehavior.
-        let original_operator = updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id)?;
+        // Equivocation/non-conformance is the misbehavior of the operator in force.
+        let custody = deposits_core::custody::Custody::of(&updates)?;
+        let operator = custody.operator();
+        let updates = custody.operators_record(&updates);
 
         let (seq, governing_qb, reason) = deposits_core::fraud::find_non_conforming_cosignature(
             &updates,
-            &original_operator,
+            &operator,
             &deposits_core::dep16::Dep16Authorizer::new(),
         )?;
         tracing::info!(
@@ -3823,7 +3816,7 @@ impl Node {
     /// Self-verifying inline evidence for a `NonConformingUpdate` confiscation
     /// — the operator-signed, uncosigned counterpart to
     /// [`fetch_non_conforming_cosig_inline_evidence`]. The fault is an update
-    /// the *original operator* BIP-340-signed that fails to chain onto the
+    /// the operator in force BIP-340-signed that fails to chain onto the
     /// canonical tip (wrong `previous_hash`) or carries a bad `content_hash`,
     /// or that chains but breaks a rule (the state machine or conformance
     /// refuses it on the replayed canonical state). The first is what `recovery start`'s hash-chain scan detects and disputes via
@@ -3839,19 +3832,18 @@ impl Node {
         use deposits_core::SignedLedgerUpdate;
 
         let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_all_ledger_updates_paginated(ledger_id).await;
+            self.fetch_settled_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
         updates.sort_by_key(|u| u.sequence_number);
 
-        // NonConformingUpdate is the *original operator's* unilateral fault
+        // NonConformingUpdate is the unilateral fault of the operator in force
         // (fork-branch updates from disputants are signed by a different key
         // and are excluded by the operator_id binding in the verifier).
-        let original_operator = updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id)?;
+        let custody = deposits_core::custody::Custody::of(&updates)?;
+        let operator = custody.operator();
+        let updates = custody.operators_record(&updates);
 
         // One linear pass (canonical rebuild, chain-break scan, one forward
         // replay), not a full verification per update: with the state-replay
@@ -3859,11 +3851,11 @@ impl Node {
         // candidate it returns has passed verify_non_conforming_update.
         let (seq, reason) = deposits_core::fraud::find_non_conforming_update(
             &updates,
-            &original_operator,
+            &operator,
             &deposits_core::dep16::Dep16Authorizer::new(),
         )?;
         tracing::info!(
-            "Ledger {}: NonConformingUpdate by the original operator at seq {}: {}",
+            "Ledger {}: NonConformingUpdate by its operator at seq {}: {}",
             &ledger_id[..16.min(ledger_id.len())],
             seq,
             reason
@@ -4246,7 +4238,7 @@ impl Node {
             // otherwise hide DisputeArmed at the tail beyond a
             // single 500-event window.
             let paginated_updates: Vec<SignedLedgerUpdate> = self
-                .fetch_all_ledger_updates_paginated(ledger_id.as_str())
+                .fetch_settled_updates(ledger_id.as_str())
                 .await;
             if paginated_updates.is_empty() {
                 continue;
@@ -4269,62 +4261,52 @@ impl Node {
             let mut quorum_members: Vec<PublicKey> = Vec::new();
             let mut reserves_address: Option<String> = None;
             let mut ledger_hash: Option<[u8; 32]> = None;
-            let mut original_operator: Option<PublicKey> = None;
-            let mut latest_quorum_begin_seq: Option<u64> = None;
+            // The operator whose vault this is (DEP-06 §Phase 4 "The acquirer's rotation"), and the
+            // QuorumBegin that governs it at the fork point: after a custody change the custodian's.
+            let custody = deposits_core::custody::Custody::of(&paginated_updates);
+            let operator: Option<PublicKey> = custody.as_ref().map(|c| c.operator());
+            let governing = custody.as_ref().and_then(|c| {
+                let lvs = c.fork_point(&paginated_updates).unwrap_or(u64::MAX);
+                c.quorum_begin_at(&paginated_updates, lvs)
+            });
             let mut quorum_expiry_at_qb: u32 = 0;
             let mut ruleset_at_qb: Option<String> = None;
             let mut feerate_at_qb: Option<u32> = None;
             let mut collateral_at_qb: u64 = 0;
             let mut armed_heights: HashMap<XOnlyPublicKey, u32> = HashMap::new();
 
+            if let Some(Ok(LedgerOperation::QuorumBegin {
+                reserves_id,
+                ledger_hash: lh,
+                quorum_members: qm,
+                quorum_expiry,
+                protocol_version,
+                reference_feerate,
+                collateral_amount,
+                ..
+            })) = governing.map(|u| LedgerOperation::tlv_decode(&u.message))
+            {
+                reserves_address = Some(reserves_id);
+                ledger_hash = Some(lh);
+                // Local var is Vec<PublicKey> for downstream
+                // Taproot reconstruction; extract just the keys.
+                quorum_members = qm.into_iter().map(|m| m.pubkey).collect();
+                quorum_expiry_at_qb = quorum_expiry;
+                ruleset_at_qb = protocol_version;
+                feerate_at_qb = reference_feerate;
+                collateral_at_qb = collateral_amount;
+            }
             for update in &paginated_updates {
-                if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                    match op {
-                        LedgerOperation::LedgerOpen {
-                            operator_id,
-                            reserves_id,
-                            ..
-                        } => {
-                            original_operator = Some(operator_id);
-                            // Use LedgerOpen reserves_id as fallback if no QuorumBegin
-                            if reserves_address.is_none() {
-                                reserves_address = Some(reserves_id);
-                            }
-                        }
-                        LedgerOperation::QuorumBegin {
-                            reserves_id,
-                            ledger_hash: lh,
-                            quorum_members: qm,
-                            quorum_expiry,
-                            protocol_version,
-                            reference_feerate,
-                            collateral_amount,
-                            ..
-                        } => {
-                            // Keep the latest QuorumBegin (highest sequence) since
-                            // multiple rotations may exist on the relay.
-                            let seq = update.sequence_number;
-                            if latest_quorum_begin_seq.map(|cur| seq > cur).unwrap_or(true) {
-                                latest_quorum_begin_seq = Some(seq);
-                                reserves_address = Some(reserves_id);
-                                ledger_hash = Some(lh);
-                                // Local var is Vec<PublicKey> for downstream
-                                // Taproot reconstruction; extract just the keys.
-                                quorum_members = qm.into_iter().map(|m| m.pubkey).collect();
-                                quorum_expiry_at_qb = quorum_expiry;
-                                ruleset_at_qb = protocol_version;
-                                feerate_at_qb = reference_feerate;
-                                collateral_at_qb = collateral_amount;
-                            }
-                        }
-                        LedgerOperation::DisputeArmed { armed_block, .. } => {
-                            let x_only = update.operator_id.x_only_public_key().0;
-                            // Each armer's first arm (a re-arm repeats it).
-                            let h = armed_heights.entry(x_only).or_insert(armed_block);
-                            *h = (*h).min(armed_block);
-                        }
-                        _ => {}
-                    }
+                if custody.as_ref().is_some_and(|c| !c.disputant(update)) {
+                    continue;
+                }
+                if let Ok(LedgerOperation::DisputeArmed { armed_block, .. }) =
+                    LedgerOperation::tlv_decode(&update.message)
+                {
+                    let x_only = update.operator_id.x_only_public_key().0;
+                    // Each armer's first arm (a re-arm repeats it).
+                    let h = armed_heights.entry(x_only).or_insert(armed_block);
+                    *h = (*h).min(armed_block);
                 }
             }
 
@@ -4337,11 +4319,11 @@ impl Node {
                 continue;
             }
 
-            let original_operator = match original_operator {
+            let operator = match operator {
                 Some(op) => op,
                 None => {
                     tracing::debug!(
-                        "Could not find original operator (LedgerOpen) for {}",
+                        "Could not find the operator (LedgerOpen) of {}",
                         ledger_prefix
                     );
                     continue;
@@ -4371,7 +4353,7 @@ impl Node {
             };
 
             // Filter out original operator from quorum_members (VoterSet adds operator as tie_breaker)
-            quorum_members.retain(|pk| *pk != original_operator);
+            quorum_members.retain(|pk| *pk != operator);
 
             // DEP-03 eligibility cut: armers whose replacement collateral
             // fails are excluded from the lottery rather than stalling it.
@@ -4428,7 +4410,7 @@ impl Node {
                 super::armers::lottery_voters_with(&paginated_updates, &grounds)
             else {
                 tracing::debug!(
-                    "No QuorumBegin by the original operator at or before the fork point of {}",
+                    "No QuorumBegin by the operator at or before the fork point of {}",
                     ledger_prefix
                 );
                 continue;
@@ -4585,7 +4567,7 @@ impl Node {
                 obligations_sats,
                 residue_sats: obligations.residue_sats,
                 splice_outs: obligations.splice_outs.clone(),
-                operator: original_operator,
+                operator,
                 anchor,
                 feerate_sat_vb: deposits_core::tapscript_reserves::confiscation_feerate(
                     feerate_at_qb,
@@ -4596,7 +4578,7 @@ impl Node {
             // the ruleset that the disputed ledger committed to in
             // its latest QuorumBegin. Reconstructing under any other
             // ruleset would produce the wrong scriptPubKey.
-            let voter_set = VoterSet::new(original_operator, quorum_members.clone());
+            let voter_set = VoterSet::new(operator, quorum_members.clone());
             let voter_count = voter_set.all_voters().len();
             let ruleset = deposits_core::ruleset::resolve_or_current(ruleset_at_qb.as_deref());
             let threshold_config = (ruleset.tier_config_factory)(voter_count, quorum_expiry_at_qb);
@@ -4629,13 +4611,13 @@ impl Node {
                     tracing::warn!(
                         "Confiscation Taproot mismatch for ledger {}: \
                          reconstructed={}, on-chain={}, voter_count={}, \
-                         ledger_hash={}, original_operator={}, members=[{}]",
+                         ledger_hash={}, operator={}, members=[{}]",
                         ledger_prefix,
                         hex::encode(reconstructed.as_bytes()),
                         hex::encode(on_chain.as_bytes()),
                         voter_count,
                         hex::encode(ledger_hash_val),
-                        hex::encode(original_operator.serialize()),
+                        hex::encode(operator.serialize()),
                         quorum_members
                             .iter()
                             .map(|m| hex::encode(&m.serialize()[..8]))
@@ -5225,7 +5207,7 @@ impl Node {
         // Fallback: paginated relay fetch — bloated forks would otherwise
         // hide DisputeAcquire at the tail beyond a single 500-event
         // window.
-        let paginated_updates = self.fetch_all_ledger_updates_paginated(ledger_id).await;
+        let paginated_updates = self.fetch_settled_updates(ledger_id).await;
 
         for update in &paginated_updates {
             if update.operator_id == our_pubkey {

@@ -207,20 +207,28 @@ pub(crate) fn armed_chain_gap(updates: &[deposits_core::SignedLedgerUpdate]) -> 
         })
 }
 
-/// The `last_valid_sequence` of each DisputeEnter in `updates` whose update is not among them.
+/// The `last_valid_sequence` of each DisputeEnter in `updates` whose update, the one its
+/// `previous_hash` names, is not among them. Another at that sequence is not it: a ledger that has
+/// changed hands has the earlier dispute's forks there.
 pub(crate) fn missing_fork_points(updates: &[deposits_core::SignedLedgerUpdate]) -> Vec<u64> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::tlv::TlvDecode;
+    let changed = deposits_core::custody::Custody::of(updates).is_some_and(|c| c.changed());
     let mut out: Vec<u64> = updates
         .iter()
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeEnter {
                 last_valid_sequence,
                 ..
-            }) => Some(last_valid_sequence),
+            }) => Some((last_valid_sequence, u.previous_hash)),
             _ => None,
         })
-        .filter(|s| !updates.iter().any(|u| u.sequence_number == *s))
+        .filter(|(s, prev)| {
+            !updates
+                .iter()
+                .any(|u| u.sequence_number == *s && (!changed || u.chain_hash() == *prev))
+        })
+        .map(|(s, _)| s)
         .collect();
     out.sort_unstable();
     out.dedup();
@@ -343,12 +351,16 @@ impl Node {
         let confiscated_at = confiscation_height(&*self.wallet.chain_backend(), &updates);
         let updates = deposits_core::rotation_order::dispute_scope_final(&updates, confiscated_at);
 
+        let custody = deposits_core::custody::Custody::of(&updates);
         let mut our_armed = None;
         let mut has_ledger_open = false;
         for update in &updates {
             match LedgerOperation::tlv_decode(&update.message) {
                 Ok(LedgerOperation::LedgerOpen { .. }) => has_ledger_open = true,
-                Ok(LedgerOperation::DisputeArmed { .. }) if update.operator_id == self.node_id => {
+                Ok(LedgerOperation::DisputeArmed { .. })
+                    if update.operator_id == self.node_id
+                        && custody.as_ref().is_none_or(|c| c.disputant(update)) =>
+                {
                     our_armed = Some(update.clone());
                 }
                 _ => {}
@@ -458,6 +470,14 @@ impl Node {
     /// [`LOTTERY_OP_TYPES`], the whole chain only when that comes back
     /// incomplete.
     pub(crate) async fn fetch_lottery_updates(
+        &self,
+        ledger_id: &str,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        let updates = self.fetch_lottery_updates_raw(ledger_id).await;
+        self.settled_updates(ledger_id, updates).await
+    }
+
+    async fn fetch_lottery_updates_raw(
         &self,
         ledger_id: &str,
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
@@ -1042,7 +1062,10 @@ pub(crate) fn landed_lottery_outpoint(
 /// the confiscation naming a higher fork point would otherwise move Q, the vault and C with it,
 /// and so count itself back in.
 ///
-/// The DisputeEnters are taken in block order. For each prefix, Q is the original operator's
+/// Only the current dispute's: once custody has changed hands, the confiscation that moved it is
+/// the dispute before's, and neither its DisputeEnters nor its vault are looked at.
+///
+/// The DisputeEnters are taken in block order. For each prefix, Q is the operator's
 /// latest QuorumBegin at or below the prefix's highest `last_valid_sequence`, and its vault's
 /// landed spend at C answers when the prefix is exactly the DisputeEnters at or below C (its
 /// last at or below C, the next above it). A spend that is a later QuorumBegin's rotation (one
@@ -1055,15 +1078,12 @@ pub(crate) fn dispute_confiscation(
 ) -> Option<(u32, bitcoin::Txid)> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
-    let origin = updates
-        .iter()
-        .find(|u| u.sequence_number == 0)
-        .map(|u| u.operator_id)?;
+    let custody = deposits_core::custody::Custody::of(updates)?;
     let floor = super::armers::first_arm_height(updates)?;
-    // the original operator's QuorumBegins: (seq, vault, rungs)
+    // the operator's QuorumBegins: (seq, vault, rungs)
     let mut qbs: Vec<(u64, OutPoint, Vec<[u8; 32]>)> = updates
         .iter()
-        .filter(|u| u.operator_id == origin)
+        .filter(|u| u.sequence_number >= custody.start() && custody.on_chain(u))
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(
                 op @ LedgerOperation::QuorumBegin {
@@ -1086,13 +1106,10 @@ pub(crate) fn dispute_confiscation(
     qbs.dedup_by_key(|q| q.0);
     let mut enters: Vec<(u32, u64, u64)> = updates
         .iter()
-        .filter(|u| u.operator_id != origin)
-        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::DisputeEnter {
-                last_valid_sequence,
-                ..
-            }) => Some((u.block_height, u.sequence_number, last_valid_sequence)),
-            _ => None,
+        .filter(|u| custody.disputant(u))
+        .filter_map(|u| {
+            let lvs = custody.dispute_enter(u)?;
+            Some((u.block_height, u.sequence_number, lvs))
         })
         .collect();
     enters.sort();

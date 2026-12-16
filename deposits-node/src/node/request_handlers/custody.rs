@@ -117,7 +117,7 @@ impl Node {
         // would cause us to miss DisputeEnter / DisputeArmed at
         // the tail.
         let mut updates: Vec<SignedLedgerUpdate> = self
-            .fetch_all_ledger_updates_paginated(ledger_id.as_str())
+            .fetch_settled_updates(ledger_id.as_str())
             .await;
         if updates.is_empty() {
             return (
@@ -133,30 +133,19 @@ impl Node {
                 && a.content_hash == b.content_hash
         });
 
-        // Find the original operator (the one who opened the ledger)
-        let original_operator = updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id);
-
-        let original_operator = match original_operator {
-            Some(op) => op,
-            None => {
-                return (
-                    false,
-                    None,
-                    Some("Could not find ledger genesis (sequence 0)".to_string()),
-                )
-            }
+        let Some(custody) = deposits_core::custody::Custody::of(&updates) else {
+            return (
+                false,
+                None,
+                Some("Could not find ledger genesis (sequence 0)".to_string()),
+            );
         };
 
-        // Filter to only the original operator's updates for violation validation
-        let original_updates: Vec<&SignedLedgerUpdate> = updates
-            .iter()
-            .filter(|u| u.operator_id == original_operator)
-            .collect();
+        // Filter to only the ledger's own chain for violation validation
+        let original_updates: Vec<&SignedLedgerUpdate> =
+            updates.iter().filter(|u| custody.on_chain(u)).collect();
 
-        // Verify the violation exists on the original operator's chain
+        // Verify the violation exists on the ledger's chain
         let mut last_valid_hash = [0u8; 32];
         let mut found_violation = false;
         let mut validated_sequence: i64 = -1;
@@ -601,9 +590,15 @@ impl Node {
         };
 
         // -- 2. Rebuild recovery state from the ledger history -------------
-        let updates = self
-            .fetch_all_ledger_updates_paginated(&request.ledger_id)
-            .await;
+        let updates = self.fetch_settled_updates(&request.ledger_id).await;
+        // The dispute that confiscation ended, whatever the ledger has become since.
+        let confiscation = self.wallet.get_transaction(confiscation_txid);
+        let updates = match &confiscation {
+            Ok(Some(t)) => {
+                crate::node::confiscation_rebuild::before_custody_left(&updates, t).into_owned()
+            }
+            _ => updates,
+        };
         if updates.is_empty() {
             return (
                 false,
@@ -612,27 +607,10 @@ impl Node {
             );
         }
 
-        let mut quorum_members: Vec<bitcoin::secp256k1::PublicKey> = Vec::new();
-        let mut original_operator: Option<bitcoin::secp256k1::PublicKey> = None;
-        let mut saw_dispute_enter = false;
-        for u in &updates {
-            if let Ok(op) = LedgerOperation::tlv_decode(&u.message) {
-                match op {
-                    LedgerOperation::LedgerOpen { operator_id, .. } => {
-                        original_operator = Some(operator_id);
-                    }
-                    LedgerOperation::QuorumAddMember { quorum_member, .. } => {
-                        if !quorum_members.contains(&quorum_member) {
-                            quorum_members.push(quorum_member);
-                        }
-                    }
-                    LedgerOperation::DisputeEnter { .. } => {
-                        saw_dispute_enter = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let custody = deposits_core::custody::Custody::of(&updates);
+        let saw_dispute_enter = custody
+            .as_ref()
+            .is_some_and(|c| c.fork_point(&updates).is_some());
         let grounds = self.grounds_verdicts(&updates).await;
         let participants: Vec<(XOnlyPublicKey, [u8; 20])> =
             match crate::node::armers::eligible_armers_grounded(
@@ -666,10 +644,9 @@ impl Node {
                 )),
             );
         }
-        let original_operator = match original_operator {
-            Some(op) => op,
-            None => return (false, None, Some("no LedgerOpen found".to_string())),
-        };
+        if custody.is_none() {
+            return (false, None, Some("no LedgerOpen found".to_string()));
+        }
 
         // `eligible_armers` returns them in sorted-armer order, which must
         // match the confiscation TX's vout layout (vouts 1..=N).
@@ -682,7 +659,7 @@ impl Node {
                 false,
                 None,
                 Some(
-                    "no QuorumBegin by the original operator at or before the fork point"
+                    "no QuorumBegin by the operator at or before the fork point"
                         .to_string(),
                 ),
             );
@@ -723,7 +700,7 @@ impl Node {
 
         // On-chain confirmation that the confiscation TX really carries
         // this share at this vout.
-        let confiscation_tx = match self.wallet.get_transaction(confiscation_txid) {
+        let confiscation_tx = match confiscation {
             Ok(Some(t)) => t,
             Ok(None) => {
                 return (
@@ -1350,7 +1327,7 @@ impl Node {
         // 500-event window. Without this, the DisputeArmed for
         // each disputant lives in the tail and is missed entirely.
         let mut updates: Vec<SignedLedgerUpdate> = self
-            .fetch_all_ledger_updates_paginated(ledger_id.as_str())
+            .fetch_settled_updates(ledger_id.as_str())
             .await;
         if updates.is_empty() {
             return Err("failed to fetch ledger updates from relay".to_string());
@@ -1390,7 +1367,8 @@ impl Node {
     ///
     /// The cosigner independently re-derives:
     /// 1. The fraud proof type (kind:9101 from relay) → `is_respectful`.
-    /// 2. The original operator (LedgerOpen seq 0).
+    /// 2. The operator in force at the fork point (DEP-06 §Phase 4: after a
+    ///    custody change the custodian, else the LedgerOpen's).
     /// 3. The reserves UTXO from the latest QuorumBegin's `reserves_id`.
     /// 4. The lottery output script from the fork-branch DisputeArmed
     ///    participants + recovery-voter set.
@@ -1499,7 +1477,7 @@ impl Node {
         // Paginated — a bloated fork would otherwise hide
         // DisputeArmed at the tail beyond the 500-event window.
         let mut updates: Vec<SignedLedgerUpdate> = self
-            .fetch_all_ledger_updates_paginated(ledger_id.as_str())
+            .fetch_settled_updates(ledger_id.as_str())
             .await;
         if updates.is_empty() {
             return Err("fetch updates: relay returned no events".to_string());
@@ -1508,14 +1486,16 @@ impl Node {
         updates = deposits_core::rotation_order::dispute_scope(&updates);
         updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
 
-        let original_operator = updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id)
+        // The operator the vault's quorum began under (DEP-06 §Phase 4).
+        let custody = deposits_core::custody::Custody::of(&updates)
             .ok_or_else(|| "no LedgerOpen at seq 0".to_string())?;
+        let operator = custody.operator();
+        let governing = custody
+            .quorum_begin_at(&updates, last_valid_sequence)
+            .map(|u| u.sequence_number);
 
         // 5. Replay through last_valid_sequence to capture obligations + latest QB
-        let mut state = LedgerState::new(original_operator, String::new(), 0);
+        let mut state = LedgerState::new(custody.first_operator(), String::new(), 0);
         #[allow(clippy::type_complexity)]
         let mut latest_qb: Option<(
             String,
@@ -1526,9 +1506,8 @@ impl Node {
             Option<u32>,
             u64,
         )> = None;
-        let mut latest_qb_seq: i64 = -1;
         for u in &updates {
-            if u.operator_id != original_operator {
+            if !custody.on_chain(u) {
                 continue;
             }
             if u.sequence_number > last_valid_sequence {
@@ -1547,8 +1526,7 @@ impl Node {
                 ..
             } = &op
             {
-                if (u.sequence_number as i64) > latest_qb_seq {
-                    latest_qb_seq = u.sequence_number as i64;
+                if governing == Some(u.sequence_number) {
                     latest_qb = Some((
                         reserves_id.clone(),
                         *ledger_hash,
@@ -1607,7 +1585,7 @@ impl Node {
         let (recovery_voters, recovery_threshold) = Box::pin(self.lottery_voters(&updates))
             .await
             .ok_or_else(|| {
-            "no QuorumBegin by the original operator at or before the fork point".to_string()
+            "no QuorumBegin by the operator at or before the fork point".to_string()
         })?;
 
         tracing::info!(
@@ -1658,7 +1636,7 @@ impl Node {
                 lottery_spk: lottery_output.script_pubkey(),
                 voters: qb_members
                     .iter()
-                    .filter(|pk| **pk != original_operator)
+                    .filter(|pk| **pk != operator)
                     .count()
                     + 1,
                 lock_time: proposed_tx.lock_time.to_consensus_u32(),
@@ -1666,7 +1644,7 @@ impl Node {
                 obligations_sats,
                 residue_sats: obligations.residue_sats,
                 splice_outs: obligations.splice_outs.clone(),
-                operator: original_operator,
+                operator,
                 // DEP-03 §On-Chain State Anchor: the chain hash at the dispute's fork point
                 anchor: deposits_core::rotation_order::dispute_anchor(&updates)
                     .ok_or("no DisputeEnter to anchor the confiscation")?,
@@ -1690,7 +1668,7 @@ impl Node {
         // 9. Re-derive the sighash from the proposed tx + reconstructed
         //    reserves prevout + tap leaf, then compare to the sighash
         //    the operator told us to sign.
-        let voter_set = VoterSet::new(original_operator, qb_members.clone());
+        let voter_set = VoterSet::new(operator, qb_members.clone());
         let voter_count = voter_set.all_voters().len();
         let ruleset = deposits_core::ruleset::resolve_or_current(qb_ruleset.as_deref());
         let threshold_config = (ruleset.tier_config_factory)(voter_count, qb_expiry);

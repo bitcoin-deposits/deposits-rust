@@ -1211,18 +1211,16 @@ impl crate::Node {
         }
         // DEP-03 §Arm manifests: the arm set it rebuilds from answers too.
         self.publish_confiscation_manifest(id, &tx, height).await;
-        let updates = self.fetch_all_ledger_updates_paginated(id).await;
-        let Some(origin) = updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id)
-        else {
+        let updates = self.fetch_settled_updates(id).await;
+        // The dispute that spend ended, whatever custody change has followed.
+        let updates = super::confiscation_rebuild::before_custody_left(&updates, &tx);
+        let Some(custody) = deposits_core::custody::Custody::of(&updates) else {
             return false;
         };
         let scoped = deposits_core::rotation_order::dispute_scope(&updates);
         let mut answer: Vec<String> = scoped
             .iter()
-            .filter(|u| u.operator_id != origin)
+            .filter(|u| !custody.on_chain(u))
             .map(|u| base64::engine::general_purpose::STANDARD.encode(u.tlv_encode()))
             .collect();
         answer.sort();

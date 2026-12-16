@@ -7,6 +7,7 @@
 
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction};
+use deposits_core::custody::{as_of_vault, Custody};
 use deposits_core::messages::LedgerOperation;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
 
@@ -16,8 +17,8 @@ use super::armers::{
 };
 use crate::chain_backend::ChainBackend;
 
-/// The relay's updates of `ledger_id` reduced to what the dispute is: the original operator's
-/// chain by its hash links from the `LedgerOpen` that derives the id, until it forks (an
+/// The relay's updates of `ledger_id` reduced to what the dispute is: the ledger's chain (every
+/// custodian's part of it, [`Custody`]) by its hash links from the `LedgerOpen` that derives the id, until it forks (an
 /// equivocation: every dispute forks before its fault), then each disputant's own updates past
 /// its `DisputeEnter`'s fork point. Relabelled updates of other ledgers and the second branch
 /// of an equivocation fall away.
@@ -28,15 +29,15 @@ pub fn dispute_view(
     let open = updates
         .iter()
         .find(|u| deposits_core::fraud::update_opens_ledger(u, ledger_id))?;
-    let origin = open.operator_id;
+    let custody = Custody::of(updates)?;
     let mut base = vec![open.clone()];
     loop {
         let tip = base.last().unwrap();
         let mut next: Vec<&SignedLedgerUpdate> = updates
             .iter()
             .filter(|u| {
-                u.operator_id == origin
-                    && u.sequence_number == tip.sequence_number + 1
+                u.sequence_number == tip.sequence_number + 1
+                    && custody.on_chain(u)
                     && u.previous_hash == tip.chain_hash()
             })
             .collect();
@@ -50,7 +51,7 @@ pub fn dispute_view(
     let mut out = base;
     let mut disputants: Vec<bitcoin::secp256k1::PublicKey> = updates
         .iter()
-        .filter(|u| u.operator_id != origin)
+        .filter(|u| custody.disputant(u))
         .filter(|u| {
             matches!(
                 LedgerOperation::tlv_decode(&u.message),
@@ -64,7 +65,7 @@ pub fn dispute_view(
     for d in disputants {
         let mut mine: Vec<SignedLedgerUpdate> = updates
             .iter()
-            .filter(|u| u.operator_id == d)
+            .filter(|u| u.operator_id == d && custody.disputant(u))
             .cloned()
             .collect();
         mine.sort_by_key(|u| u.sequence_number);
@@ -75,10 +76,13 @@ pub fn dispute_view(
 }
 
 /// DEP-06: a confiscation is respectful iff every `DisputeEnter` of the dispute is for a lapsed
-/// quorum; any punitive ground makes it punitive.
+/// quorum; any punitive ground makes it punitive. The one a custodian won the ledger by is no
+/// ground against it.
 pub fn dispute_is_respectful(view: &[SignedLedgerUpdate]) -> bool {
+    let custody = Custody::of(view);
     let reasons: Vec<String> = view
         .iter()
+        .filter(|u| custody.as_ref().is_none_or(|c| c.dispute_enter(u).is_some()))
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeEnter { reason, .. }) => Some(reason),
             _ => None,
@@ -128,6 +132,7 @@ pub fn rebuild_matching(
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
 ) -> Result<(), String> {
+    let updates = &*before_custody_left(updates, spend);
     let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
     match rebuild_matching_in(
         chain,
@@ -140,7 +145,8 @@ pub fn rebuild_matching(
         None,
     ) {
         Ok(()) => Ok(()),
-        Err(e) if scoped.len() != updates.len() => rebuild_matching_in(
+        // No confiscation of an acquired ledger was ever built under that reading.
+        Err(e) if scoped.len() != updates.len() && !custody_changed(updates) => rebuild_matching_in(
             chain,
             ledger_id,
             updates,
@@ -153,6 +159,23 @@ pub fn rebuild_matching(
         .map_err(|e2| format!("{}; and under every DisputeEnter: {}", e, e2)),
         Err(e) => Err(e),
     }
+}
+
+/// The updates a spend is judged from: those of the custody its vault belongs to. A judge that
+/// meets an earlier operator's confiscation after the ledger has changed hands rebuilds it against
+/// that operator.
+pub(crate) fn before_custody_left<'a>(
+    updates: &'a [SignedLedgerUpdate],
+    spend: &Transaction,
+) -> std::borrow::Cow<'a, [SignedLedgerUpdate]> {
+    match spend.input.first() {
+        Some(i) => as_of_vault(updates, &i.previous_output),
+        None => updates.into(),
+    }
+}
+
+fn custody_changed(updates: &[SignedLedgerUpdate]) -> bool {
+    Custody::of(updates).is_some_and(|c| c.changed())
 }
 
 fn rebuild_matching_in(
@@ -188,6 +211,7 @@ pub fn rebuild_arm_set(
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
 ) -> Result<Vec<(bitcoin::secp256k1::PublicKey, u64)>, String> {
+    let updates = &*before_custody_left(updates, spend);
     let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
     rebuild_set_in(
         chain,
@@ -216,13 +240,15 @@ fn rebuild_set_in(
         build_confiscation_ladder, confiscation_feerate, ConfiscationTxParams, LotteryScriptBuilder,
     };
     let view = dispute_view(ledger_id, updates).ok_or("no LedgerOpen for this ledger")?;
-    let origin = view[0].operator_id;
+    let custody = Custody::of(&view).ok_or("no LedgerOpen for this ledger")?;
+    // The operator the vault's quorum began under, whom the dispute accuses (DEP-06 §Phase 4).
+    let operator = custody.operator();
     let fork_point = dispute_last_valid_sequence(&view).ok_or("no DisputeEnter")?;
 
-    // The governing QuorumBegin: the original operator's newest at or before the fork point.
-    let (qb_members, qb_expiry, qb_ruleset, vault, qb_feerate, qb_collateral) = view
-        .iter()
-        .filter(|u| u.operator_id == origin && u.sequence_number <= fork_point)
+    // The governing QuorumBegin: the operator's newest at or before the fork point.
+    let (qb_members, qb_expiry, qb_ruleset, vault, qb_feerate, qb_collateral) = custody
+        .quorum_begin_at(&view, fork_point)
+        .into_iter()
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(
                 op @ LedgerOperation::QuorumBegin {
@@ -244,7 +270,6 @@ fn rebuild_set_in(
                     unreachable!()
                 };
                 Some((
-                    u.sequence_number,
                     quorum_members.iter().map(|m| m.pubkey).collect::<Vec<_>>(),
                     quorum_expiry,
                     protocol_version,
@@ -259,8 +284,7 @@ fn rebuild_set_in(
             }
             _ => None,
         })
-        .max_by_key(|(seq, ..)| *seq)
-        .map(|(_, m, e, r, v, f, c)| (m, e, r, v, f, c))
+        .next()
         .ok_or("no QuorumBegin at or before the fork point")?;
 
     // DEP-03 §Fee ladder: the vault is output 0 of whichever rung confirmed; rung 0 holds the
@@ -294,7 +318,7 @@ fn rebuild_set_in(
 
     // The tier: the spend's nLockTime must be a confiscation tier's CLTV (never the operator's
     // tie-breaker tier).
-    let voters_n = qb_members.iter().filter(|pk| **pk != origin).count() + 1;
+    let voters_n = qb_members.iter().filter(|pk| **pk != operator).count() + 1;
     let ruleset = deposits_core::ruleset::resolve_or_current(qb_ruleset.as_deref());
     let tiers = (ruleset.tier_config_factory)(voters_n, qb_expiry).tiers;
     let lock_time = spend.lock_time.to_consensus_u32();
@@ -309,10 +333,11 @@ fn rebuild_set_in(
 
     // Obligations at the fork point, in sats.
     let obligations_sats = {
-        let mut state = deposits_core::types::LedgerState::new(origin, String::new(), 0);
+        let mut state =
+            deposits_core::types::LedgerState::new(custody.first_operator(), String::new(), 0);
         for u in view
             .iter()
-            .filter(|u| u.operator_id == origin && u.sequence_number <= fork_point)
+            .filter(|u| u.sequence_number <= fork_point && custody.on_chain(u))
         {
             let op = LedgerOperation::tlv_decode(&u.message)
                 .map_err(|e| format!("decode at seq {}: {e}", u.sequence_number))?;
@@ -369,11 +394,7 @@ fn rebuild_set_in(
     // stranded (signet soak 30ea46ac, 2026-11-05).
     let accused: Vec<bitcoin::secp256k1::XOnlyPublicKey> = {
         let mut a = super::armers::dispute_accused_keys(&view, grounds);
-        if let Some(op) = view
-            .iter()
-            .find(|u| u.sequence_number == fork_point && u.operator_id == origin)
-            .or_else(|| view.iter().find(|u| u.sequence_number == fork_point))
-        {
+        if let Some(op) = super::armers::fork_point_update(&view, fork_point) {
             a.push(op.operator_id.x_only_public_key().0);
         }
         a
@@ -434,7 +455,7 @@ fn rebuild_set_in(
                 obligations_sats,
                 residue_sats: obligations.residue_sats,
                 splice_outs: obligations.splice_outs.clone(),
-                operator: origin,
+                operator,
                 anchor,
                 feerate_sat_vb: confiscation_feerate(qb_feerate),
             },
@@ -484,6 +505,7 @@ pub fn rebuild_matching_manifest(
     if !deposits_core::types::ruleset_strict_lottery(&grounds.ruleset) {
         return Err("arm manifests are read only under strict-lottery-v8".into());
     }
+    let updates = &*before_custody_left(updates, spend);
     let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
     let mut why = Vec::new();
     for (i, m) in manifests.iter().enumerate() {
@@ -702,7 +724,7 @@ impl crate::node::Node {
                 updates.push(u);
             }
         }
-        updates
+        self.settled_updates(ledger_id, updates).await
     }
 
     /// Queue a spend whose manifest we owe (a request handler answers first; the periodic loop
@@ -736,6 +758,7 @@ impl crate::node::Node {
             return;
         };
         let updates = self.judge_updates(ledger_id).await;
+        let updates = before_custody_left(&updates, spend).into_owned();
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
         if !deposits_core::types::ruleset_strict_lottery(&grounds.ruleset) {
             return;
@@ -774,6 +797,8 @@ impl crate::node::Node {
     ) -> bool {
         // DEP-03 §When the set is final: a DisputeEnter signed above the spend's block takes no
         // part (its grounds are not judged, so they convict nobody).
+        // And the spend's own dispute, whatever custody change has followed it (DEP-06 §Phase 4).
+        let updates = before_custody_left(&updates, &tx);
         let updates = deposits_core::rotation_order::without_enters_above(&updates, height);
         // DEP-03 §Grounded arms: each disputant's grounds, judged here before the rebuild.
         // Boxed: judging a carried vault-spend proof can ask this again for the spend it cites.
@@ -977,7 +1002,7 @@ mod tests {
         let lid: [u8; 32] = hex::decode(kv["ledger"]).unwrap().try_into().unwrap();
         let h: u32 = kv["spend_height"].parse().unwrap();
         assert_eq!(cases.len(), 4);
-        let origin = crate::node::armers::original_operator(&updates).unwrap();
+        let origin = Custody::of(&updates).unwrap().operator();
         let mut history: Vec<SignedLedgerUpdate> = updates
             .iter()
             .filter(|u| u.operator_id == origin)
@@ -1081,7 +1106,7 @@ mod tests {
         assert_eq!(cases.len(), expected_cases);
         // Grounds are judged as a node holding the ledger judges them: a carried
         // NonConformingUpdate against the original operator's chain.
-        let origin = crate::node::armers::original_operator(&updates).unwrap();
+        let origin = Custody::of(&updates).unwrap().operator();
         let mut history: Vec<SignedLedgerUpdate> = updates
             .iter()
             .filter(|u| u.operator_id == origin)

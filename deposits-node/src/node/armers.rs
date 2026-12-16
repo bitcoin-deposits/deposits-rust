@@ -9,6 +9,7 @@
 
 use bitcoin::secp256k1::{PublicKey, XOnlyPublicKey};
 use bitcoin::{OutPoint, Txid};
+use deposits_core::custody::Custody;
 use deposits_core::messages::{LedgerOperation, ReplacementCollateral};
 use deposits_core::tapscript_reserves::LotteryParticipant;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
@@ -80,16 +81,30 @@ impl ArmerSet {
     }
 }
 
-/// The original operator: the author of sequence 0.
-pub fn original_operator(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
-    updates
+/// Whether `u` is a disputant's update in a dispute of the ledger's operator in force: not on the
+/// ledger's chain (every custodian's part of it, [`Custody`]), so after a custody change neither
+/// the winner's own arm of the dispute it won nor a loser's count again. Without the ledger's
+/// sequence 0 nobody is known to operate it, and every update passes.
+pub(crate) fn disputes(custody: Option<&Custody>, u: &SignedLedgerUpdate) -> bool {
+    custody.is_none_or(|c| c.disputant(u) && (!c.changed() || u.sequence_number > c.start()))
+}
+
+/// The updates of our own dispute on the fork `history`: ours after the last one we did not sign.
+/// A fork of a ledger that has changed hands carries its custodian's whole fork of the dispute
+/// before (its DisputeArmed, its ObligationRecords) below our fork point; none of it is ours.
+pub fn own_dispute<'a>(
+    history: &'a [SignedLedgerUpdate],
+    me: &PublicKey,
+) -> &'a [SignedLedgerUpdate] {
+    let from = history
         .iter()
-        .find(|u| u.sequence_number == 0)
-        .map(|u| u.operator_id)
+        .rposition(|u| u.operator_id != *me)
+        .map_or(0, |i| i + 1);
+    &history[from..]
 }
 
 /// Each armer's latest `DisputeArmed` (highest sequence; a re-arm replaces
-/// the declaration), excluding the original operator, sorted by x-only key.
+/// the declaration), excluding the ledger's operator, sorted by x-only key.
 pub fn collect_armers(updates: &[SignedLedgerUpdate]) -> Vec<Armer> {
     collect_armers_until(updates, None)
 }
@@ -170,13 +185,13 @@ pub fn pick_round_arms<K: std::hash::Hash + Eq + Clone>(
     out
 }
 
-/// Every counted-or-not `DisputeArmed` of the dispute's armers (not the original operator), as
+/// Every counted-or-not `DisputeArmed` of the dispute's armers (not the ledger's operator), as
 /// [`ArmRow`]s for [`pick_round_arms`].
 pub fn arm_rows(updates: &[SignedLedgerUpdate]) -> Vec<ArmRow<PublicKey>> {
-    let operator = original_operator(updates);
+    let custody = Custody::of(updates);
     updates
         .iter()
-        .filter(|u| Some(u.operator_id) != operator)
+        .filter(|u| disputes(custody.as_ref(), u))
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeArmed { rearm_round, .. }) => Some(ArmRow {
                 armer: u.operator_id,
@@ -252,11 +267,11 @@ pub fn collect_manifest_armers(
     opens: i64,
     closes: u32,
 ) -> Result<Vec<Armer>, String> {
-    let operator = original_operator(updates);
+    let custody = Custody::of(updates);
     let mut rows = Vec::new();
     let mut armed = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for u in updates.iter().filter(|u| Some(u.operator_id) != operator) {
+    for u in updates.iter().filter(|u| disputes(custody.as_ref(), u)) {
         if let Ok(LedgerOperation::DisputeArmed {
             commitment_hash,
             target_reserves,
@@ -320,14 +335,14 @@ fn collect_armers_in(
     round: u32,
     window: Option<(u32, u32)>,
 ) -> Vec<Armer> {
-    let operator = original_operator(updates);
+    let custody = Custody::of(updates);
     // Each armer's first `MAX_ARMS` arms, by sequence; the latest of them counts.
     let mut by_seq: Vec<&SignedLedgerUpdate> = updates.iter().collect();
     by_seq.sort_by_key(|u| u.sequence_number);
     let mut seen_arms: HashMap<PublicKey, usize> = HashMap::new();
     let mut latest: HashMap<PublicKey, (u64, Armer)> = HashMap::new();
     for u in by_seq {
-        if Some(u.operator_id) == operator || until.is_some_and(|c| u.block_height > c) {
+        if !disputes(custody.as_ref(), u) || until.is_some_and(|c| u.block_height > c) {
             continue;
         }
         let Ok(LedgerOperation::DisputeArmed {
@@ -424,16 +439,17 @@ pub fn confiscation_obligations(
     set: &ArmerSet,
 ) -> Result<ConfiscationObligations, String> {
     use bitcoin::hashes::Hash;
-    let Some(operator) = original_operator(updates) else {
+    let Some(custody) = Custody::of(updates) else {
         return Ok(ConfiscationObligations::default());
     };
     let lvs = dispute_last_valid_sequence(updates).unwrap_or(u64::MAX);
     let mut canonical: Vec<&SignedLedgerUpdate> = updates
         .iter()
-        .filter(|u| u.operator_id == operator && u.sequence_number <= lvs)
+        .filter(|u| u.sequence_number <= lvs && custody.on_chain(u))
         .collect();
     canonical.sort_by_key(|u| u.sequence_number);
-    let mut state = deposits_core::types::LedgerState::new(operator, String::new(), 0);
+    let mut state =
+        deposits_core::types::LedgerState::new(custody.first_operator(), String::new(), 0);
     for u in &canonical {
         let op = LedgerOperation::tlv_decode(&u.message).map_err(|e| e.to_string())?;
         state = state
@@ -505,7 +521,7 @@ pub fn confiscation_obligations(
     // (paid from the vault: the payment itself sits at the operator's offer address).
     let canonical_all: Vec<SignedLedgerUpdate> = updates
         .iter()
-        .filter(|u| u.operator_id == operator)
+        .filter(|u| custody.on_chain(u))
         .cloned()
         .collect();
     let oracle = |b: &[u8; 32]| {
@@ -604,8 +620,11 @@ pub fn snapshot_height(armers: &[Armer]) -> u32 {
 }
 
 /// The dispute's fork point: the lowest `last_valid_sequence` any
-/// `DisputeEnter` names.
+/// `DisputeEnter` names ([`Custody::dispute_enter`]: never the one a custodian won the ledger by).
 pub fn dispute_last_valid_sequence(updates: &[SignedLedgerUpdate]) -> Option<u64> {
+    if let Some(c) = Custody::of(updates) {
+        return c.fork_point(updates);
+    }
     updates
         .iter()
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
@@ -624,13 +643,15 @@ pub fn required_sats(
     last_valid_sequence: Option<u64>,
 ) -> Result<u64, String> {
     use crate::node::replacement_collateral::{collateral_basis_at, CollateralPolicy};
-    let operator = original_operator(updates).ok_or("could not find ledger genesis")?;
+    if !updates.iter().any(|u| u.sequence_number == 0) {
+        return Err("could not find ledger genesis".into());
+    }
     let lvs = last_valid_sequence
         .or_else(|| dispute_last_valid_sequence(updates))
         .ok_or("no DisputeEnter names a last_valid_sequence")?;
     let mut sorted: Vec<SignedLedgerUpdate> = updates.to_vec();
     sorted.sort_by_key(|u| (u.sequence_number, u.operator_id));
-    let basis = collateral_basis_at(&sorted, operator, lvs)?;
+    let basis = collateral_basis_at(&sorted, lvs)?;
     let policy = CollateralPolicy {
         claim_fee_estimate_sats: CLAIM_FEE_FLOOR_SATS,
         ..CollateralPolicy::default()
@@ -840,6 +861,16 @@ pub fn eligible_armers_round(
     cut_armers(chain, updates, None, arms, Some(closes), grounds)
 }
 
+/// The ledger's own update at the dispute's fork point `lvs`: its signer is the operator the
+/// dispute accuses.
+pub fn fork_point_update(updates: &[SignedLedgerUpdate], lvs: u64) -> Option<&SignedLedgerUpdate> {
+    let custody = Custody::of(updates);
+    let mut at = updates.iter().filter(|u| u.sequence_number == lvs);
+    at.clone()
+        .find(|u| custody.as_ref().is_some_and(|c| c.on_chain(u)))
+        .or_else(|| at.next())
+}
+
 /// The grounds filter, the accused exclusion and the eligibility split over `arms`.
 fn cut_armers(
     chain: &dyn ChainBackend,
@@ -857,7 +888,7 @@ fn cut_armers(
     // The operator at the fork point is accused too ("it cannot dispute its own ledger"), as in
     // cl's dispute-accused-keys.
     if let Some(op) = last_valid_sequence
-        .and_then(|lvs| updates.iter().find(|u| u.sequence_number == lvs))
+        .and_then(|lvs| fork_point_update(updates, lvs))
         .map(|u| u.operator_id.x_only_public_key().0)
     {
         accused.push(op);
@@ -1073,15 +1104,15 @@ pub fn shape_by_grounds(ruleset: &str, entries: &[(String, Verdict)]) -> Result<
             .all(|r| r.replace('-', "_") == "quorum_expired"))
 }
 
-/// The ruleset in force at `seq` on the operator's chain: its latest `QuorumBegin` or
+/// The ruleset in force at `seq` on the ledger's chain: its latest `QuorumBegin` or
 /// `QuorumUpgrade` at or below it, else its `LedgerOpen`'s; "" when none names one.
 pub fn ruleset_at(updates: &[SignedLedgerUpdate], seq: u64) -> String {
-    let Some(origin) = original_operator(updates) else {
+    let Some(custody) = Custody::of(updates) else {
         return String::new();
     };
     let mut chain: Vec<&SignedLedgerUpdate> = updates
         .iter()
-        .filter(|u| u.operator_id == origin && u.sequence_number <= seq)
+        .filter(|u| u.sequence_number <= seq && custody.on_chain(u))
         .collect();
     chain.sort_by_key(|u| u.sequence_number);
     let mut ruleset = String::new();
@@ -1107,20 +1138,14 @@ pub fn ruleset_at(updates: &[SignedLedgerUpdate], seq: u64) -> String {
     ruleset
 }
 
-/// The `quorum_expiry` of the operator's latest `QuorumBegin` at or below `seq`.
+/// The `quorum_expiry` of the `QuorumBegin` governing at `seq` ([`Custody::quorum_begin_at`]);
+/// `None` too while a custodian has seated no quorum: no quorum of its own has lapsed.
 pub fn governing_expiry_at(updates: &[SignedLedgerUpdate], seq: u64) -> Option<u32> {
-    let origin = original_operator(updates)?;
-    updates
-        .iter()
-        .filter(|u| u.operator_id == origin && u.sequence_number <= seq)
-        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::QuorumBegin { quorum_expiry, .. }) => {
-                Some((u.sequence_number, quorum_expiry))
-            }
-            _ => None,
-        })
-        .max_by_key(|(s, _)| *s)
-        .map(|(_, e)| e)
+    let qb = Custody::of(updates)?.quorum_begin_at(updates, seq)?;
+    match LedgerOperation::tlv_decode(&qb.message) {
+        Ok(LedgerOperation::QuorumBegin { quorum_expiry, .. }) => Some(quorum_expiry),
+        _ => None,
+    }
 }
 
 /// Each disputant's latest `DisputeEnter` in the current dispute (DEP-03 §The dispute), with
@@ -1129,9 +1154,9 @@ pub fn dispute_enter_grounds(
     updates: &[SignedLedgerUpdate],
 ) -> Vec<(PublicKey, String, GroundsClass)> {
     let scoped = deposits_core::rotation_order::dispute_scope(updates);
-    let origin = original_operator(&scoped);
+    let custody = Custody::of(&scoped);
     let mut latest: HashMap<PublicKey, &SignedLedgerUpdate> = HashMap::new();
-    for u in scoped.iter().filter(|u| Some(u.operator_id) != origin) {
+    for u in scoped.iter().filter(|u| disputes(custody.as_ref(), u)) {
         if matches!(
             LedgerOperation::tlv_decode(&u.message),
             Ok(LedgerOperation::DisputeEnter { .. })
@@ -1153,11 +1178,13 @@ pub fn dispute_enter_grounds(
                 fraud_proof,
                 ..
             }) => {
-                let fork_op = origin.filter(|_| {
-                    scoped.iter().any(|x| {
-                        Some(x.operator_id) == origin && x.sequence_number == last_valid_sequence
+                let fork_op = scoped
+                    .iter()
+                    .find(|x| {
+                        x.sequence_number == last_valid_sequence
+                            && custody.as_ref().is_some_and(|c| c.on_chain(x))
                     })
-                });
+                    .map(|x| x.operator_id);
                 let class = grounds_class(
                     &reason,
                     anchor_block_height,
@@ -1300,8 +1327,11 @@ pub fn forks_past_custody_change(history: &[SignedLedgerUpdate], last_valid_seq:
 /// the search for the landed one starts here, not at E (which later arms may have lifted
 /// past it; DEP-03 "When the set is final").
 pub fn first_arm_height(updates: &[SignedLedgerUpdate]) -> Option<u32> {
+    // after a custody change, never the arm the custodian won by
+    let custody = Custody::of(updates).filter(Custody::changed);
     updates
         .iter()
+        .filter(|u| custody.is_none() || disputes(custody.as_ref(), u))
         .filter(|u| {
             matches!(
                 LedgerOperation::tlv_decode(&u.message),

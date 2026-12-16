@@ -180,45 +180,29 @@ impl Node {
         // 3. Reconstruct the lottery output from DisputeArmed history.
         //    Paginated fetch — bloated forks need full pages.
         let mut updates: Vec<SignedLedgerUpdate> = self
-            .fetch_all_ledger_updates_paginated(main_ledger_id.as_str())
+            .fetch_settled_updates(main_ledger_id.as_str())
             .await;
         if updates.is_empty() {
             return (false, None, Some("relay returned no events".into()));
         }
         updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
 
-        let original_operator = match updates
-            .iter()
-            .find(|u| u.sequence_number == 0)
-            .map(|u| u.operator_id)
-        {
-            Some(o) => o,
-            None => return (false, None, Some("no LedgerOpen at seq 0".into())),
+        let Some(custody) = deposits_core::custody::Custody::of(&updates) else {
+            return (false, None, Some("no LedgerOpen at seq 0".into()));
         };
 
-        // Replay through original-operator history to capture the latest
-        // QuorumBegin's recovery voter set (we don't need a specific
-        // last_valid_sequence for the lottery rebuild — any RC-bearing
-        // DisputeArmed post-dispute is in-scope).
-        let mut state = LedgerState::new(original_operator, String::new(), 0);
-        let mut qb_members: Vec<bitcoin::secp256k1::PublicKey> = Vec::new();
-        for u in &updates {
-            if u.operator_id != original_operator {
-                continue;
+        // The latest QuorumBegin of the operator in force: one has to exist
+        // (we don't need a specific last_valid_sequence for the lottery
+        // rebuild — any RC-bearing DisputeArmed post-dispute is in-scope).
+        let qb_members: Vec<bitcoin::secp256k1::PublicKey> = match custody
+            .quorum_begin_at(&updates, u64::MAX)
+            .and_then(|u| LedgerOperation::tlv_decode(&u.message).ok())
+        {
+            Some(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
+                quorum_members.iter().map(|m| m.pubkey).collect()
             }
-            let op = match LedgerOperation::tlv_decode(&u.message) {
-                Ok(o) => o,
-                Err(_) => continue,
-            };
-            if let LedgerOperation::QuorumBegin { quorum_members, .. } = &op {
-                qb_members = quorum_members.iter().map(|m| m.pubkey).collect();
-            }
-            // Best-effort replay; if it diverges we still have qb_members.
-            if let Ok(next) = state.apply_for(u, &op) {
-                state = next;
-            }
-        }
-        let _ = state;
+            _ => Vec::new(),
+        };
         if qb_members.is_empty() {
             return (false, None, Some("no QuorumBegin observed".into()));
         }
@@ -228,7 +212,10 @@ impl Node {
             (bitcoin::Txid, u32),
             (bitcoin::secp256k1::PublicKey, u64),
         > = std::collections::HashMap::new();
-        for u in &updates {
+        for u in updates
+            .iter()
+            .filter(|u| crate::node::armers::disputes(Some(&custody), u))
+        {
             if let Ok(LedgerOperation::DisputeArmed {
                 replacement_collateral,
                 ..
@@ -267,7 +254,7 @@ impl Node {
                 false,
                 None,
                 Some(
-                    "no QuorumBegin by the original operator at or before the fork point"
+                    "no QuorumBegin by the operator at or before the fork point"
                         .to_string(),
                 ),
             );
