@@ -725,6 +725,17 @@ pub fn reentry_yield_verdict(
 /// says, or whether it yielded at all. Superseding ends no pledge (DEP-03 "When a pledge is live";
 /// deposits-node `forks_hold`). Vector `enter_after_yield.txt`.
 pub fn dispute_scope(updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> {
+    dispute_scope_of(updates, None)
+}
+
+/// [`dispute_scope`] of the `QuorumBegin` at sequence `q`: the entries it governs and no others, so
+/// an entry naming a later sequence does not move the dispute to another one
+/// ([`crate::manifest_scope`]).
+pub fn dispute_scope_governed(updates: &[SignedLedgerUpdate], q: u64) -> Vec<SignedLedgerUpdate> {
+    dispute_scope_of(updates, Some(q))
+}
+
+fn dispute_scope_of(updates: &[SignedLedgerUpdate], of: Option<u64>) -> Vec<SignedLedgerUpdate> {
     let Some(custody) = Custody::of(updates) else {
         return updates.to_vec();
     };
@@ -748,6 +759,13 @@ pub fn dispute_scope(updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> 
         })
         // a dispute from before the latest custody change is no part of this one
         .filter(|(_, _, lvs, _)| *lvs >= custody.start())
+        .filter(|(_, _, lvs, _)| {
+            of.is_none_or(|q| {
+                custody
+                    .quorum_begin_at(updates, *lvs)
+                    .is_some_and(|u| u.sequence_number == q)
+            })
+        })
         .collect();
     let Some(top) = enters.iter().map(|e| e.2).max() else {
         if custody.changed() {

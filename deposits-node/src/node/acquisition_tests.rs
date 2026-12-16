@@ -777,7 +777,7 @@ async fn the_dormancy_terms_are_carried() {
     );
 }
 
-fn request(
+pub(super) fn request(
     action: &str,
     ledger_id: &str,
     params: serde_json::Value,
@@ -1346,6 +1346,68 @@ async fn a_loser_gets_no_signature_for_a_vault_of_its_own() {
     }
 }
 
+/// What ends a member's walk back over the relay: the winner's branch, whole. Not a loser's that
+/// names the winner's claim or a spend of its own, though anyone can sign and publish one, and not
+/// the two together while the winner's is in part on the page to come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_winners_branch_ends_a_walk() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let (thief, ms) = w.ms.split_first().unwrap();
+    let stray = w.net.chain.fund(thief.script(), 49_000_500);
+    let like_a_claim = claimed(&w.net, stray, &thief.kp, thief.script(), 49_000_000);
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    // a member that holds the deposed operator's chain and nothing of the dispute
+    let mut deposed = w.chain.clone();
+    let theirs = deposed.updates.split_off(lvs);
+    let acquire = ops(&theirs)
+        .iter()
+        .position(|o| matches!(o, LedgerOperation::DisputeAcquire { .. }))
+        .unwrap();
+    let winners = &theirs[..=acquire];
+    let m = &ms[0];
+    m.hold(&deposed);
+    assert_eq!(m.ledger(&w.id).state.operator_key, w.chain.opener);
+    let ends = |us: &[deposits_core::SignedLedgerUpdate]| {
+        m.node.walk_reached_winner(&w.id, &w.chain.opener, us)
+    };
+    let branch = |by: &TestNode, custodian, claim: OutPoint| {
+        let mut c = deposed.clone();
+        for op in ops(winners) {
+            let op = match op {
+                LedgerOperation::DisputeAcquire {
+                    new_reserves_address,
+                    confiscation_txid,
+                    ..
+                } => LedgerOperation::DisputeAcquire {
+                    new_custodian: custodian,
+                    claim_txid: *claim.txid.as_ref(),
+                    new_reserves_address,
+                    confiscation_txid,
+                },
+                op => op,
+            };
+            c.push(&by.kp, op, 1990, &[]);
+        }
+        c.updates.split_off(lvs)
+    };
+    let strangers = [
+        branch(thief, thief.pk(), w.claim),
+        branch(thief, w.w.pk(), w.claim),
+        branch(thief, thief.pk(), like_a_claim),
+    ];
+    for s in &strangers {
+        assert!(!ends(s));
+        // the winner's acquire with it, its own branch not whole yet
+        let both: Vec<_> = s.iter().chain(&winners[1..]).cloned().collect();
+        assert!(!ends(&both), "a stranger's branch stands in for the winner's");
+    }
+    assert!(!ends(&winners[1..]));
+    assert!(ends(winners));
+    let all: Vec<_> = strangers.iter().flatten().chain(winners).cloned().collect();
+    assert!(ends(&all), "nor do they keep the walk going");
+}
+
 /// The same, with the first spend never mined: it is outbid, and whichever confirms is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spend_still_unmined_when_its_quorum_lapses_is_outbid() {
@@ -1654,7 +1716,66 @@ async fn a_rotation_goes_into_the_declared_quorums_vault() {
         let windowed = m.node.process_rotation_sign_request(&req).await.2.unwrap();
         assert_eq!(windowed, whole);
         assert!(!whole.contains("empty replica"), "{whole}");
+        // And its log holds another cosignature variant of the QuorumBegin's parent than the one it
+        // names: the member took the QuorumBegin, so the chain is not judged again (signet B).
+        let mut log = d.updates.clone();
+        let parent = log
+            .iter_mut()
+            .find(|u| u.sequence_number + 1 == qb_seq)
+            .unwrap();
+        let named = parent.chain_hash();
+        parent.cosignatures.pop();
+        parent.content_hash = parent.compute_hash();
+        assert_ne!(parent.chain_hash(), named);
+        let dir = &m.node.handler.data_dir;
+        let _ = std::fs::remove_file(dir.join("ledgers").join(format!("{id}.jsonl")));
+        crate::handler::DepositsHandler::archive_append_updates_at(dir, &id, &log).unwrap();
+        let varied = m.node.process_rotation_sign_request(&req).await.2.unwrap();
+        assert_eq!(varied, whole);
     }
+}
+
+/// DEP-20 §8.3 (L4): a source member judges a migration into a ledger whose QuorumBegin has more
+/// updates after it than a node keeps in memory as it does any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
+    let net = TestNet::new(2000).await;
+    let op = kp(1);
+    let m = net.node(10).await;
+    let quorum: Vec<_> = [m.kp, kp(11), kp(12)]
+        .into_iter()
+        .map(|k| (k, "cd".repeat(32)))
+        .collect();
+    let mut c = with_vault(&net, &op, "bcrt1qopen", &quorum, 9000, RES, COL);
+    for (k, lid) in &quorum {
+        let a = add(&c, &op, k, lid, Some(9500));
+        c.push(&op, a, 1999, &[&quorum[0].0, &quorum[1].0]);
+    }
+    let id = hex::encode(c.id);
+    m.hold(&c);
+    let qb = c
+        .updates
+        .iter()
+        .rfind(|u| {
+            deposits_core::vault_spend::op_is(
+                &u.message,
+                deposits_core::vault_spend::QUORUM_BEGIN,
+            )
+        })
+        .unwrap()
+        .clone();
+    let accept = c.updates.last().unwrap().clone();
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    {
+        let l = m.node.handler.ledgers.lock().unwrap()[&id].clone();
+        let mut l = l.write().unwrap();
+        l.history.retain(|u| u.sequence_number > qb.sequence_number);
+        assert!(!l.history.is_empty());
+    }
+    m.node.handler.latest_quorum_begins.lock().unwrap().clear();
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    let whole = m.node.receiver_history(&id).await;
+    assert_eq!(whole.len(), c.updates.len());
 }
 
 fn c_vault(c: &Chain) -> Txid {

@@ -48,6 +48,12 @@ impl Node {
         if !armed {
             return (false, None, Some("Not armed for this dispute".to_string()));
         }
+        // DEP-05 §"After a late rotation", whatever the proposer says.
+        if self.our_dispute_is_expiry(&request.ledger_id) {
+            if let Some(why) = self.expiry_wait(&request.ledger_id).await {
+                return (false, None, Some(format!("not yet: {why}")));
+            }
+        }
 
         // Per DEP-03 §"Replacement collateral declaration": before
         // signing the confiscation TX, every cosigner verifies that
@@ -179,7 +185,21 @@ impl Node {
                     .ok()
                     .and_then(|b| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b).ok())
                 {
-                    crate::node::Node::queue_confiscation_manifest(&request.ledger_id, tx);
+                    // The proposer's, which we checked, now: rebuilt later from our own view, an
+                    // entry signed since may have moved it, and the proposer may publish none.
+                    match request
+                        .params
+                        .get("arms")
+                        .and_then(crate::node::armers::parse_manifest)
+                    {
+                        Some(arms) => {
+                            self.publish_arm_manifest(&request.ledger_id, &tx, 1, &arms)
+                                .await
+                        }
+                        None => {
+                            crate::node::Node::queue_confiscation_manifest(&request.ledger_id, tx)
+                        }
+                    }
                 }
             }
         }
@@ -772,7 +792,7 @@ impl Node {
         };
 
         // Our replica as it stood before the QuorumBegin.
-        let (pre, live, applied, snapshot, holds_qb) = {
+        let (upto, live, applied, snapshot) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let Some(arc) = ledgers.get(&request.ledger_id) else {
                 return refuse("ledger not locally held".into());
@@ -793,20 +813,10 @@ impl Node {
                 .history
                 .last()
                 .is_some_and(|u| u.sequence_number >= qb.sequence_number);
-            // Our replica already took this very QuorumBegin (same operator-signed message).
-            // Its parent may then be another cosignature variant of the same update than the
-            // one the QuorumBegin's previous_hash names (the content hash covers the
-            // cosignatures): the chain was judged when we applied it, not something to judge
-            // again from our copy's hash (signet soak, 2026-10-28: K's rungs refused for good).
-            let holds_qb = l.history.iter().rev().any(|u| {
-                u.sequence_number == qb.sequence_number
-                    && u.operator_signature == qb.operator_signature
-                    && u.message == qb.message
-            });
-            let pre: Vec<deposits_core::types::SignedLedgerUpdate> = l
+            let upto: Vec<deposits_core::types::SignedLedgerUpdate> = l
                 .history
                 .iter()
-                .filter(|u| u.sequence_number < qb.sequence_number)
+                .filter(|u| u.sequence_number <= qb.sequence_number)
                 .cloned()
                 .collect();
             let snapshot = l
@@ -814,14 +824,26 @@ impl Node {
                 .as_ref()
                 .filter(|(seq, _)| *seq == qb.sequence_number)
                 .map(|(_, st)| st.clone());
-            (pre, l.state.clone(), applied, snapshot, holds_qb)
+            (upto, l.state.clone(), applied, snapshot)
         };
         // Disk reads below, outside the ledgers lock. The genesis and the governing QuorumBegin
-        // may have left the capped in-memory history, and so may everything below the QuorumBegin
-        // (signet, 2026-12-16: refs that held B, H and J refused their rungs as "empty replica").
-        let history =
+        // may have left the capped in-memory history, and so may this QuorumBegin and everything
+        // below it (signet, 2026-12-16: refs that held B, H and J refused their rungs as "empty
+        // replica").
+        let mut history =
             self.handler
-                .complete_history_below(&request.ledger_id, qb.sequence_number, pre);
+                .complete_history_below(&request.ledger_id, qb.sequence_number + 1, upto);
+        // Our replica already took this very QuorumBegin (same operator-signed message).
+        // Its parent may then be another cosignature variant of the same update than the
+        // one the QuorumBegin's previous_hash names (the content hash covers the
+        // cosignatures): the chain was judged when we applied it, not something to judge
+        // again from our copy's hash (signet soak, 2026-10-28: K's rungs refused for good).
+        let holds_qb = history.iter().rev().any(|u| {
+            u.sequence_number == qb.sequence_number
+                && u.operator_signature == qb.operator_signature
+                && u.message == qb.message
+        });
+        history.retain(|u| u.sequence_number < qb.sequence_number);
         let state = if !applied {
             live
         } else if let Some(st) = snapshot.or_else(|| {
@@ -1251,8 +1273,20 @@ impl Node {
         if updates.is_empty() {
             return Err("fetch updates: relay returned no events".to_string());
         }
-        // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
-        updates = deposits_core::rotation_order::dispute_scope(&updates);
+        // DEP-03 §Arm manifests: the dispute is the one the proposer's arms name, as any judge will
+        // read it. A proposer from before the manifest sends none: the current dispute as we see it.
+        let grounds;
+        match request.params.get("arms") {
+            Some(v) => {
+                let m = crate::node::armers::parse_manifest(v).ok_or("malformed arms")?;
+                (updates, grounds) = Box::pin(self.dispute_proposed(&updates, &m)).await?;
+            }
+            None => {
+                // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
+                updates = deposits_core::rotation_order::dispute_scope(&updates);
+                grounds = Box::pin(self.grounds_verdicts(&updates)).await;
+            }
+        }
         updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
 
         // The operator the vault's quorum began under (DEP-06 §Phase 4).
@@ -1323,11 +1357,12 @@ impl Node {
             qb_reference_feerate,
             qb_collateral_msats,
         ) = latest_qb.ok_or_else(|| "no QuorumBegin observed".to_string())?;
+        if !qb_members.contains(&self.node_id) {
+            return Err("we are not a member of the vault it spends".to_string());
+        }
         let obligations_sats = state.total_deposit_balance() / 1000;
 
         // 6. Lottery participants: the DEP-03 eligibility cut.
-        // DEP-03 §Grounded arms: each disputant's grounds, judged before the cut.
-        let grounds = self.grounds_verdicts(&updates).await;
         let armer_set = crate::node::armers::eligible_armers_grounded(
             &*self.wallet.chain_backend(),
             &updates,
@@ -1354,11 +1389,10 @@ impl Node {
         }
 
         // DEP-06: the recovery voters of the vault's governing QuorumBegin (≤ the fork point).
-        let (recovery_voters, recovery_threshold) = Box::pin(self.lottery_voters(&updates))
-            .await
-            .ok_or_else(|| {
-            "no QuorumBegin by the operator at or before the fork point".to_string()
-        })?;
+        let (recovery_voters, recovery_threshold) =
+            crate::node::armers::lottery_voters_with(&updates, &grounds).ok_or_else(|| {
+                "no QuorumBegin by the operator at or before the fork point".to_string()
+            })?;
 
         tracing::info!(
             "lottery inputs (verifier) for {}: {}",

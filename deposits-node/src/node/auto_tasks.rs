@@ -1312,6 +1312,7 @@ impl Node {
                 &snap.ledger_id[..16],
                 qb.sequence_number
             );
+            self.complete_answered_rotation(&snap.ledger_id).await;
             return;
         }
         {

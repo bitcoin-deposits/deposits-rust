@@ -10,6 +10,7 @@
 use bitcoin::secp256k1::{PublicKey, XOnlyPublicKey};
 use bitcoin::{OutPoint, Txid};
 use deposits_core::custody::Custody;
+pub use deposits_core::manifest_scope::NamedArm;
 use deposits_core::messages::{LedgerOperation, ReplacementCollateral};
 use deposits_core::tapscript_reserves::LotteryParticipant;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
@@ -51,6 +52,8 @@ pub struct Armer {
     pub arm_height: u32,
     /// Sequence of that `DisputeArmed` on the armer's fork.
     pub arm_seq: u64,
+    /// Its operator digest: which arm it is, among any its armer signed at that sequence.
+    pub digest: [u8; 32],
     pub collateral: Option<ReplacementCollateral>,
 }
 
@@ -262,27 +265,32 @@ pub fn manifest_arms<K: std::hash::Hash + Eq + Clone + std::fmt::Debug>(
 /// key), or why the manifest is not valid ([`manifest_arms`]).
 pub fn collect_manifest_armers(
     updates: &[SignedLedgerUpdate],
-    manifest: &[(PublicKey, u64)],
+    manifest: &[NamedArm],
     round: u32,
     opens: i64,
     closes: u32,
 ) -> Result<Vec<Armer>, String> {
+    use deposits_core::manifest_scope::{arm_chain, named_arm};
     let custody = Custody::of(updates);
     let mut rows = Vec::new();
     let mut armed = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for u in updates.iter().filter(|u| disputes(custody.as_ref(), u)) {
-        if let Ok(LedgerOperation::DisputeArmed {
-            commitment_hash,
-            target_reserves,
-            replacement_collateral,
-            rearm_round,
-            ..
-        }) = LedgerOperation::tlv_decode(&u.message)
-        {
-            if !seen.insert((u.operator_id, u.sequence_number)) {
+    for m in manifest {
+        let arm = named_arm(updates, m)
+            .filter(|u| disputes(custody.as_ref(), u))
+            .ok_or_else(|| format!("no arm {}/{}", m.0, m.1))?;
+        // The bound counts back along the arm's own chain: an arm signed beside it, at any
+        // sequence, cannot push it out.
+        for u in arm_chain(updates, arm)?.1 {
+            let Ok(LedgerOperation::DisputeArmed {
+                commitment_hash,
+                target_reserves,
+                replacement_collateral,
+                rearm_round,
+                ..
+            }) = LedgerOperation::tlv_decode(&u.message)
+            else {
                 continue;
-            }
+            };
             rows.push(ArmRow {
                 armer: u.operator_id,
                 seq: u.sequence_number,
@@ -298,24 +306,53 @@ pub fn collect_manifest_armers(
                 ),
                 arm_height: u.block_height,
                 arm_seq: u.sequence_number,
+                digest: u.operator_digest(),
                 collateral: replacement_collateral,
             });
         }
     }
-    let idx = manifest_arms(&rows, manifest, round, opens, closes)?;
+    let manifest: Vec<(PublicKey, u64)> = manifest.iter().map(|m| (m.0, m.1)).collect();
+    let idx = manifest_arms(&rows, &manifest, round, opens, closes)?;
     let mut out: Vec<Armer> = idx.into_iter().map(|i| armed[i].clone()).collect();
     out.sort_by_key(|a| a.xonly().serialize());
     Ok(out)
 }
 
-/// A manifest's JSON `arms` ([{armer, seq}]), as (key, seq); `None` when malformed.
-pub fn parse_manifest(v: &serde_json::Value) -> Option<Vec<(PublicKey, u64)>> {
+/// A manifest's JSON `arms` ([{armer, seq, digest}]); `None` when malformed. Manifests from before
+/// the digest have none.
+pub fn parse_manifest(v: &serde_json::Value) -> Option<Vec<NamedArm>> {
     v.as_array()?
         .iter()
         .map(|a| {
             let k = PublicKey::from_slice(&hex::decode(a.get("armer")?.as_str()?).ok()?).ok()?;
-            Some((k, a.get("seq")?.as_u64()?))
+            let digest = match a.get("digest") {
+                Some(d) => Some(<[u8; 32]>::try_from(hex::decode(d.as_str()?).ok()?).ok()?),
+                None => None,
+            };
+            Some((k, a.get("seq")?.as_u64()?, digest))
         })
+        .collect()
+}
+
+/// A manifest as its JSON `arms`.
+pub fn manifest_json(manifest: &[NamedArm]) -> Vec<serde_json::Value> {
+    manifest
+        .iter()
+        .map(|(k, seq, digest)| {
+            let mut a = serde_json::json!({"armer": k.to_string(), "seq": seq});
+            if let Some(d) = digest {
+                a["digest"] = hex::encode(d).into();
+            }
+            a
+        })
+        .collect()
+}
+
+/// The manifest of a lottery over `armers`.
+pub fn manifest_of(armers: &[Armer]) -> Vec<NamedArm> {
+    armers
+        .iter()
+        .map(|a| (a.key, a.arm_seq, Some(a.digest)))
         .collect()
 }
 
@@ -373,6 +410,7 @@ fn collect_armers_in(
             ),
             arm_height: u.block_height,
             arm_seq: u.sequence_number,
+            digest: u.operator_digest(),
             collateral: replacement_collateral,
         };
         match latest.get(&u.operator_id) {
@@ -970,6 +1008,11 @@ pub fn dispute_accused_keys(
             }
         }
     }
+    for (_, verdict, keys) in &grounds.others {
+        if !grounded_rule || *verdict == Verdict::Grounded {
+            out.extend(keys);
+        }
+    }
     out.sort_by_key(|k| k.serialize());
     out.dedup();
     out
@@ -1209,6 +1252,10 @@ pub struct GroundsVerdicts {
     pub ruleset: String,
     pub by_key: HashMap<PublicKey, (Verdict, String)>,
     pub reasons: HashMap<PublicKey, String>,
+    /// Of the dispute's entries a manifest does not name, when the updates judged are a manifest's:
+    /// each one's reason, verdict and the keys its proof convicts. They still give the shape and
+    /// the accused, so a manifest cannot leave out the proof against its own signers.
+    pub others: Vec<(String, Verdict, Vec<XOnlyPublicKey>)>,
 }
 
 impl GroundsVerdicts {
@@ -1254,6 +1301,26 @@ impl GroundsVerdicts {
         v
     }
 
+    /// These verdicts, on the updates a manifest names, with the entries of the whole dispute
+    /// (`counted`, judged in `all`) beside them.
+    pub fn with_counted(mut self, counted: &[SignedLedgerUpdate], all: &GroundsVerdicts) -> Self {
+        self.others = dispute_enter_grounds(counted)
+            .into_iter()
+            .map(|(k, reason, class)| {
+                let verdict = all
+                    .by_key
+                    .get(&k)
+                    .map_or(Verdict::Unknown, |(verdict, _)| *verdict);
+                let keys = match class {
+                    GroundsClass::Verify(b) => b.proof.accused_keys(),
+                    _ => Vec::new(),
+                };
+                (reason, verdict, keys)
+            })
+            .collect();
+        self
+    }
+
     /// The armers with grounds (the cut's grounds step), and those without.
     pub fn filter(&self, armers: Vec<Armer>) -> Result<(Vec<Armer>, Vec<(Armer, String)>), String> {
         let entries: Vec<(Armer, Verdict, String)> = armers
@@ -1278,6 +1345,7 @@ impl GroundsVerdicts {
             .by_key
             .iter()
             .map(|(k, (v, _))| (self.reasons.get(k).cloned().unwrap_or_default(), *v))
+            .chain(self.others.iter().map(|(r, v, _)| (r.clone(), *v)))
             .collect();
         Some(shape_by_grounds(&self.ruleset, &entries))
     }
@@ -1955,6 +2023,7 @@ mod tests {
             participant: LotteryParticipant::new(key.x_only_public_key().0, [seed; 20], "t".into()),
             arm_height,
             arm_seq: 0,
+            digest: [0; 32],
             collateral: rc,
         }
     }
@@ -2595,6 +2664,9 @@ mod rearm_round_agree_vector {
                     })
                     .collect()
             };
+            let named_of = |m: &serde_json::Value| -> Vec<super::NamedArm> {
+                manifest_of(m).into_iter().map(|(k, q)| (k, q, None)).collect()
+            };
             for m in e["manifests"].as_array().unwrap() {
                 let (round, opens, closes) = (
                     m["round"].as_u64().unwrap() as u32,
@@ -2608,7 +2680,7 @@ mod rearm_round_agree_vector {
                     "{name}: manifest of round {round} in ({opens}, {closes}]"
                 );
                 assert_eq!(
-                    collect_manifest_armers(&scoped, &manifest_of(m), round, opens, closes).is_ok(),
+                    collect_manifest_armers(&scoped, &named_of(m), round, opens, closes).is_ok(),
                     valid,
                     "{name}: collect_manifest_armers agrees with manifest_arms"
                 );
@@ -2618,7 +2690,7 @@ mod rearm_round_agree_vector {
             let m = &e["manifests"][l["manifest"].as_u64().unwrap() as usize];
             let named = collect_manifest_armers(
                 &scoped,
-                &manifest_of(m),
+                &named_of(m),
                 m["round"].as_u64().unwrap() as u32,
                 m["opens"].as_i64().unwrap(),
                 m["closes"].as_u64().unwrap() as u32,
@@ -2692,7 +2764,7 @@ mod rearm_round_agree_vector {
                 .operator_id
                 .x_only_public_key()
                 .0;
-            let manifest: Vec<(PublicKey, u64)> = c["manifests"][0]["arms"]
+            let manifest: Vec<super::NamedArm> = c["manifests"][0]["arms"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -2700,6 +2772,7 @@ mod rearm_round_agree_vector {
                     (
                         PublicKey::from_str(a[0].as_str().unwrap()).unwrap(),
                         a[1].as_u64().unwrap(),
+                        None,
                     )
                 })
                 .collect();

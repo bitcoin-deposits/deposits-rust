@@ -339,7 +339,7 @@ fn the_confiscation_pays_what_the_chain_shows_was_paid() {
     let mut armers: Vec<String> = rebuild(&tx)
         .expect("the same bytes")
         .iter()
-        .map(|(k, _)| k.x_only_public_key().0.to_string())
+        .map(|(k, ..)| k.x_only_public_key().0.to_string())
         .collect();
     armers.sort();
     let want: Vec<String> = serde_json::from_value(d["armers"].clone()).unwrap();

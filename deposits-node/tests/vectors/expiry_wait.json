@@ -1,0 +1,15 @@
+{
+  "rule": "DEP-05 'After a late rotation': the first height a member enters, arms, proposes or signs on the expiry of a QuorumBegin that records a rotation. confirmed_at is the block that confirmed one of its rungs, or null; first_seen, the height at which the member first found none confirmed, counts only then. Shared by cl-deposits and deposits-rust.",
+  "cases": [
+    {"name": "counted from the confirming block", "confirmed_at": 20596, "first_seen": null, "service_response_blocks": 72, "from": 20668},
+    {"name": "the members' own terms", "confirmed_at": 20596, "first_seen": null, "service_response_blocks": 10, "from": 20606},
+    {"name": "confirmed long ago: no wait is left", "confirmed_at": 12000, "first_seen": null, "service_response_blocks": 72, "from": 12072},
+    {"name": "never confirmed: bounded from when it was first found so", "confirmed_at": null, "first_seen": 20579, "service_response_blocks": 72, "from": 20651},
+    {"name": "confirmed after a wait for it: counted afresh, once", "confirmed_at": 20613, "first_seen": 20579, "service_response_blocks": 72, "from": 20685},
+    {"name": "a term of none", "confirmed_at": 20596, "first_seen": 20579, "service_response_blocks": 0, "from": 20596}
+  ],
+  "terms": [
+    {"name": "the largest a seated member declared", "declared": [null, 10, 40], "service_response_blocks": 40},
+    {"name": "none declared", "declared": [null, null, null], "service_response_blocks": 72}
+  ]
+}

@@ -482,6 +482,66 @@ fn qb_vault(op: &deposits_core::messages::LedgerOperation) -> Option<Vault> {
     }
 }
 
+/// The vaults of latest `QuorumBegin`s that lie below the window of history kept in memory, by
+/// ledger and sequence, read from the log by `Node::remember_deep_vaults`.
+static DEEP_VAULTS: std::sync::Mutex<std::collections::BTreeMap<(String, u64), Vault>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The sequence of `l`'s latest `QuorumBegin`, when the window in memory starts above it and it
+/// began its present custodian's quorum.
+fn deep_quorum_begin(l: &deposits_core::Ledger) -> Option<u64> {
+    let q = l.state.quorum_begin_sequence?;
+    (l.history.first()?.sequence_number > q && l.state.custody_start() <= q).then_some(q)
+}
+
+/// [`vault_at`] of the base replica `l` of `ledger_id`, also when its `QuorumBegin` lies below the
+/// window in memory. (Read from the window alone, a ledger 50 000 updates past its last rotation
+/// had no vault: the winner's acquire bound nowhere, and a member stayed with the deposed operator.)
+pub(crate) fn replica_vault_at(
+    ledger_id: &str,
+    l: &deposits_core::Ledger,
+    seq: u64,
+) -> Option<Vault> {
+    vault_at(&l.history, seq).or_else(|| {
+        let q = deep_quorum_begin(l).filter(|q| *q <= seq)?;
+        DEEP_VAULTS
+            .lock()
+            .unwrap()
+            .get(&(ledger_id.to_string(), q))
+            .cloned()
+    })
+}
+
+impl crate::Node {
+    /// Read the vault of `ledger_id`'s latest `QuorumBegin` from the log, if only that has it.
+    pub(crate) fn remember_deep_vault(&self, ledger_id: &str) {
+        let Some(arc) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return;
+        };
+        let Some(q) = deep_quorum_begin(&arc.read().unwrap()) else {
+            return;
+        };
+        let key = (ledger_id.to_string(), q);
+        if DEEP_VAULTS.lock().unwrap().contains_key(&key) {
+            return;
+        }
+        let vault = crate::handler::DepositsHandler::read_persisted_quorum_begins_at(
+            &self.handler.data_dir,
+            ledger_id,
+            q.saturating_sub(1),
+            q + 1,
+        )
+        .and_then(|mut us| us.pop())
+        .and_then(|u| {
+            use deposits_core::TlvDecode;
+            qb_vault(&deposits_core::messages::LedgerOperation::tlv_decode(&u.message).ok()?)
+        });
+        if let Some(v) = vault {
+            DEEP_VAULTS.lock().unwrap().insert(key, v);
+        }
+    }
+}
+
 /// What `u` stands on in `sorted` (by sequence, anyone's updates), newest first: its chain by hash
 /// links, then, from the first missing link, everything below. Another fork's `QuorumBegin` says
 /// nothing about the vault `u` is judged against.
@@ -781,7 +841,7 @@ pub(crate) fn unbound_acquires_on(
 }
 
 /// The claim and custodian of a `DisputeAcquire`.
-fn acquire_of(u: &deposits_core::SignedLedgerUpdate) -> Option<([u8; 32], PublicKey)> {
+pub(crate) fn acquire_of(u: &deposits_core::SignedLedgerUpdate) -> Option<([u8; 32], PublicKey)> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE};
     use deposits_core::TlvDecode;
@@ -877,9 +937,7 @@ impl crate::node::Node {
                     return false;
                 }
                 match judge_own_acquire(tx, &a.vault, &claim) {
-                    (AcquireVerdict::Unconfirmed, _) => {
-                        followed.contains(&a.acquire.content_hash)
-                    }
+                    (AcquireVerdict::Unconfirmed, _) => followed.contains(&a.acquire.content_hash),
                     (v, round) => {
                         remember(&a.vault, &claim, v, round);
                         v == AcquireVerdict::Binds
@@ -1094,7 +1152,11 @@ mod tests {
                 },
                 min_round: min_round(&ops),
             };
-            assert_eq!(a.min_round as u64, c["min_round"].as_u64().unwrap(), "{name}: min_round");
+            assert_eq!(
+                a.min_round as u64,
+                c["min_round"].as_u64().unwrap(),
+                "{name}: min_round"
+            );
             let txs = view(c);
             let vaults: Vec<OutPoint> = c["vaults"]
                 .as_array()
@@ -1107,9 +1169,16 @@ mod tests {
                     )
                 })
                 .collect();
-            let (verdict, round) =
-                judge_acquire_round(|t| txs.get(t).cloned(), &vaults, &Txid::from_byte_array(claim));
-            assert_eq!(verdict.reason(), c["binding"].as_str().unwrap(), "{name}: binding");
+            let (verdict, round) = judge_acquire_round(
+                |t| txs.get(t).cloned(),
+                &vaults,
+                &Txid::from_byte_array(claim),
+            );
+            assert_eq!(
+                verdict.reason(),
+                c["binding"].as_str().unwrap(),
+                "{name}: binding"
+            );
             assert_eq!(round as u64, c["round"].as_u64().unwrap(), "{name}: round");
             let moves = verdict == AcquireVerdict::Binds && round >= a.min_round;
             assert_eq!(
@@ -1135,11 +1204,15 @@ mod tests {
                 .map(|o| match o["op"].as_str().unwrap() {
                     "enter" => crate::node::dispute::ForkEvent::Enter,
                     "arm" => crate::node::dispute::ForkEvent::Arm {
-                        pledge: Some(OutPoint::from_str(&format!("{}:0", "d4".repeat(32))).unwrap()),
+                        pledge: Some(
+                            OutPoint::from_str(&format!("{}:0", "d4".repeat(32))).unwrap(),
+                        ),
                         round: 1,
                     },
                     "arm_round_2" => crate::node::dispute::ForkEvent::Arm {
-                        pledge: Some(OutPoint::from_str(&format!("{}:0", "d5".repeat(32))).unwrap()),
+                        pledge: Some(
+                            OutPoint::from_str(&format!("{}:0", "d5".repeat(32))).unwrap(),
+                        ),
                         round: 2,
                     },
                     "yield" => crate::node::dispute::ForkEvent::Yield,
@@ -1182,13 +1255,26 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn ye_reasons(
         r: &serde_json::Value,
-    ) -> (Option<[u8; 32]>, Option<[u8; 32]>, Option<[u8; 32]>, Option<[u8; 32]>) {
-        let txid = |k: &str| r[k].as_str().map(|t| Txid::from_str(t).unwrap().to_byte_array());
+    ) -> (
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+    ) {
+        let txid = |k: &str| {
+            r[k].as_str()
+                .map(|t| Txid::from_str(t).unwrap().to_byte_array())
+        };
         let hash = |k: &str| {
             r[k].as_str()
                 .map(|h| hex::decode(h).unwrap().try_into().unwrap())
         };
-        (txid("lost_to"), hash("reestablished"), txid("excluded_by"), hash("superseded_by"))
+        (
+            txid("lost_to"),
+            hash("reestablished"),
+            txid("excluded_by"),
+            hash("superseded_by"),
+        )
     }
 
     /// DEP-06 "What a yield must say" (`yield-evidence-v9`), against the vector shared with
@@ -1206,7 +1292,12 @@ mod tests {
                 excluded_by,
                 superseded_by,
             };
-            assert_eq!(hex::encode(op.tlv_encode()), w["hex"].as_str().unwrap(), "{}", w["name"]);
+            assert_eq!(
+                hex::encode(op.tlv_encode()),
+                w["hex"].as_str().unwrap(),
+                "{}",
+                w["name"]
+            );
             assert_eq!(
                 LedgerOperation::tlv_decode(&hex::decode(w["hex"].as_str().unwrap()).unwrap())
                     .unwrap(),
@@ -1277,7 +1368,10 @@ mod tests {
                     .collect()
             };
             let x32 = |s: &serde_json::Value| -> [u8; 32] {
-                hex::decode(s.as_str().unwrap()).unwrap().try_into().unwrap()
+                hex::decode(s.as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
             };
             let y = &c["yielder"];
             let targets: Vec<ScriptBuf> = y["targets"]
@@ -1309,12 +1403,18 @@ mod tests {
                     by: x32(&e["by"]),
                     ledger: x32(&e["ledger"]),
                     seq: e["seq"].as_u64().unwrap(),
-                    punitive: !crate::node::expiry_watch::is_expiry_reason(e["reason"].as_str().unwrap()),
+                    punitive: !crate::node::expiry_watch::is_expiry_reason(
+                        e["reason"].as_str().unwrap(),
+                    ),
                     on_ledger: e["on_ledger"].as_bool().unwrap(),
                 })
                 .collect();
-            let participants: Vec<[u8; 32]> =
-                c["participants"].as_array().unwrap().iter().map(x32).collect();
+            let participants: Vec<[u8; 32]> = c["participants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(x32)
+                .collect();
             let ctx = YieldContext {
                 ruleset: c["ruleset"].as_str().unwrap(),
                 yield_height: c["yield_height"].as_u64().unwrap() as u32,
@@ -1331,16 +1431,19 @@ mod tests {
                 fork_enter_seq: c["fork_enter_seq"].as_u64().unwrap(),
                 enters: &enters,
             };
-            let (verdict, why) =
-                judge_yield(
-                    |t| txs.get(t).cloned(),
-                    &ctx,
-                    lost_to,
-                    reestablished,
-                    excluded_by,
-                    superseded_by,
-                );
-            assert_eq!(verdict.name(), c["verdict"].as_str().unwrap(), "{name}: verdict");
+            let (verdict, why) = judge_yield(
+                |t| txs.get(t).cloned(),
+                &ctx,
+                lost_to,
+                reestablished,
+                excluded_by,
+                superseded_by,
+            );
+            assert_eq!(
+                verdict.name(),
+                c["verdict"].as_str().unwrap(),
+                "{name}: verdict"
+            );
             assert_eq!(why, c["why"].as_str().unwrap(), "{name}: why");
         }
     }

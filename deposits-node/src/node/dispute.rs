@@ -1081,6 +1081,12 @@ impl Node {
                 continue;
             }
 
+            // DEP-05 §"After a late rotation": the operator has the first word.
+            if let Some(why) = self.expiry_wait(&ledger_id).await {
+                tracing::info!("Auto-dispute: ledger {ledger_prefix} is past quorum_expiry; waiting: {why}");
+                continue;
+            }
+
             // Judge only a current replica. One that missed the operator's
             // QuorumBegin shows the old expiry and would accuse an operator
             // who rotated: ref3 held ledger C at 67859 while the relay carried
@@ -1382,6 +1388,23 @@ impl Node {
         }
 
         self.drop_expiry_disputes_of_unseated_custodians(ledger_id);
+
+        // DEP-05 §"After a late rotation": no entry and no arm on the expiry ground while the
+        // operator may still follow a late rotation up. Arming a fork of ours that entered on it
+        // (`auto_rearm_disputes` names no ground) is the same ground.
+        let on_expiry = fraud_proof_hash.is_none()
+            && (anchor.is_some()
+                || reason.is_some_and(super::expiry_watch::is_expiry_reason)
+                || (reason.is_none() && self.our_dispute_is_expiry(ledger_id)));
+        if on_expiry {
+            if let Some(why) = self.expiry_wait(ledger_id).await {
+                tracing::info!(
+                    "Dispute on {}: neither entering nor arming yet: {why}",
+                    &ledger_id[..16.min(ledger_id.len())]
+                );
+                return Ok(());
+            }
+        }
 
         // 0. Create a fork of the disputed ledger (or reuse existing one)
         // Punitive: not on a lapsed quorum (an expiry dispute carries its anchor). Joining
@@ -4298,8 +4321,10 @@ impl Node {
                 continue;
             }
             // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
-            let paginated_updates =
-                deposits_core::rotation_order::dispute_scope(&paginated_updates);
+            // Of those, the ones our own arm set chains to give the fork point (§Arm manifests): what
+            // every voter checks and every judge rebuilds from the manifest we send.
+            let (paginated_updates, grounds, manifest) =
+                self.dispute_to_confiscate(&paginated_updates).await;
 
             // Extract DisputeArmed participants, quorum members, and reserves info.
             //
@@ -4408,12 +4433,21 @@ impl Node {
 
             // Filter out original operator from quorum_members (VoterSet adds operator as tie_breaker)
             quorum_members.retain(|pk| *pk != operator);
+            // Only a member of the vault has a signature its script counts.
+            if !quorum_members.contains(&our_pubkey) {
+                tracing::debug!("not a member of the vault of {}: not proposing", ledger_prefix);
+                continue;
+            }
+            if self.our_dispute_is_expiry(&ledger_id) {
+                if let Some(why) = self.expiry_wait(&ledger_id).await {
+                    tracing::info!("confiscation of {ledger_prefix}: not proposing yet: {why}");
+                    continue;
+                }
+            }
 
             // DEP-03 eligibility cut: armers whose replacement collateral
             // fails are excluded from the lottery rather than stalling it.
             let armer_set: super::armers::ArmerSet;
-            // DEP-03 §Grounded arms: each disputant's grounds, judged before the cut.
-            let grounds = self.grounds_verdicts(&paginated_updates).await;
             let participants: Vec<LotteryParticipant> =
                 match super::armers::eligible_armers_grounded(
                     &*self.wallet.chain_backend(),
@@ -4817,6 +4851,12 @@ impl Node {
 
             tracing::info!("  Signed {} rungs with our key", rungs.len());
 
+            // DEP-03 §Arm manifests: the arm set it was built from, before anyone can broadcast it,
+            // at the tier where our signature alone is enough too.
+            for r in &rungs {
+                self.publish_arm_manifest(&ledger_id, r, 1, &manifest).await;
+            }
+
             // Request signatures from other quorum members via Nostr
             let required_sigs = tier.threshold;
             tracing::info!(
@@ -4885,6 +4925,8 @@ impl Node {
                 "sweep_sighashes": sweep_sighashes.iter().map(hex::encode).collect::<Vec<_>>(),
                 // DEP-03 §Confiscation ladder: every rung, rung 0 first
                 "unsigned_rungs": unsigned_rungs,
+                // DEP-03 §Arm manifests: the arm set it was built from, for the voter to check
+                "arms": super::armers::manifest_json(&manifest),
             });
 
             let request_id = match self
@@ -4933,11 +4975,6 @@ impl Node {
                 .lock()
                 .unwrap()
                 .insert(ledger_prefix.to_string(), pending);
-            // DEP-03 §Arm manifests: the arm set we proposed from.
-            for r in &rungs {
-                self.publish_confiscation_manifest(&ledger_id, r, None)
-                    .await;
-            }
         }
     }
 
