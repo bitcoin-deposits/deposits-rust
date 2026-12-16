@@ -641,3 +641,40 @@ async fn an_import_from_genesis_ends_before_a_rule_break() {
         .deposits
         .contains_key(&compute_deposit_id(&descriptor(40))));
 }
+
+/// A log written before replicas refused such updates holds the rule break and what followed.
+/// It is left as it is: the node comes up at its old tip, the flag says where the chain went
+/// wrong, and the member cosigns nothing on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_log_that_holds_a_rule_break_is_left_and_flagged() {
+    let net = TestNet::new(100).await;
+    let (m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    let before = m.ledger(&lid).state.sequence;
+    c.push(
+        &kp(OP),
+        bare_open(&descriptor(40)),
+        100,
+        &[&kp(11), &kp(12)],
+    );
+    c.push(&kp(OP), good_open(41), 100, &[&kp(11), &kp(12)]);
+    // as the node of 2026-12 left it: applied, persisted, flagged
+    m.hold(&c);
+    m.node.handler.note_non_conforming(&lid, before + 1);
+    drop(m);
+
+    let m = net.node(10).await;
+    m.node.start().await.unwrap();
+    assert_eq!(m.ledger(&lid).state.sequence, before + 2);
+    assert_eq!(
+        m.node.handler.flagged_non_conforming(&lid),
+        Some(before + 1)
+    );
+    assert_eq!(m.node.handler.stopped_before(&lid), None);
+    c.push(&kp(OP), good_open(42), 100, &[]);
+    let (ok, why) = asked_to_cosign(&m, &c).await;
+    assert!(
+        !ok && why.as_deref().is_some_and(|w| w.contains("breaks a rule")),
+        "{why:?}"
+    );
+}
