@@ -170,6 +170,11 @@ debug assertion proposed above.
   `acquire_rotation.rs`, `rung_recovery.rs`, `request_handlers/custody.rs`, `inbound.rs` (they
   replay histories, which no longer receive a refused update).
 
+- Test fixtures that themselves broke a rule and so stopped applying: `tests/actor_paths.rs` and
+  `tests/owned_ledger_catchup.rs` (updates at height 0 after a LedgerOpen at 800000, naming no
+  block), and `acquisition_tests::World` (a DepositOpen and an OnchainCredit without balance
+  commitments, where the import from genesis now ends). Fixed in the fixtures.
+
 ### Known limits
 
 - A log that holds a rule break but has no `.rulebreak` file (written before the `rule-break`
@@ -178,8 +183,10 @@ debug assertion proposed above.
 - Items 10 (what `resync` and `previous_updates` serve) and 13 (checkpoints) needed no change and
   have no test of their own: a history no longer holds a refused update.
 - The conformance replay in `conforming_chain_from_genesis` is a second pass over the chain; on a
-  ledger of several hundred thousand updates an import from genesis takes about a minute longer.
-  Not measured on a node.
+  long ledger an import from genesis does the fold twice. Its cost has not been measured.
+- An operator that catches its own ledger up from the relay (`apply_updates_to_ledger` on an owned
+  ledger) refuses its own update that breaks a rule, as a replica would. Nothing tests this on
+  purpose; it follows from the shared function.
 
 ### Tests (`deposits-node/src/node/rule_break_tests.rs`)
 
