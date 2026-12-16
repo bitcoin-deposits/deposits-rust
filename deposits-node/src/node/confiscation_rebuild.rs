@@ -945,6 +945,24 @@ mod tests {
         );
     }
 
+    /// DEP-06 "Authorised confiscation" of a ledger with a cosigned update that breaks a rule,
+    /// against the vectors cl-deposits generates (inspect/rule-break-test.lisp): the fault is a
+    /// TransferLock whose balance commitment is off, with a transfer pending before it, and in
+    /// the second with two updates the operator built on it. A cl-deposits replica refuses the
+    /// fault and this one applies it; both rebuild the confiscation from the state before it,
+    /// byte for byte. The confiscation that confirmed is excused, one a sat short is not.
+    #[test]
+    fn confiscation_rule_break_vectors() {
+        authorised_confiscation_cases(
+            include_str!("../../tests/vectors/confiscation_rule_break_pending.txt"),
+            2,
+        );
+        authorised_confiscation_cases(
+            include_str!("../../tests/vectors/confiscation_rule_break_later.txt"),
+            2,
+        );
+    }
+
     /// DEP-03 §Fee ladder: a confiscation of a vault whose rotation confirmed at a higher rung,
     /// judged after the vault was spent, against the vector cl-deposits generated on regtest
     /// (tests/vectors/confiscation_vault_rung.txt; signet soak 2026-11-08, ledger G). The rung is
