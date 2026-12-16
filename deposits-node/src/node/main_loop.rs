@@ -2452,19 +2452,28 @@ impl Node {
                     // Background gap-fill for stale joined ledgers.
                     // Try event store first (free, in-memory), then fall back to relay fetch
                     // (one per cycle, 30s cooldown per ledger) for post-restart recovery.
+                    // A ledger with a live gap (`early_updates`) does not wait behind those
+                    // refreshes, nor take their turn: it has a fetch per cycle of its own.
                     {
                         let mut stale_ids: Vec<String> = {
                             let mut stale = self.stale_joined_ledgers.lock().unwrap();
                             stale.drain().collect()
                         };
+                        let live = self.live_gaps();
+                        let queued: std::collections::HashSet<_> =
+                            stale_ids.iter().cloned().collect();
+                        stale_ids.extend(live.difference(&queued).cloned());
                         // Healthy ledgers first: one relay fetch a cycle, and a ledger whose
                         // fetch keeps failing must not be the one that takes it.
-                        {
-                            let failures = relay_fetch_failures().lock().unwrap();
-                            stale_ids.sort_by_key(|id| failures.get(id).copied().unwrap_or(0));
-                        }
+                        super::early_updates::fill_order(
+                            &mut stale_ids,
+                            &live,
+                            &relay_fetch_failures().lock().unwrap(),
+                            &self.last_relay_fetch_times.lock().unwrap(),
+                        );
 
-                        let mut relay_fetched_this_cycle = false;
+                        // [routine, live]
+                        let mut relay_fetched_this_cycle = [false; 2];
                         let relay_cooldown = Self::RELAY_FETCH_COOLDOWN;
 
                         for stale_id in &stale_ids {
@@ -2488,7 +2497,8 @@ impl Node {
 
                             // Event store empty (typical after restart). Try relay fetch
                             // — one per cycle to avoid blocking the run loop.
-                            if !relay_fetched_this_cycle {
+                            let lane = usize::from(live.contains(stale_id));
+                            if !relay_fetched_this_cycle[lane] {
                                 let should_fetch = {
                                     let failed = relay_fetch_failures()
                                         .lock()
@@ -2505,7 +2515,7 @@ impl Node {
                                 };
 
                                 if should_fetch {
-                                    relay_fetched_this_cycle = true;
+                                    relay_fetched_this_cycle[lane] = true;
                                     self.last_relay_fetch_times
                                         .lock()
                                         .unwrap()
@@ -2561,10 +2571,6 @@ impl Node {
                                                     .insert(stale_id.clone());
                                             }
                                             Ok(Ok(())) => {
-                                                relay_fetch_failures()
-                                                    .lock()
-                                                    .unwrap()
-                                                    .remove(&stale_id);
                                                 let new_seq = {
                                                     let ledgers =
                                                         node.handler.ledgers.lock().unwrap();
@@ -2575,6 +2581,18 @@ impl Node {
                                                         })
                                                         .unwrap_or(0)
                                                 };
+                                                // Nothing new, and updates past our tip still
+                                                // held: the relay lacks the ones between.
+                                                if new_seq <= local_seq
+                                                    && node.live_gaps().contains(&stale_id)
+                                                {
+                                                    note_relay_fetch_failure(&stale_id);
+                                                } else {
+                                                    relay_fetch_failures()
+                                                        .lock()
+                                                        .unwrap()
+                                                        .remove(&stale_id);
+                                                }
                                                 tracing::debug!(
                                                 "Background gap-fill: relay fetch succeeded for {}... (seq {} -> {})",
                                                 &stale_id[..16.min(stale_id.len())], local_seq, new_seq,
@@ -2640,6 +2658,8 @@ impl Node {
                                                     &stale_id[..16.min(stale_id.len())],
                                                 );
                                                     metrics::record_gap_fill("chain_break");
+                                                    // A live gap asks again by itself: slowly.
+                                                    note_relay_fetch_failure(&stale_id);
                                                     return; // Don't re-queue
                                                 }
                                                 let failed = note_relay_fetch_failure(&stale_id);
@@ -3072,6 +3092,9 @@ impl Node {
                 }
                 metrics::record_run_loop_phase("drain_updates", phase_start.elapsed());
             }
+
+            // Updates that arrived early, once the gap before them has closed.
+            self.replay_early_updates().await;
 
             // Fraud proofs parked while our replica was behind, judged again
             // once the updates they rest on have arrived.

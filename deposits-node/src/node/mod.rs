@@ -644,6 +644,9 @@ pub struct Node {
     /// Drained and re-imported in the run loop to avoid blocking request handlers.
     stale_joined_ledgers: Mutex<std::collections::HashSet<String>>,
 
+    /// Updates that arrived before the ones they follow (see `early_updates`).
+    early_updates: Mutex<early_updates::EarlyUpdates>,
+
     /// Fraud proofs we could not judge yet because our replica of a ledger
     /// they rest on is behind; re-judged once it catches up (see
     /// `parked_proofs`).
@@ -788,6 +791,7 @@ pub mod dereliction;
 pub mod dispute;
 pub(crate) mod dispute_era;
 pub mod dispute_tip;
+pub(crate) mod early_updates;
 pub mod expiry_watch;
 pub mod fork_publish;
 pub mod heal;
