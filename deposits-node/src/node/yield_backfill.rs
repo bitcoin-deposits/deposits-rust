@@ -97,13 +97,16 @@ pub(crate) fn armed_round1_tip<'a>(
 }
 
 impl super::Node {
-    /// Whether we recorded this ledger's lottery as completed (claimed or yielded).
+    /// Whether we recorded the lottery of this ledger's current dispute as completed (claimed or
+    /// yielded).
     pub(crate) fn lottery_completed(&self, ledger_id: &str) -> bool {
+        self.lottery_marked(&self.dispute_label(ledger_id))
+    }
+
+    /// Whether we recorded the lottery of the dispute `label` (`dispute_era`) names as completed.
+    pub(crate) fn lottery_marked(&self, label: &str) -> bool {
         self.data_dir
-            .join(format!(
-                "lottery_completed_{}.marker",
-                &ledger_id[..16.min(ledger_id.len())]
-            ))
+            .join(format!("lottery_completed_{}.marker", label))
             .exists()
     }
 
@@ -147,9 +150,13 @@ impl super::Node {
                     let tip = armed_round1_tip(&l.history, &self.node_id)?;
                     Some((k.clone(), k[..64].to_string(), tip.clone()))
                 })
-                .filter(|(_, lid, _)| self.lottery_completed(lid))
                 .collect()
         };
+        // by the fork's own dispute, and outside the ledgers lock, which its label takes
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|(k, _, _)| self.lottery_marked(&self.fork_label(k)))
+            .collect();
         for (fork_key, ledger_id, tip) in candidates {
             let pfx = &ledger_id[..16];
             match self.yield_backfill_for(&ledger_id, &tip, true).await {

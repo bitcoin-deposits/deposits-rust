@@ -476,6 +476,16 @@ pub struct RotationPlan {
     pub active_set: Vec<bitcoin::secp256k1::PublicKey>,
 }
 
+/// [`LedgerState::custody_start`] of our replica of `ledger_id`; 0 without one.
+pub(crate) fn custody_start(
+    ledgers: &HashMap<String, Arc<RwLock<Ledger>>>,
+    ledger_id: &str,
+) -> u64 {
+    ledgers
+        .get(ledger_id)
+        .map_or(0, |b| b.read().unwrap().state.custody_start())
+}
+
 impl DepositsHandler {
     /// DEP-06 §Spend challenge: the answers published to challenges of `ledger_id`'s spends.
     pub fn spend_answers_for(
@@ -676,6 +686,8 @@ impl DepositsHandler {
         use deposits_core::types::DisputeState;
         let ours = &hex::encode(self.our_node_id.serialize())[..16];
         let ledgers = self.ledgers.lock().unwrap();
+        // A fork of a dispute the ledger has left behind never hides the one in the current dispute.
+        let start = custody_start(&ledgers, ledger_id);
         ledgers
             .iter()
             .filter(|(k, _)| k.starts_with(ledger_id) && k.len() > ledger_id.len())
@@ -688,7 +700,8 @@ impl DepositsHandler {
                     DisputeState::Normal => 3,
                     DisputeState::Tombstoned => 4,
                 };
-                ((!k.ends_with(ours), rank, k.clone()), k)
+                let over = crate::node::dispute_era::left_behind(k, start);
+                ((!k.ends_with(ours), over, rank, k.clone()), k)
             })
             .min_by(|a, b| a.0.cmp(&b.0))
             .map(|(_, k)| k.clone())
@@ -723,7 +736,7 @@ impl DepositsHandler {
             ledgers
                 .keys()
                 .filter(|k| k.starts_with(ledger_id) && k.len() > ledger_id.len())
-                .find(|k| {
+                .filter(|k| {
                     ledgers
                         .get(*k)
                         .map(|arc| {
@@ -735,6 +748,8 @@ impl DepositsHandler {
                         })
                         .unwrap_or(false)
                 })
+                // of several we won, the latest
+                .max_by_key(|k| ledgers[*k].read().unwrap().state.custody_start())
                 .cloned()
         };
 
@@ -778,6 +793,10 @@ impl DepositsHandler {
                             // QuorumAddMembers, its QuorumBegin): never put the fork back.
                             && b.next_sequence() >= resolved.next_sequence()
                         {
+                            return Ok(false);
+                        }
+                        // The ledger has changed hands again since this fork won it.
+                        if b.state.custody_start() > resolved.state.custody_start() {
                             return Ok(false);
                         }
                     }

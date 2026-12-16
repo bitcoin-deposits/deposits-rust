@@ -344,6 +344,7 @@ impl Node {
         let base_expiry = base
             .as_ref()
             .and_then(|b| b.read().unwrap().state.quorum_expiry);
+        let start = crate::handler::custody_start(&ledgers, ledger_id);
         let base_qb = base.as_ref().and_then(|b| {
             let b = b.read().unwrap();
             super::expiry_watch::base_latest_quorum_begin_seq(b.state.quorum_begin_sequence, &b.history)
@@ -368,6 +369,8 @@ impl Node {
                     .flatten();
                 let kind = match (state, expiry_lvs) {
                     (DisputeState::Tombstoned, _) => OwnForkKind::Tombstoned,
+                    // of a dispute that ended with a custody change
+                    _ if super::dispute_era::left_behind(k, start) => OwnForkKind::Tombstoned,
                     (_, Some(lvs)) => own_expiry_fork_kind(
                         &l.state.active_ruleset_name,
                         lvs,
@@ -972,6 +975,10 @@ impl Node {
             ledgers
                 .keys()
                 .filter(|k| k.len() > 64 && k.ends_with(&our_pk16))
+                .filter(|k| {
+                    let start = crate::handler::custody_start(&ledgers, &k[..64]);
+                    !super::dispute_era::left_behind(k, start)
+                })
                 .map(|k| k[..64].to_string())
                 .collect()
         };
@@ -1057,6 +1064,10 @@ impl Node {
                 .filter(|(key, _)| key.len() > 64 && key.ends_with(our_pk16))
                 .filter_map(|(key, arc)| {
                     let seq = super::fork_publish::fork_key_last_valid_seq(key)?;
+                    let start = crate::handler::custody_start(&ledgers, &key[..64]);
+                    if super::dispute_era::left_behind(key, start) {
+                        return None;
+                    }
                     let l = arc.read().unwrap();
                     if l.state.parent_pubkey != self.node_id {
                         return None;
@@ -1502,7 +1513,9 @@ impl Node {
         // 2b. DEP-06 §Confiscation obligations: record a dangling migration before arming.
         let pending_obligation = {
             let fork_ledger = fork_arc.read().unwrap();
-            let recorded = fork_ledger.history.iter().any(|u| {
+            let recorded = super::armers::own_dispute(&fork_ledger.history, &our_pubkey)
+                .iter()
+                .any(|u| {
                 matches!(
                     LedgerOperation::tlv_decode(&u.message),
                     Ok(LedgerOperation::ObligationRecord { .. })
@@ -1523,16 +1536,10 @@ impl Node {
             let (ledger_id_hex, operator_history) = {
                 let fork_ledger = fork_arc.read().unwrap();
                 let id = hex::encode(fork_ledger.state.ledger_id);
-                let op = fork_ledger.history.first().map(|u| u.operator_id);
-                (
-                    id,
-                    fork_ledger
-                        .history
-                        .iter()
-                        .filter(|u| Some(u.operator_id) == op)
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
+                let ours = super::armers::own_dispute(&fork_ledger.history, &our_pubkey).len();
+                // the ledger's own chain, every custodian's part of it
+                let chain = &fork_ledger.history[..fork_ledger.history.len() - ours];
+                (id, chain.to_vec())
             };
             // The proof this fork's own DisputeEnter acts on (TLV 345) first: a member that
             // enters on an offer proof can arm before the relay serves that proof back, and a
@@ -1540,7 +1547,8 @@ impl Node {
             // two reference members armed 0.05 s after the proof and confiscated without it).
             let own = {
                 let fork_ledger = fork_arc.read().unwrap();
-                fork_ledger.history.iter().rev().find_map(|u| {
+                let ours = super::armers::own_dispute(&fork_ledger.history, &our_pubkey);
+                ours.iter().rev().find_map(|u| {
                     match LedgerOperation::tlv_decode(&u.message) {
                         Ok(LedgerOperation::DisputeEnter {
                             fraud_proof: Some(body),
@@ -1728,7 +1736,7 @@ impl Node {
             )
             .unwrap_or(0);
             (
-                latest_dispute_armed(&fork_ledger.history),
+                latest_dispute_armed(super::armers::own_dispute(&fork_ledger.history, &our_pubkey)),
                 required_sats,
                 obligations_msat,
             )
@@ -1746,7 +1754,7 @@ impl Node {
         // most `MAX_ARMS` arms in all.
         let arms_so_far = {
             let fork_ledger = fork_arc.read().unwrap();
-            super::armers::arm_count(&fork_ledger.history)
+            super::armers::arm_count(super::armers::own_dispute(&fork_ledger.history, &our_pubkey))
         };
         let prior_pledge_failed = match &prior_arm {
             Some(LedgerOperation::DisputeArmed {
@@ -1875,7 +1883,8 @@ impl Node {
         {
             let mut fork_ledger = fork_arc.write().unwrap();
 
-            let prior_arm = latest_dispute_armed(&fork_ledger.history);
+            let prior_arm =
+                latest_dispute_armed(super::armers::own_dispute(&fork_ledger.history, &our_pubkey));
             let prior_collateral_was_none = matches!(
                 &prior_arm,
                 Some(LedgerOperation::DisputeArmed {
@@ -2064,24 +2073,37 @@ impl Node {
     /// is populated by `auto_reveal_preimage` after a successful
     /// publish, so the steady-state hot path doesn't query the relay.
     pub(crate) async fn have_revealed_lottery(&self, ledger_id: &str) -> bool {
+        let start = self.custody_start(ledger_id);
+        let dispute = super::dispute_era::label(ledger_id, start);
         {
             let cache = self.revealed_ledgers.lock().unwrap();
-            if cache.contains(ledger_id) {
+            if cache.contains(&dispute) {
                 return true;
             }
         }
+        // Once the ledger has changed hands a reveal of ours may be an earlier dispute's: only one
+        // of this dispute's preimage counts.
+        let this_dispute = (start > 0)
+            .then(|| self.own_lottery_preimage(ledger_id))
+            .map(|p| p.map(hex::encode));
         use nostr_sdk::{Filter, Kind, TagKind};
         // Our durable Kind 9106 reveal (the request below is ephemeral and
         // a relay that drops ephemerals never returns it).
         let our_member = hex::encode(self.node_id.serialize());
         if let Ok(reveals) = self.nostr.fetch_custody_lottery_reveals(ledger_id).await {
-            if reveals.iter().any(|r| r.member_pubkey == our_member) {
-                self.revealed_ledgers
-                    .lock()
-                    .unwrap()
-                    .insert(ledger_id.to_string());
+            if reveals.iter().any(|r| {
+                r.member_pubkey == our_member
+                    && this_dispute.as_ref().is_none_or(|p| {
+                        p.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(&r.preimage_hex))
+                    })
+            }) {
+                self.revealed_ledgers.lock().unwrap().insert(dispute);
                 return true;
             }
+        }
+        // The requests below do not say which dispute they were for.
+        if this_dispute.is_some() {
+            return false;
         }
         let delegate = match self.nostr.delegate_pubkey() {
             Some(pk) => pk.x_only_public_key().0,
@@ -2115,10 +2137,7 @@ impl Node {
             })
         });
         if found {
-            self.revealed_ledgers
-                .lock()
-                .unwrap()
-                .insert(ledger_id.to_string());
+            self.revealed_ledgers.lock().unwrap().insert(dispute);
         }
         found
     }
@@ -2177,10 +2196,8 @@ impl Node {
                     "Lottery preimage revealed! Request ID: {}...",
                     &request_id[..16.min(request_id.len())]
                 );
-                self.revealed_ledgers
-                    .lock()
-                    .unwrap()
-                    .insert(ledger_id.to_string());
+                let dispute = self.dispute_label(ledger_id);
+                self.revealed_ledgers.lock().unwrap().insert(dispute);
             }
             Err(e) => {
                 tracing::error!("Failed to send reveal: {:?}", e);
@@ -2229,51 +2246,27 @@ impl Node {
         // `try_lottery_claim_or_yield` gracefully reports "not ready"
         // when reveals haven't all landed yet, so we don't need an
         // explicit "have I revealed" gate here.
-        let armed_ledger_ids: Vec<String> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .iter()
-                .filter_map(|(key, arc)| {
-                    if key.len() <= 64 {
-                        return None;
-                    }
-                    let l = arc.read().unwrap();
-                    // Ownership predicate: `parent_pubkey == our_pubkey`.
-                    // A dispute fork inherits the ORIGINAL operator's
-                    // `operator_key` (never patched), so keying on
-                    // `operator_key()` here always skips a disputer's own
-                    // fork — leaving the reveal→claim→DisputeAcquire chain
-                    // dead. `auto_arm_for_dispute_with_anchor` sets
-                    // `parent_pubkey` to the disputer's key; that is the
-                    // same predicate `initiate_confiscations` uses, so all
-                    // three dispute stages agree on which fork is ours.
-                    if l.state.parent_pubkey != self.node_id {
-                        return None;
-                    }
-                    if l.state.dispute_state != deposits_core::types::DisputeState::Armed {
-                        return None;
-                    }
-                    Some(key[..64].to_string())
-                })
-                .collect()
-        };
+        let armed_forks = self.our_armed_forks(false);
 
         // Least recently tried first, each stamped BEFORE it is tried: the pass runs under a 10 s
         // timeout (timed_periodic!) and is cancelled mid-loop on a node holding many armed forks,
         // so in HashMap order the same leading forks used the whole budget every minute and a
         // fork further on was never reached (regtest 1213-045621 obligations: ref7 won f0f92443
         // at 05:31:40Z and first tried to claim it at 07:01:36Z, after a restart reshuffled the map).
-        let armed_ledger_ids = {
+        let armed_forks = {
             let tried = claim_pass_tried().lock().unwrap();
-            claim_pass_order(armed_ledger_ids, &tried)
+            claim_pass_order(armed_forks, &tried)
         };
-        for ledger_id in armed_ledger_ids {
-            let ledger_prefix = ledger_id[..16.min(ledger_id.len())].to_string();
+        for fork_key in armed_forks {
+            let ledger_id = fork_key[..64].to_string();
+            // Of THIS fork's dispute: a lottery completed before the ledger changed hands says
+            // nothing of the one its custodian is disputed in.
+            let ledger_prefix = self.fork_label(&fork_key);
             let started = std::time::Instant::now();
             claim_pass_tried()
                 .lock()
                 .unwrap()
-                .insert(ledger_id.clone(), started);
+                .insert(fork_key.clone(), started);
 
             // Check if we've already claimed/yielded (completed marker)
             let completed_marker = self
@@ -2284,7 +2277,14 @@ impl Node {
             }
 
             // Try to claim or yield
-            match self.try_lottery_claim_or_yield(&ledger_id).await {
+            let over =
+                super::dispute_era::left_behind(&fork_key, self.custody_start(&ledger_id));
+            let tried = if over {
+                self.yield_left_behind(&ledger_id, &fork_key).await
+            } else {
+                self.try_lottery_claim_or_yield(&ledger_id).await
+            };
+            match tried {
                 Ok(completed) => {
                     if completed {
                         // Create completed marker
@@ -2306,6 +2306,41 @@ impl Node {
                 );
             }
         }
+    }
+
+    /// Our Armed fork of a dispute the ledger has left behind (another won it and holds the ledger
+    /// now): yield to the acquire it lost to. The lottery itself is no longer the current
+    /// dispute's, so [`Self::try_lottery_claim_or_yield`] could not find our arm in it.
+    async fn yield_left_behind(&self, ledger_id: &str, fork_key: &str) -> Result<bool, Error> {
+        let arm = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(fork_key).and_then(|f| {
+                let f = f.read().unwrap();
+                super::armers::own_dispute(&f.history, &self.node_id)
+                    .iter()
+                    .rev()
+                    .find(|u| {
+                        matches!(
+                            LedgerOperation::tlv_decode(&u.message),
+                            Ok(LedgerOperation::DisputeArmed { .. })
+                        )
+                    })
+                    .cloned()
+            })
+        };
+        let Some(arm) = arm else { return Ok(false) };
+        self.refresh_relay_acquires(ledger_id).await;
+        let Some(won) = self.lost_to_another(ledger_id, &arm) else {
+            return Ok(false);
+        };
+        let reason = LedgerOperation::DisputeYield {
+            lost_to: Some(won.claim),
+            reestablished: None,
+            excluded_by: None,
+            superseded_by: None,
+        };
+        self.publish_custody_yield(ledger_id, &arm, reason).await?;
+        Ok(true)
     }
 
     /// Try to claim or yield for a specific ledger
@@ -4171,28 +4206,15 @@ impl Node {
         // predicate is used in `inbound.rs` to detect "our fork."
         // Using `operator_key()` here would always be false for any
         // disputer-owned fork, silently disabling auto-confiscate.
-        let armed_ledger_ids: Vec<String> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .iter()
-                .filter_map(|(key, arc)| {
-                    if key.len() <= 64 {
-                        return None;
-                    }
-                    let l = arc.read().unwrap();
-                    if l.state.parent_pubkey != our_pubkey {
-                        return None;
-                    }
-                    if l.state.dispute_state != deposits_core::types::DisputeState::Armed {
-                        return None;
-                    }
-                    Some(key[..64].to_string())
-                })
-                .collect()
-        };
+        let armed_ledger_ids: Vec<String> = self
+            .our_armed_forks(true)
+            .into_iter()
+            .map(|key| key[..64].to_string())
+            .collect();
 
         for ledger_id in armed_ledger_ids {
-            let ledger_prefix = &ledger_id[..16.min(ledger_id.len())];
+            let label = self.dispute_label(&ledger_id);
+            let ledger_prefix = label.as_str();
 
             // Skip if we've already revealed (cache or relay query) —
             // reveal happens after confiscation, so this implies the
@@ -4892,31 +4914,11 @@ impl Node {
         // `state.dispute_state == Armed` is the authoritative signal
         // that we have a preimage to reveal (derived deterministically
         // on demand, or read from a legacy `.hex` if one exists).
-        let armed_ledger_ids: Vec<String> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .iter()
-                .filter_map(|(key, arc)| {
-                    if key.len() <= 64 {
-                        return None;
-                    }
-                    let l = arc.read().unwrap();
-                    // See `auto_lottery_claim_or_yield`: a dispute fork
-                    // inherits the original operator's `operator_key`, so
-                    // ownership must key on `parent_pubkey` (set to the
-                    // disputer) — matching `initiate_confiscations`. Using
-                    // `operator_key()` here skipped the disputer's own fork
-                    // and the confiscation-confirmed reveal never fired.
-                    if l.state.parent_pubkey != self.node_id {
-                        return None;
-                    }
-                    if l.state.dispute_state != deposits_core::types::DisputeState::Armed {
-                        return None;
-                    }
-                    Some(key[..64].to_string())
-                })
-                .collect()
-        };
+        let armed_ledger_ids: Vec<String> = self
+            .our_armed_forks(true)
+            .into_iter()
+            .map(|key| key[..64].to_string())
+            .collect();
 
         for ledger_id in armed_ledger_ids {
             // Skip if already revealed. `auto_reveal_preimage` would
@@ -5076,7 +5078,8 @@ impl Node {
             }
 
             // Find the fork or original ledger key (prefer fork for dispute operations)
-            let ledger_key = match self.find_fork_or_original_by_prefix(ledger_prefix) {
+            let (id_prefix, era) = super::dispute_era::parse_label(ledger_prefix);
+            let ledger_key = match self.find_fork_or_original_by_prefix(id_prefix) {
                 Some(key) => key,
                 None => continue,
             };
@@ -5089,7 +5092,7 @@ impl Node {
             };
 
             // Check if we won (we published DisputeAcquire)
-            match self.check_if_we_won(&ledger_id).await {
+            match self.check_if_we_won(&ledger_id, era).await {
                 Ok(true) => {
                     tracing::info!(
                         "We won lottery for {}; taking custody",
@@ -5160,8 +5163,9 @@ impl Node {
         }
     }
 
-    /// Check if we won the lottery for a ledger (we published DisputeAcquire)
-    pub(crate) async fn check_if_we_won(&self, ledger_id: &str) -> Result<bool, Error> {
+    /// Check if we won the lottery of a ledger's dispute `era` (`dispute_era`): we published a
+    /// DisputeAcquire in it
+    pub(crate) async fn check_if_we_won(&self, ledger_id: &str, era: u64) -> Result<bool, Error> {
         use crate::nostr::KIND_LEDGER_UPDATE;
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
@@ -5189,13 +5193,7 @@ impl Node {
                     .get(&fork_key)
                     .map(|arc| {
                         let l = arc.read().unwrap();
-                        l.history.iter().any(|u| {
-                            u.operator_id == our_pubkey
-                                && matches!(
-                                    LedgerOperation::tlv_decode(&u.message),
-                                    Ok(LedgerOperation::DisputeAcquire { .. })
-                                )
-                        })
+                        super::dispute_era::acquired_in(&l.history, &our_pubkey, era)
                     })
                     .unwrap_or(false)
             };
@@ -5209,17 +5207,11 @@ impl Node {
         // window.
         let paginated_updates = self.fetch_settled_updates(ledger_id).await;
 
-        for update in &paginated_updates {
-            if update.operator_id == our_pubkey {
-                if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                    if matches!(op, LedgerOperation::DisputeAcquire { .. }) {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-
-        Ok(false)
+        Ok(super::dispute_era::acquired_in(
+            &paginated_updates,
+            &our_pubkey,
+            era,
+        ))
     }
 }
 
@@ -5535,22 +5527,25 @@ impl Node {
         // proof 11 against the winner) forks at or past that DisputeAcquire: the spent vault
         // is the one the old dispute confiscated, not this one's. Only a dispute from before
         // the custody change is the old one.
-        let after_custody_change = {
+        let (start, after_custody_change) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers.get(ledger_id).cloned()
+            ledgers.get(ledger_id).map_or((0, false), |b| {
+                let b = b.read().unwrap();
+                (
+                    b.state.custody_start(),
+                    super::armers::forks_past_custody_change(&b.history, last_valid_seq),
+                )
+            })
+        };
+        // The ledger has changed hands since: that dispute's vault was confiscated, whatever
+        // vault the custodian has seated.
+        if last_valid_seq < start {
+            return Some(true);
         }
-        .is_some_and(|arc| {
-            super::armers::forks_past_custody_change(&arc.read().unwrap().history, last_valid_seq)
-        });
         if after_custody_change {
             return Some(false);
         }
-        let prefix = &ledger_id[..16.min(ledger_id.len())];
-        if self
-            .data_dir
-            .join(format!("lottery_completed_{}.marker", prefix))
-            .exists()
-        {
+        if self.lottery_completed(ledger_id) {
             return Some(true);
         }
         let from_ledgers = {

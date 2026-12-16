@@ -487,14 +487,25 @@ pub(crate) fn acquires_in(
     out
 }
 
-/// The vault of the latest `QuorumBegin` in `history` at or below `seq`.
+/// The vault of the latest `QuorumBegin` in `history` at or below `seq`, never one from before the
+/// latest `DisputeAcquire` at or below it: the confiscation spent that vault, and until the
+/// custodian's first `QuorumBegin` there is none (DEP-06 §Phase 4 "The acquirer's rotation").
 pub(crate) fn vault_at(history: &[deposits_core::SignedLedgerUpdate], seq: u64) -> Option<Vault> {
     use deposits_core::messages::LedgerOperation;
-    use deposits_core::vault_spend::{op_is, QUORUM_BEGIN};
+    use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE, QUORUM_BEGIN};
     use deposits_core::TlvDecode;
+    let acquired = history
+        .iter()
+        .filter(|u| u.sequence_number <= seq && op_is(&u.message, DISPUTE_ACQUIRE))
+        .map(|u| u.sequence_number)
+        .max();
     history
         .iter()
-        .filter(|u| u.sequence_number <= seq && op_is(&u.message, QUORUM_BEGIN))
+        .filter(|u| {
+            u.sequence_number <= seq
+                && acquired.is_none_or(|a| u.sequence_number > a)
+                && op_is(&u.message, QUORUM_BEGIN)
+        })
         .filter_map(|u| {
             Some((
                 u.sequence_number,

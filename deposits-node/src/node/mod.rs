@@ -756,6 +756,7 @@ mod cosign_restage_tests;
 pub mod cosign_rounds;
 pub mod dereliction;
 pub mod dispute;
+pub(crate) mod dispute_era;
 pub mod dispute_tip;
 pub mod expiry_watch;
 pub mod fork_publish;

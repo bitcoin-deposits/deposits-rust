@@ -1672,7 +1672,9 @@ impl crate::node::Node {
     /// buried the set cannot change (DEP-03), so it is kept per ledger and the claim and
     /// recovery periodics never refetch whole ledgers; before that a later arm may move E.
     pub(crate) async fn lottery_armer_set(&self, ledger_id: &str) -> Result<ArmerSet, String> {
-        if let Some(set) = ledger_cache().lock().unwrap().get(ledger_id) {
+        let start = self.custody_start(ledger_id);
+        let dispute = super::dispute_era::label(ledger_id, start);
+        if let Some(set) = ledger_cache().lock().unwrap().get(&dispute) {
             return Ok(set.clone());
         }
         // DEP-03 §"The dispute": only the current dispute's arms (and the bound counts only
@@ -1704,11 +1706,11 @@ impl crate::node::Node {
         // dispute late) moves E, and a set cached at the old E made the claim path compute a
         // two-armer lottery the landed four-armer confiscation did not pay, so no one revealed.
         let tip = chain.get_tip_height().map_err(|e| e.to_string())?;
-        if set_is_final(&set, confiscated_at, tip) {
-            ledger_cache()
-                .lock()
-                .unwrap()
-                .insert(ledger_id.to_string(), set.clone());
+        // Nor one of another dispute than our replica is in: the relay's copies and it can pass a
+        // custody change at different times.
+        let same_dispute = Custody::of(&raw).map_or(0, |c| c.start()) == start;
+        if same_dispute && set_is_final(&set, confiscated_at, tip) {
+            ledger_cache().lock().unwrap().insert(dispute, set.clone());
             lottery_updates_cache().lock().unwrap().remove(ledger_id);
         }
         Ok(set)

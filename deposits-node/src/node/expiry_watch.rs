@@ -428,6 +428,14 @@ impl Node {
                     }) {
                         return None;
                     }
+                    // The quorum a later custodian seated re-establishes nothing of a dispute that
+                    // ended when the ledger changed hands.
+                    if super::dispute_era::left_behind(
+                        key,
+                        crate::handler::custody_start(&ledgers, &base_id),
+                    ) {
+                        return None;
+                    }
                     let base_expiry = base.and_then(|b| b.read().unwrap().state.quorum_expiry);
                     if !dispute_enter_is_expiry(&fork.history, base_expiry)? {
                         return None;
@@ -543,7 +551,8 @@ impl Node {
             .collect();
 
         for (fork_key, ledger_id, _, expiry, state, _, _, _, _) in candidates {
-            let prefix = &ledger_id[..16];
+            let label = self.dispute_label(&ledger_id);
+            let prefix = label.as_str();
 
             // DEP-06 §Race (ruled 2026-11-14): a re-establishment ends our expiry
             // dispute whether or not we armed it, so an un-armed disputant yields
