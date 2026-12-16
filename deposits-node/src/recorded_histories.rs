@@ -285,3 +285,69 @@ fn recorded_rule_breaks() {
         }
     }
 }
+
+/// Whether any recorded ledger names one key with both parity bytes, as an update's operator or
+/// cosigner. A replica now drops, at the door, an update that names a seated key with the other
+/// parity byte (`deposits_core::acceptance::parity_copy_among`): this says whether that would
+/// have dropped anything ever recorded. Logs are grouped by ledger (a fork's with its parent's).
+/// `RECORDED=dir:dir cargo test --release -p deposits-node --lib recorded_parity -- --ignored --nocapture`
+#[test]
+#[ignore = "reads the ledger directories named by RECORDED"]
+fn recorded_parity() {
+    use std::collections::{HashMap, HashSet};
+    for dir in std::env::var("RECORDED").unwrap().split(':') {
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .collect();
+        paths.sort_by_key(|p| std::cmp::Reverse(p.metadata().map_or(0, |m| m.len())));
+        let queue = std::sync::Mutex::new(paths.into_iter());
+        // ledger -> x-only key -> the parity bytes seen with it
+        type Keys = HashMap<String, HashMap<[u8; 32], HashSet<u8>>>;
+        let out = std::sync::Mutex::new((0usize, 0usize, Keys::new()));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| loop {
+                    let Some(p) = queue.lock().unwrap().next() else {
+                        return;
+                    };
+                    let id = p.file_stem().unwrap().to_string_lossy().into_owned();
+                    let Some(l) = DepositsHandler::load_ledger_log(&id, &p, false) else {
+                        continue;
+                    };
+                    let mut seen: HashMap<[u8; 32], HashSet<u8>> = HashMap::new();
+                    for u in &l.history {
+                        let keys = std::iter::once(u.operator_id)
+                            .chain(u.cosignatures.iter().map(|c| c.cosigner_pubkey));
+                        for k in keys {
+                            let b = k.serialize();
+                            seen.entry(b[1..].try_into().unwrap()).or_default().insert(b[0]);
+                        }
+                    }
+                    let mut o = out.lock().unwrap();
+                    o.0 += 1;
+                    o.1 += l.history.len();
+                    let of = o.2.entry(id.chars().take(64).collect()).or_default();
+                    for (x, parities) in seen {
+                        of.entry(x).or_default().extend(parities);
+                    }
+                });
+            }
+        });
+        let (logs, updates, keys) = out.into_inner().unwrap();
+        let both: Vec<String> = keys
+            .iter()
+            .flat_map(|(id, ks)| {
+                ks.iter()
+                    .filter(|(_, p)| p.len() > 1)
+                    .map(move |(x, _)| format!("{}:{}", &id[..16], hex::encode(&x[..8])))
+            })
+            .collect();
+        println!(
+            "{dir}: {logs} logs, {updates} updates, {} keys, {} named with both parity bytes {both:?}",
+            keys.values().map(|k| k.len()).sum::<usize>(),
+            both.len()
+        );
+    }
+}

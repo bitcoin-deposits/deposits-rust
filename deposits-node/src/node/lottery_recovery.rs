@@ -247,7 +247,8 @@ pub(crate) fn lottery_updates_complete(updates: &[deposits_core::SignedLedgerUpd
             _ => {}
         }
     }
-    open && qb && entered && armed
+    // the LedgerOpen the id derives from, not anyone's: a stranger's does not stand for it
+    open && deposits_core::custody::Custody::of(updates).is_some() && qb && entered && armed
 }
 
 /// For each participant, the revealed preimage whose HASH160 is its
@@ -352,7 +353,7 @@ impl Node {
         let mut has_ledger_open = false;
         for update in &updates {
             match LedgerOperation::tlv_decode(&update.message) {
-                Ok(LedgerOperation::LedgerOpen { .. }) => has_ledger_open = true,
+                Ok(LedgerOperation::LedgerOpen { .. }) => has_ledger_open = custody.is_some(),
                 Ok(LedgerOperation::DisputeArmed { .. })
                     if update.operator_id == self.node_id
                         && custody.as_ref().is_none_or(|c| c.disputant(update)) =>
