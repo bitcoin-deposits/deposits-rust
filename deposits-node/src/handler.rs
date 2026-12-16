@@ -2211,6 +2211,25 @@ impl DepositsHandler {
         }
     }
 
+    /// [`Self::complete_history`] of `held`, our in-memory updates below `seq`. When more than the
+    /// in-memory window has followed `seq`, nothing below it is in memory and `held` is empty: the
+    /// whole of it is on disk, not missing.
+    pub fn complete_history_below(
+        &self,
+        ledger_id: &str,
+        seq: u64,
+        held: Vec<SignedLedgerUpdate>,
+    ) -> Vec<SignedLedgerUpdate> {
+        if !held.is_empty() {
+            return self.complete_history(ledger_id, held);
+        }
+        let mut below = self
+            .read_persisted_history_prefix(ledger_id, seq)
+            .unwrap_or_default();
+        below.retain(|u| u.sequence_number < seq);
+        below
+    }
+
     /// `completed` with its part below `first` re-read from the log by hash links, back from its
     /// update at `first`; `None` when the log lacks a link.
     fn chain_below(

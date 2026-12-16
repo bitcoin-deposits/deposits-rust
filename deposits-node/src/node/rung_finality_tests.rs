@@ -7,6 +7,7 @@ use super::test_net::{TestNet, TestNode};
 use crate::chain_backend::ChainBackend as _;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, ScriptBuf};
+use std::sync::atomic::Ordering;
 
 /// A spend of `from` that the test chain's mempool takes.
 fn spend(from: OutPoint, sats: u64) -> bitcoin::Transaction {
@@ -295,18 +296,27 @@ async fn a_confiscation_one_block_deep_is_kept_and_sent_again_after_a_reorganisa
     };
     let known = || net.chain.get_tx(&rung0).unwrap().is_some();
     let block = || net.chain.get_tx_block_height(&rung0).unwrap();
+    let sent = || net.chain.broadcasts.load(Ordering::Relaxed);
 
     n.node.bump_confiscations().await;
     assert!(known() && block().is_none(), "the rung was not broadcast");
+    assert_eq!(sent(), 1);
 
-    // One confirmation.
-    net.chain.mine(1);
-    n.node.bump_confiscations().await;
-    assert!(block().is_some());
-    assert!(
-        held(),
-        "one confirmation let go of the confiscation's rungs"
-    );
+    // One confirmation, then two: in a block, and nothing is sent while it is.
+    for deep in 1..=2 {
+        net.chain.mine(1);
+        n.node.bump_confiscations().await;
+        assert!(block().is_some());
+        assert!(
+            held(),
+            "{deep} confirmation(s) let go of the confiscation's rungs"
+        );
+        assert_eq!(
+            sent(),
+            1,
+            "a rung {deep} block(s) deep was broadcast again"
+        );
+    }
 
     // Reorganised: another block at that height, without the rung, and no mempool has it.
     net.chain.forget(rung0);
@@ -322,7 +332,9 @@ async fn a_confiscation_one_block_deep_is_kept_and_sent_again_after_a_reorganisa
     // Three deep: nothing more to keep it for.
     net.chain.mine(3);
     assert!(block().is_some());
+    let before = sent();
     n.node.bump_confiscations().await;
+    assert_eq!(sent(), before, "a settled rung was broadcast again");
     assert!(
         !held(),
         "a confiscation with its confirmations is still held"
@@ -480,6 +492,216 @@ async fn a_rung_whose_vault_is_spent_since_settles_with_its_confirmations() {
     assert!(
         remembered(),
         "a rotation whose vault was spent since is asked of the chain for good"
+    );
+    TEST_CONFS.lock().unwrap().remove(&n.node.data_dir);
+}
+
+/// DEP-03 §Confiscation ladder: another disputant's confiscation of the same vault confirmed,
+/// ours spends a spent output. Once that spend has the confirmations a QuorumBegin's spend is
+/// asked for, our ladder is let go, and not before. (It was held, sent and refused every pass,
+/// for good.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confiscation_whose_vault_another_confiscated_is_let_go_once_that_settles() {
+    let net = TestNet::new(2000).await;
+    let n = net.node(45).await;
+    TEST_CONFS
+        .lock()
+        .unwrap()
+        .insert(n.node.data_dir.clone(), 3);
+    let vault = net.chain.fund(n.script(), 100_000);
+    let (ours, theirs) = (spend(vault, 90_000), spend(vault, 80_000));
+    let rung0 = ours.compute_txid();
+    n.node
+        .confiscation_ladders
+        .lock()
+        .unwrap()
+        .insert("ladder".to_string(), (vec![ours.clone()], net.chain.tip()));
+    let held = || {
+        n.node
+            .confiscation_ladders
+            .lock()
+            .unwrap()
+            .contains_key("ladder")
+    };
+    n.node.bump_confiscations().await;
+    assert!(net.chain.get_tx(&rung0).unwrap().is_some());
+
+    // Theirs is mined instead, and ours leaves the mempool with it.
+    net.chain.forget(rung0);
+    net.chain.mine(1);
+    let t = net.chain.confirm(theirs);
+    for deep in 1..=2 {
+        assert_eq!(
+            net.chain.get_tx_block_height(&t).unwrap(),
+            Some(net.chain.tip() + 1 - deep)
+        );
+        n.node.bump_confiscations().await;
+        assert!(
+            held(),
+            "another's confiscation {deep} block(s) deep let go of ours"
+        );
+        net.chain.mine(1);
+    }
+
+    // Three deep.
+    n.node.bump_confiscations().await;
+    assert!(
+        !held(),
+        "a confiscation whose vault another's has spent for good is still held"
+    );
+    assert!(net.chain.get_tx(&rung0).unwrap().is_none());
+    TEST_CONFS.lock().unwrap().remove(&n.node.data_dir);
+}
+
+/// While another's confiscation of the vault is in a block short of its confirmations, ours is
+/// kept and not sent (it is refused while that block stands). That block replaced by one
+/// without it, our rung goes out again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confiscation_is_sent_again_when_anothers_is_reorganised_out() {
+    let net = TestNet::new(2000).await;
+    let n = net.node(46).await;
+    TEST_CONFS
+        .lock()
+        .unwrap()
+        .insert(n.node.data_dir.clone(), 3);
+    let vault = net.chain.fund(n.script(), 100_000);
+    let (ours, theirs) = (spend(vault, 90_000), spend(vault, 80_000));
+    let rung0 = ours.compute_txid();
+    n.node
+        .confiscation_ladders
+        .lock()
+        .unwrap()
+        .insert("ladder".to_string(), (vec![ours.clone()], net.chain.tip()));
+    let held = || {
+        n.node
+            .confiscation_ladders
+            .lock()
+            .unwrap()
+            .contains_key("ladder")
+    };
+    let known = || net.chain.get_tx(&rung0).unwrap().is_some();
+    let sent = || net.chain.broadcasts.load(Ordering::Relaxed);
+
+    // Theirs, one block deep, before ours was ever sent.
+    net.chain.mine(1);
+    let t = net.chain.confirm(theirs);
+    n.node.bump_confiscations().await;
+    assert!(held(), "another's confiscation one block deep let go of ours");
+    assert_eq!(sent(), 0, "ours was sent against a vault spent in a block");
+    assert!(!known());
+
+    // Reorganised: another block at that height, without theirs, and no mempool has it.
+    net.chain.forget(t);
+    net.chain.reorg(net.chain.tip(), None);
+    n.node.bump_confiscations().await;
+    assert!(held());
+    assert!(
+        known(),
+        "our rung was not sent after another's was reorganised out"
+    );
+    TEST_CONFS.lock().unwrap().remove(&n.node.data_dir);
+}
+
+/// DEP-03 §"Rotation ordering": a replica looks a rotation up again while its rung is in a block
+/// short of its confirmations, and no more once it has them, its new vault (output 0) spent
+/// since or not. (Read by that unspent output, a rung whose vault was spent read as unconfirmed:
+/// the published rung was taken and held, to be sent every pass.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_whose_vault_is_spent_since_is_looked_up_until_its_confirmations() {
+    let net = TestNet::new(2000).await;
+    let mut n = net.node(47).await;
+    n.start().await;
+    TEST_CONFS
+        .lock()
+        .unwrap()
+        .insert(n.node.data_dir.clone(), 3);
+    let quorum: Vec<_> = [kp(11), kp(12), kp(13)]
+        .into_iter()
+        .map(|k| (k, "cd".repeat(32)))
+        .collect();
+    // Its QuorumBegin names one rung, the transaction that funds the vault, in the tip's block.
+    let c = with_vault(
+        &net,
+        &kp(1),
+        "bcrt1qopen",
+        &quorum,
+        9000,
+        20_000_000_000,
+        30_000_000_000,
+    );
+    let id = hex::encode(c.id);
+    n.hold(&c);
+    let (seq, rung0) = c
+        .updates
+        .iter()
+        .zip(c.ops())
+        .find_map(|(u, op)| match op {
+            deposits_core::messages::LedgerOperation::QuorumBegin {
+                new_outpoint_txid, ..
+            } => Some((
+                u.sequence_number,
+                bitcoin::Txid::from_byte_array(new_outpoint_txid),
+            )),
+            _ => None,
+        })
+        .unwrap();
+    let tx = net.chain.get_tx(&rung0).unwrap().unwrap();
+    n.node
+        .nostr
+        .publish_rotation_tx(&id, seq, 0, &bitcoin::consensus::encode::serialize_hex(&tx))
+        .await
+        .unwrap();
+    // The new vault is spent in the block after the rung's.
+    net.chain.mine(1);
+    net.chain.confirm(spend(OutPoint::new(rung0, 0), 1_000));
+    assert_eq!(
+        n.node.wallet.get_outpoint_value_and_confs(rung0, 0).unwrap(),
+        None
+    );
+    let held = || {
+        n.node
+            .handler
+            .inflight_rotations
+            .lock()
+            .unwrap()
+            .contains_key(&rung0)
+    };
+    let looked_up = || {
+        n.node
+            .handler
+            .rotation_lookups
+            .lock()
+            .unwrap()
+            .contains(&rung0)
+    };
+
+    // Two deep: in a block, nothing to take, and to be looked at again.
+    assert_eq!(
+        net.chain.get_tx_block_height(&rung0).unwrap(),
+        Some(net.chain.tip() - 1)
+    );
+    n.node.wallet.fetch_block_info().unwrap();
+    n.node.rebroadcast_inflight_rotations().await;
+    assert!(
+        !held(),
+        "a rung two blocks deep, its vault spent since, was taken to be sent"
+    );
+    assert!(
+        !looked_up(),
+        "two confirmations, and the rotation is never looked up again"
+    );
+
+    // Three deep: settled, and looked up no more.
+    net.chain.mine(1);
+    n.node.wallet.fetch_block_info().unwrap();
+    n.node.rebroadcast_inflight_rotations().await;
+    assert!(
+        !held(),
+        "a settled rung whose vault was spent since was taken to be sent"
+    );
+    assert!(
+        looked_up(),
+        "a settled rung whose vault was spent since is looked up for ever"
     );
     TEST_CONFS.lock().unwrap().remove(&n.node.data_dir);
 }
