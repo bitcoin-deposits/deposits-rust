@@ -214,7 +214,8 @@ pub const KIND_CHALLENGE_ANSWER: u16 = 9112;
 /// Tag `d` = ledger_id ensures only latest ad per ledger is kept.
 /// Content: JSON with fees, limits, and metadata.
 /// DEP-04 §Delegated responders: "this key answers for my ledger", signed by the ledger's
-/// operator. Tags `d` (the ledger id) and `p` (the delegate's x-only key); empty content. It is
+/// operator. Tags `d` (the ledger id) and `p` (the delegate's x-only key), empty content,
+/// plus `expiration` (a unix time, [`DELEGATION_VALIDITY_SECS`] after `created_at`). It is
 /// carried in the delegate's responses (`LedgerResponse::delegation`), never published: a ledger
 /// its operator does not advertise stays unadvertised, and a relay that lost or withholds the
 /// advertisement cannot make a wallet deaf to its operator.
@@ -324,13 +325,38 @@ pub const TAG_PUBKEY: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::P);
 /// maintaining collision resistance (2^64 possible values).
 const LEDGER_TAG_LEN: usize = 16;
 
+/// How long a responder delegation is valid from its `created_at` (seconds). A node reissues its
+/// own before that; a leaked delegate key answers for the operator no longer than this after the
+/// operator stops vouching for it.
+pub const DELEGATION_VALIDITY_SECS: u64 = 3600;
+/// The longest validity a wallet takes, whatever the event says, and the clock difference it
+/// allows either way.
+pub const DELEGATION_MAX_VALIDITY_SECS: u64 = 24 * 3600;
+pub const DELEGATION_CLOCK_TOLERANCE_SECS: u64 = 300;
+
 /// Whether `delegation` (a response's, DEP-04 §Delegated responders) is `operator`'s signed
-/// statement that `delegate` answers for `ledger_id`.
+/// statement, valid now, that `delegate` answers for `ledger_id`.
 pub fn delegation_names(
     delegation: &serde_json::Value,
     operator: &nostr_sdk::PublicKey,
     ledger_id: &str,
     delegate: &nostr_sdk::PublicKey,
+) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    delegation_names_at(delegation, operator, ledger_id, delegate, now)
+}
+
+/// [`delegation_names`] at the time `now` (unix seconds). The statement is valid from its
+/// `created_at` to its `expiration` tag, which it must carry, no more than
+/// [`DELEGATION_MAX_VALIDITY_SECS`] apart, give or take [`DELEGATION_CLOCK_TOLERANCE_SECS`].
+pub fn delegation_names_at(
+    delegation: &serde_json::Value,
+    operator: &nostr_sdk::PublicKey,
+    ledger_id: &str,
+    delegate: &nostr_sdk::PublicKey,
+    now: u64,
 ) -> bool {
     let Ok(event) = serde_json::from_value::<Event>(delegation.clone()) else {
         return false;
@@ -343,11 +369,20 @@ pub fn delegation_names(
             .find(|t| t.first().is_some_and(|k| k == name))
             .and_then(|t| t.get(1).cloned())
     };
+    let from = event.created_at.as_u64();
+    let Some(until) = tag("expiration").and_then(|t| t.parse::<u64>().ok()) else {
+        return false;
+    };
+    let slack = DELEGATION_CLOCK_TOLERANCE_SECS;
     event.kind == Kind::Custom(KIND_RESPONDER_DELEGATION)
         && event.pubkey == *operator
         && event.verify().is_ok()
         && tag("d").as_deref() == Some(ledger_id)
         && tag("p").as_deref() == Some(delegate.to_hex().as_str())
+        && until > from
+        && until - from <= DELEGATION_MAX_VALIDITY_SECS
+        && from <= now.saturating_add(slack)
+        && now <= until.saturating_add(slack)
 }
 
 /// Whether `update` carries `ledger_id` (a ledger id in hex, or a longer key that starts with
@@ -1830,7 +1865,7 @@ impl NostrTransport {
                 "an answer came, signed by {who}, but the ledger's operator does not vouch for \
                  that key: it is not the operator's, no advertisement signed by the operator \
                  names it as its delegate, and the answer carries no delegation signed by the \
-                 operator (DEP-04). Not taken."
+                 operator that is valid now (DEP-04). Not taken."
             )),
             None => Error::Nostr("Timeout waiting for response".to_string()),
         }
@@ -1849,12 +1884,31 @@ impl NostrTransport {
     /// `ledger_id` ([`KIND_RESPONDER_DELEGATION`]); `None` when we answer with the operator's
     /// own key, or cannot sign as it.
     pub async fn responder_delegation(&self, ledger_id: &str) -> Option<serde_json::Value> {
+        let now = Timestamp::now().as_u64();
+        // Ours is reissued once half its validity has gone; one set from outside is carried as
+        // long as it says it is valid.
         if let Some(d) = self.delegations.lock().unwrap().get(ledger_id) {
-            return Some(d.clone());
+            let until = d["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t[0] == "expiration")
+                .and_then(|t| t[1].as_str()?.parse::<u64>().ok());
+            let ours = d["pubkey"].as_str() != Some(self.keys.public_key().to_hex().as_str())
+                && self.signs_as_another_key();
+            let fresh = match until {
+                Some(until) if ours => now + DELEGATION_VALIDITY_SECS / 2 < until,
+                Some(until) => now < until,
+                None => true,
+            };
+            if fresh {
+                return Some(d.clone());
+            }
         }
         let builder = EventBuilder::new(Kind::Custom(KIND_RESPONDER_DELEGATION), "").tags([
             Tag::identifier(ledger_id),
             Tag::public_key(self.keys.public_key()),
+            Tag::expiration(Timestamp::from(now + DELEGATION_VALIDITY_SECS)),
         ]);
         let event = self.sign_as_operator(builder).await.ok()?;
         if event.pubkey == self.keys.public_key() {
@@ -1866,6 +1920,17 @@ impl NostrTransport {
             .unwrap()
             .insert(ledger_id.to_string(), json.clone());
         Some(json)
+    }
+
+    /// Whether we sign as an operator key that is not the key we answer with.
+    fn signs_as_another_key(&self) -> bool {
+        #[cfg(feature = "signer")]
+        {
+            if let Some(signer) = self.signer.lock().ok().and_then(|g| g.clone()) {
+                return signer.xonly_pubkey().serialize() != self.keys.public_key().to_bytes();
+            }
+        }
+        false
     }
 
     /// From now on, a response to a request about ledger `about` (its id), or to one addressed to
