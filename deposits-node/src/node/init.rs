@@ -336,6 +336,7 @@ impl Node {
             wallet_sync_running: std::sync::atomic::AtomicBool::new(false),
             height_sync_running: std::sync::atomic::AtomicBool::new(false),
             stale_joined_ledgers: Mutex::new(std::collections::HashSet::new()),
+            early_updates: Mutex::new(Default::default()),
             parked_fraud_proofs: Mutex::new(Default::default()),
             recent_verified_proofs: Mutex::new(Default::default()),
             pending_fork_publications: Mutex::new(std::collections::HashSet::new()),

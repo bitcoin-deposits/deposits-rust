@@ -199,6 +199,10 @@ impl Node {
                     None => break,
                 };
                 self.handler.insert_event(&update.update);
+                // The actor drops what is not the next sequence.
+                if self.gap_before(&update.ledger_id, &update.update) == Some(true) {
+                    self.hold_early_update(&update);
+                }
                 self.ensure_actor_for(&update.ledger_id);
                 let delivered = self
                     .ledger_actors
@@ -1191,13 +1195,21 @@ impl Node {
             // A skip follows our tip: nothing is missing, it is the fault
             // validation below reports. Only a true gap is backfilled.
             if position == deposits_core::IncomingUpdate::Gap {
+                drop(ledger); // release read lock before catch-up
+                if !self.hold_early_update(&inbound) {
+                    tracing::debug!(
+                        "Ledger {}...: ignoring an update at seq {} its operator did not sign",
+                        &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                        inbound.update.sequence_number,
+                    );
+                    return;
+                }
                 tracing::info!(
                     "Ledger {}... has gap: local={}, incoming seq={}. Attempting event store catch-up.",
                     &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
                     local_seq,
                     inbound.update.sequence_number,
                 );
-                drop(ledger); // release read lock before catch-up
 
                 // Try to catch up from event store (no relay I/O)
                 let caught_up = self.catch_up_ledger_from_event_store(&inbound.ledger_id);
