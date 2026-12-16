@@ -412,7 +412,8 @@ async fn a_dispute_notice_is_no_ground() {
             reason: "hash_chain_broken".into(),
             details: String::new(),
             last_valid_hash: "00".repeat(32),
-            last_valid_sequence: 1,
+            // at the tip: under the earlier ruleset a dispute below the QuorumBegin freezes nothing
+            last_valid_sequence: 5,
             violation_sequence: None,
             signature: String::new(),
             event_id: String::new(),
