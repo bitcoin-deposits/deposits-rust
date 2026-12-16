@@ -276,6 +276,7 @@ impl Node {
             rotating_ledgers: Arc::new(Mutex::new(std::collections::HashSet::new())),
             consent_fetches: Mutex::new(HashMap::new()),
             acquisition_asked: Mutex::new(HashMap::new()),
+            residue_passes: Mutex::new(HashMap::new()),
             acquisition_answers: Mutex::new(HashMap::new()),
             cosign_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             dispute_wakeup,

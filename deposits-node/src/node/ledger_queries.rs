@@ -691,27 +691,31 @@ impl Node {
         // rotation).
         let total_msats = result.amount.saturating_mul(1000);
         // DEP-06 §Phase 4: an acquirer's first QuorumBegin divides what is left of the claim, with
-        // reserves never below what the ledger owes nor collateral below the members' floor.
+        // reserves never below what the ledger owes (the residue included) nor collateral below the members' floor.
         let acquired = {
             let l = ledger_arc.read().unwrap();
             let s = &l.state;
-            (pre_quorum && s.custody_fork_sequence.is_some()).then(|| {
-                let floor = deposits_core::types::collateral_floor_bps(&s.next_quorum_members);
-                let owed = s.total_deposit_balance();
-                super::acquisition_rules::divide_vault(
+            (pre_quorum && s.custody_fork_sequence.is_some()).then(|| s.clone())
+        };
+        let acquired = match acquired {
+            None => None,
+            Some(s) => {
+                let (owed, hold) = self.acquisition_owed(ledger_id).await?;
+                let split = super::acquisition_rules::size_vault(
                     total_msats,
                     s.reserves_amount,
                     s.collateral_amount,
                     owed,
-                    floor,
-                )
-                .ok_or_else(|| {
+                    hold,
+                    deposits_core::types::collateral_floor_bps(&s.next_quorum_members),
+                );
+                Some(split.ok_or_else(|| {
                     Error::Protocol(format!(
                         "a vault of {total_msats} msat cannot hold the {owed} owed and the \
                          collateral floor"
                     ))
-                })
-            })
+                }))
+            }
         };
         let (reserves_msats, collateral_msats) = if let Some(split) = acquired {
             split?
@@ -2653,10 +2657,18 @@ impl Node {
                 sats, offer.min_amount_sats
             )));
         }
+        // What was paid before we took custody is the residue's to credit (`drive_residue`), whole,
+        // where the room below may hold less of it. Tried again here once the residue is settled.
+        if self.older_than_custody(&reserves_id, confirmed_at) {
+            return Err(Error::Protocol(
+                "not yet: the payment is older than our custody, whose residue is not credited yet"
+                    .into(),
+            ));
+        }
         let credited_amount = sats.min(offer.max_amount_sats);
         // What the room holds; 1 msat of the slack when it holds nothing (promise_policy).
         let full_msat = credited_amount * 1000;
-        let credit_msat = match self.offer_credit_room(offer) {
+        let credit_msat = match self.offer_credit_room(offer).map_err(Error::Protocol)? {
             Some(room) if full_msat > room => room.max(1),
             _ => full_msat,
         };
