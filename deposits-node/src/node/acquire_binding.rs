@@ -177,7 +177,8 @@ pub(crate) struct YieldContext<'a> {
     pub arm_round: u32,
     /// The yielder's x-only key.
     pub yielder: [u8; 32],
-    /// The scriptPubKeys of every `target_reserves` the yielder declared in the dispute.
+    /// The scriptPubKeys of every `target_reserves` the yielder declared in the dispute. Neither
+    /// these nor `pledges` are read under `confirmed-vault-v10` ([`yield_claim_verdict`]).
     pub targets: &'a [bitcoin::ScriptBuf],
     /// Every replacement collateral outpoint the yielder declared in the dispute.
     pub pledges: &'a [OutPoint],
@@ -238,6 +239,25 @@ pub(crate) fn lottery_tx_round(
     (AcquireVerdict::NotThisLottery, 0)
 }
 
+/// DEP-06 "What a yield must say", reason 1 under `confirmed-vault-v10`: whether the binding claim a
+/// `lost_to` names is another participant's than `yielder` (x-only), read from the claim's witness
+/// ([`claim_claimant`]) as an acquire's author is ([`judge_own_acquire`]), never from a declared
+/// address. Unknown, or given without its witness: no verdict yet. Mirrors cl's YIELD-CLAIM-VERDICT.
+pub(crate) fn yield_claim_verdict(
+    claim: Option<&Transaction>,
+    yielder: &[u8; 32],
+) -> (YieldVerdict, &'static str) {
+    let witness = claim.and_then(|t| t.input.first()).map(|i| &i.witness);
+    let Some(witness) = witness.filter(|w| !w.is_empty()) else {
+        return (YieldVerdict::Pending, "unconfirmed");
+    };
+    match claim_claimant(witness) {
+        None => (YieldVerdict::Invalid, "not-a-claim"),
+        Some(k) if k.serialize() == *yielder => (YieldVerdict::Invalid, "own-claim"),
+        Some(_) => (YieldVerdict::Valid, "valid"),
+    }
+}
+
 /// The verdict on a `DisputeYield` carrying `lost_to` / `reestablished` / `excluded_by` /
 /// `superseded_by`, and why (the vector's `why`). `tx` answers a transaction and its block height (None:
 /// unconfirmed), or None when the judge does not know it. Checked in the vector's order.
@@ -283,6 +303,11 @@ pub(crate) fn judge_yield(
             | AcquireVerdict::NotThisLottery
             | AcquireVerdict::OthersClaim => (Invalid, v.reason()),
             AcquireVerdict::Binds if round < ctx.arm_round => (Invalid, "earlier-round"),
+            AcquireVerdict::Binds
+                if deposits_core::types::ruleset_yield_claim_witness(ctx.ruleset) =>
+            {
+                yield_claim_verdict(Some(&claim), &ctx.yielder)
+            }
             AcquireVerdict::Binds => {
                 let own_target = claim
                     .output
@@ -1216,8 +1241,9 @@ mod tests {
             );
         }
         let cases = v["cases"].as_array().unwrap();
-        assert!(cases.len() >= 35);
-        for c in cases {
+        let claim_witness = v["claim_witness"].as_array().unwrap();
+        assert!(cases.len() >= 35 && claim_witness.len() >= 34);
+        for c in cases.iter().chain(claim_witness) {
             let name = c["name"].as_str().unwrap();
             let (lost_to, reestablished, excluded_by, superseded_by) = ye_reasons(&c["reasons"]);
             // (The fold half is deposits-core's `yield_evidence_fold_vector`.)
@@ -1238,7 +1264,15 @@ mod tests {
                             ),
                             script_sig: ScriptBuf::new(),
                             sequence: Sequence(i["sequence"].as_u64().unwrap() as u32),
-                            witness: Default::default(),
+                            // the claim_witness cases give each input's stack
+                            witness: bitcoin::Witness::from_slice(
+                                &i["witness"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|e| hex::decode(e.as_str().unwrap()).unwrap())
+                                    .collect::<Vec<_>>(),
+                            ),
                         })
                         .collect();
                     let output = t["outputs"]

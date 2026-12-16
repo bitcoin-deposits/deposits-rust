@@ -2846,8 +2846,9 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(include_str!("../tests/vectors/yield_evidence.json")).unwrap();
         let cases = v["cases"].as_array().unwrap();
-        assert!(cases.len() >= 35);
-        for case in cases {
+        let claim_witness = v["claim_witness"].as_array().unwrap();
+        assert!(cases.len() >= 35 && claim_witness.len() >= 34);
+        for case in cases.iter().chain(claim_witness) {
             let name = case["name"].as_str().unwrap();
             let r = &case["reasons"];
             let txid = |k: &str| {

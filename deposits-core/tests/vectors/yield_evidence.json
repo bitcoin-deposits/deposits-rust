@@ -1,5 +1,5 @@
 {
- "_doc": "DEP-06 \"What a yield must say\" (yield-evidence-v9, DEP-18; ruled 2026-11-23). Under yield-evidence-v9 a DisputeYield carries exactly one reason, each 32 bytes: lost_to (TLV 367, a claim txid), reestablished (TLV 369, a QuorumBegin update's content_hash), excluded_by (TLV 371, a confiscation or re-arm spend txid), superseded_by (TLV 373, the content_hash of the yielder's own later DisputeEnter; ruled 2026-11-24). `wire`: the DisputeYield operation's encoding with each reason (hashes as here: txids in display hex are stored as their wire bytes, i.e. reversed; the reestablished and superseded_by hashes as written). `cases`: `fold` is whether a fork under `ruleset` takes the yield (structural: exactly one reason under yield-evidence-v9, anything under an earlier ruleset). `verdict` (valid | invalid | pending) and `why` are the judge's answer, checked in this order: legacy (ruleset without the rule) -> no-reason; lost_to: unconfirmed (unknown or no height), early (its height > yield_height), then the acquire_binding judgment against `vaults` (unconfirmed | not-a-claim | not-this-lottery), earlier-round (the round it closes < arm_round), own-claim (output 0 pays one of the yielder's `targets` or input 1 spends one of its `pledges`); reestablished: not-expiry (the dispute's reason is not quorum_expired), unknown-quorum-begin, not-after-fork-point (seq <= last_valid_sequence), rotation-unconfirmed; excluded_by: unconfirmed, early, the lottery's round walked back like a claim's input (the named tx spends a vault: round 1; a confirmed re-arm-shaped tx spending output 0 of the previous: one more; else not-this-lottery), earlier-round, in-lottery (the yielder's xonly is among `participants`, the set the judge rebuilt for that lottery); superseded_by: armed (arm_round > 0: the fork armed), unknown-dispute-enter (not among `enters`, the DisputeEnters the judge holds), other-disputant (`by` is not the yielder), other-ledger (`ledger` is not the case's), not-later (a punitive entry, reason not quorum_expired, at a seq below fork_enter_seq, the yielded fork's own DisputeEnter; an expiry entry at a seq not above it), not-on-ledger. txs: `height` null = unconfirmed; `outputs` are scriptPubKeys (hex). arm_round is the yielder's latest arm's round before the yield. Shared by the spec, deposits-rust (deposits-core/tests/vectors/yield_evidence.json) and cl-deposits (inspect/vectors/yield_evidence.json).",
+ "_doc": "DEP-06 \"What a yield must say\" (yield-evidence-v9, DEP-18; ruled 2026-11-23). Under yield-evidence-v9 a DisputeYield carries exactly one reason, each 32 bytes: lost_to (TLV 367, a claim txid), reestablished (TLV 369, a QuorumBegin update's content_hash), excluded_by (TLV 371, a confiscation or re-arm spend txid), superseded_by (TLV 373, the content_hash of the yielder's own later DisputeEnter; ruled 2026-11-24). `wire`: the DisputeYield operation's encoding with each reason (hashes as here: txids in display hex are stored as their wire bytes, i.e. reversed; the reestablished and superseded_by hashes as written). `cases`: `fold` is whether a fork under `ruleset` takes the yield (structural: exactly one reason under yield-evidence-v9, anything under an earlier ruleset). `verdict` (valid | invalid | pending) and `why` are the judge's answer, checked in this order: legacy (ruleset without the rule) -> no-reason; lost_to: unconfirmed (unknown or no height), early (its height > yield_height), then the acquire_binding judgment against `vaults` (unconfirmed | not-a-claim | not-this-lottery), earlier-round (the round it closes < arm_round), own-claim (output 0 pays one of the yielder's `targets` or input 1 spends one of its `pledges`); reestablished: not-expiry (the dispute's reason is not quorum_expired), unknown-quorum-begin, not-after-fork-point (seq <= last_valid_sequence), rotation-unconfirmed; excluded_by: unconfirmed, early, the lottery's round walked back like a claim's input (the named tx spends a vault: round 1; a confirmed re-arm-shaped tx spending output 0 of the previous: one more; else not-this-lottery), earlier-round, in-lottery (the yielder's xonly is among `participants`, the set the judge rebuilt for that lottery); superseded_by: armed (arm_round > 0: the fork armed), unknown-dispute-enter (not among `enters`, the DisputeEnters the judge holds), other-disputant (`by` is not the yielder), other-ledger (`ledger` is not the case's), not-later (a punitive entry, reason not quorum_expired, at a seq below fork_enter_seq, the yielded fork's own DisputeEnter; an expiry entry at a seq not above it), not-on-ledger. txs: `height` null = unconfirmed; `outputs` are scriptPubKeys (hex). arm_round is the yielder's latest arm's round before the yield. Shared by the spec, deposits-rust (deposits-core/tests/vectors/yield_evidence.json) and cl-deposits (inspect/vectors/yield_evidence.json). `claim_witness`: cases of the same form for lost_to under confirmed-vault-v10 (ruled 2026-12-16), each also under yield-evidence-v9, with the claims of acquire_author.json: `witness` is an input's stack (hex, [] when the judge's chain gives none). Under confirmed-vault-v10 the last lost_to check reads the claim's input-0 witness and neither `targets` nor `pledges`: unconfirmed (pending: no witness), not-a-claim (spent through no claim leaf), own-claim (its claimant is the yielder's xonly). Generated by cl-deposits inspect/gen-yield-claim-witness.py.",
  "wire": [
   {
    "name": "no reason",
@@ -2079,6 +2079,2818 @@
      ],
      "outputs": [
       "51207a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  }
+ ],
+ "claim_witness": [
+  {
+   "name": "the winner's claim pays the target_reserves the loser declared: the loser's honest yield (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "a276361bf5c47c8a595b3ec7ad8e95732ca83fb118fce7308949e09e7f40a6a0"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [
+     "51202df2ede9a32083527f079687f1aaeedf31d82c39d06bfb79077fbe38cbcf64fe"
+    ],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "a276361bf5c47c8a595b3ec7ad8e95732ca83fb118fce7308949e09e7f40a6a0",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "faa8930789b8a521050374f45534b436088fb7305b1faf28c72c4b56288b5eefe93400565a4e33917cd92f2320b156ecf786127d3bbacec5b9951dec7cd18253",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      }
+     ],
+     "outputs": [
+      "51202df2ede9a32083527f079687f1aaeedf31d82c39d06bfb79077fbe38cbcf64fe"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "the winner's claim pays the target_reserves the loser declared: the loser's honest yield (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "a276361bf5c47c8a595b3ec7ad8e95732ca83fb118fce7308949e09e7f40a6a0"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "own-claim",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [
+     "51202df2ede9a32083527f079687f1aaeedf31d82c39d06bfb79077fbe38cbcf64fe"
+    ],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "a276361bf5c47c8a595b3ec7ad8e95732ca83fb118fce7308949e09e7f40a6a0",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "faa8930789b8a521050374f45534b436088fb7305b1faf28c72c4b56288b5eefe93400565a4e33917cd92f2320b156ecf786127d3bbacec5b9951dec7cd18253",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      }
+     ],
+     "outputs": [
+      "51202df2ede9a32083527f079687f1aaeedf31d82c39d06bfb79077fbe38cbcf64fe"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "the winner names its own claim, which pays an address it did not declare (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "a276361bf5c47c8a595b3ec7ad8e95732ca83fb118fce7308949e09e7f40a6a0"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "own-claim",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [
+     "5120e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3"
+    ],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "a276361bf5c47c8a595b3ec7ad8e95732ca83fb118fce7308949e09e7f40a6a0",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "faa8930789b8a521050374f45534b436088fb7305b1faf28c72c4b56288b5eefe93400565a4e33917cd92f2320b156ecf786127d3bbacec5b9951dec7cd18253",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      }
+     ],
+     "outputs": [
+      "51202df2ede9a32083527f079687f1aaeedf31d82c39d06bfb79077fbe38cbcf64fe"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "the winner names its own claim, which pays an address it did not declare (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "a276361bf5c47c8a595b3ec7ad8e95732ca83fb118fce7308949e09e7f40a6a0"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [
+     "5120e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3"
+    ],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "a276361bf5c47c8a595b3ec7ad8e95732ca83fb118fce7308949e09e7f40a6a0",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "faa8930789b8a521050374f45534b436088fb7305b1faf28c72c4b56288b5eefe93400565a4e33917cd92f2320b156ecf786127d3bbacec5b9951dec7cd18253",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      }
+     ],
+     "outputs": [
+      "51202df2ede9a32083527f079687f1aaeedf31d82c39d06bfb79077fbe38cbcf64fe"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a loser names the winner's claim (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [
+     "51202df2ede9a32083527f079687f1aaeedf31d82c39d06bfb79077fbe38cbcf64fe"
+    ],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a loser names the winner's claim (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [
+     "51202df2ede9a32083527f079687f1aaeedf31d82c39d06bfb79077fbe38cbcf64fe"
+    ],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a loser whose later arm declared the collateral the winner's claim spends (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": [
+     {
+      "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+      "vout": 0
+     }
+    ]
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a loser whose later arm declared the collateral the winner's claim spends (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "own-claim",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": [
+     {
+      "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+      "vout": 0
+     }
+    ]
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "the winner names its own claim, paying and spending what it declared (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "own-claim",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [
+     "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+    ],
+    "pledges": [
+     {
+      "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+      "vout": 0
+     }
+    ]
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "the winner names its own claim, paying and spending what it declared (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "own-claim",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [
+     "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+    ],
+    "pledges": [
+     {
+      "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+      "vout": 0
+     }
+    ]
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "the claim's witness is unknown to the judge: no verdict yet (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "pending",
+   "why": "unconfirmed",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": []
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": []
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "the claim's witness is unknown to the judge: no verdict yet (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": []
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": []
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "an unconfirmed claim: no verdict yet (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "pending",
+   "why": "unconfirmed",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": null,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "an unconfirmed claim: no verdict yet (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "pending",
+   "why": "unconfirmed",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": null,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a claim confirmed after the yield was signed (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "early",
+   "yield_height": 104,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a claim confirmed after the yield was signed (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "early",
+   "yield_height": 104,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a revealer-subset claim: its winner names it (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "own-claim",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 72,
+       "witness": [
+        "f13b471cefd9a449a6b7af71d956ebcc76af6781f44a34be072389994205ed0c0c427091676d4e19fb98a751d0ba58ed7a1ffe975219f85793ae59614a9b0019",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "bf63267665d4f5ba30a894acda2ca5f4558f9a419f44f741cf5b95f7b5706291317254acb7a393a223c82040a3a9b8cd6f0c801da0b3c1fc24b3442ebd007085",
+        "",
+        "d35d5aa13f35d5065d7fe0662e8a2cb853a4aefe6f405b3e5f63b666b04f9f9e052bf50eee4a008c86ce968c7469aa362c0408c62e8434aca4f302d1933088e3",
+        "0148b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a26976a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c93760140a26301409468760120a263012094687660a2636094687658a2635894687654a2635494687652a263529468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac6775006868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac05230320d4753fd506de7c4275f975b072cddf4d675d41250d7b21c2663012ade62066037ebd19dd4a5ce0b4c9a63d96ecf0ff4567c89947af4103191a077b7c0351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a revealer-subset claim: its winner names it (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 72,
+       "witness": [
+        "f13b471cefd9a449a6b7af71d956ebcc76af6781f44a34be072389994205ed0c0c427091676d4e19fb98a751d0ba58ed7a1ffe975219f85793ae59614a9b0019",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "bf63267665d4f5ba30a894acda2ca5f4558f9a419f44f741cf5b95f7b5706291317254acb7a393a223c82040a3a9b8cd6f0c801da0b3c1fc24b3442ebd007085",
+        "",
+        "d35d5aa13f35d5065d7fe0662e8a2cb853a4aefe6f405b3e5f63b666b04f9f9e052bf50eee4a008c86ce968c7469aa362c0408c62e8434aca4f302d1933088e3",
+        "0148b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a26976a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c93760140a26301409468760120a263012094687660a2636094687658a2635894687654a2635494687652a263529468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac6775006868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac05230320d4753fd506de7c4275f975b072cddf4d675d41250d7b21c2663012ade62066037ebd19dd4a5ce0b4c9a63d96ecf0ff4567c89947af4103191a077b7c0351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a revealer-subset claim: the other revealer (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 72,
+       "witness": [
+        "f13b471cefd9a449a6b7af71d956ebcc76af6781f44a34be072389994205ed0c0c427091676d4e19fb98a751d0ba58ed7a1ffe975219f85793ae59614a9b0019",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "bf63267665d4f5ba30a894acda2ca5f4558f9a419f44f741cf5b95f7b5706291317254acb7a393a223c82040a3a9b8cd6f0c801da0b3c1fc24b3442ebd007085",
+        "",
+        "d35d5aa13f35d5065d7fe0662e8a2cb853a4aefe6f405b3e5f63b666b04f9f9e052bf50eee4a008c86ce968c7469aa362c0408c62e8434aca4f302d1933088e3",
+        "0148b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a26976a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c93760140a26301409468760120a263012094687660a2636094687658a2635894687654a2635494687652a263529468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac6775006868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac05230320d4753fd506de7c4275f975b072cddf4d675d41250d7b21c2663012ade62066037ebd19dd4a5ce0b4c9a63d96ecf0ff4567c89947af4103191a077b7c0351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a revealer-subset claim: the other revealer (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 72,
+       "witness": [
+        "f13b471cefd9a449a6b7af71d956ebcc76af6781f44a34be072389994205ed0c0c427091676d4e19fb98a751d0ba58ed7a1ffe975219f85793ae59614a9b0019",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "bf63267665d4f5ba30a894acda2ca5f4558f9a419f44f741cf5b95f7b5706291317254acb7a393a223c82040a3a9b8cd6f0c801da0b3c1fc24b3442ebd007085",
+        "",
+        "d35d5aa13f35d5065d7fe0662e8a2cb853a4aefe6f405b3e5f63b666b04f9f9e052bf50eee4a008c86ce968c7469aa362c0408c62e8434aca4f302d1933088e3",
+        "0148b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a26976a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c93760140a26301409468760120a263012094687660a2636094687658a2635894687654a2635494687652a263529468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac6775006868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac05230320d4753fd506de7c4275f975b072cddf4d675d41250d7b21c2663012ade62066037ebd19dd4a5ce0b4c9a63d96ecf0ff4567c89947af4103191a077b7c0351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a revealer-subset claim: the one that withheld (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 72,
+       "witness": [
+        "f13b471cefd9a449a6b7af71d956ebcc76af6781f44a34be072389994205ed0c0c427091676d4e19fb98a751d0ba58ed7a1ffe975219f85793ae59614a9b0019",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "bf63267665d4f5ba30a894acda2ca5f4558f9a419f44f741cf5b95f7b5706291317254acb7a393a223c82040a3a9b8cd6f0c801da0b3c1fc24b3442ebd007085",
+        "",
+        "d35d5aa13f35d5065d7fe0662e8a2cb853a4aefe6f405b3e5f63b666b04f9f9e052bf50eee4a008c86ce968c7469aa362c0408c62e8434aca4f302d1933088e3",
+        "0148b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a26976a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c93760140a26301409468760120a263012094687660a2636094687658a2635894687654a2635494687652a263529468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac6775006868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac05230320d4753fd506de7c4275f975b072cddf4d675d41250d7b21c2663012ade62066037ebd19dd4a5ce0b4c9a63d96ecf0ff4567c89947af4103191a077b7c0351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a revealer-subset claim: the one that withheld (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "09b24126d0a485d6044e5240ca63d630845079d4977e95bbd5dbaeaf9ff53d20",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 72,
+       "witness": [
+        "f13b471cefd9a449a6b7af71d956ebcc76af6781f44a34be072389994205ed0c0c427091676d4e19fb98a751d0ba58ed7a1ffe975219f85793ae59614a9b0019",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "bf63267665d4f5ba30a894acda2ca5f4558f9a419f44f741cf5b95f7b5706291317254acb7a393a223c82040a3a9b8cd6f0c801da0b3c1fc24b3442ebd007085",
+        "",
+        "d35d5aa13f35d5065d7fe0662e8a2cb853a4aefe6f405b3e5f63b666b04f9f9e052bf50eee4a008c86ce968c7469aa362c0408c62e8434aca4f302d1933088e3",
+        "0148b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a26976a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c93760140a26301409468760120a263012094687660a2636094687658a2635894687654a2635494687652a263529468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac6775006868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac05230320d4753fd506de7c4275f975b072cddf4d675d41250d7b21c2663012ade62066037ebd19dd4a5ce0b4c9a63d96ecf0ff4567c89947af4103191a077b7c0351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a sole participant names its own claim (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "eae80a14ad865a36ba11bb1f55a2a1946d5d5c2dddd0934c0686ad27d0996066"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "own-claim",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "122ebc88307a308e2fd5b32eb4fe962fcc7122af5943baad27ffbeff48d33576",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "35912ca7ab8fe4e0fafa844398ac9d680cd8bda0d798bb5b620061034783fbff",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "51202a7c149114853192eed8953d76c4533af9c0729bdce9bc0026031bb9ca0f9f85"
+     ]
+    },
+    {
+     "txid": "eae80a14ad865a36ba11bb1f55a2a1946d5d5c2dddd0934c0686ad27d0996066",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "35912ca7ab8fe4e0fafa844398ac9d680cd8bda0d798bb5b620061034783fbff",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "9223ca131cd10e78780165f5dbfcd321313dff09682566c16146e37b001cbfea9f3b6a51e8cccb2cb4bfd107f838bf061b5f0a683257547859124432419c1245",
+        "20122ebc88307a308e2fd5b32eb4fe962fcc7122af5943baad27ffbeff48d33576ac",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac00fe326b8313c91f07ebba4ba5f87b05863ccbade9dec288a04756f7e88e84642831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff"
+       ]
+      },
+      {
+       "txid": "c0c47a6711da84e1f9705526f839926847ca669c2b318201b298f5e888e38fad",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120e412891be2ee4d4ed6c4cea50063c2634a1d72276bcbf4a30a426d56976e0d0f"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a sole participant names its own claim (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "eae80a14ad865a36ba11bb1f55a2a1946d5d5c2dddd0934c0686ad27d0996066"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "122ebc88307a308e2fd5b32eb4fe962fcc7122af5943baad27ffbeff48d33576",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "35912ca7ab8fe4e0fafa844398ac9d680cd8bda0d798bb5b620061034783fbff",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "51202a7c149114853192eed8953d76c4533af9c0729bdce9bc0026031bb9ca0f9f85"
+     ]
+    },
+    {
+     "txid": "eae80a14ad865a36ba11bb1f55a2a1946d5d5c2dddd0934c0686ad27d0996066",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "35912ca7ab8fe4e0fafa844398ac9d680cd8bda0d798bb5b620061034783fbff",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "9223ca131cd10e78780165f5dbfcd321313dff09682566c16146e37b001cbfea9f3b6a51e8cccb2cb4bfd107f838bf061b5f0a683257547859124432419c1245",
+        "20122ebc88307a308e2fd5b32eb4fe962fcc7122af5943baad27ffbeff48d33576ac",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac00fe326b8313c91f07ebba4ba5f87b05863ccbade9dec288a04756f7e88e84642831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff"
+       ]
+      },
+      {
+       "txid": "c0c47a6711da84e1f9705526f839926847ca669c2b318201b298f5e888e38fad",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120e412891be2ee4d4ed6c4cea50063c2634a1d72276bcbf4a30a426d56976e0d0f"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "another names the sole participant's claim (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "eae80a14ad865a36ba11bb1f55a2a1946d5d5c2dddd0934c0686ad27d0996066"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "35912ca7ab8fe4e0fafa844398ac9d680cd8bda0d798bb5b620061034783fbff",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "51202a7c149114853192eed8953d76c4533af9c0729bdce9bc0026031bb9ca0f9f85"
+     ]
+    },
+    {
+     "txid": "eae80a14ad865a36ba11bb1f55a2a1946d5d5c2dddd0934c0686ad27d0996066",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "35912ca7ab8fe4e0fafa844398ac9d680cd8bda0d798bb5b620061034783fbff",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "9223ca131cd10e78780165f5dbfcd321313dff09682566c16146e37b001cbfea9f3b6a51e8cccb2cb4bfd107f838bf061b5f0a683257547859124432419c1245",
+        "20122ebc88307a308e2fd5b32eb4fe962fcc7122af5943baad27ffbeff48d33576ac",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac00fe326b8313c91f07ebba4ba5f87b05863ccbade9dec288a04756f7e88e84642831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff"
+       ]
+      },
+      {
+       "txid": "c0c47a6711da84e1f9705526f839926847ca669c2b318201b298f5e888e38fad",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120e412891be2ee4d4ed6c4cea50063c2634a1d72276bcbf4a30a426d56976e0d0f"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "another names the sole participant's claim (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "eae80a14ad865a36ba11bb1f55a2a1946d5d5c2dddd0934c0686ad27d0996066"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "35912ca7ab8fe4e0fafa844398ac9d680cd8bda0d798bb5b620061034783fbff",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "51202a7c149114853192eed8953d76c4533af9c0729bdce9bc0026031bb9ca0f9f85"
+     ]
+    },
+    {
+     "txid": "eae80a14ad865a36ba11bb1f55a2a1946d5d5c2dddd0934c0686ad27d0996066",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "35912ca7ab8fe4e0fafa844398ac9d680cd8bda0d798bb5b620061034783fbff",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "9223ca131cd10e78780165f5dbfcd321313dff09682566c16146e37b001cbfea9f3b6a51e8cccb2cb4bfd107f838bf061b5f0a683257547859124432419c1245",
+        "20122ebc88307a308e2fd5b32eb4fe962fcc7122af5943baad27ffbeff48d33576ac",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac00fe326b8313c91f07ebba4ba5f87b05863ccbade9dec288a04756f7e88e84642831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff"
+       ]
+      },
+      {
+       "txid": "c0c47a6711da84e1f9705526f839926847ca669c2b318201b298f5e888e38fad",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120e412891be2ee4d4ed6c4cea50063c2634a1d72276bcbf4a30a426d56976e0d0f"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a round-2 claim: its winner names it (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "5d4e4b6992d31697ad02bd4c3ac6430037a019badf8c25ec0efe0b108ebec6a3"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "own-claim",
+   "yield_height": 120,
+   "arm_round": 2,
+   "yielder": {
+    "xonly": "da0b61b8b1239b811c1e87f7a0719ff36c29a3baa8b6e575ae5e1eefbc72cb94",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "f0f484c911691551fd571d412bedae0439e97847da8d9c886eb80f8799ed5d38",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 144,
+       "witness": [
+        "09776c9e198e49b6ff8dbd717fdc31987a2cf2a4396bd1ec5393d1f6a7a840636d2d10051121beca07523856e3dc77620c4b8bf5d0e385f01faabe7c5118a2e8",
+        "",
+        "cde75feee8128d61276c3b63509139d1e24e2e38ee74650986b35589845adbed9058ad837801c57f802973a1aa5f8171ab5f64d95f1615ccc8e3b0009ae8d8bb",
+        "029000b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a2",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff7f1b370b0b221208d8fdacfb928f8b4fc0c6fd822e573b4100f8f420e54f898a"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120854c9bb063e2227d1b2db6e82d677238b6cffe1e69ec854a113381538ca58638"
+     ]
+    },
+    {
+     "txid": "5d4e4b6992d31697ad02bd4c3ac6430037a019badf8c25ec0efe0b108ebec6a3",
+     "height": 110,
+     "inputs": [
+      {
+       "txid": "f0f484c911691551fd571d412bedae0439e97847da8d9c886eb80f8799ed5d38",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "0bc9fcb1a1268e934b1bd690322eaf871b299a8e3736ea1a39f1037084d9e4cb6d95866eb323dd6c7b3b4de28b19d949313e03af0f76a41a773dead6e9b15e2f",
+        "d8dfb4d846d2062f85f7c07d9e6c1e9cd115f16cc4ea69187cad651b94ba7b9e0648c5f7b7fb9622043b67a72fb7d939b5c133d7f1444ebcd2afb59af905caece9685f",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "5c58f3bfba7e1ab802bbd3b5e534e3b885425d",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141b1df6cfd33477bacbbd75d6cd342308050c21b38882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9148cd1f5c26535049749889bcb5fa7c8ee29f02cd98882760111a26976014ca1697c7560946c936c936c9376028000a2630280009468760140a26301409468760120a263012094687660a2636094687658a2635894687654a263549468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520b16536e7223e41e8d999e6e2b8c61f96107ffbb3c4cd0db062e19504fb4785f8ac67765287637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765387637520da0b61b8b1239b811c1e87f7a0719ff36c29a3baa8b6e575ae5e1eefbc72cb94ac67750068686868",
+        "c050929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0acf67bed47df96c044b5f7ced4eac920ccdf0ed535aef850a31607d25efd2a7056876f178657f43a028ba27369f003e1cd940ff22926cf16031004d512183176acd4bf58d95ca88d6f2c64abd26bca560fe6eea4362b8b8f0fb1d86a98f79b4ba9014b67441a40ea66f0761890fc85c73c9ed958c1a57f78f03738c868f24014d8345784910fe8d9336e02529607b1660ac94fff51d7da68b3640a5f866bc345"
+       ]
+      },
+      {
+       "txid": "963d0bfcf2278a8332ffb558769faacce6ceec8924891010002eaa2a5a33217b",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120906d2b2575e5c82b99fff481cd52088e463889022686f3a6d3408e09954b1a58"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a round-2 claim: its winner names it (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "5d4e4b6992d31697ad02bd4c3ac6430037a019badf8c25ec0efe0b108ebec6a3"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 2,
+   "yielder": {
+    "xonly": "da0b61b8b1239b811c1e87f7a0719ff36c29a3baa8b6e575ae5e1eefbc72cb94",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "f0f484c911691551fd571d412bedae0439e97847da8d9c886eb80f8799ed5d38",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 144,
+       "witness": [
+        "09776c9e198e49b6ff8dbd717fdc31987a2cf2a4396bd1ec5393d1f6a7a840636d2d10051121beca07523856e3dc77620c4b8bf5d0e385f01faabe7c5118a2e8",
+        "",
+        "cde75feee8128d61276c3b63509139d1e24e2e38ee74650986b35589845adbed9058ad837801c57f802973a1aa5f8171ab5f64d95f1615ccc8e3b0009ae8d8bb",
+        "029000b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a2",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff7f1b370b0b221208d8fdacfb928f8b4fc0c6fd822e573b4100f8f420e54f898a"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120854c9bb063e2227d1b2db6e82d677238b6cffe1e69ec854a113381538ca58638"
+     ]
+    },
+    {
+     "txid": "5d4e4b6992d31697ad02bd4c3ac6430037a019badf8c25ec0efe0b108ebec6a3",
+     "height": 110,
+     "inputs": [
+      {
+       "txid": "f0f484c911691551fd571d412bedae0439e97847da8d9c886eb80f8799ed5d38",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "0bc9fcb1a1268e934b1bd690322eaf871b299a8e3736ea1a39f1037084d9e4cb6d95866eb323dd6c7b3b4de28b19d949313e03af0f76a41a773dead6e9b15e2f",
+        "d8dfb4d846d2062f85f7c07d9e6c1e9cd115f16cc4ea69187cad651b94ba7b9e0648c5f7b7fb9622043b67a72fb7d939b5c133d7f1444ebcd2afb59af905caece9685f",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "5c58f3bfba7e1ab802bbd3b5e534e3b885425d",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141b1df6cfd33477bacbbd75d6cd342308050c21b38882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9148cd1f5c26535049749889bcb5fa7c8ee29f02cd98882760111a26976014ca1697c7560946c936c936c9376028000a2630280009468760140a26301409468760120a263012094687660a2636094687658a2635894687654a263549468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520b16536e7223e41e8d999e6e2b8c61f96107ffbb3c4cd0db062e19504fb4785f8ac67765287637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765387637520da0b61b8b1239b811c1e87f7a0719ff36c29a3baa8b6e575ae5e1eefbc72cb94ac67750068686868",
+        "c050929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0acf67bed47df96c044b5f7ced4eac920ccdf0ed535aef850a31607d25efd2a7056876f178657f43a028ba27369f003e1cd940ff22926cf16031004d512183176acd4bf58d95ca88d6f2c64abd26bca560fe6eea4362b8b8f0fb1d86a98f79b4ba9014b67441a40ea66f0761890fc85c73c9ed958c1a57f78f03738c868f24014d8345784910fe8d9336e02529607b1660ac94fff51d7da68b3640a5f866bc345"
+       ]
+      },
+      {
+       "txid": "963d0bfcf2278a8332ffb558769faacce6ceec8924891010002eaa2a5a33217b",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120906d2b2575e5c82b99fff481cd52088e463889022686f3a6d3408e09954b1a58"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a round-2 claim: a loser of round 2 (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "5d4e4b6992d31697ad02bd4c3ac6430037a019badf8c25ec0efe0b108ebec6a3"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 2,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "f0f484c911691551fd571d412bedae0439e97847da8d9c886eb80f8799ed5d38",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 144,
+       "witness": [
+        "09776c9e198e49b6ff8dbd717fdc31987a2cf2a4396bd1ec5393d1f6a7a840636d2d10051121beca07523856e3dc77620c4b8bf5d0e385f01faabe7c5118a2e8",
+        "",
+        "cde75feee8128d61276c3b63509139d1e24e2e38ee74650986b35589845adbed9058ad837801c57f802973a1aa5f8171ab5f64d95f1615ccc8e3b0009ae8d8bb",
+        "029000b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a2",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff7f1b370b0b221208d8fdacfb928f8b4fc0c6fd822e573b4100f8f420e54f898a"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120854c9bb063e2227d1b2db6e82d677238b6cffe1e69ec854a113381538ca58638"
+     ]
+    },
+    {
+     "txid": "5d4e4b6992d31697ad02bd4c3ac6430037a019badf8c25ec0efe0b108ebec6a3",
+     "height": 110,
+     "inputs": [
+      {
+       "txid": "f0f484c911691551fd571d412bedae0439e97847da8d9c886eb80f8799ed5d38",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "0bc9fcb1a1268e934b1bd690322eaf871b299a8e3736ea1a39f1037084d9e4cb6d95866eb323dd6c7b3b4de28b19d949313e03af0f76a41a773dead6e9b15e2f",
+        "d8dfb4d846d2062f85f7c07d9e6c1e9cd115f16cc4ea69187cad651b94ba7b9e0648c5f7b7fb9622043b67a72fb7d939b5c133d7f1444ebcd2afb59af905caece9685f",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "5c58f3bfba7e1ab802bbd3b5e534e3b885425d",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141b1df6cfd33477bacbbd75d6cd342308050c21b38882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9148cd1f5c26535049749889bcb5fa7c8ee29f02cd98882760111a26976014ca1697c7560946c936c936c9376028000a2630280009468760140a26301409468760120a263012094687660a2636094687658a2635894687654a263549468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520b16536e7223e41e8d999e6e2b8c61f96107ffbb3c4cd0db062e19504fb4785f8ac67765287637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765387637520da0b61b8b1239b811c1e87f7a0719ff36c29a3baa8b6e575ae5e1eefbc72cb94ac67750068686868",
+        "c050929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0acf67bed47df96c044b5f7ced4eac920ccdf0ed535aef850a31607d25efd2a7056876f178657f43a028ba27369f003e1cd940ff22926cf16031004d512183176acd4bf58d95ca88d6f2c64abd26bca560fe6eea4362b8b8f0fb1d86a98f79b4ba9014b67441a40ea66f0761890fc85c73c9ed958c1a57f78f03738c868f24014d8345784910fe8d9336e02529607b1660ac94fff51d7da68b3640a5f866bc345"
+       ]
+      },
+      {
+       "txid": "963d0bfcf2278a8332ffb558769faacce6ceec8924891010002eaa2a5a33217b",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120906d2b2575e5c82b99fff481cd52088e463889022686f3a6d3408e09954b1a58"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a round-2 claim: a loser of round 2 (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "5d4e4b6992d31697ad02bd4c3ac6430037a019badf8c25ec0efe0b108ebec6a3"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 2,
+   "yielder": {
+    "xonly": "be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "f0f484c911691551fd571d412bedae0439e97847da8d9c886eb80f8799ed5d38",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 144,
+       "witness": [
+        "09776c9e198e49b6ff8dbd717fdc31987a2cf2a4396bd1ec5393d1f6a7a840636d2d10051121beca07523856e3dc77620c4b8bf5d0e385f01faabe7c5118a2e8",
+        "",
+        "cde75feee8128d61276c3b63509139d1e24e2e38ee74650986b35589845adbed9058ad837801c57f802973a1aa5f8171ab5f64d95f1615ccc8e3b0009ae8d8bb",
+        "029000b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a2",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff7f1b370b0b221208d8fdacfb928f8b4fc0c6fd822e573b4100f8f420e54f898a"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120854c9bb063e2227d1b2db6e82d677238b6cffe1e69ec854a113381538ca58638"
+     ]
+    },
+    {
+     "txid": "5d4e4b6992d31697ad02bd4c3ac6430037a019badf8c25ec0efe0b108ebec6a3",
+     "height": 110,
+     "inputs": [
+      {
+       "txid": "f0f484c911691551fd571d412bedae0439e97847da8d9c886eb80f8799ed5d38",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "0bc9fcb1a1268e934b1bd690322eaf871b299a8e3736ea1a39f1037084d9e4cb6d95866eb323dd6c7b3b4de28b19d949313e03af0f76a41a773dead6e9b15e2f",
+        "d8dfb4d846d2062f85f7c07d9e6c1e9cd115f16cc4ea69187cad651b94ba7b9e0648c5f7b7fb9622043b67a72fb7d939b5c133d7f1444ebcd2afb59af905caece9685f",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "5c58f3bfba7e1ab802bbd3b5e534e3b885425d",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141b1df6cfd33477bacbbd75d6cd342308050c21b38882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9148cd1f5c26535049749889bcb5fa7c8ee29f02cd98882760111a26976014ca1697c7560946c936c936c9376028000a2630280009468760140a26301409468760120a263012094687660a2636094687658a2635894687654a263549468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520b16536e7223e41e8d999e6e2b8c61f96107ffbb3c4cd0db062e19504fb4785f8ac67765287637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765387637520da0b61b8b1239b811c1e87f7a0719ff36c29a3baa8b6e575ae5e1eefbc72cb94ac67750068686868",
+        "c050929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0acf67bed47df96c044b5f7ced4eac920ccdf0ed535aef850a31607d25efd2a7056876f178657f43a028ba27369f003e1cd940ff22926cf16031004d512183176acd4bf58d95ca88d6f2c64abd26bca560fe6eea4362b8b8f0fb1d86a98f79b4ba9014b67441a40ea66f0761890fc85c73c9ed958c1a57f78f03738c868f24014d8345784910fe8d9336e02529607b1660ac94fff51d7da68b3640a5f866bc345"
+       ]
+      },
+      {
+       "txid": "963d0bfcf2278a8332ffb558769faacce6ceec8924891010002eaa2a5a33217b",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120906d2b2575e5c82b99fff481cd52088e463889022686f3a6d3408e09954b1a58"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a claim of a round before the yielder's arm: the round is read first (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "earlier-round",
+   "yield_height": 120,
+   "arm_round": 2,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "a claim of a round before the yielder's arm: the round is read first (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "earlier-round",
+   "yield_height": 120,
+   "arm_round": 2,
+   "yielder": {
+    "xonly": "e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "1cd3fc3c045a8f07f5ce56f193443145096e8dc01379d1ddf516ae4707eefd1a",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "b216d65fad0ea77bf1184dc6388bfc6e0493cd188c78d22c7efa7f8e596ac569f669fcfdfc461fe3297656846fe84a0141a8847034ae8b2e57b3947040731dc9",
+        "8ccf2bc5442764680d53cd69b6b8d67fac9984167938a7ce8a6a55664c3899b83b842964d2efcee8b3f8588eb75ba7aa6db067cb",
+        "aa74e057f0f6302794357c948254224af3622afd7c059a48a04774f86a4e720487b22a6db32b60ca5971e7465e946e219c72125ea555",
+        "1d8b044e57fd7e43b6a326bc0a2a42d39e715f",
+        "76a9145d0fbdb45c9d1ade9bccb5349e7137ed673bbace8882760111a26976014ca1697c7560946b76a9141d87b8075825569b949058eee0aaffe9ef758a728882760111a26976014ca1697c7560946b76a9142d50aa7d3103855ff837d5d5f47775ec79299d948882760111a26976014ca1697c7560946c936c93760160a26301609468760130a26301309468760118a26301189468765ca2635c94687656a2635694687653a263539468760087637520469be882057f0d598cf64a759ec77a2d5cedf86439e9b74d6681979343f69bb5ac67765187637520be2012cc4a97dd42e1e185f8fec8144ea1993a80ad8ecfdd15a147265e300fd4ac67765287637520e9a5554348d078d7fa1a0081ce505c08b3b9300835bf7619662cfc98497d90d3ac677500686868",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a84fdb191167eb4194f89f3125fd8e3b7fcec6028ce98e2306cb54ad09f9a954e7de33eda84112f642acb28722042be5fe645a586aaae845e6191105b419e800351e41fa89e70f5879bc5911ed9c36f8f1abdf8729f8d40c3f7e6042c68ae68927d672fdb9f318520372e2af5dbe074a5cdb57cfadb427ea6ed9d00b6d338778"
+       ]
+      },
+      {
+       "txid": "deddc18b74d972fb777d2fb42eb251ff2fe3468637fc948406ac8dc2520afaac",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "the voters' recovery leaf pays a participant: no claim (confirmed-vault-v10)",
+   "ruleset": "confirmed-vault-v10",
+   "reasons": {
+    "lost_to": "bc0cf1d7b8c009fb6c3a75a549055b60fa96161a26b7614cffeb411892797b29"
+   },
+   "fold": "accept",
+   "verdict": "invalid",
+   "why": "not-a-claim",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "0202020202020202020202020202020202020202020202020202020202020202",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "bc0cf1d7b8c009fb6c3a75a549055b60fa96161a26b7614cffeb411892797b29",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 200,
+       "witness": [
+        "21d31c25d74c895aa9c680048c41c62c3f654073c7a799785f7cff28d4a52441bb628dbd80962473bd9c829581b2de1585542106d5c1fec4e807522c2ff40f21",
+        "",
+        "a8be08a0794dfae3a3a9f1a2abe9ffc0444c7b894ea274ea31f5fca5c57be58a522c66871990cafa67b85f6b3d16e69c6a5a07a3bdf16f38d5352ef2a53d1df6",
+        "029000b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a2",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff7f1b370b0b221208d8fdacfb928f8b4fc0c6fd822e573b4100f8f420e54f898a"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
+     ]
+    }
+   ],
+   "dispute": {
+    "reason": "non_conforming_update",
+    "last_valid_sequence": 10
+   },
+   "quorum_begins": [],
+   "participants": [],
+   "ledger": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "fork_enter_seq": 11,
+   "enters": []
+  },
+  {
+   "name": "the voters' recovery leaf pays a participant: no claim (yield-evidence-v9)",
+   "ruleset": "yield-evidence-v9",
+   "reasons": {
+    "lost_to": "bc0cf1d7b8c009fb6c3a75a549055b60fa96161a26b7614cffeb411892797b29"
+   },
+   "fold": "accept",
+   "verdict": "valid",
+   "why": "valid",
+   "yield_height": 120,
+   "arm_round": 1,
+   "yielder": {
+    "xonly": "0202020202020202020202020202020202020202020202020202020202020202",
+    "targets": [],
+    "pledges": []
+   },
+   "vaults": [
+    {
+     "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+     "vout": 0
+    }
+   ],
+   "txs": [
+    {
+     "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+     "height": 100,
+     "inputs": [
+      {
+       "txid": "efd783767597462852c4f4c47c5f4cab198f9085efcbcf6d19893cb4fba1f0e6",
+       "vout": 0,
+       "sequence": 4294967293,
+       "witness": [
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+       ]
+      }
+     ],
+     "outputs": [
+      "5120da98f3ac52ce664ae068710babaf337fcd06c17ee95cd6dda878fe137854a2ef"
+     ]
+    },
+    {
+     "txid": "bc0cf1d7b8c009fb6c3a75a549055b60fa96161a26b7614cffeb411892797b29",
+     "height": 105,
+     "inputs": [
+      {
+       "txid": "551d1b7e66e88ad240e0c0ff7a1edb22fab75ce119450faeb960b08605a0426d",
+       "vout": 0,
+       "sequence": 200,
+       "witness": [
+        "21d31c25d74c895aa9c680048c41c62c3f654073c7a799785f7cff28d4a52441bb628dbd80962473bd9c829581b2de1585542106d5c1fec4e807522c2ff40f21",
+        "",
+        "a8be08a0794dfae3a3a9f1a2abe9ffc0444c7b894ea274ea31f5fca5c57be58a522c66871990cafa67b85f6b3d16e69c6a5a07a3bdf16f38d5352ef2a53d1df6",
+        "029000b275200cb3272e5fd0469edfbb271075c1aa00562463ef0657d7fb935c6b40efbd30a7ac203f908acf99d905e45b6989501986e7684448a44047b51be3b5a0b77a48398117ba208185d2dae0607d111e1fd6d221e851603e732415f79f2557e3e4edc57e6cf88fba52a2",
+        "c150929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0831896f1b481f24c96b4080ca5cd88de70055c0d5740679dff3df269aee7efc4cf9d740d932ddbc63014e069c3956cf0ac155c8da39cee9db5fcb0dde84564ff7f1b370b0b221208d8fdacfb928f8b4fc0c6fd822e573b4100f8f420e54f898a"
+       ]
+      }
+     ],
+     "outputs": [
+      "512085baca3c5b68a9e4469ca5b1228f0798a1a3a83b384ec761a84208466a46a6ae"
      ]
     }
    ],
