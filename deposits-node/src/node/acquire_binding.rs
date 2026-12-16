@@ -482,31 +482,33 @@ fn qb_vault(op: &deposits_core::messages::LedgerOperation) -> Option<Vault> {
     }
 }
 
-/// What `u` stands on in `sorted` (by sequence, anyone's updates): its chain by hash links, then, where
-/// a link is missing, everything below. Another fork's `QuorumBegin` says nothing about the vault `u`
-/// is judged against.
-fn ancestry<'a>(
-    sorted: &[&'a deposits_core::SignedLedgerUpdate],
+/// What `u` stands on in `sorted` (by sequence, anyone's updates), newest first: its chain by hash
+/// links, then, from the first missing link, everything below. Another fork's `QuorumBegin` says
+/// nothing about the vault `u` is judged against.
+fn ancestry<'s, 'a>(
+    sorted: &'s [&'a deposits_core::SignedLedgerUpdate],
     u: &deposits_core::SignedLedgerUpdate,
-) -> Vec<&'a deposits_core::SignedLedgerUpdate> {
+) -> impl Iterator<Item = &'a deposits_core::SignedLedgerUpdate> + 's {
     let (mut seq, mut prev) = (u.sequence_number, u.previous_hash);
-    let mut chain = Vec::new();
-    while seq > 0 {
-        let from = sorted.partition_point(|p| p.sequence_number < seq - 1);
-        let parent = sorted[from..]
-            .iter()
-            .take_while(|p| p.sequence_number == seq - 1)
-            .find(|p| p.chain_hash() == prev);
-        let Some(p) = parent else {
-            let mut all = sorted[..sorted.partition_point(|p| p.sequence_number < seq)].to_vec();
-            all.extend(chain.into_iter().rev());
-            return all;
-        };
-        chain.push(*p);
-        (seq, prev) = (seq - 1, p.previous_hash);
-    }
-    chain.reverse();
-    chain
+    let mut unlinked: Option<usize> = None;
+    std::iter::from_fn(move || {
+        if unlinked.is_none() {
+            let below = sorted.partition_point(|p| p.sequence_number < seq);
+            let parent = sorted[..below]
+                .iter()
+                .rev()
+                .take_while(|p| p.sequence_number + 1 == seq)
+                .find(|p| p.chain_hash() == prev);
+            if let Some(p) = parent {
+                (seq, prev) = (p.sequence_number, p.previous_hash);
+                return Some(*p);
+            }
+            unlinked = Some(below);
+        }
+        let left = unlinked.as_mut()?;
+        *left = left.checked_sub(1)?;
+        Some(sorted[*left])
+    })
 }
 
 /// Every `DisputeAcquire` among the newest `tail` updates of `history` (any order), each
@@ -534,14 +536,12 @@ pub(crate) fn acquires_in(
         let Some((claim_txid, new_custodian)) = acquire_of(u) else {
             continue;
         };
-        let own = mixed.then(|| ancestry(&sorted, u));
-        let before: &[&deposits_core::SignedLedgerUpdate] = match &own {
-            Some(a) => a,
-            None => &sorted[..i],
+        let before: Box<dyn Iterator<Item = &deposits_core::SignedLedgerUpdate>> = if mixed {
+            Box::new(ancestry(&sorted, u))
+        } else {
+            Box::new(sorted[..i].iter().rev().copied())
         };
         let vault = before
-            .iter()
-            .rev()
             .filter(|q| q.operator_id != u.operator_id && op_is(&q.message, QUORUM_BEGIN))
             .find_map(|q| qb_vault(&LedgerOperation::tlv_decode(&q.message).ok()?))
             .or_else(|| fallback.clone());
@@ -749,8 +749,8 @@ pub(crate) fn unbound_acquires(
         .into_iter()
         .zip(refs)
         .filter(|(u, a)| {
-            let judged =
-                a.min_round > 0 || deposits_core::types::ruleset_acquire_on_confirm(&ruleset_below(&sorted, u));
+            let judged = a.min_round > 0
+                || deposits_core::types::ruleset_acquire_on_confirm(&ruleset_below(&sorted, u));
             let held = trusted.contains(&u.chain_hash()) && undecided(a);
             judged && !binds_on(a) && !held
         })
@@ -806,8 +806,6 @@ fn ruleset_below(
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
     ancestry(sorted, u)
-        .into_iter()
-        .rev()
         .find_map(|u| match LedgerOperation::tlv_decode(&u.message).ok()? {
             LedgerOperation::LedgerOpen {
                 protocol_version, ..
