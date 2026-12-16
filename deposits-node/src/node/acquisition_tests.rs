@@ -109,7 +109,7 @@ pub(super) fn begin(
     }
 }
 
-fn kp(seed: u8) -> Keypair {
+pub(crate) fn kp(seed: u8) -> Keypair {
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     Keypair::from_secret_key(
         &Secp256k1::new(),
@@ -118,7 +118,7 @@ fn kp(seed: u8) -> Keypair {
 }
 
 /// A chain of `by`'s with a funded vault of `members`, until `expiry`.
-pub(super) fn with_vault(
+pub(crate) fn with_vault(
     net: &TestNet,
     by: &Keypair,
     name: &str,
@@ -262,20 +262,22 @@ impl World {
                 fee_change_limit_bps: None,
                 commitment: None,
             },
-            30,
+            300,
             &signers,
         );
+        let paid = net.chain.fund_at(40, offered().script_pubkey(), OFFERED);
         c.push(
             &op,
             LedgerOperation::OnchainCredit {
-                txid: [9; 32],
+                txid: paid.txid.to_byte_array(),
                 vout: 0,
                 deposit_id,
                 amount: owed,
                 funding_address: "bcrt1qfund".into(),
                 commitment: None,
             },
-            31,
+            // well after block 40, where `offer_proof`'s payments confirm
+            301,
             &signers,
         );
         let lvs = c.updates.len() as u64 - 1;
@@ -1467,6 +1469,18 @@ async fn the_coin_that_pays_is_not_pledged() {
     assert!(w.w.node.pledge_exclusion(&other).taken.contains(&coin));
 }
 
+/// The address `offer_proof`'s offer names, and the sats paid to it.
+fn offered() -> bitcoin::Address {
+    let key = kp(97).x_only_public_key().0;
+    bitcoin::Address::p2tr(
+        &bitcoin::secp256k1::Secp256k1::new(),
+        key,
+        None,
+        bitcoin::Network::Regtest,
+    )
+}
+const OFFERED: u64 = 2_000_000;
+
 /// A cosigned offer of `cosigner`'s for a deposit on `c` paid by (`txid`, 0) in block 40, and the
 /// update at `proof_sequence` that should have followed its credit.
 fn offer_proof(
@@ -1485,7 +1499,7 @@ fn offer_proof(
         &[3; 32],
         &deposit_id,
         &accused.public_key(),
-        "bcrt1qfund",
+        &offered().to_string(),
         600,
         &[0xdd; 32],
     );
@@ -1501,7 +1515,7 @@ fn offer_proof(
             offer_id: hex::encode([3; 32]),
             deposit_id: hex::encode(deposit_id),
             descriptor,
-            funding_address: "bcrt1qfund".into(),
+            funding_address: offered().to_string(),
             accused_operator_pubkey: accused.public_key().to_string(),
             deadline_block: 600,
             cosigner_pubkey: cosigner.public_key().to_string(),
@@ -1509,7 +1523,7 @@ fn offer_proof(
             cosign_signature: hex::encode(sig.serialize()),
             txid: hex::encode(txid),
             vout: 0,
-            amount_sats: 2_000_000,
+            amount_sats: OFFERED,
             confirmed_at_block_hash: super::test_net::FakeChain::hash_at(40),
             required_confirmations: 6,
             proof_sequence,
@@ -1545,8 +1559,19 @@ fn trim(t: &TestNode, key: &str, seq: u64) {
 /// custodian. One that never was is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credit_older_than_memory_is_still_a_credit() {
-    for (paid, expect) in [([9u8; 32], 0), ([8; 32], 1)] {
+    for expect in [0, 1] {
         let w = World::new(3, 2_000_000_000, 49_000_000).await;
+        let credited = w.chain.ops().into_iter().find_map(|o| match o {
+            LedgerOperation::OnchainCredit { txid, .. } => Some(txid),
+            _ => None,
+        });
+        let paid = match expect {
+            0 => credited.unwrap(),
+            _ => {
+                let more = w.net.chain.fund_at(40, offered().script_pubkey(), OFFERED);
+                more.txid.to_byte_array()
+            }
+        };
         let enter = w
             .chain
             .ops()
@@ -1560,8 +1585,8 @@ async fn a_credit_older_than_memory_is_still_a_credit() {
             embedding: None,
             causal_chain: vec![],
         };
-        let acquire = w.chain.updates.len() as u64 - 1;
-        spread(m, &cast(proof(&w.chain, acquire - 1)), 1).await;
+        // the deposed operator's last update: what it signed without the credit
+        spread(m, &cast(proof(&w.chain, enter - 1)), 1).await;
         trim(&w.w, &w.id, enter);
         let claim = w.net.chain.get_tx(&w.claim.txid).unwrap().unwrap();
         let lottery = claim.input[0].previous_output.txid;

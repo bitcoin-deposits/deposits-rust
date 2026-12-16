@@ -1601,19 +1601,25 @@ impl Node {
                         ..
                     } = &p.evidence
                     {
-                        let wallet = &self.wallet;
-                        let oracle = |b: &[u8; 32]| wallet.confirms_block(b);
                         let verdict = if p.ledger_id != ledger_id_hex {
                             Err("names another ledger".to_string())
                         } else {
                             deposits_core::fraud::verify_uncredited_onchain(
                                 &p,
                                 &operator_history,
-                                &oracle,
+                                &*self.wallet,
                             )
                         };
                         match verdict {
-                            Ok(()) => {
+                            // We entered on it: armed without its record, the payment would not
+                            // be owed at confiscation. The next pass arms.
+                            Err(e) if deposits_core::fraud::is_no_verdict(&e) => {
+                                return Err(Error::Protocol(format!(
+                                    "not arming {} yet: our offer proof: {e}",
+                                    &ledger_id_hex[..16]
+                                )));
+                            }
+                            Ok(_) => {
                                 seen.push((txid.clone(), *vout));
                                 if let Ok(j) = serde_json::to_vec(&p) {
                                     proofs.push(j);
@@ -3019,6 +3025,48 @@ impl Node {
         Ok(true)
     }
 
+    /// Why the migration a source's `QuorumBegin` records never reached this ledger's vault: the
+    /// confiscation did not sweep its output, and our chain has no such output confirmed.
+    fn migration_unpaid(
+        &self,
+        qb: &deposits_core::SignedLedgerUpdate,
+        conf: &bitcoin::Transaction,
+    ) -> Option<String> {
+        use bitcoin::hashes::Hash;
+        let Ok(LedgerOperation::QuorumBegin {
+            new_outpoint_txid,
+            migration_vout: Some(vout),
+            migration_manifest,
+            ..
+        }) = LedgerOperation::tlv_decode(&qb.message)
+        else {
+            return None; // it migrated nothing: the credit only resolves the accept
+        };
+        let out = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array(new_outpoint_txid), vout);
+        if conf.input.iter().any(|i| i.previous_output == out) {
+            return None;
+        }
+        let sats = migration_manifest
+            .iter()
+            .fold(0u64, |a, m| a.saturating_add(m.amount))
+            / 1000;
+        match (
+            self.wallet.tx_block_height(out.txid),
+            self.wallet.get_transaction(out.txid),
+        ) {
+            (Ok(Some(_)), Ok(Some(tx)))
+                if tx
+                    .output
+                    .get(vout as usize)
+                    .is_some_and(|o| o.value.to_sat() >= sats) =>
+            {
+                None
+            }
+            (Err(e), _) | (_, Err(e)) => Some(format!("{out} not read: {e}")),
+            _ => Some(format!("{out} is not confirmed")),
+        }
+    }
+
     /// DEP-06 §Residue, as the new operator after `DisputeAcquire` on `fork_key`: credit every
     /// owed entry the confiscation `conf_txid` did not pay. A migration dangling at the acquire:
     /// one `MigrationCredit` carrying the confiscation (the fold credits only its unpaid entries,
@@ -3072,7 +3120,9 @@ impl Node {
                         Ok(LedgerOperation::QuorumBegin { consumed_notice: Some(c), .. }) if c == id)
                 })
             });
-            if let (Some(nu), Some(qu)) = (nu, qu) {
+            if let Some(why) = qu.and_then(|q| self.migration_unpaid(q, &conf)) {
+                tracing::error!("residue of {}: migration not credited: {why}", &ledger_id[..8]);
+            } else if let (Some(nu), Some(qu)) = (nu, qu) {
                 ops.push(LedgerOperation::MigrationCredit {
                     source_notice_update: nu.tlv_encode(),
                     source_qb_update: qu.tlv_encode(),
@@ -3113,7 +3163,6 @@ impl Node {
                 descriptor,
                 txid,
                 vout,
-                amount_sats,
                 funding_address,
                 ..
             } = &proof.evidence
@@ -3126,12 +3175,41 @@ impl Node {
             let (Ok(t), Ok(d)) = (<[u8; 32]>::try_from(t), <[u8; 16]>::try_from(d)) else {
                 continue;
             };
-            if proof.ledger_id != ledger_id || credited.contains(&(t, *vout)) {
+            let answered = |(c, v): &([u8; 32], u32)| {
+                deposits_core::fraud::credits_txid(c, &t) && v == vout
+            };
+            if proof.ledger_id != ledger_id || credited.iter().any(answered) {
                 continue;
             }
+            // A record is only a member's claim: we owe what our chain says was paid. Asked again
+            // while the chain does not answer, since what we leave uncredited convicts us.
+            let mut tries = 0;
+            let verdict = loop {
+                match deposits_core::fraud::verify_uncredited_onchain(
+                    &proof,
+                    &history,
+                    &*self.wallet,
+                ) {
+                    Err(e) if deposits_core::fraud::is_no_verdict(&e) && tries < 10 => {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                    v => break v,
+                }
+            };
+            let sats = match verdict {
+                Ok(sats) => sats,
+                Err(why) => {
+                    tracing::error!(
+                        "residue of {}: payment {txid}:{vout} not credited: {why}",
+                        &ledger_id[..8]
+                    );
+                    continue;
+                }
+            };
             let e = deposits_core::messages::ManifestEntry {
                 deposit_id: d,
-                amount: amount_sats * 1000,
+                amount: sats.saturating_mul(1000),
                 fees: Default::default(),
                 descriptor: descriptor.clone(),
             };
@@ -3179,6 +3257,10 @@ impl Node {
             let hash = self.wallet.get_block_hash().unwrap_or([0u8; 32]);
             let appended = {
                 let mut fork = fork_arc.write().unwrap();
+                // DEP-02 §Balance Commitments: a credit that declares none is non-conforming, and
+                // this append does not fill them.
+                let (height, hash) = fork.signing_header(height, hash);
+                let op = fork.state.fill_balance_commitments_at(op, height);
                 match fork.append_operation_with_block(op, height, hash) {
                     Ok(_) => {
                         if let Some(update) = fork.history.last_mut() {
@@ -3592,8 +3674,6 @@ impl Node {
         else {
             return Vec::new();
         };
-        let wallet = &self.wallet;
-        let oracle = |b: &[u8; 32]| wallet.confirms_block(b);
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut seen: Vec<(String, u32)> = Vec::new();
         for e in events.iter() {
@@ -3606,7 +3686,9 @@ impl Node {
             if b.proof.ledger_id != ledger_id || seen.contains(&(txid.clone(), *vout)) {
                 continue;
             }
-            if deposits_core::fraud::verify_uncredited_onchain(&b.proof, history, &oracle).is_ok() {
+            if deposits_core::fraud::verify_uncredited_onchain(&b.proof, history, &*self.wallet)
+                .is_ok()
+            {
                 seen.push((txid.clone(), *vout));
                 if let Ok(j) = serde_json::to_vec(&b.proof) {
                     out.push(j);

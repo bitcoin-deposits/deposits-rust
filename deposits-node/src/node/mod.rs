@@ -489,6 +489,8 @@ pub struct Node {
     /// of transfer_lock/transfer_complete which consume one-time nonces).
     processed_requests: Mutex<std::collections::HashSet<String>>,
     processed_requests_prev: Mutex<std::collections::HashSet<String>>,
+    /// Requests acted on by the operator's authority; loaded from disk at the first one.
+    taken_requests: Mutex<Option<request_auth::TakenRequests>>,
 
     /// Event IDs of requests sent by THIS daemon process.
     /// Used to filter out our own requests (Nostr broadcasts to all subscribers).
@@ -792,6 +794,8 @@ pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
 #[cfg(test)]
+mod offer_evidence_tests;
+#[cfg(test)]
 mod verified_inbound_tests;
 #[cfg(test)]
 mod wallet_verify_tests;
@@ -817,6 +821,7 @@ pub mod operations;
 pub mod parked_proofs;
 pub mod rearm;
 pub mod replacement_collateral;
+pub(crate) mod request_auth;
 pub mod request_handlers;
 pub mod rung_recovery;
 pub mod rung_signatures;

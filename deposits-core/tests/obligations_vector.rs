@@ -15,6 +15,8 @@ use deposits_core::types::{
 use deposits_core::{TlvDecode, TlvEncode};
 use std::collections::HashMap;
 
+mod common;
+
 fn at(h: u32) -> ApplyCtx {
     ApplyCtx {
         height: h,
@@ -167,6 +169,7 @@ fn unhonoured_obligation_matches_cl() {
     let mut kv: HashMap<String, String> = HashMap::new();
     let mut history: Vec<SignedLedgerUpdate> = Vec::new();
     let mut n = 0;
+    let mut output = None;
     let mut hashes: HashMap<(String, String), String> = HashMap::new();
     let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
     for line in include_str!("vectors/unhonoured_obligation.txt").lines() {
@@ -189,13 +192,14 @@ fn unhonoured_obligation_matches_cl() {
         let conf = || -> bitcoin::Transaction {
             bitcoin::consensus::deserialize(&hex::decode(&kv["confiscation"]).unwrap()).unwrap()
         };
-        let oracle = |h: &[SignedLedgerUpdate], b: &[u8; 32]| {
-            h.iter()
-                .find(|u| &u.block_hash == b)
-                .map(|u| u.block_height)
-        };
+        let blocks = history
+            .iter()
+            .map(|u| (u.block_hash, u.block_height))
+            .collect();
+        let chain = common::Chain(&blocks, output.clone());
         match w[0] {
             "update" => history.push(dec(w[1])),
+            "output" => output = Some(common::Output::parse(&w)),
             "payment" => {
                 kv.insert("payment".into(), line[8..].to_string());
             }
@@ -208,8 +212,7 @@ fn unhonoured_obligation_matches_cl() {
                     .filter(|u| u.sequence_number <= 5)
                     .cloned()
                     .collect();
-                let o = |b: &[u8; 32]| oracle(&history, b);
-                let v = verify_uncredited_onchain(&p, &pre, &o);
+                let v = verify_uncredited_onchain(&p, &pre, &chain);
                 assert_eq!(v.is_ok(), w[3] == "1", "offer {}: {v:?}", w[1]);
                 n += 1;
             }
@@ -300,8 +303,7 @@ fn unhonoured_obligation_matches_cl() {
                     w[1]
                 );
                 assert!(!proof.requires_embedding());
-                let o = |b: &[u8; 32]| oracle(&history, b);
-                let v = verify_unhonoured_obligation(&proof, &history, &o);
+                let v = verify_unhonoured_obligation(&proof, &history, &chain);
                 assert_eq!(v.is_ok(), w[4] == "1", "{} verdict at {seq}: {v:?}", w[1]);
                 hashes.insert((w[1].to_string(), w[2].to_string()), w[6].to_string());
                 n += 1;
