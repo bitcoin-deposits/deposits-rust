@@ -2,15 +2,15 @@
 //!
 //! The protocol-layer dispatch settles the chain facts (the spent ledger is
 //! known, the spend's block is in our chain); this module does the rest from
-//! the spent ledger's own history: rebuild the reserves tapscript tree from its
-//! `LedgerOpen` operator and the `QuorumBegin` at the governing sequence, find
+//! the spent ledger's own history: rebuild the reserves tapscript tree from the
+//! operator in force there and the `QuorumBegin` at the governing sequence, find
 //! the witness on the vault input, and verify the Schnorr signatures over the
 //! BIP-341 script-path sighash. Mirrors cl-deposits'
 //! `verify-unauthorized-vault-spend`.
 
 use bitcoin::consensus::deserialize;
 use bitcoin::hashes::Hash;
-use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1, XOnlyPublicKey};
+use bitcoin::secp256k1::{schnorr::Signature, Message, PublicKey, Secp256k1, XOnlyPublicKey};
 use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bitcoin::taproot::{LeafVersion, TapLeafHash};
 use bitcoin::{Amount, Network, ScriptBuf, Transaction, TxOut};
@@ -19,6 +19,7 @@ use deposits_protocol::messages::LedgerOperation;
 use deposits_protocol::tlv::TlvDecode;
 use deposits_protocol::types::SignedLedgerUpdate;
 
+use crate::custody::Custody;
 use crate::ruleset;
 use crate::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
 
@@ -79,17 +80,32 @@ pub fn authorised_spend_txids(history: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
     out
 }
 
-/// The `LedgerOpen` operator of a ledger's history (sequence 0).
-fn ledger_operator(updates: &[SignedLedgerUpdate]) -> Option<bitcoin::secp256k1::PublicKey> {
-    updates.iter().find_map(|u| {
-        if u.sequence_number != 0 {
-            return None;
-        }
-        match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::LedgerOpen { .. }) => Some(u.operator_id),
-            _ => None,
-        }
-    })
+/// The operator whose key the vault of the `QuorumBegin` at `seq` holds: the custodian in force
+/// when that quorum began (DEP-06 §Phase 4 "The acquirer's rotation"), so the one `LedgerOpen`
+/// names until custody has changed hands. `None` without the `LedgerOpen`.
+fn vault_operator(
+    custody: &Custody,
+    updates: &[SignedLedgerUpdate],
+    seq: u64,
+) -> Option<PublicKey> {
+    let opened = |u: &SignedLedgerUpdate| {
+        u.sequence_number == 0
+            && matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::LedgerOpen { .. })
+            )
+    };
+    updates
+        .iter()
+        .any(opened)
+        .then(|| custody.operator_before(seq))
+}
+
+/// Whether `u` can be the spent ledger's `QuorumBegin` at `seq`. Once custody has changed hands a
+/// list of everyone's updates can hold two at one sequence (the deposed operator signed on past the
+/// fork point), and only the ledger's own created the vault.
+fn governs(custody: &Custody, u: &SignedLedgerUpdate, seq: u64) -> bool {
+    u.sequence_number == seq && (!custody.changed() || custody.on_chain(u))
 }
 
 /// DEP-06 §Spend challenge: the update among `updates` that answers an anchored spend `txid` of
@@ -266,10 +282,12 @@ fn governing_reserves(
     ),
     String,
 > {
-    let operator = ledger_operator(history).ok_or("no LedgerOpen on the spent ledger")?;
+    const NO_OPEN: &str = "no LedgerOpen on the spent ledger";
+    let custody = Custody::of(history).ok_or(NO_OPEN)?;
+    let operator = vault_operator(&custody, history, seq).ok_or(NO_OPEN)?;
     let qb = history
         .iter()
-        .filter(|u| u.sequence_number == seq)
+        .filter(|u| governs(&custody, u, seq))
         .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(op @ LedgerOperation::QuorumBegin { .. }) => Some(op),
             _ => None,
@@ -382,16 +400,16 @@ pub fn tier_signers_at(
     if prevouts.len() != tx.input.len() {
         return Err("prevouts do not match the inputs".into());
     }
-    // Reserves from the LedgerOpen operator and the governing QuorumBegin.
+    // Reserves from the operator in force at the governing QuorumBegin, and that QuorumBegin.
     let mut ordered: Vec<&SignedLedgerUpdate> = spent_history.iter().collect();
     ordered.sort_by_key(|u| u.sequence_number);
-    let mut operator = None;
+    let custody = Custody::of(spent_history).ok_or("no such QuorumBegin on the spent ledger")?;
+    let operator = vault_operator(&custody, spent_history, governing_quorumbegin_seq);
     let mut qb = None;
     for u in ordered {
         match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::LedgerOpen { operator_id, .. }) => operator = Some(operator_id),
             Ok(op @ LedgerOperation::QuorumBegin { .. })
-                if u.sequence_number == governing_quorumbegin_seq =>
+                if governs(&custody, u, governing_quorumbegin_seq) =>
             {
                 qb = Some(op)
             }
