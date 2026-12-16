@@ -1342,35 +1342,66 @@ pub fn first_arm_height(updates: &[SignedLedgerUpdate]) -> Option<u32> {
         .min()
 }
 
-/// For the CLI: the armer set from relay events (base64 TLV updates).
-pub fn cli_armer_set<'a>(
-    electrum_url: &str,
-    events: impl IntoIterator<Item = &'a nostr_sdk::Event>,
-) -> Result<ArmerSet, String> {
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-    let updates: Vec<SignedLedgerUpdate> = events
-        .into_iter()
-        .filter_map(|e| BASE64.decode(&e.content).ok())
-        .filter_map(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
-        .collect();
-    eligible_armers(
-        &*crate::chain_backend::from_env(electrum_url),
-        &updates,
-        None,
-    )
+/// What the CLI's recovery commands read of a ledger.
+pub struct CliDispute {
+    /// Everyone's updates; once the ledger has changed hands only its chain and the dispute's.
+    pub updates: Vec<SignedLedgerUpdate>,
+    /// Once the ledger has changed hands, the custodian the dispute is of and the `QuorumBegin` its
+    /// vault was created by (`None` before its first). Without a custody change the commands read
+    /// both as they always have.
+    pub custodian: Option<(PublicKey, Option<LedgerOperation>)>,
 }
 
-/// DEP-06 lottery recovery voters from raw relay events (the CLI's view).
-pub fn cli_recovery_voters<'a>(
+/// For the CLI: the current dispute of a ledger from its updates, or with `spend`, a confiscation,
+/// the one that confiscation ended (its operator may have lost the ledger long since). As
+/// `Node::fetch_settled_updates` reads a ledger.
+pub fn cli_dispute(
+    chain: &dyn ChainBackend,
+    updates: Vec<SignedLedgerUpdate>,
+    spend: Option<&bitcoin::Transaction>,
+) -> CliDispute {
+    let tx = |t: &Txid| {
+        let tx = chain.get_tx(t).ok().flatten()?;
+        Some((tx, matches!(chain.get_tx_block_height(t), Ok(Some(_)))))
+    };
+    let updates = deposits_core::custody::settled(&updates, |a| {
+        super::acquire_binding::acquired(tx, &updates, a)
+    })
+    .into_owned();
+    let updates = match spend {
+        Some(s) => super::confiscation_rebuild::before_custody_left(&updates, s).into_owned(),
+        None => updates,
+    };
+    let Some(custody) = Custody::of(&updates).filter(Custody::changed) else {
+        return CliDispute {
+            updates,
+            custodian: None,
+        };
+    };
+    let updates = deposits_core::rotation_order::dispute_scope(&updates);
+    let seq = custody.fork_point(&updates).unwrap_or(u64::MAX);
+    let governing = custody
+        .quorum_begin_at(&updates, seq)
+        .and_then(|u| LedgerOperation::tlv_decode(&u.message).ok());
+    CliDispute {
+        custodian: Some((custody.operator(), governing)),
+        updates,
+    }
+}
+
+/// [`cli_dispute`] from relay events (base64 TLV updates).
+pub fn cli_dispute_events<'a>(
+    electrum_url: &str,
     events: impl IntoIterator<Item = &'a nostr_sdk::Event>,
-) -> Option<(Vec<bitcoin::secp256k1::XOnlyPublicKey>, usize)> {
+    spend: Option<&bitcoin::Transaction>,
+) -> CliDispute {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
     let updates: Vec<SignedLedgerUpdate> = events
         .into_iter()
         .filter_map(|e| BASE64.decode(&e.content).ok())
         .filter_map(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
         .collect();
-    deposits_core::rotation_order::lottery_recovery_voters(&updates)
+    cli_dispute(&*crate::chain_backend::from_env(electrum_url), updates, spend)
 }
 
 /// For the CLI, from decoded updates.

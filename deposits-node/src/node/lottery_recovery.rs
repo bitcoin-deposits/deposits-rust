@@ -172,17 +172,13 @@ pub(crate) const LOTTERY_OP_TYPES: [u8; 9] = [1, 12, 43, 45, 54, 55, 56, 57, 106
 
 /// Whether some disputant's DisputeArmed in `updates` does not reach a DisputeEnter of its own
 /// through `previous_hash` links within `updates`: an update between the two is missing, so the
-/// arm would not count (DEP-03 §"The dispute"). The original operator's chain (the author of
-/// sequence 0) is not walked. A chain that reaches another author's update is no gap a fetch can
+/// arm would not count (DEP-03 §"The dispute"). The ledger's own chain (every custodian's part of
+/// it) is not walked. A chain that reaches another author's update is no gap a fetch can
 /// fill, and is left to `dispute_scope`.
 pub(crate) fn armed_chain_gap(updates: &[deposits_core::SignedLedgerUpdate]) -> bool {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::tlv::TlvDecode;
-    let Some(origin) = updates
-        .iter()
-        .find(|u| u.sequence_number == 0)
-        .map(|u| u.operator_id)
-    else {
+    let Some(custody) = deposits_core::custody::Custody::of(updates) else {
         return false;
     };
     let by_chain: std::collections::HashMap<[u8; 32], &deposits_core::SignedLedgerUpdate> =
@@ -192,7 +188,7 @@ pub(crate) fn armed_chain_gap(updates: &[deposits_core::SignedLedgerUpdate]) -> 
     let is_armed = |u| matches!(op(u), Ok(LedgerOperation::DisputeArmed { .. }));
     updates
         .iter()
-        .filter(|&u| u.operator_id != origin && is_armed(u))
+        .filter(|&u| custody.disputant(u) && is_armed(u))
         .any(|armed| {
             let mut cur = armed;
             for _ in 0..updates.len() {
