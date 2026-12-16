@@ -4041,7 +4041,9 @@ pub fn acquirer_quorum_begin(
 /// (DEP-06 §Residue): on the custodian's own chain since the `QuorumBegin` whose vault was
 /// confiscated, then on `forks`, other forks of the ledger, each author's its own: a participant's
 /// in that dispute, which entered at a fork point since that `QuorumBegin` and armed above the
-/// record.
+/// record. A participant is one of the quorum that `QuorumBegin` seated, and each update carries its
+/// signature: anyone may publish a fork of any ledger, and a stranger's record would convict a
+/// winner on what it had no cause to read.
 pub fn recorded_payments(
     history: &[crate::types::SignedLedgerUpdate],
     acquired: u64,
@@ -4049,17 +4051,29 @@ pub fn recorded_payments(
 ) -> Vec<Vec<u8>> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
-    let vault = history
+    let (vault, members) = history
         .iter()
         .filter(|u| u.sequence_number < acquired)
+        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
+                Some((u.sequence_number, quorum_members))
+            }
+            _ => None,
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .map_or((None, Vec::new()), |(seq, m)| (Some(seq), m));
+    let forks: Vec<_> = forks
+        .iter()
+        .filter(|u| members.iter().any(|m| m.pubkey == u.operator_id))
         .filter(|u| {
             matches!(
                 LedgerOperation::tlv_decode(&u.message),
-                Ok(LedgerOperation::QuorumBegin { .. })
-            )
+                Ok(LedgerOperation::DisputeEnter { .. }
+                    | LedgerOperation::ObligationRecord { .. }
+                    | LedgerOperation::DisputeArmed { .. })
+            ) && u.verify_operator_signature().is_ok()
         })
-        .map(|u| u.sequence_number)
-        .max();
+        .collect();
     let since = |seq: u64| vault.is_none_or(|v| seq > v);
     let record = |u: &crate::types::SignedLedgerUpdate| match LedgerOperation::tlv_decode(
         &u.message,
@@ -4076,7 +4090,7 @@ pub fn recorded_payments(
         .filter_map(record)
         .collect();
     let mut others = std::collections::HashMap::new();
-    for u in forks {
+    for u in &forks {
         match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeEnter {
                 last_valid_sequence,
@@ -4094,7 +4108,7 @@ pub fn recorded_payments(
             _ => {}
         }
     }
-    for u in forks {
+    for u in &forks {
         let Some((enters, arms)) = others.get(&u.operator_id) else {
             continue;
         };
