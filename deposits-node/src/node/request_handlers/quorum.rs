@@ -151,7 +151,7 @@ impl Node {
 
         // Request consent from the member — they sign and record QuorumJoin
         let consent_result = match self
-            .request_consent(&member_ledger_id, &ledger_id, proposed_terms)
+            .request_consent(&quorum_member, &member_ledger_id, &ledger_id, proposed_terms)
             .await
         {
             Ok(result) => result,
@@ -161,6 +161,20 @@ impl Node {
             }
         };
 
+        // A consent asked for in a round of the acquisition rotation is recorded only while that
+        // round is open, and under its lock (`Node::consent_round`): the winner stopped waiting
+        // once its seats were filled, and a member recorded after that would change a set
+        // already fixed.
+        let round = request.params.get("consent_round").and_then(|v| v.as_u64());
+        let gate = self.consent_round(&ledger_id);
+        let open = gate.lock().await;
+        if round.is_some_and(|r| *open != r) {
+            return (
+                false,
+                None,
+                Some("the seats were filled before this consent arrived: not recorded".to_string()),
+            );
+        }
         let member_ledger_id = consent_result
             .member_ledger_id
             .clone()

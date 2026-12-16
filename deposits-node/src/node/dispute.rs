@@ -424,8 +424,6 @@ impl Node {
     }
 }
 
-/// How long the re-arm pass waits on a ledger after `failures + 1` failed
-/// arms in a row: one minute, doubling, at most 30 minutes.
 /// Whether the fork `history` (forked after `lvs`) is a `quorum_expired` dispute, citing no
 /// proof, of a chain that at `lvs` had been acquired and whose custodian had begun no quorum.
 pub(crate) fn expiry_enter_of_unseated_custodian(
@@ -466,6 +464,8 @@ pub(crate) fn expiry_enter_of_unseated_custodian(
     !chain().any(|u| u.sequence_number > acquired && op_is(&u.message, QUORUM_BEGIN))
 }
 
+/// How long the re-arm pass waits on a ledger after `failures + 1` failed
+/// arms in a row: one minute, doubling, at most 30 minutes.
 pub(crate) fn rearm_backoff(failures: u32) -> std::time::Duration {
     std::time::Duration::from_secs((60u64 << failures.min(5)).min(30 * 60))
 }
@@ -989,7 +989,6 @@ impl Node {
             Ok(pair) => pair,
             Err(_) => return,
         };
-        self.drop_expiry_disputes_of_unseated_custodians();
 
         // Grace period (DEP-05 §Lifecycle): once `quorum_expiry` passes,
         // both re-establishment (operator-initiated) and confiscation
@@ -1127,19 +1126,31 @@ impl Node {
         }
     }
 
+    /// Whether our copy of `ledger_id` has a custodian that has begun no quorum yet.
+    pub(crate) fn awaits_custodian_begin(&self, ledger_id: &str) -> bool {
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        ledgers
+            .get(ledger_id)
+            .is_some_and(|l| l.read().unwrap().state.awaits_custodian_begin())
+    }
+
     /// Our un-armed `quorum_expired` forks of a custodian's chain entered before that custodian
     /// began a quorum: no `quorum_expiry` was in force at their fork point (DEP-06 §Phase 4), so
     /// they are ungrounded and can never arm. An earlier build entered them on the expiry the
     /// ledger inherited from the quorum its dispute ended. Dropped as a void fork is: nothing
     /// signed, nothing published.
-    pub(crate) fn drop_expiry_disputes_of_unseated_custodians(&self) {
+    /// Done at the start, before anyone is answered and before live forks are queued, so it stands
+    /// in the way of no cosignature; and before a dispute of `ledger_id` is entered: our mistaken
+    /// fork at the same base would have refused one on a proof of that custodian's misconduct
+    /// (`fork_for_dispute`).
+    pub(crate) fn drop_expiry_disputes_of_unseated_custodians(&self, ledger_id: &str) {
         use deposits_core::types::DisputeState;
         let our_pk16 = hex::encode(self.node_id.serialize())[..16].to_string();
         let mistaken: Vec<String> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
-                .filter(|(k, _)| k.len() > 64 && k.ends_with(&our_pk16))
+                .filter(|(k, _)| k.len() > 64 && k.starts_with(ledger_id) && k.ends_with(&our_pk16))
                 .filter(|(k, arc)| {
                     let Some(lvs) = super::fork_publish::fork_key_last_valid_seq(k) else {
                         return false;
@@ -1324,6 +1335,15 @@ impl Node {
             )));
         }
 
+        // Whoever asks (our sweep, a peer's entry, a QuorumExpired proof anyone can broadcast): an
+        // expiry dispute needs a quorum of the operator's own that lapsed (DEP-06 §Phase 4).
+        if anchor.is_some() && self.awaits_custodian_begin(ledger_id) {
+            return Err(Error::Protocol(format!(
+                "not disputing {}: its custodian has begun no quorum to lapse",
+                &ledger_id[..16.min(ledger_id.len())]
+            )));
+        }
+
         // Never fork past a known fault. The replica applies updates it
         // flags as non-conforming and follows the chain past them, so a
         // caller that took its base from the replica's tip (ref3 disputed
@@ -1360,6 +1380,8 @@ impl Node {
             }
             return Ok(());
         }
+
+        self.drop_expiry_disputes_of_unseated_custodians(ledger_id);
 
         // 0. Create a fork of the disputed ledger (or reuse existing one)
         // Punitive: not on a lapsed quorum (an expiry dispute carries its anchor). Joining

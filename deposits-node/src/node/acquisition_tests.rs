@@ -644,7 +644,9 @@ async fn strangers_that_never_answer_do_not_take_the_pass() {
     let _ = w.pass().await;
     let took = t0.elapsed().as_secs();
     assert!(w.asked().len() >= 4, "{:?}", w.asked().len());
-    assert!((55..110).contains(&took), "the pass took {took} s");
+    // and it ends when the one seat is filled, not when the silent ones time out (60 s each;
+    // regtest 1216-smoke4: a pass with its seats filled waited the whole timeout)
+    assert!(took < 30, "the pass took {took} s");
     let staged = w.w.node.ledger_state(&w.id).unwrap().next_quorum_members;
     assert!(
         staged.iter().any(|m| m.pubkey == good),
@@ -1907,16 +1909,30 @@ fn forks_of(m: &TestNode, id: &str) -> Vec<String> {
 }
 
 /// The `quorum_expired` fork an earlier build's sweep entered against a winner yet to begin.
-async fn entered_on_the_inherited_expiry(w: &World, m: &TestNode) -> String {
+fn entered_on_the_inherited_expiry(w: &World, m: &TestNode) -> String {
     let tip = m.ledger(&w.id).state.sequence;
     let h = w.net.chain.tip();
-    let _ = m
-        .node
-        .auto_arm_for_dispute_with_anchor(&w.id, tip, Some((w.net.chain.hash_now(h), h)))
-        .await;
-    let forks = forks_of(m, &w.id);
-    assert_eq!(forks.len(), 1, "the fork as the earlier build made it");
-    forks[0].clone()
+    let key = m.node.create_dispute_fork(&w.id, tip, false).unwrap();
+    let arc = m.node.handler.ledgers.lock().unwrap()[&key].clone();
+    {
+        let mut f = arc.write().unwrap();
+        let op = LedgerOperation::DisputeEnter {
+            last_valid_sequence: tip,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: Some(w.net.chain.hash_now(h)),
+            anchor_block_height: Some(h),
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        };
+        f.append_operation_with_block(op, h, w.net.chain.hash_now(h))
+            .unwrap();
+        f.state.parent_pubkey = m.pk();
+        f.history.last_mut().unwrap().operator_id = m.pk();
+        m.node.sign_last_update_held(&mut f, &key).unwrap();
+    }
+    m.node.write_ahead_fork(&key).unwrap();
+    assert_eq!(forks_of(m, &w.id), vec![key.clone()]);
+    key
 }
 
 /// DEP-06 §Phase 4: the `quorum_expiry` a custodian inherits is the ended quorum's and no ground
@@ -1935,11 +1951,18 @@ async fn a_former_member_enters_no_expiry_dispute_against_a_winner_yet_to_begin(
             forks_of(m, &w.id).is_empty(),
             "a dispute entered on the ended quorum's expiry"
         );
+        // nor when told to: by a peer's entry, or by a QuorumExpired proof, which anyone can make
+        let (tip, h) = (l.state.sequence, w.net.chain.tip());
+        let anchor = Some((w.net.chain.hash_now(h), h));
+        let told = m.node.auto_arm_for_dispute_with_anchor(&w.id, tip, anchor).await;
+        assert!(told.is_err() && forks_of(m, &w.id).is_empty());
     }
     let m = &w.ms[0];
-    let key = entered_on_the_inherited_expiry(&w, m).await;
-    m.node.auto_dispute_expired_quorums().await;
+    let key = entered_on_the_inherited_expiry(&w, m);
+    // at the node's next start, before it answers anyone or sends a live fork out
+    m.node.queue_live_forks_for_publication();
     assert!(forks_of(m, &w.id).is_empty(), "the mistaken fork is dropped");
+    assert!(m.node.pending_fork_publications.lock().unwrap().is_empty());
     let dir = m.node.data_dir.join("wallet").join("ledgers");
     assert!(dir.join(format!("{key}.jsonl.void")).exists());
     assert!(!dir.join(format!("{key}.jsonl")).exists());
@@ -1950,6 +1973,43 @@ async fn a_former_member_enters_no_expiry_dispute_against_a_winner_yet_to_begin(
     // seated, the quorum is the winner's own and its expiry a ground again
     in_step(&w).await;
     assert!(!m.ledger(&w.id).state.awaits_custodian_begin());
+}
+
+/// A winner that has begun no quorum can still be disputed on a proof: by a member with no dispute
+/// of it, and by one that holds a mistaken expiry dispute at that very base, which a punitive
+/// `DisputeEnter` cannot be appended to and which used to stand in its way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_winner_yet_to_begin_is_disputed_on_a_proof() {
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    for (m, mistaken) in [(&w.ms[0], false), (&w.ms[1], true)] {
+        if mistaken {
+            entered_on_the_inherited_expiry(&w, m);
+        }
+        let tip = m.ledger(&w.id).state.sequence;
+        let _ = m
+            .node
+            .auto_arm_for_dispute_on_proof(&w.id, tip, [7; 32], "equivocation")
+            .await;
+        let entered = || {
+            let forks = forks_of(m, &w.id);
+            assert_eq!(forks.len(), 1, "mistaken {mistaken}: {forks:?}");
+            let held = m.node.handler.ledgers.lock().unwrap()[&forks[0]].clone();
+            let held = held.read().unwrap();
+            ops(&held.history).into_iter().rev().find_map(|o| match o {
+                LedgerOperation::DisputeEnter {
+                    reason,
+                    fraud_proof_hash,
+                    ..
+                } => Some((reason, fraud_proof_hash)),
+                _ => None,
+            })
+        };
+        assert_eq!(entered(), Some(("equivocation".into(), Some([7; 32]))));
+        // neither the sweep nor a restart drops it
+        m.node.auto_dispute_expired_quorums().await;
+        m.node.queue_live_forks_for_publication();
+        assert_eq!(entered(), Some(("equivocation".into(), Some([7; 32]))));
+    }
 }
 
 /// A fork of a proven fault is no expiry dispute and is not dropped.
@@ -2008,6 +2068,9 @@ async fn a_consent_request_at_a_ledger_we_do_not_operate_is_answered_when_it_nam
     req.addressee = Some(m.pk().x_only_public_key().0.to_string());
     let (ok, _, e) = m.node.process_consent_request(&req).await;
     assert!(!ok && e.as_deref().is_some_and(|e| e.contains("do not operate")), "{e:?}");
+    // and a stranger's made-up names cost one worker between them, not one each
+    assert_eq!(m.node.worker_key(&"01".repeat(32)), m.node.worker_key(&"02".repeat(32)));
+    assert_eq!(m.node.worker_key(&w.id), w.id);
     // named, at a ledger of ours: handled as before (this one fails further on, on its content)
     req.ledger_id = hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id);
     let (_, _, e) = m.node.process_consent_request(&req).await;
@@ -2024,7 +2087,12 @@ async fn what_a_fork_publishes_is_on_disk_first() {
     // a ledger of the member's own, with a quorum: the arm copies its members onto the fork
     let quorum: Vec<_> = (100..103).map(|s| (kp(s), "cd".repeat(32))).collect();
     m.hold(&with_vault(&w.net, &m.kp, "bcrt1qmine", &quorum, 9000, 0, 0));
-    let key = entered_on_the_inherited_expiry(&w, m).await;
+    let tip = m.ledger(&w.id).state.sequence;
+    let _ = m
+        .node
+        .auto_arm_for_dispute_on_proof(&w.id, tip, [7; 32], "equivocation")
+        .await;
+    let key = forks_of(m, &w.id).pop().unwrap();
     let path = m
         .node
         .data_dir
@@ -2086,14 +2154,138 @@ async fn a_member_whose_recorded_ledger_is_gone_is_asked_at_another_of_its_ledge
     );
     assert_eq!(w.w.node.member_ledgers(&m.pk(), &w.id, &w.id), vec![own]);
     let h = w.net.chain.tip();
+    let t0 = std::time::Instant::now();
     w.w.node
         .ask_consents(&w.id, &[(m.pk(), gone)], h)
         .await
         .unwrap();
+    // the member, named in the request, says at once that it does not operate the first
+    assert!(t0.elapsed().as_secs() < 30, "waited out the first ask");
     let state = w.w.node.ledger_state(&w.id).unwrap();
     assert!(
         state.next_quorum_members.iter().any(|x| x.pubkey == m.pk())
             && !super::acquire_rotation::without_consent(&state, h).contains(&m.pk()),
         "not staged with a live consent"
     );
+}
+
+/// Whose answer to a consent request counts: a consent the member signed, whoever sends it; a no
+/// of the member's own, or of a key its delegation in the answer names. Anyone can answer a
+/// request, whose id is public: what nobody vouches for neither ends the wait nor says no for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_member_answers_a_consent_request() {
+    use bitcoin::hashes::sha256;
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    let (n, m) = (&w.w.node, &w.ms[0]);
+    let at = "ab".repeat(32);
+    let key = |k: &Keypair| {
+        nostr_sdk::Keys::parse(&hex::encode(k.secret_key().secret_bytes())).unwrap()
+    };
+    let (member, delegate) = (key(&m.kp), key(&kp(77)));
+    let word = |by: &nostr_sdk::Keys| {
+        use nostr_sdk::{EventBuilder, Kind, Tag, Timestamp};
+        let e = EventBuilder::new(Kind::Custom(9115), "")
+            .tags([
+                Tag::identifier(&at),
+                Tag::public_key(delegate.public_key()),
+                Tag::expiration(Timestamp::from(Timestamp::now().as_u64() + 3600)),
+            ])
+            .sign_with_keys(by)
+            .unwrap();
+        serde_json::to_value(e).unwrap()
+    };
+    let consent = |by: &Keypair| {
+        let mut c = b"COLLATERAL_CONSENT".to_vec();
+        c.extend_from_slice(&w.w.pk().serialize());
+        c.extend_from_slice(w.id.as_bytes());
+        let d = Message::from_digest(sha256::Hash::hash(&c).to_byte_array());
+        let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&d, by);
+        serde_json::json!({ "consent_signature": sig.to_string(), "membership_expires": 9000 })
+    };
+    let asked = || {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        n.pending_consent_requests.lock().unwrap().insert(
+            "r".into(),
+            ConsentWait {
+                member: m.pk(),
+                asked_at: at.clone(),
+                ledger_id: w.id.clone(),
+                tx,
+            },
+        );
+        rx
+    };
+    let answer = |by: &nostr_sdk::Keys, delegation, result: Option<serde_json::Value>| {
+        crate::nostr::LedgerResponse {
+            success: result.is_some(),
+            error: result.is_none().then(|| "no".to_string()),
+            result,
+            request_id: "r".into(),
+            ledger_id: at.clone(),
+            event_id: String::new(),
+            timestamp: 0,
+            responder_pubkey: Some(by.public_key()),
+            delegation,
+        }
+    };
+    let mut rx = asked();
+    for r in [
+        answer(&delegate, None, None),
+        answer(&delegate, Some(word(&delegate)), None),
+        answer(&delegate, None, Some(consent(&kp(77)))),
+    ] {
+        n.handle_ledger_response(r).await;
+        assert!(rx.try_recv().is_err(), "a stranger's answer ended the wait");
+    }
+    n.handle_ledger_response(answer(&delegate, None, Some(consent(&m.kp)))).await;
+    assert!(rx.try_recv().unwrap().is_ok(), "the member's consent was not taken");
+    for r in [
+        answer(&member, None, None),
+        answer(&delegate, Some(word(&member)), None),
+    ] {
+        let mut rx = asked();
+        n.handle_ledger_response(r).await;
+        assert_eq!(rx.try_recv().unwrap().unwrap_err(), "no");
+    }
+}
+
+/// A consent that arrives after the round closed (its seats were filled) records nothing: no
+/// member, no update. The member's own `QuorumJoin` stands, as for any member not seated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consent_that_comes_after_the_seats_are_filled_is_not_recorded() {
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    let m = &w.ms[0];
+    let own = hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id);
+    let h = w.net.chain.tip();
+    let staged = || {
+        let s = w.w.node.ledger_state(&w.id).unwrap();
+        (
+            s.next_quorum_members.iter().any(|x| x.pubkey == m.pk()),
+            s.sequence,
+        )
+    };
+    let before = staged();
+    assert!(!before.0);
+    // filled from the start: the ask goes out and the round closes at once
+    w.w.node
+        .ask_consents_until(&w.id, &[(m.pk(), own.clone())], h, &|| true)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert_eq!(staged(), before, "a late consent changed the ledger");
+    // asked again in an open round, the same member is staged
+    w.w.node
+        .ask_consents(&w.id, &[(m.pk(), own)], h)
+        .await
+        .unwrap();
+    assert!(staged().0);
+}
+
+#[test]
+fn only_silence_or_the_wrong_ledger_sends_the_ask_elsewhere() {
+    use super::acquire_rotation::asked_the_wrong_ledger as elsewhere;
+    assert!(elsewhere("Member consent failed: Protocol error: Consent request timed out after 60s"));
+    assert!(elsewhere("Member consent failed: we do not operate ledger abab: ask at a ledger we operate"));
+    assert!(!elsewhere("Member consent failed: Refusing consent: our log of 181ac61d... holds seq 19 short"));
 }

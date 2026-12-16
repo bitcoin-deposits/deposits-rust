@@ -421,10 +421,12 @@ impl Node {
             .collect()
     }
 
-    /// Startup: void our forks of ledgers we operate, then queue our live
+    /// Startup: void our forks of ledgers we operate, and our mistaken expiry disputes of
+    /// custodians that had begun no quorum, then queue our live
     /// forks (Disputed or Armed, operated by us) for
     /// publication, so a tail lost before a restart still goes out.
     pub(crate) fn queue_live_forks_for_publication(&self) {
+        self.drop_expiry_disputes_of_unseated_custodians("");
         let mut live = Vec::new();
         for (key, facts) in self.fork_facts() {
             match fork_fate(&self.node_id, &facts) {

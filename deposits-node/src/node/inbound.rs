@@ -54,7 +54,12 @@ impl Node {
         let is_cosign_request = about == Some(About::Cosigned);
         let ours_to_answer = match about {
             // Broadcast, and only the operator answers.
-            Some(About::Operated) => self.is_operator_of_ledger(&request.ledger_id),
+            Some(About::Operated) => {
+                self.is_operator_of_ledger(&request.ledger_id)
+                    // a consent request that names us (above) at a ledger we do not operate is
+                    // told so, and the asker tries another (DEP-05 §Consent)
+                    || (request.action == "consent_request" && request.addressee.is_some())
+            }
             Some(About::Held) | None => is_our_ledger,
             // We may know a ledger we cosign only by our QuorumJoin record: asked below.
             Some(About::Cosigned) | Some(About::Any) | Some(About::Node) => true,
@@ -1573,13 +1578,7 @@ impl Node {
         }
         // A lapsed quorum is no lead against a custodian that has begun none (DEP-06 §Phase 4).
         if super::expiry_watch::is_expiry_reason(&dispute.reason)
-            && self
-                .handler
-                .ledgers
-                .lock()
-                .unwrap()
-                .get(&dispute.ledger_id)
-                .is_some_and(|l| l.read().unwrap().state.awaits_custodian_begin())
+            && self.awaits_custodian_begin(&dispute.ledger_id)
         {
             tracing::info!("Ignoring the dispute notice: its custodian has begun no quorum to lapse");
             return;

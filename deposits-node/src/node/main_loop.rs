@@ -247,6 +247,17 @@ pub(crate) fn acquire_moves_custody_away(
 }
 
 impl Node {
+    /// The worker a request about `ledger_id` goes to: its own for a ledger we hold, and one for
+    /// all the rest. A request addressed to us (`#p`) may name any ledger at all, and a worker for
+    /// each name would be a task, kept for good, for each request a stranger makes up.
+    pub(crate) fn worker_key(&self, ledger_id: &str) -> String {
+        if self.handler.ledgers.lock().unwrap().contains_key(ledger_id) {
+            ledger_id.to_string()
+        } else {
+            "none of ours".to_string()
+        }
+    }
+
     /// Start listening for messages
     pub async fn start(&self) -> Result<(), Error> {
         self.nostr.start_listening().await?;
@@ -2856,7 +2867,7 @@ impl Node {
                         || request.action == "cosign_offer"
                         || request.action == "cosign_invoice"
                     {
-                        let lid = request.ledger_id.clone();
+                        let lid = self.worker_key(&request.ledger_id);
                         let mut workers = self.cosign_workers.lock().unwrap();
                         let tx = workers.entry(lid.clone()).or_insert_with(|| {
                             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
@@ -2885,7 +2896,7 @@ impl Node {
                         cosign_count += 1;
                     } else {
                         // Route to persistent per-ledger worker
-                        let lid = request.ledger_id.clone();
+                        let lid = self.worker_key(&request.ledger_id);
                         let mut workers = self.ledger_workers.lock().unwrap();
                         let tx = workers.entry(lid.clone()).or_insert_with(|| {
                             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::nostr::LedgerRequest>();

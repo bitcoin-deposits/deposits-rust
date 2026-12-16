@@ -2593,6 +2593,20 @@ impl NostrTransport {
         action: &str,
         params: serde_json::Value,
     ) -> Result<String, Error> {
+        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, |_| ())
+            .await
+    }
+
+    /// [`Self::send_agent_request_on_ledger`], handing the request's id to `note` before it is
+    /// published: an answer can come back before the publish itself returns.
+    pub async fn send_agent_request_noted(
+        &self,
+        agent_pubkey: &str,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+        note: impl FnOnce(&str),
+    ) -> Result<String, Error> {
         let content = serde_json::to_string(&params)
             .map_err(|e| Error::Serialization(format!("Failed to serialize params: {}", e)))?;
 
@@ -2624,6 +2638,7 @@ impl NostrTransport {
         // missed — same race as send_ledger_request handles.
         self.await_from(&event_id, &p_tag_value);
         self.subscribe_to_response(&event_id).await?;
+        note(&event_id);
 
         self.send_event_with_timeout(event)
             .await
@@ -5394,6 +5409,17 @@ impl NostrTransport {
                         .pubkey(op_pk),
                 );
             }
+        }
+
+        // Requests that name us (`#p`), whatever ledger they name: one at a ledger we do not operate,
+        // and so are not subscribed to, is answered with that, not silence (DEP-05 §Consent).
+        let since = nostr_sdk::Timestamp::now() - 5;
+        for f in filters.clone() {
+            filters.push(
+                f.remove_kinds([Kind::EncryptedDirectMessage])
+                    .kind(Kind::Custom(KIND_LEDGER_REQUEST))
+                    .since(since),
+            );
         }
 
         self.client
