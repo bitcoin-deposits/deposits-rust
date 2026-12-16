@@ -49,6 +49,8 @@ pub(crate) struct RoundLottery {
 
 /// The public state a re-arm decision is made from.
 pub(crate) struct RearmView {
+    /// Every signer's updates: what a published manifest's arms are looked for in.
+    pub every_fork: Vec<deposits_core::SignedLedgerUpdate>,
     pub updates: Vec<deposits_core::SignedLedgerUpdate>,
     pub grounds: super::armers::GroundsVerdicts,
     pub voters: Vec<XOnlyPublicKey>,
@@ -276,7 +278,9 @@ impl Node {
             &updates,
             self.acquisition_confs().max(1),
         );
-        let updates = deposits_core::rotation_order::dispute_scope_final(&updates, confiscated_at);
+        let every_fork = updates;
+        let updates =
+            deposits_core::rotation_order::dispute_scope_final(&every_fork, confiscated_at);
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
         let (voters, threshold) = super::armers::lottery_voters_with(&updates, &grounds)
             .ok_or("no QuorumBegin to derive the recovery voters from")?;
@@ -293,6 +297,7 @@ impl Node {
             .unwrap_or_default();
         let feerate = rearm_feerate(&updates);
         Ok(RearmView {
+            every_fork,
             updates,
             grounds,
             voters,
@@ -365,7 +370,7 @@ impl Node {
         prev_height: u32,
         prev_revealed: bool,
         tip: u32,
-    ) -> Option<Vec<(bitcoin::secp256k1::PublicKey, u64)>> {
+    ) -> Option<Vec<super::armers::NamedArm>> {
         let chain = self.wallet.chain_backend();
         let o = rearm_round_opens(prev_height, prev_revealed);
         let rows = super::armers::arm_rows(&view.updates);
@@ -390,7 +395,7 @@ impl Node {
             set_at(opens, closes)?
                 .participants
                 .iter()
-                .map(|a| (a.key, a.arm_seq))
+                .map(|a| (a.key, a.arm_seq, Some(a.digest)))
                 .collect(),
         )
     }
@@ -406,7 +411,7 @@ impl Node {
         spend_height: u32,
         spk: &bitcoin::ScriptBuf,
     ) -> Option<(LotteryOutput, Vec<LotteryParticipant>)> {
-        let manifests = self.arm_manifests(ledger_id, round).await;
+        let manifests = self.arm_manifests(ledger_id, round, &view.every_fork).await;
         for m in &manifests {
             for j in 0.. {
                 let (opens, closes) =
@@ -415,7 +420,7 @@ impl Node {
                     break;
                 }
                 let Ok(named) = super::armers::collect_manifest_armers(
-                    &view.updates,
+                    &view.every_fork,
                     m,
                     round,
                     opens as i64,
@@ -692,7 +697,7 @@ impl Node {
             u32,
             usize,
             bitcoin::Transaction,
-            Vec<(bitcoin::secp256k1::PublicKey, u64)>,
+            Vec<super::armers::NamedArm>,
         ),
         String,
     > {

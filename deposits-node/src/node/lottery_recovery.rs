@@ -347,7 +347,9 @@ impl Node {
         // DEP-03 §When the set is final: nor a DisputeEnter signed above the confiscation's block.
         let settled = self.acquisition_confs().max(1);
         let confiscated_at = confiscation_height(&*self.wallet.chain_backend(), &updates, settled);
-        let updates = deposits_core::rotation_order::dispute_scope_final(&updates, confiscated_at);
+        let every_fork = updates;
+        let updates =
+            deposits_core::rotation_order::dispute_scope_final(&every_fork, confiscated_at);
 
         let custody = deposits_core::custody::Custody::of(&updates);
         let mut our_armed = None;
@@ -389,12 +391,14 @@ impl Node {
                 .collect();
             // DEP-03 §Arm manifests: the published arm sets first (a backdated arm or a ninth
             // armer cannot hide the landed set), then our cut, then the subsets of every arm.
+            // Each over every fork its armers signed: an entry signed since may have moved one of
+            // them off the fork its arm is on.
             let manifests: Vec<Vec<(bitcoin::secp256k1::PublicKey, LotteryParticipant)>> = self
-                .arm_manifests(ledger_id, 1)
+                .arm_manifests(ledger_id, 1, &every_fork)
                 .await
                 .iter()
                 .filter_map(|m| {
-                    super::armers::collect_manifest_armers(&updates, m, 1, -1, u32::MAX).ok()
+                    super::armers::collect_manifest_armers(&every_fork, m, 1, -1, u32::MAX).ok()
                 })
                 .map(|v| v.into_iter().map(|a| (a.key, a.participant)).collect())
                 .collect();

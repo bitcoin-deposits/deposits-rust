@@ -80,6 +80,7 @@ pub mod message_handlers;
 pub mod message_validation;
 pub mod operation_validation;
 pub mod quorum_policy;
+pub mod manifest_scope;
 pub mod rotation_order;
 pub mod rotation_seat;
 pub mod ruleset;

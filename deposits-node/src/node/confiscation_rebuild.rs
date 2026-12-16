@@ -8,6 +8,7 @@
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction};
 use deposits_core::custody::{as_of_vault, Custody};
+use deposits_core::manifest_scope::{manifest_scope, NamedArm};
 use deposits_core::messages::LedgerOperation;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
 
@@ -251,7 +252,7 @@ fn rebuild_matching_in(
     spend: &Transaction,
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
-    manifest: Option<&[(bitcoin::secp256k1::PublicKey, u64)]>,
+    manifest: Option<&[NamedArm]>,
 ) -> Result<(), String> {
     rebuild_set_in(
         chain,
@@ -266,7 +267,7 @@ fn rebuild_matching_in(
     .map(|_| ())
 }
 
-/// The arm set (key, arm sequence per participant) whose rebuild is `spend`: its manifest.
+/// The arm set whose rebuild is `spend`: its manifest.
 pub fn rebuild_arm_set(
     chain: &dyn ChainBackend,
     ledger_id: &[u8; 32],
@@ -275,7 +276,7 @@ pub fn rebuild_arm_set(
     spend: &Transaction,
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
-) -> Result<Vec<(bitcoin::secp256k1::PublicKey, u64)>, String> {
+) -> Result<Vec<NamedArm>, String> {
     let updates = &*before_custody_left(updates, spend);
     let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
     rebuild_set_in(
@@ -336,8 +337,8 @@ fn rebuild_set_in(
     spend: &Transaction,
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
-    manifest: Option<&[(bitcoin::secp256k1::PublicKey, u64)]>,
-) -> Result<Vec<(bitcoin::secp256k1::PublicKey, u64)>, String> {
+    manifest: Option<&[NamedArm]>,
+) -> Result<Vec<NamedArm>, String> {
     use deposits_core::tapscript_reserves::{
         build_confiscation_ladder, confiscation_feerate, ConfiscationTxParams, LotteryScriptBuilder,
     };
@@ -444,7 +445,13 @@ fn rebuild_set_in(
     // DEP-03 §Grounded arms: under grounded-arms-v7 the shape counts grounded DisputeEnters only.
     let respectful = match grounds.respectful() {
         Some(r) => r?,
-        None => dispute_is_respectful(&view),
+        None => {
+            dispute_is_respectful(&view)
+                && grounds
+                    .others
+                    .iter()
+                    .all(|(r, ..)| r.replace('-', "_") == "quorum_expired")
+        }
     };
     let required = required_sats(&view, None)?;
 
@@ -554,7 +561,7 @@ fn rebuild_set_in(
             return Ok(set
                 .participants
                 .iter()
-                .map(|a| (a.key, a.arm_seq))
+                .map(|a| (a.key, a.arm_seq, Some(a.digest)))
                 .collect());
         }
         let rebuilt = ladder[0].clone();
@@ -576,36 +583,56 @@ fn rebuild_set_in(
     ))
 }
 
-/// DEP-03 §Arm manifests (strict-lottery-v8): `spend` is the confiscation some published arm
-/// manifest rebuilds (`Ok(index)` of the first that does). The judge is existential: arms a
-/// manifest does not name, a backdated re-arm or a newcomer published after the spend, play no
-/// part. Earlier rulesets never read manifests.
+/// The dispute a published manifest names, and the grounds it is judged by.
+#[derive(Clone, Debug)]
+pub struct NamedDispute {
+    pub manifest: Vec<NamedArm>,
+    pub updates: Vec<SignedLedgerUpdate>,
+    pub grounds: crate::node::armers::GroundsVerdicts,
+}
+
+impl NamedDispute {
+    /// `grounds_of` judges each disputant's grounds over the updates it is given.
+    pub fn of(
+        updates: &[SignedLedgerUpdate],
+        manifest: &[NamedArm],
+        closes: Option<u32>,
+        mut grounds_of: impl FnMut(&[SignedLedgerUpdate]) -> crate::node::armers::GroundsVerdicts,
+    ) -> Result<Self, String> {
+        let scope = manifest_scope(updates, manifest, closes)?;
+        let all = grounds_of(&scope.counted);
+        Ok(Self {
+            manifest: manifest.to_vec(),
+            grounds: grounds_of(&scope.named).with_counted(&scope.counted, &all),
+            updates: scope.named,
+        })
+    }
+}
+
+/// DEP-03 §Arm manifests: `spend` is the confiscation some published arm manifest rebuilds
+/// (`Ok(index)` of the first that does). The judge is existential, and each manifest is judged in
+/// the dispute its own arms chain to ([`manifest_scope`]): an arm it does not name, or an entry
+/// none of its arms chains to, plays no part, whenever it was signed. Under every ruleset: this
+/// reading only ever excuses more (DEP-18).
 pub fn rebuild_matching_manifest(
     chain: &dyn ChainBackend,
     ledger_id: &[u8; 32],
-    updates: &[SignedLedgerUpdate],
     network: bitcoin::Network,
     spend: &Transaction,
     spend_height: Option<u32>,
-    grounds: &crate::node::armers::GroundsVerdicts,
-    manifests: &[Vec<(bitcoin::secp256k1::PublicKey, u64)>],
+    disputes: &[NamedDispute],
 ) -> Result<usize, String> {
-    if !deposits_core::types::ruleset_strict_lottery(&grounds.ruleset) {
-        return Err("arm manifests are read only under strict-lottery-v8".into());
-    }
-    let updates = &*before_custody_left(updates, spend);
-    let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
     let mut why = Vec::new();
-    for (i, m) in manifests.iter().enumerate() {
+    for (i, d) in disputes.iter().enumerate() {
         match rebuild_matching_in(
             chain,
             ledger_id,
-            &scoped,
+            &d.updates,
             network,
             spend,
             spend_height,
-            grounds,
-            Some(m),
+            &d.grounds,
+            Some(&d.manifest),
         ) {
             Ok(()) => return Ok(i),
             Err(e) => why.push(e),
@@ -615,6 +642,33 @@ pub fn rebuild_matching_manifest(
         "no published arm manifest rebuilds it ({})",
         why.join("; ")
     ))
+}
+
+/// The x-only keys of everyone a ledger's own chain has seated or been operated by, among
+/// `updates`: whose challenge answers are kept apart from everyone else's. A stranger's
+/// `QuorumBegin` under the ledger's id seats nobody.
+pub(crate) fn ledger_parties(updates: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvDecode;
+    let Some(custody) = Custody::of(updates) else {
+        return Vec::new();
+    };
+    let mut out: Vec<[u8; 32]> = Vec::new();
+    for u in updates.iter().filter(|u| custody.on_chain(u)) {
+        let mut keys = vec![u.operator_id];
+        if let Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) =
+            LedgerOperation::tlv_decode(&u.message)
+        {
+            keys.extend(quorum_members.iter().map(|m| m.pubkey));
+        }
+        for k in keys {
+            let x = k.x_only_public_key().0.serialize();
+            if !out.contains(&x) {
+                out.push(x);
+            }
+        }
+    }
+    out
 }
 
 fn manifest_queue() -> &'static std::sync::Mutex<Vec<(String, Transaction)>> {
@@ -673,14 +727,15 @@ impl crate::node::Node {
         &self,
         ledger_id: &str,
         round: u32,
-    ) -> Vec<Vec<(bitcoin::secp256k1::PublicKey, u64)>> {
+        updates: &[SignedLedgerUpdate],
+    ) -> Vec<Vec<NamedArm>> {
         let events = self
             .nostr
-            .fetch_spend_challenge_events(deposits_nostr::KIND_CHALLENGE_ANSWER, ledger_id)
+            .fetch_challenge_answers(ledger_id, &ledger_parties(updates))
             .await
             .unwrap_or_default();
-        let mut out: Vec<Vec<(bitcoin::secp256k1::PublicKey, u64)>> = Vec::new();
-        for v in events {
+        let mut out: Vec<Vec<NamedArm>> = Vec::new();
+        for (_, v) in events {
             if v.get("round").and_then(|r| r.as_u64()).unwrap_or(1) != round as u64 {
                 continue;
             }
@@ -690,7 +745,7 @@ impl crate::node::Node {
             if m.is_empty() {
                 continue;
             }
-            m.sort_by_key(|(k, _)| k.serialize());
+            m.sort_by_key(|(k, ..)| k.serialize());
             if !out.contains(&m) {
                 out.push(m);
             }
@@ -705,24 +760,18 @@ impl crate::node::Node {
         ledger_id: &str,
         spend: &Transaction,
         round: u32,
-        armers: &[(bitcoin::secp256k1::PublicKey, u64)],
+        armers: &[NamedArm],
     ) {
         use std::sync::{Mutex, OnceLock};
-        static SENT: OnceLock<Mutex<std::collections::HashSet<bitcoin::Txid>>> = OnceLock::new();
+        type Sent = Mutex<std::collections::HashSet<(String, bitcoin::Txid)>>;
+        static SENT: OnceLock<Sent> = OnceLock::new();
+        let sent = SENT.get_or_init(Default::default);
         let txid = spend.compute_txid();
-        if armers.is_empty()
-            || !SENT
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap()
-                .insert(txid)
-        {
+        let key = (self.node_id_hex.clone(), txid);
+        if armers.is_empty() || !sent.lock().unwrap().insert(key.clone()) {
             return;
         }
-        let arms: Vec<serde_json::Value> = armers
-            .iter()
-            .map(|(k, q)| serde_json::json!({"armer": k.to_string(), "seq": q}))
-            .collect();
+        let arms = super::armers::manifest_json(armers);
         let anchor = deposits_core::tapscript_reserves::anchor_of(spend)
             .map(hex::encode)
             .unwrap_or_default();
@@ -744,8 +793,123 @@ impl crate::node::Node {
                 round,
                 arms.len()
             ),
-            Err(e) => tracing::warn!("arm manifest of {}: {:?}", &ledger_id[..8], e),
+            Err(e) => {
+                // Tried again at the next chance: without it an honest confiscation may not be
+                // the rebuild.
+                sent.lock().unwrap().remove(&key);
+                tracing::warn!("arm manifest of {}: {:?}", &ledger_id[..8], e)
+            }
         }
+    }
+
+    /// The dispute each of `manifests` names among `updates` ([`NamedDispute`]), judged with this
+    /// node's grounds. One that names an arm we do not hold is left out.
+    pub(crate) async fn named_disputes(
+        &self,
+        updates: &[SignedLedgerUpdate],
+        manifests: &[Vec<NamedArm>],
+        closes: Option<u32>,
+    ) -> Vec<NamedDispute> {
+        let mut out = Vec::new();
+        for m in manifests {
+            let scope = match manifest_scope(updates, m, closes) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!("an arm manifest names no dispute we hold: {e}");
+                    continue;
+                }
+            };
+            let all = Box::pin(self.grounds_verdicts(&scope.counted)).await;
+            let grounds = Box::pin(self.grounds_verdicts(&scope.named))
+                .await
+                .with_counted(&scope.counted, &all);
+            out.push(NamedDispute {
+                manifest: m.clone(),
+                updates: scope.named,
+                grounds,
+            });
+        }
+        out
+    }
+
+    /// The dispute we would confiscate now, from `updates` (every signer's): the arms our cut
+    /// takes, the dispute they chain to, and its grounds. The cut is taken again there, since
+    /// what a pledge must cover is read at its fork point, until it keeps every arm it names. With
+    /// no participant, the current dispute and an empty manifest.
+    pub(crate) async fn dispute_to_confiscate(
+        &self,
+        updates: &[SignedLedgerUpdate],
+    ) -> (
+        Vec<SignedLedgerUpdate>,
+        crate::node::armers::GroundsVerdicts,
+        Vec<NamedArm>,
+    ) {
+        let chain = self.wallet.chain_backend();
+        let mut now = deposits_core::rotation_order::dispute_scope(updates);
+        let mut grounds = Box::pin(self.grounds_verdicts(&now)).await;
+        let mut manifest: Vec<NamedArm> = Vec::new();
+        loop {
+            let cut = super::armers::eligible_armers_grounded(&*chain, &now, None, &grounds);
+            let arms = match &cut {
+                Ok(set) => super::armers::manifest_of(&set.participants),
+                Err(_) => return (now, grounds, Vec::new()),
+            };
+            if arms.is_empty() || arms == manifest {
+                return (now, grounds, arms);
+            }
+            manifest = arms;
+            let Some(d) = self
+                .named_disputes(updates, std::slice::from_ref(&manifest), None)
+                .await
+                .pop()
+            else {
+                return (now, grounds, Vec::new());
+            };
+            (now, grounds) = (d.updates, d.grounds);
+        }
+    }
+
+    /// What a voter signs a confiscation from: the dispute the proposer's `manifest` names, never
+    /// our own view of the entries. `Err` unless every arm it names is one we hold and take, and
+    /// every participant of our own cut is in it: leaving out an armer we count is refused
+    /// (§Eligibility snapshot).
+    pub(crate) async fn dispute_proposed(
+        &self,
+        updates: &[SignedLedgerUpdate],
+        manifest: &[NamedArm],
+    ) -> Result<
+        (
+            Vec<SignedLedgerUpdate>,
+            crate::node::armers::GroundsVerdicts,
+        ),
+        String,
+    > {
+        let d = self
+            .named_disputes(updates, &[manifest.to_vec()], None)
+            .await
+            .pop()
+            .ok_or("the proposal's arm manifest names an arm we do not hold, or no dispute")?;
+        let chain = self.wallet.chain_backend();
+        let taken =
+            super::armers::eligible_armers_grounded(&*chain, &d.updates, None, &d.grounds)?;
+        if taken.participants.len() != manifest.len() {
+            return Err(format!(
+                "the proposal names {} arms; {} are participants",
+                manifest.len(),
+                taken.participants.len()
+            ));
+        }
+        let ours = deposits_core::rotation_order::dispute_scope(updates);
+        let grounds = Box::pin(self.grounds_verdicts(&ours)).await;
+        let ours = super::armers::eligible_armers_grounded(&*chain, &ours, None, &grounds)?;
+        if let Some(a) = ours
+            .participants
+            .iter()
+            .find(|a| !manifest.iter().any(|m| m.0 == a.key))
+        {
+            return Err(format!("the proposal leaves out the armer {}", a.key));
+        }
+        Ok((d.updates, d.grounds))
     }
 
     /// Whether `tx`, a spend of `ledger_id`'s vault confirmed at `height`, is the confiscation
@@ -832,7 +996,9 @@ impl crate::node::Node {
     }
 
     /// DEP-03 §Arm manifests: publish the arm set our own rebuild of `spend` (a confiscation of
-    /// `ledger_id`'s vault, unconfirmed or confirmed at `height`) uses; strict-lottery-v8 only.
+    /// `ledger_id`'s vault, unconfirmed or confirmed at `height`) uses, under every ruleset. When
+    /// an entry signed since has moved what we rebuild, the published manifest that still rebuilds
+    /// it is published again, its arms named by digest.
     pub(crate) async fn publish_confiscation_manifest(
         &self,
         ledger_id: &str,
@@ -848,14 +1014,30 @@ impl crate::node::Node {
         let updates = self.judge_updates(ledger_id).await;
         let updates = before_custody_left(&updates, spend).into_owned();
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
-        if !deposits_core::types::ruleset_strict_lottery(&grounds.ruleset) {
-            return;
-        }
+        let published = self.arm_manifests(ledger_id, 1, &updates).await;
+        let named = self.named_disputes(&updates, &published, height).await;
         let chain = self.wallet.chain_backend();
         let network = self.wallet.network();
         let tx = spend.clone();
         let set = tokio::task::spawn_blocking(move || {
-            rebuild_arm_set(&*chain, &lid, &updates, network, &tx, height, &grounds)
+            rebuild_arm_set(&*chain, &lid, &updates, network, &tx, height, &grounds).or_else(|e| {
+                named
+                    .iter()
+                    .find_map(|d| {
+                        rebuild_set_in(
+                            &*chain,
+                            &lid,
+                            &d.updates,
+                            network,
+                            &tx,
+                            height,
+                            &d.grounds,
+                            Some(&d.manifest),
+                        )
+                        .ok()
+                    })
+                    .ok_or(e)
+            })
         })
         .await;
         match set {
@@ -891,21 +1073,20 @@ impl crate::node::Node {
         // DEP-03 §Grounded arms: each disputant's grounds, judged here before the rebuild.
         // Boxed: judging a carried vault-spend proof can ask this again for the spend it cites.
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
-        let manifests = self.arm_manifests(ledger_id, 1).await;
+        let manifests = self.arm_manifests(ledger_id, 1, &updates).await;
+        let manifests = self.named_disputes(&updates, &manifests, height).await;
         let id_log = ledger_id.to_string();
         let verdict = tokio::task::spawn_blocking(move || {
             // DEP-03 §Arm manifests: a published arm set first, then (a judge without one) the
             // subsets of the latest arms, whose match is a valid set too.
             if !manifests.is_empty() {
-                match rebuild_matching_manifest(
-                    &*chain, &lid, &updates, network, &tx, height, &grounds, &manifests,
-                ) {
+                match rebuild_matching_manifest(&*chain, &lid, network, &tx, height, &manifests) {
                     Ok(i) => {
                         tracing::info!(
                             "{}'s spend {} rebuilds from its arm manifest ({} arms)",
                             &id_log[..8.min(id_log.len())],
                             &tx.compute_txid().to_string()[..16],
-                            manifests[i].len()
+                            manifests[i].manifest.len()
                         );
                         return Ok(());
                     }
@@ -1007,13 +1188,23 @@ mod tests {
         }
     }
 
-    /// Two seated entries naming different sequences: the fork point and every verdict, as
-    /// cl-deposits reads them.
+    /// What a member signs after the confiscation confirmed, dated before it: a lower entry, an arm
+    /// on it, another arm at the sequence the manifest names, or four below it. By the manifest of
+    /// the arms it was built from, every verdict holds.
     #[test]
     fn confiscation_entries_vector() {
         let text = include_str!("../../tests/vectors/confiscation_entries.txt");
-        assert_eq!(text.lines().filter(|l| l.starts_with("entry ")).count(), 2);
+        assert_eq!(text.lines().filter(|l| l.starts_with("entry ")).count(), 5);
         authorised_confiscation_cases(text, 6);
+    }
+
+    /// The same by a member that had not entered before (two of the quorum's five had not).
+    #[test]
+    fn confiscation_newcomer_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_newcomer.txt");
+        assert_eq!(text.lines().filter(|l| l.starts_with("entry ")).count(), 3);
+        assert_eq!(text.lines().filter(|l| l.starts_with("open ")).count(), 1);
+        authorised_confiscation_cases(text, 2);
     }
 
     /// A respectful confiscation of a dispute whose entries name different sequences pays the
@@ -1194,33 +1385,67 @@ mod tests {
                     &grounds,
                 )
             } else {
-                let m: Vec<(bitcoin::secp256k1::PublicKey, u64)> = manifest
-                    .split(',')
-                    .map(|e| {
-                        let (k, q) = e.split_once(':').unwrap();
-                        (
-                            bitcoin::secp256k1::PublicKey::from_slice(&hex::decode(k).unwrap())
-                                .unwrap(),
-                            q.parse().unwrap(),
+                let m = vector_manifest(manifest);
+                NamedDispute::of(&updates, &m, Some(h), |u| vector_grounds(u, &updates)).and_then(
+                    |d| {
+                        rebuild_matching_manifest(
+                            &chain,
+                            &lid,
+                            bitcoin::Network::Signet,
+                            &tx,
+                            Some(h),
+                            &[d],
                         )
-                    })
-                    .collect();
-                // The fixture's ruleset predates strict-lottery-v8; the manifest rule itself
-                // is what is checked here (rebuild_matching_manifest gates on the ruleset).
-                let scoped = deposits_core::rotation_order::dispute_scope(&updates);
-                rebuild_matching_in(
-                    &chain,
-                    &lid,
-                    &scoped,
-                    bitcoin::Network::Signet,
-                    &tx,
-                    Some(h),
-                    &grounds,
-                    Some(&m),
+                        .map(|_| ())
+                    },
                 )
             };
             assert_eq!(v.is_ok(), excused, "{name}: {v:?}");
         }
+    }
+
+    /// A vector's manifest: `armer:seq[:digest]`, comma-separated.
+    fn vector_manifest(m: &str) -> Vec<NamedArm> {
+        m.split(',')
+            .map(|e| {
+                let w: Vec<&str> = e.split(':').collect();
+                (
+                    bitcoin::secp256k1::PublicKey::from_slice(&hex::decode(w[0]).unwrap()).unwrap(),
+                    w[1].parse().unwrap(),
+                    w.get(2)
+                        .map(|d| hex::decode(d).unwrap().try_into().unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    /// Grounds as a node holding the ledger judges them: a carried NonConformingUpdate against the
+    /// original operator's chain in `all`.
+    fn vector_grounds(
+        updates: &[SignedLedgerUpdate],
+        all: &[SignedLedgerUpdate],
+    ) -> crate::node::armers::GroundsVerdicts {
+        use crate::node::armers::Verdict;
+        let origin = Custody::of(all).unwrap().operator();
+        let mut history: Vec<SignedLedgerUpdate> = all
+            .iter()
+            .filter(|u| u.operator_id == origin)
+            .cloned()
+            .collect();
+        history.sort_by_key(|u| u.sequence_number);
+        crate::node::armers::GroundsVerdicts::with_verifier(updates, |b| match &b.proof.evidence {
+            deposits_core::fraud::FraudEvidence::NonConformingUpdate { .. } => {
+                match deposits_core::fraud::verify_non_conforming_update(
+                    &b.proof,
+                    &history,
+                    &deposits_core::dep16::Dep16Authorizer::new(),
+                ) {
+                    Ok(()) => (Verdict::Grounded, "its proof verifies".into()),
+                    Err(e) => (Verdict::Ungrounded, e),
+                }
+            }
+            _ => (Verdict::Unknown, "not verified here".into()),
+        })
     }
 
     fn authorised_confiscation_cases(text: &str, expected_cases: usize) {
@@ -1231,8 +1456,14 @@ mod tests {
         let mut cases = Vec::new();
         // updates the accused signed beside its chain: every case again with each one added
         let mut siblings: Vec<(&str, SignedLedgerUpdate)> = Vec::new();
-        // a seated member's further DisputeEnter, and the fork point with it added
-        let mut entries: Vec<(&str, u64, SignedLedgerUpdate)> = Vec::new();
+        // the manifest each case was built from
+        let mut manifests: HashMap<&str, Vec<NamedArm>> = HashMap::new();
+        // what a member signs after the spend: the fork point of the manifest's dispute, the one
+        // every entry gives, and the updates
+        #[allow(clippy::type_complexity)]
+        let mut entries: Vec<(&str, u64, Option<u64>, Vec<SignedLedgerUpdate>)> = Vec::new();
+        // the same where an open hole is pinned: no case is excused
+        let mut holes: Vec<(&str, Vec<SignedLedgerUpdate>)> = Vec::new();
         for line in text
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
@@ -1254,10 +1485,22 @@ mod tests {
                     );
                 }
                 "case" => cases.push((w[1], w[2] == "1", w[3])),
+                "arms" => {
+                    manifests.insert(w[1], vector_manifest(w[2]));
+                }
+                "open" => holes.push((
+                    w[1],
+                    w[2].split(',')
+                        .map(|u| SignedLedgerUpdate::tlv_decode(&hex::decode(u).unwrap()).unwrap())
+                        .collect(),
+                )),
                 "entry" => entries.push((
                     w[1],
                     w[2].parse::<u64>().unwrap(),
-                    SignedLedgerUpdate::tlv_decode(&hex::decode(w[3]).unwrap()).unwrap(),
+                    w[3].parse::<u64>().ok(),
+                    w[4].split(',')
+                        .map(|u| SignedLedgerUpdate::tlv_decode(&hex::decode(u).unwrap()).unwrap())
+                        .collect(),
                 )),
                 "sibling" => siblings.push((
                     w[1],
@@ -1272,31 +1515,8 @@ mod tests {
         let lid: [u8; 32] = hex::decode(kv["ledger"]).unwrap().try_into().unwrap();
         let h: u32 = kv["spend_height"].parse().unwrap();
         assert_eq!(cases.len(), expected_cases);
-        // Grounds are judged as a node holding the ledger judges them: a carried
-        // NonConformingUpdate against the original operator's chain.
         let origin = Custody::of(&updates).unwrap().operator();
-        let mut history: Vec<SignedLedgerUpdate> = updates
-            .iter()
-            .filter(|u| u.operator_id == origin)
-            .cloned()
-            .collect();
-        history.sort_by_key(|u| u.sequence_number);
-        let grounds = crate::node::armers::GroundsVerdicts::with_verifier(&updates, |b| {
-            use crate::node::armers::Verdict;
-            match &b.proof.evidence {
-                deposits_core::fraud::FraudEvidence::NonConformingUpdate { .. } => {
-                    match deposits_core::fraud::verify_non_conforming_update(
-                        &b.proof,
-                        &history,
-                        &deposits_core::dep16::Dep16Authorizer::new(),
-                    ) {
-                        Ok(()) => (Verdict::Grounded, "its proof verifies".into()),
-                        Err(e) => (Verdict::Ungrounded, e),
-                    }
-                }
-                _ => (Verdict::Unknown, "not verified here".into()),
-            }
-        });
+        let grounds = vector_grounds(&updates, &updates);
         for (name, excused, hex_tx) in cases {
             let tx: Transaction =
                 bitcoin::consensus::deserialize(&hex::decode(hex_tx).unwrap()).unwrap();
@@ -1310,31 +1530,70 @@ mod tests {
                 &grounds,
             );
             assert_eq!(v.is_ok(), excused, "{name}: {v:?}");
-            for (which, fork_with, entry) in &entries {
-                let base_fork = dispute_last_valid_sequence(&updates).unwrap();
-                let mut with = updates.clone();
-                with.push(entry.clone());
-                let scoped = deposits_core::rotation_order::dispute_scope_final(&with, Some(h));
-                let view = dispute_view(&lid, &scoped).unwrap();
-                assert_eq!(
-                    dispute_last_valid_sequence(&view),
-                    Some(*fork_with),
-                    "the fork point with the entry {which}"
-                );
-                let p = rebuild_matching(
+            let judged = |updates: &[SignedLedgerUpdate],
+                          fork: Option<u64>,
+                          which: &str,
+                          excused: bool| {
+                let m = manifests.get(name).unwrap_or(&manifests["exact"]);
+                let d = NamedDispute::of(updates, m, Some(h), |u| vector_grounds(u, updates))
+                    .unwrap_or_else(|e| panic!("{name}, with {which}: {e}"));
+                if let Some(f) = fork {
+                    let view = dispute_view(&lid, &d.updates).unwrap();
+                    assert_eq!(
+                        dispute_last_valid_sequence(&view),
+                        Some(f),
+                        "the fork point of the manifest's dispute, with {which}"
+                    );
+                }
+                let v = rebuild_matching_manifest(
                     &chain,
                     &lid,
-                    &with,
                     bitcoin::Network::Signet,
                     &tx,
                     Some(h),
-                    &grounds,
+                    &[d],
                 );
-                assert_eq!(
-                    p.is_ok(),
-                    excused && *fork_with == base_fork,
-                    "{name}, with the entry {which}: {p:?}"
-                );
+                assert_eq!(v.is_ok(), excused, "{name}, by its manifest, with {which}: {v:?}");
+            };
+            if !manifests.is_empty() {
+                judged(&updates, None, "nothing", excused);
+            }
+            for (which, late) in &holes {
+                let with: Vec<SignedLedgerUpdate> = updates.iter().chain(late).cloned().collect();
+                judged(&with, None, which, false);
+            }
+            for (which, fork_named, fork_every, late) in &entries {
+                assert!(late.iter().all(|u| u.verify_authentic().is_ok()));
+                for first in [true, false] {
+                    let with: Vec<SignedLedgerUpdate> = if first {
+                        late.iter().chain(&updates).cloned().collect()
+                    } else {
+                        updates.iter().chain(late).cloned().collect()
+                    };
+                    judged(&with, Some(*fork_named), which, excused);
+                    let Some(every) = fork_every else { continue };
+                    let scoped = deposits_core::rotation_order::dispute_scope_final(&with, Some(h));
+                    let view = dispute_view(&lid, &scoped).unwrap();
+                    assert_eq!(
+                        dispute_last_valid_sequence(&view),
+                        Some(*every),
+                        "the fork point every entry gives, with {which}"
+                    );
+                    let p = rebuild_matching(
+                        &chain,
+                        &lid,
+                        &with,
+                        bitcoin::Network::Signet,
+                        &tx,
+                        Some(h),
+                        &grounds,
+                    );
+                    assert_eq!(
+                        p.is_ok(),
+                        excused && every == fork_named,
+                        "{name}, without a manifest, with {which}: {p:?}"
+                    );
+                }
             }
             for (which, sibling) in &siblings {
                 assert!(sibling.verify_authentic().is_ok() && sibling.operator_id == origin);

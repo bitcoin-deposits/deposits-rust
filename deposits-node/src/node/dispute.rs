@@ -4321,8 +4321,10 @@ impl Node {
                 continue;
             }
             // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
-            let paginated_updates =
-                deposits_core::rotation_order::dispute_scope(&paginated_updates);
+            // Of those, the ones our own arm set chains to give the fork point (§Arm manifests): what
+            // every voter checks and every judge rebuilds from the manifest we send.
+            let (paginated_updates, grounds, manifest) =
+                self.dispute_to_confiscate(&paginated_updates).await;
 
             // Extract DisputeArmed participants, quorum members, and reserves info.
             //
@@ -4446,8 +4448,6 @@ impl Node {
             // DEP-03 eligibility cut: armers whose replacement collateral
             // fails are excluded from the lottery rather than stalling it.
             let armer_set: super::armers::ArmerSet;
-            // DEP-03 §Grounded arms: each disputant's grounds, judged before the cut.
-            let grounds = self.grounds_verdicts(&paginated_updates).await;
             let participants: Vec<LotteryParticipant> =
                 match super::armers::eligible_armers_grounded(
                     &*self.wallet.chain_backend(),
@@ -4851,6 +4851,12 @@ impl Node {
 
             tracing::info!("  Signed {} rungs with our key", rungs.len());
 
+            // DEP-03 §Arm manifests: the arm set it was built from, before anyone can broadcast it,
+            // at the tier where our signature alone is enough too.
+            for r in &rungs {
+                self.publish_arm_manifest(&ledger_id, r, 1, &manifest).await;
+            }
+
             // Request signatures from other quorum members via Nostr
             let required_sigs = tier.threshold;
             tracing::info!(
@@ -4919,6 +4925,8 @@ impl Node {
                 "sweep_sighashes": sweep_sighashes.iter().map(hex::encode).collect::<Vec<_>>(),
                 // DEP-03 §Confiscation ladder: every rung, rung 0 first
                 "unsigned_rungs": unsigned_rungs,
+                // DEP-03 §Arm manifests: the arm set it was built from, for the voter to check
+                "arms": super::armers::manifest_json(&manifest),
             });
 
             let request_id = match self
@@ -4967,11 +4975,6 @@ impl Node {
                 .lock()
                 .unwrap()
                 .insert(ledger_prefix.to_string(), pending);
-            // DEP-03 §Arm manifests: the arm set we proposed from.
-            for r in &rungs {
-                self.publish_confiscation_manifest(&ledger_id, r, None)
-                    .await;
-            }
         }
     }
 
