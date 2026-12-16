@@ -3042,14 +3042,12 @@ impl LedgerState {
             }
         }
 
-        // DEP-05: obligations never exceed reserves, after any operation that raises the one
-        // (a credit, whichever way the value came in) or sets the other (a QuorumBegin).
-        // Collateral is not a cap on credits; it is a floor on the vault's split, checked at
-        // QuorumBegin.
-        if matches!(
-            operation,
-            LedgerOperation::MigrationCredit { .. } | LedgerOperation::QuorumBegin { .. }
-        ) {
+        // DEP-05: obligations never exceed reserves, after any credit (whichever way the
+        // value came in) and after a QuorumBegin, which sets the reserves. Collateral is not a
+        // cap on credits; it is a floor on the vault's split, checked at QuorumBegin. A
+        // MigrationCredit is not judged here: it draws on its accept's reservation and is
+        // backed by the migration output it records (DEP-20 §8.3), and the receiver owes it.
+        if matches!(operation, LedgerOperation::QuorumBegin { .. }) {
             let obligations = self.total_deposit_balance();
             if self.reserves_amount < obligations {
                 violations.push(ConformanceViolation::InsufficientReserves {
