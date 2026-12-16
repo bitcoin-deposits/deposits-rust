@@ -290,6 +290,43 @@ pub fn rebuild_arm_set(
     )
 }
 
+/// What the ledger owes its depositors (sats) at the dispute's fork point (DEP-06 §Authorised
+/// confiscation), from the dispute's `updates` ([`dispute_scope`]): the amount of a respectful
+/// confiscation's lottery output, for who builds it, who signs it and who judges it. Never our own
+/// fork's state, nor a sequence the proposer names: with entries naming different sequences those
+/// are other states, and the spend is no confiscation (vector confiscation_respectful_spread.txt).
+///
+/// [`dispute_scope`]: deposits_core::rotation_order::dispute_scope
+pub(crate) fn obligations_at_fork_point(
+    ledger_id: &[u8; 32],
+    updates: &[SignedLedgerUpdate],
+) -> Result<u64, String> {
+    let view = dispute_view(ledger_id, updates).ok_or("no LedgerOpen for this ledger")?;
+    let custody = Custody::of(&view).ok_or("no LedgerOpen for this ledger")?;
+    let fork_point = dispute_last_valid_sequence(&view).ok_or("no DisputeEnter")?;
+    replayed_obligations(&view, &custody, fork_point)
+}
+
+fn replayed_obligations(
+    view: &[SignedLedgerUpdate],
+    custody: &Custody,
+    fork_point: u64,
+) -> Result<u64, String> {
+    let mut state =
+        deposits_core::types::LedgerState::new(custody.first_operator(), String::new(), 0);
+    for u in view
+        .iter()
+        .filter(|u| u.sequence_number <= fork_point && custody.on_chain(u))
+    {
+        let op = LedgerOperation::tlv_decode(&u.message)
+            .map_err(|e| format!("decode at seq {}: {e}", u.sequence_number))?;
+        state = state
+            .apply_for(u, &op)
+            .map_err(|e| format!("replay seq {}: {e:?}", u.sequence_number))?;
+    }
+    Ok(state.total_deposit_balance() / 1000)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild_set_in(
     chain: &dyn ChainBackend,
@@ -397,21 +434,7 @@ fn rebuild_set_in(
     }
 
     // Obligations at the fork point, in sats.
-    let obligations_sats = {
-        let mut state =
-            deposits_core::types::LedgerState::new(custody.first_operator(), String::new(), 0);
-        for u in view
-            .iter()
-            .filter(|u| u.sequence_number <= fork_point && custody.on_chain(u))
-        {
-            let op = LedgerOperation::tlv_decode(&u.message)
-                .map_err(|e| format!("decode at seq {}: {e}", u.sequence_number))?;
-            state = state
-                .apply_for(u, &op)
-                .map_err(|e| format!("replay seq {}: {e:?}", u.sequence_number))?;
-        }
-        state.total_deposit_balance() / 1000
-    };
+    let obligations_sats = replayed_obligations(&view, &custody, fork_point)?;
     // On the reduced view this is the current dispute's voters; on the unreduced one (the
     // fallback in `rebuild_matching`) the reading before DEP-03 §"The dispute", which only
     // ever excuses more.
@@ -991,6 +1014,26 @@ mod tests {
         let text = include_str!("../../tests/vectors/confiscation_entries.txt");
         assert_eq!(text.lines().filter(|l| l.starts_with("entry ")).count(), 2);
         authorised_confiscation_cases(text, 6);
+    }
+
+    /// A respectful confiscation of a dispute whose entries name different sequences pays the
+    /// lottery what the ledger owes at the fork point: 2,000 sats at 6, not the 8,000 at 8 that
+    /// a member who entered there holds. What the builder uses is the same amount.
+    #[test]
+    fn confiscation_respectful_spread_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_respectful_spread.txt");
+        authorised_confiscation_cases(text, 2);
+        let mut lid = [0u8; 32];
+        let mut updates = Vec::new();
+        for line in text.lines() {
+            if let Some(h) = line.strip_prefix("update ") {
+                updates.push(SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap());
+            } else if let Some(h) = line.strip_prefix("ledger ") {
+                lid = hex::decode(h).unwrap().try_into().unwrap();
+            }
+        }
+        let scoped = deposits_core::rotation_order::dispute_scope(&updates);
+        assert_eq!(obligations_at_fork_point(&lid, &scoped), Ok(2000));
     }
 
     /// What the accused signs beside its chain, whenever and wherever, changes no verdict.
