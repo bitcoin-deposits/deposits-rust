@@ -136,6 +136,13 @@ pub trait LightningBackend: Send + Sync {
     /// (in-flight, failed, BOLT12, on-chain, etc.).
     fn get_payment_preimage(&self, payment_id_hex: &str) -> Result<Option<[u8; 32]>, Error>;
 
+    /// The preimage of an invoice this node issued, whether or not it has been paid over
+    /// Lightning: what settles a payment between two of our own deposits on the ledger. `None`
+    /// when the backend does not hold it (or gives it only once the invoice is settled).
+    fn own_invoice_preimage(&self, payment_hash_hex: &str) -> Result<Option<[u8; 32]>, Error> {
+        self.get_payment_preimage(payment_hash_hex)
+    }
+
     // ── Hold invoices (Lightning bridge — DEP-10 §Receive) ─────────────────
     //
     // A hold invoice is a BOLT-11 for an EXTERNALLY-supplied payment hash:
@@ -306,6 +313,21 @@ pub struct PaymentInfo {
     pub preimage_hex: Option<String>,
 }
 
+/// Marks an error as the backend's own answer to a pay request: it processed the request and
+/// declined or ended it. Any other error (a timeout, a dropped connection, a reply we could
+/// not read) says nothing about whether a payment is out.
+pub const REFUSED: &str = "[ln-refused] ";
+
+/// An error that is the backend's own answer to a pay request.
+pub fn refused(what: impl std::fmt::Display) -> Error {
+    Error::Wallet(format!("{REFUSED}{what}"))
+}
+
+/// Whether `e` is the backend's own answer ([`refused`]).
+pub fn is_refusal(e: &Error) -> bool {
+    e.to_string().contains(REFUSED)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaymentStatus {
     Pending,
@@ -402,8 +424,9 @@ pub fn from_env() -> Box<dyn LightningBackend> {
         ),
         Some("none") => Box::new(NoneBackend),
         Some("ldk") => Box::new(crate::ldk_backend::LdkBackend::from_env()),
+        // Built off the async workers: a blocking HTTP client may not be built on one.
         Some("lnd") => Box::new(
-            crate::lnd_backend::LndBackend::from_env()
+            crate::chain_backend::off_budget(crate::lnd_backend::LndBackend::from_env)
                 .unwrap_or_else(|e| panic!("LND backend init failed: {}", e)),
         ),
         Some("cln") => Box::new(

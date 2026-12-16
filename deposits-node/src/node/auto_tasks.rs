@@ -55,7 +55,8 @@ fn cached_list_payments(ttl: std::time::Duration) -> Result<PaymentsSnapshot, cr
 
 /// How stale a `list_payments` snapshot may be before a refresh. Decouples the
 /// LN poll from the (fast) periodic cadence so we don't re-dump every 5s.
-const LN_PAYMENTS_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+const LN_PAYMENTS_TTL: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 20 });
 
 impl Node {
     // Auto-Response Tasks
@@ -799,57 +800,32 @@ impl Node {
         let payments = match cached_list_payments(LN_PAYMENTS_TTL) {
             Ok(payments) => payments,
             Err(e) => {
-                // The LN node is unreachable — exactly when locks pile up. We
-                // can't reconcile succeeded/failed, but a lock past its
-                // fund-timeout can still be released: if the node is down the
-                // payment certainly isn't settling. Run a timeout-only sweep
-                // instead of bailing (which would leave funds locked forever
-                // whenever the backend is down).
+                // The Lightning node cannot be asked. That says nothing about a payment that
+                // is out (its HTLC is with the node's peers, not with our connection to the
+                // node), so nothing is released: a lock past its timeout was released here, and
+                // a payment settling meanwhile was then paid for twice.
                 tracing::warn!(
-                    "auto_complete_outbound: list_payments failed ({}); timeout-only sweep",
-                    e
+                    "auto_complete_outbound: list_payments failed ({}); {} lock(s) wait for the backend",
+                    e,
+                    open_locks.len()
                 );
-                for (ledger_id, payment_id, lock, current_block) in open_locks {
-                    let expired = matches!(
-                        (lock.timeout_height, current_block),
-                        (Some(t), cb) if cb > 0 && cb >= t
-                    );
-                    if !expired {
-                        continue;
-                    }
-                    let sequence = {
-                        let ledgers = self.handler.ledgers.lock().unwrap();
-                        match ledgers.get(&ledger_id) {
-                            Some(arc) => arc.read().unwrap().next_sequence(),
-                            None => continue,
-                        }
-                    };
-                    let op = deposits_core::messages::LedgerOperation::InvoiceFail {
-                        deposit_id: lock.deposit_id,
-                        payment_id,
-                        sequence_number: sequence,
-                        commitment: None,
-                    };
-                    match self.commit_operation(&ledger_id, op).await {
-                        Ok(_) => tracing::warn!(
-                            "auto_complete_outbound: lock {}… expired (LN down) — released {} msat",
-                            &hex::encode(payment_id)[..16],
-                            lock.amount
-                        ),
-                        Err(e) => tracing::error!(
-                            "auto_complete_outbound: failed to release expired lock {}…: {}",
-                            &hex::encode(payment_id)[..16],
-                            e
-                        ),
-                    }
-                }
                 return;
             }
         };
 
+        self.prune_ln_seen(
+            &open_locks
+                .iter()
+                .map(|(_, payment_id, _, _)| hex::encode(payment_id))
+                .collect(),
+        );
+
         for (ledger_id, payment_id, lock, current_block) in open_locks {
             let payment_hex = hex::encode(payment_id);
-            let matching = payments.iter().find(|p| p.id == payment_hex);
+            let matching = crate::node::ln_settle::decisive(&payments, &payment_hex);
+            if matching.is_some() {
+                self.mark_ln_seen(&payment_hex);
+            }
 
             match matching {
                 Some(p) if p.status == PaymentStatus::Succeeded => {
@@ -1063,51 +1039,76 @@ impl Node {
                         ),
                     }
                 }
-                _ => {
-                    // Not succeeded in LDK (pending or unknown). If the lock's
-                    // fund-lock timeout has passed, the invoice can no longer
-                    // settle, so release the depositor's funds with InvoiceFail
-                    // rather than leaving them locked forever. Only acts when the
-                    // lock carries a timeout_height (legacy None locks are left
-                    // alone) and the chain is past it.
-                    let expired = matches!(
-                        (lock.timeout_height, current_block),
-                        (Some(t), cb) if cb > 0 && cb >= t
+                Some(_) => {
+                    // In flight. Whatever the height: the payee, or a hop, can hold the HTLC
+                    // for as long as the route's timelocks allow, which the lock's timeout
+                    // does not bound. The lock waits for the backend's verdict.
+                    tracing::debug!(
+                        "auto_complete_outbound: payment {}... still in flight",
+                        &payment_hex[..16]
                     );
-                    if expired {
-                        let sequence = {
-                            let ledgers = self.handler.ledgers.lock().unwrap();
-                            match ledgers.get(&ledger_id) {
-                                Some(arc) => arc.read().unwrap().next_sequence(),
-                                None => continue,
-                            }
-                        };
-                        let op = deposits_core::messages::LedgerOperation::InvoiceFail {
-                            deposit_id: lock.deposit_id,
-                            payment_id,
-                            sequence_number: sequence,
-                            commitment: None,
-                        };
-                        match self.commit_operation(&ledger_id, op).await {
-                            Ok(_) => tracing::warn!(
-                                "auto_complete_outbound: lock {}… expired at height {} \
-                                 (current {}), LDK shows not-succeeded — released {} msat",
-                                &payment_hex[..16],
-                                lock.timeout_height.unwrap_or(0),
-                                current_block,
-                                lock.amount
-                            ),
-                            Err(e) => tracing::error!(
-                                "auto_complete_outbound: failed to release expired lock {}…: {}",
+                }
+                None => {
+                    // The backend answers and has no record of this hash.
+                    // An invoice of our own: settle both sides on the ledger.
+                    if self
+                        .pending_invoices
+                        .lock()
+                        .unwrap()
+                        .contains_key(&payment_id)
+                    {
+                        match self.settle_self_pay(&ledger_id, payment_id).await {
+                            Ok(Some(_)) => continue,
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!(
+                                "auto_complete_outbound: self-pay {}…: {}",
                                 &payment_hex[..16],
                                 e
                             ),
                         }
-                    } else {
+                    }
+                    // Never sent, or forgotten? Released only when it cannot be either: we
+                    // never saw a record of it (nor had its dispatch accepted), and the lock's
+                    // timeout, which lies past the invoice's own expiry, is behind us, so no
+                    // backend would begin paying it now. A lock without a timeout stays.
+                    let expired = matches!(
+                        (lock.timeout_height, current_block),
+                        (Some(t), cb) if cb > 0 && cb >= t
+                    );
+                    if !expired || self.ln_seen(&payment_hex) {
                         tracing::debug!(
-                            "auto_complete_outbound: payment {}... still pending",
+                            "auto_complete_outbound: payment {}... unknown to the backend; the lock waits",
                             &payment_hex[..16]
                         );
+                        continue;
+                    }
+                    let sequence = {
+                        let ledgers = self.handler.ledgers.lock().unwrap();
+                        match ledgers.get(&ledger_id) {
+                            Some(arc) => arc.read().unwrap().next_sequence(),
+                            None => continue,
+                        }
+                    };
+                    let op = deposits_core::messages::LedgerOperation::InvoiceFail {
+                        deposit_id: lock.deposit_id,
+                        payment_id,
+                        sequence_number: sequence,
+                        commitment: None,
+                    };
+                    match self.commit_operation(&ledger_id, op).await {
+                        Ok(_) => tracing::warn!(
+                            "auto_complete_outbound: lock {}… was never sent (no record at the \
+                             backend, timeout {} passed at {}) — released {} msat",
+                            &payment_hex[..16],
+                            lock.timeout_height.unwrap_or(0),
+                            current_block,
+                            lock.amount
+                        ),
+                        Err(e) => tracing::error!(
+                            "auto_complete_outbound: failed to release unsent lock {}…: {}",
+                            &payment_hex[..16],
+                            e
+                        ),
                     }
                 }
             }

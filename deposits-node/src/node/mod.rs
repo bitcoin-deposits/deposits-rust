@@ -824,6 +824,8 @@ mod reserve_rules_tests;
 #[cfg(test)]
 mod promise_policy_tests;
 #[cfg(test)]
+mod ln_settle_tests;
+#[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;
@@ -843,6 +845,7 @@ pub mod lottery_recovery;
 pub mod main_loop;
 pub mod operations;
 pub(crate) mod promise_policy;
+pub(crate) mod ln_settle;
 pub mod parked_proofs;
 pub mod rearm;
 pub mod replacement_collateral;

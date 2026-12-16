@@ -56,7 +56,14 @@ impl LndBackend {
         tls_cert_pem: Option<&[u8]>,
         insecure: bool,
     ) -> Result<Self, Error> {
-        let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30));
+        // How long we wait for LND's answer. `LND_HTTP_TIMEOUT_SECS` overrides the 30 s. Our
+        // giving up says nothing about what LND did with the request: a pay call blocks for as
+        // long as its HTLC is held.
+        let secs = std::env::var("LND_HTTP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
+        let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(secs));
         if insecure {
             builder = builder.danger_accept_invalid_certs(true);
         } else if let Some(pem) = tls_cert_pem {
@@ -437,7 +444,7 @@ impl LightningBackend for LndBackend {
         let body = serde_json::json!({ "payment_request": invoice });
         let resp: LndSendResp = self.post("/v1/channels/transactions", &body)?;
         if !resp.payment_error.is_empty() {
-            return Err(Error::Wallet(format!(
+            return Err(crate::lightning_backend::refused(format!(
                 "LND pay_invoice failed: {}",
                 resp.payment_error
             )));
@@ -452,7 +459,7 @@ impl LightningBackend for LndBackend {
         });
         let resp: LndSendResp = self.post("/v1/channels/transactions", &body)?;
         if !resp.payment_error.is_empty() {
-            return Err(Error::Wallet(format!(
+            return Err(crate::lightning_backend::refused(format!(
                 "LND pay_invoice_with_amount failed: {}",
                 resp.payment_error
             )));
@@ -496,6 +503,18 @@ impl LightningBackend for LndBackend {
                     .then_some(p.payment_preimage),
             })
             .collect())
+    }
+
+    fn own_invoice_preimage(&self, payment_hash_hex: &str) -> Result<Option<[u8; 32]>, Error> {
+        // LND holds the preimage of an invoice it issued from the start, settled or not.
+        let Some(invoice) = self.lookup_invoice(payment_hash_hex)? else {
+            return Ok(None);
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let bytes = STANDARD
+            .decode(&invoice.r_preimage)
+            .map_err(|e| Error::Wallet(format!("LND r_preimage base64: {}", e)))?;
+        Ok(<[u8; 32]>::try_from(bytes.as_slice()).ok())
     }
 
     fn get_payment_preimage(&self, payment_id_hex: &str) -> Result<Option<[u8; 32]>, Error> {
