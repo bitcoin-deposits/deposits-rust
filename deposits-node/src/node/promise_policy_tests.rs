@@ -29,11 +29,11 @@ fn cases() -> Vec<Case> {
         ("a stranger is given half of it", "offer", l, vec![], (D3, 8_000_000, false), Some(144), None),
         ("and not a msat more", "offer", l, vec![], (D3, 8_000_001, false), Some(144),
          Some("offer refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000")),
-        ("an offer open for more than a day", "offer", l, vec![], (D3, 1000, false), Some(145),
-         Some("offer refused: open for 145 blocks, the most is 144")),
+        ("an offer open for more than a week", "offer", l, vec![], (D3, 1000, false), Some(1009),
+         Some("offer refused: open for 1009 blocks, the most is 1008")),
         ("the lifetime is refused before anything else", "offer", l, vec![], (D3, 99_000_000, false), Some(100_000),
-         Some("offer refused: open for 100000 blocks, the most is 144")),
-        ("an offer open for a day", "offer", l, vec![], (D3, 1000, false), Some(144), None),
+         Some("offer refused: open for 100000 blocks, the most is 1008")),
+        ("an offer open for a week", "offer", l, vec![], (D3, 1000, false), Some(1008), None),
         ("the unbacked half is held: another stranger", "offer", l, full.clone(), (D3, 1, false), Some(6),
          Some("offer refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000")),
         ("the unbacked half is held: the owner of an empty deposit", "invoice", l, full.clone(), (D2, 1, true), None,
@@ -229,7 +229,7 @@ async fn a_strangers_offer_does_not_block_a_depositor() {
     let why = ask(60, 60, 16_000_000, 100_000).await;
     assert_eq!(
         why.as_deref(),
-        Some("offer refused: open for 100000 blocks, the most is 144")
+        Some("offer refused: open for 100000 blocks, the most is 1008")
     );
     // for a day: not all of it
     let why = ask(60, 60, 16_000_000, 144).await.unwrap();

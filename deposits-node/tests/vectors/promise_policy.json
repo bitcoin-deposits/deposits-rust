@@ -1,6 +1,6 @@
 {
   "description": "DEP-10 Obligation Limits, operator policy (an operator MAY refuse on these grounds; nothing here is judged). A ledger has `reserves`, `owed` to its deposits (`balances`: msat per deposit id, absent = 0 or not on the ledger) and `accepted` for an outstanding DormancyAccept, and `open` promises (unpaid invoices, open offers at their maximum), each `amount` msat to `deposit`, `owner` true when a key of that deposit's descriptor asked for it. `request` is one more, `what` an offer (open for `blocks_valid` blocks) or an invoice. `refusal` is the exact text the operator answers, or null. In order: (1) blocks_valid > max_offer_blocks; (2) owed + accepted + sum(open) + amount > reserves; (3) with unbacked(P) = sum(P) - sum over deposits of min(balance, what its owner asked for in P), and cap = floor((reserves - owed - accepted) * unbacked_share_bps / 10000): the request is refused when unbacked(open + request) > unbacked(open) and unbacked(open + request) > cap.",
-  "max_offer_blocks": 144,
+  "max_offer_blocks": 1008,
   "unbacked_share_bps": 5000,
   "cases": [
     {
@@ -61,7 +61,7 @@
       "refusal": "offer refused: 8000001 msat would be held for deposits that do not hold as much, the most is 8000000"
     },
     {
-      "name": "an offer open for more than a day",
+      "name": "an offer open for more than a week",
       "what": "offer",
       "reserves": 20000000,
       "owed": 4000000,
@@ -76,8 +76,8 @@
         "amount": 1000,
         "owner": false
       },
-      "blocks_valid": 145,
-      "refusal": "offer refused: open for 145 blocks, the most is 144"
+      "blocks_valid": 1009,
+      "refusal": "offer refused: open for 1009 blocks, the most is 1008"
     },
     {
       "name": "the lifetime is refused before anything else",
@@ -96,10 +96,10 @@
         "owner": false
       },
       "blocks_valid": 100000,
-      "refusal": "offer refused: open for 100000 blocks, the most is 144"
+      "refusal": "offer refused: open for 100000 blocks, the most is 1008"
     },
     {
-      "name": "an offer open for a day",
+      "name": "an offer open for a week",
       "what": "offer",
       "reserves": 20000000,
       "owed": 4000000,
@@ -114,7 +114,7 @@
         "amount": 1000,
         "owner": false
       },
-      "blocks_valid": 144,
+      "blocks_valid": 1008,
       "refusal": null
     },
     {

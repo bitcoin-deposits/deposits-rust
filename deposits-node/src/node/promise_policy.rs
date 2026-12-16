@@ -17,8 +17,10 @@
 use super::*;
 use deposits_core::types::DepositOfferStatus;
 
-/// The most blocks an offer stays open (about a day).
-pub(crate) const MAX_OFFER_BLOCKS: u64 = 144;
+/// The most blocks an offer stays open: about a week, as long as a lock may be held by default
+/// (`max_transfer_timeout_blocks`). Long enough for an exit that pays the offer to wait for its
+/// source's next rotation (DEP-20 §10).
+pub(crate) const MAX_OFFER_BLOCKS: u64 = 1008;
 /// Of the free room (reserves less obligations and an accepted migration), the share, in basis
 /// points, that promises not backed by their deposit's own balance may hold.
 pub(crate) const UNBACKED_SHARE_BPS: u64 = 5000;
