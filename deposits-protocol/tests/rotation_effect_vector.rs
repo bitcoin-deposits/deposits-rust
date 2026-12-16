@@ -58,6 +58,7 @@ fn rotation_effect_matches_the_shared_vector() {
     for c in v["cases"].as_array().unwrap() {
         let name = c["name"].as_str().unwrap();
         let mut l: Option<LedgerState> = None;
+        let mut history: Vec<SignedLedgerUpdate> = Vec::new();
         for s in c["steps"].as_array().unwrap() {
             steps += 1;
             let u = SignedLedgerUpdate::tlv_decode(

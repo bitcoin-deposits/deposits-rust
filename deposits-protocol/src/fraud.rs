@@ -1235,9 +1235,14 @@ pub fn verify_inactive_quorum_member_rooted(
     let qb_in_chain = chain
         .iter()
         .any(|u| u.sequence_number == qb.sequence_number && u.tlv_encode() == qb.tlv_encode());
-    let later_qb = chain
-        .iter()
-        .any(|u| u.sequence_number > qb.sequence_number && u.sequence_number <= lvs && is_qb(u));
+    // DEP-05 (confirmed-vault-v10): the QuorumBegin in effect at the fault; a pending
+    // rotation recorded since governs nothing.
+    let later_qb = match effective_quorum_begin_seq(&chain, lvs) {
+        Some(e) => e != qb.sequence_number,
+        None => chain.iter().any(|u| {
+            u.sequence_number > qb.sequence_number && u.sequence_number <= lvs && is_qb(u)
+        }),
+    };
     if qb.ledger_id != d_id
         || qb.operator_id != accused_op
         || !qb_in_chain
@@ -1395,8 +1400,17 @@ pub fn verify_quorum_expired(
     // Walk the accused's history and find the most recent QuorumBegin's
     // declared `quorum_expiry`. The fraud proof is bound to that exact
     // value — it can't fabricate an arbitrary one.
+    // DEP-05 (confirmed-vault-v10): the QuorumBegin in effect; a pending rotation's expiry is not.
+    let eff = accused_history
+        .iter()
+        .map(|u| u.sequence_number)
+        .max()
+        .and_then(|tip| effective_quorum_begin_seq(accused_history, tip));
     let mut last_begin_expiry: Option<u32> = None;
     for u in accused_history.iter() {
+        if eff.is_some_and(|e| u.sequence_number != e) {
+            continue;
+        }
         if let Ok(LedgerOperation::QuorumBegin { quorum_expiry, .. }) =
             LedgerOperation::tlv_decode(&u.message)
         {
@@ -2922,8 +2936,11 @@ pub fn governing_quorum_begin_seq(
 ) -> Option<u64> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
-    std::iter::once(fault)
-        .chain(history.iter())
+    // DEP-05 (confirmed-vault-v10): a rotation still pending at the fault governs nothing.
+    let all: Vec<crate::types::SignedLedgerUpdate> =
+        std::iter::once(fault).chain(history.iter()).cloned().collect();
+    let latest = all
+        .iter()
         .filter(|u| u.sequence_number <= fault.sequence_number)
         .filter(|u| {
             matches!(
@@ -2932,7 +2949,75 @@ pub fn governing_quorum_begin_seq(
             )
         })
         .map(|u| u.sequence_number)
-        .max()
+        .max();
+    effective_quorum_begin_seq(&all, fault.sequence_number).or(latest)
+}
+
+/// DEP-05 §When a rotation takes effect: the sequence of the `QuorumBegin` in effect after
+/// `at`, read from `history` (accepted updates, any order). Under `confirmed-vault-v10` a
+/// rotating QuorumBegin is pending until a `RotationConfirm` names it, and a `DisputeAcquire`
+/// voids what is pending; before it, the latest QuorumBegin. Agrees with the fold's
+/// `quorum_begin_sequence` (checked against rotation_effect.json); mirrors cl-deposits'
+/// `fr:effective-quorum-begin-seq`.
+pub fn effective_quorum_begin_seq(
+    history: &[crate::types::SignedLedgerUpdate],
+    at: u64,
+) -> Option<u64> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    let mut us: Vec<&crate::types::SignedLedgerUpdate> =
+        history.iter().filter(|u| u.sequence_number <= at).collect();
+    us.sort_by_key(|u| u.sequence_number);
+    us.dedup_by_key(|u| u.sequence_number);
+    let mut ruleset = String::new();
+    let mut vault_current = false;
+    let mut effective = None;
+    let mut pending: Vec<([u8; 32], u64, String)> = Vec::new();
+    for u in us {
+        // only these five kinds matter: skip decoding the rest (LedgerOpen 1, QuorumBegin 12,
+        // QuorumUpgrade 45, RotationConfirm 48, DisputeAcquire 55)
+        if !matches!(u.message.get(..3), Some([0, 1, 1 | 12 | 45 | 48 | 55])) {
+            continue;
+        }
+        match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::LedgerOpen {
+                protocol_version, ..
+            }) => ruleset = protocol_version.unwrap_or_default(),
+            Ok(LedgerOperation::QuorumBegin {
+                protocol_version, ..
+            }) => {
+                let pv = protocol_version.unwrap_or_default();
+                if crate::types::ruleset_confirmed_rotation(&ruleset) && vault_current {
+                    pending.push((u.content_hash, u.sequence_number, pv));
+                } else {
+                    effective = Some(u.sequence_number);
+                    ruleset = pv;
+                    vault_current = true;
+                }
+            }
+            Ok(LedgerOperation::RotationConfirm {
+                confirmed_quorum_begin,
+                ..
+            }) => {
+                if let Some((_, seq, pv)) =
+                    pending.iter().find(|(h, _, _)| *h == confirmed_quorum_begin).cloned()
+                {
+                    effective = Some(seq);
+                    ruleset = pv;
+                    pending.clear();
+                }
+            }
+            Ok(LedgerOperation::QuorumUpgrade {
+                new_protocol_version,
+            }) => ruleset = new_protocol_version,
+            Ok(LedgerOperation::DisputeAcquire { .. }) => {
+                vault_current = false;
+                pending.clear();
+            }
+            _ => {}
+        }
+    }
+    effective
 }
 
 /// Contagion (DEP-19 §5–6): everyone who signed a non-conforming update is
@@ -3411,6 +3496,16 @@ pub fn governing_service_response_blocks(
             _ => {}
         }
     }
+    // DEP-05: the QuorumBegin in effect at `at_seq` (a pending rotation's members govern nothing).
+    if let Some(e) = effective_quorum_begin_seq(history, at_seq) {
+        if let Some(Ok(LedgerOperation::QuorumBegin { quorum_members, .. })) = history
+            .iter()
+            .find(|u| u.sequence_number == e)
+            .map(|u| LedgerOperation::tlv_decode(&u.message))
+        {
+            members = quorum_members.iter().map(|m| m.pubkey).collect();
+        }
+    }
     members
         .iter()
         .filter_map(|m| declared.get(m).copied())
@@ -3803,9 +3898,16 @@ pub fn verify_unhonoured_obligation(
         Some(block_oracle),
     )?;
     let prefix = &owed.prefix;
+    // DEP-05: the vault in effect (under confirmed-vault-v10 a pending rotation's is not).
+    let eff = prefix
+        .iter()
+        .map(|u| u.sequence_number)
+        .max()
+        .and_then(|tip| effective_quorum_begin_seq(prefix, tip));
     let vault = prefix
         .iter()
         .rev()
+        .filter(|u| eff.is_none_or(|e| u.sequence_number == e))
         .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::QuorumBegin {
                 new_outpoint_txid,

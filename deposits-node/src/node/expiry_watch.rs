@@ -94,10 +94,16 @@ pub(crate) fn dispute_enter_last_valid(history: &[SignedLedgerUpdate]) -> Option
         })
 }
 
-/// The sequence of the latest `QuorumBegin` in a ledger's history.
+/// The sequence of the `QuorumBegin` in effect in a ledger's history: the latest, except that
+/// under confirmed-vault-v10 a rotation still pending is not in effect (DEP-05).
 pub(crate) fn latest_quorum_begin_seq(history: &[SignedLedgerUpdate]) -> Option<u64> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
+    if let Some(e) = history.iter().map(|u| u.sequence_number).max().and_then(|tip| {
+        deposits_core::fraud::effective_quorum_begin_seq(history, tip)
+    }) {
+        return Some(e);
+    }
     history.iter().rev().find_map(|u| {
         matches!(
             LedgerOperation::tlv_decode(&u.message),

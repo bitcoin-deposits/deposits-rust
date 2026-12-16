@@ -1003,6 +1003,32 @@ impl Node {
                         );
                     }
 
+                    // DEP-05 §When a rotation takes effect (confirmed-vault-v10): a
+                    // RotationConfirm only on our chain's word; a QuorumBegin supersedes a
+                    // pending rotation only after its ladder's window.
+                    if matches!(
+                        operation,
+                        LedgerOperation::RotationConfirm { .. } | LedgerOperation::QuorumBegin { .. }
+                    ) {
+                        let state = {
+                            let ledgers = self.handler.ledgers.lock().unwrap();
+                            ledgers
+                                .get(&request.ledger_id)
+                                .map(|arc| arc.read().unwrap().state.clone())
+                        };
+                        let judged = match (&operation, state) {
+                            (_, None) => Err("not yet: no replica of this ledger".to_string()),
+                            (LedgerOperation::RotationConfirm { .. }, Some(s)) => {
+                                self.check_rotation_confirm(&s, &operation)
+                            }
+                            (_, Some(s)) => self.check_supersession(&s),
+                        };
+                        if let Err(msg) = judged {
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
+                        }
+                    }
+
                     // For QuorumBegin, verify the referenced reserves outpoint
                     // exists on-chain, is unspent, has enough confirmations,
                     // and carries the declared value. Without this, a

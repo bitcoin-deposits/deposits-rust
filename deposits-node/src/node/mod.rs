@@ -770,6 +770,7 @@ pub mod acquire_rotation;
 pub(crate) mod acquisition_checks;
 pub(crate) mod acquisition_rules;
 pub mod armers;
+pub(crate) mod rotation_confirm;
 pub mod auto_tasks;
 pub mod confiscation_rebuild;
 pub mod coordination;

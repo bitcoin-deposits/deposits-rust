@@ -205,10 +205,13 @@ impl Custody {
         seq: u64,
     ) -> Option<&'a SignedLedgerUpdate> {
         let span = self.span_at(seq);
+        // DEP-05 (confirmed-vault-v10): a rotation still pending at `seq` governs nothing.
+        let effective = deposits_protocol::fraud::effective_quorum_begin_seq(updates, seq);
         updates
             .iter()
             .filter(|u| {
                 u.sequence_number <= seq
+                    && effective.is_none_or(|e| u.sequence_number <= e)
                     && span.acquired.is_none_or(|a| u.sequence_number > a)
                     && span.holds(u)
                     && op_is(&u.message, QUORUM_BEGIN)

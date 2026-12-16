@@ -2192,6 +2192,7 @@ impl Node {
                                     node.drive_migration_watch().await;
                                     node.drive_obligation_watch().await;
                                     node.rebroadcast_inflight_rotations().await;
+                                    node.drive_rotation_confirms().await;
                                 });
                             }
                         }
