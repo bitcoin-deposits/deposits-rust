@@ -59,6 +59,7 @@ fn rotation_effect_matches_the_shared_vector() {
         let name = c["name"].as_str().unwrap();
         let mut l: Option<LedgerState> = None;
         let mut history: Vec<SignedLedgerUpdate> = Vec::new();
+        let mut history: Vec<SignedLedgerUpdate> = Vec::new();
         for s in c["steps"].as_array().unwrap() {
             steps += 1;
             let u = SignedLedgerUpdate::tlv_decode(
@@ -88,6 +89,16 @@ fn rotation_effect_matches_the_shared_vector() {
                     state(&trial),
                     s["state"],
                     "{name} seq {}: state",
+                    u.sequence_number
+                );
+                history.push(u.clone());
+                assert_eq!(
+                    deposits_protocol::fraud::effective_quorum_begin_seq(
+                        &history,
+                        u.sequence_number
+                    ),
+                    trial.quorum_begin_sequence,
+                    "{name} seq {}: the history's effective QuorumBegin is the fold's",
                     u.sequence_number
                 );
                 l = Some(trial);
