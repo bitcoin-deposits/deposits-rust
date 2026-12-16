@@ -1256,6 +1256,9 @@ impl Node {
         let custody = deposits_core::custody::Custody::of(&updates)
             .ok_or_else(|| "no LedgerOpen at seq 0".to_string())?;
         let operator = custody.operator();
+        // The dispute's fork point, as the judge reads it; what the proposer sent may be its own
+        // fork's (DEP-06 §Authorised confiscation).
+        let last_valid_sequence = custody.fork_point(&updates).unwrap_or(last_valid_sequence);
         let governing = custody
             .quorum_begin_at(&updates, last_valid_sequence)
             .map(|u| u.sequence_number);

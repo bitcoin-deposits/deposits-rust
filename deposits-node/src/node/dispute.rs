@@ -4415,15 +4415,20 @@ impl Node {
                 None => proof_type.map(|pt| pt.is_respectful()).unwrap_or(false),
             };
 
-            let obligations_sats = {
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers
-                    .get(&ledger_key)
-                    .map(|arc| {
-                        // total_deposit_balance is in msats; round down to sats.
-                        arc.read().unwrap().state.total_deposit_balance() / 1000
-                    })
-                    .unwrap_or(0)
+            // DEP-06: the state at the dispute's fork point, as the judge replays it; our own
+            // fork may have entered at another sequence.
+            let obligations_sats = match hex::decode(&ledger_id)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or_else(|| "not a ledger id".to_string())
+                .and_then(|id| {
+                    super::confiscation_rebuild::obligations_at_fork_point(&id, &paginated_updates)
+                }) {
+                Ok(o) => o,
+                Err(e) => {
+                    tracing::error!("Obligations of {} at its fork point: {}", ledger_prefix, e);
+                    continue;
+                }
             };
 
             // DEP-06 §Confiscation obligations: sweep the migration outputs at the vault's
