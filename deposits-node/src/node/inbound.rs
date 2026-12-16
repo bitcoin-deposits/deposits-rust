@@ -54,7 +54,12 @@ impl Node {
         let is_cosign_request = about == Some(About::Cosigned);
         let ours_to_answer = match about {
             // Broadcast, and only the operator answers.
-            Some(About::Operated) => self.is_operator_of_ledger(&request.ledger_id),
+            Some(About::Operated) => {
+                self.is_operator_of_ledger(&request.ledger_id)
+                    // a consent request that names us (above) at a ledger we do not operate is
+                    // told so, and the asker tries another (DEP-05 §Consent)
+                    || (request.action == "consent_request" && request.addressee.is_some())
+            }
             Some(About::Held) | None => is_our_ledger,
             // We may know a ledger we cosign only by our QuorumJoin record: asked below.
             Some(About::Cosigned) | Some(About::Any) | Some(About::Node) => true,
@@ -1408,7 +1413,13 @@ impl Node {
                 .disputing_quorum()
                 .iter()
                 .any(|m| m.pubkey == self.node_id);
-            let quorum_expiry = l.state.quorum_expiry;
+            // A custodian that has begun no quorum: the expiry is the ended quorum's, and no
+            // ground against it (DEP-06 §Phase 4). We do not join a peer's dispute on it.
+            let quorum_expiry = if l.state.awaits_custodian_begin() {
+                None
+            } else {
+                l.state.quorum_expiry
+            };
             let tip_seq = l.state.sequence;
             (we_are_operator, we_are_member, quorum_expiry, tip_seq)
         };
@@ -1563,6 +1574,13 @@ impl Node {
         // §Grounded arms) only once we hold a proof to cite; without one we would not enter.
         if let Err(why) = self.notice_is_a_members(&dispute) {
             tracing::warn!("Ignoring the dispute notice: {why}");
+            return;
+        }
+        // A lapsed quorum is no lead against a custodian that has begun none (DEP-06 §Phase 4).
+        if super::expiry_watch::is_expiry_reason(&dispute.reason)
+            && self.awaits_custodian_begin(&dispute.ledger_id)
+        {
+            tracing::info!("Ignoring the dispute notice: its custodian has begun no quorum to lapse");
             return;
         }
         if self.ledger_grounds_arms(&dispute.ledger_id)
@@ -1784,9 +1802,9 @@ impl Node {
                     if challenge_update.is_some() {
                         match self
                             .nostr
-                            .fetch_spend_challenge_events(
-                                deposits_nostr::KIND_CHALLENGE_ANSWER,
+                            .fetch_challenge_answers(
                                 spent_ledger_id,
+                                &self.parties_held(spent_ledger_id),
                             )
                             .await
                         {

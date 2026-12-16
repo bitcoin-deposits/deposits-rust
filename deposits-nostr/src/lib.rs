@@ -385,6 +385,46 @@ pub fn delegation_names_at(
         && now <= until.saturating_add(slack)
 }
 
+/// How many of one quorum member's challenge answers are read, newest first: a member publishes one
+/// per rung of each confiscation and re-arm spend it signs.
+pub const ANSWERS_PER_MEMBER: usize = 64;
+/// How many are read of everyone who is not a member, together.
+pub const ANSWERS_OF_OTHERS: usize = 32;
+
+/// `events` (challenge answers) within the bounds of [`ANSWERS_PER_MEMBER`] and
+/// [`ANSWERS_OF_OTHERS`], whatever a relay returned: each event once, its signature checked, the
+/// newest of each member's, then of the rest.
+fn bounded_answers(
+    mut events: Vec<Event>,
+    members: &[nostr_sdk::PublicKey],
+    ledger_id: &str,
+) -> Vec<(nostr_sdk::PublicKey, serde_json::Value)> {
+    events.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
+    events.dedup_by_key(|e| e.id);
+    let mut taken: std::collections::HashMap<Option<nostr_sdk::PublicKey>, usize> = Default::default();
+    let (mut of_members, mut of_others) = (Vec::new(), Vec::new());
+    for e in events {
+        let who = members.contains(&e.pubkey).then_some(e.pubkey);
+        let (cap, out) = match who {
+            Some(_) => (ANSWERS_PER_MEMBER, &mut of_members),
+            None => (ANSWERS_OF_OTHERS, &mut of_others),
+        };
+        let n = taken.entry(who).or_default();
+        if *n >= cap || e.verify().is_err() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&e.content) else {
+            continue;
+        };
+        if v.get("challenged_ledger_id").and_then(|l| l.as_str()) == Some(ledger_id) {
+            *n += 1;
+            out.push((e.pubkey, v));
+        }
+    }
+    of_members.append(&mut of_others);
+    of_members
+}
+
 /// Whether `update` carries `ledger_id` (a ledger id in hex, or a longer key that starts with
 /// one). A relay returns whatever was published under the ledger's tag: an authentic update of
 /// another ledger, tagged with this one, is not this ledger's.
@@ -2031,6 +2071,14 @@ impl NostrTransport {
             .insert(ledger_tag(&ledger_id).to_string());
     }
 
+    /// Whether `ledger_id` is in the interested set: whether its requests reach us whoever they name.
+    pub fn is_interested_in(&self, ledger_id: &str) -> bool {
+        self.interested_ledgers
+            .read()
+            .unwrap()
+            .contains(ledger_tag(ledger_id))
+    }
+
     /// Remove a ledger ID from the interested set.
     pub fn remove_interested_ledger(&self, ledger_id: &str) {
         self.interested_ledgers
@@ -2607,6 +2655,20 @@ impl NostrTransport {
         action: &str,
         params: serde_json::Value,
     ) -> Result<String, Error> {
+        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, |_| ())
+            .await
+    }
+
+    /// [`Self::send_agent_request_on_ledger`], handing the request's id to `note` before it is
+    /// published: an answer can come back before the publish itself returns.
+    pub async fn send_agent_request_noted(
+        &self,
+        agent_pubkey: &str,
+        ledger_id: &str,
+        action: &str,
+        params: serde_json::Value,
+        note: impl FnOnce(&str),
+    ) -> Result<String, Error> {
         let content = serde_json::to_string(&params)
             .map_err(|e| Error::Serialization(format!("Failed to serialize params: {}", e)))?;
 
@@ -2638,6 +2700,7 @@ impl NostrTransport {
         // missed — same race as send_ledger_request handles.
         self.await_from(&event_id, &p_tag_value);
         self.subscribe_to_response(&event_id).await?;
+        note(&event_id);
 
         self.send_event_with_timeout(event)
             .await
@@ -4056,7 +4119,8 @@ impl NostrTransport {
     /// another source. `0` means "unknown" — wallets ignore the
     /// height in that case.
     /// DEP-06 §Spend challenge: publish a challenge (Kind 9111) or an answer (Kind 9112) of a
-    /// spend of `ledger_id`'s vault, tagged with that ledger.
+    /// spend of `ledger_id`'s vault, tagged with that ledger. Signed by the operator key, which
+    /// is what a quorum member's answer is kept by ([`Self::fetch_challenge_answers`]).
     pub async fn publish_spend_challenge_event(
         &self,
         kind: u16,
@@ -4075,7 +4139,7 @@ impl NostrTransport {
         } else {
             content["updates"] = serde_json::json!(updates_b64);
         }
-        let event = EventBuilder::new(Kind::Custom(kind), content.to_string())
+        let builder = EventBuilder::new(Kind::Custom(kind), content.to_string())
             .tag(Tag::custom(
                 TagKind::SingleLetter(TAG_LEDGER_REQ),
                 [ledger_id],
@@ -4083,9 +4147,8 @@ impl NostrTransport {
             .tag(Tag::custom(
                 TagKind::SingleLetter(TAG_LEDGER_ID),
                 [ledger_tag(ledger_id)],
-            ))
-            .sign_with_keys(&self.keys)
-            .map_err(|e| Error::Nostr(format!("Failed to sign challenge event: {}", e)))?;
+            ));
+        let event = self.sign_as_operator(builder).await?;
         let event_id = event.id.to_hex();
         self.send_event_with_timeout(event)
             .await
@@ -4094,7 +4157,8 @@ impl NostrTransport {
     }
 
     /// DEP-03 §Arm manifests: a Challenge Answer (Kind 9112) carrying the arm set (`round`, `arms`
-    /// [{armer, seq}]) the spend `txid_hex` was built from, and no updates.
+    /// [{armer, seq, digest}]) the spend `txid_hex` was built from, and no updates. Signed by the
+    /// operator key, as every answer.
     pub async fn publish_arm_manifest_event(
         &self,
         ledger_id: &str,
@@ -4111,7 +4175,7 @@ impl NostrTransport {
             "round": round,
             "arms": arms,
         });
-        let event = EventBuilder::new(Kind::Custom(KIND_CHALLENGE_ANSWER), content.to_string())
+        let builder = EventBuilder::new(Kind::Custom(KIND_CHALLENGE_ANSWER), content.to_string())
             .tag(Tag::custom(
                 TagKind::SingleLetter(TAG_LEDGER_REQ),
                 [ledger_id],
@@ -4119,9 +4183,8 @@ impl NostrTransport {
             .tag(Tag::custom(
                 TagKind::SingleLetter(TAG_LEDGER_ID),
                 [ledger_tag(ledger_id)],
-            ))
-            .sign_with_keys(&self.keys)
-            .map_err(|e| Error::Nostr(format!("Failed to sign arm manifest: {}", e)))?;
+            ));
+        let event = self.sign_as_operator(builder).await?;
         let event_id = event.id.to_hex();
         self.send_event_with_timeout(event)
             .await
@@ -4149,6 +4212,44 @@ impl NostrTransport {
             .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.content).ok())
             .filter(|v| v.get("challenged_ledger_id").and_then(|l| l.as_str()) == Some(ledger_id))
             .collect())
+    }
+
+    /// DEP-06 §Spend challenge: the answers (Kind 9112) published for spends of `ledger_id`'s
+    /// vault, as their JSON contents, each with its author. Anyone may publish one, and a relay
+    /// returns its newest few hundred, so a stranger's flood hid an honest signer's. Every one of
+    /// `members` (the x-only keys of the ledger's quorums) is asked for by name and has
+    /// [`ANSWERS_PER_MEMBER`] of its own; everyone else shares [`ANSWERS_OF_OTHERS`]. The members'
+    /// come first.
+    pub async fn fetch_challenge_answers(
+        &self,
+        ledger_id: &str,
+        members: &[[u8; 32]],
+    ) -> Result<Vec<(nostr_sdk::PublicKey, serde_json::Value)>, Error> {
+        let members: Vec<nostr_sdk::PublicKey> = members
+            .iter()
+            .filter_map(|m| nostr_sdk::PublicKey::from_slice(m).ok())
+            .collect();
+        let of = || {
+            Filter::new()
+                .kind(Kind::Custom(KIND_CHALLENGE_ANSWER))
+                .custom_tag(TAG_LEDGER_REQ, [ledger_id])
+        };
+        let mut filters: Vec<Filter> = members
+            .iter()
+            .map(|m| of().author(*m).limit(ANSWERS_PER_MEMBER))
+            .collect();
+        filters.push(of().limit(ANSWERS_OF_OTHERS));
+        let mut events: Vec<Event> = Vec::new();
+        // A relay refuses a request of too many filters (strfry's default is 200, others' 10).
+        for chunk in filters.chunks(10) {
+            let got = self
+                .client
+                .fetch_events(chunk.to_vec(), Some(std::time::Duration::from_secs(10)))
+                .await
+                .map_err(|e| Error::Nostr(format!("Failed to fetch challenge answers: {}", e)))?;
+            events.extend(got.into_iter());
+        }
+        Ok(bounded_answers(events, &members, ledger_id))
     }
 
     /// Publish one signed rung of a recorded rotation (Kind 9107, DEP-03 §"Rotation ordering",
@@ -5418,6 +5519,17 @@ impl NostrTransport {
                         .pubkey(op_pk),
                 );
             }
+        }
+
+        // Requests that name us (`#p`), whatever ledger they name: one at a ledger we do not operate,
+        // and so are not subscribed to, is answered with that, not silence (DEP-05 §Consent).
+        let since = nostr_sdk::Timestamp::now() - 5;
+        for f in filters.clone() {
+            filters.push(
+                f.remove_kinds([Kind::EncryptedDirectMessage])
+                    .kind(Kind::Custom(KIND_LEDGER_REQUEST))
+                    .since(since),
+            );
         }
 
         self.client

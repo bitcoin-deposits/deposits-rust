@@ -169,6 +169,14 @@ async fn a_winner_credits_and_splices_a_migration_of_its_own() {
         w.publish(&w.w, u).await;
     }
     let source = hex::encode(src.id);
+    // a publish returns once the update is on its socket, and the credit reads the chain over
+    // another: wait until the relay serves all of it
+    for _ in 0..100 {
+        if w.w.node.receiver_history(&source).await.len() == src.updates.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let credited = own(&w, "dormancy_credit", serde_json::json!({ "source": source })).await;
     credited.unwrap();
     let state = w.w.ledger(&w.id).state;
