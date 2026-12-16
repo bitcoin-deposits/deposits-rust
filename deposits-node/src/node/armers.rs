@@ -1719,7 +1719,11 @@ impl crate::node::Node {
         // DEP-03 "When the set is final": once the confiscation confirmed, arms above its
         // block do not count (a restarted member's late re-arm moved E past it), and neither do
         // DisputeEnters (their grounds convict nobody: regtest 12bc96d2, 2026-11-21).
-        let confiscated_at = super::lottery_recovery::confiscation_height(&*chain, &raw);
+        let confiscated_at = super::lottery_recovery::confiscation_height(
+            &*chain,
+            &raw,
+            self.acquisition_confs().max(1),
+        );
         let updates = deposits_core::rotation_order::dispute_scope_final(&raw, confiscated_at);
         let updates: &[SignedLedgerUpdate] = &updates;
         // DEP-03 §Grounded arms: each disputant's grounds, judged here.
