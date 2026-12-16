@@ -2191,13 +2191,7 @@ impl Node {
             }
             let deepest = rungs
                 .iter()
-                .filter_map(|t| {
-                    self.wallet
-                        .get_outpoint_value_and_confs(bitcoin::Txid::from_byte_array(*t), 0)
-                        .ok()
-                        .flatten()
-                })
-                .map(|(_, c)| c)
+                .map(|t| self.tx_confs(bitcoin::Txid::from_byte_array(*t)))
                 .max()
                 .unwrap_or(0);
             if deepest >= 1 {
@@ -2236,6 +2230,21 @@ impl Node {
     /// DEP-03 §Fee ladder: blocks a rung may stay unconfirmed before the next replaces it.
     const RUNG_BUMP_BLOCKS: u32 = 6;
 
+    /// Confirmations of `txid` itself on the best chain as it is now (0: in no block), whether
+    /// or not its outputs are spent since. A rung is waited on by this, not by its new vault's
+    /// unspent output: a vault spent before its rung settled read as unconfirmed for good, and
+    /// the rung was held and sent again every pass.
+    pub(crate) fn tx_confs(&self, txid: bitcoin::Txid) -> u32 {
+        let backend = self.wallet.chain_backend();
+        match (
+            backend.get_tx_block_height(&txid),
+            backend.get_tip_height(),
+        ) {
+            (Ok(Some(at)), Ok(tip)) if at <= tip => tip - at + 1,
+            _ => 0,
+        }
+    }
+
     pub(crate) fn rebroadcast_held_rotations(&self) {
         let held: Vec<(bitcoin::Txid, crate::handler::InflightRotation)> = self
             .handler
@@ -2254,13 +2263,7 @@ impl Node {
                 .rungs
                 .iter()
                 .flatten()
-                .filter_map(|tx| {
-                    self.wallet
-                        .get_outpoint_value_and_confs(tx.compute_txid(), 0)
-                        .ok()
-                        .flatten()
-                })
-                .map(|(_, c)| c)
+                .map(|tx| self.tx_confs(tx.compute_txid()))
                 .max()
                 .unwrap_or(0);
             if deepest >= settled {
