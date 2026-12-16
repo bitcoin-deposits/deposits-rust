@@ -1629,7 +1629,9 @@ impl Node {
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
     ) -> Result<(), String> {
-        let r = self.verify_fraud_broadcast_inner(broadcast, false).await;
+        let r = self
+            .verify_fraud_broadcast_inner(broadcast, None)
+            .await;
         if r.is_ok() {
             remember_broadcast(broadcast);
         }
@@ -1639,18 +1641,22 @@ impl Node {
     /// DEP-03 §Grounded arms: a carried proof's evidence verifies (DEP-06 §Verification, the
     /// per-type check). Its embedding is not asked for: the `DisputeEnter` that carries it is a
     /// signed, dated update on a fork of the accused ledger, which is what an embedding gives.
+    /// It is judged on the chain that fork left, at `last_valid_sequence`.
     pub(crate) async fn verify_fraud_grounds(
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
+        last_valid_sequence: u64,
     ) -> Result<(), String> {
-        self.verify_fraud_broadcast_inner(broadcast, true).await
+        self.verify_fraud_broadcast_inner(broadcast, Some(last_valid_sequence))
+            .await
     }
 
     async fn verify_fraud_broadcast_inner(
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
-        evidence_only: bool,
+        grounds_at: Option<u64>,
     ) -> Result<(), String> {
+        let evidence_only = grounds_at.is_some();
         // A log we keep but do not vouch for proves nothing.
         let id = &broadcast.proof.ledger_id;
         let before = fraud_proof_last_valid_seq(&broadcast.proof.evidence, id, u64::MAX);
@@ -1963,6 +1969,7 @@ impl Node {
         // Structural + embedding + causal chain + per-type evidence — all in
         // the protocol-layer verifier so unit tests exercise the same path.
         struct DaemonLedgers<'a> {
+            answers_through: u64,
             fork_pool: &'a [deposits_core::types::SignedLedgerUpdate],
             sources: &'a [Vec<deposits_core::types::SignedLedgerUpdate>],
             handler: &'a Arc<crate::handler::DepositsHandler>,
@@ -1972,6 +1979,9 @@ impl Node {
             >,
         }
         impl<'a> deposits_core::fraud::LedgerProvider for DaemonLedgers<'a> {
+            fn answers_through(&self) -> u64 {
+                self.answers_through
+            }
             fn source_chains(
                 &self,
                 _: &[u8; 32],
@@ -2040,6 +2050,7 @@ impl Node {
         // an await — keeps this helper usable from spawned (Send) tasks like
         // the confiscation driver.
         let provider = DaemonLedgers {
+            answers_through: grounds_at.unwrap_or(u64::MAX),
             fork_pool: &fork_pool,
             sources: &sources,
             handler: &self.handler,
@@ -2185,6 +2196,12 @@ impl Node {
                     &ledger_id[..16.min(ledger_id.len())],
                     why
                 );
+                if deposits_core::fraud::is_migration_proof(&broadcast.proof)
+                    && current_operator == Some(self.node_id)
+                    && self.verify_fraud_broadcast_locally(broadcast).await.is_ok()
+                {
+                    self.answer_accusation(broadcast).await;
+                }
                 return;
             }
         }
@@ -2194,7 +2211,9 @@ impl Node {
         // on-chain WinnerCollateralDeviation step) before acting on it.
         let proof_hash_hex = hex::encode(broadcast.proof.proof_hash());
         let recent_key = RecentVerified::key(broadcast);
-        let recently_verified = recent_key.is_some_and(|k| {
+        // One that can still be answered is judged afresh each time.
+        let answerable = deposits_core::fraud::is_migration_proof(&broadcast.proof);
+        let recently_verified = !answerable && recent_key.is_some_and(|k| {
             self.recent_verified_proofs
                 .lock()
                 .unwrap()
@@ -2277,10 +2296,16 @@ impl Node {
                 return;
             }
             self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
+            if answerable {
+                self.forget_accusation(broadcast);
+            }
             tracing::warn!("Fraud proof rejected ({}...): {}", &proof_hash_hex[..16], e);
             return;
         }
         self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
+        if self.awaits_answer(broadcast) {
+            return;
+        }
 
         match &broadcast.embedding {
             Some(embedding) if broadcast.proof.requires_embedding() => {
@@ -4042,7 +4067,7 @@ impl crate::node::Node {
             let v = match class {
                 GroundsClass::Expiry => (Verdict::Grounded, "an expiry ground".to_string()),
                 GroundsClass::Ungrounded(w) => (Verdict::Ungrounded, w),
-                GroundsClass::Verify(b) => match self.verify_fraud_grounds(&b).await {
+                GroundsClass::Verify(b, lvs) => match self.verify_fraud_grounds(&b, lvs).await {
                     Ok(()) => (Verdict::Grounded, "its proof verifies".to_string()),
                     Err(e)
                         if e.contains("not available")

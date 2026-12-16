@@ -355,6 +355,17 @@ impl Receiver {
             sender: String::new(),
         };
         self.m.node.handle_fraud_proof(said).await;
+        self.disputes()
+    }
+
+    /// Whether the member disputes once its watch has passed over what it waits for.
+    async fn driven(&self, p: &FraudProof) -> bool {
+        assert!(!self.disputes(), "{:?}", p.proof_type);
+        self.m.node.drive_accusations().await;
+        self.disputes()
+    }
+
+    fn disputes(&self) -> bool {
         let id = hex::encode(self.chain.id);
         let ledgers = self.m.node.handler.ledgers.lock().unwrap();
         ledgers.keys().any(|k| k.starts_with(&id) && *k != id)
@@ -436,8 +447,48 @@ async fn a_receiver_that_credits_nothing_is_convicted_on_its_sources_chain() {
         } else {
             w.publish(&w.src).await;
         }
-        assert!(w.receives(&p).await, "carried: {carried}");
+        // its window to answer runs from here, the first time this member could judge it
+        assert!(!w.receives(&p).await, "its window is open");
+        let window = deposits_core::fraud::answer_window(&p, &w.chain.updates);
+        w.net.mine(window - 1, &[&w.m]);
+        assert!(!w.driven(&p).await, "nor a block before it closes");
+        // a member that restarts remembers when it was
+        *w.m.node.accusations.lock().unwrap() = None;
+        w.net.mine(1, &[&w.m]);
+        assert!(w.driven(&p).await, "carried: {carried}");
     }
+}
+
+/// A `MigrationCredit` recorded after the proof update, and after the proof was judged, answers it.
+/// A `DisputeEnter` is judged on the chain it forked from, which nothing signed later changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_credit_answers_the_proof() {
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.goes_on();
+    let p = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+    assert!(!w.receives(&p).await);
+    let forked_at = w.chain.updates.last().unwrap().sequence_number;
+    let (source_notice_update, source_qb_update) = pair(&w.src);
+    let credit = LedgerOperation::MigrationCredit {
+        source_notice_update,
+        source_qb_update,
+        confiscation_tx: None,
+    };
+    w.signs(credit, 181);
+    w.m.hold(&w.chain);
+    let b = FraudBroadcast {
+        embedding: None,
+        causal_chain: vec![],
+        proof: p.clone(),
+    };
+    let grounds = |lvs| w.m.node.verify_fraud_grounds(&b, lvs);
+    assert_eq!(grounds(forked_at).await, Ok(()));
+    let no = grounds(forked_at + 1).await.unwrap_err();
+    assert!(no.contains("credited"), "{no}");
+    w.net.mine(200, &[&w.m]);
+    assert!(!w.driven(&p).await, "credited before its window closed");
+    assert!(!w.receives(&p).await, "nor when it is told again");
 }
 
 /// The chain the relays give of a ledger its reader holds no replica of is its operator's, whatever

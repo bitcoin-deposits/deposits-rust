@@ -730,6 +730,8 @@ pub struct Node {
 
     /// Last block the vault-spend watch has scanned (`node::vault_watch`).
     pub(crate) vault_scanned: Mutex<Option<u32>>,
+    /// Migration proofs whose accused may still answer ([`accusations`]).
+    pub(crate) accusations: Mutex<accusations::Accusations>,
     /// Ledgers whose vault theft we already reported: once each.
     pub(crate) reported_vault_spends: Mutex<std::collections::HashSet<String>>,
     /// Thefts (`ledger:txid`) whose proofs we still owe; persisted with the scan height.
@@ -902,6 +904,7 @@ pub mod main_loop;
 pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;
+pub(crate) mod accusations;
 pub mod parked_proofs;
 pub mod rearm;
 pub mod residue;

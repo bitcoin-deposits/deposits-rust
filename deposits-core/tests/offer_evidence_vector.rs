@@ -84,5 +84,5 @@ fn offer_evidence_matches_cl() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert_eq!(v["cases"].as_array().unwrap().len(), 63);
+    assert_eq!(v["cases"].as_array().unwrap().len(), 64);
 }

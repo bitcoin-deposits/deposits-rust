@@ -266,6 +266,45 @@ impl Node {
         }
     }
 
+    /// DEP-20 §8.3 receiver: resolve `ledger_id`'s accept with positive evidence, the notice
+    /// carrying it and the `QuorumBegin` that consumed it, off `source`'s chain
+    /// (`MigrationCredit`); the fold credits exactly what migrated.
+    pub(crate) async fn credit_migration(
+        &self,
+        ledger_id: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        use bitcoin::hashes::{sha256, Hash};
+        use deposits_core::{TlvDecode, TlvEncode};
+        let accept = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let held = ledgers.get(ledger_id);
+            held.and_then(|l| l.read().unwrap().state.dormancy_accept.clone())
+        }
+        .ok_or("no accept to resolve")?;
+        let hist = self.receiver_history(source).await;
+        let nu = hist.iter().rev().find(|u| {
+            matches!(LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == accept.manifest_hash)
+        });
+        let nu = nu.ok_or("the source has no notice for this accept")?;
+        let id: [u8; 32] = sha256::Hash::hash(&nu.message).to_byte_array();
+        let qu = hist.iter().find(|u| {
+            matches!(LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::QuorumBegin { consumed_notice: Some(c), .. }) if c == id)
+        });
+        let qu = qu.ok_or("the source has not yet consumed the notice")?;
+        let op = LedgerOperation::MigrationCredit {
+            source_notice_update: nu.tlv_encode(),
+            source_qb_update: qu.tlv_encode(),
+            confiscation_tx: None,
+        };
+        self.commit_operation(ledger_id, op)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("dormancy_credit failed: {e}"))
+    }
+
     pub(crate) async fn process_dormancy_request(
         &self,
         request: &crate::nostr::LedgerRequest,
@@ -488,41 +527,16 @@ impl Node {
             "dormancy_credit" => {
                 // Positive evidence: the source's notice carrying our accept and the QuorumBegin
                 // that consumed it (MigrationCredit); the fold credits exactly what migrated.
-                use deposits_core::TlvDecode;
-                let Some(accept) = state.dormancy_accept.clone() else {
-                    return err("no accept to resolve");
-                };
                 let Some(source) = p.get("source").and_then(|v| v.as_str()) else {
                     return err("source (the source ledger id) required");
                 };
-                let hist = self.receiver_history(source).await;
-                let nu = hist.iter().rev().find(|u| {
-                    matches!(LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == accept.manifest_hash)
-                });
-                let Some(nu) = nu.cloned() else {
-                    return err("the source has no notice for this accept");
-                };
-                let id: [u8; 32] = sha256::Hash::hash(&nu.message).to_byte_array();
-                let qu = hist.iter().find(|u| {
-                    matches!(LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::QuorumBegin { consumed_notice: Some(c), .. }) if c == id)
-                });
-                let Some(qu) = qu.cloned() else {
-                    return err("the source has not yet consumed the notice");
-                };
-                let op = LedgerOperation::MigrationCredit {
-                    source_notice_update: nu.tlv_encode(),
-                    source_qb_update: qu.tlv_encode(),
-                    confiscation_tx: None,
-                };
-                match self.commit_operation(&ledger_id, op).await {
-                    Ok(_) => (
+                match self.credit_migration(&ledger_id, source).await {
+                    Ok(()) => (
                         true,
                         Some(serde_json::json!({"credited": true}).to_string()),
                         None,
                     ),
-                    Err(e) => err(format!("dormancy_credit failed: {e}")),
+                    Err(e) => err(e),
                 }
             }
             a => err(format!("unknown dormancy action {a}")),

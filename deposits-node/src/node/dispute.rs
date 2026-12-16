@@ -6567,7 +6567,7 @@ impl crate::node::Node {
     ) -> Option<([u8; 32], String, &'static str)> {
         use deposits_core::messages::LedgerOperation;
         use deposits_core::TlvDecode;
-        let candidates: Vec<([u8; 32], String)> = {
+        let candidates: Vec<([u8; 32], String, u64)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let mut c = Vec::new();
             for (key, arc) in ledgers.iter() {
@@ -6579,21 +6579,22 @@ impl crate::node::Node {
                     if let Ok(LedgerOperation::DisputeEnter {
                         fraud_proof_hash: Some(h),
                         fraud_proof: Some(body),
+                        last_valid_sequence,
                         ..
                     }) = LedgerOperation::tlv_decode(&u.message)
                     {
-                        c.push((h, body));
+                        c.push((h, body, last_valid_sequence));
                         break;
                     }
                 }
             }
             c
         };
-        for (h, body) in candidates {
+        for (h, body, lvs) in candidates {
             let Ok(b) = serde_json::from_str::<deposits_core::fraud::FraudBroadcast>(&body) else {
                 continue;
             };
-            if b.proof.proof_hash() == h && self.verify_fraud_grounds(&b).await.is_ok() {
+            if b.proof.proof_hash() == h && self.verify_fraud_grounds(&b, lvs).await.is_ok() {
                 return Some((h, body, b.proof.proof_type.dispute_reason()));
             }
         }
