@@ -70,10 +70,16 @@ impl Node {
             match ledgers.get(&request.ledger_id) {
                 Some(arc) => {
                     let ledger = arc.read().unwrap();
+                    // Another's chain only as far as we vouch for it.
+                    let below = ledger
+                        .protocol
+                        .under_cosigned
+                        .filter(|_| ledger.operator_key() != self.node_id)
+                        .unwrap_or(u64::MAX);
                     ledger
                         .history
                         .iter()
-                        .filter(|u| u.sequence_number >= from_seq)
+                        .filter(|u| u.sequence_number >= from_seq && u.sequence_number < below)
                         .cloned()
                         .collect()
                 }
@@ -102,7 +108,11 @@ impl Node {
         }
 
         let total_available = updates.len();
-        let batch: Vec<_> = updates.into_iter().take(Self::RESYNC_BATCH_CAP).collect();
+        let batch: Vec<_> = updates
+            .into_iter()
+            .take(Self::RESYNC_BATCH_CAP)
+            .filter(|u| u.verify_authentic().is_ok())
+            .collect();
         let first_seq = batch.first().map(|u| u.sequence_number).unwrap_or(from_seq);
         let last_seq = batch.last().map(|u| u.sequence_number).unwrap_or(from_seq);
 

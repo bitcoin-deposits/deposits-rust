@@ -994,7 +994,7 @@ impl crate::Node {
                 let Some(u) = b
                     .as_str()
                     .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
-                    .and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+                    .and_then(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
                 else {
                     continue;
                 };

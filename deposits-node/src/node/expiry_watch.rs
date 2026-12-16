@@ -335,7 +335,7 @@ impl Node {
         let updates: Vec<SignedLedgerUpdate> = events
             .iter()
             .filter_map(|e| BASE64.decode(&e.content).ok())
-            .filter_map(|tlv| SignedLedgerUpdate::tlv_decode(&tlv).ok())
+            .filter_map(|tlv| SignedLedgerUpdate::decode_authentic(&tlv).ok())
             .collect();
         operator_tip_seq(&updates, &ledger_id_bytes, operator)
     }

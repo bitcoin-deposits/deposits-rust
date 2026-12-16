@@ -1399,7 +1399,7 @@ pub fn cli_dispute_events<'a>(
     let updates: Vec<SignedLedgerUpdate> = events
         .into_iter()
         .filter_map(|e| BASE64.decode(&e.content).ok())
-        .filter_map(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+        .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
         .collect();
     cli_dispute(&*crate::chain_backend::from_env(electrum_url), updates, spend)
 }

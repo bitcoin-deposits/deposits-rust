@@ -92,6 +92,11 @@ pub enum LedgerOutbound {
     /// and ones with pending or already-landed confiscation), so
     /// firing on every armed observation is safe.
     MaybeConfiscate { ledger_id: String },
+
+    /// `update`, the operator's, may conflict with another at its sequence that we hold: it met
+    /// one applied, was refused, or was passed by. Two can reach the actor before anyone compares
+    /// them (published back to back). [`super::Node::report_conflict`] judges it.
+    Conflict { update: Box<SignedLedgerUpdate> },
 }
 
 /// A handle the coordinator keeps to talk to the actor.
@@ -225,7 +230,7 @@ impl LedgerActor {
 
         // Dedup on (seq, content_hash). Same content at same seq →
         // no-op. Different content at same seq → equivocation
-        // evidence; log and refuse to apply.
+        // evidence; refuse to apply, and hand it back for a proof.
         if let Some(existing) =
             deposits_core::ledger::updates_at_seq(&ledger.history, update.sequence_number).first()
         {
@@ -248,6 +253,7 @@ impl LedgerActor {
                         hex::encode(&existing.content_hash[..8]),
                         hex::encode(&update.content_hash[..8])
                     );
+                    self.conflict(update);
                 } else {
                     tracing::debug!(
                         "LedgerActor[{}…] dropping an update at seq {} whose operator signature does not verify",
@@ -296,6 +302,25 @@ impl LedgerActor {
                 return;
             }
         };
+        // Every way in meets here, so this is where an update must be its operator's and carry
+        // the cosignatures its tier asks (DEP-05 §Lifecycle), whoever checked before.
+        let after = ledger.history.last().map(|u| u.operator_id);
+        if let Err(why) = update
+            .verify_authentic()
+            .and_then(|()| deposits_core::acceptance::may_follow(&ledger.state, after, &update))
+        {
+            tracing::warn!(
+                "LedgerActor[{}…] refused: {}",
+                &self.ledger_id[..16.min(self.ledger_id.len())],
+                why
+            );
+            drop(ledger);
+            // Refused, it is still the operator's word against another it signed.
+            if update.verify_authentic().is_ok() {
+                self.conflict(update);
+            }
+            return;
+        }
         // `apply_and_check` runs the state-machine + conformance
         // verifier (witness, reserve sufficiency, preimage match for
         // OnchainFulfill, etc.). Conformance violations are logged
@@ -404,6 +429,20 @@ impl LedgerActor {
                 e
             );
         }
+
+        // Another the operator signed for this sequence, that came first and was not applied.
+        let rivals = self.handler.event_store.lock().unwrap().rivals(&update);
+        for rival in rivals {
+            self.conflict(rival);
+        }
+    }
+
+    fn conflict(&self, update: SignedLedgerUpdate) {
+        let update = Box::new(update);
+        // Fails only once the node is gone.
+        let _ = self
+            .outbox
+            .send((self.ledger_id.clone(), LedgerOutbound::Conflict { update }));
     }
 
     /// Observe a fork-branch update (operator_id != parent_pubkey).

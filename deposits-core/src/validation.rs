@@ -731,7 +731,14 @@ impl LedgerConformanceValidator {
         // Validate hash chain
         Self::validate_hash_chain(&export.updates)?;
 
-        // Validate signatures
+        // Every update is its author's, whole (who may author it, and how many must cosign, are
+        // judged on the state it follows, below)
+        if let Some((i, reason)) = crate::acceptance::first_unauthentic(&export.updates) {
+            return Err(ValidationError::SignatureInvalid {
+                sequence: export.updates[i].sequence_number,
+                reason,
+            });
+        }
         let signatures = Self::validate_signatures(export)?;
 
         // Validate state transitions and reconstruct ledger
@@ -852,7 +859,7 @@ impl LedgerConformanceValidator {
         Ok(())
     }
 
-    /// Validate signatures on all updates.
+    /// Count who signed what. [`Self::validate`] has verified the signatures by then.
     pub fn validate_signatures(export: &LedgerExport) -> Result<SignatureReport, ValidationError> {
         let mut report = SignatureReport {
             total_updates: export.updates.len(),
@@ -864,9 +871,6 @@ impl LedgerConformanceValidator {
             let has_partner = update.has_cosign_signature();
 
             if has_operator && has_partner {
-                // Verify signatures if we have the keys
-                // For now, we just count them as fully signed
-                // Full verification would require access to secp256k1 context
                 report.fully_signed += 1;
             } else if has_operator {
                 report.operator_only += 1;
@@ -878,7 +882,8 @@ impl LedgerConformanceValidator {
         Ok(report)
     }
 
-    /// Replay updates and verify state conformance.
+    /// Replay updates, each judged as a replica judges it on arrival
+    /// ([`crate::acceptance::may_follow`]; that it is authentic is [`Self::validate`]'s to check).
     pub fn validate_state_transitions(
         export: &LedgerExport,
     ) -> Result<crate::ledger::Ledger, ValidationError> {
@@ -898,9 +903,20 @@ impl LedgerConformanceValidator {
         for update in &export.updates {
             // Decode the operation from TLV-encoded bytes
             let operation = crate::messages::LedgerOperation::tlv_decode(&update.message)
-                .map_err(|e| ValidationError::DecodeError(format!("{:?}", e)))?;
+                .map_err(|e| ValidationError::StateTransitionFailed {
+                    sequence: update.sequence_number,
+                    reason: format!("does not decode: {e:?}"),
+                })?;
 
-            // Apply state changes (skip validation for replay - we trust the history)
+            let after = ledger.history.last().map(|u| u.operator_id);
+            crate::acceptance::may_follow(&ledger.state, after, update).map_err(|reason| {
+                ValidationError::SignatureInvalid {
+                    sequence: update.sequence_number,
+                    reason,
+                }
+            })?;
+
+            // Apply state changes
             let ctx = deposits_protocol::types::ApplyCtx {
                 height: update.block_height,
                 seq: update.sequence_number,
@@ -918,6 +934,16 @@ impl LedgerConformanceValidator {
             // so state.hash reflects the full hash chain including operator signature)
             ledger.state.sequence = update.sequence_number;
             ledger.state.chain_tip_hash = update.chain_hash();
+            if matches!(
+                operation,
+                crate::messages::LedgerOperation::QuorumBegin { .. }
+            ) {
+                ledger.state.note_quorum_begin(
+                    update.block_height,
+                    update.sequence_number,
+                    update.content_hash,
+                );
+            }
 
             // Add to history
             ledger.history.push(update.clone());

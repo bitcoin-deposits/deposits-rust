@@ -117,6 +117,11 @@ pub struct LedgerProtocolState {
     /// Key is the sequence number of the pending update.
     #[serde(default)]
     pub pending_updates: HashMap<u64, SignedLedgerUpdate>,
+    /// The first update in our own log that its quorum did not cosign as DEP-05 §Lifecycle asks
+    /// (`acceptance::cosigned`). No replica takes one now; a log written before that was checked
+    /// keeps it, and the member vouches for nothing that stands on it. Found at load.
+    #[serde(skip)]
+    pub under_cosigned: Option<u64>,
 }
 
 /// An incoming update against a replica's tip ([`Ledger::classify_incoming_update`]).

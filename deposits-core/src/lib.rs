@@ -66,6 +66,7 @@ pub use deposits_protocol::types;
 pub use deposits_protocol::wire_messages;
 
 // Core modules (state machine, handlers, validation)
+pub mod acceptance;
 pub mod custody;
 pub mod dep16;
 pub mod event_store;

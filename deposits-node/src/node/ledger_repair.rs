@@ -161,7 +161,7 @@ impl Node {
                 events
                     .iter()
                     .filter_map(|e| BASE64.decode(&e.content).ok())
-                    .filter_map(|tlv| SignedLedgerUpdate::tlv_decode(&tlv).ok())
+                    .filter_map(|tlv| SignedLedgerUpdate::decode_authentic(&tlv).ok())
                     .filter(|u| u.ledger_id == ledger_id_bytes),
             );
         }

@@ -246,24 +246,6 @@ pub(crate) fn acquire_moves_custody_away(
         })
 }
 
-/// Whether a relay fetch holds a `LedgerOpen`, i.e. reaches genesis. The
-/// slow path rebuilds a ledger from genesis and fails without one, so a view
-/// it would replace must not be dropped first: on a ledger deeper than the
-/// fetch's page cap (240k of a 337k-update ledger, signet 2026-11-18) the
-/// custody-transfer branch dropped the local view, the rebuild failed with
-/// "No LedgerOpen in fetched events", and every later gap-fill pass refetched
-/// the whole window from `local_tip_seq=0`.
-pub(crate) fn fetched_holds_ledger_open(fetched: &[deposits_core::SignedLedgerUpdate]) -> bool {
-    use deposits_core::messages::LedgerOperation;
-    use deposits_core::TlvDecode;
-    fetched.iter().any(|u| {
-        matches!(
-            LedgerOperation::tlv_decode(&u.message),
-            Ok(LedgerOperation::LedgerOpen { .. })
-        )
-    })
-}
-
 impl Node {
     /// Start listening for messages
     pub async fn start(&self) -> Result<(), Error> {
@@ -502,7 +484,7 @@ impl Node {
             let mut updates: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
             for event in events.iter() {
                 if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-                    if let Ok(update) = deposits_core::SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+                    if let Ok(update) = deposits_core::SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                         updates.push(update);
                     }
                 }
@@ -522,20 +504,7 @@ impl Node {
             });
 
             // Find LedgerOpen to get metadata
-            let ledger_open = updates.iter().find_map(|u| {
-                if let Ok(op) = LedgerOperation::tlv_decode(&u.message) {
-                    if let LedgerOperation::LedgerOpen {
-                        operator_id,
-                        reserves_id,
-                        genesis_block,
-                        ..
-                    } = op
-                    {
-                        return Some((operator_id, reserves_id, genesis_block));
-                    }
-                }
-                None
-            });
+            let ledger_open = ledger_open_of(&updates, ledger_id);
 
             let Some((operator_id, reserves_id, genesis_block)) = ledger_open else {
                 // The operator may not have published its LedgerOpen to this
@@ -571,8 +540,13 @@ impl Node {
                 &updates,
                 &Default::default(),
             );
-            let filtered: Vec<deposits_core::SignedLedgerUpdate> =
-                best_chain_from_genesis(&updates, &unbound, Some(&operator_id));
+            let filtered = valid_chain_from_genesis(
+                &updates,
+                unbound,
+                operator_id,
+                &reserves_id,
+                genesis_block,
+            );
 
             if filtered.is_empty() {
                 tracing::warn!("No valid chain found for ledger {}", &ledger_id[..16]);
@@ -750,7 +724,7 @@ impl Node {
                 }
                 newest_ts = newest_ts.max(Some(ts));
                 if let Ok(tlv) = BASE64.decode(&event.content) {
-                    if let Ok(u) = deposits_core::types::SignedLedgerUpdate::tlv_decode(&tlv) {
+                    if let Ok(u) = deposits_core::types::SignedLedgerUpdate::decode_authentic(&tlv) {
                         if seen.insert((u.operator_id.serialize(), u.content_hash)) {
                             all.push(u);
                             fresh += 1;
@@ -1091,14 +1065,14 @@ impl Node {
 
             // A ledger deeper than the fetch: the part before the winner's branch is the history
             // we already hold on disk, from its LedgerOpen.
-            if relay_transfers_custody_away && !fetched_holds_ledger_open(&all_fetched) {
+            if relay_transfers_custody_away && ledger_open_of(&all_fetched, ledger_id).is_none() {
                 let held = {
                     let h = ledger_arc.read().unwrap().history.clone();
                     self.handler.complete_history(ledger_id, h)
                 };
                 all_fetched.extend(held);
             }
-            if relay_transfers_custody_away && !fetched_holds_ledger_open(&all_fetched) {
+            if relay_transfers_custody_away && ledger_open_of(&all_fetched, ledger_id).is_none() {
                 return Err(Error::Protocol(format!(
                     "unbridgeable: a DisputeAcquire moves custody of {}... away, but the relay \
                      window ({} updates) holds no LedgerOpen to rebuild from; keeping the local \
@@ -1107,6 +1081,12 @@ impl Node {
                     all_fetched.len(),
                     local_next_seq,
                 )));
+            }
+            // Nor is a log we keep but do not vouch for: the relay's chain, judged strictly, ends
+            // before the row in it that its quorum did not cosign.
+            let kept = self.handler.unvouched(ledger_id, u64::MAX);
+            if let Some(why) = kept.as_ref().filter(|_| relay_transfers_custody_away) {
+                return Err(Error::Protocol(format!("Chain break: {why}; keeping our log")));
             }
             if relay_transfers_custody_away {
                 tracing::warn!(
@@ -1139,7 +1119,10 @@ impl Node {
                 .cloned()
                 .collect();
             new_updates.sort_by_key(|u| u.sequence_number);
-            new_updates.dedup_by_key(|u| u.sequence_number);
+            // Two at our next sequence are not a break if either follows us.
+            let follows = new_updates
+                .iter()
+                .any(|u| u.sequence_number == local_next_seq && u.previous_hash == local_tip_hash);
 
             if !need_full_reimport && new_updates.is_empty() {
                 tracing::debug!(
@@ -1156,9 +1139,13 @@ impl Node {
             // our current operator — so fall through to the genesis rebuild).
             if need_full_reimport {
                 // Fall through to the slow path below.
+            } else if let Some(why) = kept.filter(|_| {
+                new_updates[0].sequence_number == local_next_seq && !follows
+            }) {
+                return Err(Error::Protocol(format!("Chain break: {why}; keeping our log")));
             } else if new_updates[0].sequence_number == local_next_seq
-                && new_updates[0].previous_hash != local_tip_hash
-                && !fetched_holds_ledger_open(&all_fetched)
+                && !follows
+                && ledger_open_of(&all_fetched, ledger_id).is_none()
             {
                 return Err(Error::Protocol(format!(
                     "Chain break on {}... at seq {}, and the relay window ({} updates) holds no \
@@ -1168,7 +1155,7 @@ impl Node {
                     all_fetched.len(),
                 )));
             } else if new_updates[0].sequence_number == local_next_seq
-                && new_updates[0].previous_hash != local_tip_hash
+                && !follows
             {
                 tracing::warn!(
                     "Chain break on ledger {}... at seq {} — purging and re-importing from genesis",
@@ -1195,6 +1182,17 @@ impl Node {
                             applied,
                             new_updates.last().map(|u| u.sequence_number).unwrap_or(0),
                         );
+                        // Two the operator signed for one of the sequences just filled.
+                        for u in all_fetched
+                            .into_iter()
+                            .filter(|u| u.sequence_number >= local_next_seq)
+                            .filter(|u| self.conflict_with(ledger_id, u).is_some())
+                        {
+                            let conflict = super::ledger_actor::LedgerOutbound::Conflict {
+                                update: Box::new(u),
+                            };
+                            let _ = self.actor_outbox_tx.send((ledger_id.to_string(), conflict));
+                        }
                         return Ok(());
                     }
                     Err(e) => {
@@ -1224,20 +1222,7 @@ impl Node {
                     && a.content_hash == b.content_hash
             });
 
-            let ledger_open = updates.iter().find_map(|u| {
-                if let Ok(op) = LedgerOperation::tlv_decode(&u.message) {
-                    if let LedgerOperation::LedgerOpen {
-                        operator_id,
-                        reserves_id,
-                        genesis_block,
-                        ..
-                    } = op
-                    {
-                        return Some((operator_id, reserves_id, genesis_block));
-                    }
-                }
-                None
-            });
+            let ledger_open = ledger_open_of(&updates, ledger_id);
 
             let Some((operator_id, reserves_id, genesis_block)) = ledger_open else {
                 return Err(Error::Protocol("No LedgerOpen in fetched events".into()));
@@ -1256,56 +1241,24 @@ impl Node {
             //
             // The walk also prefers a branch that carries a DisputeAcquire, so one that does not bind
             // (a loser's, naming the winner's claim or none) is excluded before it starts.
-            let mut banned = super::acquire_binding::unbound_acquires_on(
+            let unbound = super::acquire_binding::unbound_acquires_on(
                 self.wallet.chain_backend().as_ref(),
                 &updates,
                 &followed,
             );
-            let unbound = banned.len();
-            let mut filtered: Vec<deposits_core::SignedLedgerUpdate>;
-            let ledger_id_bytes: [u8; 32] = hex::decode(ledger_id)
-                .map_err(|e| Error::Protocol(format!("Bad hex: {}", e)))
-                .and_then(|bytes| {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&bytes);
-                        Ok(arr)
-                    } else {
-                        Err(Error::Protocol("Wrong length".into()))
-                    }
-                })?;
+            let ledger_id_bytes = deposits_core::types::LedgerState::compute_ledger_id(
+                &operator_id,
+                &reserves_id,
+                genesis_block,
+            );
             let block_height = self.wallet.get_block_height().unwrap_or(0);
-            loop {
-                filtered = best_chain_from_genesis(&updates, &banned, Some(&operator_id));
-                if filtered.is_empty() {
-                    break;
-                }
-                let probe = LedgerExport::new(
-                    ledger_id_bytes,
-                    genesis_block,
-                    operator_id,
-                    reserves_id.clone(),
-                    filtered.clone(),
-                    block_height,
-                );
-                let Some(bad) = invalid_update_to_exclude(
-                    &filtered,
-                    deposits_core::validation::LedgerConformanceValidator::validate(&probe).err(),
-                ) else {
-                    break;
-                };
-                if banned.len() - unbound >= Self::REIMPORT_MAX_EXCLUSIONS {
-                    break;
-                }
-                tracing::info!(
-                    "reimport_joined_ledger {}...: seq {} ({}) fails its state transition; \
-                     re-walking without it",
-                    &ledger_id[..16.min(ledger_id.len())],
-                    bad.sequence_number,
-                    &hex::encode(bad.chain_hash())[..12],
-                );
-                banned.insert(bad.chain_hash());
-            }
+            let filtered = valid_chain_from_genesis(
+                &updates,
+                unbound,
+                operator_id,
+                &reserves_id,
+                genesis_block,
+            );
 
             if filtered.is_empty() {
                 // Diagnostic: the branch-walk found no chain from the
@@ -1385,40 +1338,25 @@ impl Node {
             }
         };
 
-        let (ledger_id_bytes, operator_id, local_next_seq) = {
+        let (ledger_id_bytes, operator_id, tip, local_next_seq) = {
             let ledger = ledger_arc.read().unwrap();
             (
                 ledger.state.ledger_id,
                 ledger.state.parent_pubkey,
+                ledger.state.chain_tip_hash,
                 ledger.next_sequence(),
             )
         };
-
-        let store = self.handler.event_store.lock().unwrap();
-        let tip = match store.validated_tip(&ledger_id_bytes, &operator_id) {
-            Some(t) => t,
-            None => return 0,
-        };
-
-        // Event store has nothing beyond what the ledger already has
-        if tip < local_next_seq {
-            return 0;
-        }
-
-        // Collect updates from local_next_seq..=tip
-        let mut to_append = Vec::new();
-        for seq in local_next_seq..=tip {
-            if let Some(stored) = store.get_by_seq(&ledger_id_bytes, &operator_id, seq) {
-                if stored.validity == deposits_core::event_store::Validity::Valid {
-                    to_append.push(stored.update.clone());
-                } else {
-                    break; // Chain broken
-                }
-            } else {
-                break; // Gap — can't continue
-            }
-        }
-        drop(store);
+        let to_append: Vec<_> = self
+            .handler
+            .event_store
+            .lock()
+            .unwrap()
+            .following(&ledger_id_bytes, &operator_id, tip)
+            .into_iter()
+            .filter(|u| u.sequence_number >= local_next_seq)
+            .cloned()
+            .collect();
 
         if to_append.is_empty() {
             return 0;
@@ -1463,6 +1401,22 @@ impl Node {
         }
 
         forwarded
+    }
+
+    /// Whether to ask `ledger_id`'s operator for a resync now, at most once per
+    /// [`Self::RESYNC_COOLDOWN`]; saying yes starts the next wait. It has its own clock: timed from
+    /// the last relay fetch, it was asked right after one, and the answer was always no.
+    pub(crate) fn resync_due(&self, ledger_id: &str) -> bool {
+        let mut asked = self.last_resync_requests.lock().unwrap();
+        let now = std::time::Instant::now();
+        if asked
+            .get(ledger_id)
+            .is_some_and(|t| now.duration_since(*t) < Self::RESYNC_COOLDOWN)
+        {
+            return false;
+        }
+        asked.insert(ledger_id.to_string(), now);
+        true
     }
 
     /// Send a resync request to the operator of a joined ledger asking them
@@ -1567,7 +1521,7 @@ impl Node {
                     page_min_ts = Some(ts);
                 }
                 if let Ok(b) = BASE64.decode(&event.content) {
-                    if let Ok(u) = deposits_core::SignedLedgerUpdate::tlv_decode(&b) {
+                    if let Ok(u) = deposits_core::SignedLedgerUpdate::decode_authentic(&b) {
                         if seen.insert((u.operator_id.serialize(), u.content_hash)) {
                             all_fetched.push(u);
                             fresh += 1;
@@ -1794,6 +1748,7 @@ impl Node {
                             );
                             node.dispute_wakeup.notify_one();
                         }
+                        LedgerOutbound::Conflict { update } => node.report_conflict(&lid, &update),
                         LedgerOutbound::Broadcast { update, reply } => {
                             // Fire-and-forget when reply is None;
                             // sync (await event id) when set. Always
@@ -2452,19 +2407,28 @@ impl Node {
                     // Background gap-fill for stale joined ledgers.
                     // Try event store first (free, in-memory), then fall back to relay fetch
                     // (one per cycle, 30s cooldown per ledger) for post-restart recovery.
+                    // A ledger with a live gap (`early_updates`) does not wait behind those
+                    // refreshes, nor take their turn: it has a fetch per cycle of its own.
                     {
                         let mut stale_ids: Vec<String> = {
                             let mut stale = self.stale_joined_ledgers.lock().unwrap();
                             stale.drain().collect()
                         };
+                        let live = self.live_gaps();
+                        let queued: std::collections::HashSet<_> =
+                            stale_ids.iter().cloned().collect();
+                        stale_ids.extend(live.difference(&queued).cloned());
                         // Healthy ledgers first: one relay fetch a cycle, and a ledger whose
                         // fetch keeps failing must not be the one that takes it.
-                        {
-                            let failures = relay_fetch_failures().lock().unwrap();
-                            stale_ids.sort_by_key(|id| failures.get(id).copied().unwrap_or(0));
-                        }
+                        super::early_updates::fill_order(
+                            &mut stale_ids,
+                            &live,
+                            &relay_fetch_failures().lock().unwrap(),
+                            &self.last_relay_fetch_times.lock().unwrap(),
+                        );
 
-                        let mut relay_fetched_this_cycle = false;
+                        // [routine, live]
+                        let mut relay_fetched_this_cycle = [false; 2];
                         let relay_cooldown = Self::RELAY_FETCH_COOLDOWN;
 
                         for stale_id in &stale_ids {
@@ -2488,7 +2452,8 @@ impl Node {
 
                             // Event store empty (typical after restart). Try relay fetch
                             // — one per cycle to avoid blocking the run loop.
-                            if !relay_fetched_this_cycle {
+                            let lane = usize::from(live.contains(stale_id));
+                            if !relay_fetched_this_cycle[lane] {
                                 let should_fetch = {
                                     let failed = relay_fetch_failures()
                                         .lock()
@@ -2505,7 +2470,7 @@ impl Node {
                                 };
 
                                 if should_fetch {
-                                    relay_fetched_this_cycle = true;
+                                    relay_fetched_this_cycle[lane] = true;
                                     self.last_relay_fetch_times
                                         .lock()
                                         .unwrap()
@@ -2561,10 +2526,6 @@ impl Node {
                                                     .insert(stale_id.clone());
                                             }
                                             Ok(Ok(())) => {
-                                                relay_fetch_failures()
-                                                    .lock()
-                                                    .unwrap()
-                                                    .remove(&stale_id);
                                                 let new_seq = {
                                                     let ledgers =
                                                         node.handler.ledgers.lock().unwrap();
@@ -2575,6 +2536,18 @@ impl Node {
                                                         })
                                                         .unwrap_or(0)
                                                 };
+                                                // Nothing new, and updates past our tip still
+                                                // held: the relay lacks the ones between.
+                                                if new_seq <= local_seq
+                                                    && node.live_gaps().contains(&stale_id)
+                                                {
+                                                    note_relay_fetch_failure(&stale_id);
+                                                } else {
+                                                    relay_fetch_failures()
+                                                        .lock()
+                                                        .unwrap()
+                                                        .remove(&stale_id);
+                                                }
                                                 tracing::debug!(
                                                 "Background gap-fill: relay fetch succeeded for {}... (seq {} -> {})",
                                                 &stale_id[..16.min(stale_id.len())], local_seq, new_seq,
@@ -2590,17 +2563,12 @@ impl Node {
                                                 }
                                                 // Relay had no new events — ask operator to re-broadcast.
                                                 // Only resync every 5 minutes to avoid spamming.
-                                                let should_resync = {
-                                                    let cooldown =
-                                                        std::time::Duration::from_secs(300);
-                                                    let times =
-                                                        node.last_relay_fetch_times.lock().unwrap();
-                                                    let last =
-                                                        times.get(&stale_id).copied().unwrap_or(
-                                                            std::time::Instant::now() - cooldown,
-                                                        );
-                                                    last.elapsed() >= cooldown
-                                                };
+                                                // Only for a gap its operator's own signature shows: a routine
+                                                // refresh that finds nothing new is no reason to ask.
+                                                let should_resync = node
+                                                    .live_gaps()
+                                                    .contains(&stale_id)
+                                                    && node.resync_due(&stale_id);
                                                 if should_resync {
                                                     tracing::info!(
                                                     "Background gap-fill: relay had no new events for {}..., requesting resync",
@@ -2640,6 +2608,8 @@ impl Node {
                                                     &stale_id[..16.min(stale_id.len())],
                                                 );
                                                     metrics::record_gap_fill("chain_break");
+                                                    // A live gap asks again by itself: slowly.
+                                                    note_relay_fetch_failure(&stale_id);
                                                     return; // Don't re-queue
                                                 }
                                                 let failed = note_relay_fetch_failure(&stale_id);
@@ -2652,17 +2622,7 @@ impl Node {
                                             );
                                                 metrics::record_gap_fill("relay_failed");
                                                 // Only resync every 5 minutes
-                                                let should_resync = {
-                                                    let cooldown =
-                                                        std::time::Duration::from_secs(300);
-                                                    let times =
-                                                        node.last_relay_fetch_times.lock().unwrap();
-                                                    let last =
-                                                        times.get(&stale_id).copied().unwrap_or(
-                                                            std::time::Instant::now() - cooldown,
-                                                        );
-                                                    last.elapsed() >= cooldown
-                                                };
+                                                let should_resync = node.resync_due(&stale_id);
                                                 if should_resync {
                                                     let _ = tokio::time::timeout(
                                                         std::time::Duration::from_secs(5),
@@ -3073,6 +3033,9 @@ impl Node {
                 metrics::record_run_loop_phase("drain_updates", phase_start.elapsed());
             }
 
+            // Updates that arrived early, once the gap before them has closed.
+            self.replay_early_updates().await;
+
             // Fraud proofs parked while our replica was behind, judged again
             // once the updates they rest on have arrived.
             self.rejudge_parked_fraud_proofs().await;
@@ -3171,29 +3134,61 @@ impl Drop for RestorePriorLedger<'_> {
     }
 }
 
-/// `updates` less every one whose operator signature does not verify
-/// (`SignedLedgerUpdate::verify_operator_signature`), and how many that dropped. A reimport takes
-/// updates from the relay, where anyone can publish under a ledger's tag; neither
-/// [`best_chain_from_genesis`] (it links on `previous_hash` alone and prefers the deeper branch)
-/// nor `LedgerConformanceValidator::validate` (it counts signature bytes, it does not verify
-/// them) nor `apply_updates_to_ledger` checks a signature, so a deeper branch of forged updates
-/// was adopted. cl verifies the operator signature of every update it accepts.
+/// `updates` less every one that is not authentic (`SignedLedgerUpdate::verify_authentic`), and
+/// how many that dropped. A reimport takes updates from the relay, where anyone can publish under
+/// a ledger's tag, and [`best_chain_from_genesis`] links on `previous_hash` and prefers the deeper
+/// branch. Fork updates signed by a disputant verify against the disputant's key, so they pass.
 ///
-/// This is the operator signature only, against the update's OWN `operator_id`: a branch
-/// validly self-signed by a stranger key (`operator_id` = the stranger) still passes here and
-/// is still linked by the walk. Cosignature thresholds and fork-author membership are not
-/// checked (reported separately). Fork updates signed by a disputant verify against the
-/// disputant's key, so they pass.
+/// A branch validly self-signed by a stranger key (`operator_id` = the stranger) passes here too.
+/// Who may write the ledger and how many must cosign depend on its state: the walk's candidate is
+/// judged by `LedgerConformanceValidator` (`deposits_core::acceptance`), and an update it refuses
+/// is excluded and the walk re-run.
 pub(crate) fn drop_unverified(
     updates: Vec<deposits_core::SignedLedgerUpdate>,
 ) -> (Vec<deposits_core::SignedLedgerUpdate>, usize) {
     let before = updates.len();
     let kept: Vec<_> = updates
         .into_iter()
-        .filter(|u| u.verify_operator_signature().is_ok())
+        .filter(|u| u.verify_authentic().is_ok())
         .collect();
     let dropped = before - kept.len();
     (kept, dropped)
+}
+
+/// The `LedgerOpen` fields of the genesis of `ledger_id` among `updates`. Anyone can sign a
+/// `LedgerOpen` of its own and publish it under this ledger's tag: the one that opens this ledger
+/// is the one the id is derived from.
+///
+/// `None` also says that a fetch does not reach genesis, and a view must not be dropped to rebuild
+/// from it: on a ledger deeper than the fetch's page cap (240k of a 337k-update ledger, signet
+/// 2026-11-18) the custody-transfer branch dropped the local view, the rebuild failed, and every
+/// later gap-fill pass refetched the whole window from `local_tip_seq=0`.
+pub(crate) fn ledger_open_of(
+    updates: &[deposits_core::SignedLedgerUpdate],
+    ledger_id: &str,
+) -> Option<(bitcoin::secp256k1::PublicKey, String, u32)> {
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::types::LedgerState;
+    use deposits_core::TlvDecode;
+    updates
+        .iter()
+        .filter(|u| u.sequence_number == 0)
+        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::LedgerOpen {
+                operator_id,
+                reserves_id,
+                genesis_block,
+                ..
+            }) if hex::encode(LedgerState::compute_ledger_id(
+                &operator_id,
+                &reserves_id,
+                genesis_block,
+            )) == ledger_id =>
+            {
+                Some((operator_id, reserves_id, genesis_block))
+            }
+            _ => None,
+        })
 }
 
 /// Whether `child` may follow `parent` on a chain (operator continuity, DEP-02/DEP-06): signed
@@ -3208,9 +3203,8 @@ pub(crate) fn drop_unverified(
 /// cost one exclusion; 17 such branches exhausted `REIMPORT_MAX_EXCLUSIONS` and the reimport
 /// failed every cycle (red team, check-invalid-branch.sh).
 ///
-/// RESIDUAL (reported separately): a stranger branch that starts with its OWN `DisputeEnter`
-/// (and carries a `DisputeAcquire`, which the walk prefers) is still linked: whether the
-/// `DisputeEnter`'s author was a quorum member at the fork point is not checked here.
+/// A stranger branch that starts with its OWN `DisputeEnter` is still linked here; its state
+/// refuses the author (`deposits_core::acceptance`), at the cost of one exclusion.
 fn continues_chain(
     parent: Option<&deposits_core::SignedLedgerUpdate>,
     child: &deposits_core::SignedLedgerUpdate,
@@ -3332,14 +3326,56 @@ pub(crate) fn best_chain_from_genesis(
     chain.into_iter().cloned().collect()
 }
 
+/// [`best_chain_from_genesis`] that VALIDATES: an update its state, its author or its cosigners
+/// refuse is excluded and the walk re-run, so this is the best valid branch, or the valid prefix of
+/// the only one. After [`Node::REIMPORT_MAX_EXCLUSIONS`] it is what came before the next refusal.
+pub(crate) fn valid_chain_from_genesis(
+    updates: &[deposits_core::SignedLedgerUpdate],
+    mut banned: std::collections::HashSet<[u8; 32]>,
+    operator_id: bitcoin::secp256k1::PublicKey,
+    reserves_id: &str,
+    genesis_block: u32,
+) -> Vec<deposits_core::SignedLedgerUpdate> {
+    use deposits_core::validation::{LedgerConformanceValidator, LedgerExport};
+    let id = deposits_core::types::LedgerState::compute_ledger_id(
+        &operator_id,
+        reserves_id,
+        genesis_block,
+    );
+    let mut excluded = 0;
+    loop {
+        let mut chain = best_chain_from_genesis(updates, &banned, Some(&operator_id));
+        let probe =
+            LedgerExport::new(id, genesis_block, operator_id, reserves_id.into(), chain.clone(), 0);
+        let outcome = LedgerConformanceValidator::validate_state_transitions(&probe);
+        let Some(bad) = invalid_update_to_exclude(&chain, outcome.err()) else {
+            return chain;
+        };
+        tracing::info!(
+            "ledger {}...: seq {} ({}) is refused; re-walking without it",
+            &hex::encode(id)[..16],
+            bad.sequence_number,
+            &hex::encode(bad.chain_hash())[..12],
+        );
+        banned.insert(bad.chain_hash());
+        if excluded == Node::REIMPORT_MAX_EXCLUSIONS {
+            let seq = bad.sequence_number;
+            chain.retain(|u| u.sequence_number < seq);
+            return chain;
+        }
+        excluded += 1;
+    }
+}
+
 /// The update to exclude from a reimport's chain, given how its validation went: the one at the
-/// sequence whose state transition failed. `None` when it validated or failed otherwise.
+/// sequence that its state refused, or that its author or cosigners could not write. `None` when it validated or failed otherwise.
 pub(crate) fn invalid_update_to_exclude(
     chain: &[deposits_core::SignedLedgerUpdate],
     outcome: Option<deposits_core::validation::ValidationError>,
 ) -> Option<&deposits_core::SignedLedgerUpdate> {
     match outcome? {
-        deposits_core::validation::ValidationError::StateTransitionFailed { sequence, .. } => {
+        deposits_core::validation::ValidationError::StateTransitionFailed { sequence, .. }
+        | deposits_core::validation::ValidationError::SignatureInvalid { sequence, .. } => {
             chain.iter().find(|u| u.sequence_number == sequence)
         }
         _ => None,
@@ -3478,13 +3514,16 @@ mod pagination_tests {
     /// DisputeAcquire but not the LedgerOpen (signet ref2/ref4, 2026-11-18).
     #[test]
     fn a_rebuild_needs_the_ledger_open_in_the_fetch() {
-        use super::fetched_holds_ledger_open;
+        use super::ledger_open_of;
         use deposits_core::messages::LedgerOperation;
         use deposits_core::TlvEncode;
         let operator = key(1);
         let mut fetched: Vec<_> = (97_000..97_050).map(|s| upd(s, operator)).collect();
-        assert!(!fetched_holds_ledger_open(&fetched));
-        assert!(!fetched_holds_ledger_open(&[]));
+        let id = |op| {
+            hex::encode(deposits_core::types::LedgerState::compute_ledger_id(op, "r", 100))
+        };
+        assert!(ledger_open_of(&fetched, &id(&operator)).is_none());
+        assert!(ledger_open_of(&[], &id(&operator)).is_none());
         let mut open = upd(0, operator);
         open.message = LedgerOperation::LedgerOpen {
             operator_id: operator,
@@ -3496,7 +3535,9 @@ mod pagination_tests {
         }
         .tlv_encode();
         fetched.push(open);
-        assert!(fetched_holds_ledger_open(&fetched));
+        assert!(ledger_open_of(&fetched, &id(&operator)).is_some());
+        // nor does a stranger's own LedgerOpen, published under this ledger's tag, open it
+        assert!(ledger_open_of(&fetched, &id(&key(2))).is_none());
     }
 
     /// A fork branch's acquire drops the main ledger only when it moves custody: under
@@ -3789,25 +3830,27 @@ mod reimport_branch_tests {
             &bitcoin::secp256k1::Secp256k1::new(),
             &bitcoin::secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap(),
         );
-        SignedLedgerUpdate {
+        let mut u = SignedLedgerUpdate {
             message: Vec::new(),
             message_type: 0x8001,
             operator_id: key,
             ledger_id: [0u8; 32],
             sequence_number: parent.map_or(0, |p| p.sequence_number + 1),
             previous_hash: parent.map_or([0u8; 32], |p| p.chain_hash()),
-            content_hash: [tag; 32],
-            block_height: 0,
+            content_hash: [0; 32],
+            block_height: tag.into(),
             block_hash: [0u8; 32],
             operator_signature: [tag; 64],
             cosignatures: Vec::new(),
-        }
+        };
+        u.content_hash = u.compute_hash();
+        u
     }
 
     fn seqs_and_tags(chain: &[SignedLedgerUpdate]) -> Vec<(u64, u8)> {
         chain
             .iter()
-            .map(|u| (u.sequence_number, u.content_hash[0]))
+            .map(|u| (u.sequence_number, u.block_height as u8))
             .collect()
     }
 

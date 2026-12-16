@@ -485,6 +485,7 @@ impl TestNode {
                         LedgerOutbound::RequestCosig { update, reply, .. } => {
                             let _ = reply.send(node.request_cosign_typed(&lid, &update).await);
                         }
+                        LedgerOutbound::Conflict { update } => node.report_conflict(&lid, &update),
                         _ => {}
                     }
                 });
@@ -508,6 +509,7 @@ impl TestNode {
                 while let Some(u) = node.nostr.try_recv_ledger_update() {
                     node.handle_ledger_update(u).await;
                 }
+                node.replay_early_updates().await;
                 tokio::task::yield_now().await;
             }
         }));
