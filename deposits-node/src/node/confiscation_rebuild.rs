@@ -1101,6 +1101,18 @@ mod tests {
         );
     }
 
+    /// Two members dispute the expiry of the quorum at their fork point, and the operator's chain
+    /// goes on to a rotating QuorumBegin: the vault governing the fork point is theirs to
+    /// confiscate, the one the later QuorumBegin makes is not (vector cl-deposits generates,
+    /// tests/vectors/confiscation_later_vault.txt).
+    #[test]
+    fn confiscation_later_vault_vector() {
+        authorised_confiscation_cases(
+            include_str!("../../tests/vectors/confiscation_later_vault.txt"),
+            2,
+        );
+    }
+
     /// DEP-03 §Arm manifests (ruled 2026-11-15, option A), against the vector cl-deposits
     /// generates (inspect/vectors/confiscation_manifest.txt): authorised_confiscation.txt's
     /// dispute plus a participant's round-1 re-arm signed at the spend's block, pledging an
