@@ -1960,6 +1960,46 @@ impl Ledger {
         Ok(violations)
     }
 
+    /// [`apply_and_check_at`](Self::apply_and_check_at) for a replica (DEP-02 §Co-signing, An
+    /// update that breaks a rule): an operation with a violation its signed evidence proves
+    /// (`fraud::proves_non_conformance`) is NOT applied, and the state is exactly as it was.
+    /// `Ok(Ok(violations))`: applied, with whatever lesser violations it had.
+    /// `Ok(Err(violations))`: refused. `Err`: it does not apply at all, the state unchanged.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_unless_rule_break_at(
+        &mut self,
+        operation: &LedgerOperation,
+        current_height: u32,
+        update_height: u32,
+        update_seq: u64,
+    ) -> DepositsResult<
+        Result<Vec<deposits_protocol::ConformanceViolation>, Vec<deposits_protocol::ConformanceViolation>>,
+    > {
+        let authorizer = crate::dep16::Dep16Authorizer::new();
+        let ctx = deposits_protocol::types::ApplyCtx {
+            height: update_height,
+            seq: update_seq,
+            hash: [0; 32],
+        };
+        let (new_state, violations) = deposits_protocol::types::with_apply_ctx(ctx, || {
+            self.state
+                .apply_with_verifier(operation, &authorizer, current_height)
+        })?;
+        if violations
+            .iter()
+            .any(deposits_protocol::fraud::proves_non_conformance)
+        {
+            return Ok(Err(violations));
+        }
+        if matches!(operation, LedgerOperation::QuorumBegin { .. }) {
+            let before = std::mem::replace(&mut self.state, new_state);
+            self.pre_quorum_begin = Some((update_seq, before));
+        } else {
+            self.state = new_state;
+        }
+        Ok(Ok(violations))
+    }
+
     // ========================================================================
     // Export Methods
     // ========================================================================

@@ -740,6 +740,12 @@ impl Node {
                 let mut rivals = rivals.into_iter();
                 rivals.find(|u| binds(u) && inbound_equivocates(u, update))
             })
+            .or_else(|| {
+                // refused for the rule it breaks, before a restart emptied the store: it is
+                // still the operator's word at that sequence
+                let refused = self.handler.refused_at(ledger_id, update.sequence_number);
+                refused.into_iter().find(|u| binds(u) && inbound_equivocates(u, update))
+            })
         }?;
         self.handler
             .unvouched(ledger_id, update.sequence_number)
@@ -900,7 +906,18 @@ impl Node {
                 let l = ledger_arc.read().unwrap();
                 // A replica replayed across a hole in its JSONL holds wrong
                 // balances; it does not judge (ref3 disputed C at 67860 so).
-                if inbound.update.operator_id == l.state.parent_pubkey
+                // One we already refused and acted on stays at our next sequence for as long as
+                // the replica is stopped before it; a second copy off the relay is not a second
+                // fault.
+                // (Not read from the refused evidence: the actor may have refused this very
+                // copy by now, and the fault would then never be acted on.)
+                let judged = self
+                    .rule_breaks_acted_on
+                    .lock()
+                    .unwrap()
+                    .contains(&inbound.update.chain_hash());
+                if !judged
+                    && inbound.update.operator_id == l.state.parent_pubkey
                     && inbound.update.sequence_number == l.next_sequence()
                     && !self.handler.is_damaged(&inbound.ledger_id)
                     && l.protocol.under_cosigned.is_none()
@@ -948,6 +965,10 @@ impl Node {
                 }
             };
             if let Some(governing_qb) = non_conforming {
+                self.rule_breaks_acted_on
+                    .lock()
+                    .unwrap()
+                    .insert(inbound.update.chain_hash());
                 let last_valid = inbound.update.sequence_number.saturating_sub(1);
                 tracing::warn!(
                     "NON-CONFORMING COSIGNED update on {}... seq {}: quorum cosigned an update that fails conformance — arming dispute",

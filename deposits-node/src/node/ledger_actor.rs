@@ -265,6 +265,16 @@ impl LedgerActor {
             return;
         }
 
+        // One we refused for the rule it breaks: judged once, and not again.
+        if self
+            .handler
+            .refused_at(&self.ledger_id, update.sequence_number)
+            .iter()
+            .any(|r| r.chain_hash() == update.chain_hash())
+        {
+            return;
+        }
+
         // Chain-continuity: only apply if this is the exact next slot
         // AND the previous_hash matches our tip's chain_hash. Gaps
         // and out-of-order updates are dropped.
@@ -330,46 +340,52 @@ impl LedgerActor {
         // view at the moment it was committed; use it as the chain_tip
         // for descriptor `after()` checks. Matches the on-chain
         // perspective that `apply_and_check` is replaying.
+        // DEP-02 §Co-signing, An update that breaks a rule: signed, cosigned, next on our tip,
+        // and non-conforming. It is not applied: the state, the history and the tip stay where
+        // they are, the update is kept as evidence, and nothing built on it will chain to our
+        // tip. (Until 2026-12 it was applied and the chain followed past it.)
         // DEP-02 §Block height and hash: a height below its predecessor's, or no block.
-        if let Some(v) = deposits_core::fraud::header_violation(
+        let header = deposits_core::fraud::header_violation(
             ledger.history.last(),
             &update,
             deposits_core::fraud::signed_header_applies(Some(&ledger.state), &update),
-        ) {
+        );
+        if let Some(v) = header {
             tracing::warn!(
                 ledger_id = %self.ledger_id,
                 seq = update.sequence_number,
-                "Header violation on inbound apply: {}",
+                "REFUSED, not applied: header violation: {}",
                 v
             );
-            self.handler
-                .note_non_conforming(&self.ledger_id, update.sequence_number);
+            drop(ledger);
+            self.handler.note_refused(&self.ledger_id, &update);
+            return;
         }
-        match ledger.apply_and_check_at(
+        match ledger.apply_unless_rule_break_at(
             &op,
             update.block_height,
             update.block_height,
             update.sequence_number,
         ) {
-            Ok(violations) if !violations.is_empty() => {
+            Ok(Err(violations)) => {
+                tracing::warn!(
+                    ledger_id = %self.ledger_id,
+                    seq = update.sequence_number,
+                    "REFUSED, not applied: the update breaks a rule: {:?}",
+                    violations
+                );
+                drop(ledger);
+                self.handler.note_refused(&self.ledger_id, &update);
+                return;
+            }
+            Ok(Ok(violations)) if !violations.is_empty() => {
+                // Not proven by what is signed: grounds to refuse a cosignature, no more.
                 tracing::warn!(
                     ledger_id = %self.ledger_id,
                     seq = update.sequence_number,
                     "Conformance violations on inbound apply: {:?}",
                     violations
                 );
-                // The replica still applies it (and so follows the chain past
-                // it); record where it went wrong so a dispute forks before
-                // it, not at our tip. Only violations the signed evidence
-                // proves (under v2 signing, all of them; see
-                // `proves_non_conformance`).
-                if violations
-                    .iter()
-                    .any(deposits_core::fraud::proves_non_conformance)
-                {
-                    self.handler
-                        .note_non_conforming(&self.ledger_id, update.sequence_number);
-                }
             }
             Err(e) => {
                 tracing::warn!(

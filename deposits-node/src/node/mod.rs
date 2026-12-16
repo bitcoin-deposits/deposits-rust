@@ -645,6 +645,12 @@ pub struct Node {
     /// Joined ledger IDs detected as stale during cosign requests.
     /// Drained and re-imported in the run loop to avoid blocking request handlers.
     stale_joined_ledgers: Mutex<std::collections::HashSet<String>>,
+    /// How many times a stopped replica asked the relay for the one sequence it stopped before
+    /// ([`Self::stopped_replica_has_news`]): the whole of its catching up.
+    pub(crate) stopped_rechecks: std::sync::atomic::AtomicU64,
+    /// The rule-breaking updates (by chain hash) this node has already disputed since it
+    /// started: a replica stays stopped before one, so the relay hands it the same update again.
+    pub(crate) rule_breaks_acted_on: Mutex<std::collections::HashSet<[u8; 32]>>,
 
     /// Updates that arrived before the ones they follow (see `early_updates`).
     early_updates: Mutex<early_updates::EarlyUpdates>,

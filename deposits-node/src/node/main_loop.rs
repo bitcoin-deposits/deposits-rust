@@ -36,6 +36,10 @@ pub(crate) struct ScanMark {
     pub chain_hash: [u8; 32],
 }
 
+/// How often a replica stopped before an update it refused asks the relay whether anything else
+/// stands at that sequence.
+pub(crate) const STOPPED_RECHECK_SECS: u64 = 30;
+
 impl ScanMark {
     /// The mark of `history`'s tip; `None` for an empty history.
     pub(crate) fn tip(history: &[deposits_core::SignedLedgerUpdate]) -> Option<ScanMark> {
@@ -751,6 +755,36 @@ impl Node {
     ///
     /// Called when `handle_ledger_update` detects a gap between the local
     /// history and an incoming update sequence number.
+    /// Whether the relay holds, for a replica stopped before `stopped` ([`DepositsHandler::
+    /// stopped_before`]), anything but the update it refused: another update at that sequence,
+    /// whoever wrote it. One query for one sequence, at most once in
+    /// [`STOPPED_RECHECK_SECS`] per ledger; in between the answer is "no".
+    pub(crate) async fn stopped_replica_has_news(&self, ledger_id: &str, stopped: u64) -> bool {
+        static CHECKED: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+        > = std::sync::OnceLock::new();
+        let key = format!("{}/{}/{}", hex::encode(self.node_id.serialize()), ledger_id, stopped);
+        {
+            let mut checked = CHECKED.get_or_init(Default::default).lock().unwrap();
+            let now = std::time::Instant::now();
+            if checked
+                .get(&key)
+                .is_some_and(|at| now.duration_since(*at).as_secs() < STOPPED_RECHECK_SECS)
+            {
+                return false;
+            }
+            checked.insert(key, now);
+        }
+        self.stopped_rechecks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let refused = self.handler.refused_at(ledger_id, stopped);
+        match self.nostr.fetch_ledger_updates_at_seq(ledger_id, stopped).await {
+            Ok(at) => at
+                .iter()
+                .any(|u| !refused.iter().any(|r| r.chain_hash() == u.chain_hash())),
+            Err(_) => false,
+        }
+    }
+
     pub(crate) async fn reimport_joined_ledger(&self, ledger_id: &str) -> Result<(), Error> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use deposits_core::messages::LedgerOperation;
@@ -778,6 +812,22 @@ impl Node {
             });
             if is_own {
                 return Ok(()); // silently skip our own ledger
+            }
+        }
+
+        // "The relay is ahead of us" is not "we are behind" for a replica stopped before an
+        // update it refused (DEP-02 §Co-signing, An update that breaks a rule): everything above
+        // is built on that update. Ask the relay only for that one sequence, and walk its history
+        // only if it holds something else there (the operator's other update, a dispute's first)
+        // or custody has moved; otherwise there is nothing for us, however long the chain grows.
+        if let Some(stopped) = self.handler.stopped_before(ledger_id) {
+            if !self.stopped_replica_has_news(ledger_id, stopped).await {
+                tracing::debug!(
+                    "Ledger {}... stopped before seq {} (refused: it breaks a rule); not re-importing",
+                    &ledger_id[..16],
+                    stopped
+                );
+                return Ok(());
             }
         }
 

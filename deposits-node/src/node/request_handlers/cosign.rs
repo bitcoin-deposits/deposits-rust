@@ -176,6 +176,17 @@ impl Node {
             if updates.is_empty() {
                 break;
             }
+            // Stopped before an update we refused, and the relay holds nothing else there: the
+            // sequences above it are built on it. Not behind; nothing to walk.
+            if seq == have && self.handler.stopped_before(ledger_id) == Some(have) {
+                let refused = self.handler.refused_at(ledger_id, have);
+                if updates
+                    .iter()
+                    .all(|u| refused.iter().any(|r| r.chain_hash() == u.chain_hash()))
+                {
+                    return CosignRelayCatchUp::Fetched { caught_up: false };
+                }
+            }
             for update in updates {
                 fetched_any |= self.deliver_update(ledger_id, update);
             }
@@ -341,6 +352,28 @@ impl Node {
         // This avoids returning "stale" when the event store already has the events
         // but the ledger history hasn't been updated yet.
         let rule_break = self.handler.flagged_non_conforming(&request.ledger_id);
+        // A replica stopped before an update it refused is not behind: what the operator asks us
+        // to sign is built on that update. Said at once, with no catch-up from the relay (every
+        // such request used to start one). Only while nobody has forked the ledger: after that
+        // the custodian's chain leaves from our tip and §"Deposed operator" decides.
+        if let Some(stopped) = self.handler.stopped_before(&request.ledger_id) {
+            let fork_prefix = format!("{}_", request.ledger_id);
+            let forked = {
+                let ledgers = self.handler.ledgers.lock().unwrap();
+                ledgers.keys().any(|k| k.starts_with(&fork_prefix))
+            };
+            if sequence_number > stopped && !forked {
+                return (
+                    false,
+                    None,
+                    Some(format!(
+                        "Ledger {}...: the update at seq {} breaks a rule and we refused it; not co-signing on it (DEP-05 §Co-signing)",
+                        &request.ledger_id[..16.min(request.ledger_id.len())],
+                        stopped
+                    )),
+                );
+            }
+        }
         {
             let ledgers = self.handler.ledgers.lock().unwrap();
             if let Some(ledger_arc) = ledgers.get(&request.ledger_id) {

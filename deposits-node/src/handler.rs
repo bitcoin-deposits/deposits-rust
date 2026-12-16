@@ -371,6 +371,14 @@ pub struct DepositsHandler {
     /// See [`Handler::first_non_conforming`].
     flagged_non_conforming: Mutex<HashMap<String, u64>>,
 
+    /// Per ledger, the updates its operator signed and its quorum cosigned that this replica
+    /// refused to apply because they break a rule (DEP-02 §Co-signing, An update that breaks a
+    /// rule). They are evidence, never history: kept so that the same update is not judged
+    /// twice, so that a second update at the sequence is seen as the equivocation it is, and so
+    /// that "the relay is ahead of us" can be told from "we stopped here". On disk as
+    /// `ledgers/<id>.refused`, one hex TLV a line.
+    refused_updates: Mutex<HashMap<String, Vec<SignedLedgerUpdate>>>,
+
     /// DEP-03 §"Rotation ordering": per ledger we operate, the signed rotation
     /// awaiting its QuorumBegin (carried in that update's cosign request).
     pub pending_rotation_txs: Mutex<HashMap<String, bitcoin::Transaction>>,
@@ -638,6 +646,7 @@ impl DepositsHandler {
         };
 
         let flagged_non_conforming = Self::load_flagged_non_conforming(&data_dir);
+        let refused_updates = Self::load_refused_updates(&data_dir);
         let handler = Self {
             our_node_id,
             signer,
@@ -653,6 +662,7 @@ impl DepositsHandler {
             fork_create_locks: Mutex::new(HashMap::new()),
             damaged_ledgers,
             flagged_non_conforming: Mutex::new(flagged_non_conforming),
+            refused_updates: Mutex::new(refused_updates),
             pending_rotation_txs: Mutex::new(HashMap::new()),
             pending_migration_manifests: Mutex::new(HashMap::new()),
             pending_rotation_cutoffs: Mutex::new(HashMap::new()),
@@ -2738,6 +2748,79 @@ impl DepositsHandler {
         }
     }
 
+    /// Keep `update`, which this replica refused to apply for the rule it breaks, as evidence.
+    /// Whether it was new. Takes no ledger lock.
+    pub(crate) fn note_refused(&self, ledger_id: &str, update: &SignedLedgerUpdate) -> bool {
+        use deposits_core::TlvEncode;
+        let mut refused = self.refused_updates.lock().unwrap();
+        let held = refused.entry(ledger_id.to_string()).or_default();
+        if held.iter().any(|u| u.chain_hash() == update.chain_hash()) {
+            return false;
+        }
+        held.push(update.clone());
+        let path = self.data_dir.join("ledgers").join(format!("{ledger_id}.refused"));
+        let written = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+            writeln!(f, "{}", hex::encode(update.tlv_encode()))
+        });
+        if let Err(e) = written {
+            tracing::error!(
+                "could not keep the refused update at seq {} of {}: {} (it is forgotten on restart)",
+                update.sequence_number,
+                ledger_id,
+                e
+            );
+        }
+        true
+    }
+
+    /// The updates at `seq` of `ledger_id` this replica refused for the rule they break.
+    pub(crate) fn refused_at(&self, ledger_id: &str, seq: u64) -> Vec<SignedLedgerUpdate> {
+        let refused = self.refused_updates.lock().unwrap();
+        refused.get(ledger_id).map_or_else(Vec::new, |held| {
+            held.iter().filter(|u| u.sequence_number == seq).cloned().collect()
+        })
+    }
+
+    /// The sequence `ledger_id`'s replica is stopped before: its next sequence, when what the
+    /// operator published there, on our tip, is an update we refused. Updates above it on the
+    /// relay are built on that one; the replica is not behind, and nothing there is for it.
+    pub(crate) fn stopped_before(&self, ledger_id: &str) -> Option<u64> {
+        let ledger = self.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+        let (next, tip) = {
+            let l = ledger.read().unwrap();
+            (l.next_sequence(), l.state.chain_tip_hash)
+        };
+        self.refused_at(ledger_id, next)
+            .iter()
+            .any(|u| u.previous_hash == tip)
+            .then_some(next)
+    }
+
+    fn load_refused_updates(data_dir: &std::path::Path) -> HashMap<String, Vec<SignedLedgerUpdate>> {
+        use deposits_core::TlvDecode;
+        let Ok(entries) = fs::read_dir(data_dir.join("ledgers")) else {
+            return HashMap::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension()? != "refused" {
+                    return None;
+                }
+                let updates: Vec<SignedLedgerUpdate> = fs::read_to_string(&path)
+                    .ok()?
+                    .lines()
+                    .filter_map(|l| SignedLedgerUpdate::tlv_decode(&hex::decode(l.trim()).ok()?).ok())
+                    .filter(|u| u.verify_authentic().is_ok())
+                    .collect();
+                Some((path.file_stem()?.to_str()?.to_string(), updates))
+            })
+            .collect()
+    }
+
     fn flagged_path(data_dir: &std::path::Path, ledger_id: &str) -> PathBuf {
         data_dir.join("ledgers").join(format!("{ledger_id}.rulebreak"))
     }
@@ -3632,13 +3715,37 @@ impl DepositsHandler {
                 tracing::warn!("apply_updates_to_ledger {ledger_id}: refused ({why})");
                 continue;
             }
-            match ledger.apply_and_check_at(
+            // As the actor: an update that breaks a rule is refused, kept as evidence, and
+            // ends the run (what follows it is built on it).
+            if let Some(v) = deposits_core::fraud::header_violation(
+                ledger.history.last(),
+                &update,
+                deposits_core::fraud::signed_header_applies(Some(&ledger.state), &update),
+            ) {
+                tracing::warn!(
+                    "apply_updates_to_ledger {ledger_id}: seq {} REFUSED, not applied: {v}",
+                    update.sequence_number
+                );
+                self.note_refused(ledger_id, &update);
+                break;
+            }
+            match ledger.apply_unless_rule_break_at(
                 &op,
                 update.block_height,
                 update.block_height,
                 update.sequence_number,
             ) {
-                Ok(violations) if !violations.is_empty() => {
+                Ok(Err(violations)) => {
+                    tracing::warn!(
+                        "apply_updates_to_ledger {}: seq {} REFUSED, not applied: {:?}",
+                        ledger_id,
+                        update.sequence_number,
+                        violations
+                    );
+                    self.note_refused(ledger_id, &update);
+                    break;
+                }
+                Ok(Ok(violations)) if !violations.is_empty() => {
                     tracing::warn!(
                         "apply_updates_to_ledger {}: conformance violations at seq {}: {:?}",
                         ledger_id,

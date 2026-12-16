@@ -219,6 +219,37 @@ pub fn valid_chain_from_genesis(
     }
 }
 
+/// [`valid_chain_from_genesis`] that also steps around an update that breaks a rule: the chain a
+/// replica holds (DEP-02 §Co-signing, An update that breaks a rule). It ends before such an
+/// update, or follows another branch from there (a custodian's fork, the operator's other update
+/// at that sequence).
+pub fn conforming_chain_from_genesis(
+    updates: &[crate::SignedLedgerUpdate],
+    mut banned: std::collections::HashSet<[u8; 32]>,
+    operator_id: bitcoin::secp256k1::PublicKey,
+    reserves_id: &str,
+    genesis_block: u32,
+) -> Vec<crate::SignedLedgerUpdate> {
+    for _ in 0..=MAX_EXCLUSIONS {
+        let mut chain =
+            valid_chain_from_genesis(updates, banned.clone(), operator_id, reserves_id, genesis_block);
+        match conforming_until(operator_id, reserves_id, genesis_block, &chain) {
+            Ok((_, Some((hash, seq, _)))) => {
+                if !banned.insert(hash) {
+                    chain.retain(|u| u.sequence_number < seq);
+                    return chain;
+                }
+            }
+            _ => return chain,
+        }
+    }
+    let chain = valid_chain_from_genesis(updates, banned, operator_id, reserves_id, genesis_block);
+    match conforming_until(operator_id, reserves_id, genesis_block, &chain) {
+        Ok((_, Some((_, seq, _)))) => chain.into_iter().filter(|u| u.sequence_number < seq).collect(),
+        _ => chain,
+    }
+}
+
 /// The update to exclude from a reimport's chain, given how its validation went: the one at the
 /// sequence that its state refused, or that its author or cosigners could not write. `None` when it validated or failed otherwise.
 pub fn invalid_update_to_exclude(
@@ -340,6 +371,14 @@ fn conforming_until(
         let seq = update.sequence_number;
         let op = LedgerOperation::tlv_decode(&update.message)
             .map_err(|e| format!("seq {seq}: does not decode: {e:?}"))?;
+        // DEP-02 §Block height and hash, as a replica judges it before it applies anything.
+        if let Some(v) = deposits_protocol::fraud::header_violation(
+            ledger.history.last(),
+            update,
+            deposits_protocol::fraud::signed_header_applies(Some(&ledger.state), update),
+        ) {
+            return Ok((ledger, Some((update.chain_hash(), seq, v.to_string()))));
+        }
         let ctx = deposits_protocol::types::ApplyCtx {
             height: update.block_height,
             seq,
