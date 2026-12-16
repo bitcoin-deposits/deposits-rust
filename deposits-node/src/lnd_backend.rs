@@ -472,6 +472,34 @@ impl LightningBackend for LndBackend {
         Ok(resp.payment_hash)
     }
 
+    fn bounds_timelock(&self) -> bool {
+        true
+    }
+
+    fn pay_invoice_bounded(
+        &self,
+        invoice: &str,
+        max_fee_msat: Option<u64>,
+        max_cltv_blocks: u32,
+    ) -> Result<String, Error> {
+        // `cltv_limit`: the most blocks of timelock the whole route may carry.
+        let mut body = serde_json::json!({
+            "payment_request": invoice,
+            "cltv_limit": max_cltv_blocks,
+        });
+        if let Some(fee) = max_fee_msat {
+            body["fee_limit"] = serde_json::json!({ "fixed_msat": fee.to_string() });
+        }
+        let resp: LndSendResp = self.post("/v1/channels/transactions", &body)?;
+        if !resp.payment_error.is_empty() {
+            return Err(crate::lightning_backend::refused(format!(
+                "LND pay_invoice failed: {}",
+                resp.payment_error
+            )));
+        }
+        Ok(resp.payment_hash)
+    }
+
     fn pay_invoice_with_amount(&self, invoice: &str, amount_msat: u64) -> Result<String, Error> {
         let body = serde_json::json!({
             "payment_request": invoice,

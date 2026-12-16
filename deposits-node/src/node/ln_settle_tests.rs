@@ -48,6 +48,8 @@ pub(super) struct Lnd {
     pub(super) down: bool,
     /// The `fee_limit.fixed_msat` of each pay call.
     pub(super) fee_limits: Vec<Option<String>>,
+    /// The `cltv_limit` of each pay call.
+    pub(super) cltv_limits: Vec<Option<u64>>,
 }
 
 /// The backend is chosen by the environment, which the whole test binary shares: one test
@@ -110,6 +112,7 @@ fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
                         let mut st = st.lock().unwrap();
                         st.fee_limits
                             .push(req["fee_limit"]["fixed_msat"].as_str().map(str::to_string));
+                        st.cltv_limits.push(req["cltv_limit"].as_u64());
                         let pay = st.pays.entry(hash.clone()).or_default();
                         if pay.becomes.is_some() {
                             pay.listed = pay.becomes;
@@ -280,6 +283,18 @@ impl World {
 
     async fn sweep(&self) {
         self.op.node.auto_complete_outbound_payments().await;
+    }
+
+    /// The `timeout_height` of the newest `InvoiceLock` in the history.
+    fn timeout_of_last_lock(&self) -> u32 {
+        ops(&self.op.ledger(&self.id).history)
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                LedgerOperation::InvoiceLock { timeout_height, .. } => *timeout_height,
+                _ => None,
+            })
+            .unwrap()
     }
 
     fn timeout_of(&self, preimage: [u8; 32]) -> u32 {
@@ -482,6 +497,13 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
         Some("40000"),
         "routing is capped at the depositor's fee budget (DEP-10 step 3)"
     );
+    // And its timelock ends before the lock does: the invoice's hour is 6 blocks, the lock
+    // 6 + 432 from the tip, the route may carry 6 fewer.
+    assert_eq!(
+        w.lnd.lock().unwrap().cltv_limits.last().unwrap(),
+        &Some(432)
+    );
+    assert_eq!(w.timeout_of_last_lock(), w.net.chain.tip() + 438);
     assert_eq!(
         w.payer().1,
         0,

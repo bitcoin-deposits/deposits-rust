@@ -471,6 +471,31 @@ impl LightningBackend for ClnBackend {
         Ok(resp.payment_hash)
     }
 
+    fn bounds_timelock(&self) -> bool {
+        true
+    }
+
+    fn pay_invoice_bounded(
+        &self,
+        invoice: &str,
+        max_fee_msat: Option<u64>,
+        max_cltv_blocks: u32,
+    ) -> Result<String, Error> {
+        // `maxdelay`: the most blocks of timelock the whole route may carry.
+        let mut params = serde_json::json!({ "bolt11": invoice, "maxdelay": max_cltv_blocks });
+        if let Some(fee) = max_fee_msat {
+            params["maxfee"] = serde_json::json!(fee);
+        }
+        let resp: ClnPayResp = self.call("pay", params)?;
+        if resp.status == "failed" {
+            return Err(crate::lightning_backend::refused(format!(
+                "CLN pay failed: payment_hash={}",
+                resp.payment_hash
+            )));
+        }
+        Ok(resp.payment_hash)
+    }
+
     fn pay_invoice_with_amount(&self, invoice: &str, amount_msat: u64) -> Result<String, Error> {
         let resp: ClnPayResp = self.call(
             "pay",

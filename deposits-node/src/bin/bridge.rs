@@ -74,8 +74,18 @@ const RECEIVE_MIN_AMOUNT_MSATS: u64 = 1000;
 const RECEIVE_MAX_AMOUNT_MSATS: u64 = 100_000_000;
 /// BOLT-11 invoice expiry for hold invoices (payer's window to start paying).
 const HOLD_INVOICE_EXPIRY_SECS: u32 = 3600;
-/// Blocks past `t_ledger` before we cancel an unsettled hold invoice.
-const TIMEOUT_SWEEP_GRACE_BLOCKS: u32 = 2;
+/// Pay direction: the Lightning payment's timelock ends this many blocks before the lock's
+/// `timeout_height`, so that its preimage or its failure is known while the lock can still
+/// be claimed. (It was paid with no bound: a payee that held the HTLC past the lock's timeout
+/// took the refund on the ledger and then the payment.)
+const PAY_RESOLVE_MARGIN_BLOCKS: u32 = 6;
+/// Pay direction: a lock that leaves the route fewer blocks than this is not paid.
+const MIN_PAY_CLTV_BLOCKS: u32 = 9;
+/// Pay direction: a claim that keeps failing is given up this many blocks past the lock's
+/// timeout (a `TransferComplete` is valid until the operator appends the `TransferFail`).
+const CLAIM_GIVE_UP_BLOCKS: u32 = 144;
+/// How often the pay direction asks the node for a payment's outcome, and retries a claim.
+const PAY_POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 /// Receive-side poll interval over awaiting/locked entries.
 const POLL_INTERVAL_SECS: u64 = 3;
 /// Ad republish interval.
@@ -150,6 +160,10 @@ enum ReceiveState {
         #[serde(with = "hex32")]
         transfer_id: [u8; 32],
         t_ledger: u32,
+        /// The ledger's `TransferFail` for this lock was seen: the wallet can no longer
+        /// complete it, and the upstream HTLC goes back to the payer.
+        #[serde(default)]
+        failed_on_ledger: bool,
     },
     /// Preimage scraped off Kind 9100 and upstream HTLC settled.
     Settled,
@@ -210,9 +224,15 @@ enum PayState {
     LockSeen {
         transfer_id: [u8; 32],
         amount_msats: u64,
+        /// The lock's `timeout_height` (0 in a state file from before it was kept: such a
+        /// pay is not sent again, only followed).
+        #[serde(default)]
+        timeout_height: u32,
     },
     Paying {
         transfer_id: [u8; 32],
+        #[serde(default)]
+        timeout_height: u32,
     },
     Completed,
     Failed(String),
@@ -275,6 +295,9 @@ struct SharedState {
     started_at: Instant,
     fees: BridgeFees,
     holds_supported: bool,
+    /// Whether the Lightning backend can bound a payment's timelock: without it the pay
+    /// direction is not offered (an unbounded payment can outlast the wallet's lock).
+    pays_bounded: bool,
 }
 
 impl SharedState {
@@ -413,6 +436,8 @@ enum UpdateEvent {
         transfer_id: [u8; 32],
         material: WitnessMaterial,
     },
+    /// A TransferFail on one of our ledgers (receive path: a lock we issued timed out).
+    TransferFailed { transfer_id: [u8; 32] },
     /// An issue_hold_invoice / quote_invoice request addressed to us.
     BridgeRequest {
         event_id: String,
@@ -482,7 +507,7 @@ impl AgentTransport {
                     TAG_LEDGER_ID,
                     ledger_ids.iter().map(|s| ledger_tag(s.as_str())),
                 )
-                .custom_tag(TAG_OP_TYPE, ["71"]);
+                .custom_tag(TAG_OP_TYPE, ["71", "72"]);
             filters.push(complete_filter);
         }
 
@@ -704,8 +729,8 @@ fn decode_update_event(event: &Event, our_deposit_ids: &[String]) -> Option<Upda
         }
     })?;
 
-    // Only care about TransferLock (70) and TransferComplete (71)
-    if op_type != 70 && op_type != 71 {
+    // Only care about TransferLock (70), TransferComplete (71) and TransferFail (72)
+    if !(70..=72).contains(&op_type) {
         return None;
     }
 
@@ -760,6 +785,9 @@ fn decode_update_event(event: &Event, our_deposit_ids: &[String]) -> Option<Upda
                 transfer_id,
                 material: WitnessMaterial::Preimage(buf),
             })
+        }
+        LedgerOperation::TransferFail { transfer_id, .. } => {
+            Some(UpdateEvent::TransferFailed { transfer_id })
         }
         _ => None,
     }
@@ -1334,6 +1362,11 @@ fn handle_quote_invoice(state: &Arc<SharedState>, params: &serde_json::Value) ->
         Some(s) => s.to_string(),
         None => return err_response("missing bolt11"),
     };
+    if !state.pays_bounded {
+        return err_response(
+            "this bridge's Lightning backend cannot bound a payment's timelock: it does not pay invoices",
+        );
+    }
 
     let deposit = match state.deposits.iter().find(|d| d.ledger_id == ledger_id) {
         Some(d) => d,
@@ -1578,6 +1611,7 @@ async fn run_receive_poll_loop(
                                 ReceiveState::Locked {
                                     transfer_id: tid,
                                     t_ledger,
+                                    failed_on_ledger: false,
                                 },
                             );
                         }
@@ -1615,40 +1649,90 @@ async fn run_receive_poll_loop(
             }
         }
 
-        // Timeout sweep: lock window passed without a reveal → release the
-        // upstream HTLCs back to the payer.
-        if let Some(tip) = tip {
-            for rcv in locked {
-                let ReceiveState::Locked { t_ledger, .. } = rcv.state else {
-                    continue;
-                };
-                if tip > t_ledger.saturating_add(TIMEOUT_SWEEP_GRACE_BLOCKS) {
-                    let hash_hex = hex::encode(rcv.payment_hash);
-                    eprintln!(
-                        "[SWEEP] {}... tip {} passed t_ledger {} + {} — canceling hold invoice",
-                        &hash_hex[..16],
-                        tip,
-                        t_ledger,
-                        TIMEOUT_SWEEP_GRACE_BLOCKS
-                    );
-                    match ln_cancel_hold_invoice(&ln, hash_hex.clone()).await {
-                        Ok(()) => {
-                            set_receive_state(&state, &rcv.payment_hash, ReceiveState::Cancelled);
-                            state
-                                .stats
-                                .receives_cancelled
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[FAIL] cancel_hold_invoice {}...: {} (will retry)",
-                                &hash_hex[..16],
-                                e
-                            );
-                        }
-                    }
-                }
+        sweep_locked(&state, &ln, tip, locked).await;
+    }
+}
+
+/// A `TransferFail` for one of our receive locks: note it, so the sweep cancels the hold
+/// invoice (and keeps trying if the node cannot be reached).
+fn note_transfer_failed(state: &Arc<SharedState>, failed: &[u8; 32]) {
+    let mut noted = false;
+    for r in state.receives.lock().unwrap().iter_mut() {
+        if let ReceiveState::Locked {
+            transfer_id,
+            failed_on_ledger,
+            ..
+        } = &mut r.state
+        {
+            if transfer_id == failed && !*failed_on_ledger {
+                *failed_on_ledger = true;
+                noted = true;
             }
+        }
+    }
+    if noted {
+        eprintln!(
+            "[FAILED] transfer {}... failed on the ledger — releasing the upstream HTLC",
+            hex::encode(&failed[..8])
+        );
+        state.persist();
+    }
+}
+
+/// The receive direction's sweep over entries whose lock is on the ledger.
+///
+/// The hold invoice is cancelled only when the ledger's `TransferFail` for the lock was seen.
+/// Not by height: no rule voids a `TransferComplete` after `timeout_height` (DEP-09 only
+/// forbids the fail before it), so an operator that took a late completion after we had
+/// cancelled left us paying on the ledger with nothing from Lightning. Until the fail is
+/// seen the HTLC stays held, a late reveal still settles it, and at the HTLC's own expiry the
+/// node releases it by itself, which we then read off the invoice.
+async fn sweep_locked(
+    state: &Arc<SharedState>,
+    ln: &Arc<dyn LightningBackend>,
+    _tip: Option<u32>,
+    locked: Vec<PendingReceive>,
+) {
+    for rcv in locked {
+        let ReceiveState::Locked {
+            failed_on_ledger, ..
+        } = rcv.state
+        else {
+            continue;
+        };
+        let hash_hex = hex::encode(rcv.payment_hash);
+        if failed_on_ledger {
+            match ln_cancel_hold_invoice(ln, hash_hex.clone()).await {
+                Ok(()) => {
+                    set_receive_state(state, &rcv.payment_hash, ReceiveState::Cancelled);
+                    state
+                        .stats
+                        .receives_cancelled
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(e) => eprintln!(
+                    "[FAIL] cancel_hold_invoice {}...: {} (will retry)",
+                    &hash_hex[..16],
+                    e
+                ),
+            }
+            continue;
+        }
+        // What the node did by itself meanwhile.
+        match ln_lookup_hold_invoice(ln, hash_hex.clone()).await {
+            Ok(HoldInvoiceState::Canceled) => {
+                eprintln!(
+                    "[POLL] {}... the node released the HTLC (its expiry) — closing",
+                    &hash_hex[..16]
+                );
+                set_receive_state(state, &rcv.payment_hash, ReceiveState::Cancelled);
+                state
+                    .stats
+                    .receives_cancelled
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[POLL] lookup {}... failed: {}", &hash_hex[..16], e),
         }
     }
 }
@@ -1681,8 +1765,13 @@ async fn settle_receive(
 ) {
     let hash_hex = hex::encode(payment_hash);
     let preimage_hex = hex::encode(preimage);
-    let mut backoff = Duration::from_secs(1);
-    for attempt in 1..=5u32 {
+    // The preimage is public on the relay: the on-ledger credit has landed, and this claim is
+    // all that pays for it. Tried until it lands or the node no longer holds the HTLC. (It
+    // gave up after five attempts, about 15 s: a node briefly unreachable cost the payment.)
+    let mut backoff = PAY_POLL;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
         match ln_settle_hold_invoice(&ln, preimage_hex.clone()).await {
             Ok(()) => {
                 eprintln!("[SETTLED] {}... upstream HTLC claimed", &hash_hex[..16]);
@@ -1695,25 +1784,35 @@ async fn settle_receive(
             }
             Err(e) => {
                 eprintln!(
-                    "[CRITICAL] settle_hold_invoice {}... attempt {}/5 failed: {} — \
-                     on-ledger credit landed but LN claim has not; FUNDS AT RISK",
+                    "[CRITICAL] settle_hold_invoice {}... attempt {} failed: {} — \
+                     on-ledger credit landed but LN claim has not; FUNDS AT RISK (preimage {})",
                     &hash_hex[..16],
                     attempt,
-                    e
+                    e,
+                    preimage_hex
                 );
-                if attempt < 5 {
-                    tokio::time::sleep(backoff).await;
-                    backoff *= 2;
-                }
             }
         }
+        match ln_lookup_hold_invoice(&ln, hash_hex.clone()).await {
+            Ok(HoldInvoiceState::Settled) => {
+                set_receive_state(&state, &payment_hash, ReceiveState::Settled);
+                return;
+            }
+            Ok(HoldInvoiceState::Canceled) => {
+                eprintln!(
+                    "[CRITICAL] {}... the hold invoice is cancelled: the HTLC is gone and the \
+                     on-ledger credit is unpaid. Preimage {}.",
+                    &hash_hex[..16],
+                    preimage_hex
+                );
+                set_receive_state(&state, &payment_hash, ReceiveState::Cancelled);
+                return;
+            }
+            _ => {}
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
     }
-    eprintln!(
-        "[CRITICAL] {}... settle FAILED after 5 attempts. Preimage {} is public on the \
-         relay — settle manually against the LN node before the HTLC expires.",
-        &hash_hex[..16],
-        preimage_hex
-    );
 }
 
 // ─── Pay Execution ──────────────────────────────────────────────────────────
@@ -1728,9 +1827,89 @@ async fn execute_pay(
     bolt11: String,
     ledger_id: String,
     transfer_id: [u8; 32],
+    timeout_height: u32,
 ) {
-    let hash_hex = hex::encode(payment_hash);
+    drive_pay(
+        state,
+        ln,
+        payment_hash,
+        bolt11,
+        transfer_id,
+        timeout_height,
+        |preimage| {
+            let (transport, ledger_id) = (transport.clone(), ledger_id.clone());
+            async move {
+                execute_transfer_complete(
+                    &transport,
+                    &ledger_id,
+                    &transfer_id,
+                    &WitnessMaterial::Preimage(preimage),
+                )
+                .await
+                .map_err(|e| e.to_string())
+            }
+        },
+    )
+    .await
+}
 
+/// What the node's records say of an outgoing payment: decided over every entry it lists
+/// for the hash (one that succeeded, else one still out, else failed), `None` with no entry.
+fn payment_status(
+    payments: &[lightning_backend::PaymentInfo],
+    hash_hex: &str,
+) -> Option<lightning_backend::PaymentStatus> {
+    use lightning_backend::PaymentStatus::*;
+    let has = |s| {
+        payments
+            .iter()
+            .any(|p| p.id.eq_ignore_ascii_case(hash_hex) && p.status == s)
+    };
+    if has(Succeeded) {
+        Some(Succeeded)
+    } else if has(Pending) {
+        Some(Pending)
+    } else if has(Failed) {
+        Some(Failed)
+    } else {
+        None
+    }
+}
+
+async fn ln_payment_status(
+    ln: &Arc<dyn LightningBackend>,
+    hash_hex: String,
+) -> Result<Option<lightning_backend::PaymentStatus>, String> {
+    let ln = ln.clone();
+    tokio::task::spawn_blocking(move || ln.list_payments())
+        .await
+        .map_err(|e| format!("join: {}", e))?
+        .map(|ps| payment_status(&ps, &hash_hex))
+        .map_err(|e| e.to_string())
+}
+
+/// [`execute_pay`] with the ledger behind `claim` (the `TransferComplete` for a preimage).
+///
+/// The wallet's lock ends at `timeout_height`; past it the ledger refunds the wallet. So:
+/// - the payment goes out with its timelock ending `PAY_RESOLVE_MARGIN_BLOCKS` before that,
+///   and not at all through a backend that cannot bound it, or into a window too short;
+/// - nothing but the node's own record ends the wait for its outcome (it gave up after 30 s:
+///   a payee that settled later was paid for nothing);
+/// - the claim is retried until it lands or the lock is long gone.
+async fn drive_pay<C, F>(
+    state: Arc<SharedState>,
+    ln: Arc<dyn LightningBackend>,
+    payment_hash: [u8; 32],
+    bolt11: String,
+    transfer_id: [u8; 32],
+    timeout_height: u32,
+    claim: C,
+) where
+    C: Fn([u8; 32]) -> F,
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    use lightning_backend::PaymentStatus;
+    let hash_hex = hex::encode(payment_hash);
     let fail = |state: &Arc<SharedState>, reason: String| {
         eprintln!(
             "[PAY-FAIL] {}...: {} — lock times out on its own; wallet refunded per DEP-09",
@@ -1749,34 +1928,93 @@ async fn execute_pay(
 
     // LockSeen → Paying: about to hand the BOLT-11 to the LN node. Persisted
     // BEFORE paying — if we crash past this point, restart recovery re-enters
-    // here and the preimage check below makes the retry idempotent.
+    // here and the checks below make the retry idempotent.
     if let Some(q) = state.pays.lock().unwrap().get_mut(&payment_hash) {
-        q.state = PayState::Paying { transfer_id };
+        q.state = PayState::Paying {
+            transfer_id,
+            timeout_height,
+        };
     }
     state.persist();
 
     // Recovery-safe ordering: a crash-restart may re-run this for an invoice
-    // we ALREADY paid. Check for the preimage first; only pay when absent.
+    // we ALREADY paid, or whose payment is out. Only pay when the node holds neither.
     let mut preimage: Option<[u8; 32]> = ln_get_payment_preimage(&ln, hash_hex.clone())
         .await
         .ok()
         .flatten();
-
-    if preimage.is_none() {
-        if let Err(e) = ln_pay_invoice(&ln, bolt11).await {
-            // "already paid"/"in flight" from the LN node's payment-hash
-            // dedup is success-shaped here — fall through to the poll.
-            let msg = e.to_lowercase();
-            if !(msg.contains("already") || msg.contains("in flight") || msg.contains("in-flight"))
-            {
-                fail(&state, format!("pay_invoice failed: {}", e));
-                return;
-            }
+    let before = match ln_payment_status(&ln, hash_hex.clone()).await {
+        Ok(s) => s,
+        Err(e) => {
+            // The node cannot be asked. If this is a resumed pay its payment may be out:
+            // follow it. Nothing is sent blind.
             eprintln!(
-                "[PAY] {}... pay_invoice says '{}' — treating as paid/in-flight, polling preimage",
+                "[PAY] {}... cannot read payments ({}): following, not paying",
                 &hash_hex[..16],
                 e
             );
+            Some(PaymentStatus::Pending)
+        }
+    };
+    // Whether the node's FAILED for this hash is this attempt's: not when we sent a retry of
+    // a failed payment and got no answer.
+    let mut failure_is_ours = true;
+    let mut sent = matches!(
+        before,
+        Some(PaymentStatus::Pending) | Some(PaymentStatus::Succeeded)
+    );
+    if preimage.is_none() && !sent {
+        let Some(tip) = ln_tip(&ln).await else {
+            fail(&state, "LN tip unavailable: not paying".to_string());
+            return;
+        };
+        let limit = timeout_height.saturating_sub(tip.saturating_add(PAY_RESOLVE_MARGIN_BLOCKS));
+        if limit < MIN_PAY_CLTV_BLOCKS {
+            fail(
+                &state,
+                format!(
+                    "not paid: the lock ends at {timeout_height}, tip {tip}: no room for a \
+                     payment that resolves {PAY_RESOLVE_MARGIN_BLOCKS} blocks before it"
+                ),
+            );
+            return;
+        }
+        if !ln.bounds_timelock() {
+            fail(
+                &state,
+                "not paid: this Lightning backend cannot bound a payment's timelock, and an \
+                 unbounded payment can outlast the lock"
+                    .to_string(),
+            );
+            return;
+        }
+        let (ln2, invoice) = (ln.clone(), bolt11.clone());
+        let paid =
+            tokio::task::spawn_blocking(move || ln2.pay_invoice_bounded(&invoice, None, limit))
+                .await
+                .map_err(|e| format!("join: {}", e))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+        match paid {
+            Ok(_) => sent = true,
+            Err(e) => {
+                // The node's own answer, and no payment on its record: nothing was sent.
+                let refused = e.contains(lightning_backend::REFUSED);
+                let now = ln_payment_status(&ln, hash_hex.clone()).await;
+                if refused && matches!(now, Ok(None) | Ok(Some(PaymentStatus::Failed))) {
+                    fail(&state, format!("pay_invoice failed: {}", e));
+                    return;
+                }
+                // Anything else (our timeout, a dropped connection, "in flight") leaves the
+                // payment possibly out: its record decides.
+                if !refused && before == Some(PaymentStatus::Failed) {
+                    failure_is_ours = false;
+                }
+                eprintln!(
+                    "[PAY] {}... pay_invoice says '{}' — following the node's record",
+                    &hash_hex[..16],
+                    e
+                );
+            }
         }
     }
 
@@ -1787,66 +2025,83 @@ async fn execute_pay(
         std::process::exit(42);
     }
 
-    // Payment may settle async on some backends — poll for the preimage.
-    if preimage.is_none() {
-        for _ in 0..30 {
-            match ln_get_payment_preimage(&ln, hash_hex.clone()).await {
-                Ok(Some(p)) => {
-                    preimage = Some(p);
-                    break;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("[PAY] {}... preimage lookup error: {}", &hash_hex[..16], e);
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+    // The outcome, from the node's record and nothing else. With the timelock bounded this
+    // ends before the lock does: the preimage, or the HTLC failed back.
+    let preimage = loop {
+        if let Some(p) = preimage {
+            break p;
         }
-    }
-
-    let Some(preimage) = preimage else {
-        fail(
-            &state,
-            "paid (or in flight) but no preimage after 30s".to_string(),
-        );
-        return;
+        match ln_get_payment_preimage(&ln, hash_hex.clone()).await {
+            Ok(Some(p)) => break p,
+            Ok(None) => {}
+            Err(e) => eprintln!("[PAY] {}... preimage lookup error: {}", &hash_hex[..16], e),
+        }
+        let past_timeout = ln_tip(&ln).await.is_some_and(|t| t >= timeout_height);
+        match ln_payment_status(&ln, hash_hex.clone()).await {
+            Ok(Some(PaymentStatus::Failed)) if failure_is_ours || past_timeout => {
+                fail(&state, "the payment failed".to_string());
+                return;
+            }
+            Ok(Some(PaymentStatus::Pending)) | Ok(Some(PaymentStatus::Succeeded)) => {
+                sent = true;
+                failure_is_ours = true;
+            }
+            // Never on the node's record, and the lock has ended: nothing went out.
+            Ok(None) if !sent && past_timeout => {
+                fail(&state, "never sent, and the lock has ended".to_string());
+                return;
+            }
+            _ => {}
+        }
+        tokio::time::sleep(PAY_POLL).await;
     };
 
-    match execute_transfer_complete(
-        &transport,
-        &ledger_id,
-        &transfer_id,
-        &WitnessMaterial::Preimage(preimage),
-    )
-    .await
-    {
-        Ok(()) => {
-            eprintln!(
-                "[PAY-DONE] {}... invoice paid, lock {}... claimed",
-                &hash_hex[..16],
-                hex::encode(&transfer_id[..8])
-            );
-            if let Some(q) = state.pays.lock().unwrap().get_mut(&payment_hash) {
-                q.state = PayState::Completed;
+    // The invoice IS paid: the claim is all that pays us back. Retried until it lands, or
+    // the lock is long gone.
+    let mut backoff = PAY_POLL;
+    loop {
+        match claim(preimage).await {
+            Ok(()) => {
+                eprintln!(
+                    "[PAY-DONE] {}... invoice paid, lock {}... claimed",
+                    &hash_hex[..16],
+                    hex::encode(&transfer_id[..8])
+                );
+                if let Some(q) = state.pays.lock().unwrap().get_mut(&payment_hash) {
+                    q.state = PayState::Completed;
+                }
+                state.persist();
+                state
+                    .stats
+                    .pays_completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
             }
-            state.persist();
-            state
-                .stats
-                .pays_completed
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        Err(e) => {
-            // Invoice IS paid; the claim failed. Retryable by hand — keep the
-            // preimage in the log.
-            fail(
-                &state,
-                format!(
-                    "invoice paid but transfer_complete failed: {} (preimage {})",
+            Err(e) => {
+                eprintln!(
+                    "[CRITICAL] {}... invoice paid but transfer_complete failed: {} (preimage {}) — retrying",
+                    &hash_hex[..16],
                     e,
                     hex::encode(preimage)
-                ),
-            );
+                );
+                let gone = ln_tip(&ln)
+                    .await
+                    .is_some_and(|t| t > timeout_height.saturating_add(CLAIM_GIVE_UP_BLOCKS));
+                if gone {
+                    fail(
+                        &state,
+                        format!(
+                            "invoice paid but transfer_complete failed: {} (preimage {})",
+                            e,
+                            hex::encode(preimage)
+                        ),
+                    );
+                    return;
+                }
+            }
         }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -2285,6 +2540,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         started_at: Instant::now(),
         fees: config.fees,
         holds_supported,
+        pays_bounded: ln.bounds_timelock(),
     });
 
     // HTTP status endpoint
@@ -2295,9 +2551,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // pre-crash payment went through, we claim with the found preimage; if
     // it didn't, we pay now (the LN node dedups by payment_hash either way).
     for q in recoverable {
-        let (transfer_id, label) = match q.state {
-            PayState::LockSeen { transfer_id, .. } => (transfer_id, "lock-seen"),
-            PayState::Paying { transfer_id } => (transfer_id, "paying"),
+        let (transfer_id, timeout_height, label) = match q.state {
+            PayState::LockSeen {
+                transfer_id,
+                timeout_height,
+                ..
+            } => (transfer_id, timeout_height, "lock-seen"),
+            PayState::Paying {
+                transfer_id,
+                timeout_height,
+            } => (transfer_id, timeout_height, "paying"),
             _ => unreachable!("recoverable filter"),
         };
         eprintln!(
@@ -2313,6 +2576,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             q.bolt11,
             q.ledger_id,
             transfer_id,
+            timeout_height,
         ));
     }
 
@@ -2395,6 +2659,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("  Failed to send response: {}", e);
                     }
                 });
+            }
+
+            UpdateEvent::TransferFailed { transfer_id } => {
+                note_transfer_failed(&shared, &transfer_id);
             }
 
             UpdateEvent::WitnessRevealed {
@@ -2524,6 +2792,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("  [REFUSE] LN tip unavailable — cannot verify lock window");
                     continue;
                 };
+                if !ln.bounds_timelock() {
+                    eprintln!(
+                        "  [REFUSE] this Lightning backend cannot bound a payment's timelock — not paying"
+                    );
+                    continue;
+                }
                 if lock.timeout_height < tip.saturating_add(MIN_LOCK_WINDOW_BLOCKS) {
                     eprintln!(
                         "  [REFUSE] lock window too short: timeout {} < tip {} + {}",
@@ -2538,6 +2812,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         q.state = PayState::LockSeen {
                             transfer_id: lock.transfer_id,
                             amount_msats: lock.amount_msats,
+                            timeout_height: lock.timeout_height,
                         };
                     }
                 }
@@ -2556,6 +2831,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bolt11,
                     lock_ledger_full,
                     lock.transfer_id,
+                    lock.timeout_height,
                 ));
             }
         }
@@ -2667,6 +2943,7 @@ mod tests {
                     state: ReceiveState::Locked {
                         transfer_id: [5u8; 32],
                         t_ledger: 114,
+                        failed_on_ledger: true,
                     },
                 },
             ],
@@ -2679,6 +2956,7 @@ mod tests {
                 quoted_at_unix: 1_700_000_000,
                 state: PayState::Paying {
                     transfer_id: [8u8; 32],
+                    timeout_height: 777,
                 },
             }],
         };
@@ -2693,7 +2971,21 @@ mod tests {
         assert_eq!(
             back.pays[0].state,
             PayState::Paying {
-                transfer_id: [8u8; 32]
+                transfer_id: [8u8; 32],
+                timeout_height: 777
+            }
+        );
+        // A state file from before the lock's timeout and the fail were kept still loads.
+        let old = serde_json::to_string(&doc.pays[0])
+            .unwrap()
+            .replace(r#","timeout_height":777"#, "");
+        assert!(!old.contains("timeout_height"));
+        let old: QuotedPay = serde_json::from_str(&old).unwrap();
+        assert_eq!(
+            old.state,
+            PayState::Paying {
+                transfer_id: [8u8; 32],
+                timeout_height: 0
             }
         );
         // Older state files (no `pays` key) still load.
@@ -2706,7 +2998,8 @@ mod tests {
             back.receives[1].state,
             ReceiveState::Locked {
                 transfer_id: [5u8; 32],
-                t_ledger: 114
+                t_ledger: 114,
+                failed_on_ledger: true
             }
         );
         assert_eq!(back.seen_hashes, vec![hex::encode([7u8; 32])]);
@@ -2718,5 +3011,388 @@ mod tests {
         let hash = sha256_of(&preimage);
         assert_ne!(hash, preimage);
         assert_eq!(sha256_of(&preimage), hash, "deterministic");
+    }
+
+    // ─── A mock Lightning node, and the two directions on it ────────────────
+
+    use deposits_node::lightning_backend::{
+        Balances, ChannelInfo, NodeInfo, PaymentInfo, PaymentStatus,
+    };
+    use deposits_node::Error;
+
+    #[derive(Default)]
+    struct MockLnState {
+        tip: u32,
+        /// What `get_payment_preimage` answers.
+        preimage: Option<[u8; 32]>,
+        /// What `list_payments` answers.
+        payments: Vec<PaymentInfo>,
+        /// Every pay call: the invoice and the CLTV limit it carried.
+        pays: Vec<(String, Option<u32>)>,
+        /// A payment the mock registers as in flight when a pay call arrives.
+        registers: Option<String>,
+        bounded: bool,
+        hold: Option<HoldInvoiceState>,
+        cancelled: bool,
+        settled: bool,
+        settle_errors: u32,
+    }
+    #[derive(Default)]
+    struct MockLn(Mutex<MockLnState>);
+    impl MockLn {
+        fn pay(&self, invoice: &str, limit: Option<u32>) -> Result<String, Error> {
+            let mut m = self.0.lock().unwrap();
+            m.pays.push((invoice.to_string(), limit));
+            if let Some(h) = m.registers.clone() {
+                m.payments.push(PaymentInfo {
+                    id: h,
+                    status: PaymentStatus::Pending,
+                    amount_msat: None,
+                    preimage_hex: None,
+                });
+            }
+            Ok(String::new())
+        }
+    }
+    impl LightningBackend for MockLn {
+        fn get_node_info(&self) -> Result<NodeInfo, Error> {
+            Ok(NodeInfo {
+                node_id: String::new(),
+                current_best_block_height: Some(self.0.lock().unwrap().tip),
+                current_best_block_hash: None,
+            })
+        }
+        fn get_balances(&self) -> Result<Balances, Error> {
+            Err(Error::Wallet("mock".into()))
+        }
+        fn create_invoice(&self, _: u64, _: &str) -> Result<String, Error> {
+            Err(Error::Wallet("mock".into()))
+        }
+        fn create_invoice_with_desc_hash(&self, _: u64, _: &str) -> Result<String, Error> {
+            Err(Error::Wallet("mock".into()))
+        }
+        fn create_invoice_any_amount(&self, _: &str) -> Result<String, Error> {
+            Err(Error::Wallet("mock".into()))
+        }
+        fn pay_invoice(&self, invoice: &str) -> Result<String, Error> {
+            self.pay(invoice, None)
+        }
+        fn pay_invoice_with_amount(&self, invoice: &str, _: u64) -> Result<String, Error> {
+            self.pay(invoice, None)
+        }
+        fn bounds_timelock(&self) -> bool {
+            self.0.lock().unwrap().bounded
+        }
+        fn pay_invoice_bounded(
+            &self,
+            invoice: &str,
+            _: Option<u64>,
+            limit: u32,
+        ) -> Result<String, Error> {
+            self.pay(invoice, Some(limit))
+        }
+        fn list_channels(&self) -> Result<Vec<ChannelInfo>, Error> {
+            Ok(vec![])
+        }
+        fn list_payments(&self) -> Result<Vec<PaymentInfo>, Error> {
+            Ok(self.0.lock().unwrap().payments.clone())
+        }
+        fn get_payment_preimage(&self, _: &str) -> Result<Option<[u8; 32]>, Error> {
+            Ok(self.0.lock().unwrap().preimage)
+        }
+        fn lookup_hold_invoice(&self, _: &str) -> Result<HoldInvoiceState, Error> {
+            let m = self.0.lock().unwrap();
+            Ok(if m.cancelled {
+                HoldInvoiceState::Canceled
+            } else {
+                m.hold.clone().unwrap_or(HoldInvoiceState::Open)
+            })
+        }
+        fn settle_hold_invoice(&self, _: &str) -> Result<(), Error> {
+            let mut m = self.0.lock().unwrap();
+            if m.cancelled {
+                return Err(Error::Wallet("invoice is cancelled".into()));
+            }
+            if m.settle_errors > 0 {
+                m.settle_errors -= 1;
+                return Err(Error::Wallet("node unreachable".into()));
+            }
+            m.settled = true;
+            Ok(())
+        }
+        fn cancel_hold_invoice(&self, _: &str) -> Result<(), Error> {
+            self.0.lock().unwrap().cancelled = true;
+            Ok(())
+        }
+    }
+
+    fn shared(tag: &str) -> Arc<SharedState> {
+        let dir = std::env::temp_dir().join(format!("bridge-test-{}-{}", tag, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Arc::new(SharedState {
+            deposits: vec![],
+            receives: Mutex::new(vec![]),
+            pays: Mutex::new(HashMap::new()),
+            seen_hashes: Mutex::new(HashSet::new()),
+            state_file: dir.join("bridge-state.json"),
+            stats: BridgeStats::default(),
+            started_at: Instant::now(),
+            fees: BridgeFees {
+                receive_fixed_msats: 0,
+                receive_rate_bps: 0,
+                pay_fixed_msats: 0,
+                pay_rate_bps: 0,
+                hold_window_blocks: 0,
+            },
+            holds_supported: true,
+            pays_bounded: true,
+        })
+    }
+
+    /// A pay in `LockSeen` for a lock that ends at `timeout`, on a mock node at height 100.
+    fn pay_world(
+        tag: &str,
+        preimage: [u8; 32],
+        bounded: bool,
+    ) -> (Arc<SharedState>, Arc<MockLn>, [u8; 32]) {
+        let hash = sha256_of(&preimage);
+        let state = shared(tag);
+        state.pays.lock().unwrap().insert(
+            hash,
+            QuotedPay {
+                payment_hash: hash,
+                bolt11: "lnbcrt-held".into(),
+                ledger_id: "aa".repeat(32),
+                invoice_amount_msats: 4_000_000,
+                service_fee_msats: 0,
+                quoted_at_unix: now_unix(),
+                state: PayState::LockSeen {
+                    transfer_id: [9; 32],
+                    amount_msats: 4_000_000,
+                    timeout_height: 130,
+                },
+            },
+        );
+        let mock = Arc::new(MockLn::default());
+        {
+            let mut m = mock.0.lock().unwrap();
+            m.tip = 100;
+            m.bounded = bounded;
+            m.registers = Some(hex::encode(hash));
+        }
+        (state, mock, hash)
+    }
+
+    /// Runs `drive_pay` to its end; the claim fails `claim_errors` times first. Returns the
+    /// number of claims made.
+    async fn run_pay(
+        state: &Arc<SharedState>,
+        mock: &Arc<MockLn>,
+        hash: [u8; 32],
+        timeout: u32,
+        claim_errors: u32,
+    ) -> u32 {
+        let claims = Arc::new(Mutex::new(0u32));
+        let c2 = claims.clone();
+        let ln: Arc<dyn LightningBackend> = mock.clone();
+        drive_pay(
+            state.clone(),
+            ln,
+            hash,
+            "lnbcrt-held".into(),
+            [9; 32],
+            timeout,
+            move |_| {
+                let mut n = c2.lock().unwrap();
+                *n += 1;
+                let ok = *n > claim_errors;
+                async move {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err("relay timeout".to_string())
+                    }
+                }
+            },
+        )
+        .await;
+        let n = *claims.lock().unwrap();
+        n
+    }
+
+    fn pay_state(state: &Arc<SharedState>, hash: &[u8; 32]) -> PayState {
+        state.pays.lock().unwrap()[hash].state.clone()
+    }
+
+    /// DEP-10 §Pay. The payment goes out with its timelock ending before the wallet's lock
+    /// does; a payee that holds it is waited for, not given up on; the claim is retried.
+    /// (Before: no bound on the payment, 30 s of waiting, one claim. A payee that settled
+    /// after the lock's timeout took the refund on the ledger and the payment.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pay_is_bounded_by_its_lock_and_followed_to_its_end() {
+        let preimage = [7u8; 32];
+        let (state, mock, hash) = pay_world("pay-held", preimage, true);
+        // The payee holds the HTLC for a while (many polls), then settles.
+        let m2 = mock.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            m2.0.lock().unwrap().preimage = Some(preimage);
+        });
+        let started = Instant::now();
+        let claims = run_pay(&state, &mock, hash, 130, 3).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "it waited for the payee"
+        );
+        assert_eq!(
+            mock.0.lock().unwrap().pays,
+            vec![("lnbcrt-held".to_string(), Some(24))],
+            "one payment, its timelock ending 6 blocks before the lock's timeout (130 - 100 - 6)"
+        );
+        assert_eq!(claims, 4, "a failing claim is retried until it lands");
+        assert_eq!(pay_state(&state, &hash), PayState::Completed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pay_that_cannot_be_bounded_is_not_sent() {
+        // A backend that cannot bound the timelock (LDK through its sidecar): refused.
+        let (state, mock, hash) = pay_world("pay-unbounded", [1; 32], false);
+        assert_eq!(run_pay(&state, &mock, hash, 130, 0).await, 0);
+        assert!(mock.0.lock().unwrap().pays.is_empty(), "nothing was paid");
+        assert!(
+            matches!(pay_state(&state, &hash), PayState::Failed(r) if r.contains("cannot bound"))
+        );
+        // A lock too close to its end to leave a route any room: refused.
+        let (state, mock, hash) = pay_world("pay-short", [2; 32], true);
+        assert_eq!(run_pay(&state, &mock, hash, 114, 0).await, 0);
+        assert!(mock.0.lock().unwrap().pays.is_empty());
+        assert!(matches!(pay_state(&state, &hash), PayState::Failed(r) if r.contains("no room")));
+        // A state file from before the timeout was kept (0): not sent either.
+        let (state, mock, hash) = pay_world("pay-old-state", [3; 32], true);
+        assert_eq!(run_pay(&state, &mock, hash, 0, 0).await, 0);
+        assert!(mock.0.lock().unwrap().pays.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pay_ends_only_on_the_nodes_record() {
+        // The node records the payment as failed: the pay fails, nothing is claimed.
+        let preimage = [4u8; 32];
+        let (state, mock, hash) = pay_world("pay-failed", preimage, true);
+        let m2 = mock.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for p in m2.0.lock().unwrap().payments.iter_mut() {
+                p.status = PaymentStatus::Failed;
+            }
+        });
+        assert_eq!(run_pay(&state, &mock, hash, 130, 0).await, 0);
+        assert!(matches!(pay_state(&state, &hash), PayState::Failed(r) if r.contains("failed")));
+
+        // Resumed after a crash with the payment out: followed, not paid a second time, and
+        // claimed when the payee settles. Whatever the lock's timeout by now.
+        let preimage = [5u8; 32];
+        let (state, mock, hash) = pay_world("pay-resumed", preimage, true);
+        mock.0.lock().unwrap().payments.push(PaymentInfo {
+            id: hex::encode(hash),
+            status: PaymentStatus::Pending,
+            amount_msat: None,
+            preimage_hex: None,
+        });
+        mock.0.lock().unwrap().tip = 500;
+        let m2 = mock.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            m2.0.lock().unwrap().preimage = Some(preimage);
+        });
+        assert_eq!(run_pay(&state, &mock, hash, 130, 0).await, 1);
+        assert!(mock.0.lock().unwrap().pays.is_empty(), "no second payment");
+        assert_eq!(pay_state(&state, &hash), PayState::Completed);
+    }
+
+    fn receive_world(tag: &str, preimage: [u8; 32]) -> (Arc<SharedState>, Arc<MockLn>, [u8; 32]) {
+        let hash = sha256_of(&preimage);
+        let state = shared(tag);
+        state.receives.lock().unwrap().push(PendingReceive {
+            payment_hash: hash,
+            ledger_id: "aa".repeat(32),
+            wallet_deposit_id: [2; 16],
+            amount_x_msats: 4_000_000,
+            service_fee_msats: 0,
+            transfer_fee_msats: 0,
+            bolt11: "lnbcrt-hold".into(),
+            state: ReceiveState::Locked {
+                transfer_id: [9; 32],
+                t_ledger: 100,
+                failed_on_ledger: false,
+            },
+        });
+        let mock = Arc::new(MockLn::default());
+        mock.0.lock().unwrap().hold = Some(HoldInvoiceState::Accepted {
+            htlc_expiry_height: Some(106),
+        });
+        (state, mock, hash)
+    }
+
+    async fn sweep(state: &Arc<SharedState>, mock: &Arc<MockLn>, tip: u32) {
+        let ln: Arc<dyn LightningBackend> = mock.clone();
+        let locked = state.receives.lock().unwrap().clone();
+        sweep_locked(state, &ln, Some(tip), locked).await;
+    }
+
+    /// DEP-10 §Receive. The hold invoice is cancelled on the ledger's `TransferFail`, not by
+    /// height. (Before: cancelled two blocks past the lock's timeout; an operator that then
+    /// took a late `TransferComplete` left the bridge paying on the ledger for nothing.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hold_invoice_is_cancelled_on_the_transfer_fail_only() {
+        let preimage = [8u8; 32];
+        let (state, mock, hash) = receive_world("receive-late", preimage);
+        // Three blocks past the lock's timeout, no TransferFail on the ledger.
+        sweep(&state, &mock, 103).await;
+        assert!(
+            !mock.0.lock().unwrap().cancelled,
+            "a height cancels nothing"
+        );
+        assert!(matches!(
+            state.receives.lock().unwrap()[0].state,
+            ReceiveState::Locked { .. }
+        ));
+        // The operator takes a late completion: the reveal settles the HTLC we still hold,
+        // through a node that cannot be reached at first (it gave up after five attempts).
+        mock.0.lock().unwrap().settle_errors = 7;
+        let ln: Arc<dyn LightningBackend> = mock.clone();
+        settle_receive(state.clone(), ln, hash, preimage).await;
+        assert!(
+            mock.0.lock().unwrap().settled,
+            "the late completion is paid for"
+        );
+        assert_eq!(
+            state.receives.lock().unwrap()[0].state,
+            ReceiveState::Settled
+        );
+
+        // The ledger's TransferFail: the HTLC goes back to its payer.
+        let (state, mock, _) = receive_world("receive-failed", [6; 32]);
+        note_transfer_failed(&state, &[1; 32]); // another transfer's
+        sweep(&state, &mock, 103).await;
+        assert!(!mock.0.lock().unwrap().cancelled);
+        note_transfer_failed(&state, &[9; 32]);
+        sweep(&state, &mock, 103).await;
+        assert!(
+            mock.0.lock().unwrap().cancelled,
+            "cancelled on the TransferFail"
+        );
+        assert_eq!(
+            state.receives.lock().unwrap()[0].state,
+            ReceiveState::Cancelled
+        );
+
+        // The node released the HTLC by itself (its expiry): read off the invoice.
+        let (state, mock, _) = receive_world("receive-expired", [5; 32]);
+        mock.0.lock().unwrap().hold = Some(HoldInvoiceState::Canceled);
+        sweep(&state, &mock, 107).await;
+        assert_eq!(
+            state.receives.lock().unwrap()[0].state,
+            ReceiveState::Cancelled
+        );
     }
 }
