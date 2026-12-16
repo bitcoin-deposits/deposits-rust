@@ -976,6 +976,7 @@ dependencies = [
  "deposits-nostr",
  "deposits-signer",
  "deposits-signer-api",
+ "deposits-wallet",
  "dirs",
  "esplora-client",
  "futures-util",

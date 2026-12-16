@@ -1,3 +1,4 @@
+use super::WalletRequests;
 use bitcoin::secp256k1::Secp256k1;
 
 use super::deposit::{add_offer, open_new_deposit};
@@ -160,7 +161,7 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     println!("Sending signed withdrawal request...");
 
     let request_id = transport
-        .send_ledger_request(ledger_id, "withdraw", request_params)
+        .request(ledger_id, "withdraw", request_params)
         .await?;
 
     println!("  Request ID: {}...", &request_id[..16]);
@@ -417,7 +418,7 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("Sending transfer lock request...");
 
     let request_id = transport
-        .send_ledger_request(ledger_id, "transfer_lock", request_params)
+        .request(ledger_id, "transfer_lock", request_params)
         .await?;
 
     println!("  Request ID: {}...", &request_id[..16]);
@@ -560,7 +561,7 @@ pub async fn transfer_complete(args: &[String]) -> Result<(), Box<dyn std::error
     println!("Sending transfer complete request...");
 
     let request_id = transport
-        .send_ledger_request(&ledger_id, "transfer_complete", request_params)
+        .request(&ledger_id, "transfer_complete", request_params)
         .await?;
 
     println!("  Request ID: {}...", &request_id[..16]);
@@ -834,7 +835,12 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     };
 
     let req_id = transport
-        .send_agent_request(&courier.agent_pubkey, "request_route", route_req)
+        .request_agent(
+            &courier.agent_pubkey,
+            &"0".repeat(64),
+            "request_route",
+            route_req,
+        )
         .await?;
     let route_resp = transport.wait_for_response(&req_id, 15000).await?;
     if !route_resp.success {
@@ -897,7 +903,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
         "deposit_id": from_deposit_id_hex_str,
     });
     let bal_req_id = transport
-        .send_ledger_request(from_ledger, "balance_query", balance_req)
+        .request(from_ledger, "balance_query", balance_req)
         .await?;
     let bal_resp = transport.wait_for_response(&bal_req_id, 10000).await?;
     let block_height = bal_resp
@@ -974,7 +980,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     });
 
     let lock_req_id = transport
-        .send_ledger_request(from_ledger, "transfer_lock", lock_params)
+        .request(from_ledger, "transfer_lock", lock_params)
         .await?;
     let lock_resp = transport.wait_for_response(&lock_req_id, 30000).await?;
     if !lock_resp.success {
@@ -996,31 +1002,19 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut outbound_transfer_id = None;
     let leg2_marker: &str = if use_ptlc { &point_p_hex } else { &hash_hex };
 
+    // Only a lock pending on the destination ledger's verified chain: we reveal against it.
+    let mut to_view = super::ledger_view(&transport, to_ledger).await;
+    to_view.require("reveal against a lock on it")?;
     while tokio::time::Instant::now() < deadline {
-        // Fetch recent TransferLock updates on the destination ledger
-        let updates = transport.fetch_ledger_updates(to_ledger).await?;
-        for update in &updates {
-            use deposits_core::{LedgerOperation, TlvDecode};
-            if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                if let LedgerOperation::TransferLock {
-                    destination_deposit_id,
-                    completion_script: ref script,
-                    transfer_id: ref tid,
-                    ..
-                } = op
-                {
-                    if destination_deposit_id == to_deposit_id && script.contains(leg2_marker) {
-                        outbound_transfer_id = Some(*tid);
-                        break;
-                    }
-                }
-            }
-        }
+        outbound_transfer_id = to_view.pending_lock(|t| {
+            t.destination_deposit_id == to_deposit_id && t.completion_script.contains(leg2_marker)
+        });
         if outbound_transfer_id.is_some() {
             break;
         }
         tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
         eprint!(".");
+        to_view.refresh(&transport).await;
     }
     eprintln!();
 
@@ -1049,7 +1043,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
         })
     };
     let complete_req_id = transport
-        .send_ledger_request(to_ledger, "transfer_complete", complete_params)
+        .request(to_ledger, "transfer_complete", complete_params)
         .await?;
     let complete_resp = transport.wait_for_response(&complete_req_id, 15000).await?;
     if !complete_resp.success {
@@ -1348,7 +1342,7 @@ pub async fn make_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Err
     println!("  Amount: {} sats", amount_sats);
 
     let request_id = transport
-        .send_ledger_request(ledger_id, "make_invoice", request_params)
+        .request(ledger_id, "make_invoice", request_params)
         .await?;
 
     // Wait for response using real-time subscription
@@ -1495,10 +1489,7 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     // quote round-trip fails so a pay never blocks on an unanswered quote.
     let quoted_total: Option<u64> = {
         let qp = serde_json::json!({ "invoice": invoice });
-        match transport
-            .send_ledger_request(ledger_id, "quote_invoice", qp)
-            .await
-        {
+        match transport.request(ledger_id, "quote_invoice", qp).await {
             Ok(rid) => match transport.wait_for_response(&rid, 30_000).await {
                 Ok(resp) if resp.success => resp
                     .result
@@ -1572,7 +1563,7 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     println!("  Max total: {} msats", amount_msats + fee_msats);
 
     let request_id = transport
-        .send_ledger_request(ledger_id, "pay_invoice", request_params)
+        .request(ledger_id, "pay_invoice", request_params)
         .await?;
 
     // The daemon's pay_invoice handler holds the response until LDK
@@ -1708,17 +1699,21 @@ pub async fn show_history(args: &[String]) -> Result<(), Box<dyn std::error::Err
         .build()
         .await?;
 
-    let ad = transport
-        .fetch_ledger_advertisement(&ledger_id)
-        .await?
-        .ok_or("operator advertisement not found on the relay; can't authenticate updates")?;
-    let operator_pubkey = ad
-        .expected_responder()
-        .ok_or("ledger advertisement is missing both delegate_pubkey and operator_pubkey")?;
-
-    let updates = transport
-        .fetch_deposit_updates(&ledger_id, &deposit_id_hex, operator_pubkey)
-        .await?;
+    // History is the ledger's verified chain, and nothing else: a relay returns whatever anyone
+    // published under the ledger's tag, whatever author filter it was asked to apply.
+    let view = super::ledger_view(&transport, &ledger_id).await;
+    view.require("show a history of it")?;
+    println!("Ledger {}...: {}", &ledger_id[..16], view.standing());
+    let updates: Vec<&deposits_core::SignedLedgerUpdate> = view
+        .ops()
+        .into_iter()
+        .filter(|(_, op)| {
+            op.affected_deposit_ids()
+                .iter()
+                .any(|d| hex::encode(d) == deposit_id_hex)
+        })
+        .map(|(u, _)| u)
+        .collect();
 
     if updates.is_empty() {
         println!("(no operations recorded for this deposit yet)");
@@ -2151,8 +2146,7 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     transport.set_response_ledger_filter(vec![ledger_id.clone()]);
 
-    let ad = transport
-        .fetch_ledger_advertisement(&ledger_id)
+    let ad = super::operator_ad(&transport, &ledger_id)
         .await?
         .ok_or_else(|| format!("No advertisement for ledger {}", &ledger_id[..16]))?;
 
@@ -2256,7 +2250,7 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     println!("[1/2] Locking funds...");
     let lock_req_id = transport
-        .send_ledger_request(&ledger_id, "transfer_lock", lock_params)
+        .request(&ledger_id, "transfer_lock", lock_params)
         .await?;
     let lock_resp = transport
         .wait_for_response(&lock_req_id, 10_000)
@@ -2276,7 +2270,7 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     println!("[2/2] Revealing preimage...");
     let complete_req_id = transport
-        .send_ledger_request(&ledger_id, "transfer_complete", complete_params)
+        .request(&ledger_id, "transfer_complete", complete_params)
         .await?;
     let complete_resp = transport
         .wait_for_response(&complete_req_id, 10_000)
@@ -2410,7 +2404,7 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
         "payment_hash": hash_hex,
     });
     let req_id = transport
-        .send_agent_request_on_ledger(&bridge_pk, &ledger_id, "issue_hold_invoice", req)
+        .request_agent(&bridge_pk, &ledger_id, "issue_hold_invoice", req)
         .await?;
     let resp = transport.wait_for_response(&req_id, 20000).await?;
     if !resp.success {
@@ -2456,36 +2450,22 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
     // 3. Wait for the bridge's TransferLock paying us, gated on H.
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
     let mut lock_tid: Option<[u8; 32]> = None;
+    // Only a lock pending on the ledger's verified chain: revealing r lets the bridge settle
+    // upstream, whether or not anything was locked for us.
+    let mut view = super::ledger_view(&transport, &ledger_id).await;
+    view.require("reveal a preimage against a lock on it")?;
     while tokio::time::Instant::now() < deadline {
-        let updates = transport.fetch_ledger_updates(&ledger_id).await?;
-        for update in &updates {
-            use deposits_core::{LedgerOperation, TlvDecode};
-            if let Ok(LedgerOperation::TransferLock {
-                destination_deposit_id,
-                completion_script: ref script,
-                transfer_id: ref tid,
-                amount,
-                ..
-            }) = LedgerOperation::tlv_decode(&update.message)
-            {
-                if destination_deposit_id == deposit_id && script.contains(&hash_hex) {
-                    if amount != amount_msats {
-                        eprintln!(
-                            "  [WARN] bridge locked {} msats, expected {} — refusing to reveal",
-                            amount, amount_msats
-                        );
-                        continue;
-                    }
-                    lock_tid = Some(*tid);
-                    break;
-                }
-            }
-        }
+        lock_tid = view.pending_lock(|t| {
+            t.destination_deposit_id == deposit_id
+                && t.completion_script.contains(&hash_hex)
+                && t.amount == amount_msats
+        });
         if lock_tid.is_some() {
             break;
         }
         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         eprint!(".");
+        view.refresh(&transport).await;
     }
     eprintln!();
     let lock_tid = lock_tid.ok_or("Bridge lock did not appear before timeout — preimage NOT revealed; payer will be refunded when the HTLC expires")?;
@@ -2500,7 +2480,7 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
         "preimage": hex::encode(preimage),
     });
     let req_id = transport
-        .send_ledger_request(&ledger_id, "transfer_complete", complete_params)
+        .request(&ledger_id, "transfer_complete", complete_params)
         .await?;
     let resp = transport.wait_for_response(&req_id, 20000).await?;
     if !resp.success {
@@ -2628,7 +2608,7 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         "bolt11": bolt11,
     });
     let req_id = transport
-        .send_agent_request_on_ledger(&bridge_pk, &ledger_id, "quote_invoice", req)
+        .request_agent(&bridge_pk, &ledger_id, "quote_invoice", req)
         .await?;
     let resp = transport.wait_for_response(&req_id, 20000).await?;
     if !resp.success {
@@ -2665,8 +2645,7 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     // Timeout: the bridge refuses locks closing sooner than its minimum
     // window past the LN tip; pad a little so propagation can't undercut it.
-    let ad = transport
-        .fetch_ledger_advertisement(&ledger_id)
+    let ad = super::operator_ad(&transport, &ledger_id)
         .await?
         .ok_or_else(|| format!("No advertisement for ledger {}", &ledger_id[..16]))?;
     if ad.current_block == 0 {
@@ -2726,7 +2705,7 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         amount_msats, timeout_height
     );
     let lock_req_id = transport
-        .send_ledger_request(&ledger_id, "transfer_lock", lock_params)
+        .request(&ledger_id, "transfer_lock", lock_params)
         .await?;
     let lock_resp = transport
         .wait_for_response(&lock_req_id, 10_000)
@@ -2743,32 +2722,15 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     //    witness stack[0] must hash to the invoice's payment_hash.
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
     let mut proof: Option<[u8; 32]> = None;
+    let mut view = super::ledger_view(&transport, &ledger_id).await;
     while tokio::time::Instant::now() < deadline {
-        let updates = transport.fetch_ledger_updates(&ledger_id).await?;
-        for update in &updates {
-            use deposits_core::{LedgerOperation, TlvDecode};
-            if let Ok(LedgerOperation::TransferComplete {
-                transfer_id: ref tid,
-                ref script_witness,
-                ..
-            }) = LedgerOperation::tlv_decode(&update.message)
-            {
-                if *tid == transfer_id {
-                    if let Some(bytes) = script_witness.stack.first() {
-                        if bytes.len() == 32 {
-                            let mut buf = [0u8; 32];
-                            buf.copy_from_slice(bytes);
-                            proof = Some(buf);
-                        }
-                    }
-                }
-            }
-        }
+        proof = view.revealed(&transfer_id);
         if proof.is_some() {
             break;
         }
         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         eprint!(".");
+        view.refresh(&transport).await;
     }
     eprintln!();
     let proof = proof.ok_or(
@@ -2919,7 +2881,7 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("sign_op failed: unsignable variant")?;
     transport.set_response_ledger_filter(vec![ledger_id.to_string()]);
     let request_id = transport
-        .send_ledger_request(
+        .request(
             ledger_id,
             action,
             serde_json::json!({ "operation": BASE64.encode(signed.tlv_encode()) }),

@@ -770,7 +770,7 @@ impl Node {
 
     /// Most invalid updates a full reimport excludes before it gives up on a ledger: each one is
     /// a fork branch (or the tail of one) that fails its state transition.
-    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = 64;
+    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = deposits_core::chain::MAX_EXCLUSIONS;
     /// Maximum updates re-broadcast per resync request.
     const RESYNC_BATCH_CAP: usize = 500;
 }
@@ -793,6 +793,8 @@ pub(crate) mod second_dispute_tests;
 mod acquisition_tests;
 #[cfg(test)]
 mod verified_inbound_tests;
+#[cfg(test)]
+mod wallet_verify_tests;
 #[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;

@@ -13,14 +13,14 @@ use deposits_core::types::LedgerState;
 use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
 use std::time::{Duration, Instant};
 
-fn kp(seed: u8) -> Keypair {
+pub(super) fn kp(seed: u8) -> Keypair {
     Keypair::from_secret_key(
         &Secp256k1::new(),
         &SecretKey::from_slice(&[seed; 32]).unwrap(),
     )
 }
 
-const OP: u8 = 1;
+pub(super) const OP: u8 = 1;
 
 fn sign(u: &mut SignedLedgerUpdate, by: &Keypair) {
     u.operator_id = by.public_key();
@@ -67,7 +67,7 @@ async fn member(net: &TestNet, n: usize, lacks: usize) -> (TestNode, Chain) {
     (m, c)
 }
 
-fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
+pub(super) fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
     // in the order the wire keeps cosigners, so that what comes back off it compares equal
     let mut members = members.to_vec();
     members.sort_by_key(|k| k.public_key().serialize());
@@ -92,7 +92,7 @@ fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
     c
 }
 
-fn id(c: &Chain) -> String {
+pub(super) fn id(c: &Chain) -> String {
     hex::encode(c.id)
 }
 
@@ -158,7 +158,7 @@ fn request(action: &str, c: &Chain, params: serde_json::Value) -> crate::nostr::
     }
 }
 
-async fn publisher(net: &TestNet) -> crate::nostr::NostrTransport {
+pub(super) async fn publisher(net: &TestNet) -> crate::nostr::NostrTransport {
     crate::nostr::NostrTransport::new(kp(77).secret_key(), vec![net.relay.clone()])
         .await
         .unwrap()
@@ -166,7 +166,7 @@ async fn publisher(net: &TestNet) -> crate::nostr::NostrTransport {
 
 /// Published an hour ago, newest first as given: a relay has them, a live subscription does not
 /// deliver them.
-async fn publish_old(net: &TestNet, us: &[SignedLedgerUpdate]) {
+pub(super) async fn publish_old(net: &TestNet, us: &[SignedLedgerUpdate]) {
     let p = publisher(net).await;
     let hour_ago = nostr_sdk::Timestamp::now().as_u64() - 3600;
     for (i, u) in us.iter().enumerate() {
