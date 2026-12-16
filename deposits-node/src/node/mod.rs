@@ -742,6 +742,9 @@ pub struct Node {
     /// before any `QuorumBegin` records them.
     pub(crate) known_confiscation_txids: Mutex<std::collections::HashSet<[u8; 32]>>,
 
+    /// Relay walks (`reimport_joined_ledger`): the pages of unfinished ones, and how many run.
+    pub(crate) relay_walks: relay_walk::Walks,
+
     /// Preimages from `lottery_reveal` requests received live, by ledger id.
     /// The request kind is ephemeral: the relay does not keep it to fetch
     /// back later (see `lottery_recovery::revealed_lottery_preimages`).
@@ -901,6 +904,7 @@ pub(crate) mod ln_settle;
 pub mod parked_proofs;
 pub mod rearm;
 pub mod residue;
+pub(crate) mod relay_walk;
 pub mod replacement_collateral;
 pub(crate) mod request_auth;
 pub mod request_handlers;

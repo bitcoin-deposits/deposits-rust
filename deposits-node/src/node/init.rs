@@ -351,6 +351,7 @@ impl Node {
             vault_watch_loaded: std::sync::atomic::AtomicBool::new(false),
             migrations_done: Mutex::new(std::collections::HashSet::new()),
             known_confiscation_txids: Mutex::new(std::collections::HashSet::new()),
+            relay_walks: Default::default(),
             seen_lottery_reveals: Mutex::new(HashMap::new()),
             last_relay_fetch_times: Mutex::new(HashMap::new()),
             last_resync_requests: Mutex::new(HashMap::new()),

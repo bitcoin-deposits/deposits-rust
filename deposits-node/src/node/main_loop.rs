@@ -563,7 +563,7 @@ impl Node {
             // continuity; genesis by the LedgerOpen's operator), over the updates whose operator
             // signature verifies. This was a copy of that walk with neither check, so a deeper
             // forged or stranger-signed branch was imported on first join.
-            let (updates, dropped) = drop_unverified(updates);
+            let (updates, dropped) = drop_unverified_off(updates).await;
             if dropped > 0 {
                 tracing::warn!(
                     "auto_import_joined_ledgers {}...: dropped {} update(s) whose operator \
@@ -850,14 +850,9 @@ impl Node {
         // exactly how joined ledgers wedged. Terminate on a stall (no new
         // events), NOT on page size, so we don't depend on knowing the cap.
         let mut until_ts: Option<u64> = None;
-        let mut seen_ids: std::collections::HashSet<nostr_sdk::EventId> =
-            std::collections::HashSet::new();
-
-        let mut all_fetched: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
-        // Fetched updates whose operator signature does not verify, dropped as each page
-        // arrives (`drop_unverified`).
-        let mut dropped_unverified = 0usize;
-        let mut pages = 0u32;
+        // Its pages outlive it when it is cut short, checked: anyone can publish under the tag.
+        let mut walk = self.relay_walks.begin(ledger_id);
+        let began = std::time::Instant::now();
         let mut stalls = 0u32;
         let max_pages = Self::RELAY_FETCH_MAX_PAGES;
 
@@ -867,6 +862,7 @@ impl Node {
         // still reaches its tip in a few pages.
         let mut page_limit = Self::RELAY_FETCH_FIRST_PAGE;
         loop {
+            walk.pace().await;
             let mut filter = Filter::new()
                 .kind(Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
                 .custom_tag(
@@ -894,6 +890,7 @@ impl Node {
             let mut page_count = 0usize;
             let mut fresh = 0usize;
             let mut page_updates: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
+            let mut page_ids = Vec::new();
             for event in events.iter() {
                 let event_ts = event.created_at.as_u64();
                 if page_min_ts.is_none() || event_ts < page_min_ts.unwrap() {
@@ -902,7 +899,8 @@ impl Node {
                 page_count += 1;
                 // Dedup across pages: the oldest-timestamp boundary events
                 // reappear on the next (inclusive `until`) query.
-                if !seen_ids.insert(event.id) {
+                page_ids.push(event.id);
+                if !walk.is_new(&event.id) {
                     continue;
                 }
                 if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
@@ -915,11 +913,9 @@ impl Node {
             // Before anything reads them: the tip check below, the custody-transfer detection,
             // the fast path (`apply_updates_to_ledger` checks only the chain link and the state
             // transition) and the slow path's walk all take the relay's updates as given.
-            let (verified, dropped) = drop_unverified(page_updates);
-            dropped_unverified += dropped;
-            all_fetched.extend(verified);
+            let resumed_at = walk.add(page_ids, page_updates).await;
+            let pages = walk.pages();
 
-            pages += 1;
             page_limit = (page_limit * 4).min(Self::RELAY_FETCH_PAGE_LIMIT);
             tracing::debug!(
                 "reimport_joined_ledger {}...: page {} fetched {} events ({} new, until_ts={:?}, min_ts={:?})",
@@ -932,20 +928,32 @@ impl Node {
             // "Reaches" means the operator's update at our next sequence, not
             // any lower one (see `reimport_reached_tip`).
             if local_operator
-                .map(|op| reimport_reached_tip(&all_fetched, local_tip_seq, &op))
+                .map(|op| reimport_reached_tip(walk.updates(), local_tip_seq, &op))
                 .unwrap_or(false)
             {
                 break;
+            }
+
+            // Down to the pages an earlier walk left: go on from where it stopped.
+            if let Some(next) = resumed_at.filter(|_| pages < max_pages) {
+                until_ts = Some(next);
+                page_limit = Self::RELAY_FETCH_PAGE_LIMIT;
+                continue;
             }
 
             // A page with no new events means we've walked the whole chain (or
             // the relay is re-serving the boundary); bail after a few stalls.
             match plan_reimport_page(fresh, page_min_ts, pages, max_pages, &mut stalls) {
                 ReimportPage::Stop => break,
-                ReimportPage::Continue { until_ts: next } => until_ts = Some(next),
+                ReimportPage::Continue { until_ts: next } => {
+                    walk.next(next);
+                    until_ts = Some(next);
+                }
             }
             tokio::task::yield_now().await;
         }
+        let pages = walk.pages();
+        let (mut all_fetched, dropped_unverified) = walk.finish();
 
         if dropped_unverified > 0 {
             tracing::warn!(
@@ -971,11 +979,12 @@ impl Node {
         }
 
         tracing::info!(
-            "reimport_joined_ledger {}...: fetched {} updates in {} pages (local_tip_seq={})",
+            "reimport_joined_ledger {}...: fetched {} updates in {} pages (local_tip_seq={}) in {:?}",
             &ledger_id[..16.min(ledger_id.len())],
             all_fetched.len(),
             pages,
             local_tip_seq,
+            began.elapsed(),
         );
 
         // For existing ledgers (the common case — stale set only contains known
@@ -2404,6 +2413,7 @@ impl Node {
                         }
                     }
                     reload_step!("auto_import");
+                    self.relay_walks.expire();
 
                     // Subscribe with compacted global filters (5 filters instead of 36+ per-ledger).
                     // Per-ledger filtering happens in-process via interested_ledgers.
@@ -3179,27 +3189,7 @@ impl Drop for RestorePriorLedger<'_> {
     }
 }
 
-/// `updates` less every one that is not authentic (`SignedLedgerUpdate::verify_authentic`), and
-/// how many that dropped. A reimport takes updates from the relay, where anyone can publish under
-/// a ledger's tag, and [`best_chain_from_genesis`] links on `previous_hash` and prefers the deeper
-/// branch. Fork updates signed by a disputant verify against the disputant's key, so they pass.
-///
-/// A branch validly self-signed by a stranger key (`operator_id` = the stranger) passes here too.
-/// Who may write the ledger and how many must cosign depend on its state: the walk's candidate is
-/// judged by `LedgerConformanceValidator` (`deposits_core::acceptance`), and an update it refuses
-/// is excluded and the walk re-run.
-pub(crate) fn drop_unverified(
-    updates: Vec<deposits_core::SignedLedgerUpdate>,
-) -> (Vec<deposits_core::SignedLedgerUpdate>, usize) {
-    let before = updates.len();
-    let kept: Vec<_> = updates
-        .into_iter()
-        .filter(|u| u.verify_authentic().is_ok())
-        .collect();
-    let dropped = before - kept.len();
-    (kept, dropped)
-}
-
+pub(crate) use super::relay_walk::drop_unverified_off;
 pub(crate) use deposits_core::chain::{
     best_chain_from_genesis, invalid_update_to_exclude, ledger_open_of, valid_chain_from_genesis,
 };
@@ -3756,7 +3746,7 @@ mod reimport_branch_tests {
     /// valid chain.
     #[test]
     fn a_deeper_branch_with_forged_operator_signatures_is_not_adopted() {
-        use super::drop_unverified;
+        use crate::node::relay_walk::drop_unverified;
         let g = signed_child(None, 1);
         let a = signed_child(Some(&g), 2);
         let b = signed_child(Some(&a), 3);

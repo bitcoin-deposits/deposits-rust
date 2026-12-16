@@ -1010,3 +1010,28 @@ async fn write_update_acceptance_vector() {
     );
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
+
+/// A catch-up goes on from the pages an earlier one left when its time ran out, and ends where one
+/// in a single run does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_goes_on_from_one_cut_short() {
+    let net = TestNet::new(100).await;
+    let (m, c) = member(&net, 12, 12).await;
+    let us = &c.updates;
+    publish_old(&net, &us.iter().rev().cloned().collect::<Vec<_>>()).await;
+    let filter = nostr_sdk::Filter::new()
+        .kind(nostr_sdk::Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
+        .limit(4);
+    let p = publisher(&net).await;
+    let wait = Some(Duration::from_secs(10));
+    let newest = p.client().fetch_events(vec![filter], wait).await.unwrap();
+    assert_eq!(newest.len(), 4);
+    {
+        let mut walk = m.node.relay_walks.begin(&id(&c));
+        let ids = newest.iter().map(|e| e.id).collect();
+        walk.add(ids, us[us.len() - 4..].to_vec()).await;
+        walk.next(newest.iter().map(|e| e.created_at.as_u64()).min().unwrap());
+    }
+    m.node.reimport_joined_ledger(&id(&c)).await.unwrap();
+    holds(&m, &c).await;
+}
