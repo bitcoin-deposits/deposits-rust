@@ -341,7 +341,9 @@ async fn updates_in_order_are_never_held() {
         assert!(until(5, || next(&m, &c) == i as u64 + 1).await);
     }
     assert!(m.node.stale_joined_ledgers.lock().unwrap().is_empty());
-    assert_eq!(m.ledger(&hex::encode(c.id)).history, c.updates);
+    // The tip: another test caps this process's in-memory histories.
+    let ledger = m.ledger(&hex::encode(c.id));
+    assert_eq!(ledger.history.last(), c.updates.last());
 }
 
 #[test]
