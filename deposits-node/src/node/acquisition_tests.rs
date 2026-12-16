@@ -1655,6 +1655,49 @@ async fn a_rotation_goes_into_the_declared_quorums_vault() {
     }
 }
 
+/// DEP-20 §8.3 (L4): a source member judges a migration into a ledger whose QuorumBegin has more
+/// updates after it than a node keeps in memory as it does any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
+    let net = TestNet::new(2000).await;
+    let op = kp(1);
+    let m = net.node(10).await;
+    let quorum: Vec<_> = [m.kp, kp(11), kp(12)]
+        .into_iter()
+        .map(|k| (k, "cd".repeat(32)))
+        .collect();
+    let mut c = with_vault(&net, &op, "bcrt1qopen", &quorum, 9000, RES, COL);
+    for (k, lid) in &quorum {
+        let a = add(&c, &op, k, lid, Some(9500));
+        c.push(&op, a, 1999, &[&quorum[0].0, &quorum[1].0]);
+    }
+    let id = hex::encode(c.id);
+    m.hold(&c);
+    let qb = c
+        .updates
+        .iter()
+        .rfind(|u| {
+            deposits_core::vault_spend::op_is(
+                &u.message,
+                deposits_core::vault_spend::QUORUM_BEGIN,
+            )
+        })
+        .unwrap()
+        .clone();
+    let accept = c.updates.last().unwrap().clone();
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    {
+        let l = m.node.handler.ledgers.lock().unwrap()[&id].clone();
+        let mut l = l.write().unwrap();
+        l.history.retain(|u| u.sequence_number > qb.sequence_number);
+        assert!(!l.history.is_empty());
+    }
+    m.node.handler.latest_quorum_begins.lock().unwrap().clear();
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    let whole = m.node.receiver_history(&id).await;
+    assert_eq!(whole.len(), c.updates.len());
+}
+
 fn c_vault(c: &Chain) -> Txid {
     c.ops()
         .into_iter()
