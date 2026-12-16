@@ -1408,6 +1408,52 @@ async fn only_the_winners_branch_ends_a_walk() {
     assert!(ends(&all), "nor do they keep the walk going");
 }
 
+/// A member that holds the update the dispute forks off with other cosignatures than the winner
+/// does (regtest 0588521b; signet's lost rotations) follows the winner all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_holding_another_variant_of_the_fork_point_follows_the_winner() {
+    let mut w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    let mut deposed = w.chain.clone();
+    let winners = deposed.updates.split_off(lvs);
+    let theirs = deposed.updates.pop().unwrap();
+    let signers: Vec<_> = w.ms.iter().take(3).map(|m| m.kp).collect();
+    let op = ops(std::slice::from_ref(&theirs)).remove(0);
+    let with: Vec<&Keypair> = signers.iter().collect();
+    deposed.push(&kp(1), op, theirs.block_height, &with);
+    let ours = deposed.updates.last().unwrap();
+    assert_eq!(ours.cosign_data(), theirs.cosign_data());
+    assert_ne!(ours.chain_hash(), theirs.chain_hash());
+    let m = w.ms.pop().unwrap();
+    m.hold(&deposed);
+    let ends = |us: &[deposits_core::SignedLedgerUpdate]| {
+        m.node.walk_reached_winner(&w.id, &w.chain.opener, us)
+    };
+    assert!(!ends(&winners), "the variant it stands on is on the next page");
+    let mut page = winners.clone();
+    page.push(theirs.clone());
+    assert!(ends(&page));
+    // another update of the operator's at that sequence is no variant of ours
+    let mut other = page.clone();
+    other.last_mut().unwrap().block_height += 1;
+    assert!(!ends(&other));
+    for u in w.chain.updates[..lvs].iter().chain(&winners) {
+        w.publish(&w.w, u).await;
+    }
+    for _ in 0..20 {
+        let _ = m.node.reimport_joined_ledger(&w.id).await;
+        if m.ledger(&w.id).state.operator_key == w.w.pk() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let l = m.ledger(&w.id);
+    assert_eq!(l.state.operator_key, w.w.pk());
+    // now as the winner's chain has it
+    assert_eq!(l.history[lvs - 1].chain_hash(), theirs.chain_hash());
+}
+
 /// The same, with the first spend never mined: it is outbid, and whichever confirms is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spend_still_unmined_when_its_quorum_lapses_is_outbid() {

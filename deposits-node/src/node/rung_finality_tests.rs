@@ -928,10 +928,7 @@ async fn a_walk_ends_at_the_winners_branch() {
         branch.push(u.clone());
         prev = u;
     }
-    let holds = |seq: u64, hash: &[u8; 32]| {
-        ours.iter()
-            .any(|u| u.sequence_number == seq && u.chain_hash() == *hash)
-    };
+    let holds = |seq: u64| ours.iter().find(|u| u.sequence_number == seq);
     let next = ours.last().unwrap().sequence_number + 1;
     assert!(!reimport_reached_tip(&branch, next, &operator), "it never comes");
     let at = |us: &[deposits_core::SignedLedgerUpdate]| -> Vec<u64> {
@@ -943,7 +940,7 @@ async fn a_walk_ends_at_the_winners_branch() {
     assert!(at(&branch[1..]).is_empty());
     assert!(at(&branch[..2]).is_empty());
     // nor for one that stands on what we do not hold, on another's update, or for our operator's own
-    assert!(whole_branches(&branch, &operator, |_, _| false).is_empty());
+    assert!(whole_branches(&branch, &operator, |_| None).is_empty());
     assert!(whole_branches(&branch, &winner, holds).is_empty());
     let mut stitched = branch.clone();
     stitched[0].operator_id = kp(12).public_key();

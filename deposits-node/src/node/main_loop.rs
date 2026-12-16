@@ -192,12 +192,17 @@ pub(crate) fn reimport_reached_tip(
 
 /// The `DisputeAcquire`s a backward reimport walk holds with the whole branch they stand on: each
 /// names a custodian other than `operator`, and every update below it is its author's own, down to
-/// one we hold (`holds(sequence, chain hash)`). With each, that sequence. Anyone can sign such a
-/// branch: what it says is judged by [`crate::Node::walk_reached_winner`].
-pub(crate) fn whole_branches(
+/// one we hold (`held(sequence)`). With each, that sequence. Anyone can sign such a branch: what it
+/// says is judged by [`crate::Node::walk_reached_winner`].
+///
+/// The update it forks off may be held as another variant: the same operator's signature over the
+/// same `cosign_data` (every field but the signatures, its previous hash included) with other
+/// cosignatures. The branch then counts once the variant it names is here too, which is what the
+/// rebuild connects it by, and judges. (Not the operator's digest: that covers the cosignatures.)
+pub(crate) fn whole_branches<'h>(
     fetched: &[deposits_core::SignedLedgerUpdate],
     operator: &bitcoin::secp256k1::PublicKey,
-    holds: impl Fn(u64, &[u8; 32]) -> bool,
+    held: impl Fn(u64) -> Option<&'h deposits_core::SignedLedgerUpdate>,
 ) -> Vec<(super::acquire_binding::NamedClaim, u64)> {
     let acquires: Vec<_> = fetched
         .iter()
@@ -219,18 +224,30 @@ pub(crate) fn whole_branches(
     }
     let by_hash: std::collections::HashMap<[u8; 32], &deposits_core::SignedLedgerUpdate> =
         fetched.iter().map(|u| (u.chain_hash(), u)).collect();
+    // A copy with a key's parity byte flipped verifies and has the same chain hash.
+    let x = |k: &bitcoin::secp256k1::PublicKey| k.x_only_public_key().0;
     acquires
         .into_iter()
         .filter_map(|(acquire, claim)| {
             let mut u = acquire;
             loop {
                 let below = u.sequence_number.checked_sub(1)?;
-                if holds(below, &u.previous_hash) {
+                let ours = held(below);
+                if ours.is_some_and(|o| o.chain_hash() == u.previous_hash) {
                     return Some((claim, below));
                 }
-                u = by_hash
+                let p = by_hash
                     .get(&u.previous_hash)
-                    .filter(|p| p.sequence_number == below && p.operator_id == claim.author)?;
+                    .filter(|p| p.sequence_number == below)?;
+                if ours.is_some_and(|o| {
+                    x(&o.operator_id) == x(&p.operator_id) && o.cosign_data() == p.cosign_data()
+                }) {
+                    return Some((claim, below));
+                }
+                if x(&p.operator_id) != x(&claim.author) {
+                    return None;
+                }
+                u = p;
             }
         })
         .collect()
@@ -579,11 +596,16 @@ impl Node {
             }
 
             // Sort by sequence, dedup exact copies
-            updates.sort_by_key(|u| (u.sequence_number, u.operator_id.serialize(), u.content_hash));
+            updates.sort_by_key(|u| {
+                let key = (u.sequence_number, u.operator_id.serialize(), u.content_hash);
+                (key, u.operator_signature)
+            });
             updates.dedup_by(|a, b| {
                 a.sequence_number == b.sequence_number
                     && a.operator_id == b.operator_id
                     && a.content_hash == b.content_hash
+                    // the operator's signature is in the chain hash: another is another link
+                    && a.operator_signature == b.operator_signature
             });
 
             // Find LedgerOpen to get metadata
@@ -854,10 +876,9 @@ impl Node {
         let branches = {
             let l = arc.read().unwrap();
             let first = l.history.first().map_or(0, |u| u.sequence_number);
-            whole_branches(fetched, operator, |seq, hash| {
-                seq.checked_sub(first)
-                    .and_then(|i| l.history.get(i as usize))
-                    .is_some_and(|u| u.sequence_number == seq && u.chain_hash() == *hash)
+            whole_branches(fetched, operator, |seq| {
+                let u = l.history.get(seq.checked_sub(first)? as usize)?;
+                (u.sequence_number == seq).then_some(u)
             })
         };
         if branches.is_empty() {
@@ -1378,11 +1399,16 @@ impl Node {
                 all_fetched.len(),
             );
             let mut updates: Vec<deposits_core::SignedLedgerUpdate> = all_fetched;
-            updates.sort_by_key(|u| (u.sequence_number, u.operator_id.serialize(), u.content_hash));
+            updates.sort_by_key(|u| {
+                let key = (u.sequence_number, u.operator_id.serialize(), u.content_hash);
+                (key, u.operator_signature)
+            });
             updates.dedup_by(|a, b| {
                 a.sequence_number == b.sequence_number
                     && a.operator_id == b.operator_id
                     && a.content_hash == b.content_hash
+                    // the operator's signature is in the chain hash: another is another link
+                    && a.operator_signature == b.operator_signature
             });
 
             let ledger_open = ledger_open_of(&updates, ledger_id);
