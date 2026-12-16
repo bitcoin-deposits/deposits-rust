@@ -52,6 +52,156 @@ async fn get_or_create_client(relay_url: &str) -> Result<Client, Box<dyn std::er
 }
 
 /// Handle recovery subcommands for non-conforming ledgers
+/// DEP-03 "MUST sign at most one update per parent", DEP-02 "MUST NOT sign a different update at
+/// a (ledger, sequence) it has already signed", for the recovery commands that sign updates by
+/// hand: refuse `draft` when an update of ours is already at its sequence or on its parent, on
+/// the relay or in our journal of signed updates (`<data_dir>/signed/`, the node's own).
+async fn sign_once_guard(
+    config: &crate::node::NodeConfig,
+    ledger_id: &str,
+    draft: &SignedLedgerUpdate,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(prior) =
+        crate::node::write_ahead::journal_get(&config.data_dir, ledger_id, draft.sequence_number)
+    {
+        return Err(format!(
+            "we already signed seq {} of {} (content {}…, journaled in {}/signed); \
+             not signing another there",
+            draft.sequence_number,
+            &ledger_id[..16.min(ledger_id.len())],
+            &hex::encode(prior.content_hash)[..16],
+            config.data_dir.display()
+        )
+        .into());
+    }
+    let relay_url = config.relays.first().ok_or("No relay configured")?.clone();
+    let client = get_or_create_client(&relay_url).await?;
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+        .custom_tag(crate::nostr::TAG_LEDGER_ID, [crate::nostr::ledger_tag(ledger_id)])
+        .limit(5000);
+    let events = client
+        .fetch_events(vec![filter], None)
+        .await
+        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    for event in events.iter() {
+        let Ok(bytes) = BASE64.decode(&event.content) else { continue };
+        let Ok(u) = SignedLedgerUpdate::tlv_decode(&bytes) else { continue };
+        if u.operator_id == draft.operator_id
+            && u.ledger_id == draft.ledger_id
+            && (u.sequence_number == draft.sequence_number
+                || u.previous_hash == draft.previous_hash)
+        {
+            return Err(format!(
+                "we already signed seq {} (content {}…) on this parent or at this sequence; \
+                 not signing another",
+                u.sequence_number,
+                &hex::encode(u.content_hash)[..16]
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Journal `signed` (fsync'd) before any relay sees it, so a rerun finds it.
+fn sign_once_record(
+    config: &crate::node::NodeConfig,
+    signed: &SignedLedgerUpdate,
+) -> Result<(), Box<dyn std::error::Error>> {
+    crate::node::write_ahead::journal_put(&config.data_dir, &hex::encode(signed.ledger_id), signed)
+        .map_err(|e| e.into())
+}
+
+/// DEP-06 "What a yield must say": a builder MUST judge its own yield before signing it. As the
+/// node does (`yield_self_check_or_hold`): the reason against the ledger's `updates` and our
+/// chain, and under confirmed-vault-v10 a `lost_to` claim by its witness (another's, not ours).
+fn judge_own_yield(
+    config: &crate::node::NodeConfig,
+    updates: &[SignedLedgerUpdate],
+    our_pubkey: &PublicKey,
+    our_armed: &SignedLedgerUpdate,
+    custody_release: &LedgerOperation,
+    current_block_height: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let lost_to_t = match custody_release {
+        LedgerOperation::DisputeYield { lost_to, .. } => *lost_to,
+        _ => None,
+    };
+
+        use crate::node::acquire_binding::{yield_claim_verdict, YieldVerdict};
+        use deposits_core::rotation_order::ReentryVerdict;
+        let chain = crate::chain_backend::from_env(&config.electrum_url);
+        let view = |t: &[u8; 32]| {
+            chain
+                .get_tx_block_height(&bitcoin::Txid::from_byte_array(*t))
+                .ok()
+                .flatten()
+        };
+        let verdict = crate::node::dispute::yield_self_check(
+            updates,
+            our_pubkey,
+            our_armed,
+            custody_release,
+            current_block_height,
+            Some(&view),
+        );
+        if verdict != ReentryVerdict::Valid {
+            return Err(format!(
+                "our own judge does not accept this yield ({:?}): DEP-06 \"What a yield must say\"; \
+                 nothing signed",
+                verdict
+            )
+            .into());
+        }
+        let ruleset = updates
+            .iter()
+            .filter(|u| u.sequence_number <= our_armed.sequence_number)
+            .filter_map(|u| {
+                Some((
+                    u.sequence_number,
+                    match LedgerOperation::tlv_decode(&u.message).ok()? {
+                        LedgerOperation::LedgerOpen {
+                            protocol_version, ..
+                        }
+                        | LedgerOperation::QuorumBegin {
+                            protocol_version, ..
+                        } => protocol_version?,
+                        LedgerOperation::QuorumUpgrade {
+                            new_protocol_version,
+                        } => new_protocol_version,
+                        _ => return None,
+                    },
+                ))
+            })
+            .max_by_key(|(s, _)| *s)
+            .map(|(_, r)| r)
+            .unwrap_or_default();
+        if let Some(t) = lost_to_t {
+            if deposits_core::types::ruleset_yield_claim_witness(&ruleset) {
+                let claim = chain
+                    .get_tx(&bitcoin::Txid::from_byte_array(t))
+                    .ok()
+                    .flatten();
+                let (v, why) = yield_claim_verdict(
+                    claim.as_ref(),
+                    &our_pubkey.x_only_public_key().0.serialize(),
+                );
+                match v {
+                    YieldVerdict::Valid => {}
+                    YieldVerdict::Invalid => {
+                        return Err(format!("lost_to names no claim of another's: {why}; nothing signed").into())
+                    }
+                    YieldVerdict::Pending => {
+                        return Err(format!("not yet: {why}; nothing signed").into())
+                    }
+                }
+            }
+        }
+    
+    Ok(())
+}
+
 pub async fn recovery_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
         eprintln!("Usage: deposits-node recovery <dispute|rebuild|arm|claim|continue|spend|status> [args...]");
@@ -1350,12 +1500,14 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
         block_hash: entropy_block_hash,
     };
     signed_update.content_hash = signed_update.compute_hash();
+    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
             &keypair,
         )
         .as_ref();
+    sign_once_record(&config, &signed_update)?;
 
     println!();
     println!("Publishing DisputeEnter to Nostr...");
@@ -1493,21 +1645,24 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
         .await
         .map_err(|e| format!("Failed to fetch events: {}", e))?;
 
-    let mut our_armed: Option<SignedLedgerUpdate> = None;
-    for event in events.iter() {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
-                if update.operator_id == our_pubkey {
-                    if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                        if matches!(op, LedgerOperation::DisputeArmed { .. }) {
-                            our_armed = Some(update);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Every update of the ledger the relay holds: our own judge reads them (below). Our arm is
+    // the latest DisputeArmed of ours, not whichever the relay listed first.
+    let updates: Vec<SignedLedgerUpdate> = events
+        .iter()
+        .filter_map(|e| BASE64.decode(&e.content).ok())
+        .filter_map(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+        .collect();
+    let our_armed = updates
+        .iter()
+        .filter(|u| u.operator_id == our_pubkey)
+        .filter(|u| {
+            matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::DisputeArmed { .. })
+            )
+        })
+        .max_by_key(|u| u.sequence_number)
+        .cloned();
 
     let our_armed =
         our_armed.ok_or("Could not find our DisputeArmed. Did you run 'recovery arm' first?")?;
@@ -1534,6 +1689,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
              refuses such a yield"
         );
     }
+    judge_own_yield(&config, &updates, &our_pubkey, &our_armed, &custody_release, current_block_height)?;
     let message_bytes = custody_release.tlv_encode();
 
     let sequence = our_armed.sequence_number + 1;
@@ -1839,12 +1995,14 @@ pub async fn recovery_dispute(args: &[String]) -> Result<(), Box<dyn std::error:
         .1,
     };
     signed_update.content_hash = signed_update.compute_hash();
+    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
             &keypair,
         )
         .as_ref();
+    sign_once_record(&config, &signed_update)?;
 
     println!();
     println!("Publishing DisputeEnter to Nostr...");
@@ -2060,12 +2218,14 @@ pub async fn recovery_rebuild_quorum_add(
         .1,
     };
     signed_update.content_hash = signed_update.compute_hash();
+    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
             &keypair,
         )
         .as_ref();
+    sign_once_record(&config, &signed_update)?;
 
     println!("Publishing QuorumAddMember to Nostr...");
     let publishing_keys = Keys::new(
@@ -2528,12 +2688,14 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
         .1,
     };
     signed_update.content_hash = signed_update.compute_hash();
+    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
             &keypair,
         )
         .as_ref();
+    sign_once_record(&config, &signed_update)?;
 
     println!();
     println!("Publishing DisputeArmed to Nostr...");
@@ -2799,12 +2961,14 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             block_hash: entropy_block_hash,
         };
         signed_update.content_hash = signed_update.compute_hash();
+        sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
         signed_update.operator_signature = *secp
             .sign_schnorr(
                 &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
                 &keypair,
             )
             .as_ref();
+        sign_once_record(&config, &signed_update)?;
 
         let publish_transport = NostrTransportBuilder::new(secret_key)
             .relay(&relay_url)
@@ -2835,6 +2999,18 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
         println!("You did NOT win. Publishing DisputeYield...");
 
         let operation = LedgerOperation::dispute_yield();
+        // DEP-06: judged before it is signed, as `recovery release` and the node judge theirs.
+        // A yield with no reason is refused under yield-evidence-v9 and later: give the reason
+        // with `recovery release`.
+        {
+            let updates: Vec<SignedLedgerUpdate> = events
+                .iter()
+                .filter_map(|e| BASE64.decode(&e.content).ok())
+                .filter_map(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+                .collect();
+            judge_own_yield(&config, &updates, &our_pubkey, &our_latest, &operation, current_block_height)
+                .map_err(|e| format!("{e} (give the reason with `recovery release`)"))?;
+        }
         let message_bytes = operation.tlv_encode();
 
         let sequence = our_latest.sequence_number + 1;
@@ -2861,12 +3037,14 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             block_hash: entropy_block_hash,
         };
         signed_update.content_hash = signed_update.compute_hash();
+        sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
         signed_update.operator_signature = *secp
             .sign_schnorr(
                 &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
                 &keypair,
             )
             .as_ref();
+        sign_once_record(&config, &signed_update)?;
 
         let publish_transport = NostrTransportBuilder::new(secret_key)
             .relay(&relay_url)
@@ -3071,12 +3249,14 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
             block_hash,
         };
         signed_update.content_hash = signed_update.compute_hash();
+        sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
         signed_update.operator_signature = *secp
             .sign_schnorr(
                 &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
                 &keypair,
             )
             .as_ref();
+        sign_once_record(&config, &signed_update)?;
 
         publish_transport
             .broadcast_ledger_update(&signed_update)
@@ -5275,12 +5455,14 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         .1,
     };
     signed_update.content_hash = signed_update.compute_hash();
+    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
             &keypair,
         )
         .as_ref();
+    sign_once_record(&config, &signed_update)?;
 
     // Publish to Nostr
     let publish_transport = NostrTransportBuilder::new(secret_key)
@@ -5672,12 +5854,14 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
         block_hash,
     };
     signed_update.content_hash = signed_update.compute_hash();
+    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
             &keypair,
         )
         .as_ref();
+    sign_once_record(&config, &signed_update)?;
 
     let publish_transport = NostrTransportBuilder::new(secret_key)
         .relay(&relay_url)
@@ -5746,7 +5930,7 @@ pub async fn recovery_embed_hash(args: &[String]) -> Result<(), Box<dyn std::err
     let keypair = Keypair::from_secret_key(&secp, &secret_key);
     let operator_pubkey = keypair.public_key();
 
-    let node = crate::Node::new(config).await?;
+    let node = crate::Node::new(config.clone()).await?;
     let (ledger_id, ledger) = node
         .get_ledger_with_id(reserves_id)
         .ok_or_else(|| format!("Ledger not found: {}", reserves_id))?;
@@ -5792,8 +5976,10 @@ pub async fn recovery_embed_hash(args: &[String]) -> Result<(), Box<dyn std::err
     update.content_hash = update.compute_hash();
     let content_hash = update.content_hash;
 
+    sign_once_guard(&config, &hex::encode(update.ledger_id), &update).await?;
     let msg = Message::from_digest(update.operator_digest());
     update.operator_signature = secp.sign_schnorr_no_aux_rand(&msg, &keypair).serialize();
+    sign_once_record(&config, &update)?;
 
     println!("DeliveryEmbed update:");
     println!("  Ledger:        {}", ledger_id);

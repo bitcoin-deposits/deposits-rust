@@ -119,7 +119,7 @@ pub(crate) fn write_pending(data_dir: &Path, key: &str, update: &SignedLedgerUpd
 }
 
 /// `Node::journal_signed` for a data dir.
-pub(crate) fn journal_put(data_dir: &Path, ledger_id: &str, update: &SignedLedgerUpdate) -> Result<(), String> {
+pub fn journal_put(data_dir: &Path, ledger_id: &str, update: &SignedLedgerUpdate) -> Result<(), String> {
     if let Some(prior) = journal_get(data_dir, ledger_id, update.sequence_number) {
         if prior != *update {
             return Err(format!(
@@ -135,7 +135,7 @@ pub(crate) fn journal_put(data_dir: &Path, ledger_id: &str, update: &SignedLedge
 }
 
 /// `Node::journaled_at` for a data dir.
-pub(crate) fn journal_get(data_dir: &Path, ledger_id: &str, seq: u64) -> Option<SignedLedgerUpdate> {
+pub fn journal_get(data_dir: &Path, ledger_id: &str, seq: u64) -> Option<SignedLedgerUpdate> {
     read_update(&journal_dir(data_dir).join(format!("{}_{}.json", ledger_id, seq)))
 }
 
