@@ -40,10 +40,12 @@ fn authored(
         LedgerOperation::LedgerOpen { operator_id, .. } => (by == *operator_id, "its operator"),
         LedgerOperation::DisputeEnter { .. }
             if state.dispute_state == DisputeState::Normal || after != Some(by) =>
-        (
-            state.disputing_quorum().iter().any(|m| m.pubkey == by),
-            "a member that may dispute it",
-        ),
+        {
+            (
+                state.disputing_quorum().iter().any(|m| m.pubkey == by),
+                "a member that may dispute it",
+            )
+        }
         _ if state.dispute_state != DisputeState::Normal => {
             (after.is_none_or(|a| a == by), "its fork's author")
         }

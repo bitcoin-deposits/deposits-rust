@@ -54,7 +54,11 @@ fn judge(path: &std::path::Path) -> Seen {
     let place = |u: &SignedLedgerUpdate| {
         let name = deposits_core::messages::LedgerOperation::tlv_decode(&u.message)
             .map_or("?".into(), |o| format!("op {}", o.discriminant()));
-        format!("{} seq {} {name}", &id[..id.len().min(90)], u.sequence_number)
+        format!(
+            "{} seq {} {name}",
+            &id[..id.len().min(90)],
+            u.sequence_number
+        )
     };
     use deposits_core::tlv::TlvDecode;
     seen.rows = l.history.len();
@@ -98,13 +102,20 @@ fn judge(path: &std::path::Path) -> Seen {
             );
             // without the numbers and keys, so alike ones are counted together
             let why = e.split_once(": ").map_or(e.as_str(), |x| x.1);
-            let why: String = why.chars().filter(|c| !c.is_ascii_digit()).take(60).collect();
+            let why: String = why
+                .chars()
+                .filter(|c| !c.is_ascii_digit())
+                .take(60)
+                .collect();
             seen.refuse(why, place(u));
         }
         after = Some(u.operator_id);
         if let Some(s) = state.as_mut() {
             if let Err(e) = s.apply_update_in_place(u) {
-                seen.refuse(format!("does not apply: {e}").chars().take(60).collect(), place(u));
+                seen.refuse(
+                    format!("does not apply: {e}").chars().take(60).collect(),
+                    place(u),
+                );
                 state = None;
             } else {
                 seen.folded += 1;

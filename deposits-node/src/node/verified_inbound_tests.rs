@@ -75,7 +75,15 @@ fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
         .iter()
         .map(|k| (*k, hex::encode(Chain::open(k, "bcrt1qown", 0, 0).id)))
         .collect();
-    let mut c = with_vault(net, &kp(OP), "bcrt1qopen", &quorum, 1000, 20_000_000, 30_000_000);
+    let mut c = with_vault(
+        net,
+        &kp(OP),
+        "bcrt1qopen",
+        &quorum,
+        1000,
+        20_000_000,
+        30_000_000,
+    );
     let signers: Vec<&Keypair> = members.iter().collect();
     for i in 0..n {
         let op = add(&c, &kp(OP), &kp(50 + i as u8), &"ab".repeat(32), None);
@@ -112,14 +120,18 @@ async fn holds(m: &TestNode, c: &Chain) {
         m.ledger(&id(c)).history.last().map(|u| u.sequence_number)
     );
     assert!(
-        until(5, || m.node.handler.read_persisted_history(&id(c)).unwrap() == c.updates).await
+        until(5, || m.node.handler.read_persisted_history(&id(c)).unwrap()
+            == c.updates)
+        .await
     );
     assert_undisputed(m, c);
 }
 
 fn assert_undisputed(m: &TestNode, c: &Chain) {
     let ledgers = m.node.handler.ledgers.lock().unwrap();
-    assert!(!ledgers.keys().any(|k| k.starts_with(&format!("{}_", id(c)))));
+    assert!(!ledgers
+        .keys()
+        .any(|k| k.starts_with(&format!("{}_", id(c)))));
 }
 
 fn arrived(u: &SignedLedgerUpdate) -> crate::nostr::InboundLedgerUpdate {
@@ -128,6 +140,21 @@ fn arrived(u: &SignedLedgerUpdate) -> crate::nostr::InboundLedgerUpdate {
         update: u.clone(),
         timestamp: 0,
         event_id: String::new(),
+    }
+}
+
+fn request(action: &str, c: &Chain, params: serde_json::Value) -> crate::nostr::LedgerRequest {
+    crate::nostr::LedgerRequest {
+        action: action.into(),
+        ledger_id: id(c),
+        params,
+        event_id: "e1".into(),
+        sender: kp(77).x_only_public_key().0.to_string(),
+        timestamp: nostr_sdk::Timestamp::now().as_u64(),
+        gift_wrap_sender: None,
+        subkey_account: None,
+        subkey_attestation: None,
+        addressee: None,
     }
 }
 
@@ -150,12 +177,18 @@ async fn publish_old(net: &TestNet, us: &[SignedLedgerUpdate]) {
     // Sent is not stored, and the connection closes with `p`.
     for u in us.iter().filter(|u| u.verify_authentic().is_ok()) {
         let stored = async || {
-            let at = p.fetch_ledger_updates_at_seq(&u.ledger_id_hex(), u.sequence_number).await;
+            let at = p
+                .fetch_ledger_updates_at_seq(&u.ledger_id_hex(), u.sequence_number)
+                .await;
             at.is_ok_and(|at| at.iter().any(|v| v.chain_hash() == u.chain_hash()))
         };
         let end = Instant::now() + Duration::from_secs(60);
         while !stored().await {
-            assert!(Instant::now() < end, "the relay never stored seq {}", u.sequence_number);
+            assert!(
+                Instant::now() < end,
+                "the relay never stored seq {}",
+                u.sequence_number
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -288,20 +321,10 @@ async fn piggybacked_on_a_cosign_request() {
         .iter()
         .map(|u| BASE64.encode(u.tlv_encode()))
         .collect();
-    let request = crate::nostr::LedgerRequest {
-        action: "cosign_update".into(),
-        ledger_id: id(&c),
-        params: serde_json::json!({
-            "sequence_number": c.updates.len(), "previous_updates": previous,
-        }),
-        event_id: "e1".into(),
-        sender: kp(77).x_only_public_key().0.to_string(),
-        timestamp: nostr_sdk::Timestamp::now().as_u64(),
-        gift_wrap_sender: None,
-        subkey_account: None,
-        subkey_attestation: None,
-        addressee: None,
-    };
+    let params = serde_json::json!({
+        "sequence_number": c.updates.len(), "previous_updates": previous,
+    });
+    let request = request("cosign_update", &c, params);
     let _ = m.node.process_cosign_request(&request).await;
     holds(&m, &c).await;
 }
@@ -415,9 +438,8 @@ async fn imported() {
 async fn applied_to_a_ledger() {
     let net = TestNet::new(100).await;
     let (m, c) = member(&net, 3, 2).await;
-    let apply = |us: Vec<SignedLedgerUpdate>| {
-        m.node.handler.apply_updates_to_ledger(&id(&c), us).unwrap()
-    };
+    let apply =
+        |us: Vec<SignedLedgerUpdate>| m.node.handler.apply_updates_to_ledger(&id(&c), us).unwrap();
     let [first, second] = [&c.updates[c.updates.len() - 2], &last(&c)];
     for bad in impostors(first) {
         assert_eq!(apply(vec![bad, second.clone()]), 0);
@@ -429,7 +451,12 @@ async fn applied_to_a_ledger() {
 /// The rows of a log, appended as an earlier binary did.
 fn append(m: &TestNode, id: &str, us: &[SignedLedgerUpdate]) {
     use std::io::Write;
-    let path = m.node.handler.data_dir.join("ledgers").join(format!("{id}.jsonl"));
+    let path = m
+        .node
+        .handler
+        .data_dir
+        .join("ledgers")
+        .join(format!("{id}.jsonl"));
     let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
     for u in us {
         // the rows are read by their first bytes, so the type leads
@@ -491,7 +518,10 @@ async fn an_under_cosigned_update_already_in_the_log_is_kept_and_not_vouched_for
     assert!(why.contains("we vouch for nothing"), "{why}");
     // no dispute from it on, though one from before it stands on what we do vouch for
     let dispute = m.node.auto_arm_for_dispute(&id(&c), at).await;
-    assert!(format!("{dispute:?}").contains("we vouch for nothing"), "{dispute:?}");
+    assert!(
+        format!("{dispute:?}").contains("we vouch for nothing"),
+        "{dispute:?}"
+    );
     assert_undisputed(&m, &c);
     assert!(m.node.handler.unvouched(&id(&c), at - 1).is_none());
     // no proof
@@ -510,6 +540,13 @@ async fn an_under_cosigned_update_already_in_the_log_is_kept_and_not_vouched_for
     };
     let refused = m.node.publish_fraud_proof(&proof).await.unwrap_err();
     assert!(refused.contains("we vouch for nothing"), "{refused}");
+    // not served to who asks for the chain, though what precedes it is
+    for (from, served) in [(at, 0), (at - 1, 1)] {
+        let ask = request("resync", &c, serde_json::json!({ "from_seq": from }));
+        let (ok, said, _) = m.node.process_resync_request(&ask).await;
+        let said: serde_json::Value = serde_json::from_str(&said.unwrap()).unwrap();
+        assert!(ok && said["total_available"] == served, "{said}");
+    }
     // and the relay's chain does not cut it
     publish_old(&net, &c.updates).await;
     m.node.start().await.unwrap();
@@ -561,7 +598,13 @@ async fn back_to_back(m: &TestNode, c: &Chain, pair: &[SignedLedgerUpdate]) {
         assert_undisputed(m, c);
         m.node.handle_ledger_update(arrived(u)).await;
     }
-    m.node.ledger_actors.lock().unwrap().get_mut(&id).unwrap().inbox = real.clone();
+    m.node
+        .ledger_actors
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .inbox = real.clone();
     while let Ok(event) = held.try_recv() {
         assert!(real.try_send(event).is_ok());
     }
@@ -575,7 +618,15 @@ fn disputed(m: &TestNode, c: &Chain) -> bool {
 
 /// The genuine last update of `c` and others at its sequence: what the operator signed and its
 /// quorum cosigned, what it signed alone, and a stranger's under its key.
-fn rivals(m: &TestNode, c: &Chain) -> (SignedLedgerUpdate, SignedLedgerUpdate, SignedLedgerUpdate, SignedLedgerUpdate) {
+fn rivals(
+    m: &TestNode,
+    c: &Chain,
+) -> (
+    SignedLedgerUpdate,
+    SignedLedgerUpdate,
+    SignedLedgerUpdate,
+    SignedLedgerUpdate,
+) {
     let mut other = c.clone();
     other.updates.pop();
     let op = add(&other, &kp(OP), &kp(90), &"ef".repeat(32), None);
@@ -588,7 +639,7 @@ fn rivals(m: &TestNode, c: &Chain) -> (SignedLedgerUpdate, SignedLedgerUpdate, S
 /// of them the replica applied, and whether or not the other could be.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conflict_is_disputed_whichever_came_first() {
-        let cases = [
+    let cases = [
         ("a, b", [0, 1], Some(0)),
         ("b, a", [1, 0], Some(1)),
         ("a, bare", [0, 2], Some(0)),
@@ -756,7 +807,9 @@ fn update_acceptance_vector() {
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 12);
     for c in cases {
-        let chain = v["chains"][c["after"].as_str().unwrap()].as_array().unwrap();
+        let chain = v["chains"][c["after"].as_str().unwrap()]
+            .as_array()
+            .unwrap();
         let history: Vec<_> = chain.iter().map(update).collect();
         assert_eq!(
             takes(&history, &update(&c["update"])),
@@ -836,7 +889,9 @@ async fn write_update_acceptance_vector() {
             ledger_hash: hex::encode(won.tip()),
             protocol_version: deposits_core::ruleset::CURRENT.into(),
         };
-        let out = spec.output(&w.public_key(), bitcoin::Network::Regtest).unwrap();
+        let out = spec
+            .output(&w.public_key(), bitcoin::Network::Regtest)
+            .unwrap();
         let vault = net.chain.fund(out.script_pubkey(), 50_000);
         let op = super::acquisition_tests::begin(
             out.address.to_string(),
@@ -908,6 +963,9 @@ async fn write_update_acceptance_vector() {
         "chains": { "active": hexes(&active.updates), "acquired": hexes(&won.updates) },
         "cases": cases,
     });
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/update_acceptance.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/update_acceptance.json"
+    );
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
