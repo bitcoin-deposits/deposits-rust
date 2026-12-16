@@ -970,7 +970,8 @@ pub enum LedgerOperation {
     ///   recursion and bounds total complexity).
     ///
     /// Every inner operation is judged exactly as if it stood alone, in order, against
-    /// the state the ones before it left (`LedgerState::check_conformance`).
+    /// the state the ones before it left (`LedgerState::check_conformance`), and only
+    /// [`LedgerOperation::batchable`] operations may ride in one.
     ///
     /// See DEP-02 §"Batch" for the full rules and fraud-proof semantics
     /// (fraud scanners recurse into Batch contents).
@@ -1058,9 +1059,18 @@ impl LedgerOperation {
         }
     }
 
-    /// Whether a `Batch` may carry this operation (DEP-02 §Batch): anything but a `Batch`.
+    /// Whether a `Batch` may carry this operation (DEP-02 §Batch). Every check that reads an
+    /// update's operation outside the state machine and conformance has to look inside a
+    /// batch for each operation listed here ([`Self::leaves`]); the list holds only those
+    /// for which every such check does.
     pub fn batchable(&self) -> bool {
-        !matches!(self, Self::Batch(_))
+        matches!(
+            self,
+            Self::DepositOpen { .. }
+                | Self::InvoiceCredit { .. }
+                | Self::InvoiceLock { .. }
+                | Self::InvoiceFulfill { .. }
+        )
     }
 
     /// The operations this one stands for: a `Batch`'s inner operations, else itself. What a

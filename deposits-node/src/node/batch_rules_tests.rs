@@ -284,6 +284,12 @@ fn cases(c: &Chain) -> Vec<(&'static str, Vec<Op>, bool)> {
     let q = [8; 32];
     let pay = |nonce| signed(lock(1_000_000, p, nonce));
     let batch = |ops: Vec<Op>| Op::Batch(ops);
+    let other = Op::InvoiceFail {
+        deposit_id: deposit_of(VICTIM).1,
+        payment_id: sha256::Hash::hash(&p).to_byte_array(),
+        sequence_number: 0,
+        commitment: None,
+    };
     let _ = c;
     vec![
         (
@@ -397,6 +403,11 @@ fn cases(c: &Chain) -> Vec<(&'static str, Vec<Op>, bool)> {
             ])],
             false,
         ),
+        (
+            "an operation a batch may not carry",
+            vec![batch(vec![pay(1), other])],
+            false,
+        ),
     ]
 }
 
@@ -428,7 +439,7 @@ fn batch_rules_vector() {
     };
     let base: Vec<_> = v["chain"].as_array().unwrap().iter().map(update).collect();
     let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() >= 18);
+    assert!(cases.len() >= 19);
     for case in cases {
         let mut c = Chain {
             id: base[0].ledger_id,

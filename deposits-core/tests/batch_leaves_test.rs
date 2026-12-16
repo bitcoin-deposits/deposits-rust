@@ -56,5 +56,13 @@ fn what_a_batch_may_carry() {
     assert!(batch_refusal(&[lock(1, 10), credit(2)]).is_none());
     assert!(batch_refusal(&vec![credit(2); MAX_BATCH_OPS]).is_none());
     assert!(batch_refusal(&vec![credit(2); MAX_BATCH_OPS + 1]).is_some());
+    let fail = Op::InvoiceFail {
+        deposit_id: [1; 16],
+        payment_id: [1; 32],
+        sequence_number: 0,
+        commitment: None,
+    };
+    assert!(batch_refusal(&[credit(2), fail]).is_some());
+    assert!(batch_refusal(&[Op::LedgerClose]).is_some());
     assert!(batch_refusal(&[Op::Batch(vec![credit(2)])]).is_some());
 }
