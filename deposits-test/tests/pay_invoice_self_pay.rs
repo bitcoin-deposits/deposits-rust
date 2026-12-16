@@ -212,7 +212,7 @@ async fn pay_invoice_self_pay_returns_real_preimage() {
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &send_sk)
+    let signed = deposits_core::signing::sign_op(proto, &send_sk, None)
         .expect("InvoiceLock signs via dep-17 preimage");
     let witness = match signed {
         deposits_core::messages::LedgerOperation::InvoiceLock { witness, .. } => witness,

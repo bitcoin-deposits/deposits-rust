@@ -2780,6 +2780,13 @@ fn first_rule_break<'a>(
                 return Some((u, reason));
             }
         }
+        // Only a Batch is judged from the state before it (its inner operations, one by one).
+        let batch = state.bound_ledger().is_some()
+            && matches!(
+                <crate::messages::LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message),
+                Ok(crate::messages::LedgerOperation::Batch(_))
+            );
+        let before = batch.then(|| state.clone());
         let op = match state.apply_update_in_place(u) {
             Ok(op) => op,
             Err(e) => {
@@ -2793,7 +2800,7 @@ fn first_rule_break<'a>(
             continue;
         }
         let proving: Vec<_> = state
-            .check_conformance(&op, None, authorizer, u.block_height)
+            .check_conformance(&op, before.as_ref(), authorizer, u.block_height)
             .into_iter()
             .filter(proves_non_conformance)
             .collect();

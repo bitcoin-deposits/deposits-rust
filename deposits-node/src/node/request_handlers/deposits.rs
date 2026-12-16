@@ -58,6 +58,9 @@ pub(super) fn parse_descriptor_param(
 /// reconstructs that preimage and verifies. Used by `make_offer` and `make_invoice` whenever
 /// the deposit (or proposed deposit) has `receive_requires_sig`.
 ///
+/// `ruleset` is the ledger's active one, which says whether the signature names the ledger (DEP-17
+/// "the ledger-bound preimage").
+///
 /// `chain_tip` is the operator's current height; once phase 3 per-deposit nonce/expiry lands
 /// it'll feed the expiry/nonce gating.
 pub(super) fn verify_receive_witness(
@@ -65,6 +68,7 @@ pub(super) fn verify_receive_witness(
     deposit_id: &deposits_core::types::DepositId,
     request: &crate::nostr::LedgerRequest,
     chain_tip: u32,
+    ruleset: &str,
 ) -> Result<(), String> {
     let witness_value = request
         .params
@@ -80,11 +84,15 @@ pub(super) fn verify_receive_witness(
         ));
     }
     let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-    if authorizer.authorize_receive(descriptor, deposit_id, None, &witness) {
-        Ok(())
-    } else {
-        Err("receive_witness does not satisfy deposit descriptor".to_string())
-    }
+    let ledger_id = deposits_core::signing_form::ledger_id_bytes(&request.ledger_id)
+        .ok_or_else(|| "Invalid ledger_id".to_string())?;
+    deposits_core::signing_form::refusal(
+        ruleset,
+        &ledger_id,
+        "receive_witness does not satisfy deposit descriptor",
+        |form| authorizer.authorize_receive(descriptor, deposit_id, None, &witness, form),
+    )
+    .map_or(Ok(()), Err)
 }
 
 impl Node {
@@ -654,7 +662,13 @@ impl Node {
             };
             if needs_witness {
                 let tip = self.wallet.get_block_height().unwrap_or(0);
-                if let Err(msg) = verify_receive_witness(&descriptor, &deposit_id, request, tip) {
+                if let Err(msg) = verify_receive_witness(
+                    &descriptor,
+                    &deposit_id,
+                    request,
+                    tip,
+                    &self.ruleset_of(&request.ledger_id),
+                ) {
                     return (false, None, Some(msg));
                 }
             }

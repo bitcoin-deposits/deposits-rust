@@ -37,7 +37,7 @@ fn transfer_lock_and_complete() {
         witness: deposits_protocol::DescriptorWitness::new(),
         commitment: None,
     };
-    let lock_op = deposits_core::signing::sign_op(proto, &sender.secret_key)
+    let lock_op = deposits_core::signing::sign_op(proto, &sender.secret_key, None)
         .expect("TransferLock signs via dep-17 preimage");
     net.op_mut("alice")
         .ledger
@@ -116,7 +116,7 @@ fn transfer_fail_returns_funds_to_source() {
         witness: deposits_protocol::DescriptorWitness::new(),
         commitment: None,
     };
-    let lock_op = deposits_core::signing::sign_op(proto, &sender.secret_key)
+    let lock_op = deposits_core::signing::sign_op(proto, &sender.secret_key, None)
         .expect("TransferLock signs via dep-17 preimage");
     net.op_mut("alice")
         .ledger
@@ -175,7 +175,7 @@ fn transfer_insufficient_balance_rejected() {
         witness: deposits_protocol::DescriptorWitness::new(),
         commitment: None,
     };
-    let lock_op = deposits_core::signing::sign_op(proto, &sender.secret_key)
+    let lock_op = deposits_core::signing::sign_op(proto, &sender.secret_key, None)
         .expect("TransferLock signs via dep-17 preimage");
 
     let result = net.op_mut("alice").ledger.apply_operation(&lock_op);

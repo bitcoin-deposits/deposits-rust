@@ -26,6 +26,7 @@ use bitcoin::PublicKey;
 use deposits_protocol::messages::LedgerOperation;
 
 use super::{OperationData, Symbol, Value};
+use deposits_protocol::signing_form::BoundLedger;
 
 /// The descriptor op_type symbols the calculus sees. The full set is intentionally small —
 /// templates and raw descriptors dispatch on these via `match(operation_type(), branch(<sym>, …))`.
@@ -322,11 +323,24 @@ pub fn to_dep16(op: &LedgerOperation) -> Option<OperationData<PublicKey>> {
 /// descriptor evaluation. Returns `None` for variants that don't.
 ///
 /// The returned 32 bytes are what signatures over this operation are verified against under the
-/// dep-16 evaluator — see [`miniscript::calculus::operation_sighash`].
-pub fn operation_sighash(op: &LedgerOperation) -> Option<[u8; 32]> {
+/// dep-16 evaluator — see [`miniscript::calculus::operation_sighash`]. `bound` is the form the
+/// ledger takes ([`in_form`]).
+pub fn operation_sighash(op: &LedgerOperation, bound: BoundLedger) -> Option<[u8; 32]> {
     let dep16_op = to_dep16(op)?;
     let preimage = miniscript::calculus::operation_preimage(&dep16_op);
-    Some(miniscript::calculus::operation_sighash(&preimage))
+    Some(miniscript::calculus::operation_sighash(&in_form(
+        &preimage, bound,
+    )))
+}
+
+/// The operation preimage in the form a ledger takes (DEP-17 §"the ledger-bound preimage"):
+/// `preimage`, version `0x01` as the calculus encodes it, or version `0x02`, which names the ledger
+/// between the version and the deposit.
+pub fn in_form(preimage: &[u8], bound: BoundLedger) -> std::borrow::Cow<'_, [u8]> {
+    match (bound, preimage.split_first()) {
+        (Some(ledger), Some((1, rest))) => [&[2u8][..], &ledger, rest].concat().into(),
+        _ => preimage.into(),
+    }
 }
 
 /// Build a synthetic dep-16 [`OperationData`] for a receive authorization. No corresponding
@@ -366,16 +380,18 @@ pub fn receive_op(
     }
 }
 
-/// Tagged-hash sighash of a [`receive_op`]. The bytes wallets sign to authorize a receive.
+/// Tagged-hash sighash of a [`receive_op`]. The bytes wallets sign to authorize a receive, on the
+/// ledger that holds the deposit (`bound`, [`in_form`]).
 pub fn receive_op_sighash(
     deposit_id: &deposits_protocol::types::DepositId,
     nonce: u64,
     expiry: u32,
     transfer_id: Option<&[u8]>,
+    bound: BoundLedger,
 ) -> [u8; 32] {
     let op = receive_op(deposit_id, nonce, expiry, transfer_id);
     let preimage = miniscript::calculus::operation_preimage(&op);
-    miniscript::calculus::operation_sighash(&preimage)
+    miniscript::calculus::operation_sighash(&in_form(&preimage, bound))
 }
 
 /// Zero-extend a 16-byte [`DepositId`](deposits_protocol::types::DepositId) into the 32-byte
@@ -453,14 +469,14 @@ mod tests {
         assert_eq!(some.args["fee"], Value::Int(9582));
 
         // Different fee → different sighash; None matches the legacy preimage.
-        let sh_none = operation_sighash(&mk(None)).unwrap();
-        let sh_a = operation_sighash(&mk(Some(9582))).unwrap();
-        let sh_b = operation_sighash(&mk(Some(10_000))).unwrap();
+        let sh_none = operation_sighash(&mk(None), None).unwrap();
+        let sh_a = operation_sighash(&mk(Some(9582)), None).unwrap();
+        let sh_b = operation_sighash(&mk(Some(10_000)), None).unwrap();
         assert_ne!(sh_none, sh_a, "fee must change the signed preimage");
         assert_ne!(sh_a, sh_b, "distinct fees must produce distinct sighashes");
         assert_eq!(
             sh_none,
-            operation_sighash(&mk(None)).unwrap(),
+            operation_sighash(&mk(None), None).unwrap(),
             "deterministic"
         );
     }
@@ -637,8 +653,8 @@ mod tests {
             witness: DescriptorWitness::new(),
             commitment: None,
         };
-        let sh_a = operation_sighash(&op_a).expect("sighash");
-        let sh_b = operation_sighash(&op_b).expect("sighash");
+        let sh_a = operation_sighash(&op_a, None).expect("sighash");
+        let sh_b = operation_sighash(&op_b, None).expect("sighash");
         assert_ne!(sh_a, sh_b, "different amounts → different sighashes");
     }
 
@@ -672,8 +688,8 @@ mod tests {
             witness: DescriptorWitness::new(),
             commitment: None,
         };
-        let sh_a = operation_sighash(&op_a).expect("sighash");
-        let sh_b = operation_sighash(&op_b).expect("sighash");
+        let sh_a = operation_sighash(&op_a, None).expect("sighash");
+        let sh_b = operation_sighash(&op_b, None).expect("sighash");
         assert_ne!(sh_a, sh_b, "different nonces → different sighashes");
     }
 
@@ -707,8 +723,8 @@ mod tests {
             witness: DescriptorWitness::new(),
             commitment: None,
         };
-        let sh_a = operation_sighash(&op_a).expect("sighash");
-        let sh_b = operation_sighash(&op_b).expect("sighash");
+        let sh_a = operation_sighash(&op_a, None).expect("sighash");
+        let sh_b = operation_sighash(&op_b, None).expect("sighash");
         assert_ne!(sh_a, sh_b, "different expiries → different sighashes");
     }
 }

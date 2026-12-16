@@ -339,7 +339,9 @@ impl Ledger {
         let Some((deposit_id, nonce, expiry)) = signed_nonce(op) else {
             return (deposits_protocol::types::NonceVerdict::Accept, None);
         };
-        let sighash = crate::dep16::operations::operation_sighash(op).unwrap_or([0; 32]);
+        // both operations in the form in force now, whichever the accepted one was signed in
+        let bound = self.state.bound_ledger();
+        let sighash = crate::dep16::operations::operation_sighash(op, bound).unwrap_or([0; 32]);
         let live = self
             .state
             .deposits
@@ -359,7 +361,7 @@ impl Ledger {
                 if d != deposit_id || n != nonce {
                     continue;
                 }
-                let Some(h) = crate::dep16::operations::operation_sighash(&a) else {
+                let Some(h) = crate::dep16::operations::operation_sighash(&a, bound) else {
                     continue;
                 };
                 accepted.push((n, e, h));

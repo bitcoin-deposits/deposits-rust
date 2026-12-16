@@ -932,6 +932,13 @@ async fn fetch_advertisements(
             Some(id) if id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()) => id,
             _ => continue,
         };
+        // which form of the operation preimage the ledger takes (DEP-17)
+        let ruleset = ad.get("ruleset").and_then(|v| v.as_str()).unwrap_or("");
+        deposits_core::signing_form::note_ruleset(
+            &ledger_id,
+            ruleset,
+            event.created_at.as_u64(),
+        );
 
         let relay = ad
             .get("relay_url")
@@ -1108,40 +1115,29 @@ async fn execute_transfer_lock(
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &source.keypair.secret_key())
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
-        }
-        _ => unreachable!("sign_op preserves variant"),
-    };
-
-    let mut params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(source.deposit_id),
-        "destination_deposit_id": hex::encode(dest_deposit_id),
-        "amount": amount_msats,
-        "fee": fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
-    if let Some(bolt11) = bridge_bolt11 {
-        params["bridge_bolt11"] = serde_json::Value::String(bolt11.to_string());
-    }
-
-    let (_, rx) = transport
-        .send_request(&source.ledger_id, "transfer_lock", params)
-        .await?;
-
-    let resp = tokio::time::timeout(Duration::from_secs(30), rx)
-        .await
-        .map_err(|_| "transfer_lock timeout")?
-        .map_err(|_| "channel closed")?;
+    let resp = deposits_core::signing::send_signed(
+        &source.ledger_id,
+        proto,
+        &source.keypair.secret_key(),
+        |signed| {
+            let mut params = deposits_core::signing::transfer_lock_params(&signed);
+            if let Some(bolt11) = bridge_bolt11 {
+                params["bridge_bolt11"] = serde_json::Value::String(bolt11.to_string());
+            }
+            async move {
+                let (_, rx) = transport
+                    .send_request(&source.ledger_id, "transfer_lock", params)
+                    .await?;
+                let resp = tokio::time::timeout(Duration::from_secs(30), rx)
+                    .await
+                    .map_err(|_| "transfer_lock timeout")?
+                    .map_err(|_| "channel closed")?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(resp)
+            }
+        },
+        |r: &ResponseData| if r.success { None } else { r.error.as_deref() },
+    )
+    .await?;
 
     if !resp.success {
         return Err(format!("transfer_lock failed: {}", resp.error.unwrap_or_default()).into());

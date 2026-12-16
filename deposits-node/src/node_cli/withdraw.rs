@@ -124,7 +124,8 @@ async fn withdraw_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         commitment: None,
     };
     let signed =
-        deposits_core::signing::sign_op(proto, &secret_key).ok_or("OnchainLock failed to sign")?;
+        deposits_core::signing::sign_op(proto, &secret_key, node.signing_form(&ledger_id))
+            .ok_or("OnchainLock failed to sign")?;
     let depositor_witness = match &signed {
         deposits_core::messages::LedgerOperation::OnchainLock { witness, .. } => witness.clone(),
         _ => unreachable!(),

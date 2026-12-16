@@ -980,7 +980,8 @@ window.copyLnurlAddress = async function(addr) {
 // `transfer_id` is `null` for invoice / on-chain offer creation, and a 32-byte
 // Uint8Array for transfer-release destination authorization (when the wallet
 // is acting as the receiver of an incoming transfer).
-function maybeBuildReceiveWitness(deposit, transfer_id) {
+// `form` is the one the deposit's ledger takes (`dep17.formFor`).
+function maybeBuildReceiveWitness(deposit, transfer_id, form) {
   if (!deposit || !deposit.receive_requires_sig) return null;
   const ident = depositIdentity(deposit);
   if (!ident || deposit.key_index === undefined) {
@@ -998,12 +999,12 @@ function maybeBuildReceiveWitness(deposit, transfer_id) {
     expiry: 0xFFFFFFFF,
     transfer_id: transfer_id || undefined,
   });
-  return dep17.signReceiveWitness(op, [{ secretKey, publicKey }]);
+  return dep17.signReceiveWitness(op, [{ secretKey, publicKey }], form);
 }
 
 // ============================================================
 // Per-op signing is via the dep-17 operation preimage helpers in
-// vendor/dep17.js (`dep17.signOpAsWitness(op, sk)`). The legacy
+// vendor/dep17.js (`dep17.signOpAsWitness(op, sk, form)`, sent by `sendSigned`). The legacy
 // SHA256("INVOICE:...") / "WITHDRAWAL:..." / "TRANSFER:..." helpers
 // that used to live here are gone — Dep16Authorizer rejects them.
 // ============================================================
@@ -1111,7 +1112,7 @@ if (typeof window !== 'undefined' &&
   window._test = {
     setState: (s) => Object.assign(state, s),
     getState: () => state,
-    maybeBuildReceiveWitness: (d, t) => maybeBuildReceiveWitness(d, t),
+    maybeBuildReceiveWitness: (d, t, f) => maybeBuildReceiveWitness(d, t, f),
     deriveSecretKey: (seed, i) => deriveSecretKey(seed, i),
     getCompressedPubkey: (sk) => getCompressedPubkey(sk),
     // Live-update surface (tests/browser/live-update.spec.mjs): drive the relay
@@ -1320,7 +1321,7 @@ function fetchFromRelays(filter, urls, timeoutMs = 8000) {
         ws.onmessage = (msg) => {
           try {
             const data = JSON.parse(msg.data);
-            if (data[0] === 'EVENT' && data[2]?.id) events.set(data[2].id, data[2]);
+            if (data[0] === 'EVENT' && data[2]?.id) { noteAdvertisement(data[2]); events.set(data[2].id, data[2]); }
             if (data[0] === 'EOSE') { ws.close(); if (--pending <= 0) finish(); }
           } catch {}
         };
@@ -1735,6 +1736,7 @@ function handleRelayMessage(data, sock) {
 
   if (type === 'EVENT' && data.length >= 3) {
     const event = data[2];
+    noteAdvertisement(event);
     const relayUrl = sockets.find(s => s.ws === sock)?.url || '';
     handleEvent(event);
     // Also dispatch to fetchEvents listeners
@@ -1877,6 +1879,31 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
     wsSendForLedger(['EVENT', event], ledgerId);
     log(`Sent ${action} request (${event.id.slice(0, 12)}...${messagingPubkey ? ' encrypted' : ''})`);
   });
+}
+
+// Send a request carrying a signature of ours: `sign(form)` is the witness in the form the ledger
+// takes (DEP-17 "the ledger-bound preimage") and `paramsOf(witness)` the request. Signed again, once,
+// when the operator answers that its ledger has moved to another ruleset.
+function sendSigned(ledgerId, action, sign, paramsOf, timeoutMs) {
+  return dep17.inLedgerForm(ledgerId, (form) =>
+    sendRequest(ledgerId, action, paramsOf(sign(form)), timeoutMs));
+}
+
+// `sendSigned` for a request to receive into `deposit`, which is signed only if the deposit asks.
+function sendReceive(deposit, action, params, timeoutMs) {
+  return sendSigned(deposit.ledger_id, action,
+    (form) => maybeBuildReceiveWitness(deposit, null, form),
+    (recv) => recv ? { ...params, receive_witness: recv } : params,
+    timeoutMs);
+}
+
+// A ledger's advertisement says which ruleset it is on, and so which form we sign in there.
+function noteAdvertisement(event) {
+  if (event?.kind !== 39100) return;
+  try {
+    const ad = JSON.parse(event.content);
+    dep17.noteRuleset(ad.ledger_id, ad.ruleset || '', event.created_at);
+  } catch {}
 }
 
 // Send an event to relay(s) associated with a ledger.
@@ -2824,18 +2851,19 @@ window.doAutoSpread = async function() {
       const depositId = computeDepositId(pubkey);
       const opNonce = dep17.freshOpNonce();
       const opExpiry = 0xffffffff;
-      const witness = dep17.signOpAsWitness(
+      const sign = (form) => dep17.signOpAsWitness(
         dep17.buildInvoiceLockOp({
           deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
           nonce: opNonce, expiry: opExpiry,
         }),
         secretKey,
+        form,
       );
 
       log(`Paying ₿${amount.toLocaleString()} from ${source.alias}...`);
       const srcIdent = depositIdentity(source);
       if (!srcIdent) { log(`Skip ${source.alias}: no descriptor/pubkey`, 'error'); continue; }
-      const payResp = await sendRequest(source.ledger_id, 'pay_invoice', {
+      const payResp = await sendSigned(source.ledger_id, 'pay_invoice', sign, (witness) => ({
         descriptor: srcIdent.descriptor,
         invoice: bolt11,
         payment_hash: bytesToHex(paymentHash),
@@ -2843,7 +2871,7 @@ window.doAutoSpread = async function() {
         nonce: opNonce,
         expiry: opExpiry,
         witness,
-      }, 60000);
+      }), 60000);
 
       if (payResp.success) {
         source.amount_sats = (source.amount_sats || 0) - amount;
@@ -2922,17 +2950,18 @@ window.doRebalance = async function() {
       const depositId = computeDepositId(pubkey);
       const opNonce = dep17.freshOpNonce();
       const opExpiry = 0xffffffff;
-      const witness = dep17.signOpAsWitness(
+      const sign = (form) => dep17.signOpAsWitness(
         dep17.buildInvoiceLockOp({
           deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
           nonce: opNonce, expiry: opExpiry,
         }),
         secretKey,
+        form,
       );
 
       const srcIdent = depositIdentity(source);
       if (!srcIdent) { log(`Skip ${source.alias}: no descriptor/pubkey`, 'error'); continue; }
-      const payResp = await sendRequest(source.ledger_id, 'pay_invoice', {
+      const payResp = await sendSigned(source.ledger_id, 'pay_invoice', sign, (witness) => ({
         descriptor: srcIdent.descriptor,
         invoice: bolt11,
         payment_hash: bytesToHex(paymentHash),
@@ -2940,7 +2969,7 @@ window.doRebalance = async function() {
         nonce: opNonce,
         expiry: opExpiry,
         witness,
-      }, 60000);
+      }), 60000);
 
       if (payResp.success) {
         source.amount_sats = (source.amount_sats || 0) - amount;
@@ -3283,7 +3312,7 @@ window.doWalletTransfer = async function() {
   const opNonce = dep17.freshOpNonce();
   const opExpiry = 0xffffffff;
 
-  const witness = dep17.signOpAsWitness(
+  const sign = (form) => dep17.signOpAsWitness(
     dep17.buildTransferLockOp({
       transfer_nonce: transferNonce,
       source_deposit_id: sourceId,
@@ -3296,12 +3325,12 @@ window.doWalletTransfer = async function() {
       nonce: opNonce, expiry: opExpiry,
     }),
     secretKey,
+    form,
   );
-  const signatureHex = witness.stack[0];
 
   try {
     log(`Transferring ₿${amount} to ${toAlias}...`);
-    const lockResponse = await sendRequest(deposit.ledger_id, 'transfer_lock', {
+    const lockResponse = await sendSigned(deposit.ledger_id, 'transfer_lock', sign, (witness) => ({
       transfer_nonce: bytesToHex(transferNonce),
       source_deposit_id: bytesToHex(sourceId),
       destination_deposit_id: destHex,
@@ -3311,8 +3340,8 @@ window.doWalletTransfer = async function() {
       transfer_id: bytesToHex(transferId),
       op_nonce: opNonce,
       op_expiry: opExpiry,
-      signature: signatureHex,
-    }, 15000);
+      signature: witness.stack[0],
+    }), 15000);
 
     if (!lockResponse.success) {
       log(`Transfer lock failed: ${lockResponse.error}`, 'error');
@@ -3365,9 +3394,7 @@ window.doWalletRecvLightning = async function() {
       amount_sats: amount,
       description: `Fund ${deposit.alias}`,
     };
-    const recv = maybeBuildReceiveWitness(deposit);
-    if (recv) params.receive_witness = recv;
-    const response = await sendRequest(deposit.ledger_id, 'make_invoice', params, 60000);
+    const response = await sendReceive(deposit, 'make_invoice', params, 60000);
 
     if (response.success) {
       const r = response.result || response;
@@ -3431,9 +3458,7 @@ window.doWalletRecvOnchain = async function() {
       blocks_valid: 144,
       fee_fixed: feeFixed, fee_bps: feeBps, fee_frequency: feeFreq,
     };
-    const recv = maybeBuildReceiveWitness(deposit);
-    if (recv) params.receive_witness = recv;
-    const response = await sendRequest(deposit.ledger_id, 'make_offer', params, 60000);
+    const response = await sendReceive(deposit, 'make_offer', params, 60000);
 
     if (response.success) {
       const r = response.result || response;
@@ -3537,18 +3562,19 @@ window.doWalletPayInvoice = async function() {
     const depositId = computeDepositId(pubkey);
     const opNonce = dep17.freshOpNonce();
     const opExpiry = 0xffffffff;
-    const witness = dep17.signOpAsWitness(
+    const sign = (form) => dep17.signOpAsWitness(
       dep17.buildInvoiceLockOp({
         deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
         nonce: opNonce, expiry: opExpiry,
       }),
       secretKey,
+      form,
     );
 
     log(`Paying ₿${amountMsat / 1000}...`);
     const ident = depositIdentity(deposit);
     if (!ident) { log('Deposit record missing descriptor/pubkey', 'error'); return; }
-    const response = await sendRequest(deposit.ledger_id, 'pay_invoice', {
+    const response = await sendSigned(deposit.ledger_id, 'pay_invoice', sign, (witness) => ({
       descriptor: ident.descriptor,
       invoice: bolt11,
       payment_hash: bytesToHex(paymentHash),
@@ -3556,7 +3582,7 @@ window.doWalletPayInvoice = async function() {
       nonce: opNonce,
       expiry: opExpiry,
       witness,
-    }, 60000);
+    }), 60000);
 
     if (response.success) {
       log('Payment sent!', 'success');
@@ -3588,7 +3614,7 @@ window.doWalletWithdraw = async function() {
     const feeSats = 500;
     const opNonce = dep17.freshOpNonce();
     const opExpiry = 0xffffffff;
-    const witness = dep17.signOpAsWitness(
+    const sign = (form) => dep17.signOpAsWitness(
       dep17.buildOnchainLockOp({
         deposit_id: depositId,
         amount_msats: amount * 1000,
@@ -3598,18 +3624,19 @@ window.doWalletWithdraw = async function() {
         nonce: opNonce, expiry: opExpiry,
       }),
       secretKey,
+      form,
     );
 
     log(`Withdrawing ₿${amount}...`);
     const ident = depositIdentity(deposit) || { descriptor: `pk(${bytesToHex(pubkey)})` };
-    const response = await sendRequest(deposit.ledger_id, 'withdraw', {
+    const response = await sendSigned(deposit.ledger_id, 'withdraw', sign, (witness) => ({
       descriptor: ident.descriptor,
       address, amount_sats: amount, fee_sats: feeSats,
       withdrawal_id: bytesToHex(withdrawalId),
       nonce: opNonce,
       expiry: opExpiry,
       witness,
-    }, 60000);
+    }), 60000);
 
     if (response.success) {
       log(`Withdrawal accepted! ₿${amount} to ${address}`, 'success');
@@ -4035,7 +4062,7 @@ async function checkForFraud() {
       const opNonce = dep17.freshOpNonce();
       const opExpiry = 0xffffffff;
 
-      const witness = dep17.signOpAsWitness(
+      const sign = (form) => dep17.signOpAsWitness(
         dep17.buildTransferLockOp({
           transfer_nonce: proofHashBytes,
           source_deposit_id: depositId,
@@ -4048,10 +4075,11 @@ async function checkForFraud() {
           nonce: opNonce, expiry: opExpiry,
         }),
         secretKey,
+        form,
       );
 
       log(`Embedding fraud proof in transfer on ${deposit.alias}...`);
-      const response = await sendRequest(deposit.ledger_id, 'transfer_lock', {
+      const response = await sendSigned(deposit.ledger_id, 'transfer_lock', sign, (witness) => ({
         transfer_nonce: ev.fraud_proof_hash,
         source_deposit_id: bytesToHex(depositId),
         destination_deposit_id: bytesToHex(depositId),
@@ -4063,7 +4091,7 @@ async function checkForFraud() {
         op_nonce: opNonce,
         op_expiry: opExpiry,
         signature: witness.stack[0],
-      }, 30000);
+      }), 30000);
 
       if (response.success) {
         ev.fraud_proof_embedded = true;
@@ -4098,7 +4126,7 @@ window.doWithdraw = async function() {
     const opNonce = dep17.freshOpNonce();
     const opExpiry = 0xffffffff;
 
-    const witness = dep17.signOpAsWitness(
+    const sign = (form) => dep17.signOpAsWitness(
       dep17.buildOnchainLockOp({
         deposit_id: depositId,
         amount_msats: amount * 1000,
@@ -4108,10 +4136,11 @@ window.doWithdraw = async function() {
         nonce: opNonce, expiry: opExpiry,
       }),
       secretKey,
+      form,
     );
 
     const ident = depositIdentity(selectedDeposit) || { descriptor: `pk(${bytesToHex(pubkey)})` };
-    const response = await sendRequest(selectedDeposit.ledger_id, 'withdraw', {
+    const response = await sendSigned(selectedDeposit.ledger_id, 'withdraw', sign, (witness) => ({
       descriptor: ident.descriptor,
       address: address,
       amount_sats: amount,
@@ -4120,7 +4149,7 @@ window.doWithdraw = async function() {
       nonce: opNonce,
       expiry: opExpiry,
       witness,
-    }, 60000);
+    }), 60000);
 
     if (response.success) {
       log(`Withdrawal accepted! ₿${amount} to ${address}`, 'success');
@@ -4166,9 +4195,7 @@ window.doAddOffer = async function() {
       fee_bps: feeBps,
       fee_frequency: feeFreq,
     };
-    const recv = maybeBuildReceiveWitness(selectedDeposit);
-    if (recv) params.receive_witness = recv;
-    const response = await sendRequest(selectedDeposit.ledger_id, 'make_offer', params, 60000);
+    const response = await sendReceive(selectedDeposit, 'make_offer', params, 60000);
 
     if (response.success) {
       const r = response.result || response;
@@ -4219,9 +4246,7 @@ window.doFundLightning = async function() {
       amount_sats: amount,
       description: `Fund deposit ${selectedDeposit.alias}`,
     };
-    const recv = maybeBuildReceiveWitness(selectedDeposit);
-    if (recv) params.receive_witness = recv;
-    const response = await sendRequest(selectedDeposit.ledger_id, 'make_invoice', params, 60000);
+    const response = await sendReceive(selectedDeposit, 'make_invoice', params, 60000);
 
     if (response.success) {
       const r = response.result || response;
@@ -4353,17 +4378,18 @@ window.doPayInvoiceSubmit = async function() {
 
     const opNonce = dep17.freshOpNonce();
     const opExpiry = 0xffffffff;
-    const witness = dep17.signOpAsWitness(
+    const sign = (form) => dep17.signOpAsWitness(
       dep17.buildInvoiceLockOp({
         deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
         nonce: opNonce, expiry: opExpiry,
       }),
       secretKey,
+      form,
     );
 
     log('Paying invoice...');
     const ident = depositIdentity(selectedDeposit) || { descriptor: `pk(${bytesToHex(pubkey)})` };
-    const response = await sendRequest(selectedDeposit.ledger_id, 'pay_invoice', {
+    const response = await sendSigned(selectedDeposit.ledger_id, 'pay_invoice', sign, (witness) => ({
       descriptor: ident.descriptor,
       invoice: bolt11,
       payment_hash: bytesToHex(paymentHash),
@@ -4371,7 +4397,7 @@ window.doPayInvoiceSubmit = async function() {
       nonce: opNonce,
       expiry: opExpiry,
       witness,
-    }, 60000);
+    }), 60000);
 
     if (response.success) {
       log('Payment sent!', 'success');
@@ -4506,7 +4532,7 @@ window.doTransferLock = async function() {
     const opNonce = dep17.freshOpNonce();
     const opExpiry = 0xffffffff;
 
-    const witness = dep17.signOpAsWitness(
+    const sign = (form) => dep17.signOpAsWitness(
       dep17.buildTransferLockOp({
         transfer_nonce: transferNonce,
         source_deposit_id: sourceId,
@@ -4519,11 +4545,12 @@ window.doTransferLock = async function() {
         nonce: opNonce, expiry: opExpiry,
       }),
       secretKey,
+      form,
     );
 
     log(`Transfer lock: ₿${amountSats}, ID: ${bytesToHex(transferId).slice(0, 16)}...`);
 
-    const response = await sendRequest(deposit.ledger_id, 'transfer_lock', {
+    const response = await sendSigned(deposit.ledger_id, 'transfer_lock', sign, (witness) => ({
       transfer_nonce: bytesToHex(transferNonce),
       source_deposit_id: bytesToHex(sourceId),
       destination_deposit_id: destHex,
@@ -4535,7 +4562,7 @@ window.doTransferLock = async function() {
       op_nonce: opNonce,
       op_expiry: opExpiry,
       signature: witness.stack[0],
-    }, 15000);
+    }), 15000);
 
     if (response.success) {
       log(`Transfer locked! ID: ${bytesToHex(transferId)}`, 'success');
@@ -4770,7 +4797,7 @@ window.doRoutedTransfer = async function() {
     const opNonce = dep17.freshOpNonce();
     const opExpiry = 0xffffffff;
     const agentDepositId = hexToBytes(agentDepositIdHex);
-    const witness = dep17.signOpAsWitness(
+    const sign = (form) => dep17.signOpAsWitness(
       dep17.buildTransferLockOp({
         transfer_nonce: transferNonce,
         source_deposit_id: fromDepositId,
@@ -4783,9 +4810,10 @@ window.doRoutedTransfer = async function() {
         nonce: opNonce, expiry: opExpiry,
       }),
       fromSecretKey,
+      form,
     );
 
-    const lockResp = await sendRequest(fromDep.ledger_id, 'transfer_lock', {
+    const lockResp = await sendSigned(fromDep.ledger_id, 'transfer_lock', sign, (witness) => ({
       transfer_nonce: bytesToHex(transferNonce),
       source_deposit_id: bytesToHex(fromDepositId),
       destination_deposit_id: agentDepositIdHex,
@@ -4797,7 +4825,7 @@ window.doRoutedTransfer = async function() {
       op_nonce: opNonce,
       op_expiry: opExpiry,
       signature: witness.stack[0],
-    }, 30000);
+    }), 30000);
 
     if (!lockResp.success) throw new Error(`Lock failed: ${lockResp.error}`);
     log(`Inbound locked! Transfer ID: ${bytesToHex(transferId).slice(0, 16)}...`, 'success');
@@ -5081,7 +5109,7 @@ async function bridgePayInvoice(deposit, bolt11, bridge) {
   const opNonce = dep17.freshOpNonce();
   const opExpiry = 0xffffffff;
 
-  const witness = dep17.signOpAsWitness(
+  const sign = (form) => dep17.signOpAsWitness(
     dep17.buildTransferLockOp({
       transfer_nonce: transferNonce,
       source_deposit_id: sourceId,
@@ -5094,9 +5122,10 @@ async function bridgePayInvoice(deposit, bolt11, bridge) {
       nonce: opNonce, expiry: opExpiry,
     }),
     secretKey,
+    form,
   );
 
-  const lockResponse = await sendRequest(deposit.ledger_id, 'transfer_lock', {
+  const lockResponse = await sendSigned(deposit.ledger_id, 'transfer_lock', sign, (witness) => ({
     transfer_nonce: bytesToHex(transferNonce),
     source_deposit_id: bytesToHex(sourceId),
     destination_deposit_id: q.bridge_deposit_id,
@@ -5107,7 +5136,7 @@ async function bridgePayInvoice(deposit, bolt11, bridge) {
     op_nonce: opNonce,
     op_expiry: opExpiry,
     signature: witness.stack[0],
-  }, 15000);
+  }), 15000);
   if (!lockResponse.success) throw new Error(`transfer_lock rejected: ${lockResponse.error}`);
   log('Locked. Waiting for the bridge to pay and claim (its claim reveals the preimage)...');
 
@@ -5257,9 +5286,7 @@ window.doMakeInvoice = async function() {
       amount_sats: amount,
       description: `Deposit to ${alias}`,
     };
-    const recv = maybeBuildReceiveWitness(deposit);
-    if (recv) params.receive_witness = recv;
-    const response = await sendRequest(deposit.ledger_id, 'make_invoice', params, 60000);
+    const response = await sendReceive(deposit, 'make_invoice', params, 60000);
 
     if (response.success) {
       const r = response.result || response;

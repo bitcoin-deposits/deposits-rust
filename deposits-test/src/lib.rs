@@ -178,7 +178,7 @@ impl Operator {
             witness: DescriptorWitness::new(),
             commitment: None,
         };
-        let op = deposits_core::signing::sign_op(proto, &depositor.secret_key)
+        let op = deposits_core::signing::sign_op(proto, &depositor.secret_key, self.ledger.state.bound_ledger())
             .expect("InvoiceLock signs via dep-17 preimage");
         self.ledger.append_operation(op).unwrap();
     }
@@ -208,7 +208,7 @@ impl Operator {
             witness: DescriptorWitness::new(),
             commitment: None,
         };
-        let signed_lock = deposits_core::signing::sign_op(lock_proto, &depositor.secret_key)
+        let signed_lock = deposits_core::signing::sign_op(lock_proto, &depositor.secret_key, self.ledger.state.bound_ledger())
             .expect("InvoiceLock signs via dep-17 preimage");
         let witness = match &signed_lock {
             LedgerOperation::InvoiceLock { witness, .. } => witness.clone(),

@@ -52,6 +52,11 @@ sighash = SHA256( SHA256("dep17/operation") ||
                   preimage_bytes )
 ```
 
+A ledger under `confirmed-vault-v10` takes a preimage that names it instead (DEP-17 "the
+ledger-bound preimage"): version `0x02`, then the 32-byte ledger id, then everything below from
+`deposit_id` on. Such a ledger refuses the form below, and every other ledger refuses that one. The
+ledger's advertisement carries its ruleset.
+
 The preimage construction is deterministic and version-tagged. To produce
 it, build the following bytes in order (all big-endian):
 
@@ -99,7 +104,9 @@ sig hex causes the entire witness to be rejected.
 The node returns a request error in these cases. The error string is
 indicative — wallets should NOT parse the string for control flow; treat
 any non-empty error from the request handler as "receive witness was
-rejected" and surface to the user.
+rejected" and surface to the user. The one exception is the marker `[resign ruleset=<name>]`
+(DEP-17 "across the switch"): the signature was in the other form; sign again in the one that
+ruleset takes.
 
 - `receive_witness` parameter missing
 - JSON shape doesn't match (missing field, wrong type)

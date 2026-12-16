@@ -599,6 +599,13 @@ async fn fetch_advertisements(
             Some(id) if id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()) => id,
             _ => continue,
         };
+        // which form of the operation preimage the ledger takes (DEP-17)
+        let ruleset = ad.get("ruleset").and_then(|v| v.as_str()).unwrap_or("");
+        deposits_core::signing_form::note_ruleset(
+            &ledger_id,
+            ruleset,
+            event.created_at.as_u64(),
+        );
 
         // Extract relay_url from advertisement
         if let Some(url) = ad.get("relay_url").and_then(|v| v.as_str()) {
@@ -1170,80 +1177,44 @@ async fn execute_transfer(
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = match deposits_core::signing::sign_op(proto, &sender.keypair.secret_key()) {
-        Some(s) => s,
-        None => {
-            return TransferResult {
-                success: false,
-                locked: false,
-                lock_us: 0,
-                complete_us: 0,
-                error: Some("sign_op failed".into()),
-            }
-        }
-    };
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
-        }
-        _ => unreachable!("sign_op preserves variant"),
-    };
     let _ = secp;
-
-    let lock_params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(sender.deposit_id),
-        "destination_deposit_id": hex::encode(receiver.deposit_id),
-        "amount": amount_msats,
-        "fee": fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
 
     // ── transfer_lock ──
     let lock_start = Instant::now();
-    let (_, lock_rx) = match transport
-        .send_transfer_lock(&sender.ledger_id, lock_params)
-        .await
-    {
+    let sent: Result<LedgerResponseData, Box<dyn std::error::Error + Send + Sync>> =
+        deposits_core::signing::send_signed(
+            &sender.ledger_id,
+            proto,
+            &sender.keypair.secret_key(),
+            |signed| {
+                let params = deposits_core::signing::transfer_lock_params(&signed);
+                async move {
+                    let (_, rx) = transport
+                        .send_transfer_lock(&sender.ledger_id, params)
+                        .await
+                        .map_err(|e| format!("send lock: {}", e))?;
+                    let resp = tokio::time::timeout(Duration::from_secs(lock_timeout_secs), rx)
+                        .await
+                        .map_err(|_| "lock timeout")?
+                        .map_err(|_| "lock oneshot closed")?;
+                    Ok(resp)
+                }
+            },
+            |r| if r.success { None } else { r.error.as_deref() },
+        )
+        .await;
+    let lock_response = match sent {
         Ok(r) => r,
         Err(e) => {
             return TransferResult {
                 success: false,
                 locked: false,
-                lock_us: 0,
+                lock_us: lock_start.elapsed().as_micros() as u64,
                 complete_us: 0,
-                error: Some(format!("send lock: {}", e)),
+                error: Some(e.to_string()),
             }
         }
     };
-
-    let lock_response =
-        match tokio::time::timeout(Duration::from_secs(lock_timeout_secs), lock_rx).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(_)) => {
-                return TransferResult {
-                    success: false,
-                    locked: false,
-                    lock_us: lock_start.elapsed().as_micros() as u64,
-                    complete_us: 0,
-                    error: Some("lock oneshot closed".into()),
-                }
-            }
-            Err(_) => {
-                return TransferResult {
-                    success: false,
-                    locked: false,
-                    lock_us: lock_start.elapsed().as_micros() as u64,
-                    complete_us: 0,
-                    error: Some("lock timeout".into()),
-                }
-            }
-        };
     let lock_us = lock_start.elapsed().as_micros() as u64;
 
     if !lock_response.success {

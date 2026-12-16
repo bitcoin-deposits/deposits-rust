@@ -1,6 +1,7 @@
 use bitcoin::secp256k1::Secp256k1;
 
 use super::deposit::{add_offer, open_new_deposit};
+use super::signed::{lock_witness, send_signed, transfer_lock_params};
 use super::{
     deposit_record_identity, derive_secret_key, derive_secret_key_at_index, parse_config,
     NostrTransportBuilder,
@@ -130,12 +131,6 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &keypair.secret_key())
-        .ok_or("OnchainLock failed to sign — translation returned None")?;
-    let witness = match &signed {
-        deposits_core::messages::LedgerOperation::OnchainLock { witness, .. } => witness.clone(),
-        _ => unreachable!("sign_op preserved the variant"),
-    };
 
     println!("Withdrawal Request");
     println!("==================");
@@ -146,30 +141,31 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     println!("  To: {}", destination);
     println!();
 
-    let request_params = serde_json::json!({
-        "descriptor": descriptor,
-        "address": destination,
-        "amount_sats": amount_sats,
-        "fee_sats": fee_sats,
-        "withdrawal_id": hex::encode(withdrawal_id),
-        "nonce": op_nonce,
-        "expiry": op_expiry,
-        "witness": witness,
-    });
-
     println!("Sending signed withdrawal request...");
 
-    let request_id = transport
-        .send_ledger_request(ledger_id, "withdraw", request_params)
-        .await?;
+    let sent = send_signed(
+        &transport,
+        ledger_id,
+        "withdraw",
+        proto,
+        &keypair.secret_key(),
+        60000,
+        |signed| {
+            serde_json::json!({
+                "descriptor": descriptor,
+                "address": destination,
+                "amount_sats": amount_sats,
+                "fee_sats": fee_sats,
+                "withdrawal_id": hex::encode(withdrawal_id),
+                "nonce": op_nonce,
+                "expiry": op_expiry,
+                "witness": lock_witness(signed),
+            })
+        },
+    )
+    .await;
 
-    println!("  Request ID: {}...", &request_id[..16]);
-    println!();
-
-    // Wait for response using real-time subscription
-    println!("Waiting for operator response...");
-
-    match transport.wait_for_response(&request_id, 60000).await {
+    match sent {
         Ok(response) => {
             if response.success {
                 println!("Withdrawal accepted!");
@@ -366,14 +362,6 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &secret_key)
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
-        }
-        _ => unreachable!("sign_op preserves variant"),
-    };
 
     println!("Transfer Lock Request");
     println!("=====================");
@@ -400,31 +388,19 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
     // Set response filter for relay-side #l tag filtering (reduces fan-out)
     transport.set_response_ledger_filter(vec![ledger_id.to_string()]);
 
-    let request_params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(source_id),
-        "destination_deposit_id": hex::encode(dest_id),
-        "amount": amount_msats,
-        "fee": fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
-
     println!("Sending transfer lock request...");
 
-    let request_id = transport
-        .send_ledger_request(ledger_id, "transfer_lock", request_params)
-        .await?;
-
-    println!("  Request ID: {}...", &request_id[..16]);
-    println!();
-
-    // Wait for response using real-time subscription (much faster than polling)
-    match transport.wait_for_response(&request_id, 10000).await {
+    let sent = send_signed(
+        &transport,
+        ledger_id,
+        "transfer_lock",
+        proto,
+        &secret_key,
+        10000,
+        transfer_lock_params,
+    )
+    .await;
+    match sent {
         Ok(response) => {
             if response.success {
                 println!("  Transfer ID: {}", hex::encode(transfer_id));
@@ -950,33 +926,17 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &from_secret)
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
-        }
-        _ => unreachable!("sign_op preserves variant"),
-    };
 
-    let lock_params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(from_deposit_id),
-        "destination_deposit_id": courier_deposit_id_hex,
-        "amount": amount_msats,
-        "fee": operator_fee,
-        "completion_script": completion_script,
-        "timeout_height": timeout,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
-
-    let lock_req_id = transport
-        .send_ledger_request(from_ledger, "transfer_lock", lock_params)
-        .await?;
-    let lock_resp = transport.wait_for_response(&lock_req_id, 30000).await?;
+    let lock_resp = send_signed(
+        &transport,
+        from_ledger,
+        "transfer_lock",
+        proto,
+        &from_secret,
+        30000,
+        transfer_lock_params,
+    )
+    .await?;
     if !lock_resp.success {
         return Err(format!("Lock failed: {}", lock_resp.error.unwrap_or_default()).into());
     }
@@ -1543,23 +1503,6 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &keypair.secret_key())
-        .ok_or("InvoiceLock failed to sign — translation returned None")?;
-    let witness = match &signed {
-        deposits_core::messages::LedgerOperation::InvoiceLock { witness, .. } => witness.clone(),
-        _ => unreachable!("sign_op preserved the variant"),
-    };
-
-    let request_params = serde_json::json!({
-        "descriptor": descriptor,
-        "invoice": invoice,
-        "payment_hash": hex::encode(payment_hash_bytes),
-        "amount_msats": amount_msats,
-        "fee_msats": fee_msats,
-        "nonce": op_nonce,
-        "expiry": op_expiry,
-        "witness": witness,
-    });
 
     println!("Paying Lightning invoice...");
     println!("  Alias: {}", alias);
@@ -1571,16 +1514,33 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     );
     println!("  Max total: {} msats", amount_msats + fee_msats);
 
-    let request_id = transport
-        .send_ledger_request(ledger_id, "pay_invoice", request_params)
-        .await?;
-
     // The daemon's pay_invoice handler holds the response until LDK
     // resolves the payment (~seconds for typical hops, capped at 60s
     // operator-side). The Kind 20102 success body carries the preimage,
     // which is the on-network proof of payment. 90s timeout here gives
     // the operator's 60s plus relay/round-trip slack.
-    match transport.wait_for_response(&request_id, 90_000).await {
+    let sent = send_signed(
+        &transport,
+        ledger_id,
+        "pay_invoice",
+        proto,
+        &keypair.secret_key(),
+        90_000,
+        |signed| {
+            serde_json::json!({
+                "descriptor": descriptor,
+                "invoice": invoice,
+                "payment_hash": hex::encode(payment_hash_bytes),
+                "amount_msats": amount_msats,
+                "fee_msats": fee_msats,
+                "nonce": op_nonce,
+                "expiry": op_expiry,
+                "witness": lock_witness(signed),
+            })
+        },
+    )
+    .await;
+    match sent {
         Ok(response) => {
             if response.success {
                 println!();
@@ -2212,14 +2172,6 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &src_sk)
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
-        }
-        _ => unreachable!("sign_op preserves variant"),
-    };
 
     println!("Send");
     println!("====");
@@ -2240,28 +2192,17 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     println!();
 
     // ─── Phase 1: lock ───
-    let lock_params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(source_id),
-        "destination_deposit_id": hex::encode(dest_id),
-        "amount": amount_msats,
-        "fee": fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
-
     println!("[1/2] Locking funds...");
-    let lock_req_id = transport
-        .send_ledger_request(&ledger_id, "transfer_lock", lock_params)
-        .await?;
-    let lock_resp = transport
-        .wait_for_response(&lock_req_id, 10_000)
-        .await
-        .map_err(|e| format!("Timeout waiting for lock response: {}", e))?;
+    let lock_resp = send_signed(
+        &transport,
+        &ledger_id,
+        "transfer_lock",
+        proto,
+        &src_sk,
+        10_000,
+        transfer_lock_params,
+    )
+    .await?;
     if !lock_resp.success {
         let err = lock_resp.error.as_deref().unwrap_or("unknown");
         return Err(format!("transfer_lock rejected: {}", err).into());
@@ -2698,40 +2639,21 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &src_sk)
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
-        }
-        _ => unreachable!("sign_op preserves variant"),
-    };
-
-    let lock_params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(source_id),
-        "destination_deposit_id": bridge_deposit_hex,
-        "amount": amount_msats,
-        "fee": fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
 
     println!(
         "Locking {} msats to the bridge (timeout block {})…",
         amount_msats, timeout_height
     );
-    let lock_req_id = transport
-        .send_ledger_request(&ledger_id, "transfer_lock", lock_params)
-        .await?;
-    let lock_resp = transport
-        .wait_for_response(&lock_req_id, 10_000)
-        .await
-        .map_err(|e| format!("Timeout waiting for lock response: {}", e))?;
+    let lock_resp = send_signed(
+        &transport,
+        &ledger_id,
+        "transfer_lock",
+        proto,
+        &src_sk,
+        10_000,
+        transfer_lock_params,
+    )
+    .await?;
     if !lock_resp.success {
         let err = lock_resp.error.as_deref().unwrap_or("unknown");
         return Err(format!("transfer_lock rejected: {}", err).into());
@@ -2915,17 +2837,18 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             },
         )
     };
-    let signed = deposits_core::signing::sign_op(proto, &secret_key)
-        .ok_or("sign_op failed: unsignable variant")?;
     transport.set_response_ledger_filter(vec![ledger_id.to_string()]);
-    let request_id = transport
-        .send_ledger_request(
-            ledger_id,
-            action,
-            serde_json::json!({ "operation": BASE64.encode(signed.tlv_encode()) }),
-        )
-        .await?;
-    match transport.wait_for_response(&request_id, 10000).await {
+    let sent = send_signed(
+        &transport,
+        ledger_id,
+        action,
+        proto,
+        &secret_key,
+        10000,
+        |signed| serde_json::json!({ "operation": BASE64.encode(signed.tlv_encode()) }),
+    )
+    .await;
+    match sent {
         Ok(r) if r.success => {
             println!(
                 "{} accepted: {}",

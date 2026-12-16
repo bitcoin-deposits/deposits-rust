@@ -273,7 +273,15 @@ pub trait Authorizer {
     /// in `state`) so callers can authorize a modification against a pre-state
     /// descriptor — `DepositKeyRotate` authorizes against the *old* descriptor
     /// while `apply()` is mid-flight installing the new one.
-    fn authorize(&self, descriptor: &str, operation: &crate::messages::LedgerOperation) -> bool;
+    ///
+    /// `bound` is the ledger the operation preimage names (DEP-17 "the ledger-bound preimage",
+    /// [`crate::types::LedgerState::bound_ledger`]): only a signature in that form counts.
+    fn authorize(
+        &self,
+        descriptor: &str,
+        operation: &crate::messages::LedgerOperation,
+        bound: crate::signing_form::BoundLedger,
+    ) -> bool;
 
     /// Parse-check a descriptor string, returning `None` if parseable and
     /// `Some(detail)` otherwise. Used to fail unparseable descriptors at
@@ -291,7 +299,12 @@ pub trait Authorizer {
 pub struct DenyAll;
 
 impl Authorizer for DenyAll {
-    fn authorize(&self, _: &str, _: &crate::messages::LedgerOperation) -> bool {
+    fn authorize(
+        &self,
+        _: &str,
+        _: &crate::messages::LedgerOperation,
+        _: crate::signing_form::BoundLedger,
+    ) -> bool {
         false
     }
 }
@@ -301,7 +314,12 @@ impl Authorizer for DenyAll {
 pub struct AllowAll;
 
 impl Authorizer for AllowAll {
-    fn authorize(&self, _: &str, _: &crate::messages::LedgerOperation) -> bool {
+    fn authorize(
+        &self,
+        _: &str,
+        _: &crate::messages::LedgerOperation,
+        _: crate::signing_form::BoundLedger,
+    ) -> bool {
         true
     }
 }

@@ -2844,6 +2844,20 @@ impl Node {
         self.get_ledger_by_reserves_key(identifier)
     }
 
+    /// The ruleset the ledger is on now, as its advertisement says (DEP-04; empty: not held).
+    pub fn ruleset_of(&self, ledger_id: &str) -> String {
+        self.get_ledger_with_id(ledger_id)
+            .map(|(_, l)| l.state.active_ruleset_name.clone())
+            .unwrap_or_default()
+    }
+
+    /// The form a depositor's signature on the ledger takes now (DEP-17 "the ledger-bound
+    /// preimage"), for the operations this node signs itself.
+    pub(crate) fn signing_form(&self, ledger_id: &str) -> deposits_core::signing_form::BoundLedger {
+        self.get_ledger_with_id(ledger_id)
+            .and_then(|(_, l)| l.state.bound_ledger())
+    }
+
     /// Resolve a ledger_id or reserves_key to ledger_id
     /// Returns error string if ledger is not found
     pub(crate) fn resolve_to_ledger_id(&self, identifier: &str) -> Result<String, String> {

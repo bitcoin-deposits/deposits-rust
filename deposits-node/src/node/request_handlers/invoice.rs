@@ -86,7 +86,13 @@ impl Node {
             if needs_witness {
                 let tip = self.wallet.get_block_height().unwrap_or(0);
                 if let Err(msg) =
-                    super::deposits::verify_receive_witness(&descriptor, &deposit_id, request, tip)
+                    super::deposits::verify_receive_witness(
+                        &descriptor,
+                        &deposit_id,
+                        request,
+                        tip,
+                        &self.ruleset_of(&request.ledger_id),
+                    )
                 {
                     return (false, None, Some(msg));
                 }
