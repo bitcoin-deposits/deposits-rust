@@ -444,6 +444,19 @@ pub enum FraudEvidence {
         update_b_hex: String,
     },
 
+    /// `FraudProofType::Equivocation` by the author of a dispute fork (DEP-06 §"A fork author's
+    /// equivocation", `confirmed-vault-v10`): two updates it signed on one parent of its own fork of
+    /// a ledger it disputes. Like `NonConformingCosignature`, the outer `ledger_id` is the
+    /// ledger the accused is slashed on; the disputed one is the one the updates name.
+    ForkEquivocation {
+        /// The accused's updates from its `DisputeEnter` through the siblings' parent (hex), each a
+        /// 4-byte little-endian length and its TLV.
+        fork_chain: String,
+        /// The two siblings (TLV hex), the lower operator digest first.
+        sibling_low: String,
+        sibling_high: String,
+    },
+
     /// Accused was party to a non-conforming update on `fault_ledger_id`.
     /// Verifier fetches that ledger's *prior* history (via the
     /// `LedgerProvider`), replays seq 0 → `fault_sequence - 1` to
@@ -573,6 +586,12 @@ impl FraudProof {
             | FraudEvidence::Equivocation { sequence, .. } => {
                 vec![(accused, sequence.saturating_sub(1))]
             }
+            FraudEvidence::ForkEquivocation { .. } => self
+                .fork_chain()
+                .ok()
+                .and_then(|c| disputed_fork_point(c.first()?))
+                .map(|(ledger, lvs)| vec![(ledger, lvs)])
+                .unwrap_or_default(),
             FraudEvidence::UncreditedOnchain { proof_sequence, .. }
             | FraudEvidence::UncreditedLightning { proof_sequence, .. } => {
                 vec![(accused, *proof_sequence)]
@@ -670,6 +689,63 @@ impl FraudProof {
         out.sort_by_key(|k| k.serialize());
         out.dedup();
         out
+    }
+
+    /// A fork author's `Equivocation` against a ledger it operates (DEP-06): `chain` its fork from its
+    /// `DisputeEnter` through the parent both siblings name.
+    pub fn fork_equivocation(
+        accused: &bitcoin::secp256k1::PublicKey,
+        ledger_id: String,
+        chain: &[crate::types::SignedLedgerUpdate],
+        low: &crate::types::SignedLedgerUpdate,
+        high: &crate::types::SignedLedgerUpdate,
+    ) -> Self {
+        use crate::TlvEncode;
+        let mut fork_chain = Vec::new();
+        for u in chain {
+            let b = u.tlv_encode();
+            fork_chain.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            fork_chain.extend_from_slice(&b);
+        }
+        Self {
+            proof_type: FraudProofType::Equivocation,
+            accused: hex::encode(accused.serialize()),
+            ledger_id,
+            evidence: FraudEvidence::ForkEquivocation {
+                fork_chain: hex::encode(fork_chain),
+                sibling_low: hex::encode(low.tlv_encode()),
+                sibling_high: hex::encode(high.tlv_encode()),
+            },
+        }
+    }
+
+    /// The updates of a `ForkEquivocation`'s `fork_chain`, oldest first.
+    pub fn fork_chain(&self) -> Result<Vec<crate::types::SignedLedgerUpdate>, String> {
+        use crate::TlvDecode;
+        let FraudEvidence::ForkEquivocation { fork_chain, .. } = &self.evidence else {
+            return Err("not a fork author's equivocation".into());
+        };
+        let bytes = hex::decode(fork_chain).map_err(|e| format!("fork_chain hex: {e}"))?;
+        let mut rest = &bytes[..];
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let (n, tail) = rest
+                .split_first_chunk::<4>()
+                .ok_or("fork_chain: a length is cut short")?;
+            let n = u32::from_le_bytes(*n) as usize;
+            let b = tail.get(..n).ok_or("fork_chain: an update is cut short")?;
+            out.push(
+                crate::types::SignedLedgerUpdate::tlv_decode(b)
+                    .map_err(|e| format!("fork_chain update: {e:?}"))?,
+            );
+            rest = &tail[n..];
+        }
+        Ok(out)
+    }
+
+    /// The ledger a `ForkEquivocation`'s updates name: the one the accused disputed.
+    pub fn disputed_ledger(&self) -> Option<String> {
+        Some(hex::encode(self.fork_chain().ok()?.first()?.ledger_id))
     }
 
     /// Compute the 32-byte hash for embedding into a ledger chain.
@@ -1430,6 +1506,85 @@ pub fn verify_quorum_expired(
         ));
     }
 
+    Ok(())
+}
+
+/// The ledger and fork point a `DisputeEnter` names.
+fn disputed_fork_point(enter: &crate::types::SignedLedgerUpdate) -> Option<(String, u64)> {
+    use crate::tlv::TlvDecode;
+    match crate::messages::LedgerOperation::tlv_decode(&enter.message) {
+        Ok(crate::messages::LedgerOperation::DisputeEnter {
+            last_valid_sequence,
+            ..
+        }) => Some((hex::encode(enter.ledger_id), last_valid_sequence)),
+        _ => None,
+    }
+}
+
+/// DEP-06 §"A fork author's equivocation" (`confirmed-vault-v10`): the accused signed two updates
+/// on one parent of its own fork. `history` is the disputed ledger's, through the fork point its
+/// `DisputeEnter` names; `root` the verifier's own checkpoint of it. Mirrors cl-deposits'
+/// `verify-fork-equivocation`; vector `fork_siblings.json` (`proofs`).
+pub fn verify_fork_equivocation(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+    root: Option<&crate::types::LedgerState>,
+) -> Result<(), String> {
+    use crate::tlv::TlvDecode;
+    let FraudEvidence::ForkEquivocation {
+        sibling_low,
+        sibling_high,
+        ..
+    } = &proof.evidence
+    else {
+        return Err("verify_fork_equivocation: wrong evidence type".into());
+    };
+    let update = |h: &str| -> Result<crate::types::SignedLedgerUpdate, String> {
+        crate::types::SignedLedgerUpdate::tlv_decode(
+            &hex::decode(h).map_err(|e| format!("sibling hex: {e}"))?,
+        )
+        .map_err(|e| format!("sibling: {e:?}"))
+    };
+    let chain = proof.fork_chain()?;
+    let siblings = [update(sibling_low)?, update(sibling_high)?];
+    let (enter, parent) = match (chain.first(), chain.last()) {
+        (Some(e), Some(p)) => (e, p),
+        _ => return Err("fork_chain is empty".into()),
+    };
+    let (_, lvs) =
+        disputed_fork_point(enter).ok_or("fork_chain does not open with a DisputeEnter")?;
+    for u in chain.iter().chain(&siblings) {
+        if u.ledger_id != enter.ledger_id {
+            return Err("updates of more than one ledger".into());
+        }
+        if hex::encode(u.operator_id.serialize()) != proof.accused {
+            return Err("an update the accused did not sign".into());
+        }
+        u.verify_operator_signature()?;
+    }
+    let follows = |u: &crate::types::SignedLedgerUpdate, p: &crate::types::SignedLedgerUpdate| {
+        u.previous_hash == p.chain_hash() && u.sequence_number == p.sequence_number + 1
+    };
+    if !chain.windows(2).all(|w| follows(&w[1], &w[0])) {
+        return Err("fork_chain is not hash-linked".into());
+    }
+    if !siblings.iter().all(|s| follows(s, parent)) {
+        return Err("the two updates do not follow fork_chain's last".into());
+    }
+    if siblings[0].operator_digest() == siblings[1].operator_digest() {
+        return Err("one operator digest: two copies of one statement".into());
+    }
+    let index = OperatorIndex::all(history, lvs + 1);
+    let at = index
+        .at_seq(lvs)
+        .find(|p| p.chain_hash() == enter.previous_hash)
+        .ok_or(
+            "the DisputeEnter does not fork from this ledger's update at its last_valid_sequence",
+        )?;
+    let (state, _) = index.prefix_state(at, &enter.ledger_id, root)?;
+    if !crate::types::ruleset_canonical_arms(&state.active_ruleset_name) {
+        return Err("no ruleset with this rule at the fork point".into());
+    }
     Ok(())
 }
 
@@ -2944,8 +3099,10 @@ pub fn governing_quorum_begin_seq(
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
     // DEP-05 (confirmed-vault-v10): a rotation still pending at the fault governs nothing.
-    let all: Vec<crate::types::SignedLedgerUpdate> =
-        std::iter::once(fault).chain(history.iter()).cloned().collect();
+    let all: Vec<crate::types::SignedLedgerUpdate> = std::iter::once(fault)
+        .chain(history.iter())
+        .cloned()
+        .collect();
     let latest = all
         .iter()
         .filter(|u| u.sequence_number <= fault.sequence_number)
@@ -3006,8 +3163,10 @@ pub fn effective_quorum_begin_seq(
                 confirmed_quorum_begin,
                 ..
             }) => {
-                if let Some((_, seq, pv)) =
-                    pending.iter().find(|(h, _, _)| *h == confirmed_quorum_begin).cloned()
+                if let Some((_, seq, pv)) = pending
+                    .iter()
+                    .find(|(h, _, _)| *h == confirmed_quorum_begin)
+                    .cloned()
                 {
                     effective = Some(seq);
                     ruleset = pv;
@@ -4494,6 +4653,21 @@ pub fn verify_fraud_evidence(
             // broadcast must run that on-chain step too: the type is
             // self-evident, so no embedding check stands in for it.
         }
+        FraudProofType::Equivocation
+            if matches!(proof.evidence, FraudEvidence::ForkEquivocation { .. }) =>
+        {
+            let disputed = proof
+                .disputed_ledger()
+                .ok_or("ForkEquivocation: no fork_chain")?;
+            let history = ledgers.ledger_history(&disputed).ok_or_else(|| {
+                format!(
+                    "disputed ledger {} not available",
+                    &disputed[..16.min(disputed.len())]
+                )
+            })?;
+            let root = ledgers.ledger_checkpoint(&disputed);
+            verify_fork_equivocation(proof, &history, root.as_ref())?;
+        }
         FraudProofType::Equivocation => {
             // Both updates are inline; the accused ledger's history binds
             // them to it (ledger_id is not signed).
@@ -4797,6 +4971,15 @@ impl FraudEvidence {
                 };
                 out.extend_from_slice(lo.as_bytes());
                 out.extend_from_slice(hi.as_bytes());
+            }
+            Self::ForkEquivocation {
+                fork_chain,
+                sibling_low,
+                sibling_high,
+            } => {
+                out.extend_from_slice(fork_chain.as_bytes());
+                out.extend_from_slice(sibling_low.as_bytes());
+                out.extend_from_slice(sibling_high.as_bytes());
             }
             Self::NonConformingCosignature {
                 fault_ledger_id,

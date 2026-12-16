@@ -82,6 +82,7 @@ pub mod quorum_policy;
 pub mod rotation_order;
 pub mod rotation_seat;
 pub mod ruleset;
+pub mod siblings;
 pub mod tapscript_reserves;
 pub mod time_utils;
 pub mod validation;

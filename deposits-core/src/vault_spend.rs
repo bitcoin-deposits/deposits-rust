@@ -35,6 +35,8 @@ pub const QUORUM_BEGIN: u8 = 12;
 pub const DISPUTE_ENTER: u8 = 54;
 /// `LedgerOperation` discriminant of `DisputeAcquire`.
 pub const DISPUTE_ACQUIRE: u8 = 55;
+/// `LedgerOperation` discriminant of `DisputeArmed`.
+pub const DISPUTE_ARMED: u8 = 57;
 
 /// Whether the `LedgerOperation` TLV `message` is the operation with `discriminant`, read from
 /// its first record without decoding the rest. A prefilter, exact: a message decodes as that
