@@ -887,3 +887,58 @@ async fn the_vault_of_a_quorum_begun_below_the_window_is_found() {
     assert_eq!(replica_vault_at(&id, &l, q), in_window);
     assert_eq!(replica_vault_at(&id, &l, q - 1), None, "not a later quorum's");
 }
+
+/// Where a member's walk back over the relay ends once custody has moved: at the winner's branch,
+/// held whole, and not at the deposed operator's next update, which never comes (signet: walks of
+/// 300 000 updates cut off at two minutes, every time, and no winner could seat its former quorum).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_walk_ends_at_the_winners_branch() {
+    use super::main_loop::{reimport_reached_branch, reimport_reached_tip};
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvEncode as _;
+    let net = TestNet::new(2000).await;
+    let n = net.node(44).await;
+    let id = recorded(&net, &n, bitcoin::Txid::from_byte_array([7; 32]));
+    let ours = n.node.handler.ledgers.lock().unwrap()[&id]
+        .read()
+        .unwrap()
+        .history
+        .clone();
+    let operator = ours[0].operator_id;
+    let (winner, fork_point) = (kp(11).public_key(), &ours[ours.len() - 2]);
+    // three of the winner's own above the fork point; the third takes custody
+    let mut branch = Vec::new();
+    let mut prev = fork_point.clone();
+    for i in 0..3 {
+        let mut u = prev.clone();
+        u.operator_id = winner;
+        u.sequence_number = prev.sequence_number + 1;
+        u.previous_hash = prev.chain_hash();
+        u.message = vec![0, 1, 54 + i];
+        if i == 2 {
+            u.message = LedgerOperation::DisputeAcquire {
+                claim_txid: [9; 32],
+                new_custodian: winner,
+                new_reserves_address: "bcrt1qwinner".into(),
+                confiscation_txid: Some([8; 32]),
+            }
+            .tlv_encode();
+        }
+        u.content_hash = u.compute_hash();
+        branch.push(u.clone());
+        prev = u;
+    }
+    let holds = |seq: u64, hash: &[u8; 32]| {
+        ours.iter()
+            .any(|u| u.sequence_number == seq && u.chain_hash() == *hash)
+    };
+    let next = ours.last().unwrap().sequence_number + 1;
+    assert!(!reimport_reached_tip(&branch, next, &operator), "it never comes");
+    assert!(reimport_reached_branch(&branch, &operator, holds));
+    // newest first: not before the branch is whole
+    assert!(!reimport_reached_branch(&branch[1..], &operator, holds));
+    assert!(!reimport_reached_branch(&branch[..2], &operator, holds));
+    // nor for one that stands on what we do not hold, or for our operator's own acquire
+    assert!(!reimport_reached_branch(&branch, &operator, |_, _| false));
+    assert!(!reimport_reached_branch(&branch, &winner, holds));
+}

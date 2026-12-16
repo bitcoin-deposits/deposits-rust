@@ -837,7 +837,7 @@ pub(crate) fn unbound_acquires_on(
 }
 
 /// The claim and custodian of a `DisputeAcquire`.
-fn acquire_of(u: &deposits_core::SignedLedgerUpdate) -> Option<([u8; 32], PublicKey)> {
+pub(crate) fn acquire_of(u: &deposits_core::SignedLedgerUpdate) -> Option<([u8; 32], PublicKey)> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE};
     use deposits_core::TlvDecode;

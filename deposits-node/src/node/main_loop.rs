@@ -190,6 +190,45 @@ pub(crate) fn reimport_reached_tip(
             .any(|u| u.sequence_number == local_next_seq && u.operator_id == *operator)
 }
 
+/// Whether a backward reimport walk holds, whole, a branch on which custody left `operator`: a
+/// `DisputeAcquire` naming another custodian, and every update it stands on down to one we hold
+/// (`holds(sequence, chain hash)`). A deposed operator's update at our next sequence never comes,
+/// so a walk that waited for that one ran to its last page: on signet's ledgers, 300 000 updates
+/// deep, for longer than the two minutes it is given, and every member stayed with the deposed
+/// operator and could consent to no winner's quorum.
+pub(crate) fn reimport_reached_branch(
+    fetched: &[deposits_core::SignedLedgerUpdate],
+    operator: &bitcoin::secp256k1::PublicKey,
+    holds: impl Fn(u64, &[u8; 32]) -> bool,
+) -> bool {
+    let acquires: Vec<_> = fetched
+        .iter()
+        .filter(|u| {
+            super::acquire_binding::acquire_of(u).is_some_and(|(_, custodian)| custodian != *operator)
+        })
+        .collect();
+    if acquires.is_empty() {
+        return false;
+    }
+    let by_hash: std::collections::HashMap<[u8; 32], &deposits_core::SignedLedgerUpdate> =
+        fetched.iter().map(|u| (u.chain_hash(), u)).collect();
+    acquires.into_iter().any(|acquire| {
+        let mut u = acquire;
+        loop {
+            let Some(below) = u.sequence_number.checked_sub(1) else {
+                return false;
+            };
+            if holds(below, &u.previous_hash) {
+                return true;
+            }
+            match by_hash.get(&u.previous_hash) {
+                Some(p) if p.sequence_number == below => u = p,
+                _ => return false,
+            }
+        }
+    })
+}
+
 /// The fetched `DisputeAcquire`s that name a custodian other than `operator`, each with the
 /// vault it is judged against (the latest `QuorumBegin` before it in the fetch, else
 /// `fallback`, our local view's), filtered by `keep`.
@@ -786,6 +825,57 @@ impl Node {
         (all, newest_ts)
     }
 
+    /// Whether `fetched` moves custody of `ledger_id` away from `operator`, its operator as our
+    /// replica `ledger_arc` has it. Under strict-lottery-v8 that asks our chain about the claims
+    /// not yet judged.
+    fn relay_moves_custody_away(
+        &self,
+        ledger_id: &str,
+        ledger_arc: &std::sync::RwLock<deposits_core::Ledger>,
+        operator: &bitcoin::secp256k1::PublicKey,
+        ruleset: &str,
+        fetched: &[deposits_core::SignedLedgerUpdate],
+    ) -> bool {
+        let on_confirm = deposits_core::types::ruleset_acquire_on_confirm(ruleset);
+        // The vault a fetched acquire is judged against when the relay window holds no
+        // QuorumBegin before it: our local view's (the pre-dispute chain).
+        self.remember_deep_vault(ledger_id);
+        let local_vault = {
+            let l = ledger_arc.read().unwrap();
+            super::acquire_binding::replica_vault_at(ledger_id, &l, u64::MAX)
+        };
+        if on_confirm {
+            let pending: Vec<(
+                super::acquire_binding::Vault,
+                super::acquire_binding::NamedClaim,
+            )> = foreign_acquire_claims(fetched, operator, local_vault.clone(), |v, c| {
+                v.is_some_and(|v| super::acquire_binding::pending(v, c))
+            })
+            .into_iter()
+            .filter_map(|(v, c)| Some((v?, c)))
+            .collect();
+            if !pending.is_empty() {
+                super::acquire_binding::note_verdicts(
+                    self.wallet.chain_backend().as_ref(),
+                    &pending,
+                );
+            }
+        }
+        // One our chain already holds moved custody before its present operator's did.
+        let held: std::collections::HashSet<super::acquire_binding::NamedClaim> =
+            super::acquire_binding::acquires_in(
+                &ledger_arc.read().unwrap().history,
+                usize::MAX,
+                None,
+            )
+            .into_iter()
+            .map(|a| a.claim)
+            .collect();
+        acquire_moves_custody_away(fetched, operator, local_vault, on_confirm, |v, c| {
+            !held.contains(c) && super::acquire_binding::binds(v, c)
+        })
+    }
+
     /// Re-import a joined ledger from Nostr, replacing any stale local copy.
     ///
     /// Called when `handle_ledger_update` detects a gap between the local
@@ -938,6 +1028,28 @@ impl Node {
                 break;
             }
 
+            // Nor does the walk go on once it holds the branch of a winner whose acquire binds.
+            let replica = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+            if let (Some(op), Some(arc)) = (local_operator, replica) {
+                let (linked, ruleset) = {
+                    let l = arc.read().unwrap();
+                    let first = l.history.first().map_or(0, |u| u.sequence_number);
+                    let holds = |seq: u64, hash: &[u8; 32]| {
+                        seq.checked_sub(first)
+                            .and_then(|i| l.history.get(i as usize))
+                            .is_some_and(|u| u.chain_hash() == *hash)
+                    };
+                    (
+                        reimport_reached_branch(&all_fetched, &op, holds),
+                        l.state.active_ruleset_name.clone(),
+                    )
+                };
+                if linked && self.relay_moves_custody_away(ledger_id, &arc, &op, &ruleset, &all_fetched)
+                {
+                    break;
+                }
+            }
+
             // A page with no new events means we've walked the whole chain (or
             // the relay is re-serving the boundary); bail after a few stalls.
             match plan_reimport_page(fresh, page_min_ts, pages, max_pages, &mut stalls) {
@@ -1042,50 +1154,12 @@ impl Node {
             // (DEP-06 §Phase 4), as the co-sign policy already reads it: a fork branch's
             // acquire whose claim never confirmed (a phantom, or a loser's) must not drop the
             // main ledger. Ask the chain about the ones not yet known confirmed.
-            let on_confirm = deposits_core::types::ruleset_acquire_on_confirm(&ruleset);
-            // The vault a fetched acquire is judged against when the relay window holds no
-            // QuorumBegin before it: our local view's (the pre-dispute chain).
-            self.remember_deep_vault(ledger_id);
-            let local_vault = self.get_ledger(ledger_id).and_then(|l| {
-                super::acquire_binding::replica_vault_at(ledger_id, &l, u64::MAX)
-            });
-            if on_confirm {
-                let pending: Vec<(
-                    super::acquire_binding::Vault,
-                    super::acquire_binding::NamedClaim,
-                )> =
-                    foreign_acquire_claims(
-                        &all_fetched,
-                        &main_chain_operator,
-                        local_vault.clone(),
-                        |v, c| v.is_some_and(|v| crate::node::acquire_binding::pending(v, c)),
-                    )
-                    .into_iter()
-                    .filter_map(|(v, c)| Some((v?, c)))
-                    .collect();
-                if !pending.is_empty() {
-                    crate::node::acquire_binding::note_verdicts(
-                        self.wallet.chain_backend().as_ref(),
-                        &pending,
-                    );
-                }
-            }
-            // One our chain already holds moved custody before its present operator's did.
-            let held: std::collections::HashSet<super::acquire_binding::NamedClaim> =
-                super::acquire_binding::acquires_in(
-                    &ledger_arc.read().unwrap().history,
-                    usize::MAX,
-                    None,
-                )
-                .into_iter()
-                .map(|a| a.claim)
-                .collect();
-            let relay_transfers_custody_away = acquire_moves_custody_away(
-                &all_fetched,
+            let relay_transfers_custody_away = self.relay_moves_custody_away(
+                ledger_id,
+                &ledger_arc,
                 &main_chain_operator,
-                local_vault,
-                on_confirm,
-                |v, c| !held.contains(c) && crate::node::acquire_binding::binds(v, c),
+                &ruleset,
+                &all_fetched,
             );
             let followed_by = || -> std::collections::HashSet<[u8; 32]> {
                 let l = ledger_arc.read().unwrap();

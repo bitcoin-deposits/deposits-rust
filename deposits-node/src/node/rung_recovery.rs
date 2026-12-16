@@ -504,6 +504,38 @@ impl Node {
         Ok(signed.first().map(|t| t.compute_txid()))
     }
 
+    /// Complete `ledger_id`'s recorded rotation now if members answered since its signatures were
+    /// last counted. The pass that gathers them runs last of the watches, many minutes apart on a
+    /// node with long ledgers (signet B, H: signed within 2 minutes, broadcast after 12).
+    pub(crate) async fn complete_answered_rotation(&self, ledger_id: &str) {
+        let answered = self
+            .handler
+            .rung_signatures
+            .lock()
+            .unwrap()
+            .get(ledger_id)
+            .is_some_and(|a| !a.inbox.is_empty());
+        if !answered {
+            return;
+        }
+        match self.complete_recorded_rotation(ledger_id).await {
+            Ok(Some(txid)) => {
+                self.note_rotation_attempt(ledger_id, true);
+                tracing::info!(
+                    "rotation of {}... completed: rung 0 {} signed and broadcast",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    txid
+                );
+            }
+            Ok(None) => {}
+            Err(e) => tracing::info!(
+                "rotation of {}... answered, and not complete: {}",
+                &ledger_id[..16.min(ledger_id.len())],
+                e
+            ),
+        }
+    }
+
     /// Why no rung of `ledger_id`'s governing ladder (`rungs`, its latest `QuorumBegin`'s) is
     /// unspent, for the refusal to rotate. Two different situations used to share one message
     /// ("no rung ... is unspent"): a recorded rotation never executed (none of its rungs exists;
