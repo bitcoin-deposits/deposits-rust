@@ -3,9 +3,11 @@
 use super::ledger_actor::LedgerEvent;
 use super::test_net::{Chain, TestNet, TestNode};
 use super::verified_inbound_tests::{disputed, id, kp, member, request, until, OP};
+use bitcoin::secp256k1::Keypair;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::types::{compute_deposit_id, FeeStructure, TransferFeeSchedule};
 use deposits_core::SignedLedgerUpdate;
+use std::time::Duration;
 
 /// A DepositOpen that states no balance after it (`MissingBalanceCommitment`, balance-commit-v4).
 fn bare_open(descriptor: &str) -> LedgerOperation {
@@ -425,4 +427,217 @@ async fn a_stopped_replica_does_not_chase_the_chain_built_on_a_rule_break() {
         "25 rounds took {:?}: something walked the relay",
         started.elapsed()
     );
+}
+
+/// Custody. The operator's quorum cosigned an update that breaks a rule and the replica stopped
+/// before it, at N-1. A member then won a dispute whose fork leaves from N-1, and recorded its
+/// DisputeAcquire. The replica follows the custodian's chain, from the state it stopped in; it
+/// still does after a restart, and it takes what the custodian records next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_replica_follows_the_custodian_that_forks_before_the_rule_break() {
+    use super::acquisition_tests::{add, c_vault, claimed, confiscated, with_vault, COL, RES};
+    use super::verified_inbound_tests::publisher;
+    use bitcoin::OutPoint;
+    let net = TestNet::new(2000).await;
+    let w = net.node(2).await;
+    let mut m = net.node(10).await;
+    let op = kp(1);
+    let own = |t: &TestNode| Chain::open(&t.kp, "bcrt1qown", 0, 0);
+    let quorum = vec![
+        (w.kp, hex::encode(own(&w).id)),
+        (m.kp, hex::encode(own(&m).id)),
+        (
+            kp(11),
+            hex::encode(Chain::open(&kp(11), "bcrt1qown", 0, 0).id),
+        ),
+    ];
+    let mut base = with_vault(&net, &op, "bcrt1qopen", &quorum, 1000, RES, COL);
+    let signers: Vec<&Keypair> = quorum.iter().map(|(k, _)| k).collect();
+    base.push(&op, good_open(50), 300, &signers);
+    let lid = hex::encode(base.id);
+    let lvs = base.updates.len() as u64 - 1;
+
+    // The operator's chain goes on: the rule break, cosigned by two of the three, and more.
+    let colluders = [&w.kp, &kp(11)];
+    let mut theirs = base.clone();
+    theirs.push(&op, bare_open(&descriptor(51)), 301, &colluders);
+    let fault = theirs.updates.last().unwrap().clone();
+    theirs.push(&op, good_open(52), 302, &colluders);
+
+    let mut joined = own(&m);
+    let join = LedgerOperation::QuorumJoin {
+        operator_id: base.opener,
+        ledger_id: lid.clone(),
+        membership_expires: 90_000,
+    };
+    joined.push(&m.kp, join, 20, &[]);
+    m.hold(&joined);
+    m.hold(&base);
+    m.start().await;
+    let stopped_in = state_of(&m, &lid);
+    let p = publisher(&net).await;
+    for u in &theirs.updates[base.updates.len()..] {
+        p.broadcast_ledger_update(u).await.unwrap();
+    }
+    assert!(until(20, || m.node.handler.stopped_before(&lid) == Some(lvs + 1)).await);
+    assert_eq!(state_of(&m, &lid), stopped_in);
+
+    // The dispute, won by `w`: its fork leaves from the sequence before the fault.
+    let lottery = confiscated(&net, OutPoint::new(c_vault(&base), 0), 40_000);
+    let claim = claimed(&net, lottery, &w.kp, w.script(), 39_000);
+    let mut won = base.clone();
+    for (o, h) in [
+        (
+            LedgerOperation::DisputeEnter {
+                last_valid_sequence: lvs,
+                reason: "quorum_expired".into(),
+                anchor_block_hash: None,
+                anchor_block_height: None,
+                fraud_proof_hash: None,
+                fraud_proof: None,
+            },
+            1800,
+        ),
+        (
+            LedgerOperation::DisputeArmed {
+                armed_block: 1802,
+                commitment_hash: [1; 20],
+                target_reserves: "t".into(),
+                replacement_collateral: None,
+                rearm_round: None,
+            },
+            1802,
+        ),
+        (
+            LedgerOperation::DisputeAcquire {
+                new_custodian: w.pk(),
+                claim_txid: *claim.txid.as_ref(),
+                new_reserves_address: "bcrt1qclaim".into(),
+                confiscation_txid: Some(*lottery.txid.as_ref()),
+            },
+            1990,
+        ),
+    ] {
+        won.push(&w.kp, o, h, &[]);
+    }
+    for u in &won.updates[base.updates.len()..] {
+        p.broadcast_ledger_update(u).await.unwrap();
+    }
+    let follows = |m: &TestNode, c: &Chain| {
+        let l = m.ledger(&lid);
+        l.history.last() == c.updates.last() && l.state.parent_pubkey == w.pk()
+    };
+    let mut followed = false;
+    for _ in 0..40 {
+        let _ = m.node.reimport_joined_ledger(&lid).await;
+        if follows(&m, &won) {
+            followed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        followed,
+        "the replica did not follow the custodian: {:?}",
+        {
+            let l = m.ledger(&lid);
+            (
+                l.state.sequence,
+                l.history.len(),
+                l.state.parent_pubkey == w.pk(),
+            )
+        }
+    );
+    let l = m.ledger(&lid);
+    assert!(!l
+        .state
+        .deposits
+        .contains_key(&compute_deposit_id(&descriptor(51))));
+    assert!(!l
+        .state
+        .deposits
+        .contains_key(&compute_deposit_id(&descriptor(52))));
+    assert!(l
+        .history
+        .iter()
+        .all(|u| u.chain_hash() != fault.chain_hash()));
+    let after_custody = state_of(&m, &lid);
+    drop(m);
+
+    // A restart: the same chain, the same state.
+    let mut m = net.node(10).await;
+    m.start().await;
+    assert!(follows(&m, &won));
+    assert_eq!(state_of(&m, &lid), after_custody);
+    // and the custodian's next update is taken
+    won.push(
+        &w.kp,
+        add(&won, &w.kp, &kp(98), &"ab".repeat(32), None),
+        1995,
+        &[],
+    );
+    p.broadcast_ledger_update(won.updates.last().unwrap())
+        .await
+        .unwrap();
+    let mut taken = false;
+    for _ in 0..40 {
+        if follows(&m, &won) {
+            taken = true;
+            break;
+        }
+        let _ = m.node.reimport_joined_ledger(&lid).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        taken,
+        "the custodian's next update was not taken after the restart"
+    );
+}
+
+/// A replica that holds nothing imports the ledger from the relay's whole history. The chain it
+/// takes ends before the rule break, though the operator's chain runs on past it and is the
+/// longest there. (Found by looking for every way an update reaches a history: the import from
+/// genesis chose its chain without judging conformance.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_from_genesis_ends_before_a_rule_break() {
+    use super::verified_inbound_tests::publish_old;
+    let net = TestNet::new(100).await;
+    let n = 3;
+    let (m, c) = member(&net, n, n + 5).await;
+    let lid = id(&c);
+    let mut theirs = c.clone();
+    theirs.push(
+        &kp(OP),
+        bare_open(&descriptor(40)),
+        100,
+        &[&kp(11), &kp(12)],
+    );
+    for seed in 0..5u8 {
+        theirs.push(&kp(OP), good_open(100 + seed), 100, &[&kp(11), &kp(12)]);
+    }
+    publish_old(&net, &theirs.updates).await;
+    m.node.start().await.unwrap();
+    let held = || {
+        let ledgers = m.node.handler.ledgers.lock().unwrap();
+        ledgers.get(&lid).map(|l| l.read().unwrap().history.clone())
+    };
+    for _ in 0..10 {
+        let _ = m.node.reimport_joined_ledger(&lid).await;
+        if held().is_some_and(|h| h.len() >= c.updates.len())
+            && m.node.handler.stopped_before(&lid).is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(held().unwrap(), c.updates);
+    assert_eq!(
+        m.node.handler.stopped_before(&lid),
+        Some(c.updates.len() as u64)
+    );
+    assert!(!m
+        .ledger(&lid)
+        .state
+        .deposits
+        .contains_key(&compute_deposit_id(&descriptor(40))));
 }

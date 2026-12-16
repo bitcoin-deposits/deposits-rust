@@ -544,7 +544,15 @@ impl Node {
                 &updates,
                 &Default::default(),
             );
-            let filtered = valid_chain_from_genesis(
+            // DEP-02 §Co-signing, An update that breaks a rule: the chain a replica holds steps
+            // around one. A ledger whose log, written before replicas refused such updates,
+            // already holds one keeps the old reading (its flag covers it).
+            let chain_of = if self.handler.flagged_non_conforming(ledger_id).is_some() {
+                valid_chain_from_genesis
+            } else {
+                deposits_core::chain::conforming_chain_from_genesis
+            };
+            let filtered = chain_of(
                 &updates,
                 unbound,
                 operator_id,
@@ -1302,7 +1310,15 @@ impl Node {
                 genesis_block,
             );
             let block_height = self.wallet.get_block_height().unwrap_or(0);
-            let filtered = valid_chain_from_genesis(
+            // DEP-02 §Co-signing, An update that breaks a rule: the chain a replica holds steps
+            // around one. A ledger whose log, written before replicas refused such updates,
+            // already holds one keeps the old reading (its flag covers it).
+            let chain_of = if self.handler.flagged_non_conforming(ledger_id).is_some() {
+                valid_chain_from_genesis
+            } else {
+                deposits_core::chain::conforming_chain_from_genesis
+            };
+            let filtered = chain_of(
                 &updates,
                 unbound,
                 operator_id,
