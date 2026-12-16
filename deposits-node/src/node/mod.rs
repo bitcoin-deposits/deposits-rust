@@ -782,6 +782,8 @@ pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
 #[cfg(test)]
+mod ledger_bound_tests;
+#[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;
