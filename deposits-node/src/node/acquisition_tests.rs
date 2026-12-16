@@ -367,7 +367,11 @@ impl World {
 
     /// The acquirer's `QuorumBegin`, once recorded.
     fn recorded(&self) -> Option<LedgerOperation> {
-        ops(&self.w.ledger(&self.id).history[self.chain.updates.len()..])
+        // By sequence, and from the log: a node holds the newest updates only.
+        let held = self.w.ledger(&self.id).history;
+        let mut all = self.w.node.handler.complete_history(&self.id, held);
+        all.retain(|u| u.sequence_number >= self.chain.updates.len() as u64);
+        ops(&all)
             .into_iter()
             .find(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
     }
@@ -542,6 +546,21 @@ async fn the_planned_members_are_restored() {
         set(w.vault_of(&qb).3),
         set(seats.iter().map(|m| m.pubkey).collect())
     );
+}
+
+/// A former member that was not seated still holds the ledger and answers its cosign requests: its
+/// signature is valid and must not be collected, or the whole QuorumBegin is refused with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_outside_the_quorum_is_not_counted_among_its_cosigners() {
+    let mut w = World::new(4, 2_000_000_000, 49_000_000).await;
+    w.pass().await.unwrap();
+    w.mine(1);
+    in_step(&w).await;
+    let seats = w.w.ledger(&w.id).state.next_quorum_members;
+    w.ms.retain(|m| !seats.iter().any(|s| s.pubkey == m.pk()));
+    assert_eq!(w.ms.len(), 1);
+    assert!(w.pass().await.is_err());
+    assert_eq!(w.w.node.cosign_rounds.lock().unwrap().collected(), vec![0]);
 }
 
 /// DEP-20 §8: the depositors' dormancy terms go on.

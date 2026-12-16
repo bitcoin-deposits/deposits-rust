@@ -80,6 +80,12 @@ impl CosignRounds {
             .map(|r| r.collector.clone())
     }
 
+    /// How many signatures each round under way holds.
+    #[cfg(test)]
+    pub(super) fn collected(&self) -> Vec<usize> {
+        self.rounds.values().map(|r| r.collector.count()).collect()
+    }
+
     /// The round reached its threshold and the update is built: nothing more to keep.
     pub(super) fn finish(&mut self, cosign_data: &[u8]) {
         self.rounds.remove(&Self::key(cosign_data));

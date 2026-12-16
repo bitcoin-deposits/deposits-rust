@@ -531,7 +531,7 @@ impl Chain {
             message_type: op.message_type(),
             operator_id: by.public_key(),
             ledger_id: self.id,
-            sequence_number: self.updates.len() as u64,
+            sequence_number: self.updates.last().map_or(0, |u| u.sequence_number + 1),
             previous_hash: self.tip(),
             content_hash: [0; 32],
             block_height: height,
@@ -632,7 +632,7 @@ async fn only_the_operator_or_its_admin_drives_the_quorum() {
         );
     }
     assert_eq!(
-        op.ledger(&id).history.len(),
+        op.ledger(&id).next_sequence(),
         1,
         "nothing a stranger asked was recorded"
     );
@@ -645,7 +645,7 @@ async fn only_the_operator_or_its_admin_drives_the_quorum() {
         assert!(!e.contains("registered admin"), "{action}: {e}");
     }
     assert_eq!(
-        op.ledger(&id).history.len(),
+        op.ledger(&id).next_sequence(),
         2,
         "the operator's quorum_remove was"
     );
@@ -705,7 +705,7 @@ async fn a_wrapped_request_is_its_sealers() {
     let stranger = Keys::generate();
     let operator = Keys::new(Nsk::from_slice(&op.kp.secret_bytes()).unwrap());
     let params = serde_json::json!({"member_pubkey": op.pk().to_string()});
-    let recorded = |op: &TestNode| op.ledger(&id).history.len() - 1;
+    let recorded = |op: &TestNode| op.ledger(&id).next_sequence() - 1;
     for (sealer, expect) in [(&stranger, 0), (&operator, 1)] {
         send_wrapped(
             &net,
