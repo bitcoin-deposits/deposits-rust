@@ -172,7 +172,11 @@ impl LedgerView {
             Ok((updates, newest)) => {
                 let fresh = self.take(updates);
                 self.newest = self.newest.max(newest);
-                self.judge();
+                // Judged again only when there is something new to judge: a bridge asks every few
+                // seconds, and the whole chain is replayed each time.
+                if !fresh.is_empty() || self.ledger.is_err() {
+                    self.judge();
+                }
                 self.store(&fresh);
             }
             Err(e) => {

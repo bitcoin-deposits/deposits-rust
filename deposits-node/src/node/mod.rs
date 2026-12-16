@@ -878,6 +878,8 @@ mod promise_policy_tests;
 #[cfg(test)]
 mod ln_settle_tests;
 #[cfg(test)]
+mod bridge_tests;
+#[cfg(test)]
 mod rung_finality_tests;
 #[cfg(test)]
 mod ln_credit_tests;
