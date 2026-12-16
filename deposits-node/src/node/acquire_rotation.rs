@@ -116,6 +116,12 @@ pub(crate) fn leads_in_order(
     out
 }
 
+/// Whether a failed ask (`process_quorum_add_request`'s error) says nothing of the member's will:
+/// no answer came, or the member does not operate the ledger it was asked at.
+pub(crate) fn asked_the_wrong_ledger(err: &str) -> bool {
+    err.contains("Consent request timed out") || err.contains("do not operate")
+}
+
 /// Staged members whose consent cannot seat them: none recorded (a dispute fork's carried
 /// `QuorumAddMember` rows have no term), or one ending within `CONSENT_MARGIN` of `height`.
 pub(crate) fn without_consent(state: &LedgerState, height: u32) -> Vec<PublicKey> {
@@ -693,44 +699,151 @@ impl Node {
         Ok(state)
     }
 
-    /// Ask `who` into the next quorum, all at once: a member's silence costs its own wait only.
+    /// The ledgers to ask `pk` at, in order: `recorded` (the last quorum's, or a lead's), then
+    /// every other ledger we hold that `pk` operates. Never `asked_for`, the ledger it is asked
+    /// into.
+    pub(crate) fn member_ledgers(
+        &self,
+        pk: &PublicKey,
+        recorded: &str,
+        asked_for: &str,
+    ) -> Vec<String> {
+        let mut at = Vec::new();
+        if recorded.len() == 64 && recorded != asked_for {
+            at.push(recorded.to_string());
+        }
+        let mut held: Vec<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(id, _)| id.len() == 64 && id.as_str() != asked_for)
+                .filter(|(_, arc)| {
+                    let l = arc.read().unwrap();
+                    l.state.parent_pubkey == *pk && l.state.dispute_state == DisputeState::Normal
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        held.sort();
+        for id in held {
+            if !at.contains(&id) {
+                at.push(id);
+            }
+        }
+        // each is a wait of its own when the member's node is down
+        at.truncate(3);
+        if at.is_empty() {
+            // nothing better known: as recorded, and the member's node says what is wrong
+            at.push(recorded.to_string());
+        }
+        at
+    }
+
+    /// The consent round open on `ledger_id` (0: none). A consent is recorded under this lock and
+    /// only while its own round is the open one, so closing a round is exact: what was recorded
+    /// before is on the ledger when the caller reads the staged set, and nothing is after.
+    pub(crate) fn consent_round(&self, ledger_id: &str) -> Arc<tokio::sync::Mutex<u64>> {
+        type Rounds = std::sync::Mutex<
+            std::collections::HashMap<(std::path::PathBuf, String), Arc<tokio::sync::Mutex<u64>>>,
+        >;
+        static ROUNDS: std::sync::OnceLock<Rounds> = std::sync::OnceLock::new();
+        ROUNDS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .entry((self.data_dir.clone(), ledger_id.to_string()))
+            .or_default()
+            .clone()
+    }
+
+    /// Ask `who` into the next quorum, all at once, and wait for every answer.
     pub(crate) async fn ask_consents(
         self: &Arc<Self>,
         ledger_id: &str,
         who: &[(PublicKey, String)],
         height: u32,
     ) -> Result<(), Error> {
+        self.ask_consents_until(ledger_id, who, height, &|| false)
+            .await
+    }
+
+    /// Ask `who` into the next quorum, all at once: a member's silence costs its own wait only,
+    /// and nothing once `filled` says the seats are filled. We return then without the consents
+    /// still out (regtest 1216-smoke4: a cl winner's pass waited the whole timeout for the silent
+    /// with its seats filled, 29 of its 72 blocks; this round waited the same way). One that
+    /// arrives later is dropped whole by [`Self::consent_round`]; the member's own `QuorumJoin`
+    /// stands either way, as for any member we then do not seat.
+    pub(crate) async fn ask_consents_until(
+        self: &Arc<Self>,
+        ledger_id: &str,
+        who: &[(PublicKey, String)],
+        height: u32,
+        filled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), Error> {
+        static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let round = ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let gate = self.consent_round(ledger_id);
+        *gate.lock().await = round;
         use deposits_core::types::{DORMANCY_BLOCKS_DEFAULT, DORMANCY_NOTICE_BLOCKS_DEFAULT};
         let state = self.ledger_state(ledger_id)?;
         let mut asks = Vec::new();
         for (pk, lid) in who {
-            let mut params = serde_json::json!({
-                "member_pubkey": pk.to_string(),
-                "member_ledger_id": lid,
-                "membership_until": height.saturating_add(MEMBERSHIP_BLOCKS),
-            });
-            if state.dormancy_blocks != DORMANCY_BLOCKS_DEFAULT {
-                params["dormancy_blocks"] = state.dormancy_blocks.into();
+            // A member answers at a ledger it operates: the one recorded for it, and should that
+            // be closed or lost since, another of its ledgers we hold.
+            let at = self.member_ledgers(pk, lid, ledger_id);
+            let mut reqs = Vec::new();
+            for lid in at {
+                let mut params = serde_json::json!({
+                    "member_pubkey": pk.to_string(),
+                    "member_ledger_id": lid,
+                    "membership_until": height.saturating_add(MEMBERSHIP_BLOCKS),
+                    "consent_round": round,
+                });
+                if state.dormancy_blocks != DORMANCY_BLOCKS_DEFAULT {
+                    params["dormancy_blocks"] = state.dormancy_blocks.into();
+                }
+                if state.dormancy_notice_blocks != DORMANCY_NOTICE_BLOCKS_DEFAULT {
+                    params["dormancy_notice_blocks"] = state.dormancy_notice_blocks.into();
+                }
+                reqs.push(local_request("quorum_add", ledger_id, params));
             }
-            if state.dormancy_notice_blocks != DORMANCY_NOTICE_BLOCKS_DEFAULT {
-                params["dormancy_notice_blocks"] = state.dormancy_notice_blocks.into();
-            }
-            let req = local_request("quorum_add", ledger_id, params);
             let (node, pk) = (Arc::clone(self), *pk);
             asks.push(tokio::spawn(async move {
-                let (ok, _, err) = node.process_quorum_add_request(&req).await;
-                if !ok {
+                for req in reqs {
+                    let (ok, _, err) = node.process_quorum_add_request(&req).await;
+                    if ok {
+                        break;
+                    }
+                    let err = err.unwrap_or_default();
                     tracing::info!(
-                        "acquisition of {}...: no consent from {}: {}",
+                        "acquisition of {}...: no consent from {} at its ledger {:.16}: {}",
                         &req.ledger_id[..16],
                         &pk.to_string()[..16],
-                        err.unwrap_or_default()
+                        req.params["member_ledger_id"].as_str().unwrap_or_default(),
+                        err
                     );
+                    // Another of its ledgers only when this one got no answer, or the answer that
+                    // the member does not operate it. A refusal is the member's, whichever ledger.
+                    if !asked_the_wrong_ledger(&err) {
+                        break;
+                    }
                 }
             }));
         }
-        for a in asks {
-            let _ = a.await;
+        while asks.iter().any(|a| !a.is_finished()) && !filled() {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        // Closed under the lock a consent is recorded under. The asks still out are left to
+        // finish on their own (an abort could stop one between its commit and its return): they
+        // find the round closed and record nothing.
+        *gate.lock().await = 0;
+        let out = asks.iter().filter(|a| !a.is_finished()).count();
+        if out > 0 {
+            tracing::info!(
+                "acquisition of {}...: the seats are filled; not waiting for {} consent(s) still out",
+                &ledger_id[..16.min(ledger_id.len())],
+                out
+            );
         }
         Ok(())
     }
@@ -779,7 +892,19 @@ impl Node {
             .filter(|(p, _)| !have.contains(p) && (have.len() < 3 || !was_asked(p)))
             .cloned()
             .collect();
-        self.ask_consents(ledger_id, &missing, height).await?;
+        // The former members first, and alone: no stranger is asked while one of them is still
+        // out, so a quick stranger never takes a seat a former member would have had. We stop
+        // waiting for them only when those that consented fill the largest quorum the former
+        // members can seat, where one more consent would change nothing.
+        let most = deposits_core::VALID_QUORUM_SIZES
+            .iter()
+            .copied()
+            .filter(|q| *q as usize <= former.len())
+            .max();
+        self.ask_consents_until(ledger_id, &missing, height, &|| {
+            most.is_some_and(|q| live_former().is_ok_and(|l| l.len() >= q as usize))
+        })
+        .await?;
         asked(&missing);
 
         // Strangers, for what is short of three. Their collateral is read again each pass.
@@ -816,7 +941,17 @@ impl Node {
                     batch.push((pk, lid));
                 }
             }
-            self.ask_consents(ledger_id, &batch, height).await?;
+            // strangers fill only what the former members left short: enough of them is enough
+            self.ask_consents_until(ledger_id, &batch, height, &|| {
+                let (Ok(have), Ok(live)) = (live_former(), self.live_consents(ledger_id, height))
+                else {
+                    return false;
+                };
+                let mut worthy = worthy.clone();
+                worthy.extend(batch.iter().map(|(p, _)| *p).filter(|p| live.contains(p)));
+                seat_acquisition(&have, &worthy).0.is_some()
+            })
+            .await?;
             let live = self.live_consents(ledger_id, height)?;
             worthy.extend(batch.iter().map(|(p, _)| *p).filter(|p| live.contains(p)));
         }
@@ -1589,6 +1724,11 @@ mod tests {
                 set(&names(&c["disputing"])),
                 "{name}"
             );
+            assert_eq!(
+                !s.awaits_custodian_begin(),
+                c["expiry_ground"].as_bool().unwrap(),
+                "{name}"
+            );
             let signers = names(&c["begin"]["signers"]);
             assert!(s.quorum_members.is_empty(), "{name}");
             assert_eq!(keys(&s.next_quorum_members), set(&signers), "{name}");
@@ -1615,6 +1755,11 @@ mod tests {
             assert_eq!(
                 keys(s.disputing_quorum()),
                 set(&names(&c["after"]["disputing"])),
+                "{name}"
+            );
+            assert_eq!(
+                !s.awaits_custodian_begin(),
+                c["after"]["expiry_ground"].as_bool().unwrap(),
                 "{name}"
             );
         }

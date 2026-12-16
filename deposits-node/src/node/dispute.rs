@@ -424,6 +424,46 @@ impl Node {
     }
 }
 
+/// Whether the fork `history` (forked after `lvs`) is a `quorum_expired` dispute, citing no
+/// proof, of a chain that at `lvs` had been acquired and whose custodian had begun no quorum.
+pub(crate) fn expiry_enter_of_unseated_custodian(
+    history: &[deposits_core::SignedLedgerUpdate],
+    lvs: u64,
+) -> bool {
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE, DISPUTE_ENTER, QUORUM_BEGIN};
+    use deposits_core::TlvDecode;
+    let enter = history
+        .iter()
+        .rev()
+        .filter(|u| u.sequence_number > lvs && op_is(&u.message, DISPUTE_ENTER))
+        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::DisputeEnter {
+                reason,
+                fraud_proof_hash,
+                fraud_proof,
+                ..
+            }) => Some((reason, fraud_proof_hash.is_some() || fraud_proof.is_some())),
+            _ => None,
+        });
+    let Some((reason, cites_proof)) = enter else {
+        return false;
+    };
+    if cites_proof || !super::expiry_watch::is_expiry_reason(&reason) {
+        return false;
+    }
+    // the latest acquire at or below the fork point, and no QuorumBegin between it and there
+    let chain = || history.iter().filter(|u| u.sequence_number <= lvs);
+    let Some(acquired) = chain()
+        .filter(|u| op_is(&u.message, DISPUTE_ACQUIRE))
+        .map(|u| u.sequence_number)
+        .max()
+    else {
+        return false;
+    };
+    !chain().any(|u| u.sequence_number > acquired && op_is(&u.message, QUORUM_BEGIN))
+}
+
 /// How long the re-arm pass waits on a ledger after `failures + 1` failed
 /// arms in a row: one minute, doubling, at most 30 minutes.
 pub(crate) fn rearm_backoff(failures: u32) -> std::time::Duration {
@@ -980,6 +1020,12 @@ impl Node {
                 if l.protocol.under_cosigned.is_some() {
                     continue;
                 }
+                // The quorum that lapsed is the one a dispute already ended: its expiry is no
+                // ground against the custodian that has not begun its own yet (DEP-06 §Phase 4).
+                // Proven misconduct of that custodian is disputed on its proof, elsewhere.
+                if l.state.awaits_custodian_begin() {
+                    continue;
+                }
                 let expiry = match l.state.quorum_expiry {
                     Some(e) => e,
                     None => continue,
@@ -1083,6 +1129,51 @@ impl Node {
                 Ok(()) => tracing::info!("Auto-dispute fired for expired ledger {}", ledger_prefix),
                 Err(e) => tracing::warn!("Auto-dispute for {} failed: {}", ledger_prefix, e),
             }
+        }
+    }
+
+    /// Whether our copy of `ledger_id` has a custodian that has begun no quorum yet.
+    pub(crate) fn awaits_custodian_begin(&self, ledger_id: &str) -> bool {
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        ledgers
+            .get(ledger_id)
+            .is_some_and(|l| l.read().unwrap().state.awaits_custodian_begin())
+    }
+
+    /// Our un-armed `quorum_expired` forks of a custodian's chain entered before that custodian
+    /// began a quorum: no `quorum_expiry` was in force at their fork point (DEP-06 §Phase 4), so
+    /// they are ungrounded and can never arm. An earlier build entered them on the expiry the
+    /// ledger inherited from the quorum its dispute ended. Dropped as a void fork is: nothing
+    /// signed, nothing published.
+    /// Done at the start, before anyone is answered and before live forks are queued, so it stands
+    /// in the way of no cosignature; and before a dispute of `ledger_id` is entered: our mistaken
+    /// fork at the same base would have refused one on a proof of that custodian's misconduct
+    /// (`fork_for_dispute`).
+    pub(crate) fn drop_expiry_disputes_of_unseated_custodians(&self, ledger_id: &str) {
+        use deposits_core::types::DisputeState;
+        let our_pk16 = hex::encode(self.node_id.serialize())[..16].to_string();
+        let mistaken: Vec<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(k, _)| k.len() > 64 && k.starts_with(ledger_id) && k.ends_with(&our_pk16))
+                .filter(|(k, arc)| {
+                    let Some(lvs) = super::fork_publish::fork_key_last_valid_seq(k) else {
+                        return false;
+                    };
+                    let fork = arc.read().unwrap();
+                    fork.state.dispute_state == DisputeState::Disputed
+                        && fork.state.parent_pubkey == self.node_id
+                        && expiry_enter_of_unseated_custodian(&fork.history, lvs)
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for key in mistaken {
+            self.void_fork(
+                &key,
+                "a quorum_expired dispute of a custodian that had not begun a quorum",
+            );
         }
     }
 
@@ -1250,6 +1341,15 @@ impl Node {
             )));
         }
 
+        // Whoever asks (our sweep, a peer's entry, a QuorumExpired proof anyone can broadcast): an
+        // expiry dispute needs a quorum of the operator's own that lapsed (DEP-06 §Phase 4).
+        if anchor.is_some() && self.awaits_custodian_begin(ledger_id) {
+            return Err(Error::Protocol(format!(
+                "not disputing {}: its custodian has begun no quorum to lapse",
+                &ledger_id[..16.min(ledger_id.len())]
+            )));
+        }
+
         // Never fork past a known fault. The replica applies updates it
         // flags as non-conforming and follows the chain past them, so a
         // caller that took its base from the replica's tip (ref3 disputed
@@ -1286,6 +1386,8 @@ impl Node {
             }
             return Ok(());
         }
+
+        self.drop_expiry_disputes_of_unseated_custodians(ledger_id);
 
         // DEP-05 §"After a late rotation": no entry and no arm on the expiry ground while the
         // operator may still follow a late rotation up. Arming a fork of ours that entered on it
@@ -1486,7 +1588,11 @@ impl Node {
                 }
             }
 
-            if !quorum_members_to_add.is_empty() {
+            // Only a fork that can arm takes them (`DisputeArmed` needs an active quorum at the
+            // fork point): on a ledger that never began one they were signatures for nothing.
+            let can_arm = fork_arc.read().unwrap().state.quorum_state
+                == deposits_core::types::QuorumState::Active;
+            if can_arm && !quorum_members_to_add.is_empty() {
                 // Add quorum members to the fork
                 for (member, member_ledger_id) in &quorum_members_to_add {
                     // Append + operator-sign + finalize EACH member in its own
@@ -1578,6 +1684,14 @@ impl Node {
                     };
                 }
             }
+        }
+
+        // Members signed above are durable NOW (write-ahead), as the DisputeEnter is: the steps
+        // below have early exits, the publication retry sends whatever the fork holds in
+        // memory, and a restart that found them missing on disk signed them again under a later
+        // header (signet rehearsal 2026-12-16: ref6, 53ab052b seq 7-11 and 9dd28e1e seq 9-12).
+        if added_new_operations {
+            self.write_ahead_fork(&fork_key)?;
         }
 
         // 2b. DEP-06 §Confiscation obligations: record a dangling migration before arming.
