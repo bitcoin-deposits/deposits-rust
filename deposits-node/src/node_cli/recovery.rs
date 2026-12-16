@@ -2965,9 +2965,11 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
             if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
-                    if let LedgerOperation::DepositOpen { deposit_id, .. } = op {
-                        if !original_deposit_ids.contains(&deposit_id) {
-                            original_deposit_ids.push(deposit_id);
+                    for leaf in op.leaves() {
+                        if let LedgerOperation::DepositOpen { deposit_id, .. } = leaf {
+                            if !original_deposit_ids.contains(deposit_id) {
+                                original_deposit_ids.push(*deposit_id);
+                            }
                         }
                     }
                 }

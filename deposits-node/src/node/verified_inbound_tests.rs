@@ -13,14 +13,14 @@ use deposits_core::types::LedgerState;
 use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
 use std::time::{Duration, Instant};
 
-fn kp(seed: u8) -> Keypair {
+pub(super) fn kp(seed: u8) -> Keypair {
     Keypair::from_secret_key(
         &Secp256k1::new(),
         &SecretKey::from_slice(&[seed; 32]).unwrap(),
     )
 }
 
-const OP: u8 = 1;
+pub(super) const OP: u8 = 1;
 
 fn sign(u: &mut SignedLedgerUpdate, by: &Keypair) {
     u.operator_id = by.public_key();
@@ -48,7 +48,7 @@ fn impostors(u: &SignedLedgerUpdate) -> [SignedLedgerUpdate; 3] {
 
 /// `m` is a member of the quorum of the returned ledger, which has `n` updates after its
 /// `QuorumBegin`, and holds all but the last `lacks`.
-async fn member(net: &TestNet, n: usize, lacks: usize) -> (TestNode, Chain) {
+pub(super) async fn member(net: &TestNet, n: usize, lacks: usize) -> (TestNode, Chain) {
     let m = net.node(10).await;
     let c = ledger(net, &[m.kp, kp(11), kp(12)], n);
     let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
@@ -67,7 +67,7 @@ async fn member(net: &TestNet, n: usize, lacks: usize) -> (TestNode, Chain) {
     (m, c)
 }
 
-fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
+pub(super) fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
     // in the order the wire keeps cosigners, so that what comes back off it compares equal
     let mut members = members.to_vec();
     members.sort_by_key(|k| k.public_key().serialize());
@@ -92,15 +92,15 @@ fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
     c
 }
 
-fn id(c: &Chain) -> String {
+pub(super) fn id(c: &Chain) -> String {
     hex::encode(c.id)
 }
 
-fn last(c: &Chain) -> SignedLedgerUpdate {
+pub(super) fn last(c: &Chain) -> SignedLedgerUpdate {
     c.updates.last().unwrap().clone()
 }
 
-async fn until(secs: u64, f: impl Fn() -> bool) -> bool {
+pub(super) async fn until(secs: u64, f: impl Fn() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
         if f() {
@@ -134,7 +134,7 @@ fn assert_undisputed(m: &TestNode, c: &Chain) {
         .any(|k| k.starts_with(&format!("{}_", id(c)))));
 }
 
-fn arrived(u: &SignedLedgerUpdate) -> crate::nostr::InboundLedgerUpdate {
+pub(super) fn arrived(u: &SignedLedgerUpdate) -> crate::nostr::InboundLedgerUpdate {
     crate::nostr::InboundLedgerUpdate {
         ledger_id: u.ledger_id_hex(),
         update: u.clone(),
@@ -143,7 +143,11 @@ fn arrived(u: &SignedLedgerUpdate) -> crate::nostr::InboundLedgerUpdate {
     }
 }
 
-fn request(action: &str, c: &Chain, params: serde_json::Value) -> crate::nostr::LedgerRequest {
+pub(super) fn request(
+    action: &str,
+    c: &Chain,
+    params: serde_json::Value,
+) -> crate::nostr::LedgerRequest {
     crate::nostr::LedgerRequest {
         action: action.into(),
         ledger_id: id(c),
@@ -610,7 +614,7 @@ async fn back_to_back(m: &TestNode, c: &Chain, pair: &[SignedLedgerUpdate]) {
     }
 }
 
-fn disputed(m: &TestNode, c: &Chain) -> bool {
+pub(super) fn disputed(m: &TestNode, c: &Chain) -> bool {
     let ledgers = m.node.handler.ledgers.lock().unwrap();
     let fork = format!("{}_", id(c));
     ledgers.keys().any(|k| k.starts_with(&fork))
@@ -773,7 +777,7 @@ async fn a_resync_is_due_whenever_the_relay_was_last_read() {
     assert!(m.node.resync_due(&id(&c)));
 }
 
-fn state_of(us: &[SignedLedgerUpdate]) -> LedgerState {
+pub(super) fn state_of(us: &[SignedLedgerUpdate]) -> LedgerState {
     let Ok(LedgerOperation::LedgerOpen {
         operator_id,
         reserves_id,

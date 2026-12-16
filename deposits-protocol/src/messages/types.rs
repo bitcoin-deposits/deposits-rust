@@ -969,6 +969,9 @@ pub enum LedgerOperation {
     /// - Flat: nested `Batch` inside `Batch` is rejected (prevents
     ///   recursion and bounds total complexity).
     ///
+    /// Every inner operation is judged exactly as if it stood alone, in order, against
+    /// the state the ones before it left (`LedgerState::check_conformance`).
+    ///
     /// See DEP-02 §"Batch" for the full rules and fraud-proof semantics
     /// (fraud scanners recurse into Batch contents).
     Batch(Vec<LedgerOperation>),
@@ -980,6 +983,27 @@ pub enum LedgerOperation {
 /// forbidden, a single deep batch could still pathologically inflate
 /// scan time.
 pub const MAX_BATCH_OPS: usize = 64;
+
+/// Why `ops` may not be the contents of a [`LedgerOperation::Batch`] (DEP-02 §Batch), or
+/// `None`: non-empty, at most [`MAX_BATCH_OPS`], and every one an operation a batch may carry.
+pub fn batch_refusal(ops: &[LedgerOperation]) -> Option<String> {
+    if ops.is_empty() {
+        return Some("Batch MUST contain at least one inner operation".to_string());
+    }
+    if ops.len() > MAX_BATCH_OPS {
+        return Some(format!(
+            "Batch contains {} inner operations; MAX_BATCH_OPS = {}",
+            ops.len(),
+            MAX_BATCH_OPS
+        ));
+    }
+    ops.iter().find(|o| !o.batchable()).map(|o| {
+        format!(
+            "operation {} may not be carried in a Batch",
+            o.discriminant()
+        )
+    })
+}
 
 impl LedgerOperation {
     /// A `DisputeYield` carrying no reason (valid only under a ruleset before
@@ -1031,6 +1055,20 @@ impl LedgerOperation {
             Self::TransferLock { transfer_nonce, .. } => Some(transfer_nonce),
             Self::DeliveryEmbed { request_hash, .. } => Some(request_hash),
             _ => None,
+        }
+    }
+
+    /// Whether a `Batch` may carry this operation (DEP-02 §Batch): anything but a `Batch`.
+    pub fn batchable(&self) -> bool {
+        !matches!(self, Self::Batch(_))
+    }
+
+    /// The operations this one stands for: a `Batch`'s inner operations, else itself. What a
+    /// check keyed on an operation's type iterates, so that a batch hides nothing from it.
+    pub fn leaves(&self) -> &[LedgerOperation] {
+        match self {
+            Self::Batch(ops) => ops,
+            other => std::slice::from_ref(other),
         }
     }
 
@@ -1190,6 +1228,8 @@ impl LedgerOperation {
             } => {
                 vec![source_deposit_id, destination_deposit_id]
             }
+
+            Self::Batch(ops) => ops.iter().flat_map(|o| o.affected_deposit_ids()).collect(),
 
             // These don't reference deposits
             _ => vec![],

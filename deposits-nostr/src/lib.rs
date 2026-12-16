@@ -2102,11 +2102,15 @@ impl NostrTransport {
             // LNURL gateway publishing NIP-57 zap receipts, third-party
             // monitoring) match a credit back to the originating BOLT11
             // without TLV-decoding the body.
-            if let deposits_protocol::messages::LedgerOperation::InvoiceCredit {
-                payment_hash,
-                ..
-            } = &op
-            {
+            // (A Batch: one tag per credit it carries.)
+            for leaf in op.leaves() {
+                let deposits_protocol::messages::LedgerOperation::InvoiceCredit {
+                    payment_hash,
+                    ..
+                } = leaf
+                else {
+                    continue;
+                };
                 builder = builder.tag(Tag::custom(
                     TagKind::custom("payment_hash"),
                     [hex::encode(payment_hash)],
