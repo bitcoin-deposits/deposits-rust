@@ -1,10 +1,11 @@
 //! A replica and an update that its operator signed, its quorum cosigned, and that breaks a rule.
 
 use super::ledger_actor::LedgerEvent;
-use super::test_net::TestNet;
+use super::test_net::{Chain, TestNet, TestNode};
 use super::verified_inbound_tests::{disputed, id, kp, member, request, until, OP};
 use deposits_core::messages::LedgerOperation;
 use deposits_core::types::{compute_deposit_id, FeeStructure, TransferFeeSchedule};
+use deposits_core::SignedLedgerUpdate;
 
 /// A DepositOpen that states no balance after it (`MissingBalanceCommitment`, balance-commit-v4).
 fn bare_open(descriptor: &str) -> LedgerOperation {
@@ -27,174 +28,50 @@ fn bare_open(descriptor: &str) -> LedgerOperation {
     }
 }
 
-/// What this replica does today, pinned so that a change is a decision: it APPLIES the update
-/// (its state then holds a deposit no rule-abiding chain has), notes where the chain went wrong
-/// (a dispute forks before it), and goes on applying what the operator builds on it.
-/// cl-deposits refuses the same update and stops there (inspect/node-test.lisp, "a cosigned update
-/// that breaks a rule"), so the two hold different states for one ledger. DEP-05 §Co-signing
-/// ("a non-conforming update that the member rejected ... the member will refuse") and DEP-06
-/// §Verify before publishing ("the replica state that refused the update") read as cl does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replica_applies_a_cosigned_update_that_breaks_a_rule() {
-    let net = TestNet::new(100).await;
-    let (m, mut c) = member(&net, 3, 0).await;
-    let lid = id(&c);
-    let before = m.ledger(&lid).state.sequence;
-    let descriptor = |seed: u8| format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
-    let deliver = |u: &deposits_core::SignedLedgerUpdate| {
-        let actors = m.node.ledger_actors.lock().unwrap();
-        assert!(actors[&lid].try_send(LedgerEvent::Inbound(Box::new(u.clone()))));
-    };
+fn descriptor(seed: u8) -> String {
+    format!("pk({})", hex::encode(kp(seed).public_key().serialize()))
+}
 
-    c.push(&kp(OP), bare_open(&descriptor(40)), 31, &[&kp(11), &kp(12)]);
-    deliver(c.updates.last().unwrap());
-    assert!(until(10, || m.ledger(&lid).state.sequence == before + 1).await);
-    let l = m.ledger(&lid);
-    assert!(l
-        .state
-        .deposits
-        .contains_key(&compute_deposit_id(&descriptor(40))));
-    assert_eq!(m.node.handler.first_non_conforming(&lid), Some(before + 1));
-    assert_eq!(
-        deposits_core::chain::first_rule_break(&l.history)
-            .unwrap()
-            .map(|b| b.0),
-        Some(before + 1)
-    );
-    assert!(!disputed(&m, &c));
-
-    // What is built on it is applied too.
-    let mut good = bare_open(&descriptor(41));
-    if let LedgerOperation::DepositOpen { commitment, .. } = &mut good {
+/// A DepositOpen that breaks no rule.
+fn good_open(seed: u8) -> LedgerOperation {
+    let mut op = bare_open(&descriptor(seed));
+    if let LedgerOperation::DepositOpen { commitment, .. } = &mut op {
         *commitment = Some(deposits_core::messages::BalanceCommitment {
             balance_after: 0,
             locked_after: 0,
         });
     }
-    c.push(&kp(OP), good, 31, &[&kp(11), &kp(12)]);
-    deliver(c.updates.last().unwrap());
-    assert!(until(10, || m.ledger(&lid).state.sequence == before + 2).await);
+    op
 }
 
-/// DEP-05 §Co-signing: "if the operator has published a non-conforming update that the member
-/// rejected, subsequent updates ... the member will refuse". This replica applied it, so its tip
-/// is the bad update and continuity alone would let the next one through: it refuses on the
-/// flag. (Before: `ok=true`, a member's signature on a chain built on a rule break.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_cosigns_nothing_built_on_a_rule_break() {
-    let net = TestNet::new(100).await;
-    let (m, mut c) = member(&net, 3, 0).await;
-    let lid = id(&c);
-    m.node.start().await.unwrap();
-    let before = m.ledger(&lid).state.sequence;
-    let descriptor = |seed: u8| format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
-    let committed = |seed: u8| {
-        let mut op = bare_open(&descriptor(seed));
-        if let LedgerOperation::DepositOpen { commitment, .. } = &mut op {
-            *commitment = Some(deposits_core::messages::BalanceCommitment {
-                balance_after: 0,
-                locked_after: 0,
-            });
+/// The whole state, in an order of its own (some of its lists are sets).
+fn state_of(m: &TestNode, lid: &str) -> serde_json::Value {
+    fn in_order(v: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match v {
+            Value::Array(a) => {
+                let mut a: Vec<Value> = a.into_iter().map(in_order).collect();
+                a.sort_by_cached_key(|v| v.to_string());
+                Value::Array(a)
+            }
+            Value::Object(o) => o.into_iter().map(|(k, v)| (k, in_order(v))).collect(),
+            v => v,
         }
-        op
-    };
-    let ask = |c: &super::test_net::Chain| {
-        let u = c.updates.last().unwrap();
-        let mut req = request(
-            "cosign_update",
-            c,
-            serde_json::json!({
-                "sequence_number": u.sequence_number,
-                "cosign_data_hex": hex::encode(u.cosign_data()),
-                "content_hash_hex": hex::encode(u.content_hash),
-                "message_type": u.message_type,
-            }),
-        );
-        req.sender = kp(OP).x_only_public_key().0.to_string();
-        req
-    };
-
-    // On a chain that breaks no rule it signs.
-    let mut clean = c.clone();
-    clean.push(&kp(OP), committed(42), 100, &[]);
-    let (ok, _, why) = m.node.process_cosign_request(&ask(&clean)).await;
-    assert!(ok, "{why:?}");
-
-    c.push(
-        &kp(OP),
-        bare_open(&descriptor(40)),
-        100,
-        &[&kp(11), &kp(12)],
-    );
-    {
-        let actors = m.node.ledger_actors.lock().unwrap();
-        let bad = c.updates.last().unwrap().clone();
-        assert!(actors[&lid].try_send(LedgerEvent::Inbound(Box::new(bad))));
     }
-    assert!(until(10, || m.ledger(&lid).state.sequence == before + 1).await);
-    c.push(&kp(OP), committed(41), 100, &[]);
-    let (ok, _, why) = m.node.process_cosign_request(&ask(&c)).await;
-    assert!(
-        !ok && why.as_deref().is_some_and(|w| w.contains("breaks a rule")),
-        "{why:?}"
-    );
+    in_order(serde_json::to_value(&m.ledger(lid).state).unwrap())
 }
 
-/// The whole node, restarted: its log holds the rule break and what its tip says is "the next
-/// update chains". The flag is read back from disk (`ledgers/<id>.rulebreak`) and the member
-/// still refuses to cosign on that chain.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_member_still_cosigns_nothing_built_on_a_rule_break() {
-    let net = TestNet::new(100).await;
-    let (m, mut c) = member(&net, 3, 0).await;
-    let lid = id(&c);
-    m.node.start().await.unwrap();
-    let before = m.ledger(&lid).state.sequence;
-    let descriptor = |seed: u8| format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
-    c.push(
-        &kp(OP),
-        bare_open(&descriptor(40)),
-        100,
-        &[&kp(11), &kp(12)],
-    );
-    {
-        let actors = m.node.ledger_actors.lock().unwrap();
-        let bad = c.updates.last().unwrap().clone();
-        assert!(actors[&lid].try_send(LedgerEvent::Inbound(Box::new(bad))));
-    }
-    assert!(until(10, || m.ledger(&lid).state.sequence == before + 1).await);
-    // on disk before the node goes away
-    assert!(
-        until(10, || m
-            .node
-            .handler
-            .read_persisted_history_prefix(&lid, 100)
-            .is_some_and(|h| h.len() == c.updates.len()))
-        .await
-    );
-    drop(m);
+fn hand(m: &TestNode, lid: &str, u: &SignedLedgerUpdate) {
+    let actors = m.node.ledger_actors.lock().unwrap();
+    assert!(actors[lid].try_send(LedgerEvent::Inbound(Box::new(u.clone()))));
+}
 
-    let m = net.node(10).await;
-    m.node.start().await.unwrap();
-    // it came back holding the rule break, with nothing in memory but what it read
-    assert_eq!(m.ledger(&lid).state.sequence, before + 1);
-    assert_eq!(
-        m.node.handler.flagged_non_conforming(&lid),
-        Some(before + 1)
-    );
-
-    let mut next = bare_open(&descriptor(41));
-    if let LedgerOperation::DepositOpen { commitment, .. } = &mut next {
-        *commitment = Some(deposits_core::messages::BalanceCommitment {
-            balance_after: 0,
-            locked_after: 0,
-        });
-    }
-    c.push(&kp(OP), next, 100, &[]);
+/// The operator asks `m` to cosign the last update of `c`.
+async fn asked_to_cosign(m: &TestNode, c: &Chain) -> (bool, Option<String>) {
     let u = c.updates.last().unwrap();
     let mut req = request(
         "cosign_update",
-        &c,
+        c,
         serde_json::json!({
             "sequence_number": u.sequence_number,
             "cosign_data_hex": hex::encode(u.cosign_data()),
@@ -204,9 +81,118 @@ async fn a_restarted_member_still_cosigns_nothing_built_on_a_rule_break() {
     );
     req.sender = kp(OP).x_only_public_key().0.to_string();
     let (ok, _, why) = m.node.process_cosign_request(&req).await;
+    (ok, why)
+}
+
+/// DEP-02 §Co-signing, An update that breaks a rule. The replica does NOT apply it: its
+/// sequence, tip, history and whole state are as they were, the update is kept as evidence, and
+/// what the operator builds on it is not applied either. cl-deposits does the same
+/// (inspect/node-test.lisp, "a cosigned update that breaks a rule"). Until 2026-12 this replica
+/// applied the update and followed the chain past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_refuses_a_cosigned_update_that_breaks_a_rule() {
+    let net = TestNet::new(100).await;
+    let (m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    let before = m.ledger(&lid);
+    let state = state_of(&m, &lid);
+
+    c.push(&kp(OP), bare_open(&descriptor(40)), 31, &[&kp(11), &kp(12)]);
+    let fault = c.updates.last().unwrap().clone();
+    hand(&m, &lid, &fault);
+    assert!(
+        until(10, || !m
+            .node
+            .handler
+            .refused_at(&lid, fault.sequence_number)
+            .is_empty())
+        .await
+    );
+    // and what is built on it
+    c.push(&kp(OP), good_open(41), 31, &[&kp(11), &kp(12)]);
+    hand(&m, &lid, c.updates.last().unwrap());
+    hand(&m, &lid, &fault);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let l = m.ledger(&lid);
+    assert_eq!(l.state.sequence, before.state.sequence);
+    assert_eq!(l.state.chain_tip_hash, before.state.chain_tip_hash);
+    assert_eq!(l.history.len(), before.history.len());
+    assert!(!l
+        .state
+        .deposits
+        .contains_key(&compute_deposit_id(&descriptor(40))));
+    assert_eq!(state_of(&m, &lid), state, "a refusal leaves no trace");
+    assert_eq!(
+        m.node.handler.refused_at(&lid, fault.sequence_number),
+        vec![fault.clone()]
+    );
+    assert_eq!(
+        m.node.handler.stopped_before(&lid),
+        Some(fault.sequence_number)
+    );
+    // nothing says the log holds a fault: it does not
+    assert_eq!(m.node.handler.flagged_non_conforming(&lid), None);
+    assert_eq!(
+        deposits_core::chain::first_rule_break(&l.history).unwrap(),
+        None
+    );
+    assert!(!disputed(&m, &c));
+}
+
+/// DEP-05 §Co-signing: "if the operator has published a non-conforming update that the member
+/// rejected, subsequent updates ... the member will refuse". It says why, at once, with no
+/// catch-up from the relay; and a restart changes nothing (the evidence is on disk).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_cosigns_nothing_built_on_a_rule_break() {
+    let net = TestNet::new(100).await;
+    let (m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    m.node.start().await.unwrap();
+    let before = m.ledger(&lid).state.sequence;
+
+    // On a chain that breaks no rule it signs.
+    let mut clean = c.clone();
+    clean.push(&kp(OP), good_open(42), 100, &[]);
+    let (ok, why) = asked_to_cosign(&m, &clean).await;
+    assert!(ok, "{why:?}");
+
+    c.push(
+        &kp(OP),
+        bare_open(&descriptor(40)),
+        100,
+        &[&kp(11), &kp(12)],
+    );
+    let fault = c.updates.last().unwrap().clone();
+    hand(&m, &lid, &fault);
+    assert!(
+        until(10, || m.node.handler.stopped_before(&lid)
+            == Some(before + 1))
+        .await
+    );
+    c.push(&kp(OP), good_open(41), 100, &[]);
+    let (ok, why) = asked_to_cosign(&m, &c).await;
     assert!(
         !ok && why.as_deref().is_some_and(|w| w.contains("breaks a rule")),
         "{why:?}"
+    );
+    drop(m);
+
+    // The whole node, started again from its data directory.
+    let m = net.node(10).await;
+    m.node.start().await.unwrap();
+    assert_eq!(m.ledger(&lid).state.sequence, before);
+    assert_eq!(m.node.handler.refused_at(&lid, before + 1), vec![fault]);
+    let (ok, why) = asked_to_cosign(&m, &c).await;
+    assert!(
+        !ok && why.as_deref().is_some_and(|w| w.contains("breaks a rule")),
+        "{why:?}"
+    );
+    assert_eq!(
+        m.node
+            .stopped_rechecks
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
     );
 }
 
@@ -224,7 +210,6 @@ async fn a_member_disputes_arms_and_proves_a_rule_break_off_the_relay() {
     net.chain.fund(m.script(), 1_000_000_000);
     m.start().await;
     let before = m.ledger(&lid).state.sequence;
-    let descriptor = |seed: u8| format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
     c.push(
         &kp(OP),
         bare_open(&descriptor(40)),
@@ -301,4 +286,143 @@ async fn a_member_disputes_arms_and_proves_a_rule_break_off_the_relay() {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     assert!(proved, "no NonConformingUpdate proof on the relay");
+}
+
+/// Whether this process has built the equivocation proof of `a` against `b` (either order):
+/// it goes out as the grounds of a DisputeEnter, never as an event of its own.
+async fn equivocation_proved(a: &SignedLedgerUpdate, b: &SignedLedgerUpdate) -> bool {
+    use deposits_core::TlvEncode;
+    let hash = |x: &SignedLedgerUpdate, y: &SignedLedgerUpdate| {
+        deposits_core::fraud::FraudProof {
+            proof_type: deposits_core::fraud::FraudProofType::Equivocation,
+            accused: hex::encode(x.operator_id.serialize()),
+            ledger_id: x.ledger_id_hex(),
+            evidence: deposits_core::fraud::FraudEvidence::Equivocation {
+                sequence: x.sequence_number,
+                update_a_hex: hex::encode(x.tlv_encode()),
+                update_b_hex: hex::encode(y.tlv_encode()),
+            },
+        }
+        .proof_hash()
+    };
+    until(20, || {
+        [hash(a, b), hash(b, a)]
+            .iter()
+            .any(|h| super::inbound::known_broadcast_json(h).is_some())
+    })
+    .await
+}
+
+/// The update a replica refused is still its operator's word at that sequence: another update
+/// the operator signed there is an equivocation against it, and is proved, though the refused
+/// one is in no history. Also after a restart, when only the evidence on disk remembers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_update_at_a_refused_sequence_is_an_equivocation() {
+    use super::verified_inbound_tests::arrived;
+    for restarted in [false, true] {
+        let net = TestNet::new(100).await;
+        let (mut m, c) = member(&net, 3, 0).await;
+        let lid = id(&c);
+        let before = m.ledger(&lid).state.sequence;
+        let mut bad = c.clone();
+        bad.push(
+            &kp(OP),
+            bare_open(&descriptor(40)),
+            100,
+            &[&kp(11), &kp(12)],
+        );
+        let fault = bad.updates.last().unwrap().clone();
+        let mut other = c.clone();
+        // (a proof is remembered process-wide: each case gets updates of its own)
+        other.push(
+            &kp(OP),
+            good_open(if restarted { 43 } else { 41 }),
+            100,
+            &[&kp(11), &kp(12)],
+        );
+        let second = other.updates.last().unwrap().clone();
+
+        if restarted {
+            hand(&m, &lid, &fault);
+            assert!(
+                until(10, || m.node.handler.stopped_before(&lid)
+                    == Some(before + 1))
+                .await
+            );
+            drop(m);
+            m = net.node(10).await;
+            m.start().await;
+        } else {
+            m.start().await;
+            m.node.handle_ledger_update(arrived(&fault)).await;
+            assert!(
+                until(10, || m.node.handler.stopped_before(&lid)
+                    == Some(before + 1))
+                .await
+            );
+        }
+        assert_eq!(m.ledger(&lid).state.sequence, before);
+        m.node.handle_ledger_update(arrived(&second)).await;
+        assert!(
+            equivocation_proved(&fault, &second).await,
+            "no equivocation proof (restarted: {restarted})"
+        );
+    }
+}
+
+/// "The relay is ahead of us" is not "we are behind": a replica stopped before an update it
+/// refused does not walk the chain the operator went on building, however long it grows and
+/// however often it is asked to. One query for the one sequence, then nothing for
+/// `STOPPED_RECHECK_SECS`. A replica that is merely behind still catches up
+/// (`verified_inbound_tests::fetched_to_answer_a_cosign`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_replica_does_not_chase_the_chain_built_on_a_rule_break() {
+    use super::verified_inbound_tests::publish_old;
+    let net = TestNet::new(100).await;
+    let (mut m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    let before = m.ledger(&lid).state.sequence;
+    let held = c.updates.len();
+    c.push(
+        &kp(OP),
+        bare_open(&descriptor(40)),
+        100,
+        &[&kp(11), &kp(12)],
+    );
+    for seed in 0..60u8 {
+        c.push(&kp(OP), good_open(100 + seed), 100, &[&kp(11), &kp(12)]);
+    }
+    publish_old(&net, &c.updates[held..]).await;
+    m.start().await;
+
+    // The first import walks the relay, as for any replica behind, and stops at the fault.
+    let _ = m.node.reimport_joined_ledger(&lid).await;
+    assert!(
+        until(20, || m.node.handler.stopped_before(&lid)
+            == Some(before + 1))
+        .await
+    );
+    let need = c.updates.len() as u64;
+    let started = std::time::Instant::now();
+    for _ in 0..25 {
+        m.node.reimport_joined_ledger(&lid).await.unwrap();
+        let _ = m.node.cosign_catch_up_from_relay(&lid, need).await;
+        let (ok, why) = asked_to_cosign(&m, &c).await;
+        assert!(
+            !ok && why.as_deref().is_some_and(|w| w.contains("breaks a rule")),
+            "{why:?}"
+        );
+    }
+    assert_eq!(m.ledger(&lid).state.sequence, before);
+    assert_eq!(m.ledger(&lid).history.len(), held);
+    let rechecks = m
+        .node
+        .stopped_rechecks
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(rechecks <= 1, "{rechecks} looks at the relay for 25 rounds");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "25 rounds took {:?}: something walked the relay",
+        started.elapsed()
+    );
 }

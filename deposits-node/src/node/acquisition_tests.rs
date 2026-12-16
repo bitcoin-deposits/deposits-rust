@@ -10,8 +10,8 @@ use bitcoin::secp256k1::Keypair;
 use bitcoin::{OutPoint, ScriptBuf, Txid};
 use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
 
-const RES: u64 = 20_000_000_000;
-const COL: u64 = 30_000_000_000;
+pub(super) const RES: u64 = 20_000_000_000;
+pub(super) const COL: u64 = 30_000_000_000;
 
 /// `kp`'s consent to a seat in `c`'s next quorum under `by`.
 pub(super) fn add(c: &Chain, by: &Keypair, kp: &Keypair, lid: &str, until: Option<u32>) -> LedgerOperation {
@@ -165,7 +165,7 @@ pub(crate) fn with_vault(
 }
 
 /// The confiscation of `vault`, `sats` of it in a lottery's output, confirmed.
-fn confiscated(net: &TestNet, vault: OutPoint, sats: u64) -> OutPoint {
+pub(super) fn confiscated(net: &TestNet, vault: OutPoint, sats: u64) -> OutPoint {
     let tx = spend_of(
         vault,
         bitcoin::Witness::new(),
@@ -199,7 +199,7 @@ fn spend_of(
 }
 
 /// `by`'s claim of `lottery` as its sole participant, paying `to`, confirmed: its output 0.
-fn claimed(net: &TestNet, lottery: OutPoint, by: &Keypair, to: ScriptBuf, sats: u64) -> OutPoint {
+pub(super) fn claimed(net: &TestNet, lottery: OutPoint, by: &Keypair, to: ScriptBuf, sats: u64) -> OutPoint {
     let key = by.x_only_public_key().0;
     let leaf = bitcoin::script::Builder::new()
         .push_x_only_key(&key)
@@ -1515,7 +1515,7 @@ async fn a_rotation_goes_into_the_declared_quorums_vault() {
     }
 }
 
-fn c_vault(c: &Chain) -> Txid {
+pub(super) fn c_vault(c: &Chain) -> Txid {
     c.ops()
         .into_iter()
         .find_map(|o| match o {
