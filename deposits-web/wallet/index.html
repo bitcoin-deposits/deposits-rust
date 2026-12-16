@@ -1810,13 +1810,19 @@ async function ledgerOpener(ledgerId) {
 }
 
 // DEP-04 Delegated responders: whether `delegation` (carried in a response) is the operator's
-// signed statement (a Nostr event, kind 9115, tags d = the ledger id and p = the delegate's
-// x-only key) that `delegateX` answers for `ledgerId`. Vector: delegated_response.json.
-function delegationNames(delegation, operatorX, ledgerId, delegateX) {
+// signed statement (a Nostr event, kind 9115, tags d = the ledger id, p = the delegate's
+// x-only key, expiration) that `delegateX` answers for `ledgerId`. Vector: delegated_response.json.
+function delegationNames(delegation, operatorX, ledgerId, delegateX, now) {
   try {
     if (!delegation || typeof delegation !== 'object' || delegation.kind !== 9115) return false;
     if (delegation.pubkey !== operatorX || !verifyNostrEvent(delegation)) return false;
     const tag = n => ((delegation.tags || []).find(t => t[0] === n) || [])[1];
+    // Valid from created_at to its expiration tag (required), at most a day apart, give or take
+    // five minutes of clock: a leaked delegate key answers no longer than that.
+    const from = delegation.created_at, until = /^[0-9]+$/.test(tag('expiration') || '') ? Number(tag('expiration')) : NaN;
+    const t = now === undefined ? Math.floor(Date.now() / 1000) : now;
+    if (!Number.isInteger(from) || !Number.isInteger(until) || until <= from || until - from > 86400) return false;
+    if (from > t + 300 || t > until + 300) return false;
     return tag('d') === ledgerId && tag('p') === delegateX;
   } catch { return false; }
 }
@@ -1984,7 +1990,7 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
       const p = pendingRequests.get(event.id);
       pendingRequests.delete(event.id);
       reject(new Error(p && p.unvouched
-        ? `An answer to ${action} came, signed by ${p.unvouched.slice(0, 16)}..., but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator. Not taken.`
+        ? `An answer to ${action} came, signed by ${p.unvouched.slice(0, 16)}..., but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator that is valid now. Not taken.`
         : `Timeout waiting for ${action} response`));
     }, timeoutMs);
 

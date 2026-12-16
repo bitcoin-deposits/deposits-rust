@@ -8,7 +8,7 @@
 //! vault that does not exist, and every step is found again after a restart.
 
 use super::acquisition_rules::{
-    divide_vault, fee_allowance, least_vault_sats, outsider_collateral_floor, seat_acquisition,
+    fee_allowance, least_vault_sats, outsider_collateral_floor, seat_acquisition, size_vault,
     VaultSpec, CONSENT_MARGIN,
 };
 use super::*;
@@ -361,9 +361,11 @@ impl Node {
         coins
     }
 
-    /// Every ledger we operate by an acquire no `QuorumBegin` has followed: one detached drive
-    /// each, retried every periodic pass until the rotation is recorded.
+    /// Every ledger we operate by an acquire no `QuorumBegin` has followed, or whose confiscation's
+    /// residue is not credited yet: one detached drive each, retried every periodic pass until the
+    /// rotation is recorded and the residue credited.
     pub(crate) fn drive_acquisition_rotations(self: &Arc<Self>) {
+        let height = self.wallet.get_block_height().unwrap_or(0);
         let due: Vec<String> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
@@ -374,9 +376,10 @@ impl Node {
                         l.role == LedgerRole::Operator
                             && l.state.operator_key == self.node_id
                             && l.state.dispute_state == DisputeState::Normal
-                            && !l.state.vault_current
-                            && (l.state.custody_fork_sequence.is_some()
-                                || l.state.confiscation_txid.is_some())
+                            && ((!l.state.vault_current
+                                && (l.state.custody_fork_sequence.is_some()
+                                    || l.state.confiscation_txid.is_some()))
+                                || self.residue_pending(id, &l, height))
                     }
                 })
                 .map(|(id, _)| id.clone())
@@ -392,11 +395,23 @@ impl Node {
                     set: Arc::clone(&node.rotating_ledgers),
                     id: id.clone(),
                 };
-                if let Err(e) = node.rotate_acquired_ledger(&id).await {
+                if let Err(e) = node.drive_acquired(&id).await {
                     tracing::warn!("acquisition of {}...: {}; retrying", &id[..16], e);
                 }
             });
         }
+    }
+
+    /// One pass over an acquired ledger: its rotation, then, its quorum begun, what its
+    /// confiscation left unpaid.
+    pub(crate) async fn drive_acquired(self: &Arc<Self>, ledger_id: &str) -> Result<(), Error> {
+        self.rotate_acquired_ledger(ledger_id).await?;
+        let height = self.wallet.get_block_height()?;
+        let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+        if arc.is_some_and(|a| self.residue_pending(ledger_id, &a.read().unwrap(), height)) {
+            self.drive_residue(ledger_id).await?;
+        }
+        Ok(())
     }
 
     /// One pass of the acquisition rotation of `ledger_id`: gathers consents, or carries on from
@@ -516,7 +531,7 @@ impl Node {
     }
 
     /// Confirmations every cosigner will ask of the vault (DEP-03).
-    fn acquisition_confs(&self) -> u32 {
+    pub(super) fn acquisition_confs(&self) -> u32 {
         #[cfg(test)]
         if let Some(n) = TEST_CONFS.lock().unwrap().get(&self.data_dir) {
             return *n;
@@ -929,7 +944,9 @@ impl Node {
             )
         });
         let floor = collateral_floor_bps(&state.next_quorum_members);
-        let least = least_vault_sats(state.total_deposit_balance(), floor);
+        let (owed, _) = self.acquisition_owed(ledger_id).await?;
+        let slack = super::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
+        let least = least_vault_sats(owed.saturating_add(slack), floor);
         let to = plan
             .vault
             .output(&self.node_id, network)
@@ -1319,11 +1336,13 @@ impl Node {
         // Checked before the QuorumBegin is drafted as it was before the claim was spent: the
         // members' floors and what is owed cannot have moved, but the vault is what confirmed.
         let state = self.ledger_state(ledger_id)?;
-        divide_vault(
+        let (owed, hold) = self.acquisition_owed(ledger_id).await?;
+        size_vault(
             sats * 1000,
             state.reserves_amount,
             state.collateral_amount,
-            state.total_deposit_balance(),
+            owed,
+            hold,
             collateral_floor_bps(&state.next_quorum_members),
         )
         .ok_or_else(|| {

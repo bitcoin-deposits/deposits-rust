@@ -38,6 +38,8 @@ pub(crate) struct FakeChain {
     state: Mutex<ChainState>,
     /// Transactions this chain view does not answer for (a pruned or lagging backend).
     pub hidden: Mutex<std::collections::HashSet<Txid>>,
+    /// Transactions it fails to look up: an error, where a hidden one is unknown.
+    pub unread: Mutex<std::collections::HashSet<Txid>>,
     /// Whether it reads no block's transactions (a pruned block, a backend that is down).
     pub blind: std::sync::atomic::AtomicBool,
     /// Heights whose block was replaced by another (a reorganisation), and how many times.
@@ -180,6 +182,9 @@ impl ChainBackend for FakeChain {
         })
     }
     fn get_tx(&self, txid: &Txid) -> Result<Option<Transaction>, Error> {
+        if self.unread.lock().unwrap().contains(txid) {
+            return Err(Error::Wallet("no answer".into()));
+        }
         if self.hidden.lock().unwrap().contains(txid) {
             return Ok(None);
         }
@@ -187,6 +192,9 @@ impl ChainBackend for FakeChain {
         Ok(s.txs.get(txid).map(|(t, _)| t.clone()))
     }
     fn get_tx_block_height(&self, txid: &Txid) -> Result<Option<u32>, Error> {
+        if self.unread.lock().unwrap().contains(txid) {
+            return Err(Error::Wallet("no answer".into()));
+        }
         Ok(self.state.lock().unwrap().txs.get(txid).and_then(|t| t.1))
     }
     fn tx_in_block(
@@ -413,6 +421,7 @@ impl TestNet {
                 txs: HashMap::new(),
             }),
             hidden: Default::default(),
+            unread: Default::default(),
             replaced: Default::default(),
             block_reads: Default::default(),
             script_scans: Default::default(),

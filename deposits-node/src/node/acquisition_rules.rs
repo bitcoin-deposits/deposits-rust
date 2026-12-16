@@ -3,6 +3,7 @@
 //! `QuorumBegin`. Pure functions shared with cl-deposits' `src/acquire.lisp` through
 //! `tests/vectors/acquisition_quorum.json`.
 
+use super::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Network, Transaction, Txid};
 use deposits_core::messages::LedgerOperation;
@@ -76,6 +77,28 @@ pub(crate) fn divide_vault(
     (r >= owed).then_some((r, c))
 }
 
+/// [`divide_vault`] for a vault whose reserves must cover `owed`, the ledger's obligations and the
+/// residue, and keep [`REPEAT_CREDIT_SLACK_MSAT`] and `hold` free beside it when they can
+/// (`Node::acquisition_owed`): the 1 msat credits that slack is for are then never taken from the
+/// residue's room. A vault is built with room for the slack; one an earlier release built may lack
+/// it, and is begun all the same.
+pub(crate) fn size_vault(
+    vault: u64,
+    reserves: u64,
+    collateral: u64,
+    owed: u64,
+    hold: u64,
+    floor_bps: u16,
+) -> Option<(u64, u64)> {
+    let slack = REPEAT_CREDIT_SLACK_MSAT;
+    [slack.saturating_add(hold), slack, 0]
+        .into_iter()
+        .find_map(|free| {
+            let owed = owed.saturating_add(free);
+            divide_vault(vault, reserves, collateral, owed, floor_bps)
+        })
+}
+
 /// The smallest vault, in sats, [`divide_vault`] can divide.
 pub(crate) fn least_vault_sats(owed: u64, floor_bps: u16) -> u64 {
     if floor_bps >= 10_000 {
@@ -125,7 +148,8 @@ pub(crate) fn claim_descent(
 }
 
 /// Why a member refuses the amounts of an acquirer's first `QuorumBegin`, or `None`: the vault
-/// holds the claim whole but for the fees, and the reserves what the ledger owes.
+/// holds the claim whole but for the fees, and the reserves what the ledger owes, the residue on
+/// record included.
 pub(crate) fn value_refusal(
     claim_sats: u64,
     hops: usize,
@@ -152,6 +176,45 @@ pub(crate) fn before_quorum_op(op: &LedgerOperation) -> bool {
             | LedgerOperation::QuorumRemoveMember { .. }
             | LedgerOperation::QuorumJoin { .. }
     )
+}
+
+/// DEP-06 §Phase 4: the position of the first of `ops`, what a custodian recorded between its
+/// `DisputeAcquire` and its `QuorumBegin`, that a member refuses. Nobody cosigns there, so nothing
+/// may move but what seats the quorum. What the confiscation left unpaid is owed all the same, so a
+/// chain that credited it early (an earlier release did) stands: a `DepositOpen`, which moves
+/// nothing; a `MigrationCredit` whose source `QuorumBegin` `reached` holds of; and the
+/// `OnchainCredit` of a payment of `owed` (its output, deposit and msats), whole, once.
+pub(crate) fn early_op_refused(
+    ops: &[LedgerOperation],
+    owed: &[(bitcoin::OutPoint, [u8; 16], u64)],
+    reached: impl Fn(&[u8]) -> bool,
+) -> Option<usize> {
+    use bitcoin::hashes::Hash;
+    let mut owed = owed.to_vec();
+    ops.iter().position(|op| match op {
+        op if before_quorum_op(op) => false,
+        LedgerOperation::DepositOpen { .. } => false,
+        LedgerOperation::MigrationCredit {
+            source_qb_update, ..
+        } => !reached(source_qb_update),
+        LedgerOperation::OnchainCredit {
+            txid,
+            vout,
+            deposit_id,
+            amount,
+            ..
+        } => {
+            let at = bitcoin::OutPoint::new(Txid::from_byte_array(*txid), *vout);
+            match owed.iter().position(|o| *o == (at, *deposit_id, *amount)) {
+                Some(i) => {
+                    owed.remove(i);
+                    false
+                }
+                None => true,
+            }
+        }
+        _ => true,
+    })
 }
 
 /// A vault by the fields its script is built from, as an `acquisition_sign` names it and as a
@@ -336,7 +399,8 @@ mod tests {
             );
             assert_eq!(serde_json::to_value(got).unwrap(), c["refusal"], "{c}");
         }
-        // The names are the operations' wire names; every other one is refused.
+        // The names are the operations' wire names; every other one is refused (but the residue's,
+        // `winner_residue.json`).
         let key: PublicKey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
             .parse()
             .unwrap();
@@ -354,6 +418,67 @@ mod tests {
         assert_eq!(
             strings(&v["before_quorum"]["allowed"]),
             ["quorum_add_member", "quorum_remove_member", "quorum_join"]
+        );
+    }
+    /// `winner_residue.json`, shared with cl-deposits and the spec: what an acquirer's reserves are
+    /// sized for, and what a member accepts between an acquire and its `QuorumBegin`.
+    #[test]
+    fn the_residue_matches_the_shared_vector() {
+        use deposits_core::TlvDecode;
+        let v: Value =
+            serde_json::from_str(include_str!("../../tests/vectors/winner_residue.json")).unwrap();
+        let n = |c: &Value, k: &str| c[k].as_u64().unwrap();
+        let all = |k: &str| v[k].as_array().unwrap().clone();
+        for c in all("due") {
+            let due = c["quorum_begin"].as_u64().map(|q| {
+                deposits_core::fraud::residue_due(
+                    n(&c, "acquired") as u32,
+                    n(&c, "service_response_blocks") as u32,
+                    q as u32,
+                )
+            });
+            assert_eq!(serde_json::to_value(due).unwrap(), c["due"], "{c}");
+        }
+        for c in all("amounts") {
+            let got = size_vault(
+                n(&c, "vault"),
+                n(&c, "reserves"),
+                n(&c, "collateral"),
+                n(&c, "owed"),
+                n(&c, "hold"),
+                n(&c, "floor_bps") as u16,
+            );
+            assert_eq!(serde_json::to_value(got).unwrap(), c["divided"], "{c}");
+        }
+        let bytes = |v: &Value| hex::decode(v.as_str().unwrap()).unwrap();
+        for c in all("early") {
+            let ops: Vec<LedgerOperation> = c["ops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| LedgerOperation::tlv_decode(&bytes(h)).unwrap())
+                .collect();
+            let owed: Vec<_> = c["owed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| {
+                    let txid = Txid::from_byte_array(bytes(&o["txid"]).try_into().unwrap());
+                    (
+                        bitcoin::OutPoint::new(txid, n(o, "vout") as u32),
+                        bytes(&o["deposit_id"]).try_into().unwrap(),
+                        n(o, "msats"),
+                    )
+                })
+                .collect();
+            let reached = c["migration_reached"] == true;
+            let got = early_op_refused(&ops, &owed, |_| reached);
+            assert_eq!(serde_json::to_value(got).unwrap(), c["refused"], "{c}");
+        }
+        assert_eq!(v["slack"], REPEAT_CREDIT_SLACK_MSAT);
+        assert_eq!(
+            (all("due").len(), all("amounts").len(), all("early").len()),
+            (9, 10, 13)
         );
     }
 }

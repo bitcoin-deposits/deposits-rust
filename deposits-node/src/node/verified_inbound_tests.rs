@@ -387,6 +387,42 @@ async fn reimported_from_the_relay() {
     }
 }
 
+/// A joined ledger the operator retired (`retired_ledgers.txt`) is not fetched again; taken off the
+/// list, it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retired_joined_ledger_is_not_imported_again() {
+    let net = TestNet::new(100).await;
+    let (m, c) = member(&net, 3, 8).await;
+    publish_old(&net, &c.updates).await;
+    m.node.start().await.unwrap();
+    let forget = || {
+        m.node.handler.ledgers.lock().unwrap().remove(&id(&c));
+        m.node.handler.forget_persisted(&id(&c));
+        m.node.imported_joined_ledgers.lock().unwrap().clear();
+    };
+    let list = m.node.data_dir.join("retired_ledgers.txt");
+    forget();
+    std::fs::write(
+        &list,
+        format!("# moved aside\n{}  # a test ledger\n", id(&c)),
+    )
+    .unwrap();
+    m.node.auto_import_joined_ledgers(&[id(&c)]).await;
+    assert!(
+        m.node.get_ledger(&id(&c)).is_none(),
+        "a retired ledger came back"
+    );
+    m.node.reimport_joined_ledger(&id(&c)).await.unwrap();
+    assert!(
+        m.node.get_ledger(&id(&c)).is_none(),
+        "a retired ledger came back on a reimport"
+    );
+    std::fs::remove_file(&list).unwrap();
+    forget();
+    m.node.auto_import_joined_ledgers(&[id(&c)]).await;
+    holds(&m, &c).await;
+}
+
 /// Our own ledger, caught up after we lost its tail: only we sign it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn our_own_from_the_relay() {
