@@ -302,6 +302,9 @@ pub struct ConsentResult {
     /// `quorum_member_response_digest(member_response)`. Always `Some`
     /// when `member_response` is `Some`.
     pub member_signature: Option<[u8; 64]>,
+    /// The ledger the member recorded its `QuorumJoin` on (DEP-05 §Consent), from its signed
+    /// response: another of its own when the one asked can take none.
+    pub member_ledger_id: Option<String>,
 }
 
 /// Result of a deposit offer co-sign request from a quorum member
@@ -738,6 +741,7 @@ impl Node {
 }
 
 pub mod acquire_binding;
+pub mod acquire_rotation;
 pub mod armers;
 pub mod auto_tasks;
 pub mod confiscation_rebuild;

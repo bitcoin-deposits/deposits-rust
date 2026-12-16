@@ -1044,6 +1044,15 @@ impl Node {
                 crate::node::acquire_binding::binds,
             );
 
+            // A ledger deeper than the fetch: the part before the winner's branch is the history
+            // we already hold on disk, from its LedgerOpen.
+            if relay_transfers_custody_away && !fetched_holds_ledger_open(&all_fetched) {
+                let held = {
+                    let h = ledger_arc.read().unwrap().history.clone();
+                    self.handler.complete_history(ledger_id, h)
+                };
+                all_fetched.extend(held);
+            }
             if relay_transfers_custody_away && !fetched_holds_ledger_open(&all_fetched) {
                 return Err(Error::Protocol(format!(
                     "unbridgeable: a DisputeAcquire moves custody of {}... away, but the relay \
@@ -2137,6 +2146,7 @@ impl Node {
                             node.auto_reveal_on_confiscation()
                         );
                         timed_periodic!("auto_post_win_cleanup", node.auto_post_win_cleanup());
+                        node.drive_acquisition_rotations();
 
                         // Reload allowlist (non-async, fast)
                         node.reload_allowlist();

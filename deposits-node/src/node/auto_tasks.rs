@@ -988,7 +988,18 @@ impl Node {
 
         for snap in ledgers_to_check {
             // Trigger condition: chain tip plus threshold reaches expiry.
-            if current_block.saturating_add(threshold_blocks) < snap.quorum_expiry {
+            // Or at once, with exits the operator we took custody from left due (DEP-20: the
+            // acquisition's own QuorumBegin has no vault to settle them from).
+            let inherited = || {
+                let ledgers = self.handler.ledgers.lock().unwrap();
+                ledgers.get(&snap.ledger_id).is_some_and(|arc| {
+                    super::acquire_rotation::inherited_exits_due(
+                        &arc.read().unwrap().state,
+                        current_block,
+                    )
+                })
+            };
+            if current_block.saturating_add(threshold_blocks) < snap.quorum_expiry && !inherited() {
                 continue;
             }
             // Idempotency: don't double-launch per-ledger work. Same set
@@ -1596,9 +1607,9 @@ pub(crate) struct LedgerRefreshSnapshot {
 
 /// RAII helper: removes the ledger_id from the in-flight set on drop,
 /// regardless of how the per-ledger task exits.
-struct InFlightGuard {
-    set: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    id: String,
+pub(crate) struct InFlightGuard {
+    pub(crate) set: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub(crate) id: String,
 }
 
 impl Drop for InFlightGuard {

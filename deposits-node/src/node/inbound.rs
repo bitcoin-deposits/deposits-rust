@@ -1045,7 +1045,7 @@ impl Node {
             let is_from_operator = inbound.update.operator_id == ledger.state.parent_pubkey;
             let is_from_active_member = ledger
                 .state
-                .quorum_members
+                .disputing_quorum()
                 .iter()
                 .any(|m| m.pubkey == inbound.update.operator_id);
             let is_dispute_enter = {
@@ -1351,7 +1351,7 @@ impl Node {
             let we_are_operator = l.operator_key() == self.node_id;
             let we_are_member = l
                 .state
-                .quorum_members
+                .disputing_quorum()
                 .iter()
                 .any(|m| m.pubkey == self.node_id);
             let quorum_expiry = l.state.quorum_expiry;

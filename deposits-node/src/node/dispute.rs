@@ -950,7 +950,7 @@ impl Node {
                 // Are we a quorum member?
                 let in_quorum = l
                     .state
-                    .quorum_members
+                    .disputing_quorum()
                     .iter()
                     .any(|m| m.pubkey == self.node_id);
                 if !in_quorum {
@@ -5110,7 +5110,7 @@ impl Node {
             match self.check_if_we_won(&ledger_id).await {
                 Ok(true) => {
                     tracing::info!(
-                        "We won lottery for {}. Auto-rotating to quorum...",
+                        "We won lottery for {}; taking custody",
                         &ledger_id[..16]
                     );
 
@@ -5150,24 +5150,21 @@ impl Node {
                                 &ledger_id[..16],
                                 e
                             );
+                            continue; // retried next pass
                         }
                     }
 
-                    // Auto-rotate
-                    match self.auto_rotate_to_quorum(&ledger_id).await {
-                        Ok(()) => {
-                            // Mark as rotated
-                            let _ = std::fs::write(&rotated_marker, "rotated");
-                            tracing::info!("Rotation complete for {}", &ledger_id[..16]);
-
-                            // Auto-continue
-                            if let Err(e) = self.auto_continue_ledger(&ledger_id).await {
-                                tracing::warn!("Auto-continue failed: {}", e);
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!("Auto-rotate failed for {}: {}", &ledger_id[..16], e);
-                        }
+                    // Promoted: `drive_acquisition_rotations` rotates it from its own state.
+                    // Unmarked while the base is not ours yet: promotion is retried next pass.
+                    let ours = self.handler.ledgers.lock().unwrap().get(&ledger_id).is_some_and(
+                        |arc| {
+                            let l = arc.read().unwrap();
+                            l.state.operator_key == self.node_id
+                                && l.role == deposits_core::ledger::LedgerRole::Operator
+                        },
+                    );
+                    if ours {
+                        let _ = std::fs::write(&rotated_marker, "promoted");
                     }
                 }
                 Ok(false) => {

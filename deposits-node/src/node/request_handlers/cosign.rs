@@ -1267,9 +1267,39 @@ impl Node {
                         new_outpoint_vout,
                         amount: reserves_amount_msats,
                         collateral_amount: collateral_amount_msats,
+                        reserves_id,
                         ..
                     } = &operation
                     {
+                        // DEP-05 §QuorumBegin: the outpoint pays the vault the QuorumBegin
+                        // names, not merely its value: any coin of the operator's would do.
+                        let pays = self
+                            .wallet
+                            .chain_backend()
+                            .get_tx(&bitcoin::Txid::from_byte_array(*new_outpoint_txid))
+                            .ok()
+                            .flatten()
+                            .and_then(|t| {
+                                t.output
+                                    .get(*new_outpoint_vout as usize)
+                                    .map(|o| o.script_pubkey.clone())
+                            });
+                        if let Some(script) = pays {
+                            if !super::super::acquire_rotation::pays_reserves(
+                                &script,
+                                reserves_id,
+                                self.wallet.network(),
+                            ) {
+                                let msg = format!(
+                                    "QuorumBegin outpoint {}:{} does not pay its reserves_id {}",
+                                    hex::encode(new_outpoint_txid),
+                                    new_outpoint_vout,
+                                    reserves_id
+                                );
+                                tracing::warn!("Refusing cosign: {}", msg);
+                                return (false, None, Some(msg));
+                            }
+                        }
                         let required_confs =
                             deposits_core::quorum_policy::default_quorum_begin_confs(
                                 self.wallet.network(),

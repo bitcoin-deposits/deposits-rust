@@ -284,7 +284,14 @@ impl Node {
                             if sig_vec.len() == 64 {
                                 let mut sig = [0u8; 64];
                                 sig.copy_from_slice(&sig_vec);
+                                let member_ledger_id = member_response.as_deref().and_then(|b| {
+                                    use deposits_core::TlvDecode;
+                                    deposits_core::types::QuorumMemberResponse::tlv_decode(b)
+                                        .ok()
+                                        .map(|r| r.member_ledger_id)
+                                });
                                 let consent_result = ConsentResult {
+                                    member_ledger_id,
                                     consent_signature: sig,
                                     membership_expires: expires,
                                     member_response,
@@ -483,7 +490,12 @@ impl Node {
                         Err(_) => return 1,
                     };
                     let req = cosign_requirement(&l.state, &op, update.block_height);
-                    if req.operator_alone {
+                    // Our own acquisition's QuorumBegin (no quorum in force): however far past
+                    // the inherited expiry, a majority of the members it seats attest its vault
+                    // (operator policy; cl-deposits' :staged-floor).
+                    if l.state.custody_fork_sequence.is_some() && l.state.quorum_members.is_empty() {
+                        l.state.next_quorum_members.len() / 2 + 1
+                    } else if req.operator_alone {
                         0
                     } else if req.required_sigs == 0 {
                         // Pre-quorum non-QuorumBegin or other early-state

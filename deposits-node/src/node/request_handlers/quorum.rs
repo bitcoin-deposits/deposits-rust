@@ -146,6 +146,10 @@ impl Node {
             }
         };
 
+        let member_ledger_id = consent_result
+            .member_ledger_id
+            .clone()
+            .unwrap_or(member_ledger_id);
         match self
             .add_quorum_member(
                 &ledger_id,
@@ -525,19 +529,6 @@ impl Node {
                 }
             };
 
-            // The claimed operator_pubkey must match the LedgerOpen's operator_id.
-            if claimed_operator != operator_pubkey {
-                return (
-                    false,
-                    None,
-                    Some(format!(
-                        "operator_pubkey mismatch: param={}, LedgerOpen={}",
-                        operator_pubkey_hex,
-                        hex::encode(claimed_operator.serialize())
-                    )),
-                );
-            }
-
             // The computed ledger_id must match the claimed operator_ledger_id.
             let computed_ledger_id =
                 LedgerState::compute_ledger_id(&claimed_operator, &reserves_id, genesis_block);
@@ -586,6 +577,36 @@ impl Node {
                 claimed_tip
             );
             self.ensure_actor_for(&operator_ledger_id);
+
+            // DEP-05 §Consent: the asker is the ledger's operator: its LedgerOpen's, or, after a
+            // dispute, the custodian its latest binding DisputeAcquire names. A winner gathers
+            // its new quorum's consents before that quorum exists (DEP-06 §Phase 4).
+            let holder = |node: &Self| {
+                node.get_ledger(&operator_ledger_id)
+                    .map(|l| l.state.operator_key)
+            };
+            if holder(self) != Some(operator_pubkey) {
+                if let Err(e) = self.reimport_joined_ledger(&operator_ledger_id).await {
+                    tracing::warn!(
+                        "consent_request for {}...: following its custody: {}",
+                        &operator_ledger_id[..16],
+                        e
+                    );
+                }
+                if holder(self) != Some(operator_pubkey) {
+                    return (
+                        false,
+                        None,
+                        Some(format!(
+                            "operator_pubkey mismatch: param={}, LedgerOpen={}, and no binding \
+                             DisputeAcquire we hold names it",
+                            operator_pubkey_hex,
+                            hex::encode(claimed_operator.serialize())
+                        )),
+                    );
+                }
+                self.ensure_actor_for(&operator_ledger_id);
+            }
         }
 
         // Member policy (ruled 2026-11-14): a seat on a quorum past its expiry is
@@ -635,6 +656,8 @@ impl Node {
                 Err(e) => return (false, None, Some(format!("collateral consent sign: {}", e))),
             }
         };
+
+        let our_ledger_id = self.joining_ledger(&request.ledger_id);
 
         // Q1: build + sign the canonical QuorumMemberResponse blob carrying
         // chosen ruleset and member terms. Operator-proposed terms are echoed
@@ -696,7 +719,7 @@ impl Node {
                 operator_ledger_id: operator_ledger_id.clone(),
                 chosen_ruleset,
                 supported_rulesets,
-                member_ledger_id: request.ledger_id.clone(),
+                member_ledger_id: our_ledger_id.clone(),
                 min_fee_bps: proposed_min_fee_bps,
                 min_fee_fixed: proposed_min_fee_fixed,
                 max_fee_period: proposed_max_fee_period,
@@ -727,7 +750,6 @@ impl Node {
         };
 
         // Record QuorumJoin on our own ledger
-        let our_ledger_id = request.ledger_id.clone();
         let current_block = self.wallet.get_block_height().unwrap_or(0);
         let membership_expires = current_block + 1000; // ~1 week at 10 min/block
 
@@ -756,6 +778,7 @@ impl Node {
                     "status": "CONSENT_GRANTED",
                     "consent_signature": hex::encode(signature),
                     "membership_expires": membership_expires,
+                    "member_ledger_id": our_ledger_id,
                     "member_response": BASE64.encode(&response_blob),
                     "member_signature": hex::encode(response_signature),
                 });

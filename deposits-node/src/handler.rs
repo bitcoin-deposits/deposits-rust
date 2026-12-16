@@ -756,7 +756,9 @@ impl DepositsHandler {
                         let b = base_arc.read().unwrap();
                         if b.role == deposits_core::ledger::LedgerRole::Operator
                             && b.state.operator_key == our_id
-                            && b.next_sequence() == resolved.next_sequence()
+                            // The promoted base grows past the fork it came from (its
+                            // QuorumAddMembers, its QuorumBegin): never put the fork back.
+                            && b.next_sequence() >= resolved.next_sequence()
                         {
                             return Ok(false);
                         }

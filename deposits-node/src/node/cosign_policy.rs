@@ -61,6 +61,26 @@ pub(crate) fn cosign_refusal(
     None
 }
 
+/// Whether the dispute `fork` (forking after `fork_seq`) is of a chain that ended at a custody
+/// change `base` has been through: it forked at or below that change's own fork point, or off an
+/// update `base` does not hold at that sequence (the deposed operator's later ones).
+pub(crate) fn settled_by_custody_change(
+    state: &deposits_core::LedgerState,
+    base: &[deposits_core::SignedLedgerUpdate],
+    fork: &[deposits_core::SignedLedgerUpdate],
+    fork_seq: u64,
+) -> bool {
+    let Some(custody) = state.custody_fork_sequence else {
+        return false;
+    };
+    if fork_seq <= custody {
+        return true;
+    }
+    let enter = fork.iter().find(|u| u.sequence_number == fork_seq + 1);
+    let parent = base.iter().find(|u| u.sequence_number == fork_seq);
+    matches!((enter, parent), (Some(e), Some(p)) if e.previous_hash != p.chain_hash())
+}
+
 /// The refusal for the base ledger `ledger_id` given every fork of it in `ledgers`
 /// (keys `<ledger_id>_<seq>_<pk16>`), as member `own_hex`.
 pub(crate) fn refusal_for(
@@ -80,6 +100,16 @@ pub(crate) fn refusal_for(
         .filter(|(k, _)| k.starts_with(&prefix))
         .filter_map(|(_, arc)| {
             let fork = arc.read().ok()?;
+            // Once custody of this chain has moved, a dispute that forked the deposed operator's
+            // is settled: its winner's acquire IS this chain's custody, not a move away from it.
+            if settled_by_custody_change(
+                &base.state,
+                &base.history,
+                &fork.history,
+                fork.state.dispute_fork_sequence,
+            ) {
+                return None;
+            }
             // DEP-05 §"The ground of a dispute": read from the record, not only its label, so
             // a legacy generic reason on an expiry dispute stops freezing co-signing.
             let label = super::expiry_watch::dispute_enter_reason(&fork.history)?;
@@ -126,11 +156,9 @@ pub(crate) fn refusal_for(
                 last_valid_sequence: fork.state.dispute_fork_sequence,
                 reason,
                 acquired: !claims.is_empty(),
-                acquire_confirmed: acquires.iter().any(|a| {
-                    a.vault
-                        .as_ref()
-                        .is_some_and(|v| a.binds_on(v))
-                }),
+                acquire_confirmed: acquires
+                    .iter()
+                    .any(|a| a.vault.as_ref().is_some_and(|v| a.binds_on(v))),
             })
         })
         .collect();
@@ -238,5 +266,51 @@ mod tests {
                 c["name"]
             );
         }
+    }
+
+    /// A member of the new quorum cosigns the custodian's chain: the dispute that gave it custody,
+    /// and every other one of the deposed chain, is settled (regtest: the winner's own acquired
+    /// fork read as "custody moved" against the very chain it had become).
+    #[test]
+    fn a_settled_dispute_does_not_freeze_the_new_custodian() {
+        use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        use deposits_core::SignedLedgerUpdate;
+        let key = PublicKey::from_secret_key(
+            &Secp256k1::new(),
+            &SecretKey::from_slice(&[1u8; 32]).unwrap(),
+        );
+        let upd = |seq: u64, prev: [u8; 32], tag: u8| SignedLedgerUpdate {
+            message: vec![tag],
+            message_type: 1,
+            operator_id: key,
+            ledger_id: [0; 32],
+            sequence_number: seq,
+            previous_hash: prev,
+            content_hash: [tag; 32],
+            block_height: 0,
+            block_hash: [0; 32],
+            operator_signature: [0; 64],
+            cosignatures: vec![],
+        };
+        let mut state = deposits_core::LedgerState::new(key, "r".into(), 0);
+        let five = upd(5, [0; 32], 5);
+        let six = upd(6, five.chain_hash(), 6); // the winner's DisputeEnter, off 5
+        let seven = upd(7, six.chain_hash(), 7);
+        let eight = upd(8, seven.chain_hash(), 8);
+        let base = [five.clone(), six, seven.clone(), eight];
+        let on_new = [upd(8, seven.chain_hash(), 80)];
+        assert!(!settled_by_custody_change(&state, &base, &on_new, 7));
+        state.custody_fork_sequence = Some(5);
+        assert!(settled_by_custody_change(&state, &base, &base[1..], 5));
+        assert!(settled_by_custody_change(&state, &base, &[], 3));
+        // forked off the deposed operator's own seq 7
+        assert!(settled_by_custody_change(
+            &state,
+            &base,
+            &[upd(8, [9; 32], 81)],
+            7
+        ));
+        // a new dispute of the new custodian stands
+        assert!(!settled_by_custody_change(&state, &base, &on_new, 7));
     }
 }

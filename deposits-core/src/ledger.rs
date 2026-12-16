@@ -564,7 +564,7 @@ impl Ledger {
             if self.state.dispute_state == DisputeState::Normal {
                 if !self
                     .state
-                    .quorum_members
+                    .disputing_quorum()
                     .iter()
                     .any(|m| m.pubkey == *signer)
                 {

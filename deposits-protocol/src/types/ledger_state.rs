@@ -544,6 +544,10 @@ pub struct LedgerState {
     /// Only populated when dispute_state != Normal.
     #[serde(default)]
     pub quorum_at_fork: Vec<QuorumMember>,
+    /// Where the dispute of the latest `DisputeAcquire` forked: custody changed hands there, and
+    /// no dispute of the deposed operator's chain concerns this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_fork_sequence: Option<u64>,
     /// Sequence number of the last valid update before the dispute.
     /// Used for dispute validation.
     #[serde(default)]
@@ -867,6 +871,7 @@ impl LedgerState {
             arm_round: None,
             parent_pubkey: operator_key,
             quorum_at_fork: Vec::new(),
+            custody_fork_sequence: None,
             dispute_fork_sequence: 0,
             pending_exits: HashMap::new(),
             vault_current: false,
@@ -1497,6 +1502,7 @@ impl LedgerState {
                 next.active_ruleset_name = chosen_ruleset;
                 next.quorum_members = promoted;
                 next.quorum_state = QuorumState::Active;
+                next.quorum_at_fork.clear();
                 for k in settled {
                     if let Some(e) = next.pending_exits.remove(&k) {
                         if let Some(d) = next.deposits.get_mut(&e.deposit_id) {
@@ -2358,7 +2364,11 @@ impl LedgerState {
                 last_valid_sequence,
                 ..
             } => {
-                next.quorum_at_fork = next.quorum_members.clone();
+                if !next.quorum_members.is_empty() {
+                    next.quorum_at_fork = next.quorum_members.clone();
+                }
+                // DEP-05 §Dispute: what the deposed operator staged never seats on the fork.
+                next.next_quorum_members.clear();
                 next.dispute_fork_sequence = *last_valid_sequence;
                 next.dispute_state = DisputeState::Disputed;
             }
@@ -2379,7 +2389,15 @@ impl LedgerState {
                 next.operator_key = *new_custodian;
                 next.parent_pubkey = *new_custodian;
                 next.dispute_state = DisputeState::Normal;
-                next.quorum_at_fork.clear();
+                // DEP-05 §Dispute: the deposed operator's quorum ends with its custody; until the
+                // acquirer's QuorumBegin the ledger has none, and that QuorumBegin is cosigned by
+                // the members it seats (as a ledger's first). `quorum_at_fork` stays until then:
+                // the quorum the dispute ended is who may dispute a custodian that has seated none.
+                if !next.quorum_members.is_empty() {
+                    next.quorum_at_fork = std::mem::take(&mut next.quorum_members);
+                }
+                next.quorum_state = QuorumState::PreQuorum;
+                next.custody_fork_sequence = Some(next.dispute_fork_sequence);
                 next.dispute_fork_sequence = 0;
             }
             LedgerOperation::DisputeYield { .. } => {
@@ -2739,6 +2757,16 @@ impl LedgerState {
     ///    `update.ledger_id == LedgerState::derive_id(...)` so a writer
     ///    can't publish under a `#d` tag that doesn't match their
     ///    declared operator+reserves+genesis_block tuple.
+    /// The quorum that may dispute this ledger: the active one, or, between a `DisputeAcquire`
+    /// and its custodian's `QuorumBegin`, the one the dispute ended (DEP-06 §Phase 4).
+    pub fn disputing_quorum(&self) -> &[QuorumMember] {
+        if self.quorum_members.is_empty() {
+            &self.quorum_at_fork
+        } else {
+            &self.quorum_members
+        }
+    }
+
     pub fn apply_signed(
         &self,
         update: &crate::types::SignedLedgerUpdate,
