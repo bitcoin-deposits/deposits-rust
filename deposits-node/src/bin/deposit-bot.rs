@@ -45,6 +45,7 @@ use bitcoin::secp256k1::rand::rngs::OsRng;
 use bitcoin::secp256k1::rand::{Rng, RngCore};
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
 use deposits_core::messages::LedgerOperation;
+use deposits_core::signing::{lock_witness, transfer_lock_params};
 use deposits_core::tlv::TlvDecode;
 use deposits_core::types::{DepositId, SignedLedgerUpdate};
 use deposits_node::nostr::{TAG_EVENT_REF, TAG_LEDGER_REQ};
@@ -530,6 +531,23 @@ impl Bot {
         }
     }
 
+    /// Sign `op` with our key and send it to our ledger; `params` builds the request.
+    async fn send_signed(
+        &self,
+        action: &str,
+        op: LedgerOperation,
+        params: impl Fn(&LedgerOperation) -> serde_json::Value,
+    ) -> Result<ResponseData, String> {
+        deposits_core::signing::send_signed(
+            &self.ledger_id,
+            op,
+            &self.keypair.secret_key(),
+            |signed| self.send_request(&self.ledger_id, action, params(&signed)),
+            |r: &ResponseData| if r.success { None } else { r.error.as_deref() },
+        )
+        .await
+    }
+
     /// Signed op expiry: chain tip + margin from the refresher's tip. Falls back
     /// to the legacy `u32::MAX` only while no tip has been observed yet.
     fn op_expiry(&self) -> u32 {
@@ -571,29 +589,8 @@ impl Bot {
             witness: deposits_core::types::DescriptorWitness::new(),
             commitment: None,
         };
-        let signed = deposits_core::signing::sign_op(proto, &self.keypair.secret_key())
-            .ok_or("sign_op failed")?;
-        let signature_bytes = match &signed {
-            LedgerOperation::TransferLock { witness, .. } => witness.stack[0].clone(),
-            _ => unreachable!("sign_op preserves variant"),
-        };
-
-        let lock_params = serde_json::json!({
-            "transfer_nonce": hex::encode(transfer_nonce),
-            "source_deposit_id": hex::encode(self.deposit_id),
-            "destination_deposit_id": hex::encode(dest),
-            "amount": amount_msats,
-            "fee": fee_msats,
-            "completion_script": completion_script,
-            "timeout_height": timeout_height,
-            "transfer_id": hex::encode(transfer_id),
-            "op_nonce": op_nonce,
-            "op_expiry": op_expiry,
-            "signature": hex::encode(&signature_bytes),
-        });
-
         let lock = self
-            .send_request(&self.ledger_id, "transfer_lock", lock_params)
+            .send_signed("transfer_lock", proto, transfer_lock_params)
             .await?;
         if !lock.success {
             return Err(format!("lock rejected: {}", lock.error.unwrap_or_default()));
@@ -796,25 +793,19 @@ impl Bot {
             witness: deposits_core::types::DescriptorWitness::new(),
             commitment: None,
         };
-        let signed = deposits_core::signing::sign_op(proto, &self.keypair.secret_key())
-            .ok_or("InvoiceLock sign failed")?;
-        let witness = match &signed {
-            LedgerOperation::InvoiceLock { witness, .. } => witness.clone(),
-            _ => unreachable!("sign_op preserves variant"),
-        };
-
-        let params = serde_json::json!({
-            "descriptor": self.descriptor,
-            "invoice": invoice,
-            "payment_hash": hex::encode(payment_hash),
-            "amount_msats": amount_msats,
-            "fee_msats": fee_msats,
-            "nonce": op_nonce,
-            "expiry": op_expiry,
-            "witness": witness,
-        });
         let resp = self
-            .send_request(&self.ledger_id, "pay_invoice", params)
+            .send_signed("pay_invoice", proto, |signed| {
+                serde_json::json!({
+                    "descriptor": self.descriptor,
+                    "invoice": invoice,
+                    "payment_hash": hex::encode(payment_hash),
+                    "amount_msats": amount_msats,
+                    "fee_msats": fee_msats,
+                    "nonce": op_nonce,
+                    "expiry": op_expiry,
+                    "witness": lock_witness(signed),
+                })
+            })
             .await?;
         if !resp.success {
             return Err(format!(

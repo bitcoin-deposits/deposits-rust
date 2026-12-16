@@ -62,13 +62,13 @@ fn exit_ops_match_cl_byte_for_byte_and_authorize() {
             );
         }
         assert_eq!(
-            hex::encode(operation_sighash(&op).expect("signable")),
+            hex::encode(operation_sighash(&op, None).expect("signable")),
             field(&lines, "sighash"),
             "{name}: DEP-17 sighash"
         );
         let descriptor = format!("pk({})", field(&lines, "pubkey"));
         assert!(
-            deposits_core::dep16::Dep16Authorizer::new().authorize(&descriptor, &op),
+            deposits_core::dep16::Dep16Authorizer::new().authorize(&descriptor, &op, None),
             "{name}: the cl-signed witness authorizes"
         );
     }

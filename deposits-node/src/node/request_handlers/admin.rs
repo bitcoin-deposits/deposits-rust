@@ -291,7 +291,10 @@ impl Node {
             witness: deposits_core::types::DescriptorWitness::new(),
             commitment: None,
         };
-        let lock_sighash = deposits_core::dep16::operations::operation_sighash(&lock_proto)
+        let lock_sighash = deposits_core::dep16::operations::operation_sighash(
+            &lock_proto,
+            self.signing_form(&entry.ledger_id),
+        )
             .ok_or_else(|| "dep-16 lock sighash failed".to_string())?;
         let lock_ctx = deposits_signer_api::SignContext::deposit(
             index,
@@ -828,6 +831,7 @@ impl Node {
             ad.min_deposit_msats = v;
         }
 
+        ad.ruleset = self.ruleset_of(&ad.ledger_id);
         match self.nostr.publish_ledger_advertisement(&ad).await {
             Ok(_) => (
                 true,
@@ -990,6 +994,7 @@ impl Node {
             ad.description = policy.description.clone();
         }
 
+        ad.ruleset = self.ruleset_of(&ad.ledger_id);
         match self.nostr.publish_ledger_advertisement(&ad).await {
             Ok(_) => (
                 true,

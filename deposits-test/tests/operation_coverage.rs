@@ -48,7 +48,7 @@ fn onchain_credit_lock_fulfill() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &user.secret_key)
+    let op = deposits_core::signing::sign_op(proto, &user.secret_key, None)
         .expect("OnchainLock signs via dep-17 preimage");
     net.op_mut("alice").ledger.apply_operation(&op).unwrap();
 
@@ -113,7 +113,7 @@ fn onchain_fail_returns_funds() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &user.secret_key)
+    let op = deposits_core::signing::sign_op(proto, &user.secret_key, None)
         .expect("OnchainLock signs via dep-17 preimage");
     net.op_mut("alice").ledger.apply_operation(&op).unwrap();
 
@@ -447,7 +447,7 @@ fn transfer_complete_on_already_completed_is_refused() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &sender.secret_key)
+    let op = deposits_core::signing::sign_op(proto, &sender.secret_key, None)
         .expect("TransferLock signs via dep-17 preimage");
     net.op_mut("alice").ledger.apply_operation(&op).unwrap();
 

@@ -273,13 +273,13 @@ fn tier5_1_signature_malleability() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &sk).expect("sign_op");
+    let signed = deposits_core::signing::sign_op(proto, &sk, None).expect("sign_op");
 
     let authorizer = deposits_core::dep16::Dep16Authorizer::new();
 
     // Canonical signature must authorize.
     assert!(
-        authorizer.authorize(&descriptor, &signed),
+        authorizer.authorize(&descriptor, &signed, None),
         "Canonical ECDSA signature over the dep-17 preimage must authorize"
     );
 
@@ -317,7 +317,7 @@ fn tier5_1_signature_malleability() {
     // Short signature: stack_to_keyed rejects non-64-byte entries; no key gets bound.
     let short_op = with_stack(&signed, vec![sig_bytes[..32].to_vec()]);
     assert!(
-        !authorizer.authorize(&descriptor, &short_op),
+        !authorizer.authorize(&descriptor, &short_op, None),
         "Short signature must be rejected"
     );
 
@@ -326,14 +326,14 @@ fn tier5_1_signature_malleability() {
     malleated[31] ^= 0x01;
     let mal_op = with_stack(&signed, vec![malleated]);
     assert!(
-        !authorizer.authorize(&descriptor, &mal_op),
+        !authorizer.authorize(&descriptor, &mal_op, None),
         "Bit-flipped signature must be rejected"
     );
 
     // All-zero signature: ECDSA verify rejects.
     let zero_op = with_stack(&signed, vec![vec![0u8; 64]]);
     assert!(
-        !authorizer.authorize(&descriptor, &zero_op),
+        !authorizer.authorize(&descriptor, &zero_op, None),
         "All-zero signature must be rejected"
     );
 
@@ -355,7 +355,7 @@ fn tier5_1_signature_malleability() {
         commitment: None,
     };
     assert!(
-        !authorizer.authorize(&descriptor, &wrong_proto),
+        !authorizer.authorize(&descriptor, &wrong_proto, None),
         "Signature over wrong op-preimage must be rejected"
     );
 
@@ -708,7 +708,7 @@ fn tier2_4_proof_hash_embedding() {
             witness: deposits_protocol::types::DescriptorWitness::new(),
             commitment: None,
         };
-        deposits_core::dep16::operations::operation_sighash(&op)
+        deposits_core::dep16::operations::operation_sighash(&op, None)
             .expect("InvoiceLock has a dep-17 preimage")
     };
     let msg1 = mk(compute_deposit_id("pk(test)"));

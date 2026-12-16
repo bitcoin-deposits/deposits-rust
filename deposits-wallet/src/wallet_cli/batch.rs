@@ -280,45 +280,19 @@ async fn batch_transfer_lock(
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = match deposits_core::signing::sign_op(proto, &info.keypair.secret_key()) {
-        Some(s) => s,
-        None => return serde_json::json!({"success": false, "error": "sign_op failed"}),
-    };
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
-        }
-        _ => unreachable!("sign_op preserves variant"),
-    };
     let _ = secp; // secp no longer needed for signing; left in scope for other call sites
 
-    let request_params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(info.deposit_id),
-        "destination_deposit_id": hex::encode(dest_bytes),
-        "amount": amount_msats,
-        "fee": fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
-
-    // Send request
-    let request_id = match transport
-        .send_ledger_request(&info.ledger_id, "transfer_lock", request_params)
-        .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            return serde_json::json!({"success": false, "error": format!("Send failed: {}", e)})
-        }
-    };
-
-    // Wait for response
-    match transport.wait_for_response(&request_id, 10000).await {
+    let sent = super::signed::send_signed(
+        transport,
+        &info.ledger_id,
+        "transfer_lock",
+        proto,
+        &info.keypair.secret_key(),
+        10000,
+        super::signed::transfer_lock_params,
+    )
+    .await;
+    match sent {
         Ok(response) => {
             if response.success {
                 serde_json::json!({
@@ -347,7 +321,7 @@ async fn batch_transfer_lock(
                 resp
             }
         }
-        Err(e) => serde_json::json!({"success": false, "error": format!("Timeout: {}", e)}),
+        Err(e) => serde_json::json!({"success": false, "error": e.to_string()}),
     }
 }
 

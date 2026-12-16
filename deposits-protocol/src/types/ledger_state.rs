@@ -1562,6 +1562,12 @@ impl LedgerState {
         hex::encode(self.ledger_id)
     }
 
+    /// DEP-17 §"the ledger-bound preimage": the ledger a depositor's signature on the next
+    /// operation names (`None`: the preimage that names none), by the ruleset in force now.
+    pub fn bound_ledger(&self) -> crate::signing_form::BoundLedger {
+        crate::signing_form::bound_under(&self.active_ruleset_name, &self.ledger_id)
+    }
+
     // ========================================================================
     // Immutable State Transition
     // ========================================================================
@@ -3095,6 +3101,21 @@ impl LedgerState {
             height,
             ..apply_ctx()
         };
+        // DEP-02: inside a Batch each inner operation declares the state right after it. Earlier
+        // rulesets do not judge them, and their builders declared nothing.
+        if let (Op::Batch(ops), true) = (&op, self.bound_ledger().is_some()) {
+            let mut state = self.clone();
+            let mut filled = Vec::with_capacity(ops.len());
+            for inner in ops {
+                let inner = state.fill_balance_commitments_at(inner.clone(), height);
+                match with_apply_ctx(ctx, || state.apply(&inner)) {
+                    Ok(n) => state = n,
+                    Err(_) => return op,
+                }
+                filled.push(inner);
+            }
+            return Op::Batch(filled);
+        }
         let next = match with_apply_ctx(ctx, || self.apply(&op)) {
             Ok(n) => n,
             Err(_) => return op,
@@ -3759,18 +3780,42 @@ impl LedgerState {
             }
         }
 
+        // The form the ledger takes is that of the ruleset in force before the operation. One signed
+        // in the other form is refused like any wrong signature, and told apart only so that the
+        // wallet knows to sign again (DEP-17 "across the switch").
+        let before = pre_state.unwrap_or(self);
+        let refused = |descriptor: &str, detail: &str| {
+            crate::signing_form::refusal(
+                &before.active_ruleset_name,
+                &before.ledger_id,
+                detail,
+                |form| authorizer.authorize(descriptor, operation, form),
+            )
+        };
+
+        // DEP-17 §"the ledger-bound preimage": inside a Batch a depositor's operation is judged as it is
+        // alone. Earlier rulesets apply the inner operations and judge none of them.
+        if let (LedgerOperation::Batch(ops), Some(pre)) = (operation, pre_state) {
+            if pre.bound_ledger().is_some() {
+                violations.extend(pre.check_batch(ops, authorizer, current_height));
+            }
+        }
+
         // Witness verification for operations that carry authorization proofs. Phase 5:
         // all three lock-side variants route through the dep-16 Authorizer. The signing
         // message is the dep-17 operation preimage (built from op_type + args + nonce +
-        // expiry + deposit_id), not a per-op signing-helper digest — replay protection
-        // binds to the full op shape.
+        // expiry + deposit_id, and the ledger under confirmed-vault-v10), not a per-op
+        // signing-helper digest — replay protection binds to the full op shape.
         match operation {
             LedgerOperation::InvoiceLock { deposit_id, .. } => {
                 if let Some(deposit) = self.deposits.get(deposit_id) {
-                    if !authorizer.authorize(&deposit.descriptor, operation) {
+                    if let Some(detail) = refused(
+                        &deposit.descriptor,
+                        "witness does not satisfy deposit descriptor",
+                    ) {
                         violations.push(ConformanceViolation::InvalidWitness {
                             operation: "InvoiceLock",
-                            detail: "witness does not satisfy deposit descriptor".to_string(),
+                            detail,
                         });
                     }
                 }
@@ -3795,10 +3840,13 @@ impl LedgerState {
             }
             LedgerOperation::OnchainLock { deposit_id, .. } => {
                 if let Some(deposit) = self.deposits.get(deposit_id) {
-                    if !authorizer.authorize(&deposit.descriptor, operation) {
+                    if let Some(detail) = refused(
+                        &deposit.descriptor,
+                        "witness does not satisfy deposit descriptor",
+                    ) {
                         violations.push(ConformanceViolation::InvalidWitness {
                             operation: "OnchainLock",
-                            detail: "witness does not satisfy deposit descriptor".to_string(),
+                            detail,
                         });
                     }
                 }
@@ -3810,11 +3858,13 @@ impl LedgerState {
                 // Since apply() already consumed the balance, we check against current state
                 // where the deposit still exists.
                 if let Some(deposit) = self.deposits.get(source_deposit_id) {
-                    if !authorizer.authorize(&deposit.descriptor, operation) {
+                    if let Some(detail) = refused(
+                        &deposit.descriptor,
+                        "witness does not satisfy source deposit descriptor",
+                    ) {
                         violations.push(ConformanceViolation::InvalidWitness {
                             operation: "TransferLock",
-                            detail: "witness does not satisfy source deposit descriptor"
-                                .to_string(),
+                            detail,
                         });
                     }
                 }
@@ -3832,11 +3882,13 @@ impl LedgerState {
                 // required.
                 if let Some(pre) = pre_state {
                     if let Some(pending) = pre.pending_transfers.get(transfer_id) {
-                        if !authorizer.authorize(&pending.completion_script, operation) {
+                        if let Some(detail) = refused(
+                            &pending.completion_script,
+                            "script_witness does not satisfy lock's completion_script",
+                        ) {
                             violations.push(ConformanceViolation::InvalidWitness {
                                 operation: "TransferComplete",
-                                detail: "script_witness does not satisfy lock's completion_script"
-                                    .to_string(),
+                                detail,
                             });
                         }
                     }
@@ -3846,14 +3898,17 @@ impl LedgerState {
             | LedgerOperation::ExitCancel { deposit_id, .. } => {
                 // DEP-20 §3: depositor-signed like any spend (DEP-17 op `spend`, kind exit/exit_cancel).
                 if let Some(deposit) = self.deposits.get(deposit_id) {
-                    if !authorizer.authorize(&deposit.descriptor, operation) {
+                    if let Some(detail) = refused(
+                        &deposit.descriptor,
+                        "witness does not satisfy deposit descriptor",
+                    ) {
                         violations.push(ConformanceViolation::InvalidWitness {
                             operation: if matches!(operation, LedgerOperation::ExitRequest { .. }) {
                                 "ExitRequest"
                             } else {
                                 "ExitCancel"
                             },
-                            detail: "witness does not satisfy deposit descriptor".to_string(),
+                            detail,
                         });
                     }
                 }
@@ -3869,11 +3924,13 @@ impl LedgerState {
                 // the full op shape, not just the candidate descriptor bytes.
                 if let Some(pre) = pre_state {
                     if let Some(old_deposit) = pre.deposits.get(deposit_id) {
-                        if !authorizer.authorize(&old_deposit.descriptor, operation) {
+                        if let Some(detail) = refused(
+                            &old_deposit.descriptor,
+                            "witness does not satisfy old deposit descriptor",
+                        ) {
                             violations.push(ConformanceViolation::InvalidWitness {
                                 operation: "DepositKeyRotate",
-                                detail: "witness does not satisfy old deposit descriptor"
-                                    .to_string(),
+                                detail,
                             });
                         }
                     }
@@ -4026,6 +4083,37 @@ impl LedgerState {
         violations
     }
 
+    /// Each operation of a `Batch` applied to this state, judged by every rule it is judged by alone
+    /// against the state the ones before it left.
+    fn check_batch(
+        &self,
+        ops: &[crate::messages::LedgerOperation],
+        authorizer: &impl crate::types::Authorizer,
+        height: u32,
+    ) -> Vec<ConformanceViolation> {
+        let ctx = ApplyCtx {
+            height,
+            ..apply_ctx()
+        };
+        let mut violations = Vec::new();
+        let mut pre = self.clone();
+        for op in ops {
+            match with_apply_ctx(ctx, || pre.apply(op)) {
+                Ok(next) => {
+                    violations.extend(next.check_conformance(op, Some(&pre), authorizer, height));
+                    pre = next;
+                }
+                Err(e) => {
+                    violations.push(ConformanceViolation::StateMachineRejected {
+                        detail: format!("{:?}", e),
+                    });
+                    break;
+                }
+            }
+        }
+        violations
+    }
+
     /// Get total balance across all deposits (millisatoshis).
     ///
     /// This is the operator's total obligation. Per the design, `balance`
@@ -4115,7 +4203,12 @@ mod replay_protection_tests {
     /// `crate::types::AllowAll` but we re-declare for clarity here.)
     struct AllowAuthorizer;
     impl Authorizer for AllowAuthorizer {
-        fn authorize(&self, _: &str, _: &LedgerOperation) -> bool {
+        fn authorize(
+            &self,
+            _: &str,
+            _: &LedgerOperation,
+            _: crate::signing_form::BoundLedger,
+        ) -> bool {
             true
         }
     }

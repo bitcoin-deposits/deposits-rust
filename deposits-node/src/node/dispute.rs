@@ -3308,7 +3308,26 @@ impl Node {
                 .ok()
                 .flatten()
         };
-        match yield_self_check(&updates, me, tip, reason, height, Some(&view)) {
+        let mut verdict = yield_self_check(&updates, me, tip, reason, height, Some(&view));
+        // Under confirmed-vault-v10 a `lost_to` must also name another's claim, by its witness.
+        if let deposits_core::messages::LedgerOperation::DisputeYield {
+            lost_to: Some(t), ..
+        } = reason
+        {
+            if verdict == ReentryVerdict::Valid
+                && self.our_fork_ruleset(ledger_id, tip).is_some_and(|r| {
+                    deposits_core::types::ruleset_yield_claim_witness(&r)
+                })
+            {
+                use super::acquire_binding::YieldVerdict;
+                verdict = match self.lost_to_claim_verdict(&bitcoin::Txid::from_byte_array(*t)) {
+                    YieldVerdict::Valid => ReentryVerdict::Valid,
+                    YieldVerdict::Invalid => ReentryVerdict::Invalid,
+                    YieldVerdict::Pending => ReentryVerdict::Pending,
+                };
+            }
+        }
+        match verdict {
             ReentryVerdict::Valid => Ok(()),
             v => {
                 let why = format!(
@@ -3322,6 +3341,47 @@ impl Node {
                 Err(Error::Protocol(why))
             }
         }
+    }
+
+    /// `acquire_binding::yield_claim_verdict` on the claim `txid` for a yield of ours, as our chain
+    /// shows it.
+    pub(crate) fn lost_to_claim_verdict(
+        &self,
+        txid: &bitcoin::Txid,
+    ) -> super::acquire_binding::YieldVerdict {
+        let claim = self.wallet.chain_backend().get_tx(txid).ok().flatten();
+        super::acquire_binding::yield_claim_verdict(
+            claim.as_ref(),
+            &self.node_id.x_only_public_key().0.serialize(),
+        )
+        .0
+    }
+
+    /// The ruleset our fork of `ledger_id` that holds `update` is judged under (its fork point's),
+    /// or, with no such fork (a journaled dispute), the ledger's own.
+    fn our_fork_ruleset(
+        &self,
+        ledger_id: &str,
+        update: &deposits_core::SignedLedgerUpdate,
+    ) -> Option<String> {
+        let tip = update.chain_hash();
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        ledgers
+            .iter()
+            .filter(|(k, _)| k.len() > 64 && k.starts_with(ledger_id))
+            .find_map(|(k, arc)| {
+                let l = arc.read().unwrap();
+                (super::rearm::is_our_fork(k, &l.state.parent_pubkey, &self.node_id)
+                    && deposits_core::ledger::updates_at_seq(&l.history, update.sequence_number)
+                        .iter()
+                        .any(|u| u.chain_hash() == tip))
+                .then(|| l.state.active_ruleset_name.clone())
+            })
+            .or_else(|| {
+                let base = ledgers.get(ledger_id)?;
+                let base = base.read().unwrap();
+                Some(base.state.active_ruleset_name.clone())
+            })
     }
 
     /// Whether our fork holding `our_armed` judges yields under `yield-evidence-v9` (DEP-06 "What a
@@ -6166,11 +6226,14 @@ pub(crate) fn yield_self_check(
 }
 
 /// Our dispute operations in `history`, oldest first; an acquire's `binds` from `confirmed`
-/// (whether its claim txid is in a block).
+/// (whether its claim txid is in a block). `anothers`: whether the claim a `lost_to` names is
+/// another's than ours, by its witness; asked only of a confirmed one, and only under
+/// `confirmed-vault-v10` (`|_| true` before it).
 pub(crate) fn fork_events(
     history: &[deposits_core::SignedLedgerUpdate],
     me: &bitcoin::secp256k1::PublicKey,
     confirmed: &dyn Fn(&bitcoin::Txid) -> bool,
+    anothers: &dyn Fn(&bitcoin::Txid) -> bool,
 ) -> Vec<ForkEvent> {
     use bitcoin::hashes::Hash;
     use deposits_core::messages::LedgerOperation;
@@ -6198,8 +6261,8 @@ pub(crate) fn fork_events(
                 lost_to,
                 excluded_by,
                 ..
-            }) => match lost_to.or(excluded_by) {
-                Some(t) if !confirmed(&bitcoin::Txid::from_byte_array(t)) => None,
+            }) => match lost_to.or(excluded_by).map(bitcoin::Txid::from_byte_array) {
+                Some(t) if !confirmed(&t) || (lost_to.is_some() && !anothers(&t)) => None,
                 _ => Some(ForkEvent::Yield),
             },
             Ok(LedgerOperation::DisputeAcquire { claim_txid, .. }) => {
@@ -6614,8 +6677,9 @@ impl Node {
     /// ever declared left ref6 (regtest 1120-next4) with 31 coins and nothing it could pledge.
     pub(crate) fn pledge_exclusion(&self, ledger_id: &str) -> PledgeExclusion {
         let mut ex = PledgeExclusion::default();
-        // (fork key, our updates on it) -- copied out, so the chain is not asked under the lock.
-        let ours: Vec<(String, Vec<deposits_core::SignedLedgerUpdate>)> = {
+        // (fork key, our updates on it, whether its yields' claims are read by their witness) --
+        // copied out, so the chain is not asked under the lock.
+        let ours: Vec<(String, Vec<deposits_core::SignedLedgerUpdate>, bool)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
@@ -6628,7 +6692,10 @@ impl Node {
                             .filter(|u| u.operator_id == self.node_id)
                             .cloned()
                             .collect();
-                        (k.clone(), mine)
+                        let by_witness = deposits_core::types::ruleset_yield_claim_witness(
+                            &l.state.active_ruleset_name,
+                        );
+                        (k.clone(), mine, by_witness)
                     })
                 })
                 .collect()
@@ -6636,7 +6703,7 @@ impl Node {
         let confirmed = |t: &bitcoin::Txid| matches!(self.wallet.tx_block_height(*t), Ok(Some(_)));
         let backend = self.wallet.chain_backend();
         let mut forks: Vec<(Vec<ForkEvent>, Vec<u32>)> = Vec::new();
-        for (k, mine) in &ours {
+        for (k, mine, by_witness) in &ours {
             if k.starts_with(ledger_id) {
                 let (declared, _) = committed_outpoints(mine, &self.node_id);
                 if let Some(op) = declared.last() {
@@ -6648,9 +6715,13 @@ impl Node {
                 .into_iter()
                 .map(|a| a.round)
                 .collect();
-            forks.push((fork_events(mine, &self.node_id, &confirmed), others));
+            let anothers = |t: &bitcoin::Txid| {
+                !by_witness
+                    || self.lost_to_claim_verdict(t) == super::acquire_binding::YieldVerdict::Valid
+            };
+            forks.push((fork_events(mine, &self.node_id, &confirmed, &anothers), others));
         }
-        for ((k, mine), (pledges, custody)) in ours.into_iter().zip(forks_hold(&forks)) {
+        for ((k, mine, _), (pledges, custody)) in ours.into_iter().zip(forks_hold(&forks)) {
             // Name every holder, so a coin that stays taken can be traced to the fork that holds it
             // (regtest 1121-next4c: 24 of ref6's coins, held by 25 forks the rule reads as live).
             for p in &pledges {
@@ -6774,8 +6845,9 @@ impl Node {
     }
 
     /// Another participant's binding acquire that ends the lottery `our_armed` is in: one for
-    /// its round or a later one ([`Node::others_binding_acquires`]), whose claim does not pay
-    /// our own target (a claim of ours someone else named is not a loss of ours).
+    /// its round or a later one ([`Node::others_binding_acquires`]), whose claim is not ours (a
+    /// claim of ours someone else named is not a loss of ours): under `confirmed-vault-v10` its
+    /// witness names another (a winner may pay our target); before it, it does not pay our target.
     pub(crate) fn lost_to_another(
         &self,
         ledger_id: &str,
@@ -6793,7 +6865,7 @@ impl Node {
         };
         let round = rearm_round.unwrap_or(1);
         let tip = our_armed.chain_hash();
-        let fork_key = {
+        let (fork_key, ruleset) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
@@ -6808,8 +6880,9 @@ impl Node {
                         .iter()
                         .any(|u| u.chain_hash() == tip)
                 })
-                .map(|(k, _)| k.clone())?
+                .map(|(k, arc)| (k.clone(), arc.read().unwrap().state.active_ruleset_name.clone()))?
         };
+        let by_witness = deposits_core::types::ruleset_yield_claim_witness(&ruleset);
         let backend = self.wallet.chain_backend();
         let ours = target_reserves
             .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
@@ -6820,6 +6893,10 @@ impl Node {
             .filter(|a| a.round >= round)
             .find(|a| {
                 let txid = bitcoin::Txid::from_byte_array(a.claim);
+                if by_witness {
+                    return self.lost_to_claim_verdict(&txid)
+                        == super::acquire_binding::YieldVerdict::Valid;
+                }
                 match backend.get_tx(&txid) {
                     Ok(Some(tx)) => tx
                         .output
@@ -7122,9 +7199,9 @@ mod pledge_pick_vector {
             super::dispute_acquire_candidates(&fork.history, &[&fork.history], &ref6).unwrap();
         assert!(alone.is_empty());
         // And the fork, read as it stands, still holds its pledge until that acquire is judged.
-        let held = super::fork_holds(&super::fork_events(&fork.history, &ref6, &|_| false), false, &[]).0;
+        let held = super::fork_holds(&super::fork_events(&fork.history, &ref6, &|_| false, &|_| true), false, &[]).0;
         assert!(!held.is_empty());
-        let freed = super::fork_holds(&super::fork_events(&fork.history, &ref6, &|_| false), false, &[2]).0;
+        let freed = super::fork_holds(&super::fork_events(&fork.history, &ref6, &|_| false, &|_| true), false, &[2]).0;
         assert!(freed.is_empty(), "023d42a6's binding round-2 acquire ends our round-1 arm");
     }
 

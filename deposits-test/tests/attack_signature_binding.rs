@@ -27,7 +27,7 @@ fn make_key(seed: u8) -> (bitcoin::secp256k1::SecretKey, bitcoin::secp256k1::Pub
 /// route through dep-16 authorization — none of the ops constructed in this
 /// test fall into that bucket.
 fn preimage(op: &LedgerOperation) -> [u8; 32] {
-    deposits_core::dep16::operations::operation_sighash(op).expect("test op must be signable")
+    deposits_core::dep16::operations::operation_sighash(op, None).expect("test op must be signable")
 }
 
 fn invoice_lock(

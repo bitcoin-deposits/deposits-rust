@@ -12,6 +12,7 @@ pub mod error;
 pub mod fraud;
 pub mod messages;
 pub mod signature_utils;
+pub mod signing_form;
 pub mod tlv;
 pub mod types;
 pub mod wire_messages;

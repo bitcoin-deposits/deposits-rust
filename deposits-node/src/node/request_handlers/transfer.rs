@@ -460,20 +460,21 @@ impl Node {
                             );
                         }
                         let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-                        if !authorizer.authorize_receive(
-                            &dest_deposit.descriptor,
-                            &destination_deposit_id,
-                            Some(&transfer_id),
-                            &recv_witness,
+                        if let Some(why) = deposits_core::signing_form::refusal(
+                            &ledger.state.active_ruleset_name,
+                            &ledger.state.ledger_id,
+                            "receive_witness does not satisfy destination descriptor",
+                            |form| {
+                                authorizer.authorize_receive(
+                                    &dest_deposit.descriptor,
+                                    &destination_deposit_id,
+                                    Some(&transfer_id),
+                                    &recv_witness,
+                                    form,
+                                )
+                            },
                         ) {
-                            return (
-                                false,
-                                None,
-                                Some(
-                                    "receive_witness does not satisfy destination descriptor"
-                                        .to_string(),
-                                ),
-                            );
+                            return (false, None, Some(why));
                         }
                     }
                 }

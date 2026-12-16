@@ -4,7 +4,10 @@
 //!
 //! Usage:
 //!   authorize-receive --descriptor <desc> --deposit-id <hex16>
-//!                     [--transfer-id <hex32>] <<< '<ReceiveWitness JSON>'
+//!                     [--transfer-id <hex32>] [--bound-ledger <hex32>] <<< '<ReceiveWitness JSON>'
+//!
+//! `--bound-ledger` is the ledger of a deposit whose ledger is under `confirmed-vault-v10`
+//! (DEP-17 "the ledger-bound preimage").
 //!
 //! Reads a `ReceiveWitness` JSON object from stdin, runs
 //! `Dep16Authorizer::authorize_receive`, and exits:
@@ -34,6 +37,7 @@ fn main() {
     let mut descriptor: Option<String> = None;
     let mut deposit_id_hex: Option<String> = None;
     let mut transfer_id_hex: Option<String> = None;
+    let mut bound = None;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -51,10 +55,18 @@ fn main() {
                 transfer_id_hex = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--bound-ledger" if i + 1 < args.len() => {
+                bound = deposits_core::signing_form::ledger_id_bytes(&args[i + 1]);
+                if bound.is_none() {
+                    eprintln!("--bound-ledger: expected 32 bytes of hex");
+                    std::process::exit(2);
+                }
+                i += 2;
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: authorize-receive --descriptor <desc> --deposit-id <hex16> \
-                     [--transfer-id <hex>] <<< '<ReceiveWitness JSON>'"
+                     [--transfer-id <hex>] [--bound-ledger <hex32>] <<< '<ReceiveWitness JSON>'"
                 );
                 std::process::exit(0);
             }
@@ -119,6 +131,7 @@ fn main() {
         &deposit_id,
         transfer_id_bytes.as_deref(),
         &witness,
+        bound,
     );
     std::process::exit(if verdict { 0 } else { 1 });
 }

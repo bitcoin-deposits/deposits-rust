@@ -32,7 +32,7 @@ fn main() {
     let expiry: u32 = u32::MAX;
 
     // --- (1) Happy path -------------------------------------------------
-    let sighash = receive_op_sighash(&deposit_id, nonce, expiry, None);
+    let sighash = receive_op_sighash(&deposit_id, nonce, expiry, None, None);
     let sig = secp
         .sign_ecdsa(&Message::from_digest(sighash), &sk)
         .serialize_compact();
@@ -51,7 +51,7 @@ fn main() {
     println!("=== happy path ===\nreceive_witness JSON:\n{}\n", wire_json);
 
     let authorizer = Dep16Authorizer::new();
-    let ok = authorizer.authorize_receive(&descriptor, &deposit_id, None, &witness);
+    let ok = authorizer.authorize_receive(&descriptor, &deposit_id, None, &witness, None);
     assert!(ok, "happy path must authorize");
     println!("verdict: AUTHORIZED ✓\n");
 
@@ -61,13 +61,13 @@ fn main() {
     // preimage with deposit_id = 0xCC..., so it doesn't satisfy the
     // preimage built with deposit_id = 0xDD....
     let other_deposit_id = [0xDD; 16];
-    let replayed = authorizer.authorize_receive(&descriptor, &other_deposit_id, None, &witness);
+    let replayed = authorizer.authorize_receive(&descriptor, &other_deposit_id, None, &witness, None);
     assert!(!replayed, "replay across deposit_ids must be rejected");
     println!("=== cross-deposit replay ===\nverdict: REJECTED ✓ (signature bound to original deposit_id)\n");
 
     // --- (3) Transfer-release: receive op carries transfer_id -----------
     let transfer_id = [0xAB; 32];
-    let release_sighash = receive_op_sighash(&deposit_id, nonce, expiry, Some(&transfer_id));
+    let release_sighash = receive_op_sighash(&deposit_id, nonce, expiry, Some(&transfer_id), None);
     let release_sig = secp
         .sign_ecdsa(&Message::from_digest(release_sighash), &sk)
         .serialize_compact();
@@ -85,6 +85,7 @@ fn main() {
         &deposit_id,
         Some(&transfer_id),
         &release_witness,
+        None,
     );
     assert!(release_ok, "transfer-release receive must authorize");
     println!("=== transfer-release ===\nverdict: AUTHORIZED ✓\n");
@@ -97,6 +98,7 @@ fn main() {
         &deposit_id,
         Some(&other_transfer_id),
         &release_witness,
+        None,
     );
     assert!(!replayed_release, "cross-transfer replay must be rejected");
     println!("=== cross-transfer replay ===\nverdict: REJECTED ✓ (signature bound to original transfer_id)");

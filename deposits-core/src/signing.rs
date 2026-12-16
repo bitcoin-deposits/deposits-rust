@@ -12,6 +12,7 @@
 //! builders) live in `deposits_protocol::signature_utils`.
 
 use crate::error::DepositsError;
+use deposits_protocol::messages::LedgerOperation;
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{schnorr::Signature, Keypair, Message, PublicKey, Secp256k1, SecretKey};
 
@@ -320,14 +321,18 @@ pub fn fresh_op_nonce() -> u64 {
 ///
 /// Returns `None` for variants that don't go through dep-16 authorization (fulfills,
 /// administrative ops) — callers shouldn't try to sign these.
+///
+/// `bound` is the form the ledger takes ([`deposits_protocol::signing_form`]): under
+/// `confirmed-vault-v10` the signature names the ledger whose chain carries the operation.
 pub fn sign_op(
     op: deposits_protocol::messages::LedgerOperation,
     secret_key: &SecretKey,
+    bound: deposits_protocol::signing_form::BoundLedger,
 ) -> Option<deposits_protocol::messages::LedgerOperation> {
     use deposits_protocol::messages::LedgerOperation;
     use deposits_protocol::types::DescriptorWitness;
 
-    let sighash = crate::dep16::operations::operation_sighash(&op)?;
+    let sighash = crate::dep16::operations::operation_sighash(&op, bound)?;
     // Sign with the same algorithm Dep16Authorizer verifies with (ECDSA over
     // the dep-17 preimage). secp256k1 produces a low-s signature by default,
     // matching the verifier's rejection of high-s twins.
@@ -461,6 +466,81 @@ pub fn sign_op(
         // unreachable for any other.
         other => return Some(other),
     })
+}
+
+/// Sign `op` in the form `ledger_id` takes and have `send` deliver it.
+///
+/// The form (DEP-17 §"the ledger-bound preimage") follows the ledger's ruleset as last heard
+/// ([`deposits_protocol::signing_form::form_for`]). An operator that refuses the operation because
+/// the ledger has moved to another ruleset says which, and it is signed and sent again, once: same
+/// nonce, expiry and ids, so at most one of the two can ever be on the ledger. `error` reads the
+/// error of a response that refuses.
+pub async fn send_signed<R, E, F>(
+    ledger_id: &str,
+    op: LedgerOperation,
+    secret_key: &SecretKey,
+    send: impl Fn(LedgerOperation) -> F,
+    error: impl Fn(&R) -> Option<&str>,
+) -> Result<R, E>
+where
+    E: From<&'static str>,
+    F: std::future::Future<Output = Result<R, E>>,
+{
+    use deposits_protocol::signing_form::{form_for, note_refusal};
+    let mut again = true;
+    loop {
+        let signed = sign_op(op.clone(), secret_key, form_for(ledger_id))
+            .ok_or("this operation is not one a depositor signs")?;
+        let response = send(signed).await?;
+        let moved = error(&response).is_some_and(|e| note_refusal(ledger_id, e));
+        if !(moved && again) {
+            return Ok(response);
+        }
+        again = false;
+    }
+}
+
+/// The `transfer_lock` request of a signed TransferLock.
+pub fn transfer_lock_params(signed: &LedgerOperation) -> serde_json::Value {
+    let LedgerOperation::TransferLock {
+        transfer_nonce,
+        source_deposit_id,
+        destination_deposit_id,
+        amount,
+        fee,
+        completion_script,
+        timeout_height,
+        transfer_id,
+        nonce,
+        expiry,
+        witness,
+        ..
+    } = signed
+    else {
+        unreachable!("signing keeps the variant")
+    };
+    serde_json::json!({
+        "transfer_nonce": hex::encode(transfer_nonce),
+        "source_deposit_id": hex::encode(source_deposit_id),
+        "destination_deposit_id": hex::encode(destination_deposit_id),
+        "amount": amount,
+        "fee": fee,
+        "completion_script": completion_script,
+        "timeout_height": timeout_height,
+        "transfer_id": hex::encode(transfer_id),
+        "op_nonce": nonce,
+        "op_expiry": expiry,
+        "signature": hex::encode(&witness.stack[0]),
+    })
+}
+
+/// The witness of a signed InvoiceLock or OnchainLock, which its request carries whole.
+pub fn lock_witness(signed: &LedgerOperation) -> &deposits_protocol::types::DescriptorWitness {
+    match signed {
+        LedgerOperation::InvoiceLock { witness, .. }
+        | LedgerOperation::OnchainLock { witness, .. } => witness,
+        _ => unreachable!("signing keeps the variant"),
+    }
 }
 
 #[cfg(test)]
@@ -723,8 +803,8 @@ mod tests {
             witness: DescriptorWitness::new(),
             commitment: None,
         };
-        let signed = sign_op(proto.clone(), &sk).expect("InvoiceLock is signature-bearing");
-        let sighash = crate::dep16::operations::operation_sighash(&proto).unwrap();
+        let signed = sign_op(proto.clone(), &sk, None).expect("InvoiceLock is signature-bearing");
+        let sighash = crate::dep16::operations::operation_sighash(&proto, None).unwrap();
 
         let witness = match &signed {
             LedgerOperation::InvoiceLock { witness, .. } => witness,
@@ -749,6 +829,6 @@ mod tests {
             deposit_id: [0xde; 16],
             commitment: None,
         };
-        assert!(sign_op(close, &sk).is_none());
+        assert!(sign_op(close, &sk, None).is_none());
     }
 }

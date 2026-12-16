@@ -22,6 +22,7 @@
 use bitcoin::PublicKey;
 use deposits_protocol::messages::LedgerOperation;
 use deposits_protocol::types::DescriptorWitness;
+use deposits_protocol::signing_form::BoundLedger;
 use deposits_protocol::Authorizer;
 
 use super::{
@@ -29,6 +30,24 @@ use super::{
 };
 use miniscript::calculus::ast::BTerm;
 use miniscript::calculus::Signature as Dep16Signature;
+
+/// The verifier of signatures in one form of the operation preimage (DEP-17 §"the ledger-bound
+/// preimage"): the calculus hands every signature check the `0x01` preimage, and this puts it in the
+/// form the ledger takes.
+struct InForm<'a>(&'a EcdsaVerifier, BoundLedger);
+
+impl Dep16Verifier<PublicKey> for InForm<'_> {
+    fn verify_signature(&self, key: &PublicKey, sig: &Dep16Signature, message: &[u8]) -> bool {
+        let message = operations::in_form(message, self.1);
+        self.0.verify_signature(key, sig, &message)
+    }
+    fn key_hashes_to(&self, key: &PublicKey, hash: &miniscript::calculus::HashValue) -> bool {
+        self.0.key_hashes_to(key, hash)
+    }
+    fn point_is_scalar_image(&self, point: &PublicKey, scalar: &[u8; 32]) -> bool {
+        self.0.point_is_scalar_image(point, scalar)
+    }
+}
 
 /// dep-16-backed `Authorizer`. Holds a single ECDSA verifier; produces verdicts by
 /// evaluating the calculus on the operation's translated form.
@@ -51,8 +70,14 @@ impl Dep16Authorizer {
 }
 
 impl Authorizer for Dep16Authorizer {
-    fn authorize(&self, descriptor: &str, operation: &LedgerOperation) -> bool {
-        authorize_inner(&self.verifier, descriptor, operation).unwrap_or(false)
+    fn authorize(
+        &self,
+        descriptor: &str,
+        operation: &LedgerOperation,
+        bound: BoundLedger,
+    ) -> bool {
+        let verifier = InForm(&self.verifier, bound);
+        authorize_inner(&verifier, descriptor, operation).unwrap_or(false)
     }
 
     fn validate_descriptor(&self, descriptor: &str) -> Option<String> {
@@ -89,15 +114,18 @@ impl Dep16Authorizer {
     /// - admission-time receive on a `receive_requires_sig` deposit (invoice / offer creation)
     ///   — pass `transfer_id = None`
     /// - destination-side receive on a transfer release — pass `transfer_id = Some(...)`
+    ///
+    /// `bound` is the form the deposit's ledger takes.
     pub fn authorize_receive(
         &self,
         descriptor: &str,
         deposit_id: &deposits_protocol::types::DepositId,
         transfer_id: Option<&[u8]>,
         receive_witness: &ReceiveWitness,
+        bound: BoundLedger,
     ) -> bool {
         authorize_receive_inner(
-            &self.verifier,
+            &InForm(&self.verifier, bound),
             descriptor,
             deposit_id,
             transfer_id,
@@ -108,7 +136,7 @@ impl Dep16Authorizer {
 }
 
 fn authorize_receive_inner(
-    verifier: &EcdsaVerifier,
+    verifier: &InForm<'_>,
     descriptor: &str,
     deposit_id: &deposits_protocol::types::DepositId,
     transfer_id: Option<&[u8]>,
@@ -143,7 +171,7 @@ fn authorize_receive_inner(
 /// have one). Phase 4 keeps the "unauthorized on any error" stance from the legacy
 /// `verify_witness` path; phase 5 may surface specific errors as conformance violations.
 fn authorize_inner(
-    verifier: &EcdsaVerifier,
+    verifier: &InForm<'_>,
     descriptor: &str,
     operation: &LedgerOperation,
 ) -> Option<bool> {
@@ -207,7 +235,7 @@ fn extract_witness(op: &LedgerOperation) -> Option<&DescriptorWitness> {
 /// the evaluator only needs *some* satisfying entry per obligation, so duplicate
 /// bindings can't change a verdict.
 fn stack_to_keyed(
-    verifier: &EcdsaVerifier,
+    verifier: &InForm<'_>,
     descriptor: &miniscript::calculus::Descriptor<PublicKey>,
     stack: &[Vec<u8>],
     preimage: &[u8],
@@ -476,7 +504,7 @@ mod tests {
         };
 
         assert!(
-            auth.authorize(&descriptor, &op_signed),
+            auth.authorize(&descriptor, &op_signed, None),
             "owner-signed rotation must be authorized"
         );
     }
@@ -510,7 +538,7 @@ mod tests {
             witness: DescriptorWitness { stack: vec![sig.0] },
         };
         assert!(
-            !auth.authorize(&descriptor, &op_signed),
+            !auth.authorize(&descriptor, &op_signed, None),
             "impostor-signed rotation must be rejected",
         );
     }
@@ -549,7 +577,7 @@ mod tests {
             },
         };
         assert!(
-            !auth.authorize(&descriptor, &op_b),
+            !auth.authorize(&descriptor, &op_b, None),
             "signature over a different op must not authorize this one",
         );
     }
@@ -592,7 +620,7 @@ mod tests {
             },
         };
         assert!(
-            auth.authorize(&descriptor, &op_signed),
+            auth.authorize(&descriptor, &op_signed, None),
             "2-of-3 with two sigs must satisfy the threshold",
         );
 
@@ -607,7 +635,7 @@ mod tests {
             },
         };
         assert!(
-            !auth.authorize(&descriptor, &only_a),
+            !auth.authorize(&descriptor, &only_a, None),
             "2-of-3 with one sig must NOT satisfy the threshold",
         );
     }
@@ -641,13 +669,13 @@ mod tests {
             witness: DescriptorWitness::new(),
             commitment: None,
         };
-        assert!(!auth.authorize(&descriptor, &fulfill));
+        assert!(!auth.authorize(&descriptor, &fulfill, None));
 
         let close = LedgerOperation::DepositClose {
             deposit_id: dummy_deposit_id(),
             commitment: None,
         };
-        assert!(!auth.authorize(&descriptor, &close));
+        assert!(!auth.authorize(&descriptor, &close, None));
     }
 
     /// HTLC release: a `TransferComplete` whose script_witness reveals the
@@ -672,7 +700,7 @@ mod tests {
             dest_commitment: None,
         };
         assert!(
-            auth.authorize(&completion_script, &good),
+            auth.authorize(&completion_script, &good, None),
             "correct preimage must satisfy sha256 lock"
         );
 
@@ -685,7 +713,7 @@ mod tests {
             dest_commitment: None,
         };
         assert!(
-            !auth.authorize(&completion_script, &bad),
+            !auth.authorize(&completion_script, &bad, None),
             "wrong preimage must NOT satisfy sha256 lock"
         );
 
@@ -696,7 +724,7 @@ mod tests {
             dest_commitment: None,
         };
         assert!(
-            !auth.authorize(&completion_script, &empty),
+            !auth.authorize(&completion_script, &empty, None),
             "empty witness must NOT satisfy sha256 lock"
         );
     }
@@ -719,7 +747,7 @@ mod tests {
             dest_commitment: None,
         };
         assert!(
-            auth.authorize(&completion_script, &good),
+            auth.authorize(&completion_script, &good, None),
             "matching scalar must satisfy pointlock"
         );
 
@@ -733,7 +761,7 @@ mod tests {
             dest_commitment: None,
         };
         assert!(
-            !auth.authorize(&completion_script, &bad),
+            !auth.authorize(&completion_script, &bad, None),
             "scalar for a different point must NOT satisfy pointlock"
         );
     }
@@ -773,7 +801,7 @@ mod tests {
             dest_commitment: None,
         };
         assert!(
-            auth.authorize(&script, &both),
+            auth.authorize(&script, &both, None),
             "preimage + signature must satisfy the combined lock"
         );
 
@@ -786,7 +814,7 @@ mod tests {
             dest_commitment: None,
         };
         assert!(
-            !auth.authorize(&script, &only_preimage),
+            !auth.authorize(&script, &only_preimage, None),
             "preimage alone must NOT satisfy and(hashlock, pk)"
         );
     }

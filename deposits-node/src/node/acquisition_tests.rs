@@ -1465,6 +1465,105 @@ async fn the_coin_that_pays_is_not_pledged() {
     assert!(w.w.node.pledge_exclusion(&other).taken.contains(&coin));
 }
 
+/// `t`'s own fork of `c` at `lvs`, judged under `ruleset`, held as its dispute.
+fn hold_fork(t: &TestNode, c: &Chain, lvs: u64, ruleset: &str) -> String {
+    let mut l = deposits_core::ledger::Ledger::from_export(
+        deposits_core::validation::LedgerExport::new(
+            c.id,
+            0,
+            c.opener,
+            c.reserves.clone(),
+            c.updates.clone(),
+            c.updates.last().unwrap().block_height,
+        ),
+    )
+    .unwrap();
+    l.state.parent_pubkey = t.pk();
+    l.state.active_ruleset_name = ruleset.into();
+    let key = crate::handler::DepositsHandler::fork_tracking_key(&hex::encode(c.id), lvs, &t.pk());
+    let held = std::sync::Arc::new(std::sync::RwLock::new(l));
+    t.node.handler.ledgers.lock().unwrap().insert(key.clone(), held);
+    key
+}
+
+/// DEP-06 "What a yield must say", reason 1 under `confirmed-vault-v10`: whose claim a `lost_to`
+/// names is read from its witness. The winner's claim pays the very address this loser declared: the
+/// loser yields, naming it, where `yield-evidence-v9` took the claim for its own. And the winner, naming its own claim, is stopped by its own judge. Both abuses in the
+/// judge: `yield_evidence.json`, its `claim_witness` cases.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_paying_a_losers_address_is_the_winners_by_its_witness() {
+    for (ruleset, v10) in [("yield-evidence-v9", false), ("confirmed-vault-v10", true)] {
+        let w = World::new(4, RES, 25_000_000).await;
+        let loser = &w.ms[0];
+        let lvs = w
+            .chain
+            .ops()
+            .iter()
+            .position(|o| matches!(o, LedgerOperation::DisputeEnter { .. }))
+            .unwrap();
+        let net_ = bitcoin::Network::Regtest;
+        let paid = bitcoin::Address::from_script(&w.w.script(), net_).unwrap();
+        let pledge = w.net.chain.fund(loser.script(), 60_000);
+        let mut c = w.chain.clone();
+        let winners = c.updates.split_off(lvs);
+        let enter = ops(&winners).remove(0);
+        c.push(&loser.kp, enter, 1801, &[]);
+        c.push(
+            &loser.kp,
+            LedgerOperation::DisputeArmed {
+                armed_block: 1802,
+                commitment_hash: [2; 20],
+                target_reserves: paid.to_string(),
+                replacement_collateral: Some(deposits_core::messages::ReplacementCollateral {
+                    txid: *pledge.txid.as_ref(),
+                    vout: pledge.vout,
+                    amount: 60_000,
+                }),
+                rearm_round: None,
+            },
+            1802,
+            &[],
+        );
+        let key = hold_fork(loser, &c, lvs as u64 - 1, ruleset);
+        let arm = c.updates.last().unwrap();
+        let node = &loser.node;
+        let lost = node.lost_to_another(&w.id, arm);
+        let named: [u8; 32] = *w.claim.txid.as_ref();
+        let lost_to = LedgerOperation::DisputeYield {
+            lost_to: Some(named),
+            reestablished: None,
+            excluded_by: None,
+            superseded_by: None,
+        };
+        assert_eq!(lost.map(|a| a.claim), v10.then_some(named), "{ruleset}");
+        if v10 {
+            let said = node.publish_custody_yield(&w.id, arm, lost_to.clone()).await;
+            said.unwrap();
+            let fork = node.handler.ledgers.lock().unwrap()[&key].clone();
+            let last = fork.read().unwrap().history.last().cloned().unwrap();
+            assert_eq!(ops(&[last]), vec![lost_to.clone()]);
+        }
+
+        // The winner's fork, as it stood armed.
+        let mut c = w.chain.clone();
+        c.updates.truncate(lvs + 3);
+        let key = hold_fork(&w.w, &c, lvs as u64 - 1, ruleset);
+        let held = w.w.node.handler.ledgers.lock().unwrap()[&key].clone();
+        let history = held.read().unwrap().history.clone();
+        let tip = history.last().unwrap();
+        let judged = w.w.node.yield_self_check_or_hold(
+            &w.id,
+            &history,
+            &w.w.pk(),
+            tip,
+            &lost_to,
+            w.net.chain.tip(),
+        );
+        let refused = judged.err().map(|e| format!("{e:?}")).unwrap_or_default();
+        assert_eq!(refused.contains("Invalid"), v10, "{ruleset}: {refused}");
+    }
+}
+
 /// A cosigned offer of `cosigner`'s for a deposit on `c` paid by (`txid`, 0) in block 40, and the
 /// update at `proof_sequence` that should have followed its credit.
 fn offer_proof(

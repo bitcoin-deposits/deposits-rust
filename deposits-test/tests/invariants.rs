@@ -277,7 +277,7 @@ fn invariant_c1_witness_validity() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let good_op = deposits_core::signing::sign_op(good_proto, &user_sk)
+    let good_op = deposits_core::signing::sign_op(good_proto, &user_sk, None)
         .expect("InvoiceLock signs via dep-17 preimage");
     let (_, good_violations) = state.apply_with_verifier(&good_op, &authorizer, 0).unwrap();
     eprintln!("violations: {:?}", good_violations);
@@ -297,7 +297,7 @@ fn invariant_c1_witness_validity() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let bad_op = deposits_core::signing::sign_op(bad_proto, &attacker_sk)
+    let bad_op = deposits_core::signing::sign_op(bad_proto, &attacker_sk, None)
         .expect("InvoiceLock signs via dep-17 preimage");
     let (_, bad_violations) = state.apply_with_verifier(&bad_op, &authorizer, 0).unwrap();
     assert!(
@@ -376,7 +376,7 @@ fn invariant_c3_signature_binding() {
     let deposit_id = compute_deposit_id(&descriptor);
 
     let preimage = |op: &LedgerOperation| {
-        deposits_core::dep16::operations::operation_sighash(op)
+        deposits_core::dep16::operations::operation_sighash(op, None)
             .expect("test op has a dep-17 preimage")
     };
 
@@ -704,7 +704,7 @@ fn invariant_s3_balance_non_negative() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &user.secret_key)
+    let op = deposits_core::signing::sign_op(proto, &user.secret_key, None)
         .expect("InvoiceLock signs via dep-17 preimage");
     let result = net.op_mut("alice").ledger.apply_operation(&op);
 

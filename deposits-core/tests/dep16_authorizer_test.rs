@@ -384,7 +384,7 @@ fn sign_op_invoice_lock_authorized_by_dep16() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &sk).expect("InvoiceLock is signable");
+    let op = deposits_core::signing::sign_op(proto, &sk, None).expect("InvoiceLock is signable");
     assert_authorizer_accepts(&state, &op, "InvoiceLock");
 }
 
@@ -402,7 +402,7 @@ fn sign_op_onchain_lock_authorized_by_dep16() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &sk).expect("OnchainLock is signable");
+    let op = deposits_core::signing::sign_op(proto, &sk, None).expect("OnchainLock is signable");
     assert_authorizer_accepts(&state, &op, "OnchainLock");
 }
 
@@ -431,7 +431,7 @@ fn sign_op_transfer_lock_authorized_by_dep16() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &sk).expect("TransferLock is signable");
+    let op = deposits_core::signing::sign_op(proto, &sk, None).expect("TransferLock is signable");
     assert_authorizer_accepts(&state, &op, "TransferLock");
 }
 
@@ -446,7 +446,7 @@ fn sign_op_deposit_key_rotate_authorized_by_dep16() {
         expiry: u32::MAX,
         witness: DescriptorWitness::new(),
     };
-    let op = deposits_core::signing::sign_op(proto, &sk).expect("DepositKeyRotate is signable");
+    let op = deposits_core::signing::sign_op(proto, &sk, None).expect("DepositKeyRotate is signable");
     assert_authorizer_accepts(&state, &op, "DepositKeyRotate");
 }
 
@@ -473,7 +473,7 @@ fn dep17_invoice_lock_sighash_pinned() {
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let sighash = deposits_core::dep16::operations::operation_sighash(&op).unwrap();
+    let sighash = deposits_core::dep16::operations::operation_sighash(&op, None).unwrap();
     assert_eq!(
         hex::encode(sighash),
         "60317ef178dce942d76273d3873c9f7a945906b31209d25db69c72fc4428251c",
@@ -497,7 +497,7 @@ fn dep17_receive_op_sighash_pinned() {
 
     // No transfer_id (admission-time receive on make_invoice / make_offer).
     let sighash_no_tx =
-        deposits_core::dep16::operations::receive_op_sighash(&did, 42_u64, u32::MAX, None);
+        deposits_core::dep16::operations::receive_op_sighash(&did, 42_u64, u32::MAX, None, None);
     assert_eq!(
         hex::encode(sighash_no_tx),
         "ea8dbd030cbe8b4734dbf277cac107c2db62e47883e02e58c58e4ed1e3b1072e",
@@ -512,6 +512,7 @@ fn dep17_receive_op_sighash_pinned() {
         42_u64,
         u32::MAX,
         Some(&transfer_id),
+        None,
     );
     assert_eq!(
         hex::encode(sighash_with_tx),
@@ -561,7 +562,7 @@ mod authorize_receive {
         let nonce = 1;
         let expiry = u32::MAX;
 
-        let sighash = receive_op_sighash(&did, nonce, expiry, None);
+        let sighash = receive_op_sighash(&did, nonce, expiry, None, None);
         let witness = ReceiveWitness {
             nonce,
             expiry,
@@ -569,7 +570,7 @@ mod authorize_receive {
         };
 
         let auth = Dep16Authorizer::new();
-        assert!(auth.authorize_receive(&descriptor, &did, None, &witness));
+        assert!(auth.authorize_receive(&descriptor, &did, None, &witness, None));
     }
 
     /// A signature from a key the descriptor doesn't reference is rejected.
@@ -584,7 +585,7 @@ mod authorize_receive {
         let nonce = 1;
         let expiry = u32::MAX;
 
-        let sighash = receive_op_sighash(&did, nonce, expiry, None);
+        let sighash = receive_op_sighash(&did, nonce, expiry, None, None);
         let witness = ReceiveWitness {
             nonce,
             expiry,
@@ -592,7 +593,7 @@ mod authorize_receive {
         };
 
         let auth = Dep16Authorizer::new();
-        assert!(!auth.authorize_receive(&descriptor, &did, None, &witness));
+        assert!(!auth.authorize_receive(&descriptor, &did, None, &witness, None));
     }
 
     /// Cross-deposit replay: a signature made over the preimage for deposit A
@@ -605,7 +606,7 @@ mod authorize_receive {
         let did_a = [0xAA; 16];
         let did_b = [0xBB; 16];
 
-        let sighash = receive_op_sighash(&did_a, 1, u32::MAX, None);
+        let sighash = receive_op_sighash(&did_a, 1, u32::MAX, None, None);
         let witness = ReceiveWitness {
             nonce: 1,
             expiry: u32::MAX,
@@ -614,11 +615,11 @@ mod authorize_receive {
 
         let auth = Dep16Authorizer::new();
         assert!(
-            auth.authorize_receive(&descriptor, &did_a, None, &witness),
+            auth.authorize_receive(&descriptor, &did_a, None, &witness, None),
             "sanity: witness must authorize against the deposit it was signed for"
         );
         assert!(
-            !auth.authorize_receive(&descriptor, &did_b, None, &witness),
+            !auth.authorize_receive(&descriptor, &did_b, None, &witness, None),
             "same witness against a different deposit_id must be rejected"
         );
     }
@@ -634,7 +635,7 @@ mod authorize_receive {
 
         // Sign for nonce=1, but advertise nonce=2 in the witness. The node
         // builds the preimage with nonce=2 and the signature doesn't match.
-        let sighash_signed_for = receive_op_sighash(&did, 1, u32::MAX, None);
+        let sighash_signed_for = receive_op_sighash(&did, 1, u32::MAX, None, None);
         let witness = ReceiveWitness {
             nonce: 2,
             expiry: u32::MAX,
@@ -642,7 +643,7 @@ mod authorize_receive {
         };
 
         let auth = Dep16Authorizer::new();
-        assert!(!auth.authorize_receive(&descriptor, &did, None, &witness));
+        assert!(!auth.authorize_receive(&descriptor, &did, None, &witness, None));
     }
 
     /// Cross-transfer replay: a signature made for transfer T1's release must
@@ -655,7 +656,7 @@ mod authorize_receive {
         let transfer_a = [0xAA; 32];
         let transfer_b = [0xBB; 32];
 
-        let sighash = receive_op_sighash(&did, 1, u32::MAX, Some(&transfer_a));
+        let sighash = receive_op_sighash(&did, 1, u32::MAX, Some(&transfer_a), None);
         let witness = ReceiveWitness {
             nonce: 1,
             expiry: u32::MAX,
@@ -664,11 +665,11 @@ mod authorize_receive {
 
         let auth = Dep16Authorizer::new();
         assert!(
-            auth.authorize_receive(&descriptor, &did, Some(&transfer_a), &witness),
+            auth.authorize_receive(&descriptor, &did, Some(&transfer_a), &witness, None),
             "sanity: witness must authorize against the transfer it was signed for"
         );
         assert!(
-            !auth.authorize_receive(&descriptor, &did, Some(&transfer_b), &witness),
+            !auth.authorize_receive(&descriptor, &did, Some(&transfer_b), &witness, None),
             "same witness against a different transfer_id must be rejected"
         );
     }
@@ -683,7 +684,7 @@ mod authorize_receive {
         let transfer_id = [0xAA; 32];
 
         // Signed WITHOUT transfer_id.
-        let sighash = receive_op_sighash(&did, 1, u32::MAX, None);
+        let sighash = receive_op_sighash(&did, 1, u32::MAX, None, None);
         let witness = ReceiveWitness {
             nonce: 1,
             expiry: u32::MAX,
@@ -692,7 +693,7 @@ mod authorize_receive {
 
         let auth = Dep16Authorizer::new();
         assert!(
-            !auth.authorize_receive(&descriptor, &did, Some(&transfer_id), &witness),
+            !auth.authorize_receive(&descriptor, &did, Some(&transfer_id), &witness, None),
             "no-transfer signature against transfer-bearing receive must be rejected"
         );
     }
@@ -713,7 +714,7 @@ mod authorize_receive {
         let did = [0xCC; 16];
         let nonce = 1;
         let expiry = u32::MAX;
-        let sighash = receive_op_sighash(&did, nonce, expiry, None);
+        let sighash = receive_op_sighash(&did, nonce, expiry, None, None);
 
         // Two-signer witness (a + b) authorizes.
         let two_sig_witness = ReceiveWitness {
@@ -728,7 +729,7 @@ mod authorize_receive {
         };
         let auth = Dep16Authorizer::new();
         assert!(
-            auth.authorize_receive(&descriptor, &did, None, &two_sig_witness),
+            auth.authorize_receive(&descriptor, &did, None, &two_sig_witness, None),
             "2 of 3 signatures must satisfy pk_threshold(2, ...)"
         );
 
@@ -739,7 +740,7 @@ mod authorize_receive {
             signatures: one_sig(pk_a, sign(&sk_a, &sighash)),
         };
         assert!(
-            !auth.authorize_receive(&descriptor, &did, None, &one_sig_witness),
+            !auth.authorize_receive(&descriptor, &did, None, &one_sig_witness, None),
             "1 of 3 signatures must not satisfy pk_threshold(2, ...)"
         );
     }
@@ -758,6 +759,6 @@ mod authorize_receive {
         };
 
         let auth = Dep16Authorizer::new();
-        assert!(!auth.authorize_receive(&descriptor, &did, None, &witness));
+        assert!(!auth.authorize_receive(&descriptor, &did, None, &witness, None));
     }
 }

@@ -1037,7 +1037,7 @@ fn build_onchain_lock(
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    deposits_core::signing::sign_op(proto, source_sk)
+    deposits_core::signing::sign_op(proto, source_sk, None)
         .expect("OnchainLock signs via dep-17 preimage")
 }
 
@@ -1064,7 +1064,7 @@ fn build_invoice_lock(
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, source_sk)
+    let op = deposits_core::signing::sign_op(proto, source_sk, None)
         .expect("InvoiceLock signs via dep-17 preimage");
     (op, payment_id)
 }
@@ -1105,7 +1105,7 @@ fn build_transfer_lock(
         witness: DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, source_sk)
+    let op = deposits_core::signing::sign_op(proto, source_sk, None)
         .expect("TransferLock signs via dep-17 preimage");
     (op, transfer_id)
 }

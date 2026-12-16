@@ -88,33 +88,16 @@ async fn submit_transfer_lock(
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, source_sk)
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
-        }
-        _ => unreachable!("sign_op preserves variant"),
-    };
-
-    let params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(source_deposit_id),
-        "destination_deposit_id": hex::encode(dest_deposit_id),
-        "amount": amount_msats,
-        "fee": operator_fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
-
-    let req_id = transport
-        .send_ledger_request(ledger_id, "transfer_lock", params)
-        .await?;
-    let resp = transport.wait_for_response(&req_id, 10_000).await?;
+    let resp = super::signed::send_signed(
+        transport,
+        ledger_id,
+        "transfer_lock",
+        proto,
+        source_sk,
+        10_000,
+        super::signed::transfer_lock_params,
+    )
+    .await?;
     if !resp.success {
         return Err(format!(
             "transfer_lock rejected: {}",

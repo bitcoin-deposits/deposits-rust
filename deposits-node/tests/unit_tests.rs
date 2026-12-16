@@ -634,7 +634,7 @@ fn invoice_lock_preimage(deposit_id: [u8; 16], payment_id: [u8; 32], amount: u64
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    deposits_core::dep16::operations::operation_sighash(&op)
+    deposits_core::dep16::operations::operation_sighash(&op, None)
         .expect("InvoiceLock has a dep-17 preimage")
 }
 
@@ -661,7 +661,7 @@ fn transfer_lock_preimage(
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    deposits_core::dep16::operations::operation_sighash(&op)
+    deposits_core::dep16::operations::operation_sighash(&op, None)
         .expect("TransferLock has a dep-17 preimage")
 }
 
@@ -683,7 +683,7 @@ fn withdrawal_preimage(
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    deposits_core::dep16::operations::operation_sighash(&op)
+    deposits_core::dep16::operations::operation_sighash(&op, None)
         .expect("OnchainLock has a dep-17 preimage")
 }
 

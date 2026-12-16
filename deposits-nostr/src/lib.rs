@@ -937,6 +937,12 @@ pub struct LedgerAdvertisement {
     /// Current reserves address (for verification)
     pub reserves_address: String,
 
+    /// The ledger's active ruleset (DEP-18): which form of the operation preimage a depositor signs
+    /// here (DEP-17 §"the ledger-bound preimage"). Empty on advertisements of earlier releases, none
+    /// of whose ledgers is under that rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ruleset: String,
+
     /// Human-readable name for the operator/custodian
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_name: Option<String>,
@@ -1315,6 +1321,7 @@ impl LedgerAdvertisement {
             operator_pubkey,
             delegate_pubkey: String::new(),
             reserves_address,
+            ruleset: String::new(),
             operator_name: None,
             description: None,
             // Custody fee defaults to the project-wide 2%/yr + 120 sat/yr
@@ -4042,6 +4049,13 @@ impl NostrTransport {
 
         // Sort by timestamp descending (newest first)
         ads.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+        for ad in &ads {
+            deposits_protocol::signing_form::note_ruleset(
+                &ad.ledger_id,
+                &ad.ruleset,
+                ad.timestamp,
+            );
+        }
 
         Ok(ads)
     }
@@ -4436,6 +4450,7 @@ impl NostrTransport {
             if let Ok(mut ad) = serde_json::from_str::<LedgerAdvertisement>(&event.content) {
                 ad.event_id = event.id.to_hex();
                 ad.timestamp = event.created_at.as_u64();
+                deposits_protocol::signing_form::note_ruleset(ledger_id, &ad.ruleset, ad.timestamp);
                 return Ok(Some(ad));
             }
         }

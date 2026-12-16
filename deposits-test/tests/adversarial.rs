@@ -142,7 +142,7 @@ fn attack_withdraw_exceeds_balance() {
         witness: deposits_protocol::DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &user.secret_key)
+    let op = deposits_core::signing::sign_op(proto, &user.secret_key, None)
         .expect("OnchainLock signs via dep-17 preimage");
 
     let result = net.op_mut("alice").ledger.apply_operation(&op);
@@ -183,7 +183,7 @@ fn attack_forged_invoice_witness() {
         witness: deposits_protocol::DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &attacker_key.secret_key)
+    let op = deposits_core::signing::sign_op(proto, &attacker_key.secret_key, None)
         .expect("InvoiceLock signs via dep-17 preimage");
 
     // apply_with_verifier must surface a violation (operator path)
@@ -367,7 +367,7 @@ fn attack_drain_via_overlapping_locks() {
         witness: deposits_protocol::DescriptorWitness::new(),
         commitment: None,
     };
-    let op = deposits_core::signing::sign_op(proto, &user.secret_key)
+    let op = deposits_core::signing::sign_op(proto, &user.secret_key, None)
         .expect("InvoiceLock signs via dep-17 preimage");
     let result = net.op_mut("alice").ledger.apply_operation(&op);
 

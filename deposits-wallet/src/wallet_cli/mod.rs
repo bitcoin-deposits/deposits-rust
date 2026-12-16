@@ -6,6 +6,7 @@ pub mod escalate;
 pub mod ledger;
 pub mod payments;
 pub mod regtest;
+pub mod signed;
 pub mod swap;
 
 use bitcoin::hashes::{sha256, Hash};

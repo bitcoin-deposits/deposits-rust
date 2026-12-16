@@ -1157,6 +1157,7 @@ async fn ledger_advertise(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
         // Use the node's existing transport to avoid ephemeral connection race
         // where a new transport disconnects before the relay processes the write.
+        ad.ruleset = node.ruleset_of(&ad.ledger_id);
         let event_id = node.nostr.publish_ledger_advertisement(&ad).await?;
         println!("Advertisement published!");
         println!("  Event ID: {}", event_id);

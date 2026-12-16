@@ -252,7 +252,7 @@ mod tests {
         let held = |y: &LedgerOperation, confirmed: bool| {
             let h = vec![a.clone(), signed(&me, 11, a.chain_hash(), y, 101)];
             let c = move |t: &bitcoin::Txid| confirmed && t.to_byte_array() == named;
-            fork_holds(&fork_events(&h, &me.public_key(), &c), false, &[]).0.len()
+            fork_holds(&fork_events(&h, &me.public_key(), &c, &|_| true), false, &[]).0.len()
         };
         let lost_to = LedgerOperation::DisputeYield {
             lost_to: Some(named),
@@ -271,6 +271,15 @@ mod tests {
         assert_eq!(held(&excluded_by, false), 1, "excluded_by unconfirmed: held");
         assert_eq!(held(&excluded_by, true), 0, "excluded_by confirmed: freed");
         assert_eq!(held(&LedgerOperation::dispute_yield(), false), 0, "a reasonless yield: freed");
+        // confirmed-vault-v10: a confirmed claim its witness says is ours frees nothing; whose an
+        // `excluded_by` is, nobody asks.
+        let ours = |y: &LedgerOperation| {
+            let h = vec![a.clone(), signed(&me, 11, a.chain_hash(), y, 101)];
+            let events = fork_events(&h, &me.public_key(), &|_| true, &|_| false);
+            fork_holds(&events, false, &[]).0.len()
+        };
+        assert_eq!(ours(&lost_to), 1, "lost_to our own claim: the pledge is held");
+        assert_eq!(ours(&excluded_by), 0, "excluded_by: freed");
     }
 
     /// ref6's disk: our arm at the tip, `lottery_completed`, our yield on the relay.
@@ -428,7 +437,7 @@ mod tests {
         assert_eq!(&ref6.serialize()[..8], &hex::decode("02a417593a974f4f").unwrap()[..]);
         assert_eq!(ledger.state.dispute_state, deposits_core::types::DisputeState::Armed);
         let tip = armed_round1_tip(&ledger.history, &ref6).expect("tip is ref6's round-1 arm").clone();
-        let held = |h: &[SignedLedgerUpdate]| super::super::dispute::fork_holds(&super::super::dispute::fork_events(h, &ref6, &|_| false), false, &[]).0;
+        let held = |h: &[SignedLedgerUpdate]| super::super::dispute::fork_holds(&super::super::dispute::fork_events(h, &ref6, &|_| false, &|_| true), false, &[]).0;
         assert_eq!(held(&ledger.history).len(), 1, "the arm holds its pledge");
 
         // The relay's yield, as published: ref6's, chained onto the arm, at arm+1.

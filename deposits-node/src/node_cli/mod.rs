@@ -1131,6 +1131,7 @@ pub async fn auto_advertise_ledger(
 
     // Use the node's existing transport — avoids ephemeral connection race where
     // a new transport disconnects before the relay processes the write.
+    ad.ruleset = node.ruleset_of(&ad.ledger_id);
     match node.nostr.publish_ledger_advertisement(&ad).await {
         Ok(_) => println!("  Advertised ledger for wallet discovery"),
         Err(e) => eprintln!("  Warning: Failed to advertise ledger: {}", e),
@@ -1321,6 +1322,7 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
         }
         ad.max_deposit_balance_msats = node.max_deposit_balance_msats();
 
+        ad.ruleset = node.ruleset_of(&ad.ledger_id);
         match node.nostr.publish_ledger_advertisement(&ad).await {
             Ok(_) => {
                 published += 1;

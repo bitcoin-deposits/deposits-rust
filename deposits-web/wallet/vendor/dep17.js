@@ -109,9 +109,16 @@ function taggedHash(tag, msg) {
 
 // op = { op_type: string, args: {[name]: value}, deposit_id: Uint8Array(16|32),
 //        nonce: u64 (Number/BigInt), expiry: u32 (Number) }
-function operationPreimage(op) {
+// `form`: the 32-byte id of the ledger the signature is for, when that ledger is under
+// confirmed-vault-v10 (version 0x02, "the ledger-bound preimage"); null for version 0x01.
+function operationPreimage(op, form = null) {
   const out = [];
-  out.push(new Uint8Array([0x01])); // version
+  if (form) {
+    if (form.length !== 32) throw new Error(`ledger id must be 32 bytes, got ${form.length}`);
+    out.push(new Uint8Array([0x02]), form);
+  } else {
+    out.push(new Uint8Array([0x01]));
+  }
   out.push(padDepositId(op.deposit_id));
   out.push(putBytes(new TextEncoder().encode(op.op_type)));
   const entries = Object.entries(op.args).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
@@ -209,8 +216,9 @@ export function buildReceiveOp({deposit_id, nonce, expiry, transfer_id}) {
 // Sign the dep-17 sighash of `op` with ECDSA (low-s, deterministic) under
 // `secretKey`. Returns a 64-byte compact signature suitable for the
 // DescriptorWitness stack — what Dep16Authorizer's EcdsaVerifier checks.
-export function signOp(op, secretKey) {
-  const preimage = operationPreimage(op);
+// `form` as for `operationPreimage`.
+export function signOp(op, secretKey, form = null) {
+  const preimage = operationPreimage(op, form);
   const sighash = operationSighash(preimage);
   const sig = secp.sign(sighash, secretKey);
   return sig.toCompactRawBytes();
@@ -218,8 +226,8 @@ export function signOp(op, secretKey) {
 
 // Convenience: returns the DescriptorWitness JSON shape ({stack: [hex]}) that
 // every operator handler expects in the `witness` request param.
-export function signOpAsWitness(op, secretKey) {
-  const sigBytes = signOp(op, secretKey);
+export function signOpAsWitness(op, secretKey, form = null) {
+  const sigBytes = signOp(op, secretKey, form);
   const hex = Array.from(sigBytes).map(b => b.toString(16).padStart(2, '0')).join('');
   return { stack: [hex] };
 }
@@ -234,8 +242,8 @@ export function signOpAsWitness(op, secretKey) {
 // any combination that satisfies the descriptor's threshold.
 //
 // Wire format spec: RECEIVE-WITNESS.md (workspace root).
-export function signReceiveWitness(op, signers) {
-  const preimage = operationPreimage(op);
+export function signReceiveWitness(op, signers, form = null) {
+  const preimage = operationPreimage(op, form);
   const sighash = operationSighash(preimage);
   const signatures = {};
   for (const {secretKey, publicKey} of signers) {
@@ -251,6 +259,44 @@ export function signReceiveWitness(op, signers) {
     expiry: op.expiry,
     signatures,
   };
+}
+
+// ---- which form a ledger takes ---------------------------------------------
+// Mirrors `deposits-protocol/src/signing_form.rs`.
+
+const LEDGER_BOUND_RULESETS = new Set(['confirmed-vault-v10']);
+const heard = new Map(); // ledger id hex -> { ruleset, at }
+
+// The ledger is on `ruleset`, as said at `at` (unix seconds) by its advertisement. Anything heard
+// later than that stands.
+export function noteRuleset(ledgerId, ruleset, at) {
+  const had = heard.get(ledgerId);
+  if (!had || had.at <= at) heard.set(ledgerId, { ruleset, at });
+}
+
+// The form to sign in for a ledger: its id, or null.
+export function formFor(ledgerId) {
+  if (!LEDGER_BOUND_RULESETS.has(heard.get(ledgerId)?.ruleset)) return null;
+  return Uint8Array.from(ledgerId.match(/../g), h => parseInt(h, 16));
+}
+
+// Read an operator's refusal, just received: true when it says the operation was signed in the
+// wrong form and `formFor` now gives another.
+export function noteRefusal(ledgerId, error) {
+  const named = /\[resign ruleset=([^\]]*)\]/.exec(error || '');
+  if (!named) return false;
+  const before = formFor(ledgerId) !== null;
+  noteRuleset(ledgerId, named[1], Math.floor(Date.now() / 1000));
+  return (formFor(ledgerId) !== null) !== before;
+}
+
+// `send(form)` signs in `form`, sends and returns the response. Sent again, once, when the operator
+// refuses because the ledger has moved to the other form. `send` must sign the same nonce, expiry
+// and ids both times: at most one of the two can then ever be on the ledger.
+export async function inLedgerForm(ledgerId, send) {
+  const response = await send(formFor(ledgerId));
+  if (!response.success && noteRefusal(ledgerId, response.error)) return send(formFor(ledgerId));
+  return response;
 }
 
 // Wallet-side helper: pick a fresh u64 op_nonce. The protocol's seen_nonces GC
