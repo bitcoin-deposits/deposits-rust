@@ -809,8 +809,7 @@ impl crate::Node {
                     let conf = l.state.confiscation_txid?;
                     let migration = l
                         .state
-                        .dormancy_accept
-                        .as_ref()
+                        .accept_taken_over()
                         .filter(|a| !a.resolved)
                         .and_then(|a| a.source.map(|s| (s, a.manifest_hash)));
                     (id.len() == 64).then(|| (id.clone(), l.history.clone(), conf, migration))
