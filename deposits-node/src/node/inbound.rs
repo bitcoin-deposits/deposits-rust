@@ -1,3 +1,4 @@
+use super::request_auth::About;
 use super::*;
 
 impl Node {
@@ -46,92 +47,19 @@ impl Node {
             }
         }
 
-        // Check if this request is for a ledger we own or have joined
+        // Who may ask, and about which ledgers: `request_auth::REQUESTS`.
         let is_our_ledger = self.has_ledger(&request.ledger_id)
             || self.has_ledger_by_reserves_key(&request.ledger_id);
-        let is_cross_ledger_sign = request.action == "custody_transfer_sign"
-            || request.action == "confiscation_sign"
-            || request.action == "forfeit_sweep_sign"
-            || request.action == "lottery_subset_attest"
-            || request.action == "lottery_rearm_sign"
-            || request.action == "acquisition_sign"
-            || request.action == "rotation_sign";
-        // cosign requests can come from ledgers where we're a quorum member
-        // (we may not have the full ledger locally, just a QuorumJoin record)
-        let is_cosign_request = request.action == "cosign_update"
-            || request.action == "cosign_offer"
-            || request.action == "cosign_invoice";
-        // Admin actions aren't tied to a ledger (e.g. ledger_open is
-        // about spinning one up). Gift-wrap unwrapping already populates
-        // gift_wrap_sender, and the handlers enforce via
-        // check_admin_authorized — skip the ledger ownership check.
-        let is_admin_request = matches!(
-            request.action.as_str(),
-            "ledger_open"
-                | "admin_status"
-                | "ledger_drop"
-                | "advertise_status"
-                | "advertise_set"
-                | "advertise_retract"
-                | "advertise_refresh"
-                | "liquidity_list"
-                | "liquidity_create"
-                | "liquidity_pause"
-                | "liquidity_resume"
-                | "liquidity_remove"
-                | "admin_buffer_open"
-                | "admin_buffer_fill"
-                | "admin_buffer_drain"
-                | "admin_buffer_list"
-        );
-
-        // Silently drop operator-only actions if we're not the operator
-        // (these are broadcast but only the operator should respond)
-        let operator_only_actions = [
-            "deposit_open",
-            "make_offer",
-            "withdraw",
-            "offer_status",
-            "balance_query",
-            "make_invoice",
-            "pay_invoice",
-            "quote_invoice",
-            "transfer_lock",
-            "transfer_complete",
-            "exit_request",
-            "exit_cancel",
-            "bump",
-            "complete_offer",
-            "deposit_credit",
-            "quorum_add",
-            "quorum_remove",
-            "quorum_join",
-            "quorum_begin",
-            "quorum_upgrade",
-            "dormancy_offer",
-            "dormancy_accept",
-            "dormancy_notice",
-            "dormancy_credit",
-            // consent_request targets the operator of the *member's*
-            // collateral ledger (`#l = member_ledger_id`). Any non-operator
-            // who happens to subscribe to that ledger (e.g. via the consent
-            // piggyback's add_interested_ledger) would otherwise process it
-            // and reply with a malformed `false / no error` response.
-            "consent_request",
-            "resync",
-        ];
-        if operator_only_actions.contains(&request.action.as_str())
-            && !self.is_operator_of_ledger(&request.ledger_id)
-        {
-            tracing::debug!(
-                "DROP not_operator: action={}, ledger={}...",
-                request.action,
-                &request.ledger_id[..16.min(request.ledger_id.len())]
-            );
-            return;
-        }
-
-        if !is_our_ledger && !is_cross_ledger_sign && !is_cosign_request && !is_admin_request {
+        let about = super::request_auth::request_rule(&request.action).map(|(_, about)| about);
+        let is_cosign_request = about == Some(About::Cosigned);
+        let ours_to_answer = match about {
+            // Broadcast, and only the operator answers.
+            Some(About::Operated) => self.is_operator_of_ledger(&request.ledger_id),
+            Some(About::Held) | None => is_our_ledger,
+            // We may know a ledger we cosign only by our QuorumJoin record: asked below.
+            Some(About::Cosigned) | Some(About::Any) | Some(About::Node) => true,
+        };
+        if !ours_to_answer {
             tracing::debug!(
                 "DROP not_ours: action={}, ledger={}...",
                 request.action,
@@ -177,6 +105,17 @@ impl Node {
             );
             return;
         }
+
+        // A cosign request is broadcast, and only quorum members answer.
+        if is_cosign_request && !self.is_quorum_member_of_ledger(&request.ledger_id) {
+            tracing::info!(
+                "DROP not_quorum_member: action={}, ledger={}...",
+                request.action,
+                &request.ledger_id[..16.min(request.ledger_id.len())]
+            );
+            return;
+        }
+        let refused = self.authorize_request(&request).err();
 
         // For cosign requests: drain any buffered ledger updates and
         // forward them to the relevant ledger's actor BEFORE checking
@@ -228,11 +167,9 @@ impl Node {
 
         // Process the request based on action
         let (success, result, error) = match request.action.as_str() {
-            "quorum_add" | "quorum_remove" | "quorum_join" | "quorum_begin" | "quorum_upgrade"
-                if self.check_quorum_authorized(&request).is_err() =>
-            {
-                let why = self.check_quorum_authorized(&request).unwrap_err();
-                tracing::warn!("Refusing {}", why);
+            _ if refused.is_some() => {
+                let why = refused.unwrap_or_default();
+                tracing::warn!("Refusing a request: {}", why);
                 (false, None, Some(why))
             }
             "deposit_open" => self.process_deposit_open_request(&request).await,
@@ -242,7 +179,6 @@ impl Node {
             "exit_request" => self.process_exit_request(&request, false).await,
             "exit_cancel" => self.process_exit_request(&request, true).await,
             "transfer_complete" => self.process_transfer_complete_request(&request).await,
-            "custody_transfer_sign" => self.process_custody_transfer_sign_request(&request).await,
             "confiscation_sign" => self.process_confiscation_sign_request(&request).await,
             "forfeit_sweep_sign" => self.process_forfeit_sweep_sign_request(&request).await,
             "lottery_subset_attest" => self.process_lottery_subset_attest_request(&request).await,
@@ -260,24 +196,20 @@ impl Node {
                     let mut seen = self.seen_lottery_reveals.lock().unwrap();
                     let list = seen.entry(request.ledger_id.clone()).or_default();
                     if !list.contains(&p) {
+                        // Anyone may send one; a genuine one is also a durable Kind 9106 event.
+                        const KEPT: usize = 256;
+                        if list.len() >= KEPT {
+                            list.remove(0);
+                        }
                         list.push(p);
                     }
                 }
-                // When we see another participant's reveal, auto-reveal ours
-                self.auto_reveal_preimage(&request.ledger_id).await;
+                // Ours follows only what DEP-06 Phase 3 waits for, a confirmed confiscation
+                // (`auto_reveal_on_confiscation`), never a request: a preimage out before that
+                // lets whoever arms or proposes next choose who wins.
                 (true, None, None) // No response needed
             }
             "cosign_update" => {
-                // Silently ignore if we're not a quorum member for this ledger
-                // (co-sign requests are broadcast, only quorum members should respond)
-                if !self.is_quorum_member_of_ledger(&request.ledger_id) {
-                    tracing::info!(
-                        "DROP not_quorum_member: action=cosign_update, ledger={}...",
-                        &request.ledger_id[..16.min(request.ledger_id.len())]
-                    );
-                    return;
-                }
-
                 // Wait-for-data: when inbound dispatch sees a cosign_update
                 // before the SignedLedgerUpdate it references (a real race
                 // under Nostr's non-ordered delivery), the cosigner would
@@ -338,16 +270,6 @@ impl Node {
                 result
             }
             "cosign_offer" | "cosign_invoice" => {
-                // Silently ignore if we're not a quorum member for this ledger
-                if !self.is_quorum_member_of_ledger(&request.ledger_id) {
-                    tracing::info!(
-                        "DROP not_quorum_member: action={}, ledger={}...",
-                        request.action,
-                        &request.ledger_id[..16.min(request.ledger_id.len())]
-                    );
-                    return;
-                }
-
                 if let Some(why) = self.handler.unvouched(&request.ledger_id, u64::MAX) {
                     tracing::info!("DROP {}: {}", request.action, why);
                     return;
@@ -457,7 +379,7 @@ impl Node {
                 self.process_dormancy_request(&request).await
             }
             "resync" => self.process_resync_request(&request).await,
-            "health_status" => self.process_health_status_request().await,
+            "health_status" => self.process_health_status_request(&request).await,
             "health_ping" => self.process_health_ping_request(&request).await,
             _ => {
                 tracing::warn!("Unknown request action: {}", request.action);
@@ -1549,6 +1471,31 @@ impl Node {
         }
     }
 
+    /// Whether a Kind 9103 notice is signed by a member of the quorum that may dispute the ledger.
+    fn notice_is_a_members(&self, d: &crate::nostr::LedgerDispute) -> Result<(), String> {
+        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        use std::str::FromStr;
+        let by = PublicKey::from_str(&d.disputer_pubkey).map_err(|e| e.to_string())?;
+        let seated = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(&d.ledger_id).is_some_and(|arc| {
+                let l = arc.read().unwrap();
+                l.state.disputing_quorum().iter().any(|m| m.pubkey == by)
+            })
+        };
+        if !seated {
+            return Err(format!("{by} is not a member of that ledger's quorum"));
+        }
+        let sig = Signature::from_str(&d.signature).map_err(|e| e.to_string())?;
+        Secp256k1::verification_only()
+            .verify_schnorr(
+                &sig,
+                &Message::from_digest(d.signing_digest()?),
+                &by.x_only_public_key().0,
+            )
+            .map_err(|_| "its signature does not verify".to_string())
+    }
+
     /// Handle a dispute notification from Nostr
     #[tracing::instrument(name = "handle_dispute", skip(self, dispute), fields(ledger = &dispute.ledger_id[..16.min(dispute.ledger_id.len())]))]
     pub(crate) async fn handle_dispute(&self, dispute: crate::nostr::LedgerDispute) {
@@ -1568,6 +1515,20 @@ impl Node {
         let is_member = self.is_quorum_member_of_ledger(&dispute.ledger_id);
         if !is_member {
             tracing::info!("Not a quorum member of this ledger, skipping auto-arm");
+            return;
+        }
+
+        // A notice is a lead, never a ground: anyone can publish one, and acting on it forks the
+        // ledger where it says. Only a member's counts, and where arms need grounds (DEP-03
+        // §Grounded arms) only once we hold a proof to cite; without one we would not enter.
+        if let Err(why) = self.notice_is_a_members(&dispute) {
+            tracing::warn!("Ignoring the dispute notice: {why}");
+            return;
+        }
+        if self.ledger_grounds_arms(&dispute.ledger_id)
+            && self.cited_grounds(&dispute.ledger_id).await.is_none()
+        {
+            tracing::info!("Ignoring the dispute notice: no proof we can cite");
             return;
         }
 
@@ -1860,6 +1821,34 @@ impl Node {
             }
         }
 
+        // An uncredited payment rests on who sat in the accused's quorums, from the chain's start:
+        // memory holds the newest updates only.
+        let uncredited = |e: &deposits_core::fraud::FraudEvidence| {
+            use deposits_core::fraud::FraudEvidence::*;
+            matches!(
+                e,
+                UncreditedOnchain { .. } | UncreditedMigration { .. } | UncreditedLightning { .. }
+            )
+        };
+        let rests_on = match &broadcast.proof.evidence {
+            e if uncredited(e) => Some(&broadcast.proof.ledger_id),
+            deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. }
+                if uncredited(&original_proof.evidence) =>
+            {
+                Some(&original_proof.ledger_id)
+            }
+            _ => None,
+        };
+        if let Some(lid) = rests_on {
+            let held = {
+                let ledgers = self.handler.ledgers.lock().unwrap();
+                ledgers.get(lid).map(|a| a.read().unwrap().history.clone())
+            };
+            if let Some(h) = held {
+                overrides.insert(lid.clone(), self.handler.complete_history(lid, h));
+            }
+        }
+
         // Structural + embedding + causal chain + per-type evidence — all in
         // the protocol-layer verifier so unit tests exercise the same path.
         struct DaemonLedgers<'a> {
@@ -1916,17 +1905,6 @@ impl Node {
                     .then(|| cp.state.clone())
             }
         }
-        // `confirms_block` fails closed (None on unknown / not-best-chain /
-        // network error), so the verifier's chain checks can't be spoofed.
-        struct WalletOracle<'a> {
-            wallet: &'a crate::wallet::Wallet,
-        }
-        impl<'a> deposits_core::fraud::BlockOracle for WalletOracle<'a> {
-            fn confirms(&self, hash: &[u8; 32]) -> Option<u32> {
-                self.wallet.confirms_block(hash)
-            }
-        }
-
         // Synchronous structural + embedding + causal + per-type evidence
         // check. provider/oracle are created and used entirely within these
         // sync calls (no await follows), so no non-Send guard is held across
@@ -1936,9 +1914,9 @@ impl Node {
             handler: &self.handler,
             overrides: &overrides,
         };
-        let oracle = WalletOracle {
-            wallet: &self.wallet,
-        };
+        // The wallet's chain lookups fail closed (no answer is no confirmation, and no verdict on
+        // a payment), so the verifier's chain checks can't be spoofed.
+        let oracle = &*self.wallet;
         // Witnesses are judged with the dep-16 descriptor verifier, the one
         // the replica's apply_and_check uses: a proof of a forged spend
         // verifies here whether or not we watched the update land.
@@ -1947,14 +1925,14 @@ impl Node {
             deposits_core::fraud::verify_fraud_evidence(
                 &broadcast.proof,
                 &provider,
-                &oracle,
+                oracle,
                 &authorizer,
             )?;
         } else {
             deposits_core::fraud::verify_fraud_broadcast(
                 broadcast,
                 &provider,
-                &oracle,
+                oracle,
                 &authorizer,
             )?;
         }
@@ -2009,7 +1987,7 @@ impl Node {
             broadcast.proof.proof_type,
             deposits_core::fraud::FraudProofType::WinnerCollateralDeviation
         ) {
-            self.verify_winner_collateral_deviation_onchain(broadcast, &oracle)
+            self.verify_winner_collateral_deviation_onchain(broadcast, oracle)
                 .map_err(|e| format!("WinnerCollateralDeviation: {}", e))?;
         }
         Ok(())
@@ -2146,9 +2124,27 @@ impl Node {
                 );
                 return;
             }
+            // DEP-06 §The payment: our chain did not answer, or is not there yet. Not a verdict.
+            if deposits_core::fraud::is_no_verdict(&e) {
+                let outcome = self.parked_fraud_proofs.lock().unwrap().park_for_chain(
+                    ledger_id,
+                    broadcast.proof.proof_hash(),
+                    fp.clone(),
+                    std::time::Instant::now(),
+                );
+                tracing::warn!(
+                    "Fraud proof not judgeable yet ({}...): {}; {:?}",
+                    &proof_hash_hex[..16],
+                    e,
+                    outcome
+                );
+                return;
+            }
+            self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
             tracing::warn!("Fraud proof rejected ({}...): {}", &proof_hash_hex[..16], e);
             return;
         }
+        self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
 
         match &broadcast.embedding {
             Some(embedding) if broadcast.proof.requires_embedding() => {
@@ -2454,6 +2450,7 @@ impl Node {
         deposits_core::fraud::verify_winner_collateral_deviation(
             &broadcast.proof,
             &claim_tx,
+            deposits_core::tapscript_reserves::claim_claimant(&claim_tx.input[0].witness),
             lottery_amount_sats,
             oracle,
         )
@@ -2977,10 +2974,10 @@ pub(crate) fn inbound_equivocates(
 }
 
 /// Two updates double-sign the same slot: same ledger + sequence + operator,
-/// but different things signed. That's provable equivocation (each bears the
-/// operator's signature, which this does NOT check: [`inbound_equivocates`] does).
-/// Compared by what the operator signs, not by `content_hash`, which also covers each
-/// cosignature's `member_ledger_hash`: anyone can alter that in a copy of an honest update.
+/// but different operator digests: two statements, if the operator signed both
+/// (which this does NOT check: [`inbound_equivocates`] does). Not different
+/// `content_hash`es: a copy with a cosignature's `member_ledger_hash` altered has
+/// another one, and the operator's signature still verifies on it (DEP-06).
 pub(crate) fn updates_equivocate(
     a: &deposits_core::types::SignedLedgerUpdate,
     b: &deposits_core::types::SignedLedgerUpdate,
@@ -3392,6 +3389,7 @@ mod equivocation_detection_tests {
 
     fn upd(ledger: [u8; 32], seq: u64, op: PublicKey, content: [u8; 32]) -> SignedLedgerUpdate {
         SignedLedgerUpdate {
+            // what the operator signs (content_hash alone is nothing it signed)
             message: content.to_vec(),
             message_type: 0,
             operator_id: op,
@@ -3508,7 +3506,7 @@ mod equivocation_detect_vector {
             );
             n += 1;
         }
-        assert_eq!(n, 8);
+        assert_eq!(n, 13);
     }
 }
 
@@ -3879,7 +3877,12 @@ impl crate::node::Node {
                 GroundsClass::Ungrounded(w) => (Verdict::Ungrounded, w),
                 GroundsClass::Verify(b) => match self.verify_fraud_grounds(&b).await {
                     Ok(()) => (Verdict::Grounded, "its proof verifies".to_string()),
-                    Err(e) if e.contains("not available") => (Verdict::Unknown, e),
+                    Err(e)
+                        if e.contains("not available")
+                            || deposits_core::fraud::is_no_verdict(&e) =>
+                    {
+                        (Verdict::Unknown, e)
+                    }
                     Err(e) => (
                         Verdict::Ungrounded,
                         format!("its proof does not verify: {e}"),

@@ -1,0 +1,362 @@
+//! DEP-06 §The payment, §The cosigner, through a member's own handler and the confiscation rebuild:
+//! whose offer an uncredited payment's evidence shows, and what our own chain says of the payment.
+//! The verdicts themselves: deposits-core's `offer_evidence_vector`.
+
+use std::sync::atomic::Ordering;
+
+use bitcoin::consensus::deserialize;
+use bitcoin::hashes::Hash;
+use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
+use bitcoin::{Address, Network, OutPoint, Transaction, Txid};
+use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+use deposits_core::messages::LedgerOperation;
+
+use super::acquisition_tests::{kp, with_vault};
+use super::armers::{GroundsVerdicts, Verdict};
+use super::confiscation_rebuild::rebuild_arm_set;
+use super::second_dispute_tests::Fixture;
+use super::test_net::{Chain, FakeChain, TestNet, TestNode};
+use crate::chain_backend::ChainOracle;
+
+/// An honest operator's ledger, member `m` (and two who run no node) in its quorum, its last update
+/// 80 blocks after the tip at which `pay` pays.
+struct World {
+    net: TestNet,
+    m: TestNode,
+    chain: Chain,
+    address: Address,
+}
+
+impl World {
+    async fn new() -> Self {
+        let net = TestNet::new(100).await;
+        let m = net.node(10).await;
+        let seats: Vec<(Keypair, String)> = [m.kp, kp(11), kp(12)]
+            .iter()
+            .map(|k| (*k, hex::encode(Chain::open(k, "bcrt1qown", 0, 0).id)))
+            .collect();
+        let mut chain = with_vault(
+            &net,
+            &kp(1),
+            "bcrt1qop",
+            &seats,
+            5000,
+            20_000_000_000,
+            30_000_000_000,
+        );
+        chain.push(
+            &kp(1),
+            LedgerOperation::QuorumJoin {
+                operator_id: kp(1).public_key(),
+                ledger_id: "x".into(),
+                membership_expires: 5000,
+            },
+            180,
+            &[&m.kp, &kp(11), &kp(12)],
+        );
+        m.hold(&chain);
+        let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+        own.push(
+            &m.kp,
+            LedgerOperation::QuorumJoin {
+                operator_id: kp(1).public_key(),
+                ledger_id: hex::encode(chain.id),
+                membership_expires: 5000,
+            },
+            20,
+            &[],
+        );
+        m.hold(&own);
+        assert!(m.node.is_quorum_member_of_ledger(&hex::encode(chain.id)));
+        let key = kp(40).x_only_public_key().0;
+        let address = Address::p2tr(&Secp256k1::new(), key, None, Network::Regtest);
+        World {
+            net,
+            m,
+            chain,
+            address,
+        }
+    }
+
+    /// `sats` to the address the offers name, confirmed in the tip's block.
+    fn pay(&self, sats: u64) -> OutPoint {
+        self.net.chain.fund(self.address.script_pubkey(), sats)
+    }
+
+    /// The evidence that the operator never credited `paid`, with an offer `by` cosigned.
+    fn proof(&self, by: &Keypair, paid: OutPoint, sats: u64) -> FraudProof {
+        let (op, ledger_id) = (kp(1).public_key(), hex::encode(self.chain.id));
+        let descriptor = format!("pk({})", kp(99).public_key());
+        let deposit_id = deposits_core::compute_deposit_id(&descriptor);
+        let funding_address = self.address.to_string();
+        let digest = deposits_core::signature_utils::offer_cosign_signing_message(
+            &ledger_id,
+            &[5; 32],
+            &deposit_id,
+            &op,
+            &funding_address,
+            500,
+            &[6; 32],
+        );
+        let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(digest), by);
+        FraudProof {
+            proof_type: FraudProofType::UncreditedOnchainPayment,
+            accused: op.to_string(),
+            ledger_id,
+            evidence: FraudEvidence::UncreditedOnchain {
+                offer_id: hex::encode([5; 32]),
+                deposit_id: hex::encode(deposit_id),
+                descriptor,
+                funding_address,
+                accused_operator_pubkey: op.to_string(),
+                deadline_block: 500,
+                cosigner_pubkey: by.public_key().to_string(),
+                cosigner_ledger_hash: hex::encode([6; 32]),
+                cosign_signature: hex::encode(sig.serialize()),
+                txid: hex::encode(paid.txid.to_byte_array()),
+                vout: paid.vout,
+                amount_sats: sats,
+                confirmed_at_block_hash: FakeChain::hash_at(100),
+                required_confirmations: 6,
+                proof_sequence: self.chain.updates.last().unwrap().sequence_number,
+            },
+        }
+    }
+
+    /// The member receives `proof`; whether it then disputes the ledger.
+    async fn receives(&self, proof: &FraudProof) -> bool {
+        self.m
+            .node
+            .handle_fraud_proof(crate::nostr::FraudProofEvent {
+                broadcast: FraudBroadcast {
+                    embedding: None,
+                    causal_chain: vec![],
+                    proof: proof.clone(),
+                },
+                event_id: String::new(),
+                sender: String::new(),
+            })
+            .await;
+        self.disputing()
+    }
+
+    fn disputing(&self) -> bool {
+        let id = hex::encode(self.chain.id);
+        let ledgers = self.m.node.handler.ledgers.lock().unwrap();
+        ledgers.keys().any(|k| k.starts_with(&id) && *k != id)
+    }
+
+    fn parked(&self) -> usize {
+        self.m.node.parked_fraud_proofs.lock().unwrap().len()
+    }
+}
+
+/// Each was enough before to have every member confiscate an honest operator's vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_honest_operator_is_not_framed() {
+    let w = World::new().await;
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    let never = OutPoint::new(Txid::from_byte_array([0xde; 32]), 0);
+    for (what, p) in [
+        (
+            "a stranger's cosignature on a real payment",
+            w.proof(&kp(77), paid, 9000),
+        ),
+        ("a payment that never was", w.proof(&kp(11), never, 9000)),
+        ("more than was paid", w.proof(&kp(11), paid, 90_000)),
+    ] {
+        assert!(!w.receives(&p).await, "{what}");
+        assert_eq!(w.parked(), 0, "{what}: refused, not kept");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payment_never_credited_still_convicts() {
+    let w = World::new().await;
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    assert!(w.receives(&w.proof(&kp(11), paid, 9000)).await);
+}
+
+/// While the chain cannot show the payment there is no verdict: the proof is kept, a lottery
+/// cosigner holds the disputant's grounds unknown, and once the chain answers both are judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_chain_cannot_show_yet_is_judged_again() {
+    let w = World::new().await;
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    let p = w.proof(&kp(11), paid, 9000);
+    let mut fork = w.chain.clone();
+    let last_valid_sequence = fork.updates.last().unwrap().sequence_number;
+    let body = FraudBroadcast {
+        embedding: None,
+        causal_chain: vec![],
+        proof: p.clone(),
+    };
+    fork.push(
+        &kp(12),
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence,
+            reason: "uncredited_onchain_payment".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: Some(p.proof_hash()),
+            fraud_proof: Some(serde_json::to_string(&body).unwrap()),
+        },
+        180,
+        &[],
+    );
+    let entered = kp(12).public_key();
+
+    w.net.chain.blind.store(true, Ordering::Relaxed);
+    assert!(!w.receives(&p).await);
+    assert_eq!(w.parked(), 1);
+    let g = w.m.node.grounds_verdicts(&fork.updates).await;
+    assert_eq!(g.by_key[&entered].0, Verdict::Unknown, "{g:?}");
+
+    w.net.chain.blind.store(false, Ordering::Relaxed);
+    let g = w.m.node.grounds_verdicts(&fork.updates).await;
+    assert_eq!(g.by_key[&entered].0, Verdict::Grounded, "{g:?}");
+    w.m.node
+        .parked_fraud_proofs
+        .lock()
+        .unwrap()
+        .progress_rejudge = std::time::Duration::ZERO;
+    w.m.node.rejudge_parked_fraud_proofs().await;
+    assert!(w.disputing());
+    assert_eq!(w.parked(), 0);
+}
+
+/// The winner of the ledger credits what its confiscation left unpaid: a payment its own chain shows,
+/// declaring the balances each update leaves, and nothing on a fork's record alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_winner_credits_the_payments_its_chain_shows() {
+    let w = World::new().await;
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    let never = OutPoint::new(Txid::from_byte_array([0xde; 32]), 0);
+    let conf = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1000),
+            script_pubkey: w.m.script(),
+        }],
+    };
+    let conf = w.net.chain.confirm(conf);
+    let mut won = w.chain.clone();
+    let record = |p: FraudProof| LedgerOperation::ObligationRecord {
+        source_notice_update: None,
+        source_qb_update: None,
+        uncredited_proof: Some(serde_json::to_vec(&p).unwrap()),
+    };
+    for op in [
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: won.updates.last().unwrap().sequence_number,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        record(w.proof(&kp(11), never, 5000)),
+        record(w.proof(&kp(11), paid, 9000)),
+        LedgerOperation::DisputeArmed {
+            armed_block: 180,
+            commitment_hash: [1; 20],
+            target_reserves: "t".into(),
+            replacement_collateral: None,
+            rearm_round: None,
+        },
+        LedgerOperation::DisputeAcquire {
+            new_custodian: w.m.pk(),
+            claim_txid: [3; 32],
+            new_reserves_address: "bcrt1qclaim".into(),
+            confiscation_txid: Some(conf.to_byte_array()),
+        },
+    ] {
+        won.push(&w.m.kp, op, 180, &[]);
+    }
+    w.m.hold(&won);
+    let id = hex::encode(won.id);
+    assert_eq!(w.m.node.credit_residue(&id, &id, conf).await.unwrap(), 2);
+    let held = w.m.ledger(&id).history;
+    let ops = super::test_net::ops(&held[won.updates.len()..]);
+    let declared = |c: &Option<deposits_core::messages::BalanceCommitment>, sats: u64| {
+        c.as_ref()
+            .is_some_and(|c| (c.balance_after, c.locked_after) == (sats * 1000, 0))
+    };
+    match &ops[..] {
+        [LedgerOperation::DepositOpen {
+            commitment: opened, ..
+        }, LedgerOperation::OnchainCredit {
+            txid,
+            amount,
+            commitment,
+            ..
+        }] => {
+            assert_eq!((txid, *amount), (paid.txid.as_byte_array(), 9_000_000));
+            assert!(declared(opened, 0) && declared(commitment, 9000), "{ops:?}");
+        }
+        _ => panic!("{ops:?}"),
+    }
+}
+
+/// `offer_confiscation.json`: three payments proven uncredited, two of them to one deposit, on a
+/// ledger that never accepted a migration. cl-deposits' confiscation, byte for byte.
+#[test]
+fn the_confiscation_pays_what_the_chain_shows_was_paid() {
+    let f = Fixture::of(
+        serde_json::from_str(include_str!(
+            "../../../deposits-core/tests/vectors/offer_confiscation.json"
+        ))
+        .unwrap(),
+    );
+    let d = &f.v["dispute"];
+    let lid: [u8; 32] = hex::decode(f.v["ledger_id"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let tx: Transaction =
+        deserialize(&hex::decode(d["confiscation"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        tx.compute_txid().to_string(),
+        d["landed"]["txid"].as_str().unwrap()
+    );
+    let landed = d["landed"]["height"].as_u64().unwrap() as u32;
+    let chain = f.at(landed);
+    let ups = f.then("dispute");
+    let grounds = GroundsVerdicts::with_verifier(&ups, |b| {
+        let mut base: Vec<_> = ups.clone();
+        base.retain(|u| u.sequence_number <= d["fork_point"].as_u64().unwrap());
+        match deposits_core::fraud::verify_uncredited_onchain(&b.proof, &base, &ChainOracle(&chain))
+        {
+            Ok(_) => (Verdict::Grounded, String::new()),
+            Err(e) => (Verdict::Ungrounded, e),
+        }
+    });
+    let rebuild = |t: &Transaction| {
+        rebuild_arm_set(
+            &chain,
+            &lid,
+            &ups,
+            Network::Signet,
+            t,
+            Some(landed),
+            &grounds,
+        )
+    };
+    let mut armers: Vec<String> = rebuild(&tx)
+        .expect("the same bytes")
+        .iter()
+        .map(|(k, _)| k.x_only_public_key().0.to_string())
+        .collect();
+    armers.sort();
+    let want: Vec<String> = serde_json::from_value(d["armers"].clone()).unwrap();
+    assert_eq!(armers, want);
+    let mut short = tx.clone();
+    short.output[1].value -= bitcoin::Amount::from_sat(1);
+    assert!(rebuild(&short).is_err(), "a payment a sat short");
+}

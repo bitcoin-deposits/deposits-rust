@@ -10,11 +10,14 @@ use deposits_core::types::SignedLedgerUpdate;
 use deposits_core::{TlvDecode, TlvEncode};
 use std::collections::HashMap;
 
+mod common;
+
 #[test]
 fn migration_proof_matches_cl() {
     let mut kv: HashMap<String, String> = HashMap::new();
     let mut history: Vec<SignedLedgerUpdate> = Vec::new();
     let mut blocks: HashMap<[u8; 32], u32> = HashMap::new();
+    let mut output = None;
     let mut checked = 0;
     let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
     for line in include_str!("vectors/migration_proof.txt").lines() {
@@ -31,6 +34,7 @@ fn migration_proof_matches_cl() {
                     w[2].parse().unwrap(),
                 );
             }
+            "output" => output = Some(common::Output::parse(&w)),
             "terms" => {
                 assert_eq!(
                     governing_service_response_blocks(&history, 5).to_string(),
@@ -62,7 +66,7 @@ fn migration_proof_matches_cl() {
                 assert!(!b.proof.requires_embedding());
                 b.verify_chain_structure().unwrap();
                 if w[0] == "forged" {
-                    let oracle = |h: &[u8; 32]| blocks.get(h).copied();
+                    let oracle = common::Chain(&blocks, output.clone());
                     let v = verify_uncredited_migration(&b.proof, &history, &oracle);
                     assert!(v.is_err(), "a carried deadline must be ignored: {v:?}");
                     assert_eq!(*w.last().unwrap(), "0");
@@ -84,7 +88,7 @@ fn migration_proof_matches_cl() {
                     },
                 };
                 assert_eq!(hex::encode(proof.proof_hash()), w[5], "hash of {line}");
-                let oracle = |h: &[u8; 32]| blocks.get(h).copied();
+                let oracle = common::Chain(&blocks, output.clone());
                 let verdict = verify_uncredited_migration(&proof, &history, &oracle);
                 assert_eq!(verdict.is_ok(), w[3] == "1", "{line}: {verdict:?}");
                 checked += 1;

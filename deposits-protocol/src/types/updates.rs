@@ -383,6 +383,24 @@ impl SignedLedgerUpdate {
         Ok(())
     }
 
+    /// Whether `entry`, one of this update's cosignatures, is its cosigner's own: it verifies over
+    /// this update and the `member_ledger_hash` the entry carries. The operator's signature says
+    /// nothing about that: it covers the cosignatures' bytes, but neither the `member_ledger_hash`
+    /// nor the pubkey beside them, so anyone can alter those in a copy it still signs (DEP-06
+    /// §What a signature covers).
+    pub fn cosignature_verifies(&self, entry: &CosignEntry) -> bool {
+        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        Signature::from_slice(&entry.cosign_signature).is_ok_and(|sig| {
+            Secp256k1::verification_only()
+                .verify_schnorr(
+                    &sig,
+                    &Message::from_digest(self.cosign_digest(&entry.member_ledger_hash)),
+                    &entry.cosigner_pubkey.x_only_public_key().0,
+                )
+                .is_ok()
+        })
+    }
+
     /// Check if this update has cosignatures and an operator signature.
     pub fn is_fully_signed(&self) -> bool {
         self.has_cosign_signature() && self.has_operator_signature()
