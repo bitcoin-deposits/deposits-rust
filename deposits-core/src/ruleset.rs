@@ -64,6 +64,7 @@ pub fn lookup(name: &str) -> Option<&'static Ruleset> {
         "grounded-arms-v7" => Some(&GROUNDED_ARMS_V7),
         "strict-lottery-v8" => Some(&STRICT_LOTTERY_V8),
         "yield-evidence-v9" => Some(&YIELD_EVIDENCE_V9),
+        "confirmed-vault-v10" => Some(&CONFIRMED_VAULT_V10),
         _ => None,
     }
 }
@@ -93,6 +94,10 @@ pub fn all_supported_names() -> Vec<&'static str> {
         GROUNDED_ARMS_V7.name,
         STRICT_LOTTERY_V8.name,
         YIELD_EVIDENCE_V9.name,
+        // Declared so the rules it adds can be built and tested against a ledger that names it;
+        // no policy names it (`CURRENT`, `POLICY_TARGET_RULESET` stop earlier). DEP-18
+        // §confirmed-vault-v10: a release MUST NOT declare it until it enforces all four rules.
+        CONFIRMED_VAULT_V10.name,
     ]
 }
 
@@ -209,6 +214,16 @@ pub static STRICT_LOTTERY_V8: Ruleset = Ruleset {
 /// deposits-protocol's `ruleset_yield_evidence`).
 pub static YIELD_EVIDENCE_V9: Ruleset = Ruleset {
     name: "yield-evidence-v9",
+    tier_config_factory: cltv_offset_v2_tier_config,
+};
+
+/// DEP-18 §confirmed-vault-v10 (draft, rulings of 2026-12-16): the `cltv-offset-v2` reserves
+/// cascade, with `yield-evidence-v9`'s rules plus ledger-bound depositor signatures, canonical
+/// arms, rotations that take effect on confirmation, and yields judged by the claim's witness
+/// (gated in deposits-protocol: `ruleset_ledger_bound_signatures`, `ruleset_canonical_arms`,
+/// `ruleset_confirmed_rotation`, `ruleset_yield_claim_witness`).
+pub static CONFIRMED_VAULT_V10: Ruleset = Ruleset {
+    name: "confirmed-vault-v10",
     tier_config_factory: cltv_offset_v2_tier_config,
 };
 

@@ -47,16 +47,61 @@ pub const STRICT_LOTTERY_V8: &str = "strict-lottery-v8";
 /// DEP-18 §yield-evidence-v9 (2026-11-23): `strict-lottery-v8`'s rules plus evidence-carrying
 /// yields (DEP-06 "What a yield must say"): a `DisputeYield` carries exactly one reason.
 pub const YIELD_EVIDENCE_V9: &str = "yield-evidence-v9";
+/// DEP-18 §confirmed-vault-v10 (draft, rulings of 2026-12-16): `yield-evidence-v9`'s rules plus
+/// the four below. Registered and declared, never named by policy ([`POLICY_TARGET_RULESET`]).
+pub const CONFIRMED_VAULT_V10: &str = "confirmed-vault-v10";
 
-/// Whether a ruleset carries `strict-lottery-v8`'s gated rules (v8 itself and v9).
+/// Whether a ruleset carries `strict-lottery-v8`'s gated rules (v8 itself, v9 and v10).
 fn carries_v8_rules(ruleset_name: &str) -> bool {
-    ruleset_name == STRICT_LOTTERY_V8 || ruleset_name == YIELD_EVIDENCE_V9
+    ruleset_name == STRICT_LOTTERY_V8 || carries_v9_rules(ruleset_name)
+}
+
+/// Whether a ruleset carries `yield-evidence-v9`'s gated rules (v9 itself and v10).
+fn carries_v9_rules(ruleset_name: &str) -> bool {
+    ruleset_name == YIELD_EVIDENCE_V9 || carries_v10_rules(ruleset_name)
+}
+
+/// Whether a ruleset carries `confirmed-vault-v10`'s gated rules.
+fn carries_v10_rules(ruleset_name: &str) -> bool {
+    ruleset_name == CONFIRMED_VAULT_V10
 }
 
 /// Evidence-carrying yields (DEP-06 "What a yield must say", `yield-evidence-v9`), judged under
 /// the ruleset in force at the dispute's fork point (the fork's own).
 pub fn ruleset_yield_evidence(ruleset_name: &str) -> bool {
-    ruleset_name == YIELD_EVIDENCE_V9
+    carries_v9_rules(ruleset_name)
+}
+
+/// DEP-17 §operation encoding, `confirmed-vault-v10` (ruled 2026-12-16): a depositor's signature
+/// names the ledger (operation preimage version `0x02`, carrying `ledger_id`). Judged under the
+/// ledger's active ruleset before the carrying update. Shared with cl-deposits'
+/// `:ledger-bound-signatures`.
+pub fn ruleset_ledger_bound_signatures(ruleset_name: &str) -> bool {
+    carries_v10_rules(ruleset_name)
+}
+
+/// DEP-03 §"The dispute" and DEP-06 `Equivocation`, `confirmed-vault-v10` (ruled 2026-12-16):
+/// sibling updates on a fork count by lowest `content_hash`, and a fork author that signs two is
+/// provable as `Equivocation`. Judged under the ruleset at the dispute's fork point. Shared with
+/// cl-deposits' `:canonical-arms`.
+pub fn ruleset_canonical_arms(ruleset_name: &str) -> bool {
+    carries_v10_rules(ruleset_name)
+}
+
+/// DEP-05 §"When a rotation takes effect", `confirmed-vault-v10` (ruled 2026-12-16): a rotating
+/// `QuorumBegin` takes effect (vault, quorum, expiry, settlement) at its `RotationConfirm`, and
+/// until then the effective quorum stays in force. Judged under the ledger's active ruleset
+/// before the `QuorumBegin`. Shared with cl-deposits' `:confirmed-rotation`.
+pub fn ruleset_confirmed_rotation(ruleset_name: &str) -> bool {
+    carries_v10_rules(ruleset_name)
+}
+
+/// DEP-06 "What a yield must say", `confirmed-vault-v10` (ruled 2026-12-16): whether a `lost_to`
+/// claim is the yielder's own is read from the claim's witness, as an acquire's author is
+/// (`acquire_author.json`), not from declared addresses. Judged under the ruleset at the
+/// dispute's fork point. Shared with cl-deposits' `:yield-claim-witness`.
+pub fn ruleset_yield_claim_witness(ruleset_name: &str) -> bool {
+    carries_v10_rules(ruleset_name)
 }
 
 /// Whether a ruleset carries `anchor-ladder-v5`'s gated rules (v5 itself, v6 and v7).
@@ -175,6 +220,7 @@ pub fn ruleset_requires_balance_commitments(ruleset_name: &str) -> bool {
             | "grounded-arms-v7"
             | "strict-lottery-v8"
             | "yield-evidence-v9"
+            | "confirmed-vault-v10"
     )
 }
 
@@ -195,7 +241,8 @@ pub fn ruleset_known(ruleset_name: &str) -> bool {
 pub fn reserves_family(ruleset_name: &str) -> &'static str {
     match ruleset_name {
         "cltv-offset-v2" | "fee-cap-v3" | "balance-commit-v4" | "anchor-ladder-v5"
-        | "balance-anchor-v6" | "grounded-arms-v7" | "strict-lottery-v8" | "yield-evidence-v9" => {
+        | "balance-anchor-v6" | "grounded-arms-v7" | "strict-lottery-v8" | "yield-evidence-v9"
+        | "confirmed-vault-v10" => {
             "cltv-offset-v2"
         }
         _ => "",
@@ -259,7 +306,11 @@ pub const NEW_LEDGER_RULESET: &str = POLICY_TARGET_RULESET;
 /// `MissingBalanceCommitment`), any other moves to `anchor-ladder-v5` when every
 /// member declares it; else the current ruleset, else `cltv-offset-v2`.
 pub fn planned_ruleset(current: &str, declarations: &[Vec<String>]) -> String {
-    if every_declares(POLICY_TARGET_RULESET, declarations) {
+    // A ledger already on `confirmed-vault-v10` (named explicitly; no policy moves to it) keeps
+    // it while every member declares it.
+    if current == CONFIRMED_VAULT_V10 && every_declares(current, declarations) {
+        current.to_string()
+    } else if every_declares(POLICY_TARGET_RULESET, declarations) {
         POLICY_TARGET_RULESET.to_string()
     } else if every_declares(STRICT_LOTTERY_V8, declarations) {
         STRICT_LOTTERY_V8.to_string()
