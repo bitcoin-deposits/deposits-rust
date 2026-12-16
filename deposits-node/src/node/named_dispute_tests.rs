@@ -1,0 +1,444 @@
+//! A confiscation over entries that name different sequences, by whole nodes (test_net.rs): the
+//! proposer, the voters and every judge read the dispute the proposer's arm manifest names
+//! (DEP-03 §Arm manifests). The builder and the voter each took the amount from their own fork
+//! once, and nothing ran them.
+
+use super::acquisition_tests::{kp, with_vault};
+use super::test_net::{Chain, TestNet, TestNode};
+use super::*;
+use bitcoin::hashes::Hash as _;
+use bitcoin::secp256k1::Keypair;
+use bitcoin::{OutPoint, Transaction};
+use deposits_core::messages::LedgerOperation;
+use deposits_core::SignedLedgerUpdate;
+
+const RES: u64 = 20_000_000_000;
+const COL: u64 = 30_000_000_000;
+
+/// `c`'s state at its tip.
+pub(super) fn state(c: &Chain) -> deposits_core::types::LedgerState {
+    deposits_core::ledger::Ledger::from_export(deposits_core::validation::LedgerExport::new(
+        c.id,
+        0,
+        c.opener,
+        c.reserves.clone(),
+        c.updates.clone(),
+        c.updates.last().unwrap().block_height,
+    ))
+    .unwrap()
+    .state
+}
+
+/// An expired ledger owing 2,000 sats, then 8,000, all of it cosigned: its three members run
+/// nodes, the first disputing it at the first credit and the others at its tip.
+pub(super) struct Spread {
+    pub net: TestNet,
+    pub chain: Chain,
+    pub id: String,
+    pub ms: Vec<TestNode>,
+    pub low: u64,
+    pub tip: u64,
+    pub vault: OutPoint,
+}
+
+impl Spread {
+    pub async fn new() -> Spread {
+        let net = TestNet::new(1010).await;
+        let mut ms = Vec::new();
+        // of even keys, the only ones a cl-deposits node has (confiscation_proposal.json)
+        for seed in 10.. {
+            let m = net.node(seed).await;
+            if m.pk().serialize()[0] == 2 {
+                ms.push(m);
+            }
+            if ms.len() == 3 {
+                break;
+            }
+        }
+        let op = kp(1);
+        let own = |t: &TestNode| Chain::open(&t.kp, "bcrt1qown", 0, 0);
+        let quorum: Vec<(Keypair, String)> =
+            ms.iter().map(|m| (m.kp, hex::encode(own(m).id))).collect();
+        let mut c = with_vault(&net, &op, "bcrt1qspread", &quorum, 1000, RES, COL);
+        let signers: Vec<&Keypair> = quorum.iter().map(|(k, _)| k).collect();
+        let (mut low, mut h) = (0, 300);
+        for (seed, sats) in [(99u8, 2_000u64), (98, 6_000)] {
+            low = c.updates.len() as u64 - 1;
+            let descriptor = format!("pk({})", kp(seed).public_key());
+            let deposit_id = deposits_core::compute_deposit_id(&descriptor);
+            for step in [
+                LedgerOperation::DepositOpen {
+                    deposit_id,
+                    descriptor,
+                    fees: None,
+                    transfer_fees: None,
+                    payment_hash: None,
+                    invoice: None,
+                    cosigner_guarantee_signature: None,
+                    receive_requires_sig: false,
+                    fee_change_after_blocks: None,
+                    fee_change_notice_blocks: None,
+                    fee_change_limit_bps: None,
+                    commitment: None,
+                },
+                LedgerOperation::OnchainCredit {
+                    txid: [seed; 32],
+                    vout: 0,
+                    deposit_id,
+                    amount: sats * 1000,
+                    funding_address: "bcrt1qfund".into(),
+                    commitment: None,
+                },
+            ] {
+                let step = state(&c).fill_balance_commitments_at(step, h);
+                c.push(&op, step, h, &signers);
+                h += 1;
+            }
+        }
+        let vault = c
+            .ops()
+            .into_iter()
+            .find_map(|o| match o {
+                LedgerOperation::QuorumBegin {
+                    new_outpoint_txid,
+                    new_outpoint_vout,
+                    ..
+                } => Some(OutPoint::new(
+                    bitcoin::Txid::from_byte_array(new_outpoint_txid),
+                    new_outpoint_vout,
+                )),
+                _ => None,
+            })
+            .unwrap();
+        for m in &mut ms {
+            net.chain.fund(m.script(), 60_000_000);
+            m.hold(&own(m));
+            m.hold(&c);
+            m.start().await;
+            m.node
+                .subscribe_to_ledger(&hex::encode(c.id))
+                .await
+                .unwrap();
+        }
+        let s = Spread {
+            id: hex::encode(c.id),
+            low,
+            tip: c.updates.len() as u64 - 1,
+            chain: c,
+            net,
+            ms,
+            vault,
+        };
+        for u in &s.chain.updates {
+            s.publish(&s.ms[0], u).await;
+        }
+        s.mine(1);
+        s
+    }
+
+    pub fn mine(&self, n: u32) {
+        self.net.mine(n, &self.ms.iter().collect::<Vec<_>>());
+    }
+
+    pub async fn publish(&self, by: &TestNode, u: &SignedLedgerUpdate) {
+        by.node
+            .nostr
+            .broadcast_ledger_update_at(u, None)
+            .await
+            .unwrap();
+    }
+
+    /// Member `i` disputes the lapsed quorum at `lvs` and arms, as `auto_dispute_expired_quorums`
+    /// has it do at its tip.
+    pub async fn dispute(&self, i: usize, lvs: u64) {
+        let at = self.ms[i].node.wallet.fetch_block_info().unwrap();
+        self.ms[i]
+            .node
+            .auto_arm_for_dispute_with_anchor(&self.id, lvs, Some((at.1, at.0)))
+            .await
+            .unwrap();
+    }
+
+    /// Member `by` confiscates and the others sign, until the vault is spent and the spend
+    /// confirmed.
+    pub async fn confiscate(&self, by: usize) -> (Transaction, u32) {
+        for _ in 0..60 {
+            if self.net.chain.spender(self.vault).is_some() {
+                break;
+            }
+            self.ms[by].node.initiate_confiscations().await;
+            self.ms[by].node.collect_confiscation_signatures().await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let tx = self.net.chain.spender(self.vault).expect("confiscated");
+        self.mine(1);
+        (tx, self.net.chain.tip())
+    }
+
+    /// Whether `judge`, reading only the relay and the chain, finds `tx` an honest confiscation.
+    pub async fn excused(&self, judge: &TestNode, tx: &Transaction, h: u32) -> bool {
+        judge
+            .node
+            .authorised_confiscation_spend(&self.id, tx, Some(h))
+            .await
+    }
+}
+
+/// Two members at the tip and one below it: whichever proposes, the others sign, and every judge
+/// excuses what confirms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_that_entered_at_different_sequences_confiscate_together() {
+    for by in [0, 1] {
+        confiscated_by(by).await;
+    }
+}
+
+async fn confiscated_by(by: usize) {
+    let s = Spread::new().await;
+    for (i, lvs) in [(0, s.low), (1, s.tip), (2, s.tip)] {
+        s.dispute(i, lvs).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(1);
+    let (tx, h) = s.confiscate(by).await;
+    let paid: Vec<u64> = tx.output.iter().map(|o| o.value.to_sat()).collect();
+    assert_eq!(paid[0], 2_000, "owed at the dispute's fork point: {paid:?}");
+    for m in &s.ms {
+        assert!(s.excused(m, &tx, h).await);
+    }
+}
+
+/// What a judge that reads the relays afresh makes of `tx`: by their manifests, and without one.
+async fn judged(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> (bool, bool) {
+    let n = &judge.node;
+    let ups = n.fetch_settled_updates(&s.id).await;
+    let manifests = n.arm_manifests(&s.id, 1, &ups).await;
+    let named = n.named_disputes(&ups, &manifests, Some(h)).await;
+    let scope = deposits_core::rotation_order::dispute_scope_final(&ups, Some(h));
+    let grounds = n.grounds_verdicts(&scope).await;
+    let chain = n.wallet.chain_backend();
+    let net = bitcoin::Network::Regtest;
+    use super::confiscation_rebuild::{rebuild_matching, rebuild_matching_manifest};
+    (
+        rebuild_matching_manifest(&*chain, &s.chain.id, net, tx, Some(h), &named).is_ok(),
+        rebuild_matching(&*chain, &s.chain.id, &ups, net, tx, Some(h), &grounds).is_ok(),
+    )
+}
+
+/// An event `by` publishes: a manifest of `arms` as a Challenge Answer.
+async fn publish_manifest(s: &Spread, by: &Keypair, arms: serde_json::Value, n: u64) {
+    use nostr_sdk::{EventBuilder, Keys, Kind, SecretKey, Tag, Timestamp};
+    let content = serde_json::json!({
+        "challenged_ledger_id": s.id, "txid": hex::encode([n as u8; 32]), "anchor": "",
+        "updates": [], "round": 1, "arms": arms,
+    });
+    let keys = Keys::new(SecretKey::from_slice(&by.secret_bytes()).unwrap());
+    let event = EventBuilder::new(
+        Kind::Custom(deposits_nostr::KIND_CHALLENGE_ANSWER),
+        content.to_string(),
+    )
+    .tags([
+        Tag::parse(["l", &s.id]).unwrap(),
+        Tag::parse(["d", &s.id[..16]]).unwrap(),
+    ])
+    // newer than anything an honest signer published
+    .custom_created_at(Timestamp::from(Timestamp::now().as_u64() + 10 + n))
+    .sign_with_keys(&keys)
+    .unwrap();
+    s.ms[0].node.nostr.client().send_event(event).await.unwrap();
+}
+
+/// After an honest confiscation confirmed, one of its members signs a lower entry dated before
+/// it, and it and a stranger each flood the relay with newer manifests: digestless ones of the
+/// same arms and ones naming no arm. A judge that starts now still reads an honest signer's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_entry_and_a_flood_of_manifests_convict_nobody() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    assert_eq!(tx.output[0].value.to_sat(), 8_000);
+    let judge = s.net.node(77).await;
+    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true));
+
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    let mallory = &s.ms[0].kp;
+    let mut late = Chain {
+        updates: ups
+            .iter()
+            .filter(|u| u.operator_id == s.chain.opener && u.sequence_number <= s.low)
+            .cloned()
+            .collect(),
+        ..s.chain.clone()
+    };
+    late.updates.sort_by_key(|u| u.sequence_number);
+    let enter = ups
+        .iter()
+        .find(|u| {
+            u.operator_id == mallory.public_key()
+                && matches!(
+                    deposits_core::TlvDecode::tlv_decode(&u.message),
+                    Ok(LedgerOperation::DisputeEnter { .. })
+                )
+        })
+        .unwrap();
+    let Ok(LedgerOperation::DisputeEnter {
+        reason,
+        anchor_block_hash,
+        anchor_block_height,
+        ..
+    }) = deposits_core::TlvDecode::tlv_decode(&enter.message)
+    else {
+        unreachable!()
+    };
+    let op = LedgerOperation::DisputeEnter {
+        last_valid_sequence: s.low,
+        reason,
+        anchor_block_hash,
+        anchor_block_height,
+        fraud_proof_hash: None,
+        fraud_proof: None,
+    };
+    late.push(mallory, op, enter.block_height, &[]);
+    // At a sequence above all it signed, so that it is its latest.
+    let u = late.updates.last_mut().unwrap();
+    u.sequence_number = s.tip + 10;
+    u.operator_signature = bitcoin::secp256k1::Secp256k1::new()
+        .sign_schnorr_no_aux_rand(
+            &bitcoin::secp256k1::Message::from_digest(u.operator_digest()),
+            mallory,
+        )
+        .serialize();
+    u.content_hash = u.compute_hash();
+    s.publish(&s.ms[0], late.updates.last().unwrap()).await;
+
+    let arms: Vec<(String, u64)> = ups
+        .iter()
+        .filter(|u| {
+            matches!(
+                deposits_core::TlvDecode::tlv_decode(&u.message),
+                Ok(LedgerOperation::DisputeArmed { .. })
+            )
+        })
+        .map(|u| (u.operator_id.to_string(), u.sequence_number))
+        .collect();
+    assert_eq!(arms.len(), 3);
+    for by in [*mallory, kp(200)] {
+        for n in 0..200u64 {
+            // the same arms with no digest, then arms nobody signed
+            let seq = |q: u64| if n == 0 { q } else { q + 1000 + n };
+            let m: Vec<_> = arms
+                .iter()
+                .map(|(k, q)| serde_json::json!({"armer": k, "seq": seq(*q)}))
+                .collect();
+            publish_manifest(&s, &by, m.into(), n).await;
+        }
+    }
+    assert_eq!(
+        judged(&s, &judge, &tx, h).await,
+        (true, false),
+        "its manifest answers for it; every entry's reading no longer does"
+    );
+}
+
+/// A proposal of ours with everything it was built from, as cl-deposits votes on it and builds it
+/// itself (`confiscation_proposal.json`, in both repositories; WRITE_PROPOSAL=<file> records a new
+/// one). Here: a judge excuses it by the manifest it carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confiscation_proposal_vector() {
+    if let Ok(file) = std::env::var("WRITE_PROPOSAL") {
+        write_proposal(&file).await;
+    }
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/vectors/confiscation_proposal.json"
+    ))
+    .unwrap();
+    let bytes = |x: &serde_json::Value| hex::decode(x.as_str().unwrap()).unwrap();
+    let net = TestNet::new(v["height"].as_u64().unwrap() as u32).await;
+    for c in v["transactions"].as_array().unwrap() {
+        net.chain.confirm_at(
+            bitcoin::consensus::deserialize(&bytes(&c["tx"])).unwrap(),
+            c["height"].as_u64().unwrap() as u32,
+        );
+    }
+    let ups: Vec<SignedLedgerUpdate> = v["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| deposits_core::TlvDecode::tlv_decode(&bytes(u)).unwrap())
+        .collect();
+    let judge = net.node(77).await;
+    let m = super::armers::parse_manifest(&v["request"]["arms"]).unwrap();
+    assert_eq!(m.len(), 3);
+    assert!(m.iter().all(|a| a.2.is_some()), "each arm by its digest");
+    let h = Some(v["height"].as_u64().unwrap() as u32);
+    let named = judge.node.named_disputes(&ups, &[m], h).await;
+    for rung in v["request"]["unsigned_rungs"].as_array().unwrap() {
+        let tx: Transaction = bitcoin::consensus::deserialize(&bytes(rung)).unwrap();
+        assert_eq!(tx.output[0].value.to_sat(), 2_000);
+        super::confiscation_rebuild::rebuild_matching_manifest(
+            &*judge.node.wallet.chain_backend(),
+            &ups[0].ledger_id,
+            bitcoin::Network::Regtest,
+            &tx,
+            h,
+            &named,
+        )
+        .unwrap();
+    }
+}
+
+async fn write_proposal(file: &str) {
+    use nostr_sdk::{Filter, Kind, RelayPoolNotification};
+    let s = Spread::new().await;
+    for (i, lvs) in [(0, s.low), (1, s.tip), (2, s.tip)] {
+        s.dispute(i, lvs).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(1);
+    let ear = s.net.node(78).await;
+    let client = ear.node.nostr.client();
+    let requests = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_LEDGER_REQUEST));
+    client.subscribe(vec![requests], None).await.unwrap();
+    let mut heard = client.notifications();
+    let height = s.net.chain.tip();
+    s.ms[1].node.initiate_confiscations().await;
+    let params = loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), heard.recv()).await;
+        if let RelayPoolNotification::Event { event, .. } = n.unwrap().unwrap() {
+            let v: serde_json::Value = serde_json::from_str(&event.content).unwrap_or_default();
+            if v.get("unsigned_rungs").is_some() {
+                break v;
+            }
+        }
+    };
+    let ups = ear.node.fetch_settled_updates(&s.id).await;
+    let txs: Vec<_> = s
+        .net
+        .chain
+        .confirmed()
+        .into_iter()
+        .map(|(t, h)| {
+            serde_json::json!({"tx": bitcoin::consensus::encode::serialize_hex(&t), "height": h})
+        })
+        .collect();
+    let hexes: Vec<String> = ups
+        .iter()
+        .map(|u| hex::encode(deposits_core::TlvEncode::tlv_encode(u)))
+        .collect();
+    let keys: Vec<String> =
+        s.ms.iter()
+            .map(|m| hex::encode(m.kp.secret_bytes()))
+            .collect();
+    let v = serde_json::json!({
+        "note": "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): a \
+                 lapsed quorum of three that entered naming sequences 6, 8 and 8, proposed by the \
+                 second member. A voter of either implementation signs it, and builds the same.",
+        "ledger": s.id, "height": height, "proposer": 1, "member_keys": keys,
+        "fork_point": s.low, "transactions": txs, "updates": hexes, "request": params,
+    });
+    std::fs::write(file, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}
