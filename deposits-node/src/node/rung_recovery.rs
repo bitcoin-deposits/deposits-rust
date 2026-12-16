@@ -42,6 +42,9 @@ pub(crate) enum RebuildError {
     /// The vault the rungs spend (the governing ladder's) is gone: spent by something else, or
     /// never confirmed. Not a rotation that can be completed.
     VaultGone(String),
+    /// The rungs are rebuilt but too few members have signed them yet (retried; late answers
+    /// still count).
+    Signing(String),
     /// Anything else (history missing, a ladder that does not match the recorded txids...).
     Other(String),
 }
@@ -49,7 +52,9 @@ pub(crate) enum RebuildError {
 impl std::fmt::Display for RebuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RebuildError::VaultGone(s) | RebuildError::Other(s) => f.write_str(s),
+            RebuildError::VaultGone(s) | RebuildError::Signing(s) | RebuildError::Other(s) => {
+                f.write_str(s)
+            }
         }
     }
 }
@@ -124,10 +129,25 @@ impl Node {
         if rotation_rungs.is_empty() {
             return RecordedRotation::NotRotating;
         }
+        let rung0 = bitcoin::Txid::from_byte_array(rotation_rungs[0]);
+        if self
+            .handler
+            .executed_rotations
+            .lock()
+            .unwrap()
+            .contains(&rung0)
+        {
+            return RecordedRotation::Executed;
+        }
         if rotation_rungs
             .iter()
             .any(|t| self.tx_known_to_chain(bitcoin::Txid::from_byte_array(*t)))
         {
+            self.handler
+                .executed_rotations
+                .lock()
+                .unwrap()
+                .insert(rung0);
             return RecordedRotation::Executed;
         }
         RecordedRotation::Unexecuted(qb)
@@ -413,7 +433,7 @@ impl Node {
         let signed = self
             .sign_rotation_rungs(ledger_id, &qb)
             .await
-            .map_err(|e| RebuildError::Other(e.to_string()))?;
+            .map_err(|e| RebuildError::Signing(e.to_string()))?;
         Ok(signed.first().map(|t| t.compute_txid()))
     }
 

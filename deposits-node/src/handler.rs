@@ -350,6 +350,8 @@ pub struct DepositsHandler {
     /// Per ledger whose latest `QuorumBegin` has left the in-memory history: that update, read
     /// once from the disk log (a newer one would be in memory).
     pub latest_quorum_begins: Mutex<HashMap<String, Option<SignedLedgerUpdate>>>,
+    /// Rung-0 txids of recorded rotations a rung of which the chain has seen (executed).
+    pub executed_rotations: Mutex<std::collections::HashSet<bitcoin::Txid>>,
     /// Per ledger: consecutive automatic-rotation failures and when the next attempt is due.
     pub rotation_backoff: Mutex<HashMap<String, (u32, std::time::Instant)>>,
     /// Per (ledger, sequence): when we last republished from that sequence for a member that
@@ -595,6 +597,7 @@ impl DepositsHandler {
             pending_rotation_plans: Mutex::new(HashMap::new()),
             rung_signatures: Mutex::new(HashMap::new()),
             latest_quorum_begins: Mutex::new(HashMap::new()),
+            executed_rotations: Mutex::new(std::collections::HashSet::new()),
             rotation_backoff: Mutex::new(HashMap::new()),
             republished_for_refusal: Mutex::new(HashMap::new()),
             spend_answers: Mutex::new(HashMap::new()),

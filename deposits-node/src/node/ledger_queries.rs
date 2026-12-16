@@ -2673,6 +2673,49 @@ impl Node {
     pub(crate) async fn rebroadcast_inflight_rotations(&self) {
         use bitcoin::hashes::Hash;
         use deposits_core::TlvDecode;
+        // Ours, recorded and never executed: complete it, whether or not its plan survived (a
+        // restart loses it) and whether or not its QuorumBegin is still in the in-memory history
+        // (signet L and D: the retries stopped when it aged out). The ladder is rebuilt from the
+        // ledger on disk when needed (rung_recovery.rs).
+        let owned: Vec<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(k, arc)| k.len() == 64 && arc.read().unwrap().operator_key() == self.node_id)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for ledger_id in &owned {
+            if self.rotation_backing_off(ledger_id) {
+                continue;
+            }
+            match self.complete_recorded_rotation(ledger_id).await {
+                Ok(Some(txid)) => {
+                    self.note_rotation_attempt(ledger_id, true);
+                    tracing::info!(
+                        "rotation of {}... completed: rung 0 {} signed and broadcast",
+                        &ledger_id[..16],
+                        txid
+                    );
+                }
+                Ok(None) => {}
+                Err(crate::node::rung_recovery::RebuildError::Signing(e)) => tracing::info!(
+                    "rotation of {}... still awaits its rung signatures: {}",
+                    &ledger_id[..16],
+                    e
+                ),
+                Err(e) => {
+                    let n = self.note_rotation_attempt(ledger_id, false);
+                    tracing::warn!(
+                        "rotation of {}... recorded but never executed, and it cannot be completed \
+                         ({} attempt(s), backing off): {}",
+                        &ledger_id[..16],
+                        n,
+                        e
+                    );
+                }
+            }
+        }
         // (ledger, its latest QuorumBegin update, rungs)
         let wanted: Vec<(
             String,
@@ -2705,22 +2748,15 @@ impl Node {
         for (ledger_id, qb, rungs) in wanted {
             let Some(first) = rungs.first() else { continue };
             let rung0 = bitcoin::Txid::from_byte_array(*first);
-            // ours, recorded but unsigned: sign it now
-            let ours = self
+            // ours, recorded and not yet signed: the completion pass above signs it
+            if self
                 .handler
                 .pending_rotation_plans
                 .lock()
                 .unwrap()
                 .get(&ledger_id)
-                .is_some_and(|p| p.rungs.first().map(|r| r.compute_txid()) == Some(rung0));
-            if ours {
-                if let Err(e) = self.sign_rotation_rungs(&ledger_id, &qb).await {
-                    tracing::info!(
-                        "rotation of {}... still awaits its rung signatures: {}",
-                        &ledger_id[..16],
-                        e
-                    );
-                }
+                .is_some_and(|p| p.rungs.first().map(|r| r.compute_txid()) == Some(rung0))
+            {
                 continue;
             }
             if self
