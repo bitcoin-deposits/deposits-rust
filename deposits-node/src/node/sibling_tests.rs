@@ -156,9 +156,10 @@ impl Dispute {
     }
 
     /// `n` arms of D's at one sequence, every one with its own secret, the highest operator digest
-    /// first. Every other one pledges no coin, so whichever counts, the next changes the cut.
+    /// first. The first pledges its coin and then every other one, the rest no coin, so whichever
+    /// counts, the next changes the cut.
     fn arms(&self, n: usize) -> Vec<SignedLedgerUpdate> {
-        let mut out: Vec<SignedLedgerUpdate> = (0..n as u8)
+        let mut out: Vec<SignedLedgerUpdate> = (0..8 * n as u8)
             .map(|i| {
                 let mut c = self.fork.clone();
                 c.push(
@@ -181,6 +182,21 @@ impl Dispute {
             })
             .collect();
         out.sort_by_key(|u| std::cmp::Reverse(u.operator_digest()));
+        let pledges = |u: &SignedLedgerUpdate| match &test_net::ops(std::slice::from_ref(u))[0] {
+            LedgerOperation::DisputeArmed {
+                replacement_collateral: Some(rc),
+                ..
+            } => rc.vout == self.coin.vout,
+            _ => unreachable!(),
+        };
+        let mut good = false;
+        out.retain(|u| {
+            let next = pledges(u) != good;
+            good ^= next;
+            next
+        });
+        assert!(out.len() >= n, "enough alternate");
+        out.truncate(n);
         out
     }
 
@@ -200,14 +216,20 @@ impl Dispute {
             for t in &self.honest {
                 t.node.initiate_confiscations().await;
             }
-            for _ in 0..10 {
+            // Until it lands or every voter has answered every request.
+            for tries in 0.. {
+                let answered = self.answered().await;
                 for t in &self.honest {
                     t.node.collect_confiscation_signatures().await;
                 }
                 if self.taken().is_some() {
                     return Some(attempt);
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if answered {
+                    break;
+                }
+                assert!(tries < 300, "voters never answered");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             // What is still pending times out, and each pays what it owes.
             let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(121);
@@ -220,6 +242,32 @@ impl Dispute {
             }
         }
         None
+    }
+
+    /// Every request still pending has an answer, yes or no, from each of the other three.
+    async fn answered(&self) -> bool {
+        use nostr_sdk::{Filter, Kind, TagKind};
+        let kind = Kind::Custom(crate::nostr::KIND_LEDGER_RESPONSE);
+        let wait = Some(std::time::Duration::from_secs(5));
+        let client = self.honest[0].node.nostr.client();
+        let got = client.fetch_events(vec![Filter::new().kind(kind)], wait);
+        let got = got.await.unwrap();
+        let answers = |id: &str| {
+            got.iter()
+                .filter(|e| {
+                    e.tags.iter().any(|t| {
+                        t.kind() == TagKind::SingleLetter(crate::nostr::TAG_EVENT_REF)
+                            && t.content() == Some(id)
+                    })
+                })
+                .map(|e| e.pubkey)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        };
+        self.honest.iter().all(|t| {
+            let pending = t.node.pending_confiscations.lock().unwrap();
+            pending.values().all(|p| answers(&p.request_id) >= 3)
+        })
     }
 
     /// The cut member `i` would build now, sorted.

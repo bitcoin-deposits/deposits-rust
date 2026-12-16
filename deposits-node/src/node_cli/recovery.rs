@@ -954,7 +954,7 @@ pub async fn recovery_start(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 updates.push(update);
             }
         }
@@ -1175,7 +1175,7 @@ pub async fn recovery_agree(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 updates.push(update);
             }
         }
@@ -1384,7 +1384,7 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
     let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 updates.push(update);
             }
         }
@@ -1650,7 +1650,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
     let updates: Vec<SignedLedgerUpdate> = events
         .iter()
         .filter_map(|e| BASE64.decode(&e.content).ok())
-        .filter_map(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+        .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
         .collect();
     let our_armed = updates
         .iter()
@@ -1838,7 +1838,7 @@ pub async fn recovery_dispute(args: &[String]) -> Result<(), Box<dyn std::error:
     let mut all_updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 all_updates.push(update);
             }
         }
@@ -2135,7 +2135,7 @@ pub async fn recovery_rebuild_quorum_add(
     let mut our_updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 if update.operator_id == our_pubkey {
                     our_updates.push(update);
                 }
@@ -2311,7 +2311,7 @@ pub async fn recovery_rebuild_status(
 
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 if update.operator_id == our_pubkey {
                     if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                         match op {
@@ -2478,7 +2478,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let mut our_updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 if update.operator_id == our_pubkey {
                     our_updates.push(update);
                 }
@@ -2802,7 +2802,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
 
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                     let named = match &op {
                         LedgerOperation::QuorumBegin {
@@ -3141,7 +3141,7 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
 
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                     if let LedgerOperation::DepositOpen { deposit_id, .. } = op {
                         if !original_deposit_ids.contains(&deposit_id) {
@@ -5185,7 +5185,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
     let ledger_updates: Vec<SignedLedgerUpdate> = update_events
         .iter()
         .filter_map(|e| BASE64.decode(&e.content).ok())
-        .filter_map(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+        .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
         .collect();
     let landed = crate::node::lottery_recovery::landed_lottery_outpoint(&*backend, &ledger_updates)
         .ok_or("No confiscation of this ledger's vault found on chain yet")?;
@@ -5378,7 +5378,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
     let mut our_armed: Option<SignedLedgerUpdate> = None;
     for event in update_events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 if update.operator_id == our_pubkey {
                     if let Ok(op) = LedgerOperation::tlv_decode(&update.message) {
                         if matches!(op, LedgerOperation::DisputeArmed { .. }) {
@@ -5566,7 +5566,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
     let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events.iter() {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 updates.push(update);
             }
         }
@@ -6260,7 +6260,7 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
     let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
     for ev in events.iter() {
         if let Ok(b) = BASE64.decode(&ev.content) {
-            if let Ok(u) = SignedLedgerUpdate::tlv_decode(&b) {
+            if let Ok(u) = SignedLedgerUpdate::decode_authentic(&b) {
                 updates.push(u);
             }
         }
@@ -6825,7 +6825,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
             BASE64
                 .decode(&e.content)
                 .ok()
-                .and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+                .and_then(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
         })
         .collect();
     let mut updates = crate::node::armers::cli_dispute(

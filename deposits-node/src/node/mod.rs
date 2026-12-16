@@ -491,6 +491,8 @@ pub struct Node {
     /// of transfer_lock/transfer_complete which consume one-time nonces).
     processed_requests: Mutex<std::collections::HashSet<String>>,
     processed_requests_prev: Mutex<std::collections::HashSet<String>>,
+    /// Requests acted on by the operator's authority; loaded from disk at the first one.
+    taken_requests: Mutex<Option<request_auth::TakenRequests>>,
 
     /// Event IDs of requests sent by THIS daemon process.
     /// Used to filter out our own requests (Nostr broadcasts to all subscribers).
@@ -646,6 +648,9 @@ pub struct Node {
     /// Drained and re-imported in the run loop to avoid blocking request handlers.
     stale_joined_ledgers: Mutex<std::collections::HashSet<String>>,
 
+    /// Updates that arrived before the ones they follow (see `early_updates`).
+    early_updates: Mutex<early_updates::EarlyUpdates>,
+
     /// Fraud proofs we could not judge yet because our replica of a ledger
     /// they rest on is behind; re-judged once it catches up (see
     /// `parked_proofs`).
@@ -691,6 +696,11 @@ pub struct Node {
     /// Rate-limiter for background relay fetches of stale joined ledgers.
     /// Tracks when each ledger was last fetched from relay (30s cooldown per ledger).
     last_relay_fetch_times: Mutex<HashMap<String, std::time::Instant>>,
+    /// When we last asked each joined ledger's operator to publish again what we lack
+    /// ([`Node::resync_due`]).
+    last_resync_requests: Mutex<HashMap<String, std::time::Instant>>,
+    /// Equivocations (ledger, sequence) a dispute is being armed on ([`Node::report_conflict`]).
+    conflicts_in_hand: Mutex<std::collections::HashSet<(String, u64)>>,
     /// Cosign-driven relay catch-up gate, by ledger: in flight, and when the last started
     /// (`request_handlers::cosign::catchup_admit`).
     cosign_catchup_gates: Mutex<HashMap<String, request_handlers::cosign::CatchupGate>>,
@@ -749,6 +759,8 @@ impl Node {
     const RELAY_FETCH_MIN_PAGE: usize = 1000;
     /// Maximum pages before giving up (safety cap).
     const RELAY_FETCH_MAX_PAGES: u32 = 50;
+    /// Per-ledger wait between resync requests to its operator.
+    pub(crate) const RESYNC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
     /// Per-ledger cooldown between background relay fetches.
     const RELAY_FETCH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -762,7 +774,7 @@ impl Node {
 
     /// Most invalid updates a full reimport excludes before it gives up on a ledger: each one is
     /// a fork branch (or the tail of one) that fails its state transition.
-    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = 16;
+    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = 64;
     /// Maximum updates re-broadcast per resync request.
     const RESYNC_BATCH_CAP: usize = 500;
 }
@@ -791,12 +803,17 @@ mod sign_once_tests;
 #[cfg(test)]
 mod sibling_tests;
 #[cfg(test)]
+mod offer_evidence_tests;
+#[cfg(test)]
+mod verified_inbound_tests;
+#[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;
 pub mod dispute;
 pub(crate) mod dispute_era;
 pub mod dispute_tip;
+pub(crate) mod early_updates;
 pub mod expiry_watch;
 pub mod fork_publish;
 pub mod heal;
@@ -811,6 +828,7 @@ pub mod operations;
 pub mod parked_proofs;
 pub mod rearm;
 pub mod replacement_collateral;
+pub(crate) mod request_auth;
 pub mod request_handlers;
 pub mod rung_recovery;
 pub mod rung_signatures;

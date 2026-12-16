@@ -31,9 +31,17 @@ impl Node {
         // coming back online at once make the operator re-publish
         // every update in the range four times.
         const RESYNC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+        // Anyone may ask, and may name any sequence: ranges served per ledger per cooldown.
+        const RESYNC_RANGES: usize = 64;
         let key = (request.ledger_id.clone(), from_seq);
         {
             let mut last = self.resync_last_broadcast.lock().unwrap();
+            last.retain(|_, at| at.elapsed() < RESYNC_COOLDOWN);
+            if !last.contains_key(&key)
+                && last.keys().filter(|(l, _)| *l == key.0).count() >= RESYNC_RANGES
+            {
+                return (false, None, Some("resync: busy, retry later".to_string()));
+            }
             if let Some(prev) = last.get(&key) {
                 if prev.elapsed() < RESYNC_COOLDOWN {
                     let response = serde_json::json!({
@@ -62,10 +70,16 @@ impl Node {
             match ledgers.get(&request.ledger_id) {
                 Some(arc) => {
                     let ledger = arc.read().unwrap();
+                    // Another's chain only as far as we vouch for it.
+                    let below = ledger
+                        .protocol
+                        .under_cosigned
+                        .filter(|_| ledger.operator_key() != self.node_id)
+                        .unwrap_or(u64::MAX);
                     ledger
                         .history
                         .iter()
-                        .filter(|u| u.sequence_number >= from_seq)
+                        .filter(|u| u.sequence_number >= from_seq && u.sequence_number < below)
                         .cloned()
                         .collect()
                 }
@@ -94,7 +108,11 @@ impl Node {
         }
 
         let total_available = updates.len();
-        let batch: Vec<_> = updates.into_iter().take(Self::RESYNC_BATCH_CAP).collect();
+        let batch: Vec<_> = updates
+            .into_iter()
+            .take(Self::RESYNC_BATCH_CAP)
+            .filter(|u| u.verify_authentic().is_ok())
+            .collect();
         let first_seq = batch.first().map(|u| u.sequence_number).unwrap_or(from_seq);
         let last_seq = batch.last().map(|u| u.sequence_number).unwrap_or(from_seq);
 
@@ -166,9 +184,20 @@ impl Node {
     }
 
     /// Return health status of the running daemon: relay connections, subscriptions, ledgers.
+    ///
+    /// Anyone may ask whether we are up (a bootstrapping operator times its candidates this way);
+    /// the rest is the operator's.
     pub(crate) async fn process_health_status_request(
         &self,
+        request: &crate::nostr::LedgerRequest,
     ) -> (bool, Option<String>, Option<String>) {
+        if self.check_quorum_authorized(request).is_err() {
+            return (
+                true,
+                Some(serde_json::json!({"up": true}).to_string()),
+                None,
+            );
+        }
         let mut relays = Vec::new();
 
         // Main client relays

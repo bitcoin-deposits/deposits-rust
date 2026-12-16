@@ -288,6 +288,35 @@ impl SignedLedgerUpdate {
             .map_err(|e| format!("Operator signature verification failed: {}", e))
     }
 
+    /// Whether this update is its `operator_id`'s, whole: the hash is its own, the operator's
+    /// signature verifies, and so does every cosignature it carries. Anyone can publish under a
+    /// ledger's tag, so nothing is read from an update before this. The cosignatures belong to it
+    /// because the operator signs their signatures but not their `member_ledger_hash`: a copy
+    /// altered there has another `chain_hash`, and would stand beside the genuine update.
+    ///
+    /// Who may author an update of a ledger, and how many must cosign it, depend on the ledger:
+    /// see `deposits_core::acceptance`.
+    pub fn verify_authentic(&self) -> Result<(), String> {
+        let at = |e: String| format!("seq {}: {e}", self.sequence_number);
+        if !self.verify_hash() {
+            return Err(at("content_hash is not the update's hash".into()));
+        }
+        self.verify_operator_signature().map_err(at)?;
+        let signers: Vec<PublicKey> = self.cosignatures.iter().map(|c| c.cosigner_pubkey).collect();
+        if signers.is_empty() {
+            return Ok(());
+        }
+        self.verify_cosign_signatures(&signers, signers.len())
+            .map_err(at)
+    }
+
+    /// Decode an update someone published, if it is authentic ([`Self::verify_authentic`]).
+    pub fn decode_authentic(bytes: &[u8]) -> Result<Self, String> {
+        let update = <Self as crate::tlv::TlvDecode>::tlv_decode(bytes).map_err(|e| e.to_string())?;
+        update.verify_authentic()?;
+        Ok(update)
+    }
+
     /// Verify majority cosignatures.
     ///
     /// Checks that each entry's signature is valid, each pubkey is in the quorum,
@@ -352,6 +381,24 @@ impl SignedLedgerUpdate {
         }
 
         Ok(())
+    }
+
+    /// Whether `entry`, one of this update's cosignatures, is its cosigner's own: it verifies over
+    /// this update and the `member_ledger_hash` the entry carries. The operator's signature says
+    /// nothing about that: it covers the cosignatures' bytes, but neither the `member_ledger_hash`
+    /// nor the pubkey beside them, so anyone can alter those in a copy it still signs (DEP-06
+    /// §What a signature covers).
+    pub fn cosignature_verifies(&self, entry: &CosignEntry) -> bool {
+        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        Signature::from_slice(&entry.cosign_signature).is_ok_and(|sig| {
+            Secp256k1::verification_only()
+                .verify_schnorr(
+                    &sig,
+                    &Message::from_digest(self.cosign_digest(&entry.member_ledger_hash)),
+                    &entry.cosigner_pubkey.x_only_public_key().0,
+                )
+                .is_ok()
+        })
     }
 
     /// Check if this update has cosignatures and an operator signature.

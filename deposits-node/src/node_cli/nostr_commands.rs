@@ -616,7 +616,7 @@ pub async fn nostr_import(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
         // Decode the update
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 ledgers.entry(event_ledger_id).or_default().push(update);
             }
         }
@@ -1304,7 +1304,7 @@ pub async fn nostr_updates(args: &[String]) -> Result<(), Box<dyn std::error::Er
     let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events {
         if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
+            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
                 updates.push(update);
             }
         }
@@ -1598,7 +1598,7 @@ pub async fn nostr_dispute_status(args: &[String]) -> Result<(), Box<dyn std::er
         let Ok(tlv_bytes) = BASE64.decode(&event.content) else {
             continue;
         };
-        let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) else {
+        let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) else {
             continue;
         };
         let Ok(op) = LedgerOperation::tlv_decode(&update.message) else {
@@ -2457,7 +2457,7 @@ pub async fn nostr_watch(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     // Also subscribe to disputes for this ledger
     transport.subscribe_to_disputes(&ledger_id).await?;
 
-    // Subscribe to requests for all joined ledgers (for custody_transfer_sign)
+    // Subscribe to requests for all joined ledgers
     for joined_id in &joined_ledger_ids {
         transport.subscribe_to_requests(joined_id).await?;
         transport.subscribe_to_disputes(joined_id).await?;

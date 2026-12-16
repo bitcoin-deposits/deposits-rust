@@ -325,10 +325,19 @@ impl Node {
                         "invoice": &invoice_str,
                     });
 
+                    let attested = match self.operator_attestation() {
+                        Ok(a) => a,
+                        Err(e) => return (false, None, Some(e.to_string())),
+                    };
                     let mut notification_rx = self.nostr.create_notification_receiver();
                     let req_id = match self
                         .nostr
-                        .send_ledger_request(&request.ledger_id, "cosign_invoice", params)
+                        .send_ledger_request_ext(
+                            &request.ledger_id,
+                            "cosign_invoice",
+                            params,
+                            Some((&attested.0, &attested.1)),
+                        )
                         .await
                     {
                         Ok(id) => id,
@@ -1233,6 +1242,27 @@ impl Node {
             "Processing cosign_invoice request for ledger {}...",
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
+
+        // As for an offer (DEP-05 §Deposed operator).
+        {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            if let Some(arc) = ledgers.get(&request.ledger_id) {
+                if let Some(why) = crate::node::cosign_policy::refusal_for(
+                    &ledgers,
+                    &request.ledger_id,
+                    &arc.read().unwrap(),
+                    &self.node_id_hex,
+                ) {
+                    return (
+                        false,
+                        None,
+                        Some(format!(
+                            "Ledger operator is deposed ({why}) - cannot co-sign invoices"
+                        )),
+                    );
+                }
+            }
+        }
 
         // Extract parameters
         let payment_hash_hex = match request.params.get("payment_hash").and_then(|v| v.as_str()) {

@@ -593,6 +593,9 @@ impl Node {
                     )),
                 );
             }
+            if let Some(why) = self.handler.unvouched(&operator_ledger_id, u64::MAX) {
+                return (false, None, Some(format!("Refusing consent: {}", why)));
+            }
             // A long ledger arrives as a LedgerOpen-rooted prefix plus
             // `ledger_sequence` (see request_consent); the rest gap-fills.
             let claimed_tip = request

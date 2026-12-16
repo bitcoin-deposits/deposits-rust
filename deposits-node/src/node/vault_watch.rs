@@ -741,19 +741,7 @@ impl crate::Node {
             };
             match uncredited_migration_proof(&source, &receiver, confirmed_hash, confirmed) {
                 Some(proof) => {
-                    let wallet = &self.wallet;
-                    // The confirming block and each update's named block, at their heights.
-                    let oracle = |b: &[u8; 32]| {
-                        if *b == confirmed_hash {
-                            return Some(confirmed);
-                        }
-                        receiver
-                            .iter()
-                            .find(|u| &u.block_hash == b)
-                            .map(|u| u.block_height)
-                            .filter(|h| wallet.block_hash_at(*h).as_ref() == Some(b))
-                    };
-                    if let Err(e) = verify_uncredited_migration(&proof, &receiver, &oracle) {
+                    if let Err(e) = verify_uncredited_migration(&proof, &receiver, &*self.wallet) {
                         tracing::warn!(
                             "uncredited-migration proof against {} does not verify: {}",
                             &rid[..8],
@@ -885,6 +873,12 @@ impl crate::Node {
                     owed.push((key, None, String::from_utf8(json).ok()));
                 }
             }
+            // A payment's cosigner is looked up in the quorums since the chain's start.
+            let history = if owed.iter().any(|(_, _, p)| p.is_some()) {
+                self.handler.complete_history(&id, history)
+            } else {
+                history
+            };
             for (key, mig, payment) in owed {
                 if self.migrations_done.lock().unwrap().contains(&key) {
                     continue;
@@ -900,10 +894,7 @@ impl crate::Node {
                 let Some(proof) = proof else {
                     continue;
                 };
-                // Each update names its block: confirm it is ours at that height.
-                let wallet = &self.wallet;
-                let oracle = |b: &[u8; 32]| wallet.confirms_block(b);
-                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &oracle) {
+                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &*self.wallet) {
                     tracing::warn!(
                         "unhonoured-obligation proof on {} does not verify: {}",
                         &id[..8],
@@ -1003,7 +994,7 @@ impl crate::Node {
                 let Some(u) = b
                     .as_str()
                     .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
-                    .and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+                    .and_then(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
                 else {
                     continue;
                 };

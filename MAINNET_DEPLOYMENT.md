@@ -350,7 +350,7 @@ Once everything's up and quorums are active, exercise these in order:
 
 3. **Run the cross-ledger HTLC route** (DEP-13). Stand up an htlc-agent (`./bin/setup-htlc-agent.sh` adapted for mainnet) with deposits on at least two of the three ledgers. Drive a wallet-side `route` from one ledger to another. Confirms cross-operator coordination works under real Nostr latency.
 
-4. **Force a fraud-proof scenario.** Use the `dangerous-testing` build feature with the `forge-stale-cosig` CLI to publish an invalid cosignature on one operator's ledger. Watch the other operators detect it, arm for dispute, run the lottery, and confiscate. **Use a small reserves amount** (0.001 BTC) for the disputed ledger so the worst-case loss is bounded.
+4. **Force a fraud-proof scenario.** Use the `dangerous-testing` build feature with `danger publish-invalid <reserves_id> skip-sequence` to publish a non-conforming update on one operator's ledger. Watch the other operators detect it, arm for dispute, run the lottery, and confiscate. **Use a small reserves amount** (0.001 BTC) for the disputed ledger so the worst-case loss is bounded.
 
 5. **Restart an operator daemon.** Verify it rejoins the cluster cleanly: chain tip syncs, cosign requests resume, no missed updates.
 

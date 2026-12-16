@@ -916,6 +916,128 @@ fn a_genuine_equivocation_still_verifies() {
     assert!(verify_fraud_broadcast(&bc, &nothing, &no_blocks, &AllowAll).is_err());
 }
 
+/// `u` cosigned by each of `cosigners` (key seeds), then signed by `OP` over those cosignatures.
+fn cosigned(mut u: SignedLedgerUpdate, cosigners: &[u8]) -> SignedLedgerUpdate {
+    let secp = Secp256k1::new();
+    let key = |s: u8| Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[s; 32]).unwrap());
+    let sign = |d: [u8; 32], s: u8| {
+        secp.sign_schnorr_no_aux_rand(&Message::from_digest(d), &key(s))
+            .serialize()
+    };
+    u.cosignatures = cosigners
+        .iter()
+        .map(|s| deposits_protocol::types::CosignEntry {
+            cosigner_pubkey: pubkey(*s),
+            cosign_signature: sign(u.cosign_digest(&[*s; 32]), *s),
+            member_ledger_hash: [*s; 32],
+        })
+        .collect();
+    u.cosignatures
+        .sort_by_key(|c| c.cosigner_pubkey.serialize());
+    u.content_hash = u.compute_hash();
+    u.operator_signature = sign(u.operator_digest(), OP);
+    u
+}
+
+/// The copies anyone can make of a cosigned update: the operator's signature covers the
+/// cosignatures' bytes, not the `member_ledger_hash` or the pubkey beside them, and still verifies.
+fn altered_copies(u: &SignedLedgerUpdate) -> [SignedLedgerUpdate; 2] {
+    let mut hash = u.clone();
+    hash.cosignatures[0].member_ledger_hash = [9; 32];
+    let mut key = u.clone();
+    key.cosignatures[0].cosigner_pubkey = pubkey(5);
+    for c in [&mut hash, &mut key] {
+        c.content_hash = c.compute_hash();
+        assert!(c.verify_operator_signature().is_ok());
+        assert_ne!(*c, *u);
+    }
+    assert_ne!(hash.content_hash, u.content_hash);
+    [hash, key]
+}
+
+#[test]
+fn an_altered_copy_is_no_equivocation() {
+    use deposits_protocol::fraud::{find_equivocation, verify_equivocation};
+    let y = ledger_c_prefix();
+    let at4 = |op: LedgerOperation| {
+        let m = op.tlv_encode();
+        cosigned(
+            signed_update(4, ledger(), y[3].chain_hash(), OP, &m, false),
+            &[MEMBER],
+        )
+    };
+    let (honest, second) = (at4(credit(3, 1)), at4(credit(4, 2)));
+    for copy in altered_copies(&honest) {
+        for (a, b) in [(&honest, &copy), (&copy, &honest)] {
+            let err = verify_equivocation(&equivocation(a, b), &y).unwrap_err();
+            assert!(err.contains("one operator digest"), "{}", err);
+        }
+        let mut held = y.clone();
+        held.extend([honest.clone(), copy.clone()]);
+        assert_eq!(find_equivocation(&held, &pubkey(OP)), None);
+        // nor does a copy hide a genuine pair
+        held.push(second.clone());
+        assert_eq!(find_equivocation(&held, &pubkey(OP)), Some(4));
+        verify_equivocation(&equivocation(&copy, &second), &y).unwrap();
+    }
+}
+
+/// A copy with a cosignature that no longer verifies is no fault of its operator or its cosigner,
+/// and an honest child is no chain break to a verifier that holds the copy of its parent.
+#[test]
+fn an_altered_copy_is_no_fault() {
+    use deposits_protocol::fraud::{contagion_proofs, verify_non_conforming_cosignature};
+    let y = ledger_c_prefix();
+    let next = |prev: &SignedLedgerUpdate, op: LedgerOperation| {
+        let m = op.tlv_encode();
+        let seq = prev.sequence_number + 1;
+        cosigned(
+            signed_update(seq, ledger(), prev.chain_hash(), OP, &m, false),
+            &[MEMBER],
+        )
+    };
+    let honest = next(&y[3], credit(3, 1));
+    let child = next(&honest, credit(4, 1));
+    let theft = next(&y[3], credit(9, 40_000_000_000));
+    let contagion = |u: &SignedLedgerUpdate, accused: u8| FraudProof {
+        proof_type: FraudProofType::NonConformingCosignature,
+        accused: hex::encode(pubkey(accused).serialize()),
+        ledger_id: "ab".repeat(32),
+        evidence: FraudEvidence::NonConformingCosignature {
+            fault_ledger_id: hex::encode(ledger()),
+            fault_sequence: u.sequence_number,
+            governing_quorumbegin_seq: 1,
+            fault_update_hex: hex::encode(u.tlv_encode()),
+        },
+    };
+    verify_non_conforming_cosignature(&contagion(&theft, MEMBER), &y, &AllowAll).unwrap();
+    for copy in altered_copies(&honest) {
+        assert!(verify_non_conforming_update(&proof_for(&copy), &y, &AllowAll).is_err());
+        for accused in [OP, MEMBER] {
+            let p = contagion(&copy, accused);
+            assert!(verify_non_conforming_cosignature(&p, &y, &AllowAll).is_err());
+        }
+        let mut held = y.clone();
+        held.push(copy);
+        assert!(verify_non_conforming_update(&proof_for(&child), &held, &AllowAll).is_err());
+        assert_eq!(
+            find_non_conforming_update(&held, &pubkey(OP), &AllowAll),
+            None
+        );
+    }
+    // A copy of a real fault still convicts the operator, and names no cosigner it did not have.
+    for copy in altered_copies(&theft) {
+        verify_non_conforming_update(&proof_for(&copy), &y, &AllowAll).unwrap();
+        assert!(
+            verify_non_conforming_cosignature(&contagion(&copy, MEMBER), &y, &AllowAll).is_err()
+        );
+        let accused = proof_for(&copy).accused_keys();
+        assert_eq!(accused, [pubkey(OP).x_only_public_key().0]);
+        let sent = contagion_proofs(&copy, 1, &|_| vec!["ab".repeat(32)], None);
+        assert_eq!(sent.len(), 1);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Only the ledger's operator at the fault's sequence can be accused.
 // ---------------------------------------------------------------------------

@@ -1,0 +1,152 @@
+//! What a replica asks of an update before it takes it: that it is authentic
+//! ([`SignedLedgerUpdate::verify_authentic`]), that its author may write this ledger's next
+//! update, and that the quorum cosigned it as DEP-05 §Lifecycle asks.
+//!
+//! A refusal accuses no one. An update short of its threshold changes nothing and is no
+//! `NonConformingUpdate` unless it breaks a rule; one by a stranger is nobody's fault but the
+//! stranger's. As cl-deposits' `accept-update`.
+
+use crate::types::{DisputeState, LedgerState};
+use crate::SignedLedgerUpdate;
+use deposits_protocol::cosign_threshold::cosign_requirement;
+use deposits_protocol::messages::LedgerOperation;
+use deposits_protocol::tlv::TlvDecode;
+
+/// Whether `update` may come next on a ledger in `state`, whose last update was `after`'s (its
+/// author; `None` before the genesis). The caller has checked that it is authentic and links.
+pub fn may_follow(
+    state: &LedgerState,
+    after: Option<bitcoin::secp256k1::PublicKey>,
+    update: &SignedLedgerUpdate,
+) -> Result<(), String> {
+    let seq = update.sequence_number;
+    let op = LedgerOperation::tlv_decode(&update.message)
+        .map_err(|e| format!("seq {seq}: does not decode: {e}"))?;
+    authored(state, after, &op, update)?;
+    cosigned(state, &op, update)
+}
+
+/// The current operator writes its ledger; a member of the quorum that may dispute it opens a
+/// fork with a `DisputeEnter`, and writes that fork alone until a `DisputeAcquire` settles whose
+/// the ledger is.
+fn authored(
+    state: &LedgerState,
+    after: Option<bitcoin::secp256k1::PublicKey>,
+    op: &LedgerOperation,
+    update: &SignedLedgerUpdate,
+) -> Result<(), String> {
+    let by = update.operator_id;
+    let (ok, whose) = match op {
+        LedgerOperation::LedgerOpen { operator_id, .. } => (by == *operator_id, "its operator"),
+        LedgerOperation::DisputeEnter { .. }
+            if state.dispute_state == DisputeState::Normal || after != Some(by) =>
+        {
+            (
+                state.disputing_quorum().iter().any(|m| m.pubkey == by),
+                "a member that may dispute it",
+            )
+        }
+        _ if state.dispute_state != DisputeState::Normal => {
+            (after.is_none_or(|a| a == by), "its fork's author")
+        }
+        _ => (by == state.parent_pubkey, "its operator"),
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(format!(
+        "seq {}: {} is not {whose}",
+        update.sequence_number,
+        &hex::encode(by.serialize())[..16]
+    ))
+}
+
+/// The quorum in force (for a first `QuorumBegin`, the staged members) at its tier's threshold at
+/// the update's `block_height`. A dispute fork is its author's alone until a custodian seats a
+/// quorum, so a `DisputeEnter` and what follows it need none. The signatures themselves are
+/// [`SignedLedgerUpdate::verify_authentic`]'s; this counts whose they are.
+pub fn cosigned(
+    state: &LedgerState,
+    op: &LedgerOperation,
+    update: &SignedLedgerUpdate,
+) -> Result<(), String> {
+    if state.dispute_state != DisputeState::Normal
+        || matches!(op, LedgerOperation::DisputeEnter { .. })
+    {
+        return Ok(());
+    }
+    let seq = update.sequence_number;
+    let need = cosign_requirement(state, op, update.block_height);
+    if !need.allowed {
+        return Err(format!(
+            "seq {seq}: no threshold cosigns it: {}",
+            need.reason
+        ));
+    }
+    if need.required_sigs == 0 {
+        return Ok(());
+    }
+    let quorum = if state.quorum_members.is_empty() {
+        &state.next_quorum_members
+    } else {
+        &state.quorum_members
+    };
+    let mut signers: Vec<[u8; 33]> = Vec::new();
+    for c in &update.cosignatures {
+        let key = c.cosigner_pubkey.serialize();
+        if !quorum.iter().any(|m| m.pubkey == c.cosigner_pubkey) {
+            return Err(format!(
+                "seq {seq}: cosigner {} is not in the quorum",
+                &hex::encode(key)[..16]
+            ));
+        }
+        if !signers.contains(&key) {
+            signers.push(key);
+        }
+    }
+    if signers.len() < need.required_sigs {
+        return Err(format!(
+            "seq {seq}: {} of {} cosignatures",
+            signers.len(),
+            need.required_sigs
+        ));
+    }
+    Ok(())
+}
+
+/// What a member says when asked to vouch for a chain whose update at `seq`, in its own log, the
+/// ledger's quorum did not cosign.
+pub fn not_vouched(ledger_id: &str, seq: u64) -> String {
+    format!(
+        "our log of {}... holds seq {seq} short of its cosignatures (DEP-05 §Lifecycle); we vouch \
+         for nothing on it",
+        &ledger_id[..16.min(ledger_id.len())]
+    )
+}
+
+/// The first of `updates` that is not authentic, with why. Signatures need no state, so a long
+/// history's are checked side by side.
+pub fn first_unauthentic(updates: &[SignedLedgerUpdate]) -> Option<(usize, String)> {
+    let scan = |base: usize, part: &[SignedLedgerUpdate]| {
+        part.iter()
+            .enumerate()
+            .find_map(|(i, u)| u.verify_authentic().err().map(|e| (base + i, e)))
+    };
+    const ALONE: usize = 256;
+    if updates.len() <= ALONE {
+        return scan(0, updates);
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let size = updates.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = updates
+            .chunks(size)
+            .enumerate()
+            .map(|(i, part)| s.spawn(move || scan(i * size, part)))
+            .collect();
+        parts
+            .into_iter()
+            .filter_map(|p| p.join().expect("signature check panicked"))
+            .next()
+    })
+}

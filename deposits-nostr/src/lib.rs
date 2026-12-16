@@ -627,6 +627,24 @@ pub struct LedgerDispute {
     pub timestamp: u64,
 }
 
+impl LedgerDispute {
+    /// What its `signature` signs.
+    pub fn signing_digest(&self) -> Result<[u8; 32], String> {
+        use bitcoin::hashes::{sha256, Hash};
+        let hash = hex::decode(&self.last_valid_hash)
+            .map_err(|e| format!("last_valid_hash: {}", e))?;
+        let mut preimage = Vec::new();
+        preimage.extend_from_slice(self.ledger_id.as_bytes());
+        preimage.extend_from_slice(self.reason.as_bytes());
+        preimage.extend_from_slice(&hash);
+        preimage.extend_from_slice(&self.last_valid_sequence.to_le_bytes());
+        if let Some(vs) = self.violation_sequence {
+            preimage.extend_from_slice(&vs.to_le_bytes());
+        }
+        Ok(sha256::Hash::hash(&preimage).to_byte_array())
+    }
+}
+
 /// A recovery agreement (quorum member agrees to recover a ledger)
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryAgreement {
@@ -2945,42 +2963,28 @@ impl NostrTransport {
         violation_sequence: Option<u64>,
         signer: &dyn deposits_signer_api::Signer,
     ) -> Result<String, Error> {
-        use bitcoin::hashes::{sha256, Hash};
-
-        // Build the message to sign
-        let mut preimage = Vec::new();
-        preimage.extend_from_slice(ledger_id.as_bytes());
-        preimage.extend_from_slice(reason.as_bytes());
-        preimage.extend_from_slice(&last_valid_hash);
-        preimage.extend_from_slice(&last_valid_sequence.to_le_bytes());
-        if let Some(vs) = violation_sequence {
-            preimage.extend_from_slice(&vs.to_le_bytes());
-        }
-
-        let sighash = sha256::Hash::hash(&preimage);
-        let signature_bytes = signer
-            .bip340_sign(
-                &deposits_signer_api::SignContext::no_ledger(
-                    deposits_signer_api::SigPurpose::Bip340Untagged,
-                ),
-                &sighash.to_byte_array(),
-            )
-            .map_err(|e| Error::Nostr(format!("publish_dispute sign: {}", e)))?;
-
-        let disputer_pubkey = hex::encode(signer.pubkey().serialize());
-
-        let dispute = LedgerDispute {
-            disputer_pubkey: disputer_pubkey.clone(),
+        let mut dispute = LedgerDispute {
+            disputer_pubkey: hex::encode(signer.pubkey().serialize()),
             ledger_id: ledger_id.to_string(),
             reason: reason.to_string(),
             details: details.to_string(),
             last_valid_hash: hex::encode(last_valid_hash),
             last_valid_sequence,
             violation_sequence,
-            signature: hex::encode(signature_bytes),
+            signature: String::new(),
             event_id: String::new(),
             timestamp: 0,
         };
+        let digest = dispute.signing_digest().map_err(Error::Nostr)?;
+        let signature_bytes = signer
+            .bip340_sign(
+                &deposits_signer_api::SignContext::no_ledger(
+                    deposits_signer_api::SigPurpose::Bip340Untagged,
+                ),
+                &digest,
+            )
+            .map_err(|e| Error::Nostr(format!("publish_dispute sign: {}", e)))?;
+        dispute.signature = hex::encode(signature_bytes);
 
         let content = serde_json::to_string(&dispute)
             .map_err(|e| Error::Serialization(format!("Failed to serialize dispute: {}", e)))?;
@@ -2995,7 +2999,7 @@ impl NostrTransport {
                 [ledger_id],
             ))
             .tag(Tag::custom(TagKind::custom("reason"), [reason]))
-            .tag(Tag::custom(TagKind::custom("disputer"), [&disputer_pubkey]))
+            .tag(Tag::custom(TagKind::custom("disputer"), [&dispute.disputer_pubkey]))
             .sign_with_keys(&self.keys)
             .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
 
@@ -4725,7 +4729,7 @@ impl NostrTransport {
 
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
+                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number == seq {
                         return Ok(Some(update));
@@ -4759,7 +4763,7 @@ impl NostrTransport {
         let mut updates = Vec::new();
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
+                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number == seq {
                         updates.push(update);
@@ -4793,7 +4797,7 @@ impl NostrTransport {
         let mut updates = Vec::new();
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes)
+                if let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
                 {
                     if update.sequence_number >= from_seq && update.sequence_number <= to_seq {
                         updates.push(update);
@@ -5903,7 +5907,7 @@ impl NostrTransport {
             "Received ledger dispute: ledger={}, reason={}, from={}, event={}",
             dispute.ledger_id,
             dispute.reason,
-            &dispute.disputer_pubkey[..16],
+            dispute.disputer_pubkey.get(..16).unwrap_or("?"),
             &event.id.to_hex()[..16]
         );
 

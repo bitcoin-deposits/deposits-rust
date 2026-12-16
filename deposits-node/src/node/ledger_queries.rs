@@ -2513,13 +2513,13 @@ impl Node {
     ///
     /// This is the async version that handles the full co-signing flow.
     /// Uses a per-offer lock file to prevent concurrent completion by daemon and CLI.
-    /// DEP-10 §Completion: (vout, sats) of the output of `funding_txid` (display or internal
+    /// DEP-10 §Completion: (outpoint, sats) of the output of `funding_txid` (display or internal
     /// hex) paying the offer's address, confirmed at a height <= the offer's deadline.
     fn offer_funding_output(
         &self,
         offer: &deposits_core::types::DepositOffer,
         funding_txid: &str,
-    ) -> Result<(u32, u64), Error> {
+    ) -> Result<(bitcoin::OutPoint, u64), Error> {
         use bitcoin::hashes::Hash;
         let raw: [u8; 32] = hex::decode(funding_txid)
             .ok()
@@ -2558,7 +2558,7 @@ impl Node {
                     offer.deadline_block
                 )));
             }
-            return Ok((i as u32, o.value.to_sat()));
+            return Ok((bitcoin::OutPoint::new(txid, i as u32), o.value.to_sat()));
         }
         Err(Error::Protocol(
             "no output of that transaction pays the offer's address".to_string(),
@@ -2606,8 +2606,7 @@ impl Node {
         // index is the credit's vout (a DEP-20 migration lands at an exit vout, not 0).
         let _ = funding_amount_sats;
         let current_block = self.wallet.get_block_height()?;
-        let (funding_vout, funding_amount_sats) =
-            self.offer_funding_output(&offer, &funding_txid)?;
+        let (funding, funding_amount_sats) = self.offer_funding_output(&offer, &funding_txid)?;
         if funding_amount_sats < offer.min_amount_sats {
             return Err(Error::Protocol(format!(
                 "Funding amount {} sats below minimum {} sats",
@@ -2619,11 +2618,9 @@ impl Node {
         // Credit the deposit (convert sats to msats)
         let amount_msats = credited_amount * 1000;
 
-        // Parse txid from hex string to bytes
-        let txid_bytes: [u8; 32] = hex::decode(&funding_txid)
-            .map_err(|e| Error::Protocol(format!("Invalid txid hex: {}", e)))?
-            .try_into()
-            .map_err(|_| Error::Protocol("Invalid txid length".to_string()))?;
+        // Internal byte order, as every txid on a ledger: recorded as the caller wrote it (the
+        // display order), the credit did not answer evidence that names the payment (DEP-06).
+        let txid_bytes: [u8; 32] = bitcoin::hashes::Hash::to_byte_array(funding.txid);
 
         // Look up the ledger by ledger_id hash
         let (reserves_id, _) = self
@@ -2670,7 +2667,7 @@ impl Node {
                 &offer.descriptor,
                 amount_msats,
                 txid_bytes,
-                funding_vout,
+                funding.vout,
                 offer.funding_address.clone(),
             )
             .await?;

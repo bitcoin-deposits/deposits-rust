@@ -112,6 +112,23 @@ pub struct TaprootReservesInfo {
     pub confirmed: bool,
 }
 
+/// The wallet's chain, as a fraud proof's verifier reads it.
+impl deposits_core::fraud::BlockOracle for Wallet {
+    fn confirms(&self, block_hash: &[u8; 32]) -> Option<u32> {
+        self.confirms_block(block_hash)
+    }
+
+    fn output_in_block(
+        &self,
+        txid: &[u8; 32],
+        vout: u32,
+        block_hash: &[u8; 32],
+    ) -> deposits_core::fraud::ChainOutput {
+        let chain = self.chain_backend();
+        crate::chain_backend::ChainOracle(&*chain).output_in_block(txid, vout, block_hash)
+    }
+}
+
 impl Wallet {
     /// Create a new node-level wallet from a signer-issued master xpub.
     ///

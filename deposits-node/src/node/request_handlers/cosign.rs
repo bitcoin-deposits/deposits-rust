@@ -177,14 +177,7 @@ impl Node {
                 break;
             }
             for update in updates {
-                self.handler.insert_event(&update);
-                self.ensure_actor_for(ledger_id);
-                let delivered = self.ledger_actors.lock().unwrap().get(ledger_id).map(|h| {
-                    h.try_send(super::super::ledger_actor::LedgerEvent::Inbound(Box::new(
-                        update,
-                    )))
-                });
-                fetched_any |= delivered == Some(true);
+                fetched_any |= self.deliver_update(ledger_id, update);
             }
         }
         if !fetched_any {
@@ -297,30 +290,8 @@ impl Node {
                 if let Some(b64) = item.as_str() {
                     if let Ok(tlv) = BASE64.decode(b64) {
                         if let Ok(update) = deposits_core::SignedLedgerUpdate::tlv_decode(&tlv) {
-                            self.handler.insert_event(&update);
-                            self.ensure_actor_for(&request.ledger_id);
-                            let delivered = self
-                                .ledger_actors
-                                .lock()
-                                .unwrap()
-                                .get(&request.ledger_id)
-                                .map(|handle| {
-                                    handle.try_send(
-                                        super::super::ledger_actor::LedgerEvent::Inbound(Box::new(
-                                            update,
-                                        )),
-                                    )
-                                });
-                            match delivered {
-                                Some(true) => forwarded += 1,
-                                Some(false) => {
-                                    self.stale_joined_ledgers
-                                        .lock()
-                                        .unwrap()
-                                        .insert(request.ledger_id.clone());
-                                }
-                                None => {}
-                            }
+                            forwarded +=
+                                usize::from(self.deliver_update(&request.ledger_id, update));
                         }
                     }
                 }
@@ -1603,21 +1574,8 @@ impl Node {
             }
         };
 
-        // Get the target operator from the request sender
-        let target_operator_id = match hex::decode(&request.sender) {
-            Ok(x_only_bytes) if x_only_bytes.len() == 32 => {
-                // Convert x-only to compressed pubkey (assume even y-coordinate)
-                let mut compressed = [0u8; 33];
-                compressed[0] = 0x02;
-                compressed[1..].copy_from_slice(&x_only_bytes);
-                PublicKey::from_slice(&compressed).ok()
-            }
-            _ => None,
-        };
-
         // Auto-detect which of OUR ledgers is bound to the requesting ledger.
-        // Match on ledger_id (stable across custody transfers) with fallback
-        // to operator x-coord match.
+        // By ledger id alone: a seat on another of this operator's ledgers is no seat on this one.
         let member_ledger_hash: [u8; 32] = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let mut found_hash = None;
@@ -1631,19 +1589,11 @@ impl Node {
                 }
 
                 // Use derived joined_quorums state instead of scanning history
-                let has_join = ledger.state.joined_quorums.iter().any(|jq| {
-                    if jq.ledger_id == request.ledger_id {
-                        return true;
-                    }
-                    if let Some(target_op) = &target_operator_id {
-                        let jq_x = &jq.operator_id.serialize()[1..];
-                        let target_x = &target_op.serialize()[1..];
-                        if jq_x == target_x {
-                            return true;
-                        }
-                    }
-                    false
-                });
+                let has_join = ledger
+                    .state
+                    .joined_quorums
+                    .iter()
+                    .any(|jq| jq.ledger_id == request.ledger_id);
 
                 if has_join {
                     found_hash = Some(
