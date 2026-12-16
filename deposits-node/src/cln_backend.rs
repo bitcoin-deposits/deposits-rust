@@ -313,6 +313,9 @@ struct ClnInvoice {
     status: String,
     #[serde(default)]
     payment_preimage: Option<String>,
+    /// What was paid to it: a number of msat, or "123msat" on older versions.
+    #[serde(default)]
+    amount_received_msat: Option<serde_json::Value>,
 }
 
 /// Boltz `holdinvoice` response — `{"bolt11": "..."}` (observed v0.3.3).
@@ -526,6 +529,34 @@ impl LightningBackend for ClnBackend {
                 preimage_hex: p.payment_preimage,
             })
             .collect())
+    }
+
+    fn invoice_states(
+        &self,
+        payment_hashes_hex: &[String],
+    ) -> Result<Vec<crate::lightning_backend::InvoiceState>, Error> {
+        use crate::lightning_backend::InvoiceState;
+        // `listinvoices` per hash: `listsendpays` is what this node paid, never what it was paid.
+        payment_hashes_hex
+            .iter()
+            .map(|h| {
+                let resp: ClnListinvoices =
+                    self.call("listinvoices", serde_json::json!({ "payment_hash": h }))?;
+                Ok(match resp.invoices.into_iter().next() {
+                    None => InvoiceState::Unknown,
+                    Some(i) if i.status == "paid" => InvoiceState::Settled {
+                        received_msat: i.amount_received_msat.and_then(|v| match v {
+                            serde_json::Value::Number(n) => n.as_u64(),
+                            serde_json::Value::String(s) => s.trim_end_matches("msat").parse().ok(),
+                            _ => None,
+                        }),
+                    },
+                    // CLN marks an invoice expired only with nothing held for it.
+                    Some(i) if i.status == "expired" => InvoiceState::Gone,
+                    Some(_) => InvoiceState::Open,
+                })
+            })
+            .collect()
     }
 
     fn get_payment_preimage(&self, payment_id_hex: &str) -> Result<Option<[u8; 32]>, Error> {

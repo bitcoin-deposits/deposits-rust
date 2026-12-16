@@ -330,6 +330,9 @@ struct LndInvoice {
     /// gateway produces (modern gateways emit the name).
     #[serde(default)]
     state: String,
+    /// What was paid to it, msat (int64 as a JSON string).
+    #[serde(default)]
+    amt_paid_msat: String,
     /// Per-HTLC detail; populated once HTLCs arrive. `expiry_height` is the
     /// CLTV height at which the HTLC times out — the bridge's upper bound
     /// for its on-ledger lock timeout.
@@ -520,6 +523,28 @@ impl LightningBackend for LndBackend {
                     .then_some(p.payment_preimage),
             })
             .collect())
+    }
+
+    fn invoice_states(
+        &self,
+        payment_hashes_hex: &[String],
+    ) -> Result<Vec<crate::lightning_backend::InvoiceState>, Error> {
+        use crate::lightning_backend::InvoiceState;
+        // LookupInvoice per hash: `/v1/payments` is what this node paid, never what it was paid.
+        payment_hashes_hex
+            .iter()
+            .map(|h| {
+                Ok(match self.lookup_invoice(h)? {
+                    None => InvoiceState::Unknown,
+                    Some(i) if i.settled || i.state == "SETTLED" => InvoiceState::Settled {
+                        received_msat: i.amt_paid_msat.parse().ok(),
+                    },
+                    Some(i) if i.state == "CANCELED" => InvoiceState::Gone,
+                    Some(i) if i.state == "ACCEPTED" => InvoiceState::Accepted,
+                    Some(_) => InvoiceState::Open,
+                })
+            })
+            .collect()
     }
 
     fn own_invoice_preimage(&self, payment_hash_hex: &str) -> Result<Option<[u8; 32]>, Error> {
