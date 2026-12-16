@@ -1723,6 +1723,7 @@ impl Node {
         // our replica, the relay's copies and the answers published to challenges. Finding
         // nothing proves nothing here: the proof itself must be unanchored or lapsed.
         let mut confiscation_answer = false;
+        let mut spend_read: Option<([u8; 32], [u8; 32], deposits_core::fraud::ChainOutput)> = None;
         let mut answers_readable = true;
         let mut answer_pool: Vec<deposits_core::types::SignedLedgerUpdate> = Vec::new();
         if let deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend {
@@ -1753,10 +1754,22 @@ impl Node {
                             Err(_) => answers_readable = false,
                         }
                     }
-                    let height = self.wallet.confirms_block(spend_block_hash);
-                    confiscation_answer = self
-                        .authorised_confiscation_spend(spent_ledger_id, &tx, height)
-                        .await;
+                    // A confiscation is the rebuild as of the spend's block: the height is the
+                    // one our own chain holds the spend at, read once and judged on below, never
+                    // the height of whatever block the proof names.
+                    let txid = tx.compute_txid().to_byte_array();
+                    let read = deposits_core::fraud::BlockOracle::output_in_block(
+                        &*self.wallet,
+                        &txid,
+                        0,
+                        spend_block_hash,
+                    );
+                    if let deposits_core::fraud::ChainOutput::Paid { height, .. } = &read {
+                        confiscation_answer = self
+                            .authorised_confiscation_spend(spent_ledger_id, &tx, Some(*height))
+                            .await;
+                    }
+                    spend_read = Some((txid, *spend_block_hash, read));
                     answer_pool = {
                         let ledgers = self.handler.ledgers.lock().unwrap();
                         ledgers
@@ -1960,7 +1973,12 @@ impl Node {
                 } => *governing_quorumbegin_seq,
                 _ => 0,
             };
-            let hob = |b: &[u8; 32]| self.wallet.confirms_block(b);
+            // The spend as it was read when its answer was looked for (above), so the verdict
+            // and the answer rest on one reading of the chain.
+            let chain = SpendRead {
+                chain: &*self.wallet,
+                read: spend_read.as_ref(),
+            };
             let answered = |txid: &[u8; 32], anchor: &[u8; 32], tier: usize| {
                 confiscation_answer
                     || deposits_core::vault_spend::rotation_answer(
@@ -1976,7 +1994,7 @@ impl Node {
             deposits_core::vault_spend::verify_unauthorized_vault_spend_read(
                 &broadcast.proof,
                 &history,
-                &hob,
+                &chain,
                 &answered,
                 answers_readable,
             )
@@ -2728,6 +2746,32 @@ impl Node {
 /// single op that fails to apply is logged and skipped rather than aborting,
 /// as the JSONL loader does, so a quirk deep in a long history cannot stop an
 /// honest member from disputing.
+/// A verifier's chain with one spend already read from it (DEP-06 proof 10): the answer to a
+/// spend is looked for at the height the chain held it at, and the verdict must rest on that
+/// same reading, not on a second one a reorganisation or a failed lookup could make differ.
+pub(crate) struct SpendRead<'a> {
+    pub chain: &'a dyn deposits_core::fraud::BlockOracle,
+    pub read: Option<&'a ([u8; 32], [u8; 32], deposits_core::fraud::ChainOutput)>,
+}
+
+impl deposits_core::fraud::BlockOracle for SpendRead<'_> {
+    fn confirms(&self, block_hash: &[u8; 32]) -> Option<u32> {
+        self.chain.confirms(block_hash)
+    }
+
+    fn output_in_block(
+        &self,
+        txid: &[u8; 32],
+        vout: u32,
+        block_hash: &[u8; 32],
+    ) -> deposits_core::fraud::ChainOutput {
+        match self.read {
+            Some((t, b, out)) if t == txid && b == block_hash && vout == 0 => out.clone(),
+            _ => self.chain.output_in_block(txid, vout, block_hash),
+        }
+    }
+}
+
 pub(crate) fn fork_state_at(
     current: &deposits_core::types::LedgerState,
     chain: &[deposits_core::SignedLedgerUpdate],

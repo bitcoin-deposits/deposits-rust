@@ -1,0 +1,184 @@
+//! DEP-06 proof 10 through a member's own handler: the spend is read from our own chain, in the
+//! block the proof names. The verdicts themselves: deposits-core's `vault_spend_anchor_vector`.
+
+use std::sync::atomic::Ordering;
+
+use bitcoin::hashes::Hash;
+use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
+use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+use bitcoin::taproot::{LeafVersion, TapLeafHash};
+use bitcoin::{Amount, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Witness};
+use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+use deposits_core::messages::LedgerOperation;
+use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
+
+use super::acquisition_tests::kp;
+use super::offer_evidence_tests::World;
+use super::test_net::FakeChain;
+
+/// A spend of the vault of `w`'s ledger to a key of nobody's, signed on tier 0 by every voter, with
+/// no anchor: theft on its face. (the spend, its prevouts as a proof carries them, the QuorumBegin's
+/// sequence)
+fn theft(w: &World) -> (Transaction, Vec<String>, u64) {
+    let (seq, qb) = w
+        .chain
+        .updates
+        .iter()
+        .zip(w.chain.ops())
+        .find(|(_, op)| matches!(op, LedgerOperation::QuorumBegin { .. }))
+        .map(|(u, op)| (u.sequence_number, op))
+        .unwrap();
+    let LedgerOperation::QuorumBegin {
+        new_outpoint_txid,
+        new_outpoint_vout,
+        quorum_members,
+        quorum_expiry,
+        ledger_hash,
+        protocol_version,
+        ..
+    } = qb
+    else {
+        unreachable!()
+    };
+    let voters = VoterSet::new(
+        kp(1).public_key(),
+        quorum_members.iter().map(|m| m.pubkey).collect(),
+    );
+    let rs = deposits_core::ruleset::lookup(protocol_version.as_deref().unwrap()).unwrap();
+    let config = (rs.tier_config_factory)(voters.total_count(), quorum_expiry);
+    let builder =
+        TapscriptReservesBuilder::new(voters, config.clone(), Network::Bitcoin, ledger_hash);
+    let out = builder.build().unwrap();
+    let leaf = builder.build_threshold_leaf(&config.tiers[0]).unwrap();
+    let vault = OutPoint::new(
+        bitcoin::Txid::from_byte_array(new_outpoint_txid),
+        new_outpoint_vout,
+    );
+    let prevout = TxOut {
+        value: Amount::from_sat(50_000_000),
+        script_pubkey: out.script_pubkey(),
+    };
+    let mut tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: vault,
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(49_990_000),
+            script_pubkey: ScriptBuf::new_p2tr(
+                &Secp256k1::new(),
+                kp(66).x_only_public_key().0,
+                None,
+            ),
+        }],
+    };
+    let sighash = SighashCache::new(&tx)
+        .taproot_script_spend_signature_hash(
+            0,
+            &Prevouts::All(&[prevout.clone()]),
+            TapLeafHash::from_script(&leaf, LeafVersion::TapScript),
+            TapSighashType::Default,
+        )
+        .unwrap();
+    let msg = Message::from_digest(sighash.to_byte_array());
+    let secp = Secp256k1::new();
+    let signers: Vec<Keypair> = vec![kp(1), w.m.kp, kp(11), kp(12)];
+    // The leaf's keys in script order; the stack carries their signatures last key first.
+    let keys: Vec<[u8; 32]> = leaf
+        .instructions()
+        .filter_map(|i| match i {
+            Ok(bitcoin::script::Instruction::PushBytes(b)) if b.len() == 32 => {
+                Some(b.as_bytes().try_into().unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut witness = Witness::new();
+    for k in keys.iter().rev() {
+        match signers
+            .iter()
+            .find(|s| s.x_only_public_key().0.serialize() == *k)
+        {
+            Some(s) => witness.push(secp.sign_schnorr_no_aux_rand(&msg, s).serialize()),
+            None => witness.push([]),
+        }
+    }
+    witness.push(leaf.as_bytes());
+    witness.push(out.control_block_for_tier(0).unwrap().serialize());
+    tx.input[0].witness = witness;
+    let prevouts = vec![format!(
+        "{}:{}",
+        prevout.value.to_sat(),
+        hex::encode(prevout.script_pubkey.as_bytes())
+    )];
+    (tx, prevouts, seq)
+}
+
+fn proof(w: &World, tx: &Transaction, prevouts: &[String], seq: u64, block: u32) -> FraudBroadcast {
+    FraudBroadcast {
+        embedding: None,
+        causal_chain: vec![],
+        proof: FraudProof {
+            proof_type: FraudProofType::UnauthorizedVaultSpend,
+            accused: kp(11).public_key().to_string(),
+            ledger_id: hex::encode([0xaa; 32]),
+            evidence: FraudEvidence::UnauthorizedVaultSpend {
+                spent_ledger_id: hex::encode(w.chain.id),
+                governing_quorumbegin_seq: seq,
+                spend_tx_hex: bitcoin::consensus::encode::serialize_hex(tx),
+                spend_block_hash: FakeChain::hash_at(block),
+                prevouts: prevouts.to_vec(),
+                challenge_update: None,
+                lapse_block_hash: None,
+            },
+        },
+    }
+}
+
+/// A member's signature on a theft convicts it where the theft confirmed, and nowhere else: a
+/// block our chain holds without the spend, or a spend that never confirmed at all, proves nothing
+/// (before, any block on our chain would do), and a chain that does not answer is no verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vault_spend_is_judged_in_the_block_our_chain_holds_it_in() {
+    let w = World::new().await;
+    let (tx, prevouts, seq) = theft(&w);
+    let node = &w.m.node;
+
+    // signed, and never confirmed
+    let unmined = proof(&w, &tx, &prevouts, seq, 100);
+    let e = node.verify_fraud_grounds(&unmined).await.unwrap_err();
+    assert!(e.contains("not in the block the proof names"), "{e}");
+
+    w.net.mine(5, &[&w.m]);
+    w.net.chain.confirm(tx.clone());
+    let at = w.net.chain.tip();
+    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+        .await
+        .unwrap();
+    // confirmed, and a copy names another block of our chain
+    let e = node
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at - 3))
+        .await
+        .unwrap_err();
+    assert!(e.contains("not in the block the proof names"), "{e}");
+    // ... or a block our chain does not hold
+    let e = node
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at + 1000))
+        .await
+        .unwrap_err();
+    assert!(e.contains("spend block not in our chain"), "{e}");
+
+    w.net.chain.blind.store(true, Ordering::Relaxed);
+    let e = node
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+        .await
+        .unwrap_err();
+    assert!(deposits_core::fraud::is_no_verdict(&e), "{e}");
+    w.net.chain.blind.store(false, Ordering::Relaxed);
+    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+        .await
+        .unwrap();
+}

@@ -5,8 +5,11 @@
 //! The vector is cl-deposits' `inspect/rotation-test.lisp` setup: keys
 //! `1000000007 + i * 987654321`, ledger hash sha256(0xaa), expiry 5000.
 
+mod common;
+
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+use common::Held;
 use deposits_core::vault_spend::verify_unauthorized_vault_spend;
 use deposits_protocol::fraud::{
     verify_fraud_evidence, FraudEvidence, FraudProof, FraudProofType, LedgerProvider,
@@ -107,9 +110,12 @@ fn proof_hash_matches_cl() {
 
 #[test]
 fn cl_signed_theft_verifies() {
-    verify_unauthorized_vault_spend(&proof(), &history([9; 32]), &|_| Some(1000), &|_, _, _| {
-        false
-    })
+    verify_unauthorized_vault_spend(
+        &proof(),
+        &history([9; 32]),
+        &Held(|_: &[u8; 32]| Some(1000)),
+        &|_, _, _| false,
+    )
     .unwrap();
 }
 
@@ -118,8 +124,13 @@ fn a_vault_under_cltv_offset_v2_is_not_provable() {
     // DEP-18: proof 10 is a rule of anchor-ladder-v5, judged under the vault's own ruleset.
     let mut h = history([9; 32]);
     h[1] = update(1, &qb([9; 32], 5000, "cltv-offset-v2"));
-    let err = verify_unauthorized_vault_spend(&proof(), &h, &|_| Some(1000), &|_, _, _| false)
-        .unwrap_err();
+    let err = verify_unauthorized_vault_spend(
+        &proof(),
+        &h,
+        &Held(|_: &[u8; 32]| Some(1000)),
+        &|_, _, _| false,
+    )
+    .unwrap_err();
     assert!(err.contains("has no UnauthorizedVaultSpend"), "{err}");
 }
 
@@ -127,9 +138,13 @@ fn a_vault_under_cltv_offset_v2_is_not_provable() {
 fn the_non_signer_is_not_accused() {
     let mut p = proof();
     p.accused = hex::encode(pubkey(4).serialize());
-    let err =
-        verify_unauthorized_vault_spend(&p, &history([9; 32]), &|_| Some(1000), &|_, _, _| false)
-            .unwrap_err();
+    let err = verify_unauthorized_vault_spend(
+        &p,
+        &history([9; 32]),
+        &Held(|_: &[u8; 32]| Some(1000)),
+        &|_, _, _| false,
+    )
+    .unwrap_err();
     assert!(err.contains("not among the verified signers"), "{err}");
 }
 
@@ -143,20 +158,34 @@ fn an_unanchored_spend_is_theft_even_if_a_quorum_begin_names_it() {
     let tx: bitcoin::Transaction =
         bitcoin::consensus::deserialize(&hex::decode(spend_tx_hex).unwrap()).unwrap();
     let txid = tx.compute_txid().to_byte_array();
-    verify_unauthorized_vault_spend(&p, &history(txid), &|_| Some(1000), &|_, _, _| true).unwrap();
+    verify_unauthorized_vault_spend(
+        &p,
+        &history(txid),
+        &Held(|_: &[u8; 32]| Some(1000)),
+        &|_, _, _| true,
+    )
+    .unwrap();
     // and a spend block the verifier does not know is no verdict
-    assert!(
-        verify_unauthorized_vault_spend(&p, &history(txid), &|_| None, &|_, _, _| false).is_err()
-    );
+    assert!(verify_unauthorized_vault_spend(
+        &p,
+        &history(txid),
+        &Held(|_: &[u8; 32]| None),
+        &|_, _, _| false
+    )
+    .is_err());
 }
 
 #[test]
 fn reserves_must_match_the_governing_quorum_begin() {
     let mut h = history([9; 32]);
     h[1] = update(1, &qb([9; 32], 5001, "anchor-ladder-v5"));
-    assert!(
-        verify_unauthorized_vault_spend(&proof(), &h, &|_| Some(1000), &|_, _, _| false).is_err()
-    );
+    assert!(verify_unauthorized_vault_spend(
+        &proof(),
+        &h,
+        &Held(|_: &[u8; 32]| Some(1000)),
+        &|_, _, _| false
+    )
+    .is_err());
     let mut p = proof();
     let FraudEvidence::UnauthorizedVaultSpend {
         governing_quorumbegin_seq,
@@ -166,9 +195,13 @@ fn reserves_must_match_the_governing_quorum_begin() {
         panic!()
     };
     *governing_quorumbegin_seq = 5;
-    let err =
-        verify_unauthorized_vault_spend(&p, &history([9; 32]), &|_| Some(1000), &|_, _, _| false)
-            .unwrap_err();
+    let err = verify_unauthorized_vault_spend(
+        &p,
+        &history([9; 32]),
+        &Held(|_: &[u8; 32]| Some(1000)),
+        &|_, _, _| false,
+    )
+    .unwrap_err();
     assert!(err.contains("no such QuorumBegin"), "{err}");
 }
 
@@ -183,10 +216,13 @@ fn a_tampered_spend_does_not_verify() {
     let at = bytes.len() - 20;
     bytes[at] ^= 1;
     *spend_tx_hex = hex::encode(bytes);
-    assert!(
-        verify_unauthorized_vault_spend(&p, &history([9; 32]), &|_| Some(1000), &|_, _, _| false)
-            .is_err()
-    );
+    assert!(verify_unauthorized_vault_spend(
+        &p,
+        &history([9; 32]),
+        &Held(|_: &[u8; 32]| Some(1000)),
+        &|_, _, _| false
+    )
+    .is_err());
 }
 
 struct Ledgers(Vec<SignedLedgerUpdate>);

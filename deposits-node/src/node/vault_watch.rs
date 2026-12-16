@@ -1819,10 +1819,28 @@ mod tests {
         let accused = PublicKey::from_slice(&hex::decode(&cl.accused).unwrap()).unwrap();
         let b = proof_against(&accused, &cl.ledger_id, &theft, None);
         assert_eq!(hex::encode(b.proof.proof_hash()), CL_PROOF_HASH);
+        struct Held;
+        impl deposits_core::fraud::BlockOracle for Held {
+            fn confirms(&self, _: &[u8; 32]) -> Option<u32> {
+                Some(10)
+            }
+            fn output_in_block(
+                &self,
+                _: &[u8; 32],
+                _: u32,
+                _: &[u8; 32],
+            ) -> deposits_core::fraud::ChainOutput {
+                deposits_core::fraud::ChainOutput::Paid {
+                    height: 10,
+                    script: vec![],
+                    sats: 0,
+                }
+            }
+        }
         deposits_core::vault_spend::verify_unauthorized_vault_spend(
             &b.proof,
             &history([9; 32]),
-            &|_| Some(10),
+            &Held,
             &|_, _, _| false,
         )
         .unwrap();

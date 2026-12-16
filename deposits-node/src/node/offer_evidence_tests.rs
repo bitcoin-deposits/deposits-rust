@@ -20,15 +20,15 @@ use crate::chain_backend::ChainOracle;
 
 /// An honest operator's ledger, member `m` (and two who run no node) in its quorum, its last update
 /// 80 blocks after the tip at which `pay` pays.
-struct World {
-    net: TestNet,
-    m: TestNode,
-    chain: Chain,
+pub(crate) struct World {
+    pub(crate) net: TestNet,
+    pub(crate) m: TestNode,
+    pub(crate) chain: Chain,
     address: Address,
 }
 
 impl World {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let net = TestNet::new(100).await;
         let m = net.node(10).await;
         let seats: Vec<(Keypair, String)> = [m.kp, kp(11), kp(12)]
@@ -146,7 +146,7 @@ impl World {
         ledgers.keys().any(|k| k.starts_with(&id) && *k != id)
     }
 
-    fn parked(&self) -> usize {
+    pub(crate) fn parked(&self) -> usize {
         self.m.node.parked_fraud_proofs.lock().unwrap().len()
     }
 }

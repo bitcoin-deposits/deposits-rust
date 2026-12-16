@@ -762,7 +762,8 @@ pub enum Unproven {
     NoVerdict(String),
 }
 
-const NO_VERDICT: &str = "no verdict yet: ";
+/// How every error that is no verdict reads ([`is_no_verdict`]): the proof is kept and judged again.
+pub const NO_VERDICT: &str = "no verdict yet: ";
 
 impl std::fmt::Display for Unproven {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

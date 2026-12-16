@@ -14,7 +14,7 @@ use bitcoin::secp256k1::{schnorr::Signature, Message, PublicKey, Secp256k1, XOnl
 use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bitcoin::taproot::{LeafVersion, TapLeafHash};
 use bitcoin::{Amount, Network, ScriptBuf, Transaction, TxOut};
-use deposits_protocol::fraud::{FraudEvidence, FraudProof};
+use deposits_protocol::fraud::{BlockOracle, ChainOutput, FraudEvidence, FraudProof};
 use deposits_protocol::messages::LedgerOperation;
 use deposits_protocol::tlv::TlvDecode;
 use deposits_protocol::types::SignedLedgerUpdate;
@@ -521,8 +521,11 @@ pub fn spend_window(spent_history: &[SignedLedgerUpdate], governing_seq: u64) ->
 }
 
 /// DEP-06 `UnauthorizedVaultSpend`. The accused must have signed (to the tier's threshold) a spend
-/// of the vault (output 0 of a rung of the governing `QuorumBegin`) confirmed in a block
-/// `height_of_block` knows. Unanchored form: the spend carries no anchor. Lapsed form: its anchor
+/// of the vault (output 0 of a rung of the governing `QuorumBegin`) that `chain`, the verifier's
+/// own, holds in the block the proof names: that block's height is where the spend is judged (the
+/// eligibility cut of a confiscation, the start of a challenge's window), so a block the prover
+/// chose is never taken for the spend's, and a chain that did not answer is no verdict (an error
+/// starting [`NO_VERDICT`]). Unanchored form: the spend carries no anchor. Lapsed form: its anchor
 /// `H` was challenged by `challenge_update` (a signed `QuorumChallenge` of this spend and anchor)
 /// and `lapse_block_hash` is a block at least `w` past the later of the challenge's signed height
 /// and the spend's. `answered(txid, anchor, tier_index)` is true when the verifier knows an answer
@@ -533,15 +536,35 @@ pub fn spend_window(spent_history: &[SignedLedgerUpdate], governing_seq: u64) ->
 pub fn verify_unauthorized_vault_spend(
     proof: &FraudProof,
     spent_history: &[SignedLedgerUpdate],
-    height_of_block: &dyn Fn(&[u8; 32]) -> Option<u32>,
+    chain: &dyn BlockOracle,
     answered: &dyn Fn(&[u8; 32], &[u8; 32], usize) -> bool,
 ) -> Result<(), String> {
-    verify_unauthorized_vault_spend_read(proof, spent_history, height_of_block, answered, true)
+    verify_unauthorized_vault_spend_read(proof, spent_history, chain, answered, true)
+}
+
+/// DEP-06: the height at which the verifier's own chain holds the spend `txid` in the block a
+/// proof names (every transaction has an output 0). The errors are the verdicts of
+/// [`verify_unauthorized_vault_spend_read`]: absent or on no block of ours rejects, a chain that
+/// did not answer is no verdict.
+pub fn spend_height_on_chain(
+    chain: &dyn BlockOracle,
+    txid: &[u8; 32],
+    spend_block_hash: &[u8; 32],
+) -> Result<u32, String> {
+    match chain.output_in_block(txid, 0, spend_block_hash) {
+        ChainOutput::Paid { height, .. } => Ok(height),
+        ChainOutput::Absent => Err("the spend is not in the block the proof names".into()),
+        ChainOutput::NoBlock(_) => Err("spend block not in our chain".into()),
+        ChainOutput::Unread(e) => Err(format!(
+            "{}the spend's block was not read ({})",
+            NO_VERDICT, e
+        )),
+    }
 }
 
 /// The prefix of the error a lapsed form with no answer found gets from a verifier that could not
 /// read the places answers go: no verdict, never a conviction (DEP-06 §Spend challenge).
-pub const NO_VERDICT: &str = "no verdict:";
+pub const NO_VERDICT: &str = deposits_protocol::fraud::NO_VERDICT;
 
 /// [`verify_unauthorized_vault_spend`], told whether the verifier could read every place DEP-06
 /// says answers go (the relays and its own store). Where it could not, a lapsed form with no
@@ -550,7 +573,7 @@ pub const NO_VERDICT: &str = "no verdict:";
 pub fn verify_unauthorized_vault_spend_read(
     proof: &FraudProof,
     spent_history: &[SignedLedgerUpdate],
-    height_of_block: &dyn Fn(&[u8; 32]) -> Option<u32>,
+    chain: &dyn BlockOracle,
     answered: &dyn Fn(&[u8; 32], &[u8; 32], usize) -> bool,
     answers_readable: bool,
 ) -> Result<(), String> {
@@ -571,7 +594,6 @@ pub fn verify_unauthorized_vault_spend_read(
         .map_err(|e| format!("spend tx: {}", e))?;
     let txid = tx.compute_txid().to_byte_array();
     let prevouts = parse_prevouts(prevouts)?;
-    let spend_height = height_of_block(spend_block_hash).ok_or("spend block not in our chain")?;
     let (signers, tier_index) =
         vault_spend_witness(spent_history, *governing_quorumbegin_seq, &tx, &prevouts)?;
     // DEP-18: proof 10 is a rule of anchor-ladder-v5, judged under the vault's ruleset.
@@ -590,6 +612,8 @@ pub fn verify_unauthorized_vault_spend_read(
     if !signers.contains(&accused) {
         return Err("the accused is not among the verified signers".into());
     }
+    // What the accused signed is settled; now the chain: the spend is in the block the proof names.
+    let spend_height = spend_height_on_chain(chain, &txid, spend_block_hash)?;
     let Some(anchor) = crate::tapscript_reserves::anchor_of(&tx) else {
         return match challenge_update {
             Some(_) => Err("an unanchored spend needs no challenge".into()),
@@ -622,7 +646,7 @@ pub fn verify_unauthorized_vault_spend_read(
     }
     let lapse = lapse_block_hash
         .as_ref()
-        .and_then(height_of_block)
+        .and_then(|b| chain.confirms(b))
         .ok_or("the lapse block is not in our chain")?;
     let w = spend_window(spent_history, *governing_quorumbegin_seq);
     if lapse < cu.block_height.max(spend_height) + w {
@@ -636,7 +660,7 @@ pub fn verify_unauthorized_vault_spend_read(
     }
     if !answers_readable {
         return Err(format!(
-            "{} the places answers go could not be read",
+            "{}the places answers go could not be read",
             NO_VERDICT
         ));
     }
