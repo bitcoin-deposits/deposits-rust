@@ -1038,6 +1038,57 @@ fn an_altered_copy_is_no_fault() {
     }
 }
 
+/// OPEN (cl-deposits docs/ADVERSARIAL.md, "A guilty cosigner hides"; cl's gate of the same name in
+/// inspect/lottery-test.lisp). Only a cosignature that verifies names a signer, so nobody writes an
+/// honest rival into a copy; by the same rule a cosigner of a real fault writes itself out of the
+/// copy its own `DisputeEnter` carries. The fault still convicts the operator, the member's
+/// contagion proof no longer verifies, and the member is not among the accused, so it keeps its
+/// place in the lottery of its own fraud unless another entrant carries the published copy. This
+/// states what holds today: the assertions marked OPEN flip when the hole is closed.
+#[test]
+fn a_cosigner_that_spoils_its_own_entry_hides_from_that_copy_only() {
+    use deposits_protocol::fraud::verify_non_conforming_cosignature;
+    let y = ledger_c_prefix();
+    let m = credit(9, 40_000_000_000).tlv_encode();
+    let theft = cosigned(
+        signed_update(4, ledger(), y[3].chain_hash(), OP, &m, false),
+        &[MEMBER],
+    );
+    let member = pubkey(MEMBER).x_only_public_key().0;
+    let contagion = |u: &SignedLedgerUpdate| FraudProof {
+        proof_type: FraudProofType::NonConformingCosignature,
+        accused: hex::encode(pubkey(MEMBER).serialize()),
+        ledger_id: "ab".repeat(32),
+        evidence: FraudEvidence::NonConformingCosignature {
+            fault_ledger_id: hex::encode(ledger()),
+            fault_sequence: u.sequence_number,
+            governing_quorumbegin_seq: 1,
+            fault_update_hex: hex::encode(u.tlv_encode()),
+        },
+    };
+    // the copy the operator published convicts both
+    verify_non_conforming_update(&proof_for(&theft), &y, &AllowAll).unwrap();
+    verify_non_conforming_cosignature(&contagion(&theft), &y, &AllowAll).unwrap();
+    assert!(proof_for(&theft).accused_keys().contains(&member));
+
+    let [spoiled, _] = altered_copies(&theft);
+    assert_eq!(spoiled.operator_digest(), theft.operator_digest());
+    assert_eq!(
+        spoiled.cosignatures[0].cosign_signature,
+        theft.cosignatures[0].cosign_signature
+    );
+    verify_non_conforming_update(&proof_for(&spoiled), &y, &AllowAll).unwrap();
+    // OPEN: the member is gone from its own copy
+    assert!(!proof_for(&spoiled).accused_keys().contains(&member));
+    assert!(verify_non_conforming_cosignature(&contagion(&spoiled), &y, &AllowAll).is_err());
+    // not from the grounds of an entrant that carries the published one
+    let all: Vec<_> = [&spoiled, &theft]
+        .iter()
+        .flat_map(|u| proof_for(u).accused_keys())
+        .collect();
+    assert!(all.contains(&member));
+}
+
 // ---------------------------------------------------------------------------
 // Only the ledger's operator at the fault's sequence can be accused.
 // ---------------------------------------------------------------------------

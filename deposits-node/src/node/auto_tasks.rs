@@ -1,3 +1,4 @@
+use super::ledger_queries::OfferCredit;
 use super::*;
 
 /// Process-global TTL cache for `list_payments`.
@@ -60,73 +61,274 @@ impl Node {
     // Auto-Response Tasks
     // ========================================================================
 
-    /// Auto-complete deposits that have been funded on-chain
+    /// DEP-10 §Completion: credit what our offers' addresses were paid, without waiting to be
+    /// told (the evidence against us needs no completion).
+    ///
+    /// Each new block is read once ([`ChainBackend::block_outputs`]) and its outputs are matched
+    /// against every watched address, so the chain calls do not grow with the number of offers
+    /// and a payment spent since is seen as any other. This first asked the backend for the
+    /// unspent outputs at each offer's address, once per offer per block: with bitcoind that is
+    /// `scantxoutset`, which flushes the chainstate under `cs_main` (regtest, 2026-12:
+    /// `getblockcount` waited 13 s behind back-to-back scans), and it never saw a payment that
+    /// was spent before it looked.
+    ///
+    /// The scan's place is kept on disk ([`OfferWatch`]). It resumes from there; a new offer, or
+    /// offers with no scan on record, starts it at the earliest watched offer's own height; at
+    /// most [`Self::OFFER_WATCH_BLOCKS_PER_PASS`] blocks a pass. A scanned block the chain no
+    /// longer has is a reorganisation: the scan goes back to the fork. A payment whose credit
+    /// failed is kept and tried again at each new block, without holding the scan back.
     pub async fn auto_complete_deposits(&self) {
-        use deposits_core::types::DepositOfferStatus;
-
-        let offers = self.list_deposit_offers();
-        let pending: Vec<_> = offers
-            .iter()
-            .filter(|(_, status)| matches!(status, DepositOfferStatus::Pending))
+        // The tip, and nothing else of the wallet: the payments are read from the chain backend.
+        if let Err(e) = self.wallet.sync_block_height() {
+            tracing::warn!("Chain tip not read in auto_complete_deposits: {}", e);
+            return;
+        }
+        let Ok(tip) = self.wallet.get_block_height() else {
+            return;
+        };
+        let backend = self.wallet.chain_backend();
+        if !backend.reads_blocks() {
+            return self.auto_complete_deposits_by_script(tip).await;
+        }
+        // One pass at a time for this node: the main loop and an inbound nudge both come here.
+        let Some(_pass) = OfferWatchPass::begin(&self.data_dir) else {
+            return;
+        };
+        let mut st = self.load_offer_watch();
+        // Only the ledger operator credits: quorum members load the ledger too, and two daemons
+        // writing the same sequence number break the hash chain.
+        let watched: Vec<_> = self
+            .list_deposit_offers()
+            .into_iter()
+            .map(|(offer, _)| offer)
+            .filter(|offer| {
+                self.is_operator_of_ledger(&offer.ledger_id)
+                    && (tip
+                        <= offer
+                            .deadline_block
+                            .saturating_add(Self::OFFER_WATCH_PAST_DEADLINE)
+                        // down past a deadline, we still owe what confirmed before it
+                        || st.scanned.is_none_or(|s| s < offer.deadline_block))
+            })
             .collect();
-
-        if pending.is_empty() {
+        if watched.is_empty() && st.owed.is_empty() {
             return;
         }
+        let mut dirty = false;
 
-        // Sync wallet ONCE before checking all offers (not per-offer)
-        if let Err(e) = self.wallet.sync() {
-            tracing::warn!("Wallet sync failed in auto_complete_deposits: {}", e);
-            return;
-        }
-
-        for (offer, _) in pending {
-            let offer_id = offer.offer_id;
-
-            // Skip offers for ledgers we don't operate.
-            // Quorum members also load the ledger, but only the operator should
-            // auto-complete deposits — otherwise multiple daemons race to write
-            // the same sequence number and cause hash chain breaks.
-            if !self.is_operator_of_ledger(&offer.ledger_id) {
-                continue;
-            }
-
-            // Check if funded (skip_sync=true since we synced above)
-            match self.check_deposit_offer_funding_inner(&offer_id, true) {
-                Ok(Some((txid, amount_sats))) => {
-                    tracing::info!(
-                        "Auto-completing funded deposit: offer={}... txid={}... amount={} sats",
-                        hex::encode(&offer_id[..8]),
-                        &txid[..16.min(txid.len())],
-                        amount_sats
+        // The block we last scanned is still the chain's.
+        if let Some((h, hash)) = st.hashes.first().cloned() {
+            match backend.get_block_hash(h) {
+                Ok(now) if now.to_string() == hash => {}
+                Ok(_) => {
+                    tracing::warn!(
+                        "offer watch: block {} was reorganised out; scanning again from the fork",
+                        h
                     );
+                    if let Err(e) = st.rewind(&*backend) {
+                        tracing::warn!("offer watch: fork not found: {}", e);
+                        return;
+                    }
+                    dirty = true;
+                }
+                Err(e) => {
+                    tracing::debug!("offer watch: block hash at {} not read: {}", h, e);
+                    return;
+                }
+            }
+        }
 
-                    // Complete the deposit with co-signing
-                    match self
-                        .complete_deposit_offer(&offer_id, txid.clone(), amount_sats)
-                        .await
-                    {
-                        Ok(new_balance) => {
-                            tracing::info!("Deposit completed! New balance: {} msats", new_balance);
+        // What an earlier pass read and could not credit.
+        if !st.owed.is_empty() && st.tried_at != Some(tip) {
+            st.tried_at = Some(tip);
+            dirty = true;
+            for p in std::mem::take(&mut st.owed) {
+                let Some((offer, outpoint)) = p.resolve(self) else {
+                    continue;
+                };
+                if let Err(e) = self
+                    .credit_offer_output(&offer, outpoint, p.sats, p.height)
+                    .await
+                {
+                    tracing::warn!("offer payment {} not credited yet: {}", outpoint, e);
+                    st.owed.push(p);
+                }
+            }
+        }
+
+        if !watched.is_empty() {
+            let mut by_script: std::collections::HashMap<bitcoin::ScriptBuf, Vec<_>> =
+                std::collections::HashMap::new();
+            for offer in &watched {
+                match offer
+                    .funding_address
+                    .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                {
+                    Ok(a) => by_script
+                        .entry(a.assume_checked().script_pubkey())
+                        .or_default()
+                        .push(offer),
+                    Err(e) => tracing::warn!(
+                        "offer {}: funding address not read: {}",
+                        hex::encode(&offer.offer_id[..8]),
+                        e
+                    ),
+                }
+            }
+            let first_made = watched
+                .iter()
+                .map(|o| o.created_at_block)
+                .min()
+                .unwrap_or(tip);
+            let from = st.scanned.map_or(first_made, |s| (s + 1).max(first_made));
+            let to = tip.min(from.saturating_add(Self::OFFER_WATCH_BLOCKS_PER_PASS - 1));
+            for h in from..=to {
+                let block = match backend.block_outputs(h) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::debug!("offer watch: block {} not read: {}", h, e);
+                        break;
+                    }
+                };
+                let below = st.hashes.iter().find(|(x, _)| *x + 1 == h);
+                if below.is_some_and(|(_, hash)| *hash != block.prev.to_string()) {
+                    tracing::warn!(
+                        "offer watch: block {} does not follow the block we scanned below it; \
+                         scanning again from the fork",
+                        h
+                    );
+                    if let Err(e) = st.rewind(&*backend) {
+                        tracing::warn!("offer watch: fork not found: {}", e);
+                    }
+                    dirty = true;
+                    break;
+                }
+                for (outpoint, sats, script) in &block.outputs {
+                    for offer in by_script.get(script).into_iter().flatten() {
+                        if offer.created_at_block > h {
+                            continue;
                         }
-                        Err(e) => {
-                            tracing::error!(
-                                "Failed to complete deposit {}...: {}",
-                                hex::encode(&offer_id[..8]),
-                                e
-                            );
+                        match self.credit_offer_output(offer, *outpoint, *sats, h).await {
+                            Ok(OfferCredit::Credited(balance)) => tracing::info!(
+                                "offer {}: credited its payment {}; balance {} msats",
+                                hex::encode(&offer.offer_id[..8]),
+                                outpoint,
+                                balance
+                            ),
+                            Ok(OfferCredit::Already) => {}
+                            Ok(OfferCredit::NotOwed(why)) => tracing::info!(
+                                "offer {}: payment {} is not owed a credit: {}",
+                                hex::encode(&offer.offer_id[..8]),
+                                outpoint,
+                                why
+                            ),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "offer {}: payment {} not credited yet: {}",
+                                    hex::encode(&offer.offer_id[..8]),
+                                    outpoint,
+                                    e
+                                );
+                                let p = OwedPayment::new(offer, *outpoint, *sats, h);
+                                if !st.owed.contains(&p) {
+                                    st.owed.push(p);
+                                }
+                                st.tried_at = Some(tip);
+                            }
                         }
                     }
                 }
-                Ok(None) => {
-                    // Not funded yet, skip
-                }
+                st.scanned = Some(h);
+                st.hashes.insert(0, (h, block.hash.to_string()));
+                st.hashes.truncate(OfferWatch::KEPT_HASHES);
+                dirty = true;
+            }
+        }
+        if dirty {
+            if let Err(e) = self.save_offer_watch(&st) {
+                tracing::warn!("offer watch: its place was not saved: {}", e);
+            }
+        }
+    }
+
+    /// The most blocks one pass of the offer watch reads: a restart, or a watch that fell
+    /// behind, catches up over passes.
+    pub(crate) const OFFER_WATCH_BLOCKS_PER_PASS: u32 = 24;
+
+    fn offer_watch_file(&self) -> std::path::PathBuf {
+        self.data_dir.join("wallet").join("offer_watch.json")
+    }
+
+    pub(crate) fn load_offer_watch(&self) -> OfferWatch {
+        std::fs::read(self.offer_watch_file())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save_offer_watch(&self, st: &OfferWatch) -> Result<(), Error> {
+        let file = self.offer_watch_file();
+        let io = |e: std::io::Error| Error::Wallet(format!("offer watch state: {}", e));
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
+        }
+        let tmp = file.with_extension("tmp");
+        let json = serde_json::to_vec(st)
+            .map_err(|e| Error::Wallet(format!("offer watch state: {}", e)))?;
+        std::fs::write(&tmp, json).map_err(io)?;
+        std::fs::rename(&tmp, &file).map_err(io)
+    }
+
+    /// The watch over a backend that reads no whole block (Electrum): the unspent outputs at each
+    /// offer's address, asked of the index once per offer per block. It does not see a payment
+    /// spent before it looked.
+    async fn auto_complete_deposits_by_script(&self, tip: u32) {
+        use deposits_core::types::DepositOfferStatus;
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        // An offer that is not pending is scanned once a block: nothing new confirms in between.
+        static SCANNED: OnceLock<Mutex<HashMap<[u8; 32], u32>>> = OnceLock::new();
+        let scanned = SCANNED.get_or_init(|| Mutex::new(HashMap::new()));
+        let watched: Vec<_> = self
+            .list_deposit_offers()
+            .into_iter()
+            .filter(|(offer, status)| {
+                tip <= offer
+                    .deadline_block
+                    .saturating_add(Self::OFFER_WATCH_PAST_DEADLINE)
+                    && (matches!(status, DepositOfferStatus::Pending)
+                        || scanned.lock().unwrap().get(&offer.offer_id) != Some(&tip))
+            })
+            .collect();
+        for (offer, _) in watched {
+            let offer_id = offer.offer_id;
+            if !self.is_operator_of_ledger(&offer.ledger_id) {
+                continue;
+            }
+            let txids = match self.uncredited_offer_payments(&offer) {
+                Ok(t) => t,
                 Err(e) => {
                     tracing::debug!(
                         "Error checking deposit funding {}...: {}",
                         hex::encode(&offer_id[..8]),
                         e
                     );
+                    continue;
+                }
+            };
+            scanned.lock().unwrap().insert(offer_id, tip);
+            for txid in txids {
+                match self.complete_deposit_offer(&offer_id, txid, 0).await {
+                    Ok(new_balance) => {
+                        tracing::info!("Deposit completed! New balance: {} msats", new_balance);
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "Failed to complete deposit {}...: {}",
+                            hex::encode(&offer_id[..8]),
+                            e
+                        );
+                    }
                 }
             }
         }
@@ -1667,5 +1869,106 @@ mod ln_payments_cache_tests {
             2,
             "call after TTL must refresh from the backend"
         );
+    }
+}
+
+/// The offer watch's place in the chain, kept in `wallet/offer_watch.json`.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OfferWatch {
+    /// The last height whose block the watch has read.
+    pub scanned: Option<u32>,
+    /// The blocks it read, newest first: height and hash.
+    pub hashes: Vec<(u32, String)>,
+    /// Payments read from a block and not credited yet.
+    #[serde(default)]
+    pub owed: Vec<OwedPayment>,
+    /// The tip `owed` was last tried at.
+    #[serde(default)]
+    pub tried_at: Option<u32>,
+}
+
+impl OfferWatch {
+    /// How many scanned blocks' hashes are kept, to find where a reorganisation left the scan.
+    pub(crate) const KEPT_HASHES: usize = 288;
+
+    /// Drop every scanned block the chain no longer has, and every payment read from one, so
+    /// the next read starts from the fork. With no block left the scan starts over from the
+    /// offers' own heights.
+    fn rewind(&mut self, chain: &dyn crate::chain_backend::ChainBackend) -> Result<(), Error> {
+        while let Some((h, hash)) = self.hashes.first() {
+            if chain.get_block_hash(*h)?.to_string() == *hash {
+                break;
+            }
+            self.hashes.remove(0);
+        }
+        self.scanned = self.hashes.first().map(|(h, _)| *h);
+        let scanned = self.scanned;
+        self.owed.retain(|p| scanned.is_some_and(|s| p.height <= s));
+        Ok(())
+    }
+}
+
+/// A payment to an offer's address that the watch read from the block at `height`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OwedPayment {
+    pub offer_id: String,
+    pub txid: String,
+    pub vout: u32,
+    pub sats: u64,
+    pub height: u32,
+}
+
+impl OwedPayment {
+    fn new(
+        offer: &deposits_core::types::DepositOffer,
+        outpoint: bitcoin::OutPoint,
+        sats: u64,
+        height: u32,
+    ) -> Self {
+        OwedPayment {
+            offer_id: hex::encode(offer.offer_id),
+            txid: outpoint.txid.to_string(),
+            vout: outpoint.vout,
+            sats,
+            height,
+        }
+    }
+
+    /// The offer and the output this names, if we still hold the offer.
+    fn resolve(
+        &self,
+        node: &Node,
+    ) -> Option<(deposits_core::types::DepositOffer, bitcoin::OutPoint)> {
+        let id: [u8; 32] = hex::decode(&self.offer_id).ok()?.try_into().ok()?;
+        let (offer, _) = node.get_deposit_offer(&id)?;
+        Some((
+            offer,
+            bitcoin::OutPoint::new(self.txid.parse().ok()?, self.vout),
+        ))
+    }
+}
+
+/// Held while one pass of a node's offer watch runs.
+struct OfferWatchPass(std::path::PathBuf);
+
+impl OfferWatchPass {
+    fn running() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+        static RUNNING: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+        > = std::sync::OnceLock::new();
+        RUNNING.get_or_init(Default::default)
+    }
+    fn begin(data_dir: &std::path::Path) -> Option<Self> {
+        Self::running()
+            .lock()
+            .unwrap()
+            .insert(data_dir.to_path_buf())
+            .then(|| OfferWatchPass(data_dir.to_path_buf()))
+    }
+}
+
+impl Drop for OfferWatchPass {
+    fn drop(&mut self) {
+        Self::running().lock().unwrap().remove(&self.0);
     }
 }

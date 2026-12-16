@@ -298,6 +298,22 @@ impl ChainBackend for BitcoindRpcBackend {
         Ok(v.get("avgfeerate").and_then(|f| f.as_u64()))
     }
 
+    fn reads_blocks(&self) -> bool {
+        true
+    }
+
+    /// One `getblockhash` and one `getblock` (verbosity 0: the serialized block, which holds
+    /// everything verbosity 2 would spell out) per block.
+    fn block_outputs(&self, height: u32) -> Result<crate::chain_backend::BlockOutputs, Error> {
+        let hash = self.get_block_hash(height)?;
+        let block_hex: String = self.call("getblock", serde_json::json!([hash.to_string(), 0]))?;
+        let bytes = hex::decode(&block_hex)
+            .map_err(|e| Error::Wallet(format!("bitcoind block hex: {}", e)))?;
+        let block: bitcoin::Block = bitcoin::consensus::deserialize(&bytes)
+            .map_err(|e| Error::Wallet(format!("bitcoind block consensus decode: {}", e)))?;
+        Ok(crate::chain_backend::BlockOutputs::of(&block))
+    }
+
     fn get_block_hash(&self, height: u32) -> Result<bitcoin::BlockHash, Error> {
         let s: String = self.call("getblockhash", serde_json::json!([height]))?;
         s.parse()

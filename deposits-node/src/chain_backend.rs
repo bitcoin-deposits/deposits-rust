@@ -87,6 +87,23 @@ pub trait ChainBackend: Send + Sync {
         Ok((self.get_tx_block_height(txid)? == Some(height)).then_some(tx))
     }
 
+    /// Whether [`Self::block_outputs`] is answered. A backend with no way to fetch a block (the
+    /// Electrum protocol serves headers only) says no.
+    fn reads_blocks(&self) -> bool {
+        false
+    }
+
+    /// The block at `height` of the best chain, read once: its hash, its parent's, and every
+    /// output in it. The offer watch (`Node::auto_complete_deposits`) reads each new block this
+    /// way and matches the outputs against every watched address, so its chain calls do not grow
+    /// with the number of offers, and a payment spent since is seen as any other. An error is a
+    /// block that was not read, never an empty one.
+    fn block_outputs(&self, height: u32) -> Result<BlockOutputs, Error> {
+        Err(Error::Wallet(format!(
+            "this chain backend reads no whole block (height {height})"
+        )))
+    }
+
     /// Whether a transaction output is currently unspent per the backend's
     /// mempool+chain view.
     /// - `Ok(Some(true))` — output exists and is unspent.
@@ -224,6 +241,38 @@ pub struct ScannedSpend {
     pub block_hash: BlockHash,
     /// That block's height.
     pub height: u32,
+}
+
+/// One block's outputs, as [`ChainBackend::block_outputs`] reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockOutputs {
+    pub hash: BlockHash,
+    pub prev: BlockHash,
+    /// Every output of every transaction: where, how many sats, to which script.
+    pub outputs: Vec<(OutPoint, u64, bitcoin::ScriptBuf)>,
+}
+
+impl BlockOutputs {
+    pub fn of(block: &bitcoin::Block) -> Self {
+        BlockOutputs {
+            hash: block.block_hash(),
+            prev: block.header.prev_blockhash,
+            outputs: block
+                .txdata
+                .iter()
+                .flat_map(|tx| {
+                    let txid = tx.compute_txid();
+                    tx.output.iter().enumerate().map(move |(v, o)| {
+                        (
+                            OutPoint::new(txid, v as u32),
+                            o.value.to_sat(),
+                            o.script_pubkey.clone(),
+                        )
+                    })
+                })
+                .collect(),
+        }
+    }
 }
 
 /// A single unspent UTXO at a script. Used as the return shape of

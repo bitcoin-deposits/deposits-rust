@@ -49,3 +49,16 @@ judge lapsed unreadable u
 judge lapsed_but_answered unreadable 0
 judge unanchored unreadable 1
 judge lapse_too_early unreadable 0
+# chain: a proof above judged by what the judge's chain holds of the spend in the block the proof
+# names: held (the spend is in it; the reading every line above assumes), absent (the block is on the
+# chain and holds no such transaction), unread (the chain did not answer); 1 proven, 0 rejected, u no verdict.
+chain unanchored held 1
+chain unanchored absent 0
+chain unanchored unread u
+chain lapsed held 1
+chain lapsed absent 0
+chain lapsed unread u
+chain lapsed_but_answered absent 0
+chain lapsed_but_answered unread u
+chain not_a_signer unread 0
+chain unanchored_under_cltv_offset_v2 unread 0

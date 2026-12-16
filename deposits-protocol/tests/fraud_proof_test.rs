@@ -2729,6 +2729,17 @@ mod winner_collateral_deviation_tests {
         fn confirms(&self, h: &[u8; 32]) -> Option<u32> {
             self.0.get(h).copied()
         }
+        /// Every block it knows holds the claim asked for.
+        fn output_in_block(&self, _: &[u8; 32], _: u32, block: &[u8; 32]) -> ChainOutput {
+            match self.confirms(block) {
+                None => ChainOutput::NoBlock(1_000_000),
+                Some(height) => ChainOutput::Paid {
+                    height,
+                    script: vec![],
+                    sats: 0,
+                },
+            }
+        }
     }
 
     fn winner_keypair() -> (Keypair, bitcoin::secp256k1::PublicKey) {
@@ -2739,8 +2750,10 @@ mod winner_collateral_deviation_tests {
         (kp, pk)
     }
 
-    fn claimant() -> Option<bitcoin::secp256k1::XOnlyPublicKey> {
-        Some(winner_keypair().1.x_only_public_key().0)
+    /// The claim is the winner's, through a leaf holding the commitment of the arm
+    /// `make_armed_update` makes.
+    fn claimant() -> Option<(bitcoin::secp256k1::XOnlyPublicKey, Option<[u8; 20]>)> {
+        Some((winner_keypair().1.x_only_public_key().0, Some([0xAB; 20])))
     }
 
     /// Build a `DisputeArmed` SignedLedgerUpdate with the given declaration,
@@ -2909,11 +2922,68 @@ mod winner_collateral_deviation_tests {
         let err = judge(&other, claimant()).unwrap_err();
         assert!(err.contains("did not sign the arm"), "{}", err);
 
-        let winner = bitcoin::secp256k1::XOnlyPublicKey::from_slice(&[0xAB; 32]).ok();
+        let winner = bitcoin::secp256k1::XOnlyPublicKey::from_slice(&[0xAB; 32])
+            .ok()
+            .map(|k| (k, Some([0xAB; 20])));
         for by in [winner, None] {
             let err = judge(&proof, by).unwrap_err();
             assert!(err.contains("not the accused's"), "{}", err);
         }
+    }
+
+    /// The arm beside a claim is its declaration only if the claim's lottery was built from it
+    /// (DEP-03 §Claim transaction), which the commitment in the claim's leaf shows. An honest
+    /// winner's arm in another dispute, or of an earlier round, declares another pledge: set
+    /// beside this claim it read as a deviation, and anyone could convict the winner with it.
+    /// And the claim is read from our own chain, in the block the proof names.
+    #[test]
+    fn a_claim_answers_only_to_the_arm_its_lottery_was_built_from() {
+        let declared = ReplacementCollateral {
+            txid: [0x11; 32],
+            vout: 3,
+            amount: 30_000,
+        };
+        let (armed_hex, script) = make_armed_update(Some(declared), REGTEST_TARGET);
+        let lottery = OutPoint::new(
+            bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([0x22; 32])),
+            0,
+        );
+        // a claim that does not spend what that arm declared
+        let claim = make_claim_tx(lottery, 100_000, None, script, 99_600);
+        let anchor = [0xCC; 32];
+        let oracle = MockOracle(HashMap::from([(anchor, 800_500)]));
+        let proof = make_proof(armed_hex, claim.compute_txid().to_string(), anchor);
+        let me = winner_keypair().1.x_only_public_key().0;
+        let judge = |by, oracle: &dyn BlockOracle| {
+            verify_winner_collateral_deviation(&proof, &claim, by, 100_000, oracle)
+        };
+        judge(Some((me, Some([0xAB; 20]))), &oracle).unwrap();
+
+        // the same key's claim of another lottery: built from another arm
+        let err = judge(Some((me, Some([0xCD; 20]))), &oracle).unwrap_err();
+        assert!(err.contains("not the one the claim's lottery"), "{err}");
+        // a sole participant's leaf names no arm
+        let err = judge(Some((me, None)), &oracle).unwrap_err();
+        assert!(err.contains("ties it"), "{err}");
+
+        // the claim is not in the block named, though the block is on our chain
+        struct Says(ChainOutput);
+        impl BlockOracle for Says {
+            fn confirms(&self, _: &[u8; 32]) -> Option<u32> {
+                Some(800_500)
+            }
+            fn output_in_block(&self, _: &[u8; 32], _: u32, _: &[u8; 32]) -> ChainOutput {
+                self.0.clone()
+            }
+        }
+        let err = judge(Some((me, Some([0xAB; 20]))), &Says(ChainOutput::Absent)).unwrap_err();
+        assert!(err.contains("not in the block"), "{err}");
+        let err = judge(
+            Some((me, Some([0xAB; 20]))),
+            &Says(ChainOutput::Unread("down".into())),
+        )
+        .unwrap_err();
+        assert!(deposits_protocol::fraud::is_no_verdict(&err), "{err}");
     }
 
     #[test]

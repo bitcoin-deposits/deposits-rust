@@ -1,5 +1,6 @@
 //! The chain a vector gives its verifiers: its blocks, and the one output its `output` line names
 //! ("output txid vout block_hash script sats", the txid in internal byte order).
+#![allow(dead_code)]
 use deposits_core::fraud::{BlockOracle, ChainOutput};
 use std::collections::HashMap;
 
@@ -42,6 +43,26 @@ impl BlockOracle for Chain<'_> {
                 sats: o.sats,
             },
             _ => ChainOutput::Absent,
+        }
+    }
+}
+
+/// A chain that holds every spend in the block its proof names, when it knows that block: the
+/// reading the proof-10 vectors assume unless they say otherwise.
+pub struct Held<F: Fn(&[u8; 32]) -> Option<u32>>(pub F);
+
+impl<F: Fn(&[u8; 32]) -> Option<u32>> BlockOracle for Held<F> {
+    fn confirms(&self, b: &[u8; 32]) -> Option<u32> {
+        (self.0)(b)
+    }
+    fn output_in_block(&self, _: &[u8; 32], _: u32, b: &[u8; 32]) -> ChainOutput {
+        match (self.0)(b) {
+            Some(height) => ChainOutput::Paid {
+                height,
+                script: vec![],
+                sats: 0,
+            },
+            None => ChainOutput::NoBlock(1_000_000),
         }
     }
 }
