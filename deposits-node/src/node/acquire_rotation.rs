@@ -7,17 +7,31 @@
 //! `QuorumBegin` naming that vault, cosigned by the members it seats. Nothing is recorded for a
 //! vault that does not exist, and every step is found again after a restart.
 
+use super::acquisition_rules::{
+    divide_vault, fee_allowance, least_vault_sats, outsider_collateral_floor, seat_acquisition,
+    VaultSpec, CONSENT_MARGIN,
+};
 use super::*;
+use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::PublicKey;
+use bitcoin::{OutPoint, ScriptBuf, Transaction, TxOut, Txid};
+use deposits_signer_api::{SigPurpose, SignContext};
 use deposits_core::ledger::LedgerRole;
 use deposits_core::messages::LedgerOperation;
-use deposits_core::types::{DisputeState, LedgerState, QuorumState};
+use deposits_core::types::{collateral_floor_bps, DisputeState, LedgerState, QuorumState};
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
 
 /// Blocks an unconfirmed acquisition spend waits before its fee is raised.
 const BUMP_BLOCKS: u32 = 6;
-/// A consent counts when it runs this far past the tip (as `trim_staged_to_valid_size`).
-const CONSENT_MARGIN: u32 = 72;
+/// The membership an acquisition asks its members for, and its quorum's window.
+const MEMBERSHIP_BLOCKS: u32 = crate::node::DEFAULT_QUORUM_EXPIRY_BLOCKS;
+/// Strangers asked for consent in one pass, at most.
+const OUTSIDERS_PER_PASS: usize = 8;
+/// vbytes: one P2WPKH input and one P2TR output; and what a coin of ours adds, its input and the
+/// change.
+const SPEND_VBYTES: u64 = 125;
+const COIN_VBYTES: u64 = 101;
+const DUST_SATS: u64 = 330;
 
 /// Our acquire that no `QuorumBegin` has followed: `(claim_txid, its block_height, sequence)`.
 pub(crate) fn unrotated_acquire(
@@ -53,22 +67,36 @@ pub(crate) fn rotation_due(history: &[SignedLedgerUpdate], acquired_at: u32, seq
     ))
 }
 
-/// Whom to ask, in order: the quorum the dispute ended (`members` with their ledgers), then
-/// `outsiders`. Never ourselves, never an operator whose custody of this ledger was taken.
+/// Whom to ask: `(former, outsiders)`, the quorum the dispute ended (`members` with their ledgers)
+/// and everyone else of `known`. Never ourselves, never an operator whose custody of this ledger
+/// was taken.
 pub(crate) fn candidates(
     members: &[(PublicKey, String)],
-    outsiders: &[(PublicKey, String)],
+    known: &[(PublicKey, String)],
     us: &PublicKey,
     deposed: &[PublicKey],
-) -> Vec<(PublicKey, String)> {
-    let mut out: Vec<(PublicKey, String)> = Vec::new();
-    for (pk, lid) in members.iter().chain(outsiders) {
-        if pk != us && !deposed.contains(pk) && lid.len() == 64 && !out.iter().any(|(p, _)| p == pk)
-        {
-            out.push((*pk, lid.clone()));
+) -> (Vec<(PublicKey, String)>, Vec<(PublicKey, String)>) {
+    let mut seen: Vec<PublicKey> = Vec::new();
+    let mut pick = |from: &[(PublicKey, String)]| -> Vec<(PublicKey, String)> {
+        let mut out = Vec::new();
+        for (pk, lid) in from {
+            if pk != us && !deposed.contains(pk) && lid.len() == 64 && !seen.contains(pk) {
+                seen.push(*pk);
+                out.push((*pk, lid.clone()));
+            }
         }
-    }
-    out
+        out
+    };
+    let former = pick(members);
+    (former, pick(known))
+}
+
+/// `list` in an order nobody outside can predict or grind for: a key chosen to sort first gains
+/// nothing.
+fn shuffled<T>(mut list: Vec<T>) -> Vec<T> {
+    use bitcoin::secp256k1::rand::{seq::SliceRandom, thread_rng};
+    list.shuffle(&mut thread_rng());
+    list
 }
 
 /// Staged members whose consent cannot seat them: none recorded (a dispute fork's carried
@@ -85,17 +113,44 @@ pub(crate) fn without_consent(state: &LedgerState, height: u32) -> Vec<PublicKey
         .collect()
 }
 
-/// The fee of a spend whose previous fee was `last` (0: the first): the feerate's, raised by half
-/// for each replacement, at most 2% of the value and never above what leaves the vault standing.
-pub(crate) fn spend_fee(value: u64, feerate: u64, last: u64) -> u64 {
-    const VBYTES: u64 = 125; // one P2WPKH input, one P2TR output
-    let base = VBYTES * feerate.max(2);
-    let next = if last == 0 {
-        base
-    } else {
-        base.max(last + (last / 2).max(VBYTES))
+/// What the next version of a spend of `source` sats pays, and who pays it: `(fee, coin)`. It pays
+/// `feerate` over `vbytes`, and over `last`, the previous version's fee, half as much again. The
+/// source pays while that leaves the vault `least` sats and stays within the allowance (2%); else
+/// a coin of ours pays, of at least `coin` sats: that fee, its own input's included, and what the
+/// vault is short.
+pub(crate) fn spend_fee(
+    source: u64,
+    least: u64,
+    feerate: u64,
+    vbytes: u64,
+    last: u64,
+) -> (u64, Option<u64>) {
+    let want = |vb: u64| {
+        let over = if last > 0 {
+            last + (last / 2).max(2 * vb)
+        } else {
+            0
+        };
+        (feerate * vb).max(over)
     };
-    next.min((value / 50).max(VBYTES * 2))
+    let fee = want(vbytes);
+    if fee <= fee_allowance(source) && source >= least && fee <= source - least {
+        return (fee, None);
+    }
+    let fee = want(vbytes + COIN_VBYTES);
+    (fee, Some(fee + least.saturating_sub(source)))
+}
+
+/// The index of the tier of `vault` open at `height` that takes the fewest signatures.
+fn open_tier(vault: &deposits_core::tapscript_reserves::TaprootReservesOutput, height: u32) -> usize {
+    let tiers = &vault.config.tiers;
+    let mut best = 0;
+    for (i, t) in tiers.iter().enumerate() {
+        if t.timelock_blocks <= height && t.threshold <= tiers[best].threshold {
+            best = i;
+        }
+    }
+    best
 }
 
 /// Whether `state`, a ledger custody of which changed and whose vault is current again, still owes
@@ -126,16 +181,47 @@ pub(crate) fn pays_reserves(
         .is_some_and(|a| a.script_pubkey().as_script() == script)
 }
 
-/// The broadcast spend, beside the ledger's vault record, so a restart re-sends the same bytes.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PendingSpend {
-    pub claim_txid: String,
+/// The spend of a claim (or of a vault whose quorum lapsed) into a quorum's vault, on disk before
+/// it is broadcast: everything needed to send it again, to raise its fee, to record what it
+/// funded, and to spend that vault should its own quorum lapse first.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Plan {
+    /// Our acquire's claim.
+    pub claim: Txid,
+    /// The transaction whose output 0 this moves, and its value: the claim, or an earlier vault.
+    pub source: Txid,
+    pub sats: u64,
+    /// The vault that output is, when it is not the claim's.
+    #[serde(default)]
+    pub from: Option<VaultSpec>,
+    /// The vault this funds.
+    pub vault: VaultSpec,
+    /// The plan whose unconfirmed spend of the same source this one outbids: that one may
+    /// confirm all the same.
+    #[serde(default)]
+    pub replaces: Option<Box<Plan>>,
     pub fee: u64,
     pub height: u32,
-    pub tx_hex: String,
-    /// Every version broadcast, oldest first: any of them may confirm.
-    #[serde(default)]
-    pub earlier: Vec<String>,
+    /// Every version broadcast, newest first: any of them may confirm.
+    pub txs: Vec<String>,
+}
+
+impl Plan {
+    fn transactions(&self) -> Result<Vec<Transaction>, Error> {
+        self.txs
+            .iter()
+            .map(|h| {
+                hex::decode(h)
+                    .ok()
+                    .and_then(|b| bitcoin::consensus::deserialize(&b).ok())
+                    .ok_or_else(|| Error::Protocol("a saved spend does not decode".into()))
+            })
+            .collect()
+    }
+}
+
+fn protocol(e: impl std::fmt::Display) -> Error {
+    Error::Protocol(e.to_string())
 }
 
 /// Whether `state` may take `op` now: between our acquire and its `QuorumBegin` the ledger has no
@@ -203,21 +289,49 @@ impl Node {
             .join(format!("acquisition_{}.json", &ledger_id[..16]))
     }
 
-    pub(crate) fn load_acquisition(&self, ledger_id: &str) -> Option<PendingSpend> {
+    pub(crate) fn load_acquisition(&self, ledger_id: &str) -> Option<Plan> {
         let raw = std::fs::read_to_string(self.acquisition_path(ledger_id)).ok()?;
-        serde_json::from_str(&raw).ok()
+        match serde_json::from_str(&raw) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::error!("acquisition of {}...: its plan: {}", &ledger_id[..16], e);
+                None
+            }
+        }
     }
 
-    fn save_acquisition(&self, ledger_id: &str, p: &PendingSpend) -> Result<(), Error> {
-        use std::io::Write;
-        let path = self.acquisition_path(ledger_id);
-        let tmp = path.with_extension("json.tmp");
-        let io = |e: std::io::Error| Error::Protocol(format!("persist acquisition: {e}"));
-        let mut f = std::fs::File::create(&tmp).map_err(io)?;
-        f.write_all(serde_json::to_string(p).unwrap_or_default().as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(io)?;
-        std::fs::rename(&tmp, &path).map_err(io)
+    fn save_acquisition(&self, ledger_id: &str, p: &Plan) -> Result<(), Error> {
+        let json = serde_json::to_vec_pretty(p).map_err(protocol)?;
+        crate::write_durably(&self.acquisition_path(ledger_id), &json)
+            .map_err(|e| Error::Protocol(format!("persist acquisition: {e}")))
+    }
+
+    /// The coins of ours that pay for acquisitions still under way (but not `except`'s): no
+    /// dispute may pledge them, nor another acquisition spend them.
+    pub(crate) fn acquisition_coins(&self, except: &str) -> Vec<OutPoint> {
+        let Ok(dir) = std::fs::read_dir(&self.data_dir) else {
+            return Vec::new();
+        };
+        let mut coins = Vec::new();
+        for f in dir.flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let Some(id) = name
+                .strip_prefix("acquisition_")
+                .and_then(|n| n.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if except.starts_with(id) {
+                continue;
+            }
+            let plan: Option<Plan> = std::fs::read(f.path())
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok());
+            for tx in plan.and_then(|p| p.transactions().ok()).unwrap_or_default() {
+                coins.extend(tx.input.iter().skip(1).map(|i| i.previous_output));
+            }
+        }
+        coins
     }
 
     /// Every ledger we operate by an acquire no `QuorumBegin` has followed: one detached drive
@@ -324,104 +438,357 @@ impl Node {
             );
         }
 
-        if let Some(pending) = self.load_acquisition(ledger_id) {
-            if pending.claim_txid == hex::encode(claim) {
-                return self.finish_acquisition(ledger_id, pending, height).await;
+        let claim = Txid::from_byte_array(claim);
+        let mut plan = match self.load_acquisition(ledger_id) {
+            // A plan of an earlier custody of this ledger says nothing of this one.
+            Some(p) if p.claim == claim => self.settled_plan(p)?,
+            _ => {
+                let sats = self.claim_output_sats(claim)?;
+                self.stage_acquisition(ledger_id, &former, &deposed, sats, height)
+                    .await?;
+                self.plan_acquisition(ledger_id, claim, claim, sats, None, None, height)
+                    .await?
             }
-        }
-
-        // Consents: ask everyone not freshly staged, then seat the largest valid size.
-        let outsiders = self.known_operators(ledger_id);
-        let fresh = |arc: &Arc<std::sync::RwLock<deposits_core::Ledger>>| {
-            let l = arc.read().unwrap();
-            let stale = without_consent(&l.state, height);
-            l.state
-                .next_quorum_members
-                .iter()
-                .map(|m| m.pubkey)
-                .filter(|p| !stale.contains(p))
-                .collect::<Vec<_>>()
         };
-        // The carried rows of our own dispute fork hold no consent; they also count to the cap.
-        let stale = without_consent(&arc.read().unwrap().state, height);
-        for pk in stale {
-            self.unstage(ledger_id, &pk).await?;
-        }
-        let want = former.len().clamp(3, 7);
-        for (pk, lid) in candidates(&former, &outsiders, &self.node_id, &deposed) {
-            let have = fresh(&arc);
-            if have.contains(&pk) {
-                continue;
-            }
-            if have.len() >= want {
-                break;
-            }
-            let req = local_request(
-                "quorum_add",
-                ledger_id,
-                serde_json::json!({
-                    "member_pubkey": pk.to_string(),
-                    "member_ledger_id": lid,
-                    "membership_until": height.saturating_add(
-                        crate::node::DEFAULT_QUORUM_EXPIRY_BLOCKS),
-                }),
+        let mut vault = self.plan_vault(&plan)?;
+        if plan.vault.quorum_expiry <= height {
+            // Its quorum lapsed before its QuorumBegin was recorded. A vault that stands is moved
+            // through its own tiers into a fresh quorum's; a spend that never confirmed is outbid
+            // by one into it.
+            let (source, sats) = vault.map_or((plan.source, plan.sats), |(t, s, _)| (t, s));
+            self.stage_acquisition(ledger_id, &former, &deposed, sats, height)
+                .await?;
+            tracing::warn!(
+                "acquisition of {}...: the quorum of its vault lapsed at {} unrecorded; another \
+                 is seated",
+                &ledger_id[..16],
+                plan.vault.quorum_expiry
             );
-            let (ok, _, err) = self.process_quorum_add_request(&req).await;
-            if !ok {
-                tracing::info!(
-                    "acquisition of {}...: no consent from {}: {}",
-                    &ledger_id[..16],
-                    &pk.to_string()[..16],
-                    err.unwrap_or_default()
-                );
+            let (from, replaces) = match vault {
+                Some(_) => (Some(plan.vault.clone()), None),
+                None => (plan.from.clone(), Some(Box::new(plan))),
+            };
+            plan = self
+                .plan_acquisition(ledger_id, claim, source, sats, from, replaces, height)
+                .await?;
+            vault = None;
+        }
+        let need = deposits_core::quorum_policy::default_quorum_begin_confs(self.wallet.network());
+        match vault {
+            None => self.bump_acquisition(ledger_id, plan, height).await,
+            Some((_, _, confs)) if confs < need.max(1) => Ok(()),
+            Some((txid, sats, _)) => {
+                self.record_acquisition(ledger_id, &plan, txid, sats, &former)
+                    .await
             }
         }
-        let snap = super::auto_tasks::LedgerRefreshSnapshot {
-            ledger_id: ledger_id.to_string(),
-            quorum_expiry: 0,
-            active_members: Vec::new(),
-            pending_members: Vec::new(),
-            ruleset_name: String::new(),
-        };
-        self.trim_staged_to_valid_size(&snap, height)
-            .await
-            .map_err(Error::Protocol)?;
-        self.broadcast_acquisition(ledger_id, claim, height, None)?;
-        Ok(())
     }
 
-    /// Operators we hold a live ledger of: whom a small quorum's winner recruits from, with the
-    /// configured candidate queue first.
-    fn known_operators(&self, ledger_id: &str) -> Vec<(PublicKey, String)> {
-        use std::str::FromStr;
+    /// The value of our confirmed, unspent claim output.
+    fn claim_output_sats(&self, claim: Txid) -> Result<u64, Error> {
+        // By outpoint: our other claims and pledged collateral pay the same script.
+        let at = OutPoint::new(claim, 0);
+        match self.wallet.unspent_output_paying(at, &self.own_script())? {
+            Some((sats, confs)) if confs > 0 => Ok(sats),
+            Some(_) => Err(Error::Protocol(format!("our claim {claim} is unconfirmed"))),
+            None => Err(Error::Protocol(format!(
+                "our claim's output {at} is not an unspent output at our key"
+            ))),
+        }
+    }
+
+    fn own_script(&self) -> ScriptBuf {
+        let key = bitcoin::CompressedPublicKey(self.node_id);
+        bitcoin::Address::p2wpkh(&key, self.wallet.network()).script_pubkey()
+    }
+
+    /// Operators of ledgers we hold or the relays advertise, and the configured candidate queue:
+    /// leads only, an advertisement proves nothing.
+    async fn known_operators(&self, ledger_id: &str) -> Vec<(PublicKey, String)> {
         let mut out: Vec<(PublicKey, String)> =
             crate::candidate_queue::CandidateQueue::load(&self.data_dir)
                 .entries
                 .iter()
-                .filter_map(|c| {
-                    Some((
-                        PublicKey::from_str(&c.pubkey).ok()?,
-                        c.member_ledger_id.clone(),
-                    ))
-                })
+                .filter_map(|c| Some((c.pubkey.parse().ok()?, c.member_ledger_id.clone())))
                 .collect();
-        let ledgers = self.handler.ledgers.lock().unwrap();
-        for (id, arc) in ledgers.iter() {
-            if id.len() == 64 && id != ledger_id {
-                let l = arc.read().unwrap();
-                if l.state.dispute_state == DisputeState::Normal {
-                    out.push((l.state.operator_key, id.clone()));
+        {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            for (id, arc) in ledgers.iter() {
+                if id.len() == 64 && id != ledger_id {
+                    let l = arc.read().unwrap();
+                    if l.state.dispute_state == DisputeState::Normal {
+                        out.push((l.state.operator_key, id.clone()));
+                    }
                 }
             }
+        }
+        let network = match self.wallet.network() {
+            bitcoin::Network::Bitcoin => "bitcoin",
+            bitcoin::Network::Signet => "signet",
+            bitcoin::Network::Regtest => "regtest",
+            _ => "testnet",
+        };
+        if let Ok(ads) = self.nostr.fetch_ledger_advertisements(network).await {
+            out.extend(
+                ads.into_iter()
+                    .filter(|a| a.ledger_id != ledger_id)
+                    .filter_map(|a| Some((a.operator_pubkey.parse().ok()?, a.ledger_id))),
+            );
         }
         out
     }
 
-    async fn unstage(&self, ledger_id: &str, pk: &PublicKey) -> Result<(), Error> {
+    /// DEP-05 `min_member_collateral`: the msats `operator` has at stake on ledgers of its own, as
+    /// our chain view shows them: over the newest `QuorumBegin` of each ledger we hold that it
+    /// operates or that the relays advertise as its, what the vault holds beyond the reserves.
+    /// Never `except`'s.
+    pub(crate) async fn operator_collateral(&self, operator: &PublicKey, except: &str) -> u64 {
+        let mut vaults: HashMap<String, LedgerOperation> = HashMap::new();
+        let mut held: std::collections::HashSet<String> = Default::default();
+        {
+            let ledgers = self.handler.ledgers.lock().unwrap().clone();
+            for (id, arc) in ledgers.iter().filter(|(id, _)| id.len() == 64) {
+                held.insert(id.clone());
+                let l = arc.read().unwrap();
+                if l.state.operator_key != *operator || id == except {
+                    continue;
+                }
+                let history = self.handler.complete_history(id, l.history.clone());
+                if let Some(op) = newest_quorum_begin(&history, None) {
+                    vaults.insert(id.clone(), op);
+                }
+            }
+        }
+        for id in self
+            .nostr
+            .fetch_ledger_ids_operated_by(&operator.to_string())
+            .await
+            .unwrap_or_default()
+        {
+            if id == except || held.contains(&id) {
+                continue;
+            }
+            let begins = self
+                .fetch_ledger_updates_paginated_filtered(&id, &[deposits_core::vault_spend::QUORUM_BEGIN])
+                .await;
+            if let Some(op) = newest_quorum_begin(&begins, Some(operator)) {
+                vaults.insert(id, op);
+            }
+        }
+        vaults
+            .values()
+            .filter_map(|op| self.vault_collateral(operator, op))
+            .sum()
+    }
+
+    /// The collateral behind a `QuorumBegin` of `operator`'s: a rung of it is confirmed and unspent
+    /// at the script the operator's key and its own fields give, and what that output holds beyond
+    /// the reserves, at most what is declared.
+    fn vault_collateral(&self, operator: &PublicKey, op: &LedgerOperation) -> Option<u64> {
+        let LedgerOperation::QuorumBegin {
+            new_outpoint_vout,
+            amount,
+            collateral_amount,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        let network = self.wallet.network();
+        let script = VaultSpec::of_quorum_begin(op)?
+            .output(operator, network)
+            .ok()?
+            .script_pubkey();
+        let need = deposits_core::quorum_policy::default_quorum_begin_confs(network).max(1);
+        deposits_core::vault_spend::quorum_begin_rungs(op)
+            .iter()
+            .find_map(|t| {
+                let at = OutPoint::new(Txid::from_byte_array(*t), *new_outpoint_vout);
+                self.wallet
+                    .unspent_output_paying(at, &script)
+                    .ok()
+                    .flatten()
+                    .filter(|(_, confs)| *confs >= need)
+            })
+            .map(|(sats, _)| (*collateral_amount).min((sats * 1000).saturating_sub(*amount)))
+    }
+
+    /// The staged members whose commitment runs past the margin.
+    fn live_consents(&self, ledger_id: &str, height: u32) -> Result<Vec<PublicKey>, Error> {
+        let l = self.ledger_state(ledger_id)?;
+        let stale = without_consent(&l, height);
+        Ok(l.next_quorum_members
+            .iter()
+            .map(|m| m.pubkey)
+            .filter(|p| !stale.contains(p))
+            .collect())
+    }
+
+    fn ledger_state(&self, ledger_id: &str) -> Result<LedgerState, Error> {
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        let arc = ledgers
+            .get(ledger_id)
+            .ok_or_else(|| Error::Protocol("ledger gone".into()))?;
+        let state = arc.read().unwrap().state.clone();
+        Ok(state)
+    }
+
+    /// Ask `who` into the next quorum, all at once: a member's silence costs its own wait only.
+    async fn ask_consents(
+        self: &Arc<Self>,
+        ledger_id: &str,
+        who: &[(PublicKey, String)],
+        height: u32,
+    ) -> Result<(), Error> {
+        use deposits_core::types::{DORMANCY_BLOCKS_DEFAULT, DORMANCY_NOTICE_BLOCKS_DEFAULT};
+        let state = self.ledger_state(ledger_id)?;
+        let mut asks = Vec::new();
+        for (pk, lid) in who {
+            let mut params = serde_json::json!({
+                "member_pubkey": pk.to_string(),
+                "member_ledger_id": lid,
+                "membership_until": height.saturating_add(MEMBERSHIP_BLOCKS),
+            });
+            if state.dormancy_blocks != DORMANCY_BLOCKS_DEFAULT {
+                params["dormancy_blocks"] = state.dormancy_blocks.into();
+            }
+            if state.dormancy_notice_blocks != DORMANCY_NOTICE_BLOCKS_DEFAULT {
+                params["dormancy_notice_blocks"] = state.dormancy_notice_blocks.into();
+            }
+            let req = local_request("quorum_add", ledger_id, params);
+            let (node, pk) = (Arc::clone(self), *pk);
+            asks.push(tokio::spawn(async move {
+                let (ok, _, err) = node.process_quorum_add_request(&req).await;
+                if !ok {
+                    tracing::info!(
+                        "acquisition of {}...: no consent from {}: {}",
+                        &req.ledger_id[..16],
+                        &pk.to_string()[..16],
+                        err.unwrap_or_default()
+                    );
+                }
+            }));
+        }
+        for a in asks {
+            let _ = a.await;
+        }
+        Ok(())
+    }
+
+    /// Collect the consents the next quorum needs and cut the staged set to the members
+    /// [`seat_acquisition`] seats. Everyone of the quorum it had is asked once before we settle for
+    /// fewer; strangers only for the seats those leave short of three, each with
+    /// [`outsider_collateral_floor`] of `sats` verified on chain before it is asked and again
+    /// before it is seated. Fails, and is retried, while it cannot be met.
+    async fn stage_acquisition(
+        self: &Arc<Self>,
+        ledger_id: &str,
+        former: &[(PublicKey, String)],
+        deposed: &[PublicKey],
+        sats: u64,
+        height: u32,
+    ) -> Result<(), Error> {
+        // The rows our own dispute fork carried hold no consent, and they count to the cap.
+        for pk in without_consent(&self.ledger_state(ledger_id)?, height) {
+            self.unstage(ledger_id, &pk).await?;
+        }
+        let asked = |who: &[(PublicKey, String)]| {
+            let mut all = self.acquisition_asked.lock().unwrap();
+            let set = all.entry(ledger_id.to_string()).or_default();
+            set.extend(who.iter().map(|(p, _)| *p));
+        };
+        let was_asked = |pk: &PublicKey| {
+            let all = self.acquisition_asked.lock().unwrap();
+            all.get(ledger_id).is_some_and(|s| s.contains(pk))
+        };
+        let floor = outsider_collateral_floor(sats);
+        let former = candidates(former, &[], &self.node_id, deposed).0;
+        let is_former = |pk: &PublicKey| former.iter().any(|(p, _)| p == pk);
+        let live_former = || -> Result<Vec<PublicKey>, Error> {
+            let live = self.live_consents(ledger_id, height)?;
+            Ok(former
+                .iter()
+                .map(|(p, _)| *p)
+                .filter(|p| live.contains(p))
+                .collect())
+        };
+
+        let have = live_former()?;
+        let missing: Vec<_> = former
+            .iter()
+            .filter(|(p, _)| !have.contains(p) && (have.len() < 3 || !was_asked(p)))
+            .cloned()
+            .collect();
+        self.ask_consents(ledger_id, &missing, height).await?;
+        asked(&missing);
+
+        // Strangers, for what is short of three. Their collateral is read again each pass.
+        let mut worthy: Vec<PublicKey> = Vec::new();
+        for pk in self.live_consents(ledger_id, height)? {
+            if !is_former(&pk) && self.operator_collateral(&pk, ledger_id).await >= floor {
+                worthy.push(pk);
+            }
+        }
+        if seat_acquisition(&live_former()?, &worthy).1 > 0 {
+            let known = self.known_operators(ledger_id).await;
+            let others = candidates(&former, &known, &self.node_id, deposed).1;
+            let mut pool: Vec<_> = others.iter().filter(|(p, _)| !was_asked(p)).cloned().collect();
+            if pool.is_empty() {
+                // All asked: round again.
+                if let Some(s) = self.acquisition_asked.lock().unwrap().get_mut(ledger_id) {
+                    s.retain(|p| !others.iter().any(|(o, _)| o == p));
+                }
+                pool = others;
+            }
+            pool.retain(|(p, _)| !worthy.contains(p));
+            for (pk, lid) in shuffled(pool).into_iter().take(OUTSIDERS_PER_PASS) {
+                if seat_acquisition(&live_former()?, &worthy).1 == 0 {
+                    break;
+                }
+                let who = [(pk, lid)];
+                asked(&who);
+                if self.operator_collateral(&pk, ledger_id).await < floor {
+                    continue;
+                }
+                self.ask_consents(ledger_id, &who, height).await?;
+                if self.live_consents(ledger_id, height)?.contains(&pk) {
+                    worthy.push(pk);
+                }
+            }
+        }
+        let have = live_former()?;
+        let Some(seats) = seat_acquisition(&have, &worthy).0 else {
+            return Err(Error::Protocol(if have.is_empty() {
+                "no member of its former quorum consents; strangers alone would control the vault, \
+                 so nobody is seated"
+                    .into()
+            } else {
+                format!(
+                    "only {} of its former quorum and {} operators with {floor} msat of collateral \
+                     consent (3 needed)",
+                    have.len(),
+                    worthy.len()
+                )
+            }));
+        };
+        self.unstage_except(ledger_id, &seats).await
+    }
+
+    async fn unstage_except(&self, ledger_id: &str, keep: &[PublicKey]) -> Result<(), Error> {
+        for m in self.ledger_state(ledger_id)?.next_quorum_members {
+            if !keep.contains(&m.pubkey) {
+                self.unstage(ledger_id, &m.pubkey).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take `pk` off the next quorum of `ledger_id`.
+    pub(crate) async fn unstage(&self, ledger_id: &str, pk: &PublicKey) -> Result<(), Error> {
         let req = local_request(
             "quorum_remove",
             ledger_id,
-            serde_json::json!({ "quorum_member": pk.to_string() }),
+            serde_json::json!({ "member_pubkey": pk.to_string() }),
         );
         match self.process_quorum_remove_request(&req).await {
             (true, _, _) => Ok(()),
@@ -433,158 +800,191 @@ impl Node {
         }
     }
 
-    /// Build, persist and broadcast the spend of our claim output into the staged quorum's vault
-    /// (`replace`: the same vault at a higher fee).
-    fn broadcast_acquisition(
+    /// The staged quorum's vault and the spend of `source`:0 (`sats`: the claim output, or the
+    /// vault `from`) into it, saved.
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_acquisition(
         &self,
         ledger_id: &str,
-        claim: [u8; 32],
+        claim: Txid,
+        source: Txid,
+        sats: u64,
+        from: Option<VaultSpec>,
+        replaces: Option<Box<Plan>>,
         height: u32,
-        replace: Option<(&PendingSpend, crate::wallet::TaprootReservesInfo)>,
-    ) -> Result<(), Error> {
-        use bitcoin::hashes::Hash;
-        use deposits_core::{TapscriptReservesBuilder, VoterSet};
-
-        let compressed = bitcoin::CompressedPublicKey(self.node_id);
-        let script = bitcoin::Address::p2wpkh(&compressed, self.wallet.network()).script_pubkey();
-        let outpoint = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array(claim), 0);
-        // By outpoint: our other claims and pledged collateral pay the same script.
-        let value = match &replace {
-            Some((p, info)) => info.amount + p.fee,
-            None => {
-                self.wallet
-                    .unspent_output_paying(outpoint, &script)?
-                    .ok_or_else(|| {
-                        Error::Protocol(format!(
-                            "our claim's output {outpoint} is not an unspent output at our key"
-                        ))
-                    })?
-                    .0
-            }
-        };
-        let feerate = self.wallet.median_feerate(height).unwrap_or(2);
-        let fee = spend_fee(value, feerate, replace.as_ref().map_or(0, |(p, _)| p.fee));
-        let mut info = match &replace {
-            Some((_, info)) => info.clone(),
-            None => {
-                let arc = self
-                    .handler
-                    .ledgers
-                    .lock()
-                    .unwrap()
-                    .get(ledger_id)
-                    .cloned()
-                    .ok_or_else(|| Error::Protocol("ledger gone".into()))?;
-                let l = arc.read().unwrap();
-                let staged = &l.state.next_quorum_members;
-                let members: Vec<PublicKey> = staged.iter().map(|m| m.pubkey).collect();
-                let expiry = deposits_core::types::planned_quorum_expiry(
-                    staged.iter(),
-                    height,
-                    crate::node::DEFAULT_QUORUM_EXPIRY_BLOCKS,
-                );
-                let declared: Vec<Vec<String>> = staged
-                    .iter()
-                    .map(|m| m.supported_rulesets.clone())
-                    .collect();
-                let ruleset_name =
-                    deposits_core::types::planned_ruleset(&l.state.active_ruleset_name, &declared);
-                let ledger_hash = l.hash();
-                let ruleset = deposits_core::ruleset::resolve_or_current(Some(&ruleset_name));
-                let config = (ruleset.tier_config_factory)(members.len() + 1, expiry);
-                let output = TapscriptReservesBuilder::new(
-                    VoterSet::new(self.node_id, members.clone()),
-                    config,
-                    self.wallet.network(),
-                    ledger_hash,
-                )
-                .build()
-                .map_err(|e| Error::Protocol(format!("build the new vault: {e:?}")))?;
-                crate::wallet::TaprootReservesInfo {
-                    outpoint: bitcoin::OutPoint::null(),
-                    amount: 0,
-                    operator: self.node_id,
-                    quorum_members: members,
-                    quorum_expiry: expiry,
-                    ledger_hash,
-                    taproot_output: output,
-                    ruleset_name,
-                    confirmed: false,
-                }
-            }
-        };
-        let tx = self.sign_claim_spend(
-            outpoint,
-            value,
-            &script,
-            &compressed,
-            info.taproot_output.script_pubkey(),
-            fee,
-        )?;
-        info.outpoint = bitcoin::OutPoint::new(tx.compute_txid(), 0);
-        info.amount = value - fee;
-        let tx_hex = bitcoin::consensus::encode::serialize_hex(&tx);
-        let mut earlier = Vec::new();
-        if let Some((p, _)) = &replace {
-            earlier = p.earlier.clone();
-            earlier.push(p.tx_hex.clone());
-        }
-        // The vault record, then the transaction, then the broadcast: a kill anywhere leaves
-        // either nothing on chain or everything needed to spend and record what is. With the
-        // record alone the next pass starts over (no transaction exists to contradict it).
-        self.ensure_ledger_wallet(ledger_id)?
-            .commit_taproot_reserves(info.clone())?;
-        self.save_acquisition(
-            ledger_id,
-            &PendingSpend {
-                claim_txid: hex::encode(claim),
-                fee,
+    ) -> Result<Plan, Error> {
+        let state = self.ledger_state(ledger_id)?;
+        let staged = &state.next_quorum_members;
+        let declared: Vec<Vec<String>> = staged
+            .iter()
+            .map(|m| m.supported_rulesets.clone())
+            .collect();
+        let vault = VaultSpec {
+            members: staged.iter().map(|m| m.pubkey.to_string()).collect(),
+            quorum_expiry: deposits_core::types::planned_quorum_expiry(
+                staged.iter(),
                 height,
-                tx_hex,
-                earlier,
-            },
-        )?;
-        self.wallet.broadcast(&tx)?;
-        tracing::info!(
-            "acquisition of {}...: claim output spent into its new vault {} ({} sats, {} members)",
-            &ledger_id[..16],
-            info.outpoint,
-            info.amount,
-            info.quorum_members.len()
-        );
-        Ok(())
+                MEMBERSHIP_BLOCKS,
+            ),
+            ledger_hash: hex::encode(state.chain_tip_hash),
+            protocol_version: deposits_core::types::planned_ruleset(
+                &state.active_ruleset_name,
+                &declared,
+            ),
+        };
+        let mut plan = Plan {
+            claim,
+            source,
+            sats,
+            from,
+            vault,
+            fee: replaces.as_ref().map_or(0, |p| p.fee),
+            replaces,
+            height,
+            txs: Vec::new(),
+        };
+        let (tx, fee) = self.acquisition_spend(ledger_id, &plan, height).await?;
+        plan.fee = fee;
+        plan.txs = vec![bitcoin::consensus::encode::serialize_hex(&tx)];
+        self.save_acquisition(ledger_id, &plan)?;
+        Ok(plan)
     }
 
-    fn sign_claim_spend(
+    /// The signed transaction that moves `plan`'s source into its vault, and its fee, over that of
+    /// the plan's last version. The source is input 0 and the vault output 0; a coin of ours, when
+    /// one pays, is input 1 with its change output 1.
+    async fn acquisition_spend(
         &self,
-        outpoint: bitcoin::OutPoint,
-        value: u64,
-        script: &bitcoin::ScriptBuf,
-        key: &bitcoin::CompressedPublicKey,
-        to: bitcoin::ScriptBuf,
-        fee: u64,
-    ) -> Result<bitcoin::Transaction, Error> {
-        use bitcoin::sighash::{EcdsaSighashType, SighashCache};
-        use deposits_signer_api::{SigPurpose, SignContext};
-        let mut tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: outpoint,
-                script_sig: bitcoin::ScriptBuf::new(),
-                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(value.saturating_sub(fee)),
-                script_pubkey: to,
-            }],
+        ledger_id: &str,
+        plan: &Plan,
+        height: u32,
+    ) -> Result<(Transaction, u64), Error> {
+        let network = self.wallet.network();
+        let state = self.ledger_state(ledger_id)?;
+        let ours = self.own_script();
+        let cur = match &plan.from {
+            Some(v) => Some(v.output(&self.node_id, network).map_err(protocol)?),
+            None => None,
         };
-        let sighash = SighashCache::new(&tx)
+        let tier = cur.as_ref().map(|v| open_tier(v, height));
+        let locktime = match (&cur, tier) {
+            (Some(v), Some(i)) => v.config.tiers[i].timelock_blocks,
+            _ => 0,
+        };
+        let vbytes = cur.as_ref().map_or(SPEND_VBYTES, |v| {
+            deposits_core::tapscript_reserves::rotation_vsize(
+                v.voter_set.total_count(),
+                &[34],
+                false,
+                false,
+            )
+        });
+        let floor = collateral_floor_bps(&state.next_quorum_members);
+        let least = least_vault_sats(state.total_deposit_balance(), floor);
+        let to = plan
+            .vault
+            .output(&self.node_id, network)
+            .map_err(protocol)?
+            .script_pubkey();
+        let feerate = self.wallet.median_feerate(height).unwrap_or(2).max(2);
+        let (mut fee, need) = spend_fee(plan.sats, least, feerate, vbytes, plan.fee);
+        let coin = match need {
+            Some(n) => self.acquisition_coin(ledger_id, n).await?,
+            None => None,
+        };
+        let mut value = match (need, coin) {
+            (None, _) => plan.sats - fee,
+            (Some(_), Some(_)) => plan.sats.max(least),
+            // No coin: what the source can spare, while that still relays and replaces what went
+            // before.
+            (Some(n), None) => {
+                fee = fee_allowance(plan.sats).min(plan.sats.saturating_sub(least));
+                if fee < plan.fee + vbytes {
+                    let address = bitcoin::Address::from_script(&ours, network).map_err(protocol)?;
+                    return Err(Error::Protocol(format!(
+                        "its {} sats must leave {least} in the new vault, and a coin of ours must \
+                         pay the rest: send {n} sats or more to {address}",
+                        plan.sats
+                    )));
+                }
+                plan.sats - fee
+            }
+        };
+        let mut outputs = Vec::new();
+        if let Some((_, sats)) = coin {
+            let change = plan.sats + sats - value - fee;
+            if change >= DUST_SATS {
+                outputs.push(TxOut {
+                    value: bitcoin::Amount::from_sat(change),
+                    script_pubkey: ours.clone(),
+                });
+            } else {
+                value += change;
+            }
+        }
+        outputs.insert(
+            0,
+            TxOut {
+                value: bitcoin::Amount::from_sat(value),
+                script_pubkey: to,
+            },
+        );
+        let input = |o: OutPoint| bitcoin::TxIn {
+            previous_output: o,
+            script_sig: ScriptBuf::new(),
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        };
+        let prevout = |sats: u64, script: &ScriptBuf| TxOut {
+            value: bitcoin::Amount::from_sat(sats),
+            script_pubkey: script.clone(),
+        };
+        let source_script = cur.as_ref().map_or(ours.clone(), |v| v.script_pubkey());
+        let mut inputs = vec![input(OutPoint::new(plan.source, 0))];
+        let mut prevouts = vec![prevout(plan.sats, &source_script)];
+        if let Some((o, sats)) = coin {
+            inputs.push(input(o));
+            prevouts.push(prevout(sats, &ours));
+        }
+        let mut tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::from_consensus(locktime),
+            input: inputs,
+            output: outputs,
+        };
+        let unsigned = tx.clone();
+        if let (Some(v), Some(i)) = (&cur, tier) {
+            tx.input[0].witness = self
+                .sign_lapsed_vault(ledger_id, &unsigned, &prevouts, v, i, plan, &state)
+                .await?;
+        } else {
+            tx.input[0].witness = self.sign_own_input(&unsigned, 0, &prevouts)?;
+        }
+        if coin.is_some() {
+            tx.input[1].witness = self.sign_own_input(&unsigned, 1, &prevouts)?;
+        }
+        for i in 0..tx.input.len() {
+            if prevouts[i].script_pubkey == ours {
+                deposits_core::rotation_order::verify_simple_input(&tx, i, &prevouts)
+                    .map_err(protocol)?;
+            }
+        }
+        Ok((tx, fee))
+    }
+
+    /// The P2WPKH witness of input `i`, at our key.
+    fn sign_own_input(
+        &self,
+        tx: &Transaction,
+        i: usize,
+        prevouts: &[TxOut],
+    ) -> Result<bitcoin::Witness, Error> {
+        use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+        let hash = SighashCache::new(tx)
             .p2wpkh_signature_hash(
-                0,
-                script,
-                bitcoin::Amount::from_sat(value),
+                i,
+                &prevouts[i].script_pubkey,
+                prevouts[i].value,
                 EcdsaSighashType::All,
             )
             .map_err(|e| Error::Protocol(format!("sighash: {e}")))?;
@@ -593,111 +993,343 @@ impl Node {
             .signer
             .ecdsa_sign_sighash(
                 &SignContext::no_ledger(SigPurpose::OnchainSighash),
-                sighash.as_ref(),
+                hash.as_ref(),
             )
-            .map_err(|e| Error::Protocol(format!("sign the claim spend: {e}")))?;
+            .map_err(|e| Error::Protocol(format!("sign the acquisition spend: {e}")))?;
         let mut der = sig.serialize_der().to_vec();
         der.push(EcdsaSighashType::All as u8);
-        tx.input[0].witness.push(der);
-        tx.input[0].witness.push(key.to_bytes());
-        Ok(tx)
+        let mut w = bitcoin::Witness::new();
+        w.push(der);
+        w.push(self.node_id.serialize());
+        Ok(w)
     }
 
-    /// The spend is broadcast: keep it in the mempool, raise its fee while it waits, and once a
-    /// version of it has the confirmations a cosigner demands, record the `QuorumBegin`.
-    async fn finish_acquisition(
-        self: &Arc<Self>,
+    /// The witness of input 0, `vault`, through its tier `tier_index`: our signature, and its
+    /// members' (`acquisition_sign`) while the tier asks for more.
+    #[allow(clippy::too_many_arguments)]
+    async fn sign_lapsed_vault(
+        &self,
         ledger_id: &str,
-        pending: PendingSpend,
-        height: u32,
-    ) -> Result<(), Error> {
-        let wallet = self.ensure_ledger_wallet(ledger_id)?;
-        let mut info = wallet
-            .taproot_reserves()
-            .ok_or_else(|| Error::Protocol("no record of the vault we funded".into()))?;
-        let decode = |h: &str| -> Result<bitcoin::Transaction, Error> {
-            let raw = hex::decode(h).map_err(|e| Error::Protocol(e.to_string()))?;
-            bitcoin::consensus::deserialize(&raw).map_err(|e| Error::Protocol(e.to_string()))
+        tx: &Transaction,
+        prevouts: &[TxOut],
+        vault: &deposits_core::tapscript_reserves::TaprootReservesOutput,
+        tier_index: usize,
+        plan: &Plan,
+        state: &LedgerState,
+    ) -> Result<bitcoin::Witness, Error> {
+        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1, XOnlyPublicKey};
+        use deposits_core::tapscript_reserves::ReservesSpendBuilder;
+        let tier = &vault.config.tiers[tier_index];
+        let leaf = deposits_core::TapscriptReservesBuilder::new(
+            vault.voter_set.clone(),
+            vault.config.clone(),
+            vault.network,
+            vault.ledger_hash,
+        )
+        .build_threshold_leaf(tier)
+        .map_err(protocol)?;
+        let control = vault
+            .control_block_for_tier(tier_index)
+            .ok_or_else(|| Error::Protocol("no control block for the tier".into()))?;
+        let hash = ReservesSpendBuilder::compute_sighash_with(
+            tx,
+            0,
+            prevouts[0].value.to_sat(),
+            &prevouts[0].script_pubkey,
+            &leaf,
+            &prevouts[1..],
+        )
+        .map_err(protocol)?;
+        let msg = Message::from_digest(hash.to_byte_array());
+        let us = self.node_id.x_only_public_key().0;
+        let keys = if tier.threshold == 1 && tier.requires_tie_breaker {
+            vec![us]
+        } else {
+            vault.voter_set.sorted_x_only_pubkeys()
         };
-        let need = deposits_core::quorum_policy::default_quorum_begin_confs(self.wallet.network());
-        let script = info.taproot_output.script_pubkey();
-        let mut confs = 0;
-        for h in std::iter::once(&pending.tx_hex).chain(&pending.earlier) {
-            let tx = decode(h)?;
-            if tx.output[0].script_pubkey != script {
-                return Err(Error::Protocol(
-                    "the recorded vault is not the one our spend pays".into(),
-                ));
-            }
-            let op = bitcoin::OutPoint::new(tx.compute_txid(), 0);
-            if let Some((sats, c)) = self.wallet.unspent_output_paying(op, &script)? {
-                if c > 0 {
-                    confs = c;
-                    if info.outpoint != op {
-                        info.outpoint = op;
-                        info.amount = sats;
-                        wallet.commit_taproot_reserves(info.clone())?;
-                    }
+        let mut sigs: HashMap<XOnlyPublicKey, [u8; 64]> = HashMap::new();
+        let ours = self
+            .handler
+            .signer
+            .bip340_sign(
+                &SignContext::no_ledger(SigPurpose::OnchainSighash),
+                hash.as_ref(),
+            )
+            .map_err(protocol)?;
+        sigs.insert(us, ours);
+        if sigs.len() < tier.threshold {
+            let params = serde_json::json!({
+                "unsigned_tx": bitcoin::consensus::encode::serialize_hex(tx),
+                "tier_index": tier_index,
+                "ledger_sequence": state.sequence,
+                "vault": plan.from,
+                "next_vault": plan.vault,
+            });
+            let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
+            let id = self
+                .nostr
+                .send_ledger_request(ledger_id, "acquisition_sign", params)
+                .await
+                .map_err(|e| Error::Protocol(format!("publish acquisition_sign: {e:?}")))?;
+            self.track_sent_event(&id);
+            self.acquisition_answers
+                .lock()
+                .unwrap()
+                .insert(id.clone(), send);
+            let secp = Secp256k1::verification_only();
+            let end = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+            while sigs.len() < tier.threshold {
+                let Ok(Some(r)) = tokio::time::timeout_at(end, answers.recv()).await else {
                     break;
+                };
+                let field = |k: &str| r.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                let key = field("signer")
+                    .and_then(|s| s.parse::<PublicKey>().ok())
+                    .map(|k| k.x_only_public_key().0)
+                    .filter(|k| keys.contains(k));
+                let sig: Option<[u8; 64]> = field("signature")
+                    .and_then(|s| hex::decode(s).ok())
+                    .and_then(|v| v.try_into().ok());
+                if let (Some(k), Some(s)) = (key, sig) {
+                    let good = Signature::from_slice(&s)
+                        .is_ok_and(|g| secp.verify_schnorr(&g, &msg, &k).is_ok());
+                    if good {
+                        sigs.insert(k, s);
+                    }
                 }
             }
+            self.acquisition_answers.lock().unwrap().remove(&id);
         }
-        if confs == 0 {
-            let tx = decode(&pending.tx_hex)?;
-            if height >= pending.height.saturating_add(BUMP_BLOCKS) {
-                info.amount = tx.output[0].value.to_sat();
-                let claim: [u8; 32] = hex::decode(&pending.claim_txid)
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or_else(|| Error::Protocol("bad claim txid".into()))?;
-                return self.broadcast_acquisition(
-                    ledger_id,
-                    claim,
-                    height,
-                    Some((&pending, info)),
-                );
-            }
-            if let Err(e) = self.wallet.broadcast(&tx) {
-                tracing::debug!("acquisition of {}...: rebroadcast: {}", &ledger_id[..16], e);
-            }
-            return Ok(());
-        }
-        if confs < need {
-            return Ok(());
-        }
-        // The vault names its members and expiry: the set staged now must still be that set.
-        let staged: Vec<PublicKey> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .get(ledger_id)
-                .map(|a| {
-                    a.read()
-                        .unwrap()
-                        .state
-                        .next_quorum_members
-                        .iter()
-                        .map(|m| m.pubkey)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        if staged != info.quorum_members {
+        if sigs.len() < tier.threshold {
             return Err(Error::Protocol(format!(
-                "the staged members changed since vault {} was funded",
-                info.outpoint
+                "the vault it funded for a quorum that lapsed: {} of {} signatures to move it \
+                 through tier {tier_index}",
+                sigs.len(),
+                tier.threshold
             )));
         }
-        let ruleset = info.ruleset_name.clone();
-        self.rotate_reserves_to_quorum(ledger_id, None, None, Some(&ruleset), None)
-            .await?;
+        let in_order: Vec<Option<[u8; 64]>> = keys.iter().map(|k| sigs.get(k).copied()).collect();
+        Ok(ReservesSpendBuilder::create_checksigadd_witness(
+            &in_order, &leaf, &control,
+        ))
+    }
+
+    /// A confirmed coin of ours of at least `need` sats that no dispute of ours pledges, that is no
+    /// ledger's custody, and that pays for no other acquisition.
+    async fn acquisition_coin(
+        &self,
+        ledger_id: &str,
+        need: u64,
+    ) -> Result<Option<(OutPoint, u64)>, Error> {
+        use super::dispute::{pick_pledge, without_custody_coins, PledgeExclusion};
+        let backend = self.wallet.chain_backend();
+        let utxos = crate::chain_backend::find_unspent_outputs_retrying(
+            &*backend,
+            &self.own_script(),
+            &crate::chain_backend::ScanRetry::default(),
+        )
+        .await?;
+        let utxos = without_custody_coins(&*backend, utxos);
+        let mut taken = self.pledge_exclusion(ledger_id).taken;
+        taken.extend(self.acquisition_coins(ledger_id));
+        // `pledge_exclusion` counts this acquisition's own coin as taken too: a bump may use it.
+        let own: Vec<OutPoint> = self
+            .load_acquisition(ledger_id)
+            .and_then(|p| p.transactions().ok())
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|t| t.input.iter().skip(1).map(|i| i.previous_output))
+            .collect();
+        taken.retain(|o| !own.contains(o));
+        let exclude = PledgeExclusion {
+            taken,
+            ..Default::default()
+        };
+        Ok(pick_pledge(&utxos, need, 1, &exclude).map(|u| (u.outpoint, u.value_sats)))
+    }
+
+    /// The vault of `plan` that confirmed: `(txid, sats, confirmations)`.
+    fn plan_vault(&self, plan: &Plan) -> Result<Option<(Txid, u64, u32)>, Error> {
+        let script = plan
+            .vault
+            .output(&self.node_id, self.wallet.network())
+            .map_err(protocol)?
+            .script_pubkey();
+        for tx in plan.transactions()? {
+            let id = tx.compute_txid();
+            let found = self
+                .wallet
+                .unspent_output_paying(OutPoint::new(id, 0), &script)?;
+            if let Some((sats, confs)) = found.filter(|(_, c)| *c > 0) {
+                return Ok(Some((id, sats, confs)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `plan`, or the plan it replaced (or that one's) when a spend of that one confirmed instead.
+    fn settled_plan(&self, plan: Plan) -> Result<Plan, Error> {
+        let mut at = Some(&plan);
+        while let Some(p) = at {
+            if self.plan_vault(p)?.is_some() {
+                return Ok(p.clone());
+            }
+            at = p.replaces.as_deref();
+        }
+        Ok(plan)
+    }
+
+    /// `plan`'s newest transaction is broadcast again, replaced at a higher fee every
+    /// [`BUMP_BLOCKS`] blocks it stays unconfirmed, while the fee is not past 2% of what is moved
+    /// or four times the going rate.
+    async fn bump_acquisition(
+        &self,
+        ledger_id: &str,
+        mut plan: Plan,
+        height: u32,
+    ) -> Result<(), Error> {
+        let rate = self.wallet.median_feerate(height).unwrap_or(2).max(2);
+        if height >= plan.height.saturating_add(BUMP_BLOCKS)
+            && plan.fee * 3 / 2 < fee_allowance(plan.sats).max(4 * rate * SPEND_VBYTES)
+        {
+            match self.acquisition_spend(ledger_id, &plan, height).await {
+                Ok((tx, fee)) => {
+                    plan.txs
+                        .insert(0, bitcoin::consensus::encode::serialize_hex(&tx));
+                    plan.fee = fee;
+                    plan.height = height;
+                    self.save_acquisition(ledger_id, &plan)?;
+                }
+                // What is broadcast stands: a fee it cannot raise is no reason to stop sending it.
+                Err(e) => tracing::info!(
+                    "acquisition of {}...: its spend waits at {} sats of fee: {}",
+                    &ledger_id[..16],
+                    plan.fee,
+                    e
+                ),
+            }
+        }
+        let tx = plan
+            .transactions()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Protocol("a plan with no transaction".into()))?;
+        match self.wallet.broadcast(&tx) {
+            Ok(_) => tracing::info!(
+                "acquisition of {}...: {}:0 spent into its new vault {}:0 ({} sats, {} members)",
+                &ledger_id[..16],
+                plan.source,
+                tx.compute_txid(),
+                tx.output[0].value.to_sat(),
+                plan.vault.members.len()
+            ),
+            Err(e) => tracing::debug!("acquisition of {}...: broadcast: {}", &ledger_id[..16], e),
+        }
+        Ok(())
+    }
+
+    /// Record the `QuorumBegin` over `plan`'s confirmed vault, seating exactly its members: whoever
+    /// else was staged meanwhile is not in the vault, and one unstaged meanwhile is asked again.
+    async fn record_acquisition(
+        self: &Arc<Self>,
+        ledger_id: &str,
+        plan: &Plan,
+        txid: Txid,
+        sats: u64,
+        former: &[(PublicKey, String)],
+    ) -> Result<(), Error> {
+        let members = plan.vault.keys().map_err(protocol)?;
+        let height = self.wallet.get_block_height()?;
+        self.unstage_except(ledger_id, &members).await?;
+        let staged = || -> Result<Vec<PublicKey>, Error> {
+            let s = self.ledger_state(ledger_id)?;
+            Ok(s.next_quorum_members.iter().map(|m| m.pubkey).collect())
+        };
+        let have = staged()?;
+        if have.len() < members.len() {
+            let mut known = former.to_vec();
+            known.extend(self.known_operators(ledger_id).await);
+            let again: Vec<_> = members
+                .iter()
+                .filter(|m| !have.contains(m))
+                .filter_map(|m| known.iter().find(|(p, _)| p == m).cloned())
+                .collect();
+            self.ask_consents(ledger_id, &again, height).await?;
+        }
+        let staged = staged()?;
+        if staged.len() != members.len() {
+            return Err(Error::Protocol(format!(
+                "its vault is funded for {} members and only {} of them are staged",
+                members.len(),
+                staged.len()
+            )));
+        }
+        // Checked before the QuorumBegin is drafted as it was before the claim was spent: the
+        // members' floors and what is owed cannot have moved, but the vault is what confirmed.
+        let state = self.ledger_state(ledger_id)?;
+        divide_vault(
+            sats * 1000,
+            state.reserves_amount,
+            state.collateral_amount,
+            state.total_deposit_balance(),
+            collateral_floor_bps(&state.next_quorum_members),
+        )
+        .ok_or_else(|| {
+            Error::Protocol(format!(
+                "a vault of {sats} sats cannot hold what the ledger owes and the collateral floor"
+            ))
+        })?;
+        let output = plan
+            .vault
+            .output(&self.node_id, self.wallet.network())
+            .map_err(protocol)?;
+        self.ensure_ledger_wallet(ledger_id)?
+            .commit_taproot_reserves(crate::wallet::TaprootReservesInfo {
+                outpoint: OutPoint::new(txid, 0),
+                amount: sats,
+                operator: self.node_id,
+                // The same script, its keys sorted, with the members in the order they are staged.
+                quorum_members: staged,
+                quorum_expiry: plan.vault.quorum_expiry,
+                ledger_hash: plan.vault.hash().map_err(protocol)?,
+                taproot_output: output,
+                ruleset_name: plan.vault.protocol_version.clone(),
+                confirmed: true,
+            })?;
+        self.rotate_reserves_to_quorum(
+            ledger_id,
+            None,
+            None,
+            Some(&plan.vault.protocol_version),
+            None,
+        )
+        .await?;
         let _ = std::fs::remove_file(self.acquisition_path(ledger_id));
+        self.acquisition_asked.lock().unwrap().remove(ledger_id);
         tracing::info!(
-            "acquisition of {}...: its quorum began over {}",
+            "acquisition of {}...: its quorum began over {}:0 ({} sats)",
             &ledger_id[..16],
-            info.outpoint
+            txid,
+            sats
         );
         Ok(())
     }
+}
+
+/// The newest `QuorumBegin` in `updates` (signed by `by`, when given).
+fn newest_quorum_begin(
+    updates: &[SignedLedgerUpdate],
+    by: Option<&PublicKey>,
+) -> Option<LedgerOperation> {
+    updates
+        .iter()
+        .filter(|u| by.is_none_or(|k| u.operator_id == *k && u.verify_operator_signature().is_ok()))
+        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(op @ LedgerOperation::QuorumBegin { .. }) => Some((u.sequence_number, op)),
+            _ => None,
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .map(|(_, op)| op)
 }
 
 fn local_request(
@@ -980,14 +1612,24 @@ mod tests {
     fn candidates_are_the_old_quorum_then_outsiders_never_us_or_the_deposed() {
         let l = "ab".repeat(32);
         let p = |n: &str| (key(n), l.clone());
-        let got = candidates(
+        let (former, others) = candidates(
             &[p("m0"), p("w"), (key("m2"), String::new())],
             &[p("m2"), p("op"), p("m0"), p("z0")],
             &key("w"),
             &[key("op")],
         );
-        let got: Vec<_> = got.into_iter().map(|(k, _)| k).collect();
-        assert_eq!(got, vec![key("m0"), key("m2"), key("z0")]);
+        let names = |v: Vec<(PublicKey, String)>| v.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        assert_eq!(names(former), vec![key("m0")]);
+        assert_eq!(names(others), vec![key("m2"), key("z0")]);
+    }
+
+    #[test]
+    fn strangers_come_in_no_order_they_could_choose() {
+        let l: Vec<u32> = (0..40).collect();
+        assert_ne!(shuffled(l.clone()), shuffled(l.clone()));
+        let mut s = shuffled(l.clone());
+        s.sort_unstable();
+        assert_eq!(s, l);
     }
 
     /// DEP-20 §3: exits the deposed operator left due are paid by the rotation after the
@@ -1058,16 +1700,24 @@ mod tests {
     }
 
     #[test]
-    fn a_replacement_pays_more_and_never_the_vault() {
-        let first = spend_fee(50_000_000, 2, 0);
-        assert_eq!(first, 250);
+    fn a_replacement_pays_more_and_never_out_of_what_is_owed() {
+        let (first, coin) = spend_fee(50_000_000, 40_000_000, 2, SPEND_VBYTES, 0);
+        assert_eq!((first, coin), (250, None));
         let mut fee = first;
-        for _ in 0..40 {
-            let next = spend_fee(50_000_000, 2, fee);
-            assert!(next > fee || next == 1_000_000);
+        while let (next, None) = spend_fee(50_000_000, 40_000_000, 2, SPEND_VBYTES, fee) {
+            assert!(next > fee && next <= 1_000_000);
             fee = next;
         }
-        assert_eq!(fee, 1_000_000); // 2% of the value
+        // At the least the vault may hold, nothing comes out of it: a coin of ours pays the fee,
+        // its own input's included, and whatever the source is short.
+        assert_eq!(
+            spend_fee(40_000_100, 40_000_000, 2, SPEND_VBYTES, 0),
+            (452, Some(452))
+        );
+        assert_eq!(
+            spend_fee(39_999_000, 40_000_000, 2, SPEND_VBYTES, 0),
+            (452, Some(1452))
+        );
     }
 
     #[test]

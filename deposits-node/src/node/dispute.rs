@@ -6678,6 +6678,8 @@ impl Node {
             ex.taken.extend(pledges);
             ex.taken.extend(custody);
         }
+        // Coins paying for acquisitions still unconfirmed (acquire_rotation.rs).
+        ex.taken.extend(self.acquisition_coins(""));
         ex
     }
 

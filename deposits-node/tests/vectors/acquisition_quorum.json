@@ -1,5 +1,5 @@
 {
- "_doc": "DEP-06 'The acquirer's rotation' and DEP-05 'Consent': whose quorum a ledger has between a DisputeAcquire and the custodian's QuorumBegin. Shared cl-deposits / deposits-rust vector. The ledger (operator op) seats `quorum` with expiry `inherited_expiry`; op then stages `staged_before`; m1 enters a dispute, its fork stages `staged_on_fork`, arms, and acquires as w; w stages `staged_after` and unstages `removed_after`. `operator`: the ledger's operator now, the only key a member consents to. `disputing`: who may dispute it before w's QuorumBegin. `begin`: at `height`, the members whose cosignatures w's QuorumBegin counts and how many it needs; `value_required`: what any other operation needs before it. `after`: the quorum, and who may dispute, once that QuorumBegin (naming every staged member) is applied. Keys are names; lists are sets.",
+ "_doc": "DEP-06 'The acquirer's rotation' and DEP-05 'Consent': whose quorum a ledger has between a DisputeAcquire and the custodian's QuorumBegin. Shared cl-deposits / deposits-rust vector. The ledger (operator op) seats `quorum` with expiry `inherited_expiry`; op then stages `staged_before`; m1 enters a dispute, its fork stages `staged_on_fork`, arms, and acquires as w; w stages `staged_after` and unstages `removed_after`. `operator`: the ledger's operator now, the only key a member consents to. `disputing`: who may dispute it before w's QuorumBegin. `begin`: at `height`, the members whose cosignatures w's QuorumBegin counts and how many it needs; `value_required`: what any other operation needs before it. `after`: the quorum, and who may dispute, once that QuorumBegin (naming every staged member) is applied. Keys are names; lists are sets. `seats`: the members a winner seats, in order, from the `former` members and the `outsiders` (their collateral verified) that consent, or null while it cannot seat a quorum, with how many outsiders are `missing`. `consent_margin`: blocks past the tip a commitment must run to count. `outsider_collateral`: the default min_member_collateral, msats, for a claim output of `claim` sats. `amounts`: how a vault of `vault` msats divides, or null when it cannot hold what is owed and the collateral floor; `least`: the smallest vault, in sats, that can. `descent`: how many spends moved output 0 of `claim` into output 0 of `funding`; each tx lists the outpoints it spends, in order; false: it does not descend from it, \"unknown\": a transaction on the way is not known. `values`: why a member refuses an acquirer's first QuorumBegin over a vault of `vault` sats, `hops` spends from a claim output of `claim` sats, or null. `before_quorum`: the operations that may stand between the DisputeAcquire and that QuorumBegin.",
  "cases": [
   {
    "name": "the members the winner stages cosign, at the inherited expiry's tier",
@@ -320,5 +320,483 @@
     ]
    }
   }
- ]
+ ],
+ "seats": [
+  {
+   "name": "two former members and one stranger, however many offer",
+   "former": [
+    "m0",
+    "m1"
+   ],
+   "outsiders": [
+    "z0",
+    "z1",
+    "z2",
+    "z3"
+   ],
+   "seated": [
+    "m0",
+    "m1",
+    "z0"
+   ],
+   "missing": 0
+  },
+  {
+   "name": "one former member takes two strangers: short of the tier-0 threshold of 3",
+   "former": [
+    "m0"
+   ],
+   "outsiders": [
+    "z0",
+    "z1",
+    "z2"
+   ],
+   "seated": [
+    "m0",
+    "z0",
+    "z1"
+   ],
+   "missing": 0
+  },
+  {
+   "name": "no former member: three strangers would meet tier 0 alone",
+   "former": [],
+   "outsiders": [
+    "z0",
+    "z1",
+    "z2",
+    "z3"
+   ],
+   "seated": null,
+   "missing": 0
+  },
+  {
+   "name": "not enough strangers yet",
+   "former": [
+    "m0"
+   ],
+   "outsiders": [
+    "z0"
+   ],
+   "seated": null,
+   "missing": 1
+  },
+  {
+   "name": "three former members need nobody",
+   "former": [
+    "m0",
+    "m1",
+    "m2"
+   ],
+   "outsiders": [
+    "z0",
+    "z1"
+   ],
+   "seated": [
+    "m0",
+    "m1",
+    "m2"
+   ],
+   "missing": 0
+  },
+  {
+   "name": "four seat three, never topped up to five",
+   "former": [
+    "m0",
+    "m1",
+    "m2",
+    "m3"
+   ],
+   "outsiders": [
+    "z0"
+   ],
+   "seated": [
+    "m0",
+    "m1",
+    "m2"
+   ],
+   "missing": 0
+  },
+  {
+   "name": "five",
+   "former": [
+    "m0",
+    "m1",
+    "m2",
+    "m3",
+    "m4"
+   ],
+   "outsiders": [],
+   "seated": [
+    "m0",
+    "m1",
+    "m2",
+    "m3",
+    "m4"
+   ],
+   "missing": 0
+  },
+  {
+   "name": "six seat five",
+   "former": [
+    "m0",
+    "m1",
+    "m2",
+    "m3",
+    "m4",
+    "m5"
+   ],
+   "outsiders": [
+    "z0"
+   ],
+   "seated": [
+    "m0",
+    "m1",
+    "m2",
+    "m3",
+    "m4"
+   ],
+   "missing": 0
+  }
+ ],
+ "consent_margin": 432,
+ "outsider_collateral": [
+  {
+   "claim": 48000,
+   "msats": 16000000
+  },
+  {
+   "claim": 50000000,
+   "msats": 16666666667
+  },
+  {
+   "claim": 1,
+   "msats": 334
+  }
+ ],
+ "amounts": [
+  {
+   "name": "in proportion",
+   "vault": 47778000,
+   "reserves": 15600000,
+   "collateral": 23400000,
+   "owed": 3000000,
+   "floor_bps": 2000,
+   "divided": [
+    19111200,
+    28666800
+   ],
+   "least": 3750
+  },
+  {
+   "name": "reserves never below what is owed",
+   "vault": 40000000,
+   "reserves": 15600000,
+   "collateral": 23400000,
+   "owed": 20000000,
+   "floor_bps": 2000,
+   "divided": [
+    20000000,
+    20000000
+   ],
+   "least": 25000
+  },
+  {
+   "name": "collateral never below the floor",
+   "vault": 10000000,
+   "reserves": 9000000,
+   "collateral": 1000000,
+   "owed": 1000000,
+   "floor_bps": 2000,
+   "divided": [
+    8000000,
+    2000000
+   ],
+   "least": 1250
+  },
+  {
+   "name": "exactly enough",
+   "vault": 19500000000,
+   "reserves": 15600000000,
+   "collateral": 3900000000,
+   "owed": 15600000000,
+   "floor_bps": 2000,
+   "divided": [
+    15600000000,
+    3900000000
+   ],
+   "least": 19500000
+  },
+  {
+   "name": "one sat short",
+   "vault": 19499999000,
+   "reserves": 15600000000,
+   "collateral": 3900000000,
+   "owed": 15600000000,
+   "floor_bps": 2000,
+   "divided": null,
+   "least": 19500000
+  },
+  {
+   "name": "a member asks for more collateral",
+   "vault": 39000000,
+   "reserves": 15600000,
+   "collateral": 23400000,
+   "owed": 15600000,
+   "floor_bps": 5000,
+   "divided": [
+    15600000,
+    23400000
+   ],
+   "least": 31200
+  },
+  {
+   "name": "no amounts recorded yet",
+   "vault": 1000000,
+   "reserves": 0,
+   "collateral": 0,
+   "owed": 0,
+   "floor_bps": 2000,
+   "divided": [
+    800000,
+    200000
+   ],
+   "least": 0
+  }
+ ],
+ "descent": {
+  "txs": {
+   "f": [
+    [
+     "claim",
+     0
+    ]
+   ],
+   "g": [
+    [
+     "f",
+     0
+    ],
+    [
+     "coin",
+     1
+    ]
+   ],
+   "h": [
+    [
+     "claim",
+     1
+    ]
+   ],
+   "i": [
+    [
+     "coin",
+     0
+    ],
+    [
+     "claim",
+     0
+    ]
+   ],
+   "j": [
+    [
+     "gone",
+     0
+    ]
+   ],
+   "k": [
+    [
+     "f",
+     1
+    ]
+   ],
+   "coin": [
+    [
+     "mint",
+     1
+    ]
+   ],
+   "d0": [
+    [
+     "claim",
+     0
+    ]
+   ],
+   "d1": [
+    [
+     "d0",
+     0
+    ]
+   ],
+   "d2": [
+    [
+     "d1",
+     0
+    ]
+   ],
+   "d3": [
+    [
+     "d2",
+     0
+    ]
+   ],
+   "d4": [
+    [
+     "d3",
+     0
+    ]
+   ],
+   "d5": [
+    [
+     "d4",
+     0
+    ]
+   ],
+   "d6": [
+    [
+     "d5",
+     0
+    ]
+   ],
+   "d7": [
+    [
+     "d6",
+     0
+    ]
+   ],
+   "d8": [
+    [
+     "d7",
+     0
+    ]
+   ]
+  },
+  "cases": [
+   {
+    "funding": "f",
+    "hops": 1
+   },
+   {
+    "funding": "g",
+    "hops": 2
+   },
+   {
+    "funding": "h",
+    "hops": false
+   },
+   {
+    "funding": "i",
+    "hops": false
+   },
+   {
+    "funding": "j",
+    "hops": "unknown"
+   },
+   {
+    "funding": "k",
+    "hops": false
+   },
+   {
+    "funding": "gone",
+    "hops": "unknown"
+   },
+   {
+    "funding": "d7",
+    "hops": 8
+   },
+   {
+    "funding": "d8",
+    "hops": false
+   }
+  ]
+ },
+ "values": [
+  {
+   "claim": 48000,
+   "hops": 1,
+   "vault": 47778,
+   "reserves": 19000000,
+   "owed": 3000000,
+   "refusal": null
+  },
+  {
+   "claim": 48000,
+   "hops": 1,
+   "vault": 47040,
+   "reserves": 19000000,
+   "owed": 3000000,
+   "refusal": null
+  },
+  {
+   "claim": 48000,
+   "hops": 1,
+   "vault": 47039,
+   "reserves": 19000000,
+   "owed": 3000000,
+   "refusal": "vault_below_claim"
+  },
+  {
+   "claim": 48000,
+   "hops": 2,
+   "vault": 46100,
+   "reserves": 19000000,
+   "owed": 3000000,
+   "refusal": null
+  },
+  {
+   "claim": 48000,
+   "hops": 1,
+   "vault": 46100,
+   "reserves": 19000000,
+   "owed": 3000000,
+   "refusal": "vault_below_claim"
+  },
+  {
+   "claim": 10000,
+   "hops": 1,
+   "vault": 9500,
+   "reserves": 5000000,
+   "owed": 0,
+   "refusal": null
+  },
+  {
+   "claim": 10000,
+   "hops": 1,
+   "vault": 9499,
+   "reserves": 5000000,
+   "owed": 0,
+   "refusal": "vault_below_claim"
+  },
+  {
+   "claim": 48000,
+   "hops": 1,
+   "vault": 60000,
+   "reserves": 2999999,
+   "owed": 3000000,
+   "refusal": "reserves_below_obligations"
+  },
+  {
+   "claim": 48000,
+   "hops": 1,
+   "vault": 60000,
+   "reserves": 3000000,
+   "owed": 3000000,
+   "refusal": null
+  }
+ ],
+ "before_quorum": {
+  "allowed": [
+   "quorum_add_member",
+   "quorum_remove_member",
+   "quorum_join"
+  ],
+  "refused": [
+   "deposit_open",
+   "onchain_credit",
+   "transfer_lock",
+   "exit_request",
+   "quorum_begin",
+   "fee_collect"
+  ]
+ }
 }

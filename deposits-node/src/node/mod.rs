@@ -442,6 +442,16 @@ pub struct Node {
     /// while the prior rotation is still in flight.
     pub(crate) rotating_ledgers: Arc<Mutex<std::collections::HashSet<String>>>,
 
+    /// When a consent request last had us read the relays for a ledger, by ledger.
+    pub(crate) consent_fetches: Mutex<HashMap<String, std::time::Instant>>,
+    /// DEP-06 §Phase 4: who was asked into an acquired ledger's quorum since we started, by
+    /// ledger; each is asked once before we settle for fewer.
+    pub(crate) acquisition_asked:
+        Mutex<HashMap<String, std::collections::HashSet<bitcoin::secp256k1::PublicKey>>>,
+    /// Answers to the `acquisition_sign` requests in flight, by request id.
+    pub(crate) acquisition_answers:
+        Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>,
+
     /// Semaphore to limit concurrent request_cosign calls.
     /// Multiple concurrent mini loops compete for shared channels (response_rx,
     /// ledger_rx) and can deadlock when all operators are in batch-await simultaneously.
@@ -745,6 +755,8 @@ impl Node {
 
 pub mod acquire_binding;
 pub mod acquire_rotation;
+pub(crate) mod acquisition_checks;
+pub(crate) mod acquisition_rules;
 pub mod armers;
 pub mod auto_tasks;
 pub mod confiscation_rebuild;
@@ -753,6 +765,8 @@ pub mod cosign_policy;
 pub mod cosign_restage;
 #[cfg(test)]
 mod cosign_restage_tests;
+#[cfg(test)]
+mod acquisition_tests;
 #[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;

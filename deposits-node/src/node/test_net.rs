@@ -302,6 +302,11 @@ pub(crate) struct TestNet {
 
 impl TestNet {
     pub async fn new(tip: u32) -> Self {
+        // RUST_LOG=deposits_node=info shows what the nodes say.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let chain = Arc::new(FakeChain {
             state: Mutex::new(ChainState {
@@ -527,7 +532,6 @@ impl Chain {
             operator_signature: [0; 64],
             cosignatures: Vec::new(),
         };
-        u.content_hash = u.compute_hash();
         for c in cosigners {
             let msg = Message::from_digest(u.cosign_digest(&[0; 32]));
             u.cosignatures.push(CosignEntry {
@@ -539,6 +543,7 @@ impl Chain {
         u.operator_signature = secp
             .sign_schnorr_no_aux_rand(&Message::from_digest(u.operator_digest()), by)
             .serialize();
+        u.content_hash = u.compute_hash();
         self.updates.push(u);
     }
 

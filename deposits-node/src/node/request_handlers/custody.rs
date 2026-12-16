@@ -1161,6 +1161,15 @@ impl Node {
                 state.quorum_expiry
             ));
         }
+        // The new vault is the one the declared quorum can spend (DEP-05 §QuorumBegin): the rungs
+        // pay `reserves_id`, and cosignatures gathered by an earlier build did not check it.
+        if let Err(e) = crate::node::acquisition_rules::declared_vault_script(
+            &op,
+            &state.operator_key,
+            self.wallet.network(),
+        ) {
+            return refuse(e);
+        }
         // Final: cosigned by the quorum that governs it (its establishment threshold).
         let required =
             deposits_core::cosign_threshold::cosign_requirement(&state, &op, qb.block_height)
