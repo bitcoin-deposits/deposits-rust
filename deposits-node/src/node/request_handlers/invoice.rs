@@ -136,8 +136,16 @@ impl Node {
         // NOTE: do not reconstruct amount_msat from amount_sats here — that would
         // re-floor sub-sat requests. amount_msat already holds the exact value.
 
-        // Check collateral obligation limits before creating the invoice
-        if let Some(err) = self.check_collateral_obligation_limit(&request.ledger_id, amount_msat) {
+        // What we may promise (DEP-10 §Obligation Limits, and this operator's policy on it).
+        let by_owner = self.requester_owns(request, &descriptor).await;
+        if let Some(err) = self.check_promise_room(
+            &request.ledger_id,
+            "invoice",
+            deposit_id,
+            amount_msat,
+            by_owner,
+            None,
+        ) {
             return (false, None, Some(err));
         }
 
@@ -164,12 +172,13 @@ impl Node {
         // BOLT-11 expiry. The payer's fund-lock is `invoice_expiry +
         // settlement_margin`, so a 24h backend default (ldk-server) made locks
         // needlessly long. Default to 1h and let the requester ask for a
-        // different window, clamped to [1min, 24h]. The handler still rejects
+        // different window, clamped to [1min, 1h]: an unpaid invoice holds room on the
+        // ledger until it expires, and anyone may ask for one. The handler still rejects
         // (below, via max_transfer_timeout) if expiry + margin exceeds what the
         // quorum will co-sign.
         const DEFAULT_INVOICE_EXPIRY_SECS: u32 = 3600; // 1h
         const MIN_INVOICE_EXPIRY_SECS: u32 = 60;
-        const MAX_INVOICE_EXPIRY_SECS: u32 = 86_400; // 24h
+        const MAX_INVOICE_EXPIRY_SECS: u32 = crate::node::promise_policy::MAX_INVOICE_EXPIRY_SECS;
         let invoice_expiry_secs = request
             .params
             .get("expiry_secs")
@@ -179,6 +188,13 @@ impl Node {
             .clamp(MIN_INVOICE_EXPIRY_SECS, MAX_INVOICE_EXPIRY_SECS);
         let desc_owned = description.to_string();
         let dh_owned: Option<String> = description_hash.map(|s| s.to_string());
+        // How long the invoice holds room: what we set, or, for a description-hash invoice
+        // (which keeps the backend's default), the longest a backend defaults to.
+        let holds_secs = if dh_owned.is_some() {
+            crate::node::promise_policy::UNKNOWN_INVOICE_EXPIRY_SECS
+        } else {
+            invoice_expiry_secs as u64
+        };
         let invoice_result = match tokio::time::timeout(
             std::time::Duration::from_secs(BACKEND_INVOICE_TIMEOUT_SECS),
             tokio::task::spawn_blocking(move || {
@@ -242,17 +258,20 @@ impl Node {
                 tracing::Span::current().record("payment_hash", hex::encode(payment_hash).as_str());
 
                 // Track the pending invoice for crediting when paid
+                let created_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
                 let pending = PendingInvoice {
                     ledger_id: request.ledger_id.clone(),
                     deposit_id,
                     descriptor: descriptor.clone(),
                     amount_msat,
                     invoice: invoice_str.clone(),
-                    created_at: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0),
+                    created_at,
                     payment_hash_hex: hex::encode(payment_hash),
+                    expires_at: created_at.saturating_add(holds_secs),
+                    by_owner,
                 };
 
                 self.pending_invoices

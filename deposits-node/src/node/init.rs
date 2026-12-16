@@ -267,6 +267,7 @@ impl Node {
             handler: handler_arc,
             outbound_rx: Mutex::new(outbound_rx),
             deposit_offers: Mutex::new(deposit_offers),
+            offers_by_owner: Mutex::new(Default::default()),
             withdrawals: Mutex::new(withdrawals),
             pending_cosign_requests: Arc::new(Mutex::new(HashMap::new())),
             cosign_rounds: Arc::new(Mutex::new(super::cosign_rounds::CosignRounds::default())),
