@@ -1727,6 +1727,34 @@ impl Node {
             }
         }
 
+        // An uncredited payment rests on who sat in the accused's quorums, from the chain's start:
+        // memory holds the newest updates only.
+        let uncredited = |e: &deposits_core::fraud::FraudEvidence| {
+            use deposits_core::fraud::FraudEvidence::*;
+            matches!(
+                e,
+                UncreditedOnchain { .. } | UncreditedMigration { .. } | UncreditedLightning { .. }
+            )
+        };
+        let rests_on = match &broadcast.proof.evidence {
+            e if uncredited(e) => Some(&broadcast.proof.ledger_id),
+            deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. }
+                if uncredited(&original_proof.evidence) =>
+            {
+                Some(&original_proof.ledger_id)
+            }
+            _ => None,
+        };
+        if let Some(lid) = rests_on {
+            let held = {
+                let ledgers = self.handler.ledgers.lock().unwrap();
+                ledgers.get(lid).map(|a| a.read().unwrap().history.clone())
+            };
+            if let Some(h) = held {
+                overrides.insert(lid.clone(), self.handler.complete_history(lid, h));
+            }
+        }
+
         // Structural + embedding + causal chain + per-type evidence — all in
         // the protocol-layer verifier so unit tests exercise the same path.
         struct DaemonLedgers<'a> {
@@ -1774,17 +1802,6 @@ impl Node {
                     .then(|| cp.state.clone())
             }
         }
-        // `confirms_block` fails closed (None on unknown / not-best-chain /
-        // network error), so the verifier's chain checks can't be spoofed.
-        struct WalletOracle<'a> {
-            wallet: &'a crate::wallet::Wallet,
-        }
-        impl<'a> deposits_core::fraud::BlockOracle for WalletOracle<'a> {
-            fn confirms(&self, hash: &[u8; 32]) -> Option<u32> {
-                self.wallet.confirms_block(hash)
-            }
-        }
-
         // Synchronous structural + embedding + causal + per-type evidence
         // check. provider/oracle are created and used entirely within these
         // sync calls (no await follows), so no non-Send guard is held across
@@ -1794,9 +1811,9 @@ impl Node {
             handler: &self.handler,
             overrides: &overrides,
         };
-        let oracle = WalletOracle {
-            wallet: &self.wallet,
-        };
+        // The wallet's chain lookups fail closed (no answer is no confirmation, and no verdict on
+        // a payment), so the verifier's chain checks can't be spoofed.
+        let oracle = &*self.wallet;
         // Witnesses are judged with the dep-16 descriptor verifier, the one
         // the replica's apply_and_check uses: a proof of a forged spend
         // verifies here whether or not we watched the update land.
@@ -1805,14 +1822,14 @@ impl Node {
             deposits_core::fraud::verify_fraud_evidence(
                 &broadcast.proof,
                 &provider,
-                &oracle,
+                oracle,
                 &authorizer,
             )?;
         } else {
             deposits_core::fraud::verify_fraud_broadcast(
                 broadcast,
                 &provider,
-                &oracle,
+                oracle,
                 &authorizer,
             )?;
         }
@@ -1867,7 +1884,7 @@ impl Node {
             broadcast.proof.proof_type,
             deposits_core::fraud::FraudProofType::WinnerCollateralDeviation
         ) {
-            self.verify_winner_collateral_deviation_onchain(broadcast, &oracle)
+            self.verify_winner_collateral_deviation_onchain(broadcast, oracle)
                 .map_err(|e| format!("WinnerCollateralDeviation: {}", e))?;
         }
         Ok(())
@@ -2004,9 +2021,27 @@ impl Node {
                 );
                 return;
             }
+            // DEP-06 §The payment: our chain did not answer, or is not there yet. Not a verdict.
+            if deposits_core::fraud::is_no_verdict(&e) {
+                let outcome = self.parked_fraud_proofs.lock().unwrap().park_for_chain(
+                    ledger_id,
+                    broadcast.proof.proof_hash(),
+                    fp.clone(),
+                    std::time::Instant::now(),
+                );
+                tracing::warn!(
+                    "Fraud proof not judgeable yet ({}...): {}; {:?}",
+                    &proof_hash_hex[..16],
+                    e,
+                    outcome
+                );
+                return;
+            }
+            self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
             tracing::warn!("Fraud proof rejected ({}...): {}", &proof_hash_hex[..16], e);
             return;
         }
+        self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
 
         match &broadcast.embedding {
             Some(embedding) if broadcast.proof.requires_embedding() => {
@@ -3721,7 +3756,12 @@ impl crate::node::Node {
                 GroundsClass::Ungrounded(w) => (Verdict::Ungrounded, w),
                 GroundsClass::Verify(b) => match self.verify_fraud_grounds(&b).await {
                     Ok(()) => (Verdict::Grounded, "its proof verifies".to_string()),
-                    Err(e) if e.contains("not available") => (Verdict::Unknown, e),
+                    Err(e)
+                        if e.contains("not available")
+                            || deposits_core::fraud::is_no_verdict(&e) =>
+                    {
+                        (Verdict::Unknown, e)
+                    }
                     Err(e) => (
                         Verdict::Ungrounded,
                         format!("its proof does not verify: {e}"),

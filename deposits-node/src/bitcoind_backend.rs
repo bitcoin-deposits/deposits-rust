@@ -363,6 +363,27 @@ impl ChainBackend for BitcoindRpcBackend {
         }
     }
 
+    fn tx_in_block(
+        &self,
+        txid: &bitcoin::Txid,
+        block: &bitcoin::BlockHash,
+        _height: u32,
+    ) -> Result<Option<bitcoin::Transaction>, Error> {
+        // Named with its block, a transaction is read from the block itself: no -txindex needed,
+        // and "not in that block" is told apart from "we cannot look" (a pruned block, RPC down).
+        let read: Result<String, Error> = self.call(
+            "getrawtransaction",
+            serde_json::json!([txid.to_string(), 0, block.to_string()]),
+        );
+        match read {
+            Ok(h) => bitcoin::consensus::encode::deserialize_hex(&h)
+                .map(Some)
+                .map_err(|e| Error::Wallet(format!("bitcoind tx decode: {e}"))),
+            Err(e) if e.to_string().contains("in the provided block") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn get_tx_block_height(&self, txid: &bitcoin::Txid) -> Result<Option<u32>, Error> {
         // verbose=true (or verbosity=1) returns the JSON header. Look up
         // the blockhash + walk into getblock for the height. If

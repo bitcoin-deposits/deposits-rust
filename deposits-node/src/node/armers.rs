@@ -457,10 +457,8 @@ pub fn confiscation_obligations(
             .map_err(|e| format!("replay seq {}: {:?}", u.sequence_number, e))?;
     }
     let mut out = ConfiscationObligations::default();
-    let Some(a) = state.dormancy_accept.clone() else {
-        return Ok(out);
-    };
-    if let Some((t, v)) = a.outpoint {
+    let accept = state.dormancy_accept.clone();
+    if let Some((t, v)) = accept.as_ref().and_then(|a| a.outpoint) {
         if let Some(sats) = outpoint_at_snapshot(chain, Txid::from_byte_array(t), v, set.snapshot)?
         {
             out.swept
@@ -468,7 +466,8 @@ pub fn confiscation_obligations(
         }
     }
     let mut outs: Vec<(deposits_core::types::DepositId, bitcoin::ScriptBuf, u64)> = Vec::new();
-    if !a.resolved {
+    // A ledger that never accepted a migration can still owe an uncredited payment (below).
+    if let Some(a) = accept.filter(|a| !a.resolved) {
         let mut seen: Vec<([u8; 32], u32)> = Vec::new();
         for p in &set.participants {
             for u in updates.iter().filter(|u| {
@@ -524,12 +523,7 @@ pub fn confiscation_obligations(
         .filter(|u| custody.on_chain(u))
         .cloned()
         .collect();
-    let oracle = |b: &[u8; 32]| {
-        chain
-            .get_block_height_if_in_best_chain(&bitcoin::BlockHash::from_byte_array(*b))
-            .ok()
-            .flatten()
-    };
+    let oracle = crate::chain_backend::ChainOracle(chain);
     let mut paid: Vec<([u8; 32], u32)> = Vec::new();
     for p in &set.participants {
         for u in updates.iter().filter(|u| {
@@ -551,7 +545,6 @@ pub fn confiscation_obligations(
                 descriptor,
                 txid,
                 vout,
-                amount_sats,
                 ..
             } = &proof.evidence
             else {
@@ -565,16 +558,22 @@ pub fn confiscation_obligations(
             };
             if paid.contains(&(t, *vout))
                 || proof.ledger_id != hex::encode(state.ledger_id)
-                || deposits_core::fraud::verify_uncredited_onchain(&proof, &canonical_all, &oracle)
-                    .is_err()
                 || onchain_credited(&canonical_all, lvs, t, *vout)
             {
                 continue;
             }
+            // The amount is the payment's on our chain. A payment we cannot read yet is no
+            // reason to build a confiscation without it: the others' would differ.
+            use deposits_core::fraud::{judge_uncredited_onchain, Unproven};
+            let sats = match judge_uncredited_onchain(&proof, &canonical_all, &oracle) {
+                Ok(sats) => sats,
+                Err(Unproven::Invalid(_)) => continue,
+                Err(e) => return Err(format!("an obligation's payment: {e}")),
+            };
             paid.push((t, *vout));
             let e = deposits_core::messages::ManifestEntry {
                 deposit_id: d,
-                amount: amount_sats * 1000,
+                amount: sats.saturating_mul(1000),
                 fees: Default::default(),
                 descriptor: descriptor.clone(),
             };
@@ -586,7 +585,8 @@ pub fn confiscation_obligations(
     }
     out.swept
         .sort_by_key(|(o, _)| (o.txid.to_byte_array(), o.vout));
-    outs.sort_by_key(|(id, _, _)| *id);
+    // By deposit id; one deposit's own by value (its descriptor gives them one script).
+    outs.sort_by_key(|(id, _, v)| (*id, *v));
     out.splice_outs = outs.into_iter().map(|(_, spk, v)| (spk, v)).collect();
     Ok(out)
 }
@@ -602,7 +602,7 @@ fn onchain_credited(
         match op {
             LedgerOperation::OnchainCredit {
                 txid: t, vout: v, ..
-            } => *t == txid && *v == vout,
+            } => deposits_core::fraud::credits_txid(t, &txid) && *v == vout,
             LedgerOperation::Batch(inner) => inner.iter().any(|o| hit(o, txid, vout)),
             _ => false,
         }

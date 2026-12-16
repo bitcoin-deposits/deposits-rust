@@ -721,6 +721,182 @@ impl FraudProof {
 /// `HashMap<[u8; 32], u32>`.
 pub trait BlockOracle {
     fn confirms(&self, block_hash: &[u8; 32]) -> Option<u32>;
+
+    /// Output `vout` of `txid` (internal byte order) in the block `block_hash`, read from the
+    /// verifier's own chain (DEP-06 §The payment). An oracle that reads no transactions answers
+    /// `Unread`: a verdict that rests on a payment is then never reached, not guessed.
+    fn output_in_block(&self, _txid: &[u8; 32], _vout: u32, _block_hash: &[u8; 32]) -> ChainOutput {
+        ChainOutput::Unread("this verifier reads no transactions".into())
+    }
+}
+
+/// What the verifier's own chain says of an output a proof names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChainOutput {
+    /// The chain did not answer.
+    Unread(String),
+    /// The named block is not on the verifier's best chain, whose tip is at this height.
+    NoBlock(u32),
+    /// The block is on it, and holds no such transaction, or the transaction no such output.
+    Absent,
+    Paid {
+        height: u32,
+        script: Vec<u8>,
+        sats: u64,
+    },
+}
+
+/// Why evidence convicts no one: it never will, or it cannot be judged yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unproven {
+    Invalid(String),
+    /// The verifier's chain did not answer, or has not reached the height the evidence needs. The
+    /// proof is neither accepted nor rejected: it is judged again later.
+    NoVerdict(String),
+}
+
+const NO_VERDICT: &str = "no verdict yet: ";
+
+impl std::fmt::Display for Unproven {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unproven::Invalid(e) => f.write_str(e),
+            Unproven::NoVerdict(e) => write!(f, "{NO_VERDICT}{e}"),
+        }
+    }
+}
+
+impl From<String> for Unproven {
+    fn from(e: String) -> Self {
+        Unproven::Invalid(e)
+    }
+}
+
+impl From<&str> for Unproven {
+    fn from(e: &str) -> Self {
+        Unproven::Invalid(e.into())
+    }
+}
+
+/// Whether a verifier's error, however wrapped, says [`Unproven::NoVerdict`].
+pub fn is_no_verdict(e: &str) -> bool {
+    e.contains(NO_VERDICT)
+}
+
+/// The output a proof says went uncredited, as `oracle`'s chain holds it: (height, script, sats).
+/// A block the verifier does not have is a verdict only once its tip is past `latest`, the
+/// greatest height at which the payment could have confirmed and still convict: anyone can name a
+/// block that never was, and such a proof must not stay undecided for good.
+fn chain_payment(
+    oracle: &dyn BlockOracle,
+    txid: &[u8; 32],
+    vout: u32,
+    block: &[u8; 32],
+    latest: u32,
+) -> Result<(u32, Vec<u8>, u64), Unproven> {
+    let named = format!("{}:{vout}", hex::encode(txid));
+    match oracle.output_in_block(txid, vout, block) {
+        ChainOutput::Paid {
+            height,
+            script,
+            sats,
+        } => Ok((height, script, sats)),
+        ChainOutput::Absent => Err(format!("{named} is not in the block the proof names").into()),
+        ChainOutput::NoBlock(tip) if tip >= latest => Err(format!(
+            "confirmed_at_block_hash {} not in verifier's confirmed chain",
+            hex::encode(&block[..8])
+        )
+        .into()),
+        ChainOutput::NoBlock(tip) => Err(Unproven::NoVerdict(format!(
+            "block {} is not on our chain, whose tip is {tip}",
+            hex::encode(&block[..8])
+        ))),
+        ChainOutput::Unread(e) => Err(Unproven::NoVerdict(format!("{named} was not read: {e}"))),
+    }
+}
+
+/// The scriptPubKey of an offer's `funding_address`: a segwit address, as DEP-10 writes one.
+pub fn offer_address_script(address: &str) -> Result<Vec<u8>, String> {
+    let segwit = ["bc1", "tb1", "bcrt1"]
+        .iter()
+        .any(|p| address.starts_with(p))
+        && !address.bytes().any(|b| b.is_ascii_uppercase());
+    address
+        .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+        .ok()
+        .filter(|_| segwit)
+        .map(|a| a.assume_checked().script_pubkey().to_bytes())
+        .ok_or_else(|| "funding_address is not a segwit address".into())
+}
+
+/// Who can have cosigned an offer or invoice of the ledger's operator (DEP-06 §The cosigner), from
+/// `history`, the ledger's own chain: the operator at `seq`, and every member of a quorum in force
+/// while it has operated the ledger, up to `seq`: the one it inherited with a `DisputeAcquire`,
+/// and each it began, at a signed height at or below `height` when given. A quorum since replaced
+/// counts, as an offer outlives the quorum that cosigned it. `None` without the chain's start.
+fn cosigners_of_operator(
+    history: &[crate::types::SignedLedgerUpdate],
+    seq: u64,
+    height: Option<u32>,
+) -> Option<(
+    bitcoin::secp256k1::PublicKey,
+    Vec<bitcoin::secp256k1::PublicKey>,
+)> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    let mut chain: Vec<&crate::types::SignedLedgerUpdate> =
+        history.iter().filter(|u| u.sequence_number <= seq).collect();
+    chain.sort_by_key(|u| u.sequence_number);
+    let first = chain.first().filter(|u| u.sequence_number == 0)?;
+    let mut operator = first.operator_id;
+    let mut quorum = Vec::new();
+    let mut seats = Vec::new();
+    for u in &chain {
+        match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
+                quorum = quorum_members.iter().map(|m| m.pubkey).collect();
+                if height.is_none_or(|h| u.block_height <= h) {
+                    seats.extend(quorum.iter().copied());
+                }
+            }
+            Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) => {
+                operator = new_custodian;
+                seats = quorum.clone();
+            }
+            _ => {}
+        }
+    }
+    Some((operator, seats))
+}
+
+/// The offer or invoice is the accused's debt, and one of its quorum vouched for it: the accused
+/// operated the ledger at `pu`, which it signed, and `cosigner` is one of
+/// [`cosigners_of_operator`].
+fn check_cosigner(
+    history: &[crate::types::SignedLedgerUpdate],
+    accused: &str,
+    cosigner: &bitcoin::secp256k1::PublicKey,
+    pu: &crate::types::SignedLedgerUpdate,
+    height: Option<u32>,
+) -> Result<(), Unproven> {
+    let (operator, seats) = cosigners_of_operator(history, pu.sequence_number, height)
+        .ok_or_else(|| Unproven::NoVerdict("the ledger's chain is not held from its start".into()))?;
+    if !accused.eq_ignore_ascii_case(&hex::encode(operator.serialize()))
+        || pu.operator_id != operator
+    {
+        return Err("the accused did not operate the ledger at proof_sequence".into());
+    }
+    if !seats.contains(cosigner) {
+        return Err("the cosigner was in no quorum of the accused's on this ledger then".into());
+    }
+    Ok(())
+}
+
+/// Whether an `OnchainCredit`'s txid names `txid` (internal byte order). deposits-rust before
+/// 2026-12 recorded the txid as it is displayed, so a credit counts in either order: whoever
+/// credited the payment owes nothing for it.
+pub fn credits_txid(credit: &[u8; 32], txid: &[u8; 32]) -> bool {
+    credit == txid || credit.iter().eq(txid.iter().rev())
 }
 
 impl<F: Fn(&[u8; 32]) -> Option<u32>> BlockOracle for F {
@@ -919,12 +1095,8 @@ pub fn verify_stale_cosignature(
 ///      accused history at sequence ≤ `proof_sequence` (operator did
 ///      not credit).
 ///
-/// Cosignature signature validity is **not** checked here — that would
-/// need the canonical "cosigned-invoice" signing message format, which
-/// isn't yet centralized. The cosignature anchors the operator's
-/// commitment, but for the *uncredited* claim what matters is whether
-/// the credit happened, given the preimage. A later patch should add
-/// cosig signature checking once the format is locked.
+///   4. The invoice's cosignature is valid, by a member of a quorum the accused had on the ledger
+///      ([`check_cosigner`]): anyone can make a preimage, its hash, and a key to sign with.
 pub fn verify_uncredited_lightning(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
@@ -999,10 +1171,17 @@ pub fn verify_uncredited_lightning(
     }
 
     // (2) accused has an update at proof_sequence (operator was alive).
-    let _proof_update = accused_history
+    let proof_update = accused_history
         .iter()
         .find(|u| u.sequence_number == *proof_sequence)
         .ok_or_else(|| format!("proof_sequence {} not in accused history", proof_sequence))?;
+    {
+        use std::str::FromStr;
+        let cosigner = bitcoin::secp256k1::PublicKey::from_str(cosigner_pubkey)
+            .map_err(|e| format!("invalid cosigner_pubkey: {}", e))?;
+        check_cosigner(accused_history, &proof.accused, &cosigner, proof_update, None)
+            .map_err(|e| e.to_string())?;
+    }
 
     // (3) no InvoiceCredit / InvoiceFulfill for this payment_hash
     //     anywhere at seq ≤ proof_sequence. Recurses into Batch contents
@@ -3176,31 +3355,34 @@ pub fn verify_winner_collateral_deviation(
     )
 }
 
-/// Verify an `UncreditedOnchainPayment` claim.
-///
-/// The accusation: a cosigned offer was issued, a Bitcoin tx funded the
-/// offer's address with sufficient confirmations, and the operator
-/// signed at least one further update without crediting the deposit.
-///
-/// Checks:
-///   1. `confirmed_at_block_hash` is in the verifier's confirmed chain.
-///   2. The accused has a SignedLedgerUpdate at `proof_sequence`. Its
-///      `block_hash` is also confirmed via the oracle.
-///   3. The proof-sequence block is at least `required_confirmations`
-///      blocks past the funding block (proves operator saw enough confs
-///      before signing).
-///   4. No `OnchainCredit` for `(txid, vout)` in accused history at
-///      sequence ≤ `proof_sequence` (operator did not credit).
-///
-/// Cosignature signature validity over the offer is intentionally NOT
-/// checked here — same caveat as `verify_uncredited_lightning`.
+/// Verify an `UncreditedOnchainPayment` claim with offer evidence: the sats the payment is owed,
+/// read from the verifier's chain, or why it is not proven ([`is_no_verdict`] when it cannot be
+/// judged yet). See [`judge_uncredited_onchain`].
 pub fn verify_uncredited_onchain(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
-) -> Result<(), String> {
+) -> Result<u64, String> {
+    judge_uncredited_onchain(proof, accused_history, block_oracle).map_err(|e| e.to_string())
+}
+
+/// The accusation: a quorum member cosigned the operator's funding offer, a transaction paid the
+/// offer's address by its deadline, and the operator signed an update its ledger's governing
+/// `service_response_blocks` later without having credited it.
+///
+/// Every party to it is checked, since the proof can come from anyone (DEP-06 §The cosigner,
+/// §The payment): the cosigner sat in a quorum of the accused's by the time of the payment, and
+/// the output is in the named block of the verifier's own chain, paying the offer's address the
+/// stated amount. `accused_history` is the ledger's own chain from sequence 0.
+pub fn judge_uncredited_onchain(
+    proof: &FraudProof,
+    accused_history: &[crate::types::SignedLedgerUpdate],
+    block_oracle: &dyn BlockOracle,
+) -> Result<u64, Unproven> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
+    use bitcoin::secp256k1::{schnorr::Signature, Message, PublicKey, Secp256k1};
+    use std::str::FromStr;
 
     let FraudEvidence::UncreditedOnchain {
         offer_id,
@@ -3214,9 +3396,10 @@ pub fn verify_uncredited_onchain(
         cosign_signature,
         txid,
         vout,
-        amount_sats: _,
+        amount_sats,
         confirmed_at_block_hash,
-        required_confirmations,
+        // Never read (DEP-06): a carried value let anyone lower it and frame an honest operator.
+        required_confirmations: _,
         proof_sequence,
     } = &proof.evidence
     else {
@@ -3224,124 +3407,131 @@ pub fn verify_uncredited_onchain(
     };
 
     let txid_bytes = parse_hex32(txid, "txid")?;
-    let offer_id_bytes = parse_hex32(offer_id, "offer_id")?;
-    let cosigner_ledger_hash_bytes = parse_hex32(cosigner_ledger_hash, "cosigner_ledger_hash")?;
+    let accused_op_pk = PublicKey::from_str(accused_operator_pubkey)
+        .map_err(|e| format!("invalid accused_operator_pubkey: {}", e))?;
+    let cosigner_pk = PublicKey::from_str(cosigner_pubkey)
+        .map_err(|e| format!("invalid cosigner_pubkey: {}", e))?;
+    let script = offer_address_script(funding_address)?;
 
-    // (0) cosignature on the offer is a valid BIP-340 schnorr sig from
-    //     cosigner_pubkey over the canonical offer signing message.
+    // (0) the offer: the accused's, its descriptor the deposit's, its cosignature valid.
+    if !proof
+        .accused
+        .eq_ignore_ascii_case(&hex::encode(accused_op_pk.serialize()))
     {
-        use bitcoin::secp256k1::{schnorr::Signature, Message, PublicKey, Secp256k1};
-        use std::str::FromStr;
-
-        let accused_op_pk = PublicKey::from_str(accused_operator_pubkey)
-            .map_err(|e| format!("invalid accused_operator_pubkey: {}", e))?;
-        let cosigner_pk = PublicKey::from_str(cosigner_pubkey)
-            .map_err(|e| format!("invalid cosigner_pubkey: {}", e))?;
-        let sig_bytes = hex::decode(cosign_signature)
-            .map_err(|e| format!("cosign_signature hex decode: {}", e))?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| "cosign_signature: expected 64 bytes".to_string())?;
-        let sig = Signature::from_slice(&sig_arr)
-            .map_err(|e| format!("cosign_signature parse: {}", e))?;
-
-        let deposit_id_bytes: [u8; 16] = hex::decode(deposit_id)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or("deposit_id: expected 16 hex bytes")?;
-        if crate::types::compute_deposit_id(descriptor) != deposit_id_bytes {
-            return Err("descriptor does not hash to the offer's deposit_id".into());
-        }
-        let msg_hash = crate::signature_utils::offer_cosign_signing_message(
-            &proof.ledger_id,
-            &offer_id_bytes,
-            &deposit_id_bytes,
-            &accused_op_pk,
-            funding_address,
-            *deadline_block,
-            &cosigner_ledger_hash_bytes,
-        );
-        let msg = Message::from_digest(msg_hash);
-        let (xonly, _) = cosigner_pk.x_only_public_key();
-
-        if Secp256k1::verification_only()
-            .verify_schnorr(&sig, &msg, &xonly)
-            .is_err()
-        {
-            return Err(format!(
-                "offer cosignature failed BIP-340 verification (cosigner {})",
-                hex::encode(&cosigner_pk.serialize()[..8])
-            ));
-        }
+        return Err("the offer is not the accused's".into());
+    }
+    let sig = hex::decode(cosign_signature)
+        .ok()
+        .and_then(|b| Signature::from_slice(&b).ok())
+        .ok_or("cosign_signature: expected 64 hex bytes")?;
+    let deposit_id_bytes: [u8; 16] = hex::decode(deposit_id)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("deposit_id: expected 16 hex bytes")?;
+    if crate::types::compute_deposit_id(descriptor) != deposit_id_bytes {
+        return Err("descriptor does not hash to the offer's deposit_id".into());
+    }
+    let msg = crate::signature_utils::offer_cosign_signing_message(
+        &proof.ledger_id,
+        &parse_hex32(offer_id, "offer_id")?,
+        &deposit_id_bytes,
+        &accused_op_pk,
+        funding_address,
+        *deadline_block,
+        &parse_hex32(cosigner_ledger_hash, "cosigner_ledger_hash")?,
+    );
+    if Secp256k1::verification_only()
+        .verify_schnorr(
+            &sig,
+            &Message::from_digest(msg),
+            &cosigner_pk.x_only_public_key().0,
+        )
+        .is_err()
+    {
+        return Err(format!(
+            "offer cosignature failed BIP-340 verification (cosigner {})",
+            hex::encode(&cosigner_pk.serialize()[..8])
+        )
+        .into());
     }
 
-    // (1) confirmed-at block in the verifier's chain.
-    let confirmed_height = block_oracle
-        .confirms(confirmed_at_block_hash)
-        .ok_or_else(|| {
-            format!(
-                "confirmed_at_block_hash {} not in verifier's confirmed chain",
-                hex::encode(&confirmed_at_block_hash[..8])
-            )
-        })?;
-
-    // (2) proof_sequence update exists; it is dated by its signed block_height (DEP-02).
+    // (1) the proof update exists; it is dated by its signed block_height (DEP-02).
     let proof_update = accused_history
         .iter()
         .find(|u| u.sequence_number == *proof_sequence)
         .ok_or_else(|| format!("proof_sequence {} not in accused history", proof_sequence))?;
-    let proof_height = proof_update.block_height;
 
-    // (3) the deadline is the ledger's own terms (governing service_response_blocks at
-    //     proof_sequence), never the carried required_confirmations (DEP-06: a carried value
-    //     let anyone lower it and frame an honest operator).
-    let _ = required_confirmations;
-    let deadline = governing_service_response_blocks(accused_history, *proof_sequence);
-    let elapsed = proof_height.saturating_sub(confirmed_height);
-    if elapsed < deadline {
-        return Err(format!(
-            "proof_sequence block {} only {} blocks past funding block {}; the ledger's terms need {}",
-            proof_height, elapsed, confirmed_height, deadline
-        ));
-    }
+    // (2) who cosigned, before anything is asked of the chain.
+    check_cosigner(
+        accused_history,
+        &proof.accused,
+        &cosigner_pk,
+        proof_update,
+        None,
+    )?;
 
-    // (4) no OnchainCredit for this (txid, vout) at seq ≤ proof_sequence.
-    //     Recurses into Batch so a batched credit isn't hidden.
-    fn check_op(
-        op: &LedgerOperation,
-        seq: u64,
-        txid_bytes: [u8; 32],
-        vout: u32,
-    ) -> Result<(), String> {
+    // (3) no OnchainCredit for this (txid, vout) at seq <= proof_sequence, batched ones included.
+    fn credits(op: &LedgerOperation, txid: &[u8; 32], vout: u32) -> bool {
         match op {
             LedgerOperation::OnchainCredit {
-                txid: credit_txid,
-                vout: credit_vout,
-                ..
-            } if *credit_txid == txid_bytes && *credit_vout == vout => Err(format!(
-                "OnchainCredit found at seq {} — operator did credit, not fraud",
-                seq
-            )),
-            LedgerOperation::Batch(inner_ops) => {
-                for inner in inner_ops {
-                    check_op(inner, seq, txid_bytes, vout)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+                txid: t, vout: v, ..
+            } => credits_txid(t, txid) && *v == vout,
+            LedgerOperation::Batch(inner) => inner.iter().any(|o| credits(o, txid, vout)),
+            _ => false,
         }
     }
-    for u in accused_history
-        .iter()
-        .filter(|u| u.sequence_number <= *proof_sequence)
-    {
-        let Ok(op) = LedgerOperation::tlv_decode(&u.message) else {
-            continue;
-        };
-        check_op(&op, u.sequence_number, txid_bytes, *vout)?;
+    if let Some(u) = accused_history.iter().find(|u| {
+        u.sequence_number <= *proof_sequence
+            && LedgerOperation::tlv_decode(&u.message)
+                .is_ok_and(|op| credits(&op, &txid_bytes, *vout))
+    }) {
+        return Err(format!(
+            "OnchainCredit found at seq {} — operator did credit, not fraud",
+            u.sequence_number
+        )
+        .into());
     }
 
-    Ok(())
+    // (4) the payment, from our own chain, and the ledger's own terms (governing
+    //     service_response_blocks at proof_sequence) after the block it confirmed in.
+    let terms = governing_service_response_blocks(accused_history, *proof_sequence);
+    let (confirmed, paid_script, sats) = chain_payment(
+        block_oracle,
+        &txid_bytes,
+        *vout,
+        confirmed_at_block_hash,
+        proof_update.block_height.saturating_sub(terms),
+    )?;
+    if paid_script != script {
+        return Err("the payment does not pay the offer's address".into());
+    }
+    if sats != *amount_sats {
+        return Err(format!("the payment is {sats} sats, not the {amount_sats} the proof states").into());
+    }
+    if confirmed > *deadline_block {
+        return Err(format!(
+            "the payment confirmed at {confirmed}, after the offer's deadline {deadline_block}"
+        )
+        .into());
+    }
+    let elapsed = proof_update.block_height.saturating_sub(confirmed);
+    if elapsed < terms {
+        return Err(format!(
+            "proof_sequence block {} only {} blocks past funding block {}; the ledger's terms need {}",
+            proof_update.block_height, elapsed, confirmed, terms
+        )
+        .into());
+    }
+
+    // (5) the cosigner was seated by the time of the payment: no offer precedes its signer.
+    check_cosigner(
+        accused_history,
+        &proof.accused,
+        &cosigner_pk,
+        proof_update,
+        Some(confirmed),
+    )?;
+    Ok(sats)
 }
 
 /// DEP-20 §8.3: the newest `QuorumBegin` in `source_history` (ascending) that migrated, and the
@@ -3592,6 +3782,7 @@ fn obligation_owed(
         else {
             return Err("not offer evidence".into());
         };
+        let mut sats = *amount_sats;
         if proof.ledger_id != hex::encode(acquire.ledger_id) {
             return Err("not offer evidence against this ledger".into());
         }
@@ -3602,7 +3793,7 @@ fn obligation_owed(
             .collect();
         prefix.sort_by_key(|u| u.sequence_number);
         if let Some(o) = oracle {
-            verify_uncredited_onchain(&proof, &prefix, o).map_err(|e| {
+            sats = verify_uncredited_onchain(&proof, &prefix, o).map_err(|e| {
                 format!("the payment proof does not verify before the custody change: {e}")
             })?;
         }
@@ -3613,7 +3804,7 @@ fn obligation_owed(
         return Ok(Owed {
             entries: vec![crate::messages::ManifestEntry {
                 deposit_id: dep,
-                amount: amount_sats * 1000,
+                amount: sats.saturating_mul(1000),
                 fees: Default::default(),
                 descriptor: descriptor.clone(),
             }],
@@ -3633,6 +3824,18 @@ fn obligation_owed(
     })
 }
 
+/// A migration is owed at a custody change only if the confiscation swept its output (DEP-06 "the
+/// dangling set"), which is also what proves there was one: the source's signature alone would let
+/// it bill the new operator for a rotation it never made. A payment is proven by its own evidence.
+fn obligation_dangled(owed: &Owed, confiscation_tx: &bitcoin::Transaction) -> bool {
+    use bitcoin::hashes::Hash;
+    owed.payment
+        || confiscation_tx.input.iter().any(|i| {
+            i.previous_output.txid.to_byte_array() == owed.txid
+                && i.previous_output.vout == owed.vout
+        })
+}
+
 /// A credit of the obligation after `after_seq`, at or before `upto_seq`: an OnchainCredit of the
 /// payment, or a MigrationCredit resolving the migration.
 fn obligation_credited(
@@ -3650,7 +3853,7 @@ fn obligation_credited(
         match op {
             LedgerOperation::OnchainCredit {
                 txid: t, vout: v, ..
-            } => *t == txid && *v == vout,
+            } => credits_txid(t, &txid) && *v == vout,
             LedgerOperation::Batch(inner) => inner.iter().any(|o| hit(o, txid, vout)),
             _ => false,
         }
@@ -3707,7 +3910,9 @@ pub fn unhonoured_obligation_proof(
     let qb_b = qb.map(|u| u.tlv_encode()).unwrap_or_default();
     let up = uncredited_proof.unwrap_or("");
     let owed = obligation_owed(history, acquire, &notice_b, &qb_b, up, None).ok()?;
-    if crate::types::unpaid_entries(&owed.entries, confiscation_tx).is_empty() {
+    if !obligation_dangled(&owed, confiscation_tx)
+        || crate::types::unpaid_entries(&owed.entries, confiscation_tx).is_empty()
+    {
         return None;
     }
     let srb = governing_service_response_blocks(history, acquire.sequence_number);
@@ -3823,6 +4028,9 @@ pub fn verify_unhonoured_obligation(
     {
         return Err("confiscation_tx does not spend the ledger's vault".into());
     }
+    if !obligation_dangled(&owed, &tx) {
+        return Err("the confiscation did not sweep the migration output: it was not owed".into());
+    }
     if crate::types::unpaid_entries(&owed.entries, &tx).is_empty() {
         return Err("the confiscation paid every entry: no residue".into());
     }
@@ -3917,8 +4125,9 @@ pub fn check_uncredited_record(
 /// Checks: the notice and the QuorumBegin are the same source operator's signed updates on one
 /// ledger, the notice first; the notice's accept is the accused's signed `DormancyAccept` on the
 /// proof's ledger, over the notice's manifest, unexpired at the QuorumBegin; the QuorumBegin
-/// migrates entries of that manifest to the accused; its rotation confirmed in
-/// `confirmed_at_block_hash`; the accused signed `proof_sequence` at least
+/// migrates entries of that manifest to the accused; its rotation is in the block
+/// `confirmed_at_block_hash` of the verifier's chain, its output `migration_vout` paying the
+/// accept's `exit_address` the migrated total and the premium (DEP-20 §8.3); the accused signed `proof_sequence` at least
 /// `service_response_blocks` later; and some migrated entry has no matching credit (deposit,
 /// exact amount, rotation txid and `migration_vout`) at or before `proof_sequence`.
 pub fn verify_uncredited_migration(
@@ -3960,6 +4169,7 @@ pub fn verify_uncredited_migration(
         manifest_hash: Some(manifest_hash),
         migration_manifest: offered,
         dormancy_accept: Some(accept_bytes),
+        premium,
         ..
     } = notice
     else {
@@ -3971,6 +4181,7 @@ pub fn verify_uncredited_migration(
     let Ok(LedgerOperation::DormancyAccept {
         manifest_hash: accept_hash,
         expires_at_height,
+        exit_address,
         ..
     }) = LedgerOperation::tlv_decode(&au.message)
     else {
@@ -4008,9 +4219,6 @@ pub fn verify_uncredited_migration(
     if qu.block_height >= expires_at_height {
         return Err("the accept had expired when the source rotated".into());
     }
-    let confirmed = block_oracle
-        .confirms(confirmed_at_block_hash)
-        .ok_or("confirmed_at_block_hash not in the verifier's confirmed chain")?;
     // The proof update: the accused's signature, its ledger, and in its history (an update
     // that is not is equivocation, a separate proof). Its signed header dates it.
     let pu = SignedLedgerUpdate::tlv_decode(
@@ -4032,6 +4240,27 @@ pub fn verify_uncredited_migration(
     let ph = pu.block_height;
     // The deadline is the accused's own terms at the accept, never a carried value.
     let srb = governing_service_response_blocks(accused_history, au.sequence_number);
+    // The migration output, from our own chain: the source's signature alone would let it record a
+    // rotation it never made, or date it by any old block.
+    let (confirmed, script, sats) = chain_payment(
+        block_oracle,
+        &new_outpoint_txid,
+        vout,
+        confirmed_at_block_hash,
+        ph.saturating_sub(srb),
+    )
+    .map_err(|e| e.to_string())?;
+    let owed = migration_manifest
+        .iter()
+        .fold(0u64, |a, m| a.saturating_add(m.amount));
+    if script != exit_address {
+        return Err("the rotation's migration output does not pay the accept's exit_address".into());
+    }
+    if sats != owed.saturating_add(premium.unwrap_or(0)) / 1000 {
+        return Err(format!(
+            "the rotation's migration output is {sats} sats, not the migrated total"
+        ));
+    }
     if ph.saturating_sub(confirmed) < srb {
         return Err(format!(
             "the proof update is fewer than {srb} blocks (the accused's terms) after {confirmed}"
