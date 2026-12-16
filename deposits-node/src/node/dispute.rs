@@ -4016,8 +4016,10 @@ impl Node {
     }
 
     /// DEP-03 §Confiscation ladder: while no rung of a confiscation we assembled has confirmed,
-    /// broadcast the rung the schedule names (a BIP-125 replacement of the one below). Once one
-    /// confirms, the ladder is dropped.
+    /// broadcast the rung the schedule names (a BIP-125 replacement of the one below). A rung in
+    /// a block is waited on, the ladder kept: a reorganisation may yet take it out, and the
+    /// ladder is then pushed again. Once a rung has the confirmations a QuorumBegin's spend is
+    /// asked for (its lottery output claimed since or not), the ladder is dropped.
     pub(crate) async fn bump_confiscations(&self) {
         let ladders: Vec<(String, Vec<bitcoin::Transaction>, u32)> = self
             .confiscation_ladders
@@ -4027,16 +4029,19 @@ impl Node {
             .map(|(k, (r, h))| (k.clone(), r.clone(), *h))
             .collect();
         let height = self.fresh_height();
+        let settled = self.acquisition_confs().max(1);
         for (prefix, rungs, h_c) in ladders {
-            let confirmed = rungs.iter().any(|r| {
-                matches!(
-                    self.wallet.get_outpoint_value_and_confs(r.compute_txid(), 0),
-                    Ok(Some((_, c))) if c >= 1
-                )
-            });
-            if confirmed {
+            let deepest = rungs
+                .iter()
+                .map(|r| self.tx_confs(r.compute_txid()))
+                .max()
+                .unwrap_or(0);
+            if deepest >= settled {
                 self.confiscation_ladders.lock().unwrap().remove(&prefix);
                 continue;
+            }
+            if deepest >= 1 {
+                continue; // in a block, kept: nothing to send while it is
             }
             let i = ladder_rung_due(rungs.len(), h_c, height);
             self.broadcast_confiscation_rung(&rungs[i], &prefix, i);
@@ -4835,8 +4840,11 @@ impl Node {
         // DEP-03 §When the set is final: a DisputeEnter above the confiscation's block takes no
         // part, in the voters below as in the armer set.
         let fetched = self.fetch_lottery_updates(ledger_id).await;
-        let confiscated_at =
-            super::lottery_recovery::confiscation_height(&*self.wallet.chain_backend(), &fetched);
+        let confiscated_at = super::lottery_recovery::confiscation_height(
+            &*self.wallet.chain_backend(),
+            &fetched,
+            self.acquisition_confs().max(1),
+        );
         let paginated_updates =
             deposits_core::rotation_order::dispute_scope_final(&fetched, confiscated_at);
         if paginated_updates.is_empty() {
@@ -4896,6 +4904,7 @@ impl Node {
         let Some(outpoint) = super::lottery_recovery::landed_lottery_outpoint(
             &*self.wallet.chain_backend(),
             &paginated_updates,
+            self.acquisition_confs().max(1),
         ) else {
             return Ok(false); // not confiscated yet (or the search has not reached it)
         };

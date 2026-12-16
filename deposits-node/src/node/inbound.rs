@@ -2320,6 +2320,7 @@ impl Node {
                     super::lottery_recovery::confiscation_height(
                         &*self.wallet.chain_backend(),
                         &updates,
+                        self.acquisition_confs().max(1),
                     )
                     .is_some()
                 };
