@@ -4649,6 +4649,10 @@ pub fn verify_uncredited_migration(
     if !ours(au) {
         return Err("the accept is not in the accused's history".into());
     }
+    // cl-deposits docs/RULINGS.md 15: any ledger could stand for its source.
+    if accept.source.is_none() {
+        return Err("the accept names no source ledger: it is evidence against nobody".into());
+    }
     if !ev.to_us {
         return Err("the source QuorumBegin migrates nothing to the accused".into());
     }

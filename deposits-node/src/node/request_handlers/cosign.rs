@@ -1042,7 +1042,10 @@ impl Node {
                             deposits_core::SignedLedgerUpdate::tlv_decode(q),
                         );
                         let check = match decoded {
-                            (Ok(au), Ok(qu)) => self.check_migration_receiver(&au, &qu).await,
+                            (Ok(au), Ok(qu)) => {
+                                self.check_migration_receiver(&au, &qu, &request.ledger_id)
+                                    .await
+                            },
                             _ => Err(
                                 "the notice's accept or receiver QuorumBegin does not decode"
                                     .into(),
@@ -1103,9 +1106,15 @@ impl Node {
                     if let LedgerOperation::DormancyAccept {
                         manifest_hash,
                         exit_address,
+                        source_ledger_id,
                         ..
                     } = &operation
                     {
+                        if source_ledger_id.is_none() {
+                            let msg = "the accept does not name its source ledger".to_string();
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
+                        }
                         // DEP-20 §8.3: the accept names our current vault script.
                         let vault_spk = {
                             let ledgers = self.handler.ledgers.lock().unwrap();

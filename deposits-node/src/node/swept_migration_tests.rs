@@ -156,6 +156,7 @@ async fn a_winner_credits_and_splices_a_migration_of_its_own() {
         serde_json::json!({
             "manifest": hex::encode(encode_manifest(std::slice::from_ref(&e))),
             "total_msats": e.amount,
+            "source": hex::encode(src.id),
         }),
     )
     .await;
@@ -307,4 +308,33 @@ async fn a_confiscation_pays_the_recorded_migration_whatever_stands_beside_it() 
         seen.push(paid[0]);
     }
     assert!(seen[0] > 0 && seen.iter().all(|s| *s == seen[0]), "{seen:?}");
+}
+
+/// cl-deposits docs/RULINGS.md 15: an accept names its source, at the receiver's door and before its
+/// members' signatures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accept_that_names_no_source_is_refused() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    rotates_again(&w).await;
+    let e = entry(94);
+    let params = serde_json::json!({
+        "manifest": hex::encode(encode_manifest(std::slice::from_ref(&e))),
+        "total_msats": e.amount,
+    });
+    let no = own(&w, "dormancy_accept", params).await.unwrap_err();
+    assert!(no.contains("source"), "{no}");
+    let state = w.w.ledger(&w.id).state;
+    assert!(state.dormancy_accept.is_none());
+    let vault = state.reserves_key.parse::<bitcoin::Address<_>>().unwrap();
+    let accept = LedgerOperation::DormancyAccept {
+        premium_deposit: None,
+        exit_address: vault.assume_checked().script_pubkey().to_bytes(),
+        expires_at_height: w.net.chain.tip() + 288,
+        manifest_hash: manifest_hash(&e),
+        offer_event_id: [0; 32],
+        accepted_total: e.amount,
+        source_ledger_id: None,
+    };
+    let no = cosign_refusal(&w, &accept).await.unwrap();
+    assert!(no.contains("source ledger"), "{no}");
 }
