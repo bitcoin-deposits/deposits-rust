@@ -410,6 +410,43 @@ impl World {
         self.outs.len() - 1
     }
 
+    /// An operator the winner knows from an advertisement alone, and that never answers: no node
+    /// runs for it. With `stake` msats of collateral in the ledger advertised, on chain.
+    async fn lead(&self, seed: u8, stake: u64) -> PublicKey {
+        let k = kp(seed);
+        let mut id = hex::encode([seed; 32]);
+        if stake > 0 {
+            let quorum: Vec<_> = (100..103).map(|s| (kp(s), "cd".repeat(32))).collect();
+            let c = with_vault(&self.net, &k, "bcrt1qlead", &quorum, 9000, 0, stake);
+            for u in &c.updates {
+                self.publish(&self.w, u).await;
+            }
+            id = hex::encode(c.id);
+        }
+        let ad = crate::nostr::LedgerAdvertisement::new(
+            id,
+            k.public_key().to_string(),
+            String::new(),
+            "regtest".into(),
+        );
+        self.w
+            .node
+            .nostr
+            .publish_ledger_advertisement(&ad)
+            .await
+            .unwrap();
+        k.public_key()
+    }
+
+    fn asked(&self) -> std::collections::HashSet<PublicKey> {
+        let all = self.w.node.acquisition_asked.lock().unwrap();
+        all.get(&self.id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
     fn everyone(&self) -> Vec<&TestNode> {
         std::iter::once(&self.w)
             .chain(&self.ms)
@@ -554,6 +591,59 @@ async fn strangers_without_collateral_on_chain_or_without_a_former_member_are_no
         .to_string();
     assert!(e.contains("strangers alone would control the vault"), "{e}");
     assert!(!w.claim_spent());
+}
+
+/// regtest 1216-smoke2, quorum-freeze-outsider: the relays advertised 568 operators, nearly all
+/// long stopped, and the winner never asked the live one whose ledger it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn among_many_advertised_strangers_those_whose_ledger_we_hold_come_first() {
+    // Forty that only an advertisement names, none with collateral: eight a pass, none twice.
+    let w = World::new(2, 2_000_000_000, 49_000_000).await;
+    let mut leads = Vec::new();
+    for s in 120..160 {
+        leads.push(w.lead(s, 0).await);
+    }
+    for pass in 1..=5 {
+        let e = w.pass().await.unwrap_err().to_string();
+        assert!(e.contains("msat of collateral"), "{e}");
+        let seen = leads.iter().filter(|l| w.asked().contains(l)).count();
+        assert_eq!(seen, 8 * pass, "after pass {pass}");
+    }
+
+    // One whose ledger the winner holds, among them: asked in the first pass, and seated.
+    let mut w = World::new(2, 2_000_000_000, 49_000_000).await;
+    for s in 120..160 {
+        w.lead(s, 0).await;
+    }
+    let good = w.stranger(50, 40_000_000_000).await;
+    let good = w.outs[good].pk();
+    let _ = w.pass().await;
+    assert!(w.asked().contains(&good), "not asked in the first pass");
+    let qb = w.settle(6).await.unwrap();
+    assert!(w.vault_of(&qb).3.contains(&good));
+}
+
+/// Strangers that have the collateral and never answer are asked together with the one that does:
+/// a pass waits out one consent (60 s), not one after another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_that_never_answer_do_not_take_the_pass() {
+    let mut w = World::new(2, 2_000_000_000, 49_000_000).await;
+    let good = w.stranger(50, 40_000_000_000).await;
+    let good = w.outs[good].pk();
+    for s in 120..123 {
+        w.lead(s, 40_000_000_000).await;
+    }
+    // every one of the four is in this pass, whatever the order
+    let t0 = std::time::Instant::now();
+    let _ = w.pass().await;
+    let took = t0.elapsed().as_secs();
+    assert!(w.asked().len() >= 4, "{:?}", w.asked().len());
+    assert!((55..110).contains(&took), "the pass took {took} s");
+    let staged = w.w.node.ledger_state(&w.id).unwrap().next_quorum_members;
+    assert!(
+        staged.iter().any(|m| m.pubkey == good),
+        "the one that answered is not staged"
+    );
 }
 
 /// A claim that cannot spare the fee: 20% collateral, everything else owed.

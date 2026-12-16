@@ -807,7 +807,11 @@ mod rotation_confirm_tests;
 #[cfg(test)]
 mod offer_evidence_tests;
 #[cfg(test)]
+mod vault_spend_tests;
+#[cfg(test)]
 mod verified_inbound_tests;
+#[cfg(test)]
+mod batch_rules_tests;
 #[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;

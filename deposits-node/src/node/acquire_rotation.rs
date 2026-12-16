@@ -99,6 +99,23 @@ fn shuffled<T>(mut list: Vec<T>) -> Vec<T> {
     list
 }
 
+/// The order strangers are tried in (DEP-06 §Phase 4, "Whom it seats"): the operator's own candidate
+/// queue as it stands (only the admin API and the CLI write it), then operators of ledgers we hold,
+/// then those only an advertisement names, the last two each shuffled. A ledger we hold is one we
+/// replicate and have checked; an advertisement costs its author nothing, and a devnet's relays
+/// carried 568 of them, nearly all from nodes long stopped (regtest 1216-smoke2,
+/// quorum-freeze-outsider: the one live operator whose ledger the winner cosigned was never asked).
+pub(crate) fn leads_in_order(
+    queued: Vec<(PublicKey, String)>,
+    held: Vec<(PublicKey, String)>,
+    advertised: Vec<(PublicKey, String)>,
+) -> Vec<(PublicKey, String)> {
+    let mut out = queued;
+    out.extend(shuffled(held));
+    out.extend(shuffled(advertised));
+    out
+}
+
 /// Staged members whose consent cannot seat them: none recorded (a dispute fork's carried
 /// `QuorumAddMember` rows have no term), or one ending within `CONSENT_MARGIN` of `height`.
 pub(crate) fn without_consent(state: &LedgerState, height: u32) -> Vec<PublicKey> {
@@ -509,22 +526,23 @@ impl Node {
         bitcoin::Address::p2wpkh(&key, self.wallet.network()).script_pubkey()
     }
 
-    /// Operators of ledgers we hold or the relays advertise, and the configured candidate queue:
-    /// leads only, an advertisement proves nothing.
+    /// The configured candidate queue, operators of ledgers we hold and those the relays advertise,
+    /// in [`leads_in_order`]: leads only, an advertisement proves nothing.
     async fn known_operators(&self, ledger_id: &str) -> Vec<(PublicKey, String)> {
-        let mut out: Vec<(PublicKey, String)> =
+        let queued: Vec<(PublicKey, String)> =
             crate::candidate_queue::CandidateQueue::load(&self.data_dir)
                 .entries
                 .iter()
                 .filter_map(|c| Some((c.pubkey.parse().ok()?, c.member_ledger_id.clone())))
                 .collect();
+        let mut held = Vec::new();
         {
             let ledgers = self.handler.ledgers.lock().unwrap();
             for (id, arc) in ledgers.iter() {
                 if id.len() == 64 && id != ledger_id {
                     let l = arc.read().unwrap();
                     if l.state.dispute_state == DisputeState::Normal {
-                        out.push((l.state.operator_key, id.clone()));
+                        held.push((l.state.operator_key, id.clone()));
                     }
                 }
             }
@@ -535,14 +553,15 @@ impl Node {
             bitcoin::Network::Regtest => "regtest",
             _ => "testnet",
         };
-        if let Ok(ads) = self.nostr.fetch_ledger_advertisements(network).await {
-            out.extend(
-                ads.into_iter()
-                    .filter(|a| a.ledger_id != ledger_id)
-                    .filter_map(|a| Some((a.operator_pubkey.parse().ok()?, a.ledger_id))),
-            );
-        }
-        out
+        let advertised = match self.nostr.fetch_ledger_advertisements(network).await {
+            Ok(ads) => ads
+                .into_iter()
+                .filter(|a| a.ledger_id != ledger_id)
+                .filter_map(|a| Some((a.operator_pubkey.parse().ok()?, a.ledger_id)))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        leads_in_order(queued, held, advertised)
     }
 
     /// DEP-05 `min_member_collateral`: the msats `operator` has at stake on ledgers of its own, as
@@ -755,20 +774,20 @@ impl Node {
                 pool = others;
             }
             pool.retain(|(p, _)| !worthy.contains(p));
-            for (pk, lid) in shuffled(pool).into_iter().take(OUTSIDERS_PER_PASS) {
-                if seat_acquisition(&live_former()?, &worthy).1 == 0 {
-                    break;
-                }
-                let who = [(pk, lid)];
-                asked(&who);
-                if self.operator_collateral(&pk, ledger_id).await < floor {
-                    continue;
-                }
-                self.ask_consents(ledger_id, &who, height).await?;
-                if self.live_consents(ledger_id, height)?.contains(&pk) {
-                    worthy.push(pk);
+            // In the order `known_operators` gave, and each done for this round whether or not it
+            // has the collateral. Those that have it are asked together: one that never answers
+            // costs the pass its own wait (60 s), where one after another took a minute each.
+            pool.truncate(OUTSIDERS_PER_PASS);
+            asked(&pool);
+            let mut batch = Vec::new();
+            for (pk, lid) in pool {
+                if self.operator_collateral(&pk, ledger_id).await >= floor {
+                    batch.push((pk, lid));
                 }
             }
+            self.ask_consents(ledger_id, &batch, height).await?;
+            let live = self.live_consents(ledger_id, height)?;
+            worthy.extend(batch.iter().map(|(p, _)| *p).filter(|p| live.contains(p)));
         }
         let have = live_former()?;
         let Some(seats) = seat_acquisition(&have, &worthy).0 else {
@@ -1638,6 +1657,23 @@ mod tests {
         let names = |v: Vec<(PublicKey, String)>| v.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
         assert_eq!(names(former), vec![key("m0")]);
         assert_eq!(names(others), vec![key("m2"), key("z0")]);
+    }
+
+    /// The operator's queue as it stands, then ledgers we hold, then advertisements: each of the
+    /// last two in no order its members could choose, and none ahead of its group.
+    #[test]
+    fn our_queue_then_ledgers_we_hold_then_advertisements() {
+        let l = "ab".repeat(32);
+        let p = |n: String| (key(&n), l.clone());
+        let group = |c: char| (0..30).map(|i| p(format!("{c}{i}"))).collect::<Vec<_>>();
+        let (q, h, a) = (vec![p("q1".into()), p("q0".into())], group('h'), group('a'));
+        let got = leads_in_order(q.clone(), h.clone(), a.clone());
+        assert_eq!(got[..2], q[..]);
+        let sorted = |v: &[(PublicKey, String)]| v.iter().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(sorted(&got[2..32]), sorted(&h));
+        assert_eq!(sorted(&got[32..]), sorted(&a));
+        assert_ne!(got[2..32], h[..]);
+        assert_ne!(got[32..], a[..]);
     }
 
     #[test]

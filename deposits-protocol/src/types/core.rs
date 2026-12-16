@@ -1129,10 +1129,13 @@ pub fn expiry_window_refusal(
     window: Option<u32>,
     height: u32,
 ) -> Option<String> {
-    let expiry = signed_op_expiry(op)?;
-    if cosign_expiry_verdict(window, expiry, height) == CosignExpiry::MayRefuse
-        && !cosign_beyond_expiry_window_policy()
-    {
+    // A Batch is refused when any operation it carries would be (DEP-02 §Batch).
+    let expiry = op
+        .leaves()
+        .iter()
+        .filter_map(signed_op_expiry)
+        .find(|expiry| cosign_expiry_verdict(window, *expiry, height) == CosignExpiry::MayRefuse)?;
+    if !cosign_beyond_expiry_window_policy() {
         return Some(format!(
             "operation expiry {} is past the quorum's window: height {} + max_op_expiry_blocks {}",
             expiry,

@@ -569,6 +569,17 @@ fn a_witness_that_is_no_claims_names_nobody() {
     assert!(claimant(&items).is_some());
     let with_annex: Vec<Vec<u8>> = items.iter().cloned().chain([vec![0x50, 1]]).collect();
     assert_eq!(claimant(&with_annex), claimant(&items));
+    // The commitment the leaf holds for the claimant is its own arm's: one of the preimages the
+    // claim revealed hashes to it (what ties a claim to the arm its lottery was built from).
+    let (key, commitment) = deposits_core::tapscript_reserves::claim_claimant_commitment(
+        &bitcoin::Witness::from_slice(&items),
+    )
+    .unwrap();
+    assert_eq!(Some(key), claimant(&items));
+    assert!(items[..items.len() - 2].iter().any(|p| {
+        use bitcoin::hashes::{hash160, Hash};
+        Some(hash160::Hash::hash(p).to_byte_array()) == commitment
+    }));
     let at = items.len() - 2;
     let with_leaf = |leaf: Vec<u8>| {
         let mut changed = items.clone();

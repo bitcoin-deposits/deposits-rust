@@ -49,6 +49,20 @@ impl ChainBackend for EsploraBackend {
             .map_err(|e| Error::Wallet(format!("esplora get_height: {}", e)))
     }
 
+    fn reads_blocks(&self) -> bool {
+        true
+    }
+
+    fn block_outputs(&self, height: u32) -> Result<crate::chain_backend::BlockOutputs, Error> {
+        let hash = self.get_block_hash(height)?;
+        let block = self
+            .client()
+            .get_block_by_hash(&hash)
+            .map_err(|e| Error::Wallet(format!("esplora get_block_by_hash({}): {}", hash, e)))?
+            .ok_or_else(|| Error::Wallet(format!("esplora has no block {}", hash)))?;
+        Ok(crate::chain_backend::BlockOutputs::of(&block))
+    }
+
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
         self.client()
             .get_block_hash(height)
