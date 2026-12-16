@@ -60,27 +60,46 @@ impl Node {
     // Auto-Response Tasks
     // ========================================================================
 
-    /// Auto-complete deposits that have been funded on-chain
+    /// Credit the payments our offers' addresses have received (DEP-10 §Completion).
+    ///
+    /// Every offer is watched, not only a pending one: the evidence against us is the cosigned
+    /// offer and a payment confirmed by its deadline (DEP-06), whether or not anyone sent a
+    /// completion and whatever state we hold the offer in. A second payment to an offer already
+    /// completed, or one that confirmed just before the deadline of an offer we have since marked
+    /// expired, went uncredited before, and convicted us.
     pub async fn auto_complete_deposits(&self) {
         use deposits_core::types::DepositOfferStatus;
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
 
-        let offers = self.list_deposit_offers();
-        let pending: Vec<_> = offers
-            .iter()
-            .filter(|(_, status)| matches!(status, DepositOfferStatus::Pending))
+        // The tip, and nothing else of the wallet: the payments are read from the chain backend.
+        if let Err(e) = self.wallet.sync_block_height() {
+            tracing::warn!("Chain tip not read in auto_complete_deposits: {}", e);
+            return;
+        }
+        let Ok(tip) = self.wallet.get_block_height() else {
+            return;
+        };
+        // An offer that is not pending is scanned once a block: nothing new confirms in between.
+        static SCANNED: OnceLock<Mutex<HashMap<[u8; 32], u32>>> = OnceLock::new();
+        let scanned = SCANNED.get_or_init(|| Mutex::new(HashMap::new()));
+        let watched: Vec<_> = self
+            .list_deposit_offers()
+            .into_iter()
+            .filter(|(offer, status)| {
+                tip <= offer
+                    .deadline_block
+                    .saturating_add(Self::OFFER_WATCH_PAST_DEADLINE)
+                    && (matches!(status, DepositOfferStatus::Pending)
+                        || scanned.lock().unwrap().get(&offer.offer_id) != Some(&tip))
+            })
             .collect();
 
-        if pending.is_empty() {
+        if watched.is_empty() {
             return;
         }
 
-        // Sync wallet ONCE before checking all offers (not per-offer)
-        if let Err(e) = self.wallet.sync() {
-            tracing::warn!("Wallet sync failed in auto_complete_deposits: {}", e);
-            return;
-        }
-
-        for (offer, _) in pending {
+        for (offer, _) in watched {
             let offer_id = offer.offer_id;
 
             // Skip offers for ledgers we don't operate.
@@ -91,42 +110,35 @@ impl Node {
                 continue;
             }
 
-            // Check if funded (skip_sync=true since we synced above)
-            match self.check_deposit_offer_funding_inner(&offer_id, true) {
-                Ok(Some((txid, amount_sats))) => {
-                    tracing::info!(
-                        "Auto-completing funded deposit: offer={}... txid={}... amount={} sats",
-                        hex::encode(&offer_id[..8]),
-                        &txid[..16.min(txid.len())],
-                        amount_sats
-                    );
-
-                    // Complete the deposit with co-signing
-                    match self
-                        .complete_deposit_offer(&offer_id, txid.clone(), amount_sats)
-                        .await
-                    {
-                        Ok(new_balance) => {
-                            tracing::info!("Deposit completed! New balance: {} msats", new_balance);
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                "Failed to complete deposit {}...: {}",
-                                hex::encode(&offer_id[..8]),
-                                e
-                            );
-                        }
-                    }
-                }
-                Ok(None) => {
-                    // Not funded yet, skip
-                }
+            let txids = match self.uncredited_offer_payments(&offer) {
+                Ok(t) => t,
                 Err(e) => {
                     tracing::debug!(
                         "Error checking deposit funding {}...: {}",
                         hex::encode(&offer_id[..8]),
                         e
                     );
+                    continue;
+                }
+            };
+            scanned.lock().unwrap().insert(offer_id, tip);
+            for txid in txids {
+                tracing::info!(
+                    "Auto-completing funded deposit: offer={}... txid={}...",
+                    hex::encode(&offer_id[..8]),
+                    &txid[..16.min(txid.len())],
+                );
+                match self.complete_deposit_offer(&offer_id, txid, 0).await {
+                    Ok(new_balance) => {
+                        tracing::info!("Deposit completed! New balance: {} msats", new_balance);
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "Failed to complete deposit {}...: {}",
+                            hex::encode(&offer_id[..8]),
+                            e
+                        );
+                    }
                 }
             }
         }

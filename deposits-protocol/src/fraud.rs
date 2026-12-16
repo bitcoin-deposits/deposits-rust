@@ -906,6 +906,32 @@ fn check_cosigner(
     Ok(())
 }
 
+/// The sequence of the first update in `history` whose `OnchainCredit`, alone or in a `Batch`,
+/// names output `vout` of `txid` (internal byte order): what answers offer evidence of that
+/// payment (DEP-06 §The payment), and what an operator asks before crediting it again.
+pub fn onchain_credit_seq(
+    history: &[crate::SignedLedgerUpdate],
+    txid: &[u8; 32],
+    vout: u32,
+) -> Option<u64> {
+    fn credits(op: &crate::LedgerOperation, txid: &[u8; 32], vout: u32) -> bool {
+        match op {
+            crate::LedgerOperation::OnchainCredit {
+                txid: t, vout: v, ..
+            } => credits_txid(t, txid) && *v == vout,
+            crate::LedgerOperation::Batch(inner) => inner.iter().any(|o| credits(o, txid, vout)),
+            _ => false,
+        }
+    }
+    history
+        .iter()
+        .filter(|u| {
+            <crate::LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message).is_ok_and(|op| credits(&op, txid, vout))
+        })
+        .map(|u| u.sequence_number)
+        .min()
+}
+
 /// Whether an `OnchainCredit`'s txid names `txid` (internal byte order). deposits-rust before
 /// 2026-12 recorded the txid as it is displayed, so a credit counts in either order: whoever
 /// credited the payment owes nothing for it.
@@ -3519,23 +3545,12 @@ pub fn judge_uncredited_onchain(
     )?;
 
     // (3) no OnchainCredit for this (txid, vout) at seq <= proof_sequence, batched ones included.
-    fn credits(op: &LedgerOperation, txid: &[u8; 32], vout: u32) -> bool {
-        match op {
-            LedgerOperation::OnchainCredit {
-                txid: t, vout: v, ..
-            } => credits_txid(t, txid) && *v == vout,
-            LedgerOperation::Batch(inner) => inner.iter().any(|o| credits(o, txid, vout)),
-            _ => false,
-        }
-    }
-    if let Some(u) = accused_history.iter().find(|u| {
-        u.sequence_number <= *proof_sequence
-            && LedgerOperation::tlv_decode(&u.message)
-                .is_ok_and(|op| credits(&op, &txid_bytes, *vout))
-    }) {
+    if let Some(seq) = onchain_credit_seq(accused_history, &txid_bytes, *vout)
+        .filter(|seq| seq <= proof_sequence)
+    {
         return Err(format!(
             "OnchainCredit found at seq {} — operator did credit, not fraud",
-            u.sequence_number
+            seq
         )
         .into());
     }
