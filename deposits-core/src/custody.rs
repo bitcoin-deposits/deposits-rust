@@ -283,6 +283,21 @@ impl Custody {
         enter_lvs(u).filter(|lvs| !self.changed() || (*lvs >= self.start() && self.disputant(u)))
     }
 
+    /// The updates a fault of the operator in force can be found in: without what it signed as a
+    /// disputant before it acquired the ledger. All of them, with no custody change.
+    pub fn operators_record(&self, updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> {
+        updates
+            .iter()
+            .filter(|u| {
+                !self.changed()
+                    || u.operator_id != self.operator()
+                    || u.sequence_number > self.start()
+                    || self.on_chain(u)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The lowest fork point any [`Self::dispute_enter`] of `updates` names.
     pub fn fork_point(&self, updates: &[SignedLedgerUpdate]) -> Option<u64> {
         updates.iter().filter_map(|u| self.dispute_enter(u)).min()
