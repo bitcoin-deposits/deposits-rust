@@ -3620,8 +3620,10 @@ pub fn judge_uncredited_onchain(
         )
         .into());
     }
-    let elapsed = proof_update.block_height.saturating_sub(confirmed);
-    if elapsed < terms {
+    // Signed, as cl-deposits': a subtraction that stops at 0 read a payment confirmed after the
+    // proof update as "0 blocks later", and under terms of 0 that convicted (offer_evidence.json).
+    let elapsed = i64::from(proof_update.block_height) - i64::from(confirmed);
+    if elapsed < i64::from(terms) {
         return Err(format!(
             "proof_sequence block {} only {} blocks past funding block {}; the ledger's terms need {}",
             proof_update.block_height, elapsed, confirmed, terms
@@ -3943,7 +3945,9 @@ fn obligation_dangled(owed: &Owed, confiscation_tx: &bitcoin::Transaction) -> bo
 }
 
 /// A credit of the obligation after `after_seq`, at or before `upto_seq`: an OnchainCredit of the
-/// payment, or a MigrationCredit resolving the migration.
+/// payment, whole (the winner's reserves were held to it, so it has no want of room to plead, as an
+/// operator paid more than it offered has, DEP-10 §Completion), or a MigrationCredit resolving the
+/// migration.
 fn obligation_credited(
     history: &[crate::types::SignedLedgerUpdate],
     owed: &Owed,
@@ -3955,20 +3959,24 @@ fn obligation_credited(
     if !owed.payment {
         return residue_credited(history, after_seq, upto_seq, owed.txid, owed.vout);
     }
-    fn hit(op: &LedgerOperation, txid: [u8; 32], vout: u32) -> bool {
+    fn hit(op: &LedgerOperation, txid: [u8; 32], vout: u32, least: u64) -> bool {
         match op {
             LedgerOperation::OnchainCredit {
-                txid: t, vout: v, ..
-            } => credits_txid(t, &txid) && *v == vout,
-            LedgerOperation::Batch(inner) => inner.iter().any(|o| hit(o, txid, vout)),
+                txid: t,
+                vout: v,
+                amount,
+                ..
+            } => credits_txid(t, &txid) && *v == vout && *amount >= least,
+            LedgerOperation::Batch(inner) => inner.iter().any(|o| hit(o, txid, vout, least)),
             _ => false,
         }
     }
+    let whole = owed.entries.iter().map(|e| e.amount).sum();
     history
         .iter()
         .filter(|u| u.sequence_number > after_seq && u.sequence_number <= upto_seq)
         .filter_map(|u| LedgerOperation::tlv_decode(&u.message).ok())
-        .any(|op| hit(&op, owed.txid, owed.vout))
+        .any(|op| hit(&op, owed.txid, owed.vout, whole))
 }
 
 /// The chain an operator signed through `tip`: `tip`, then each update whose chain hash is the
@@ -4279,7 +4287,7 @@ pub fn verify_unhonoured_obligation(
     // DEP-02: both dated by their signed heights.
     let (ah, ph) = (au.block_height, pu.block_height);
     let srb = governing_service_response_blocks(history, au.sequence_number);
-    if ph.saturating_sub(ah) < srb {
+    if i64::from(ph) - i64::from(ah) < i64::from(srb) {
         return Err(format!(
             "the proof update is fewer than {srb} blocks after the custody change"
         ));
@@ -4519,7 +4527,7 @@ pub fn verify_uncredited_migration(
             "the rotation's migration output is {sats} sats, not the migrated total"
         ));
     }
-    if ph.saturating_sub(confirmed) < srb {
+    if i64::from(ph) - i64::from(confirmed) < i64::from(srb) {
         return Err(format!(
             "the proof update is fewer than {srb} blocks (the accused's terms) after {confirmed}"
         ));

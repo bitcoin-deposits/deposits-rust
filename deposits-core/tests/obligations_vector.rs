@@ -205,8 +205,16 @@ fn unhonoured_obligation_matches_cl() {
         };
         let proven = |kind: &str| match kind {
             "migration" => String::new(),
-            "payment" => kv["payment"].clone(),
+            "payment" | "short" => kv["payment"].clone(),
             _ => kv["late"].clone(),
+        };
+        // "short": its last update is the `short` line's
+        let chain_of = |kind: &str| {
+            let mut h = history.clone();
+            if kind == "short" {
+                *h.last_mut().unwrap() = dec(&kv["short"]);
+            }
+            h
         };
         match w[0] {
             "update" => history.push(dec(w[1])),
@@ -257,7 +265,7 @@ fn unhonoured_obligation_matches_cl() {
             }
             "produce" => {
                 let upto: u64 = w[2].parse().unwrap();
-                let h: Vec<SignedLedgerUpdate> = history
+                let h: Vec<SignedLedgerUpdate> = chain_of(w[1])
                     .iter()
                     .filter(|u| u.sequence_number <= upto)
                     .cloned()
@@ -285,6 +293,7 @@ fn unhonoured_obligation_matches_cl() {
             "proof" => {
                 let mig = w[1] == "migration";
                 let seq: u64 = w[2].parse().unwrap();
+                let history = chain_of(w[1]);
                 let pu = history.iter().find(|u| u.sequence_number == seq).unwrap();
                 let proof = FraudProof {
                     proof_type: FraudProofType::UnhonouredObligation,
@@ -339,7 +348,7 @@ fn unhonoured_obligation_matches_cl() {
             }
         }
     }
-    assert_eq!(n, 22);
+    assert_eq!(n, 32);
 }
 
 /// A proof 11's history is the chain ending at its proof_update (DEP-06): rebuilt by

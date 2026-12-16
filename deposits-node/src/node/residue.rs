@@ -123,9 +123,7 @@ impl Node {
             .get_tx(&txid)
             .ok()
             .flatten()
-            .ok_or_else(|| {
-                format!("not yet: the confiscation {txid} is unknown to our chain view")
-            })
+            .ok_or_else(|| format!("not yet: the confiscation {txid} is unknown to our chain view"))
     }
 
     /// Why the migration a source's `QuorumBegin` records never reached this ledger's vault: the
@@ -136,7 +134,8 @@ impl Node {
             migration_vout: Some(vout),
             migration_manifest,
             ..
-        }) = SignedLedgerUpdate::tlv_decode(qb).and_then(|u| LedgerOperation::tlv_decode(&u.message))
+        }) = SignedLedgerUpdate::tlv_decode(qb)
+            .and_then(|u| LedgerOperation::tlv_decode(&u.message))
         else {
             return None; // it migrated nothing: the credit only resolves the accept
         };
@@ -192,7 +191,9 @@ impl Node {
                     });
                     let msats = if ev.to_us && ev.qb_update.block_height < a.expires {
                         let unpaid = unpaid_entries(&ev.migrated, conf);
-                        unpaid.iter().fold(0, |s: u64, e| s.saturating_add(e.amount))
+                        unpaid
+                            .iter()
+                            .fold(0, |s: u64, e| s.saturating_add(e.amount))
                     } else {
                         0
                     };
@@ -322,24 +323,29 @@ impl Node {
                 found
             }
         };
-        let records = deposits_core::fraud::recorded_payments(
-            &history,
-            acquire.sequence_number,
-            &forks,
-        );
+        let records =
+            deposits_core::fraud::recorded_payments(&history, acquire.sequence_number, &forks);
         let before: Vec<_> = history
             .iter()
             .filter(|u| u.sequence_number < acquire.sequence_number)
             .cloned()
             .collect();
-        let proven = self.fetch_uncredited_payment_proofs(ledger_id, &before).await;
+        let proven = self
+            .fetch_uncredited_payment_proofs(ledger_id, &before)
+            .await;
         let mut r = self.residue_of(
-            &state, &history, &acquire, &conf, source, &records, &proven, u64::MAX,
+            &state,
+            &history,
+            &acquire,
+            &conf,
+            source,
+            &records,
+            &proven,
+            u64::MAX,
         );
         if missing {
-            r.undecided.push(
-                "the migration it swept: its source's updates are not on our relays".into(),
-            );
+            r.undecided
+                .push("the migration it swept: its source's updates are not on our relays".into());
         }
         Ok(Some((r, conf)))
     }
@@ -452,7 +458,14 @@ impl Node {
             .filter(|a| !a.resolved)
             .and_then(|a| recorded_source(history.iter(), &state.ledger_id, &a.manifest_hash));
         self.residue_of(
-            state, history, acquire, conf, source, &records, &[], through,
+            state,
+            history,
+            acquire,
+            conf,
+            source,
+            &records,
+            &[],
+            through,
         )
     }
 
@@ -483,8 +496,7 @@ impl Node {
             Some((acquire, Some(txid))) => {
                 let conf = self.confiscation_of(txid)?;
                 let forks = self.held_forks(&hex::encode(state.ledger_id));
-                let r =
-                    self.recorded_residue(state, history, &acquire, &conf, &forks, acquired);
+                let r = self.recorded_residue(state, history, &acquire, &conf, &forks, acquired);
                 Some((r, conf))
             }
             _ => None,
@@ -508,9 +520,15 @@ impl Node {
             Some(at) => Err(format!(
                 "{}seq {} was recorded before the custodian's QuorumBegin, with no quorum to \
                  cosign it{}",
-                if r.undecided.is_empty() { "" } else { "not yet: " },
+                if r.undecided.is_empty() {
+                    ""
+                } else {
+                    "not yet: "
+                },
                 acquired + 1 + at as u64,
-                r.undecided.first().map_or(String::new(), |w| format!(" ({w})")),
+                r.undecided
+                    .first()
+                    .map_or(String::new(), |w| format!(" ({w})")),
             )),
         }
     }
@@ -595,16 +613,25 @@ impl Node {
         l.role == deposits_core::ledger::LedgerRole::Operator
             && l.state.operator_key == self.node_id
             && l.state.vault_current
-            && self
-                .residue_passes
-                .lock()
-                .unwrap()
-                .get(id)
-                .is_none_or(|p| {
-                    p.confiscation != txid
-                        || p.done_at
-                            .is_none_or(|h| height >= h.saturating_add(LOOK_AGAIN_BLOCKS))
-                })
+            && self.residue_passes.lock().unwrap().get(id).is_none_or(|p| {
+                p.confiscation != txid
+                    || p.done_at
+                        .is_none_or(|h| height >= h.saturating_add(LOOK_AGAIN_BLOCKS))
+            })
+    }
+
+    /// Whether a payment confirmed at `height` is older than our custody of `id`, whose residue is
+    /// still to credit.
+    pub(crate) fn older_than_custody(&self, id: &str, height: u32) -> bool {
+        let tip = self.wallet.get_block_height().unwrap_or(0);
+        let arc = self.handler.ledgers.lock().unwrap().get(id).cloned();
+        if !arc.is_some_and(|a| self.residue_pending(id, &a.read().unwrap(), tip)) {
+            return false;
+        }
+        self.acquired_chain(id)
+            .ok()
+            .and_then(|(_, h)| confiscating_acquire(&h))
+            .is_some_and(|(acquire, _)| height <= acquire.block_height)
     }
 
     /// One pass over the residue of `ledger_id`, ours and with a quorum again; taken again until
@@ -659,9 +686,7 @@ impl Node {
             Some(
                 r.items
                     .iter()
-                    .filter(|i| {
-                        i.duty && !(accepted && matches!(i.kind, ItemKind::Migration(_)))
-                    })
+                    .filter(|i| i.duty && !(accepted && matches!(i.kind, ItemKind::Migration(_))))
                     .fold(0, |s: u64, i| s.saturating_add(i.msats)),
             )
         });

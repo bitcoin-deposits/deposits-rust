@@ -51,6 +51,10 @@ produce payment 18 none
 proof payment 14 verdict 0 hash 23c7c48abc9b8f48f20efeadf50e7875373954c470548854cc332e2c7f99ddde # the proof update is fewer than 36 blocks after the accused's QuorumBegin
 proof payment 17 verdict 1 hash 443c8d798b0ebab15561aa8eeb4b8fb0ae137d0c80374e173c7acf9b4ca5427f # 
 proof payment 18 verdict 0 hash 569f4f48dd098a0e8baa6b330b99942b91de4371216f21abd7bd7ebb944994d1 # the residue was credited: not fraud
+# The same chain but for its last update, which credits the payment 1 msat: the residue is owed whole.
+short 002102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd130220995f9e69ba7ee1a0a7b84fdf98b80391fc2012563864a3fd84d678115c9a4a8f0408000000000000001206203779645c145127df95a22e39a69b0cec1afe31c1a6b72ea360cf71f7819ba0410854000123020800000000000000014220d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d74404000000004a0b6263727431716f66666572c81055754f4b83e9638599d6e10b9d38c0c90a040000012c0c202c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c1440685be3661cc99cc4f4323ec4aee18012a61ebcbde91b053aeb95d1aab59affb5dcf66beabe30b186e4a5785b6d3f0a79660ef7cc362fbfda01f2740354f72b6a
+produce short 18 18
+proof short 18 verdict 1 hash 947084ef2bc2b02b76b5f43b6864dc3d102c8f5ee0cca5a2d0fa31b46ff9200e # 
 # A second payment, as well proven and on no record of the winner's chain: "late", nothing it could have
 # known of; "late-on-a-fork", the fork of a participant in the dispute (the fork lines of
 # member 3) has it on record; "late-on-an-unarmed-fork", one that never armed (member 5's) has.

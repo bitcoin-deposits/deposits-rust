@@ -925,7 +925,8 @@ impl Node {
         });
         let floor = collateral_floor_bps(&state.next_quorum_members);
         let (owed, _) = self.acquisition_owed(ledger_id).await?;
-        let least = least_vault_sats(owed, floor);
+        let slack = super::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
+        let least = least_vault_sats(owed.saturating_add(slack), floor);
         let to = plan
             .vault
             .output(&self.node_id, network)

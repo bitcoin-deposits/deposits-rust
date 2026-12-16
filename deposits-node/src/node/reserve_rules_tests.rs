@@ -485,6 +485,8 @@ async fn an_operator_counts_what_it_has_promised() {
             .check_promise_room(&id, "invoice", deposit_of(VICTIM).1, msats, true, None)
             .filter(|why| why.contains("would exceed reserves"))
     };
+    // less the slack kept for payments nobody was promised (promise_policy)
+    const ROOM: u64 = RESERVES - 5_000_000 - crate::node::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
     assert!(ask(ROOM).is_none(), "the whole room may be promised once");
     assert!(ask(ROOM + 1).is_some());
     n.node.pending_invoices.lock().unwrap().insert(

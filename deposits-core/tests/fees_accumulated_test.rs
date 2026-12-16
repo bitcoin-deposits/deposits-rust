@@ -351,3 +351,63 @@ fn old_ledger_json_defaults_accumulator_to_zero() {
     let restored: LedgerState = serde_json::from_value(json).unwrap();
     assert_eq!(restored.fees_accumulated, 0);
 }
+
+/// OPEN (2026-12-16), as cl-deposits (inspect/reserve-test.lisp): a `TransferComplete` on a
+/// ledger already over its reserves is an `InsufficientReserves` violation, though it raises
+/// nothing: it moves a locked amount from one deposit to another. The recipient has shown its
+/// preimage, no cosigner signs the completion, and the lock times out back to the payer.
+#[test]
+fn a_ledger_over_its_reserves_completes_no_transfer() {
+    use deposits_protocol::types::ConformanceViolation;
+    use deposits_protocol::AllowAll;
+    let mut ledger = make_ledger();
+    let source = open_deposit(&mut ledger, "pk(alice)");
+    let dest = open_deposit(&mut ledger, "pk(bob)");
+    credit(&mut ledger, source, 1_000_000, 1);
+    let transfer_id = [0xBD; 32];
+    ledger
+        .apply_state_changes(&LedgerOperation::TransferLock {
+            transfer_nonce: [0x42; 32],
+            source_deposit_id: source,
+            destination_deposit_id: dest,
+            amount: 100_000,
+            fee: 0,
+            completion_script: "sha256(deadbeef)".to_string(),
+            timeout_height: 900_000,
+            transfer_id,
+            nonce: 0,
+            expiry: u32::MAX,
+            witness: DescriptorWitness {
+                stack: vec![[0x11u8; 64].to_vec()],
+            },
+            commitment: None,
+        })
+        .unwrap();
+    let owed = |s: &LedgerState| s.deposits.values().map(|d| d.balance).sum::<u64>();
+    let mut before = ledger.state.clone();
+    let complete = LedgerOperation::TransferComplete {
+        transfer_id,
+        script_witness: DescriptorWitness {
+            stack: vec![[0x22u8; 64].to_vec()],
+        },
+        commitment: None,
+        dest_commitment: None,
+    };
+    ledger.apply_state_changes(&complete).unwrap();
+    let mut after = ledger.state.clone();
+    assert_eq!(owed(&before), owed(&after), "a completion raises nothing");
+    let short = |v: Vec<ConformanceViolation>| {
+        v.iter()
+            .any(|v| matches!(v, ConformanceViolation::InsufficientReserves { .. }))
+    };
+    for (reserves, refused) in [(1_000_000, false), (999_999, true)] {
+        before.reserves_amount = reserves;
+        after.reserves_amount = reserves;
+        assert_eq!(
+            short(after.check_conformance(&complete, Some(&before), &AllowAll, 100)),
+            refused,
+            "reserves {reserves} against {} owed",
+            owed(&after)
+        );
+    }
+}

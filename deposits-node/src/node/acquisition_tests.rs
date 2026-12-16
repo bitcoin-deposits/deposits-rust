@@ -10,6 +10,9 @@ use bitcoin::secp256k1::Keypair;
 use bitcoin::{OutPoint, ScriptBuf, Txid};
 use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
 
+#[path = "residue_tests.rs"]
+mod residue_tests;
+
 const RES: u64 = 20_000_000_000;
 const COL: u64 = 30_000_000_000;
 
@@ -232,6 +235,19 @@ impl World {
 
     /// The same, the winner having recorded `alone` on it since its acquire.
     async fn with(members: u8, owed: u64, sats: u64, alone: Vec<LedgerOperation>) -> World {
+        Self::owing(members, owed, sats, &[], |_| alone).await
+    }
+
+    /// The same, its deposed operator having left `residue` uncredited, each a payment of so many
+    /// sats to a deposit of the key of that seed, proven and recorded by the winner before it
+    /// armed; `alone` is made of their proofs.
+    async fn owing(
+        members: u8,
+        owed: u64,
+        sats: u64,
+        residue: &[(u8, u64)],
+        alone: impl FnOnce(&[deposits_core::fraud::FraudProof]) -> Vec<LedgerOperation>,
+    ) -> World {
         let net = TestNet::new(2000).await;
         let w = net.node(2).await;
         let mut ms = Vec::new();
@@ -281,9 +297,16 @@ impl World {
             &signers,
         );
         let lvs = c.updates.len() as u64 - 1;
+        let proofs: Vec<_> = residue
+            .iter()
+            .map(|(to, sats)| {
+                let paid = net.chain.fund_at(40, offered().script_pubkey(), *sats);
+                offer_proof_of(&c, &op, &ms[0].kp, *paid.txid.as_ref(), lvs, *to, *sats)
+            })
+            .collect();
         let lottery = confiscated(&net, OutPoint::new(c_vault(&c), 0), sats + 500);
         let claim = claimed(&net, lottery, &w.kp, w.script(), sats);
-        for (op, h) in [
+        let mut steps = vec![
             (
                 LedgerOperation::DisputeEnter {
                     last_valid_sequence: lvs,
@@ -316,10 +339,19 @@ impl World {
                 },
                 1990,
             ),
-        ] {
+        ];
+        for p in proofs.iter().rev() {
+            let record = LedgerOperation::ObligationRecord {
+                source_notice_update: None,
+                source_qb_update: None,
+                uncredited_proof: Some(serde_json::to_vec(p).unwrap()),
+            };
+            steps.insert(1, (record, 1800));
+        }
+        for (op, h) in steps {
             c.push(&w.kp, op, h, &[]);
         }
-        for op in alone {
+        for op in alone(&proofs) {
             c.push(&w.kp, op, 1995, &[]);
         }
         let mut all = vec![w];
@@ -633,8 +665,9 @@ async fn a_coin_of_ours_pays_what_the_claim_cannot_spare() {
     let coin = w.net.chain.fund(w.w.script(), 5_000);
     let qb = w.settle(6).await.unwrap();
     let (vault, reserves, collateral, _) = w.vault_of(&qb);
-    assert_eq!(reserves + collateral, 25_000_000_000);
-    assert!(reserves >= RES && collateral * 5 >= reserves + collateral);
+    // the least vault for it: what it owes and the slack are 80% of it, the floor 20%
+    assert_eq!(reserves + collateral, 25_000_002_000);
+    assert!(reserves >= RES + super::promise_policy::REPEAT_CREDIT_SLACK_MSAT && collateral * 5 >= reserves + collateral);
     assert_eq!(
         w.net.chain.spender(coin).map(|t| t.compute_txid()),
         Some(vault.txid)
@@ -1586,8 +1619,21 @@ fn offer_proof(
     txid: [u8; 32],
     proof_sequence: u64,
 ) -> deposits_core::fraud::FraudProof {
+    offer_proof_of(c, accused, cosigner, txid, proof_sequence, 99, OFFERED)
+}
+
+/// The same of `sats` for a deposit of the key of seed `to`.
+fn offer_proof_of(
+    c: &Chain,
+    accused: &Keypair,
+    cosigner: &Keypair,
+    txid: [u8; 32],
+    proof_sequence: u64,
+    to: u8,
+    sats: u64,
+) -> deposits_core::fraud::FraudProof {
     use deposits_core::fraud::{FraudEvidence, FraudProof, FraudProofType};
-    let descriptor = format!("pk({})", kp(99).public_key());
+    let descriptor = format!("pk({})", kp(to).public_key());
     let deposit_id = deposits_core::compute_deposit_id(&descriptor);
     let ledger_id = hex::encode(c.id);
     let digest = deposits_core::signature_utils::offer_cosign_signing_message(
@@ -1619,7 +1665,7 @@ fn offer_proof(
             cosign_signature: hex::encode(sig.serialize()),
             txid: hex::encode(txid),
             vout: 0,
-            amount_sats: OFFERED,
+            amount_sats: sats,
             confirmed_at_block_hash: super::test_net::FakeChain::hash_at(40),
             required_confirmations: 6,
             proof_sequence,

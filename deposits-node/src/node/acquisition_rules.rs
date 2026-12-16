@@ -3,6 +3,7 @@
 //! `QuorumBegin`. Pure functions shared with cl-deposits' `src/acquire.lisp` through
 //! `tests/vectors/acquisition_quorum.json`.
 
+use super::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Network, Transaction, Txid};
 use deposits_core::messages::LedgerOperation;
@@ -77,7 +78,10 @@ pub(crate) fn divide_vault(
 }
 
 /// [`divide_vault`] for a vault whose reserves must cover `owed`, the ledger's obligations and the
-/// residue, and keep `hold` free beside it when they can (`Node::acquisition_owed`).
+/// residue, and keep [`REPEAT_CREDIT_SLACK_MSAT`] and `hold` free beside it when they can
+/// (`Node::acquisition_owed`): the 1 msat credits that slack is for are then never taken from the
+/// residue's room. A vault is built with room for the slack; one an earlier release built may lack
+/// it, and is begun all the same.
 pub(crate) fn size_vault(
     vault: u64,
     reserves: u64,
@@ -86,14 +90,13 @@ pub(crate) fn size_vault(
     hold: u64,
     floor_bps: u16,
 ) -> Option<(u64, u64)> {
-    divide_vault(
-        vault,
-        reserves,
-        collateral,
-        owed.saturating_add(hold),
-        floor_bps,
-    )
-    .or_else(|| divide_vault(vault, reserves, collateral, owed, floor_bps))
+    let slack = REPEAT_CREDIT_SLACK_MSAT;
+    [slack.saturating_add(hold), slack, 0]
+        .into_iter()
+        .find_map(|free| {
+            let owed = owed.saturating_add(free);
+            divide_vault(vault, reserves, collateral, owed, floor_bps)
+        })
 }
 
 /// The smallest vault, in sats, [`divide_vault`] can divide.
@@ -468,10 +471,14 @@ mod tests {
                     )
                 })
                 .collect();
-            let reached = c["migration_reached"].as_bool().unwrap();
+            let reached = c["migration_reached"] == true;
             let got = early_op_refused(&ops, &owed, |_| reached);
             assert_eq!(serde_json::to_value(got).unwrap(), c["refused"], "{c}");
         }
-        assert_eq!((all("due").len(), all("amounts").len(), all("early").len()), (9, 8, 13));
+        assert_eq!(v["slack"], REPEAT_CREDIT_SLACK_MSAT);
+        assert_eq!(
+            (all("due").len(), all("amounts").len(), all("early").len()),
+            (9, 10, 13)
+        );
     }
 }

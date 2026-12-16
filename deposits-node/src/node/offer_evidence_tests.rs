@@ -619,3 +619,50 @@ async fn the_offer_watch_reads_blocks_not_the_utxo_set() {
     assert_eq!(m.ledger(&id).history.len(), credits);
     assert_eq!(m.node.load_offer_watch().scanned, Some(169));
 }
+
+/// An offer paid again and again (2026-12-16, found by review). Every output that pays an offer's
+/// address by its deadline is owed its own credit, while a promise holds the offer's maximum
+/// once: whoever held one offer paid it until the credits filled the reserves, then once more,
+/// and the honest operator, unable to credit that payment, was convicted on it. It now credits
+/// what its room holds, and 1 msat of a slack nothing else may take when it holds nothing
+/// (DEP-06 judges that a credit names the output, not its amount). As cl-deposits' gate "an
+/// offer paid past the ledger's room is credited what the room holds, and convicts no one".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_paid_past_the_room_is_credited_what_the_room_holds() {
+    use deposits_core::types::DepositOfferStatus;
+    let net = TestNet::new(100).await;
+    let mut m = net.node(10).await;
+    let mine = Chain::open(&m.kp, "bcrt1qmine", 15_600_000, 23_400_000);
+    m.hold(&mine);
+    m.start().await;
+    let id = hex::encode(mine.id);
+    let open = offered(&m, &mine, [5; 32], DepositOfferStatus::Pending);
+    let paid: Vec<_> = (0..4)
+        .map(|_| net.chain.fund(open.script_pubkey(), 9000))
+        .collect();
+    for _ in 0..3 {
+        m.node.auto_complete_deposits().await;
+        net.mine(1, &[&m]);
+    }
+    let history = m.ledger(&id).history;
+    let credits: Vec<u64> = super::test_net::ops(&history)
+        .into_iter()
+        .filter_map(|op| match op {
+            LedgerOperation::OnchainCredit { amount, .. } => Some(amount),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        credits,
+        [9_000_000, 6_599_000, 1, 1],
+        "one in full, what the room had left, then 1 msat each from the slack"
+    );
+    for p in &paid {
+        let txid = bitcoin::hashes::Hash::to_byte_array(p.txid);
+        assert!(
+            deposits_core::fraud::onchain_credit_seq(&history, &txid, p.vout).is_some(),
+            "a credit names every payment, so none convicts"
+        );
+    }
+    assert!(m.node.load_offer_watch().owed.is_empty());
+}

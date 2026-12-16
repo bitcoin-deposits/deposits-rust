@@ -6,8 +6,8 @@
 //! These run when a member is asked to sign, never when a recorded chain is replayed.
 
 use super::acquisition_rules::{
-    claim_descent, declared_vault_script, fee_allowance, least_vault_sats,
-    value_refusal, Descent, VaultSpec,
+    claim_descent, declared_vault_script, fee_allowance, least_vault_sats, value_refusal, Descent,
+    VaultSpec,
 };
 use super::*;
 use bitcoin::hashes::Hash;
