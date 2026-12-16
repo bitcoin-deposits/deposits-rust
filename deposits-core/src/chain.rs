@@ -176,6 +176,27 @@ pub fn best_chain_from_genesis(
     chain.into_iter().cloned().collect()
 }
 
+/// By chain hash, the updates of `updates` that share it with another that is not the same
+/// update: copies that differ only in the parity bytes of their keys, which no hash covers
+/// (`crate::acceptance::parity_copy_among`). Empty unless someone made such a copy.
+pub fn parity_copies(
+    updates: &[crate::SignedLedgerUpdate],
+) -> std::collections::HashMap<[u8; 32], Vec<crate::SignedLedgerUpdate>> {
+    let mut by_hash: std::collections::HashMap<[u8; 32], Vec<&crate::SignedLedgerUpdate>> =
+        std::collections::HashMap::new();
+    for u in updates {
+        let group = by_hash.entry(u.chain_hash()).or_default();
+        if !group.contains(&u) {
+            group.push(u);
+        }
+    }
+    by_hash
+        .into_iter()
+        .filter(|(_, group)| group.len() > 1)
+        .map(|(hash, group)| (hash, group.into_iter().cloned().collect()))
+        .collect()
+}
+
 /// [`best_chain_from_genesis`] that VALIDATES: an update its state, its author or its cosigners
 /// refuse is excluded and the walk re-run, so this is the best valid branch, or the valid prefix of
 /// the only one. After [`MAX_EXCLUSIONS`] it is what came before the next refusal.
@@ -188,6 +209,7 @@ pub fn valid_chain_from_genesis(
 ) -> Vec<crate::SignedLedgerUpdate> {
     use crate::validation::{LedgerConformanceValidator, LedgerExport};
     let id = crate::types::LedgerState::compute_ledger_id(&operator_id, reserves_id, genesis_block);
+    let copies = parity_copies(updates);
     let mut excluded = 0;
     loop {
         let mut chain = best_chain_from_genesis(updates, &banned, Some(&operator_id));
@@ -199,8 +221,14 @@ pub fn valid_chain_from_genesis(
             chain.clone(),
             0,
         );
-        let outcome = LedgerConformanceValidator::validate_state_transitions(&probe);
-        let Some(bad) = invalid_update_to_exclude(&chain, outcome.err()) else {
+        let outcome =
+            LedgerConformanceValidator::validate_state_transitions_among(&probe, &copies);
+        let outcome = match outcome {
+            // the chain as the state took it: where it refused a copy, the update itself
+            Ok(ledger) => return ledger.history,
+            Err(e) => Some(e),
+        };
+        let Some(bad) = invalid_update_to_exclude(&chain, outcome) else {
             return chain;
         };
         tracing::info!(

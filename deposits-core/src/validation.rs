@@ -887,6 +887,20 @@ impl LedgerConformanceValidator {
     pub fn validate_state_transitions(
         export: &LedgerExport,
     ) -> Result<crate::ledger::Ledger, ValidationError> {
+        Self::validate_state_transitions_among(export, &std::collections::HashMap::new())
+    }
+
+    /// [`Self::validate_state_transitions`] of a chain picked out of a set anyone can add to.
+    /// `copies` holds, by chain hash, the other updates of that set with the same chain hash:
+    /// they differ from the one on the chain only in the parity bytes of their keys, which no
+    /// hash covers. Where the state refuses the signers of the one on the chain, each copy is
+    /// asked in its place, and the first the state takes stands there in the returned history.
+    /// So a refusal here is of the whole group, and nobody can hide an update behind an altered
+    /// copy of it, however many copies there are.
+    pub fn validate_state_transitions_among(
+        export: &LedgerExport,
+        copies: &std::collections::HashMap<[u8; 32], Vec<crate::SignedLedgerUpdate>>,
+    ) -> Result<crate::ledger::Ledger, ValidationError> {
         use crate::ledger::{Ledger, LedgerRole};
         use crate::tlv::TlvDecode;
 
@@ -909,12 +923,18 @@ impl LedgerConformanceValidator {
                 })?;
 
             let after = ledger.history.last().map(|u| u.operator_id);
-            crate::acceptance::may_follow(&ledger.state, after, update).map_err(|reason| {
-                ValidationError::SignatureInvalid {
-                    sequence: update.sequence_number,
-                    reason,
-                }
-            })?;
+            let update = match crate::acceptance::may_follow(&ledger.state, after, update) {
+                Ok(()) => update,
+                Err(reason) => copies
+                    .get(&update.chain_hash())
+                    .into_iter()
+                    .flatten()
+                    .find(|c| crate::acceptance::may_follow(&ledger.state, after, c).is_ok())
+                    .ok_or(ValidationError::SignatureInvalid {
+                        sequence: update.sequence_number,
+                        reason,
+                    })?,
+            };
 
             // Apply state changes
             let ctx = deposits_protocol::types::ApplyCtx {

@@ -8,6 +8,7 @@
 
 use crate::types::{DisputeState, LedgerState};
 use crate::SignedLedgerUpdate;
+use bitcoin::secp256k1::PublicKey;
 use deposits_protocol::cosign_threshold::cosign_requirement;
 use deposits_protocol::messages::LedgerOperation;
 use deposits_protocol::tlv::TlvDecode;
@@ -149,4 +150,36 @@ pub fn first_unauthentic(updates: &[SignedLedgerUpdate]) -> Option<(usize, Strin
             .filter_map(|p| p.join().expect("signature check panicked"))
             .next()
     })
+}
+
+/// Whether `update` names a key that is one of `known` but for its parity byte. That byte (of
+/// `operator_id` and of each cosigner key) is in no hash and no signature covers it, so such an
+/// update has the content hash and chain hash of the one its signers made and verifies like it,
+/// yet its key is not the seated key: every rule that asks who signed refuses it. It is a copy
+/// someone altered, never an update of its own, and whoever keeps updates by hash must not let
+/// it stand in for the genuine one (found by review 2026-12-16; vector `reader_poison.json`).
+pub fn parity_copy_among(known: &[PublicKey], update: &SignedLedgerUpdate) -> bool {
+    let altered = |k: &PublicKey| {
+        known
+            .iter()
+            .any(|s| s != k && s.x_only_public_key().0 == k.x_only_public_key().0)
+    };
+    altered(&update.operator_id)
+        || update
+            .cosignatures
+            .iter()
+            .any(|c| altered(&c.cosigner_pubkey))
+}
+
+/// The keys `state` seats: its operator and the members of its quorum and of the next one.
+pub fn seated_keys(state: &LedgerState) -> Vec<PublicKey> {
+    let mut keys = vec![state.operator_key, state.parent_pubkey];
+    keys.extend(state.quorum_members.iter().map(|m| m.pubkey));
+    keys.extend(state.next_quorum_members.iter().map(|m| m.pubkey));
+    keys
+}
+
+/// [`parity_copy_among`] the keys `state` seats.
+pub fn parity_copy(state: &LedgerState, update: &SignedLedgerUpdate) -> bool {
+    parity_copy_among(&seated_keys(state), update)
 }
