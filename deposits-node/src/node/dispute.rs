@@ -4442,7 +4442,7 @@ impl Node {
             // otherwise hide DisputeArmed at the tail beyond a
             // single 500-event window.
             let paginated_updates: Vec<SignedLedgerUpdate> = self
-                .fetch_settled_updates(ledger_id.as_str())
+                .fetch_dispute_updates(ledger_id.as_str())
                 .await;
             if paginated_updates.is_empty() {
                 continue;
@@ -4725,7 +4725,25 @@ impl Node {
                 None => proof_type.map(|pt| pt.is_respectful()).unwrap_or(false),
             };
 
-            let obligations_sats = {
+            let obligations_sats = if paginated_updates
+                .iter()
+                .any(deposits_core::followed::is_followed_rung)
+            {
+                // DEP-05 "Disputes": our fork does not know the rotation it follows took effect.
+                let lvs = super::armers::dispute_last_valid_sequence(&paginated_updates);
+                let mut sorted = paginated_updates.clone();
+                sorted.sort_by_key(|u| u.sequence_number);
+                match super::replacement_collateral::collateral_basis_at(
+                    &sorted,
+                    lvs.unwrap_or(u64::MAX),
+                ) {
+                    Ok(b) => b.obligations_msat / 1000,
+                    Err(e) => {
+                        tracing::error!("Confiscation obligations for {}: {}", ledger_prefix, e);
+                        continue;
+                    }
+                }
+            } else {
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 ledgers
                     .get(&ledger_key)

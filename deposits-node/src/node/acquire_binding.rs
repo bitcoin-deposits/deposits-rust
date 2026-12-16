@@ -909,6 +909,29 @@ fn ruleset_below(
         .unwrap_or_default()
 }
 
+/// DEP-05 "Disputes" (`confirmed-vault-v10`): `updates` read as if the rotation pending at their
+/// dispute's fork point one of whose rungs `chain` holds in a block had taken effect there
+/// ([`deposits_core::followed::follow`]); as they are when none did.
+pub(crate) fn following(
+    chain: &dyn crate::chain_backend::ChainBackend,
+    updates: Vec<deposits_core::SignedLedgerUpdate>,
+) -> Vec<deposits_core::SignedLedgerUpdate> {
+    use bitcoin::hashes::Hash as _;
+    let rung = deposits_core::followed::pending_at_dispute(&updates)
+        .into_iter()
+        .flat_map(|(_, rungs)| rungs)
+        .find(|t| {
+            matches!(
+                chain.get_tx_block_height(&Txid::from_byte_array(*t)),
+                Ok(Some(_))
+            )
+        });
+    match rung {
+        Some(t) => deposits_core::followed::follow(updates, &t),
+        None => deposits_core::followed::unfollowed(&updates).into_owned(),
+    }
+}
+
 impl crate::node::Node {
     /// Every update the relays hold of `ledger_id`, as a dispute reads them: without what follows a
     /// `DisputeAcquire` that moved no custody ([`Self::settled_updates`]).
@@ -918,6 +941,31 @@ impl crate::node::Node {
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
         let updates = self.fetch_all_ledger_updates_paginated(ledger_id).await;
         self.settled_updates(ledger_id, updates).await
+    }
+
+    /// [`Self::fetch_settled_updates`] as the current dispute's builders and voters read them: under
+    /// `confirmed-vault-v10` with the pending rotation whose rung our chain shows confirmed
+    /// ([`following`]).
+    pub(crate) async fn fetch_dispute_updates(
+        &self,
+        ledger_id: &str,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        let updates = self.fetch_settled_updates(ledger_id).await;
+        self.following(updates).await
+    }
+
+    /// [`following`] on our own chain.
+    pub(crate) async fn following(
+        &self,
+        updates: Vec<deposits_core::SignedLedgerUpdate>,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        if !names_confirmed_rotation(&updates) {
+            return updates;
+        }
+        let chain = self.wallet.chain_backend();
+        tokio::task::spawn_blocking(move || following(&*chain, updates))
+            .await
+            .unwrap_or_default()
     }
 
     /// [`deposits_core::custody::settled`] on what we know: each acquire is judged on the chain

@@ -168,10 +168,22 @@ pub(crate) fn before_custody_left<'a>(
     updates: &'a [SignedLedgerUpdate],
     spend: &Transaction,
 ) -> std::borrow::Cow<'a, [SignedLedgerUpdate]> {
-    match spend.input.first() {
-        Some(i) => as_of_vault(updates, &i.previous_output),
-        None => updates.into(),
+    let Some(input) = spend.input.first().map(|i| i.previous_output) else {
+        return updates.into();
+    };
+    let updates = as_of_vault(updates, &input);
+    // DEP-05 "Disputes" (confirmed-vault-v10): the input names the rung the dispute follows, if any.
+    let rung: &[u8; 32] = input.txid.as_ref();
+    if updates
+        .iter()
+        .any(deposits_core::followed::is_followed_rung)
+        || deposits_core::followed::pending_at_dispute(&updates)
+            .iter()
+            .any(|(_, rungs)| rungs.contains(rung))
+    {
+        return deposits_core::followed::follow(updates.into_owned(), rung).into();
     }
+    updates
 }
 
 fn custody_changed(updates: &[SignedLedgerUpdate]) -> bool {
@@ -240,6 +252,11 @@ fn rebuild_set_in(
         build_confiscation_ladder, confiscation_feerate, ConfiscationTxParams, LotteryScriptBuilder,
     };
     let view = dispute_view(ledger_id, updates).ok_or("no LedgerOpen for this ledger")?;
+    // The view is the hash chain; what the dispute follows is not on it.
+    let view = match spend.input.first() {
+        Some(i) => deposits_core::followed::follow(view, i.previous_output.txid.as_ref()),
+        None => view,
+    };
     // DEP-03 §"Siblings on a fork": without a manifest, the arms on the branches that count first (a
     // builder's), then each armer's latest on any branch.
     if manifest.is_none() && deposits_core::types::ruleset_canonical_arms(&grounds.ruleset) {

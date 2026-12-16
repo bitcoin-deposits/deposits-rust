@@ -1614,7 +1614,16 @@ impl LedgerState {
             seq: update.sequence_number,
             hash: update.chain_hash(),
         };
-        with_apply_ctx(ctx, || self.apply(operation))
+        let mut next = with_apply_ctx(ctx, || self.apply(operation))?;
+        if let crate::messages::LedgerOperation::QuorumBegin { .. } = operation {
+            // DEP-05: whether the next one is pending, and what a `RotationConfirm` names.
+            next.note_quorum_begin(
+                update.block_height,
+                update.sequence_number,
+                update.content_hash,
+            );
+        }
+        Ok(next)
     }
 
     pub fn apply(

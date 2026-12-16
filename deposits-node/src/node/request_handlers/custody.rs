@@ -354,7 +354,7 @@ impl Node {
         };
 
         // -- 2. Rebuild recovery state from the ledger history -------------
-        let updates = self.fetch_settled_updates(&request.ledger_id).await;
+        let updates = self.fetch_dispute_updates(&request.ledger_id).await;
         // The dispute that confiscation ended, whatever the ledger has become since.
         let confiscation = self.wallet.get_transaction(confiscation_txid);
         let updates = match &confiscation {
@@ -1101,7 +1101,7 @@ impl Node {
         // 500-event window. Without this, the DisputeArmed for
         // each disputant lives in the tail and is missed entirely.
         let mut updates: Vec<SignedLedgerUpdate> = self
-            .fetch_settled_updates(ledger_id.as_str())
+            .fetch_dispute_updates(ledger_id.as_str())
             .await;
         if updates.is_empty() {
             return Err("failed to fetch ledger updates from relay".to_string());
@@ -1251,7 +1251,7 @@ impl Node {
         // Paginated — a bloated fork would otherwise hide
         // DisputeArmed at the tail beyond the 500-event window.
         let mut updates: Vec<SignedLedgerUpdate> = self
-            .fetch_settled_updates(ledger_id.as_str())
+            .fetch_dispute_updates(ledger_id.as_str())
             .await;
         if updates.is_empty() {
             return Err("fetch updates: relay returned no events".to_string());

@@ -19,23 +19,33 @@ const V10: &str = "confirmed-vault-v10";
 
 /// The operator (first) and its members, each holding the ledger, whose rotation is recorded and its
 /// rung 0 broadcast, nothing mined since.
-struct Rotated {
-    net: TestNet,
-    id: String,
-    all: Vec<TestNode>,
-    first: (OutPoint, u64),
+pub(super) struct Rotated {
+    pub(super) net: TestNet,
+    pub(super) id: String,
+    pub(super) all: Vec<TestNode>,
+    pub(super) first: (OutPoint, u64),
+    next: Vec<PublicKey>,
 }
 
 impl Rotated {
-    async fn new(ruleset: &str) -> Rotated {
+    pub(super) async fn new(ruleset: &str) -> Rotated {
+        Self::to(ruleset, &[22, 23, 24]).await
+    }
+
+    /// From the quorum of 22, 23 and 24 to the one of `next`.
+    pub(super) async fn to(ruleset: &str, next: &[u8]) -> Rotated {
+        // A ledger of its own for each test: some of what a node remembers is the process's.
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("bcrt1qrotates{n}");
         let net = TestNet::new(2000).await;
         let mut all = vec![net.node(21).await];
-        for seed in [22, 23, 24] {
+        for seed in 22..=*next.iter().max().unwrap().max(&24) {
             all.push(net.node(seed).await);
         }
         let own = |k: &Keypair| Chain::open(k, "bcrt1qown", 0, 0);
         let op = all[0].kp;
-        let quorum: Vec<(Keypair, String)> = all[1..]
+        let quorum: Vec<(Keypair, String)> = all[1..4]
             .iter()
             .map(|t| (t.kp, hex::encode(own(&t.kp).id)))
             .collect();
@@ -43,7 +53,7 @@ impl Rotated {
             ruleset,
             &net,
             &op,
-            "bcrt1qrotates",
+            &name,
             &quorum,
             4000,
             3_000_000_000,
@@ -51,6 +61,7 @@ impl Rotated {
         );
         let id = hex::encode(c.id);
         for t in &mut all {
+            net.chain.fund(t.script(), 60_000_000);
             let mut o = own(&t.kp);
             if t.pk() != op.public_key() {
                 let join = LedgerOperation::QuorumJoin {
@@ -95,11 +106,13 @@ impl Rotated {
                 )
                 .unwrap();
         }
+        let next = next.iter().map(|s| all[*s as usize - 21].pk()).collect();
         let r = Rotated {
             net,
             id,
             all,
             first,
+            next,
         };
         r.consents().await;
         let node = r.all[0].node.clone();
@@ -116,7 +129,12 @@ impl Rotated {
     /// The members' consents to the next quorum, the one they are.
     async fn consents(&self) {
         let own = |t: &TestNode| hex::encode(Chain::open(&t.kp, "bcrt1qown", 0, 0).id);
-        let seated: Vec<_> = self.all[1..].iter().map(|t| (t.pk(), own(t))).collect();
+        let seated: Vec<_> = self
+            .all
+            .iter()
+            .filter(|t| self.next.contains(&t.pk()))
+            .map(|t| (t.pk(), own(t)))
+            .collect();
         let node = self.all[0].node.clone();
         node.ask_consents(&self.id, &seated, self.net.chain.tip())
             .await
@@ -124,7 +142,7 @@ impl Rotated {
         self.in_step().await;
     }
 
-    async fn in_step(&self) {
+    pub(super) async fn in_step(&self) {
         let tip = |t: &TestNode| t.ledger(&self.id).hash();
         for _ in 0..500 {
             if self.all[1..].iter().all(|m| tip(m) == tip(&self.all[0])) {
@@ -135,12 +153,12 @@ impl Rotated {
         panic!("the members did not catch up");
     }
 
-    fn mine(&self, n: u32) {
+    pub(super) fn mine(&self, n: u32) {
         self.net.mine(n, &self.all.iter().collect::<Vec<_>>());
     }
 
     /// The rotation's QuorumBegin sequence and vault rungs.
-    fn second(&self) -> (u64, Vec<OutPoint>) {
+    pub(super) fn second(&self) -> (u64, Vec<OutPoint>) {
         let h = self.all[0].ledger(&self.id).history;
         let u = h
             .iter()
@@ -180,7 +198,7 @@ impl Rotated {
 }
 
 /// The rung the operator broadcast, by the vault it spends.
-fn rung_of(r: &Rotated) -> Txid {
+pub(super) fn rung_of(r: &Rotated) -> Txid {
     r.net.chain.spender(r.first.0).unwrap().compute_txid()
 }
 

@@ -1472,7 +1472,7 @@ pub fn cli_dispute(
     .into_owned();
     let updates = match spend {
         Some(s) => super::confiscation_rebuild::before_custody_left(&updates, s).into_owned(),
-        None => updates,
+        None => super::acquire_binding::following(chain, updates),
     };
     let Some(custody) = Custody::of(&updates).filter(Custody::changed) else {
         return CliDispute {

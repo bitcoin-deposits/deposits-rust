@@ -821,12 +821,13 @@ pub fn dispute_scope(updates: &[SignedLedgerUpdate]) -> Vec<SignedLedgerUpdate> 
             }
         }
     }
-    updates
+    let kept = updates
         .iter()
         .zip(keep)
         .filter(|(_, k)| *k)
         .map(|(u, _)| u.clone())
-        .collect()
+        .collect();
+    crate::followed::at_fork_point(kept)
 }
 
 /// Q of DEP-03 §"The dispute" over `updates`: the sequence of the `QuorumBegin` (or, for a custodian that
@@ -952,9 +953,10 @@ pub fn dispute_scope_final(
     };
     if kept.len() < updates.len() && !kept.iter().any(is_enter) {
         let custody = Custody::of(updates);
-        return kept
-            .into_iter()
+        return crate::followed::unfollowed(&kept)
+            .iter()
             .filter(|u| custody.as_ref().is_some_and(|c| c.on_chain(u)))
+            .cloned()
             .collect();
     }
     dispute_scope(&kept)

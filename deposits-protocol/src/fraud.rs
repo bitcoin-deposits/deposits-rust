@@ -3374,6 +3374,12 @@ pub fn effective_quorum_begin_seq(
     effective_quorum(history, at).0
 }
 
+/// Whether `u` is what deposits-core's `followed::follow` says of a confirmed rung: a `RotationConfirm`
+/// nobody signed. It takes effect as one, but the ruleset stays.
+pub fn is_followed_rung(u: &crate::types::SignedLedgerUpdate) -> bool {
+    u.operator_signature == [0; 64] && u.message.get(..3) == Some(&[0, 1, 48])
+}
+
 /// [`effective_quorum_begin_seq`], and the ruleset in force at `at`: a pending rotation's
 /// `protocol_version` takes effect with it. "" when none is named.
 pub fn effective_quorum<'a>(
@@ -3390,7 +3396,7 @@ pub fn effective_quorum<'a>(
         .filter(|u| matches!(u.message.get(..3), Some([0, 1, 1 | 12 | 45 | 48 | 55])))
         .collect();
     us.sort_by_key(|u| u.sequence_number);
-    us.dedup_by_key(|u| u.sequence_number);
+    us.dedup_by(|b, a| a.sequence_number == b.sequence_number && !is_followed_rung(b));
     let mut ruleset = String::new();
     let mut vault_current = false;
     let mut effective = None;
@@ -3422,7 +3428,9 @@ pub fn effective_quorum<'a>(
                     .cloned()
                 {
                     effective = Some(seq);
-                    ruleset = pv;
+                    if !is_followed_rung(u) {
+                        ruleset = pv;
+                    }
                     pending.clear();
                 }
             }

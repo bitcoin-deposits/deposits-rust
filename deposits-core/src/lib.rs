@@ -71,6 +71,7 @@ pub mod acceptance;
 pub mod custody;
 pub mod dep16;
 pub mod event_store;
+pub mod followed;
 pub mod ledger;
 pub mod legacy_builders;
 pub mod signing;

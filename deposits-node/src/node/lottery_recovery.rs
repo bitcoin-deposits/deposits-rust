@@ -470,7 +470,8 @@ impl Node {
         ledger_id: &str,
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
         let updates = self.fetch_lottery_updates_raw(ledger_id).await;
-        self.settled_updates(ledger_id, updates).await
+        let updates = self.settled_updates(ledger_id, updates).await;
+        self.following(updates).await
     }
 
     async fn fetch_lottery_updates_raw(
@@ -1074,6 +1075,7 @@ pub(crate) fn dispute_confiscation(
 ) -> Option<(u32, bitcoin::Txid)> {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
+    let updates = &*deposits_core::followed::unfollowed(updates);
     let custody = deposits_core::custody::Custody::of(updates)?;
     let floor = super::armers::first_arm_height(updates)?;
     // the operator's QuorumBegins: (seq, vault, rungs)
@@ -1115,20 +1117,22 @@ pub(crate) fn dispute_confiscation(
         let Some(qi) = qbs.iter().rposition(|q| q.0 <= top) else {
             continue;
         };
-        let (_, vault, _) = &qbs[qi];
-        let Some((_, c, txid)) = landed_spender(backend, vault, floor) else {
+        // The vault in effect there, unless a rung of a rotation pending there confirmed (DEP-05
+        // "Disputes"): then that rung's, which spent it.
+        let spent = match custody.effective_at(updates, top).0 {
+            Some(e) if e < qbs[qi].0 => {
+                let from = qbs.iter().rposition(|q| q.0 <= e).unwrap_or(0);
+                landed_in_effect(backend, &qbs[from..=qi], floor)
+            }
+            _ => landed_or_unspent(backend, &qbs[qi].1, floor),
+        };
+        let (c, txid) = match spent {
+            Landed::Spent(c, txid) => (c, txid),
             // Unspent: no confiscation of this Q's vault, so the next enter may move Q.
+            Landed::Unspent => continue,
             // Spent but not yet found (the search is chunked): wait, or a later prefix's
             // vault, found first, would answer for this one.
-            if backend
-                .is_output_unspent(&vault.txid, vault.vout)
-                .ok()
-                .flatten()
-                == Some(true)
-            {
-                continue;
-            }
-            return None;
+            Landed::Unknown => return None,
         };
         let rotation = qbs[qi + 1..]
             .iter()
@@ -1142,6 +1146,46 @@ pub(crate) fn dispute_confiscation(
         }
     }
     None
+}
+
+enum Landed {
+    Spent(u32, bitcoin::Txid),
+    Unspent,
+    Unknown,
+}
+
+fn landed_or_unspent(
+    backend: &dyn crate::chain_backend::ChainBackend,
+    vault: &OutPoint,
+    floor: u32,
+) -> Landed {
+    if let Some((_, c, txid)) = landed_spender(backend, vault, floor) {
+        return Landed::Spent(c, txid);
+    }
+    match backend.is_output_unspent(&vault.txid, vault.vout) {
+        Ok(Some(true)) => Landed::Unspent,
+        _ => Landed::Unknown,
+    }
+}
+
+/// What spent the vault of a dispute some rotations were pending at: `qbs` is the `QuorumBegin` in
+/// effect there, then those rotations. Its vault's spender, or, when that is a rung of one of them,
+/// the spender of the rung's output 0. `confirmed-vault-v10` only.
+fn landed_in_effect(
+    backend: &dyn crate::chain_backend::ChainBackend,
+    qbs: &[(u64, OutPoint, Vec<[u8; 32]>)],
+    floor: u32,
+) -> Landed {
+    let confirmed = |t: &[u8; 32]| {
+        let t = bitcoin::Txid::from_byte_array(*t);
+        matches!(backend.get_tx_block_height(&t), Ok(Some(_))).then_some(t)
+    };
+    for (_, vault, rungs) in qbs.iter().skip(1).chain(qbs.first()) {
+        if let Some(txid) = rungs.iter().find_map(confirmed) {
+            return landed_or_unspent(backend, &OutPoint::new(txid, vault.vout), floor);
+        }
+    }
+    Landed::Unknown
 }
 
 /// The landed spender of `vault` (its first output's script), the block it confirmed
