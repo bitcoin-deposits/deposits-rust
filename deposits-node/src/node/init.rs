@@ -485,7 +485,29 @@ impl Node {
             .ok_or_else(|| Error::Protocol(format!("Ledger not found: {}", ledger_id)))?;
 
         let mut ledger = ledger_arc.write().unwrap();
-        self.sign_last_update_held(&mut ledger, ledger_id)
+        let appended = Self::appended_key(&ledger)?;
+        self.sign_appended_held(&mut ledger, ledger_id, appended)
+    }
+
+    /// The (sequence, content hash) of `ledger`'s last update: what a caller that just appended
+    /// it, still holding the lock, passes to [`Self::sign_appended_held`].
+    pub(crate) fn appended_key(ledger: &Ledger) -> Result<(u64, [u8; 32]), Error> {
+        ledger
+            .history
+            .last()
+            .map(|u| (u.sequence_number, u.content_hash))
+            .ok_or_else(|| Error::Protocol("nothing appended to sign".into()))
+    }
+
+    /// [`Self::sign_appended_held`] for the update the caller just appended under this same
+    /// write lock.
+    pub(crate) fn sign_last_update_held(
+        &self,
+        ledger: &mut Ledger,
+        ledger_id: &str,
+    ) -> Result<(), Error> {
+        let appended = Self::appended_key(ledger)?;
+        self.sign_appended_held(ledger, ledger_id, appended)
     }
 
     /// [`Self::sign_last_update`] on a ledger whose write lock the caller
@@ -493,25 +515,41 @@ impl Node {
     /// lock and then signing let a concurrent appender on the same fork chain
     /// its update on the unsigned one's `content_hash` and leave it unsigned
     /// (`sign_last_update` signs only the last).
-    pub(crate) fn sign_last_update_held(
+    ///
+    /// DEP-03 "MUST sign at most one update per parent": only the update `appended` names
+    /// (sequence, content hash), still unsigned, and with our key as its `operator_id`. Signing
+    /// whatever was last re-signed an update of ours already out there (BIP-340 signatures are
+    /// randomized, so a second signature is a second update at that sequence) whenever a pass
+    /// appended nothing.
+    pub(crate) fn sign_appended_held(
         &self,
         ledger: &mut Ledger,
         ledger_id: &str,
+        appended: (u64, [u8; 32]),
     ) -> Result<(), Error> {
         use deposits_signer_api::SignContext;
 
         let ledger_id_bytes = ledger.ledger_id();
+        let our_key = self.node_id;
 
         if let Some(update) = ledger.history.last_mut() {
-            // A fork opens on its base's last update, which is the operator's: signing that with
-            // our key leaves a chain whose base nobody signed (eight fork logs on regtest, one on
-            // signet). And one already signed keeps its signature, which its successors name.
-            if update.operator_id != self.node_id {
-                return Ok(());
+            if (update.sequence_number, update.content_hash) != appended {
+                return Err(Error::Protocol(format!(
+                    "sign-once: the last update (seq {}) is not the one appended (seq {})",
+                    update.sequence_number, appended.0
+                )));
             }
-            if update.verify_operator_signature().is_ok() {
-                ledger.finalize_chain_hash();
-                return Ok(());
+            if update.operator_id != our_key {
+                return Err(Error::Protocol(format!(
+                    "sign-once: seq {} names another operator_id",
+                    update.sequence_number
+                )));
+            }
+            if update.operator_signature != [0u8; 64] {
+                return Err(Error::Protocol(format!(
+                    "sign-once: seq {} is already signed",
+                    update.sequence_number
+                )));
             }
             // DEP-02 v2 operator digest.
             // See `SignedLedgerUpdate::operator_digest`.

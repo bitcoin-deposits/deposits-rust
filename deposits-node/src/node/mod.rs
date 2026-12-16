@@ -802,6 +802,8 @@ mod verified_inbound_tests;
 #[cfg(test)]
 mod batch_rules_tests;
 #[cfg(test)]
+mod sign_once_tests;
+#[cfg(test)]
 pub(crate) mod test_net;
 pub mod cosign_rounds;
 pub mod dereliction;
