@@ -2111,10 +2111,48 @@ impl DepositsHandler {
             Some(mut older) => {
                 older.retain(|u| u.sequence_number < first);
                 older.extend(history);
-                older
+                // A log written across a custody change can hold the deposed operator's updates
+                // past the fork point beside the winner's at the same sequences.
+                let linked = older.windows(2).all(|w| {
+                    w[0].operator_id == w[1].operator_id || w[1].previous_hash == w[0].chain_hash()
+                });
+                if linked {
+                    older
+                } else {
+                    self.chain_below(ledger_id, &older, first).unwrap_or(older)
+                }
             }
             None => history,
         }
+    }
+
+    /// `completed` with its part below `first` re-read from the log by hash links, back from its
+    /// update at `first`; `None` when the log lacks a link.
+    fn chain_below(
+        &self,
+        ledger_id: &str,
+        completed: &[SignedLedgerUpdate],
+        first: u64,
+    ) -> Option<Vec<SignedLedgerUpdate>> {
+        let file = self
+            .data_dir
+            .join("ledgers")
+            .join(format!("{ledger_id}.jsonl"));
+        let rows =
+            Self::read_persisted_history_at(&self.data_dir, ledger_id).filter(|_| file.exists())?;
+        let mut by_hash: HashMap<[u8; 32], SignedLedgerUpdate> = rows
+            .into_iter()
+            .filter(|u| u.sequence_number < first)
+            .map(|u| (u.chain_hash(), u))
+            .collect();
+        let held = completed.partition_point(|u| u.sequence_number < first);
+        let mut chain: Vec<SignedLedgerUpdate> = completed[held..].iter().rev().cloned().collect();
+        while chain.last()?.sequence_number > 0 {
+            let parent = by_hash.remove(&chain.last()?.previous_hash)?;
+            chain.push(parent);
+        }
+        chain.reverse();
+        Some(chain)
     }
 
     /// The ledger state just before sequence `seq`, from the disk log: the latest `State`
@@ -4378,7 +4416,10 @@ mod tests {
         arc.write().unwrap().history.push(mk_update(us, 10, 0x53));
         arc.write().unwrap().state.sequence = 10;
         assert!(!handler.promote_dispute_fork_to_base(&id).unwrap());
-        assert_eq!(arc.read().unwrap().history.last().unwrap().sequence_number, 10);
+        assert_eq!(
+            arc.read().unwrap().history.last().unwrap().sequence_number,
+            10
+        );
     }
 
     /// Regression: the Nostr `created_at` recorded on first broadcast must

@@ -314,11 +314,13 @@ pub(crate) fn fork_for_dispute(
                 "our fork {} at this base is over (yielded or lost)",
                 &exact[..32.min(exact.len())]
             )),
-            OwnForkKind::ExpiryUnarmed | OwnForkKind::ExpiryAnswered if punitive => ForkChoice::Refuse(format!(
-                "our fork {} at this base is an un-armed expiry dispute; a punitive \
+            OwnForkKind::ExpiryUnarmed | OwnForkKind::ExpiryAnswered if punitive => {
+                ForkChoice::Refuse(format!(
+                    "our fork {} at this base is an un-armed expiry dispute; a punitive \
                  DisputeEnter cannot be appended to it",
-                &exact[..32.min(exact.len())]
-            )),
+                    &exact[..32.min(exact.len())]
+                ))
+            }
             _ => ForkChoice::Use(exact.to_string()),
         };
     }
@@ -394,7 +396,11 @@ pub(crate) fn own_fork_kinds(
 impl Node {
     /// [`own_fork_kinds`] over what we hold.
     pub(crate) fn our_fork_kinds(&self, ledger_id: &str) -> Vec<(String, OwnForkKind)> {
-        own_fork_kinds(&self.handler.ledgers.lock().unwrap(), ledger_id, &self.node_id)
+        own_fork_kinds(
+            &self.handler.ledgers.lock().unwrap(),
+            ledger_id,
+            &self.node_id,
+        )
     }
 }
 
@@ -1524,12 +1530,12 @@ impl Node {
             let recorded = super::armers::own_dispute(&fork_ledger.history, &our_pubkey)
                 .iter()
                 .any(|u| {
-                matches!(
-                    LedgerOperation::tlv_decode(&u.message),
-                    Ok(LedgerOperation::ObligationRecord { .. })
-                        | Ok(LedgerOperation::DisputeArmed { .. })
-                )
-            });
+                    matches!(
+                        LedgerOperation::tlv_decode(&u.message),
+                        Ok(LedgerOperation::ObligationRecord { .. })
+                            | Ok(LedgerOperation::DisputeArmed { .. })
+                    )
+                });
             if recorded {
                 None
             } else {
@@ -1549,6 +1555,12 @@ impl Node {
                 let chain = &fork_ledger.history[..fork_ledger.history.len() - ours];
                 (id, chain.to_vec())
             };
+            // All of it: memory holds the newest updates only, and a credit older than those would
+            // read as a payment never credited. The fork shares the base's chain below its fork
+            // point, and the base's log has that from sequence 0.
+            let operator_history = self
+                .handler
+                .complete_history(&ledger_id_hex, operator_history);
             // The proof this fork's own DisputeEnter acts on (TLV 345) first: a member that
             // enters on an offer proof can arm before the relay serves that proof back, and a
             // payment no participant records is not owed at confiscation (regtest 2026-11-04:
@@ -1556,15 +1568,15 @@ impl Node {
             let own = {
                 let fork_ledger = fork_arc.read().unwrap();
                 let ours = super::armers::own_dispute(&fork_ledger.history, &our_pubkey);
-                ours.iter().rev().find_map(|u| {
-                    match LedgerOperation::tlv_decode(&u.message) {
+                ours.iter()
+                    .rev()
+                    .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
                         Ok(LedgerOperation::DisputeEnter {
                             fraud_proof: Some(body),
                             ..
                         }) => Some(body),
                         _ => None,
-                    }
-                })
+                    })
             };
             let mut proofs: Vec<Vec<u8>> = Vec::new();
             let mut seen: Vec<(String, u32)> = Vec::new();
@@ -1744,7 +1756,10 @@ impl Node {
             )
             .unwrap_or(0);
             (
-                latest_dispute_armed(super::armers::own_dispute(&fork_ledger.history, &our_pubkey)),
+                latest_dispute_armed(super::armers::own_dispute(
+                    &fork_ledger.history,
+                    &our_pubkey,
+                )),
                 required_sats,
                 obligations_msat,
             )
@@ -1762,7 +1777,10 @@ impl Node {
         // most `MAX_ARMS` arms in all.
         let arms_so_far = {
             let fork_ledger = fork_arc.read().unwrap();
-            super::armers::arm_count(super::armers::own_dispute(&fork_ledger.history, &our_pubkey))
+            super::armers::arm_count(super::armers::own_dispute(
+                &fork_ledger.history,
+                &our_pubkey,
+            ))
         };
         let prior_pledge_failed = match &prior_arm {
             Some(LedgerOperation::DisputeArmed {
@@ -1781,7 +1799,8 @@ impl Node {
                 });
                 let custody_rearm = {
                     let chain = self.wallet.chain_backend();
-                    let pledge = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array(rc.txid), rc.vout);
+                    let pledge =
+                        bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array(rc.txid), rc.vout);
                     let vault = {
                         let l = fork_arc.read().unwrap();
                         dispute_vault(&l.history, &self.node_id)
@@ -1807,17 +1826,17 @@ impl Node {
                     );
                     true
                 } else {
-                match tokio::time::timeout(std::time::Duration::from_secs(4), check).await {
-                    Ok(Ok(Ok(Some(why)))) => {
-                        tracing::warn!("Our pledge no longer counts ({}); re-arming", why);
-                        true
+                    match tokio::time::timeout(std::time::Duration::from_secs(4), check).await {
+                        Ok(Ok(Ok(Some(why)))) => {
+                            tracing::warn!("Our pledge no longer counts ({}); re-arming", why);
+                            true
+                        }
+                        Ok(_) => false,
+                        Err(_) => {
+                            tracing::debug!("pledge check still running; keeping our arm for now");
+                            false
+                        }
                     }
-                    Ok(_) => false,
-                    Err(_) => {
-                        tracing::debug!("pledge check still running; keeping our arm for now");
-                        false
-                    }
-                }
                 }
             }
             _ => false,
@@ -1891,8 +1910,10 @@ impl Node {
         {
             let mut fork_ledger = fork_arc.write().unwrap();
 
-            let prior_arm =
-                latest_dispute_armed(super::armers::own_dispute(&fork_ledger.history, &our_pubkey));
+            let prior_arm = latest_dispute_armed(super::armers::own_dispute(
+                &fork_ledger.history,
+                &our_pubkey,
+            ));
             let prior_collateral_was_none = matches!(
                 &prior_arm,
                 Some(LedgerOperation::DisputeArmed {
@@ -2102,7 +2123,8 @@ impl Node {
             if reveals.iter().any(|r| {
                 r.member_pubkey == our_member
                     && this_dispute.as_ref().is_none_or(|p| {
-                        p.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(&r.preimage_hex))
+                        p.as_ref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&r.preimage_hex))
                     })
             }) {
                 self.revealed_ledgers.lock().unwrap().insert(dispute);
@@ -2285,8 +2307,7 @@ impl Node {
             }
 
             // Try to claim or yield
-            let over =
-                super::dispute_era::left_behind(&fork_key, self.custody_start(&ledger_id));
+            let over = super::dispute_era::left_behind(&fork_key, self.custody_start(&ledger_id));
             let tried = if over {
                 self.yield_left_behind(&ledger_id, &fork_key).await
             } else {
@@ -2391,7 +2412,8 @@ impl Node {
                 excluded_by: None,
                 superseded_by: None,
             };
-            self.publish_custody_yield(ledger_id, &our_armed, reason).await?;
+            self.publish_custody_yield(ledger_id, &our_armed, reason)
+                .await?;
             return Ok(true);
         }
         // A later round's arm is decided by `rearm.rs` (`rearm_reveal_and_claim`), over THAT
@@ -2506,7 +2528,8 @@ impl Node {
                 excluded_by: Some(lottery_outpoint.txid.to_byte_array()),
                 superseded_by: None,
             };
-            self.publish_custody_yield(ledger_id, &our_armed, reason).await?;
+            self.publish_custody_yield(ledger_id, &our_armed, reason)
+                .await?;
             return Ok(true);
         }
         let (subset, ordered_preimages, winner_index) =
@@ -2893,11 +2916,16 @@ impl Node {
             self.nostr
                 .broadcast_ledger_update(&stored)
                 .await
-                .map_err(|e| Error::Protocol(format!("Failed to rebroadcast DisputeAcquire: {:?}", e)))?;
+                .map_err(|e| {
+                    Error::Protocol(format!("Failed to rebroadcast DisputeAcquire: {:?}", e))
+                })?;
             if let Some(k) = self.handler.find_our_fork(ledger_id) {
                 self.published_all(&k);
             }
-            tracing::info!("DisputeAcquire already signed at seq {}: republished those bytes", sequence);
+            tracing::info!(
+                "DisputeAcquire already signed at seq {}: republished those bytes",
+                sequence
+            );
             return Ok(true);
         }
 
@@ -3040,6 +3068,8 @@ impl Node {
                 .and_then(|a| a.source.map(|s| (s, a.manifest_hash)));
             (l.history.clone(), migration)
         };
+        // As `arm`'s: a payment credited before what memory holds must not be credited again.
+        let history = self.handler.complete_history(ledger_id, history);
         let mut ops: Vec<LedgerOperation> = Vec::new();
         if let Some((source, manifest_hash)) = migration {
             let src = self.receiver_history(&hex::encode(source)).await;
@@ -3303,7 +3333,8 @@ impl Node {
         match yield_self_check(&updates, me, tip, reason, height, Some(&view)) {
             ReentryVerdict::Valid => Ok(()),
             v => {
-                let why = format!(
+                let why =
+                    format!(
                     "DisputeYield on {} not signed: our own judge reads it {:?} (DEP-06 \"What a \
                      yield must say\"){}",
                     &ledger_id[..16.min(ledger_id.len())],
@@ -3396,7 +3427,10 @@ impl Node {
             }
         }
         if let Some(u) = concluded {
-            if !matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::DisputeYield { .. })) {
+            if !matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::DisputeYield { .. })
+            ) {
                 return Err(Error::Protocol(format!(
                     "{}: our fork acquired this arm's round at seq {}; not yielding",
                     &ledger_id[..16.min(ledger_id.len())],
@@ -3404,18 +3438,23 @@ impl Node {
                 )));
             }
             // Already yielded on our fork: publish those bytes, sign nothing.
-            self.nostr
-                .broadcast_ledger_update(&u)
-                .await
-                .map_err(|e| Error::Protocol(format!("Failed to rebroadcast DisputeYield: {:?}", e)))?;
+            self.nostr.broadcast_ledger_update(&u).await.map_err(|e| {
+                Error::Protocol(format!("Failed to rebroadcast DisputeYield: {:?}", e))
+            })?;
             return Ok(());
         }
         // Sign a yield at tip+1 only if nothing of ours is there yet: a retry of this path (or a
         // restart between the broadcast and the lottery marker) would otherwise sign a second
         // yield at the same sequence with another header, an equivocation by us.
-        let backfill_tip = own_fork.as_ref().map(|(_, t)| t.clone()).unwrap_or_else(|| our_armed.clone());
+        let backfill_tip = own_fork
+            .as_ref()
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| our_armed.clone());
         let own_fork = own_fork.map(|(k, _)| k);
-        match self.yield_backfill_for(ledger_id, &backfill_tip, false).await {
+        match self
+            .yield_backfill_for(ledger_id, &backfill_tip, false)
+            .await
+        {
             super::yield_backfill::Backfill::Sign => {}
             super::yield_backfill::Backfill::Adopt(y) => {
                 if let Some(fork_key) = &own_fork {
@@ -3438,7 +3477,9 @@ impl Node {
             }
         }
         if let Some(fork_key) = own_fork {
-            return self.withdraw_dispute(&fork_key, current_block, reason).await;
+            return self
+                .withdraw_dispute(&fork_key, current_block, reason)
+                .await;
         }
 
         // Already signed at arm+1 (on a fork of ours, or journaled fork-less): publish those
@@ -3460,7 +3501,10 @@ impl Node {
                 .or_else(|| self.journaled_at(ledger_id, seq))
         };
         if let Some(stored) = stored {
-            if !matches!(LedgerOperation::tlv_decode(&stored.message), Ok(LedgerOperation::DisputeYield { .. })) {
+            if !matches!(
+                LedgerOperation::tlv_decode(&stored.message),
+                Ok(LedgerOperation::DisputeYield { .. })
+            ) {
                 return Err(Error::Protocol(format!(
                     "seq {} of {} already holds another update of ours; not signing a yield there",
                     seq,
@@ -3470,7 +3514,9 @@ impl Node {
             self.nostr
                 .broadcast_ledger_update(&stored)
                 .await
-                .map_err(|e| Error::Protocol(format!("Failed to rebroadcast DisputeYield: {:?}", e)))?;
+                .map_err(|e| {
+                    Error::Protocol(format!("Failed to rebroadcast DisputeYield: {:?}", e))
+                })?;
             return Ok(());
         }
 
@@ -3637,8 +3683,8 @@ impl Node {
             })
             .collect();
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0)); // newest first
-        // Once the ledger has changed hands, the proofs against whoever it was taken from ground
-        // nothing of the custodian's (and their type would give its confiscation their shape).
+                                                            // Once the ledger has changed hands, the proofs against whoever it was taken from ground
+                                                            // nothing of the custodian's (and their type would give its confiscation their shape).
         let custodian = self
             .get_ledger(ledger_id)
             .filter(|l| l.state.custody_fork_sequence.is_some())
@@ -3694,8 +3740,7 @@ impl Node {
         //    — both main-chain (operator-authored) and fork-branch
         //    (disputant-authored). Paginated; bloated forks
         //    overflow a single 500-event window.
-        let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id).await;
+        let mut updates: Vec<SignedLedgerUpdate> = self.fetch_settled_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
@@ -3787,8 +3832,7 @@ impl Node {
         use deposits_core::fraud::FraudProofType;
         use deposits_core::SignedLedgerUpdate;
 
-        let updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id).await;
+        let updates: Vec<SignedLedgerUpdate> = self.fetch_settled_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
@@ -3829,8 +3873,7 @@ impl Node {
         use deposits_core::fraud::FraudProofType;
         use deposits_core::SignedLedgerUpdate;
 
-        let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id).await;
+        let mut updates: Vec<SignedLedgerUpdate> = self.fetch_settled_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
@@ -3874,8 +3917,7 @@ impl Node {
         use deposits_core::fraud::FraudProofType;
         use deposits_core::SignedLedgerUpdate;
 
-        let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id).await;
+        let mut updates: Vec<SignedLedgerUpdate> = self.fetch_settled_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
@@ -4267,9 +4309,8 @@ impl Node {
             // Paginated relay fetch — bloated forks would
             // otherwise hide DisputeArmed at the tail beyond a
             // single 500-event window.
-            let paginated_updates: Vec<SignedLedgerUpdate> = self
-                .fetch_settled_updates(ledger_id.as_str())
-                .await;
+            let paginated_updates: Vec<SignedLedgerUpdate> =
+                self.fetch_settled_updates(ledger_id.as_str()).await;
             if paginated_updates.is_empty() {
                 continue;
             }
@@ -5102,10 +5143,7 @@ impl Node {
             // Check if we won (we published DisputeAcquire)
             match self.check_if_we_won(&ledger_id, era).await {
                 Ok(true) => {
-                    tracing::info!(
-                        "We won lottery for {}; taking custody",
-                        &ledger_id[..16]
-                    );
+                    tracing::info!("We won lottery for {}; taking custody", &ledger_id[..16]);
 
                     // Promote our resolved fork to BE the base ledger so the
                     // daemon operates it as the new custodian and can serve
@@ -5149,13 +5187,17 @@ impl Node {
 
                     // Promoted: `drive_acquisition_rotations` rotates it from its own state.
                     // Unmarked while the base is not ours yet: promotion is retried next pass.
-                    let ours = self.handler.ledgers.lock().unwrap().get(&ledger_id).is_some_and(
-                        |arc| {
+                    let ours = self
+                        .handler
+                        .ledgers
+                        .lock()
+                        .unwrap()
+                        .get(&ledger_id)
+                        .is_some_and(|arc| {
                             let l = arc.read().unwrap();
                             l.state.operator_key == self.node_id
                                 && l.role == deposits_core::ledger::LedgerRole::Operator
-                        },
-                    );
+                        });
                     if ours {
                         let _ = std::fs::write(&rotated_marker, "promoted");
                     }
@@ -5758,9 +5800,9 @@ pub(crate) fn claim_output_shaped(tx: &bitcoin::Transaction, vout: u32) -> bool 
     };
     let seq = i.sequence.to_consensus_u32();
     let script_path = i.witness.len() >= 2
-        && i.witness.last().is_some_and(|cb| {
-            cb.len() >= 33 && (cb.len() - 33) % 32 == 0 && cb[0] & 0xfe == 0xc0
-        });
+        && i.witness
+            .last()
+            .is_some_and(|cb| cb.len() >= 33 && (cb.len() - 33) % 32 == 0 && cb[0] & 0xfe == 0xc0);
     vout == 0
         && tx.output.len() == 1
         && i.previous_output.vout == 0
@@ -6713,8 +6755,10 @@ impl Node {
         if candidates.is_empty() {
             return Vec::new();
         }
-        let due: Vec<(ab::Vault, ab::NamedClaim)> =
-            candidates.iter().map(|(c, _)| (vault.clone(), *c)).collect();
+        let due: Vec<(ab::Vault, ab::NamedClaim)> = candidates
+            .iter()
+            .map(|(c, _)| (vault.clone(), *c))
+            .collect();
         ab::note_verdicts(backend, &due);
         candidates
             .into_iter()
@@ -6722,10 +6766,10 @@ impl Node {
                 ab::binds_round(&vault, &claim)
                     .filter(|r| *r >= min)
                     .map(|round| OtherAcquire {
-                    acquirer: claim.author,
-                    claim: claim.txid,
-                    round,
-                })
+                        acquirer: claim.author,
+                        claim: claim.txid,
+                        round,
+                    })
             })
             .collect()
     }
@@ -6860,7 +6904,11 @@ impl Node {
             required_sats,
             &crate::chain_backend::ScanRetry::quick(),
             &PledgeExclusion {
-                reserve: if round >= 2 { rearm_pledge_reserve() } else { 0 },
+                reserve: if round >= 2 {
+                    rearm_pledge_reserve()
+                } else {
+                    0
+                },
                 ..self.pledge_exclusion(ledger_id)
             },
         )
@@ -7056,8 +7104,9 @@ mod pledge_pick_vector {
                     serde_json::from_value(v).unwrap()
                 })
                 .collect();
-        let loaded = DepositsHandler::load_single_ledger_from_jsonl(lid, &dir.join("ref6_lost_base.jsonl"))
-            .expect("base loads");
+        let loaded =
+            DepositsHandler::load_single_ledger_from_jsonl(lid, &dir.join("ref6_lost_base.jsonl"))
+                .expect("base loads");
         // The loaded base keeps the operator's chain (0..=12) and the custody transfer chained
         // onto it: 023d42a6's Enter/Armed/Yield/Armed/Acquire at 13..=17, chained by hash (90f5f8a).
         {
@@ -7068,7 +7117,9 @@ mod pledge_pick_vector {
             let winner = loaded.history[13].operator_id;
             assert_eq!(&hex::encode(winner.serialize())[..8], "023d42a6");
             assert!(
-                loaded.history[..13].iter().all(|u| u.operator_id == loaded.history[0].operator_id),
+                loaded.history[..13]
+                    .iter()
+                    .all(|u| u.operator_id == loaded.history[0].operator_id),
                 "0..=12 are the operator's chain"
             );
             assert!(loaded.history[..13].iter().all(|u| u.operator_id != winner));
@@ -7086,9 +7137,17 @@ mod pledge_pick_vector {
                 .collect();
             assert_eq!(ops, ["enter", "armed", "yield", "armed", "acquire"]);
             for w in loaded.history[12..].windows(2) {
-                assert_eq!(w[1].previous_hash, w[0].chain_hash(), "seq {}", w[1].sequence_number);
+                assert_eq!(
+                    w[1].previous_hash,
+                    w[0].chain_hash(),
+                    "seq {}",
+                    w[1].sequence_number
+                );
             }
-            assert_eq!(loaded.state.operator_key, winner, "the operator after load is 023d42a6");
+            assert_eq!(
+                loaded.state.operator_key, winner,
+                "the operator after load is 023d42a6"
+            );
         }
         let ref6 = fork.history.last().unwrap().operator_id;
         assert_eq!(&hex::encode(ref6.serialize())[..16], "02a417593a974f4f");
@@ -7108,16 +7167,32 @@ mod pledge_pick_vector {
             hex::encode(claim),
             "fa26e5147cc81c3c5305418156671aed674bf303ccfd3774b99359e1829cc843"
         );
-        assert_eq!(&hex::encode(cands[0].0.author.serialize())[..16], "023d42a6c1ace983");
+        assert_eq!(
+            &hex::encode(cands[0].0.author.serialize())[..16],
+            "023d42a6c1ace983"
+        );
         // Our own fork alone holds no one else's acquire.
         let (_, alone) =
             super::dispute_acquire_candidates(&fork.history, &[&fork.history], &ref6).unwrap();
         assert!(alone.is_empty());
         // And the fork, read as it stands, still holds its pledge until that acquire is judged.
-        let held = super::fork_holds(&super::fork_events(&fork.history, &ref6, &|_| false), false, &[]).0;
+        let held = super::fork_holds(
+            &super::fork_events(&fork.history, &ref6, &|_| false),
+            false,
+            &[],
+        )
+        .0;
         assert!(!held.is_empty());
-        let freed = super::fork_holds(&super::fork_events(&fork.history, &ref6, &|_| false), false, &[2]).0;
-        assert!(freed.is_empty(), "023d42a6's binding round-2 acquire ends our round-1 arm");
+        let freed = super::fork_holds(
+            &super::fork_events(&fork.history, &ref6, &|_| false),
+            false,
+            &[2],
+        )
+        .0;
+        assert!(
+            freed.is_empty(),
+            "023d42a6's binding round-2 acquire ends our round-1 arm"
+        );
     }
 
     /// `custody_coin.json`: real ref6 transactions. A claim's output 0 (full and subset) is
@@ -7128,10 +7203,8 @@ mod pledge_pick_vector {
             serde_json::from_str(include_str!("../../tests/vectors/custody_coin.json")).unwrap();
         let mut n = 0;
         for c in v["cases"].as_array().unwrap() {
-            let tx: bitcoin::Transaction = bitcoin::consensus::encode::deserialize_hex(
-                c["hex"].as_str().unwrap(),
-            )
-            .unwrap();
+            let tx: bitcoin::Transaction =
+                bitcoin::consensus::encode::deserialize_hex(c["hex"].as_str().unwrap()).unwrap();
             assert_eq!(tx.compute_txid().to_string(), c["txid"].as_str().unwrap());
             assert_eq!(
                 super::claim_output_shaped(&tx, c["vout"].as_u64().unwrap() as u32),
@@ -7157,7 +7230,9 @@ mod pledge_pick_vector {
             .as_array()
             .unwrap()
             .iter()
-            .map(|c| bitcoin::consensus::encode::deserialize_hex(c["hex"].as_str().unwrap()).unwrap())
+            .map(|c| {
+                bitcoin::consensus::encode::deserialize_hex(c["hex"].as_str().unwrap()).unwrap()
+            })
             .collect();
         struct Chain(Vec<bitcoin::Transaction>);
         type E = crate::error::Error;
@@ -7168,7 +7243,10 @@ mod pledge_pick_vector {
             fn get_block_hash(&self, _: u32) -> Result<bitcoin::BlockHash, E> {
                 Err(E::Wallet("fake".into()))
             }
-            fn get_block_height_if_in_best_chain(&self, _: &bitcoin::BlockHash) -> Result<Option<u32>, E> {
+            fn get_block_height_if_in_best_chain(
+                &self,
+                _: &bitcoin::BlockHash,
+            ) -> Result<Option<u32>, E> {
                 Ok(None)
             }
             fn get_tx(&self, t: &bitcoin::Txid) -> Result<Option<bitcoin::Transaction>, E> {
@@ -7180,7 +7258,10 @@ mod pledge_pick_vector {
             fn is_output_unspent(&self, _: &bitcoin::Txid, _: u32) -> Result<Option<bool>, E> {
                 Ok(Some(true))
             }
-            fn find_unspent_output_at(&self, _: &bitcoin::Script) -> Result<Option<UnspentOutput>, E> {
+            fn find_unspent_output_at(
+                &self,
+                _: &bitcoin::Script,
+            ) -> Result<Option<UnspentOutput>, E> {
                 Ok(None)
             }
             fn find_spending_tx(
@@ -7296,7 +7377,11 @@ mod pledge_pick_vector {
                 6u32,
             )
         };
-        let utxos = vec![coin("aa:0", 50_000), coin("bb:1", 30_000), coin("cc:0", 10_000)];
+        let utxos = vec![
+            coin("aa:0", 50_000),
+            coin("bb:1", 30_000),
+            coin("cc:0", 10_000),
+        ];
         let ex = |own: Option<&str>, taken: &[&str], reserve| PledgeExclusion {
             own: own.map(outpoint),
             taken: taken.iter().map(|t| outpoint(t)).collect(),
@@ -7556,7 +7641,9 @@ mod enter_after_yield_pledge_tests {
                             Op::Arm(c, w.get(4).map(|r| r.parse().unwrap()).unwrap_or(1))
                         }
                         ("yield", Some(v)) => Op::Yield { seen: v == "seen" },
-                        ("acquire", Some(v)) => Op::Acquire { binds: v == "binds" },
+                        ("acquire", Some(v)) => Op::Acquire {
+                            binds: v == "binds",
+                        },
                         x => panic!("case {}: {:?}", name, x),
                     });
                 }
@@ -7599,8 +7686,11 @@ mod enter_after_yield_pledge_tests {
                         .into_iter()
                         .flat_map(|(p, _)| p)
                         .collect();
-                    let mut want: Vec<bitcoin::OutPoint> =
-                        w[1..].iter().filter(|c| **c != "-").map(|c| coin(c)).collect();
+                    let mut want: Vec<bitcoin::OutPoint> = w[1..]
+                        .iter()
+                        .filter(|c| **c != "-")
+                        .map(|c| coin(c))
+                        .collect();
                     got.sort();
                     want.sort();
                     assert_eq!(got, want, "pledge case {}", name);
