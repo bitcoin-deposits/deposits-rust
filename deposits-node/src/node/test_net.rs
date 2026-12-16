@@ -87,6 +87,10 @@ impl FakeChain {
         s.txs.insert(id, (tx, Some(at)));
         id
     }
+    /// Reorged out, and not to come back.
+    pub fn forget(&self, txid: Txid) {
+        self.state.lock().unwrap().txs.remove(&txid);
+    }
     pub fn spender(&self, o: OutPoint) -> Option<Transaction> {
         let s = self.state.lock().unwrap();
         s.txs
