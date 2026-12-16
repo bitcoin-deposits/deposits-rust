@@ -1008,8 +1008,9 @@ struct TierLeafSerde {
     control_block_hex: String,
 }
 
+/// A vault entry written with no ruleset name was written when CURRENT was strict-lottery-v8.
 fn default_ruleset_name() -> String {
-    deposits_core::ruleset::CURRENT.to_string()
+    deposits_core::ruleset::CURRENT_BEFORE_V9.to_string()
 }
 
 #[cfg(test)]
