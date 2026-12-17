@@ -452,11 +452,13 @@ async fn a_theft_is_confiscated_by_judges_that_heard_of_it_apart() {
     }
     assert!(w.confiscation().await);
     w.mine(1);
-    eprintln!("MEASURE outsider on judge 1, nothing answered: {:?}", w.convicts(1, 90).await);
-    // the signer turns out to have held the answer
-    w.signer.hold(&w.spent);
-    w.signer_looks().await;
-    eprintln!("MEASURE outsider on judge 1, answered since: {:?}", w.convicts(1, 91).await);
+    if std::env::var("DEPOSITS_OPEN_FINDINGS").is_ok() {
+        // OPEN (docs/ADVERSARIAL.md, "A challenge nobody was shown"): the signer held the answer all
+        // along, and an outsider now convicts the judges that confiscated in good faith
+        w.signer.hold(&w.spent);
+        w.signer_looks().await;
+        assert!(w.convicts(1, 91).await.is_err());
+    }
 }
 
 fn deposit(seed: u8) -> LedgerOperation {
@@ -477,8 +479,11 @@ fn deposit(seed: u8) -> LedgerOperation {
     }
 }
 
+/// OPEN (docs/ADVERSARIAL.md, "A dispute nobody was shown"): an operator and one member convict the
+/// other members of not having disputed a fraud they were never shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn measure_a_dispute_nobody_was_shown() {
+#[ignore = "an open finding: it fails"]
+async fn a_dispute_nobody_was_shown_convicts_no_member() {
     let mut w = Hidden::new().await;
     w.mine(200);
     let (op, accuser, third) = (kp(1), kp(31), kp(32));
@@ -547,11 +552,49 @@ async fn measure_a_dispute_nobody_was_shown() {
         sender: String::new(),
     };
     for i in 0..3 {
-        let done = w.judged(i, &p).await == Judged::Done;
-        eprintln!("MEASURE dereliction judge {i}: {done} {:?}", w.refuses(i));
-        eprintln!(
-            "MEASURE {:?}",
-            w.judges[i].node.verify_fraud_grounds(&p.broadcast, u64::MAX).await
-        );
+        w.judged(i, &p).await;
+        assert_eq!(w.refuses(i), None, "judge {i} entered");
     }
+}
+
+/// A member that waits for the answer is not derelict for it: no dereliction is proven on a lapsed
+/// challenge at all, its spent ledger being no part of what that proof is judged by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_waits_is_not_derelict() {
+    let w = Hidden::new().await;
+    w.nobody_can_answer();
+    w.mine(400);
+    let fraud = w.proof(w.at).broadcast.proof;
+    let judges: Vec<Keypair> = w.judges.iter().map(|j| j.kp).collect();
+    let mut on = w.own.clone();
+    let qb = on.updates.last().unwrap().clone();
+    let mut fork = w.own.clone();
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: qb.sequence_number,
+        reason: "unauthorized_vault_spend".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: Some(fraud.proof_hash()),
+        fraud_proof: None,
+    };
+    fork.push(&judges[0], enter, 1100, &[]);
+    let op = state(&on).fill_balance_commitments_at(deposit(97), 1101);
+    on.push(&w.signer.kp, op, 1101, &judges.iter().collect::<Vec<_>>());
+    let mut theirs = Chain::open(&judges[1], "bcrt1qown", 0, 0);
+    let op = state(&theirs).fill_balance_commitments_at(deposit(95), 1400);
+    theirs.push(&judges[1], op, 1400, &[]);
+    let p = deposits_core::fraud::make_dispute_dereliction_proof(
+        &judges[1].public_key(),
+        &theirs.id,
+        &fraud,
+        fork.updates.last().unwrap(),
+        &qb,
+        on.updates.last().unwrap(),
+        1,
+    );
+    let by = &w.judges[2];
+    by.hold(&on);
+    by.hold(&theirs);
+    let e = by.node.verify_fraud_grounds(&p, u64::MAX).await.unwrap_err();
+    assert!(e.contains("the original proof does not verify"), "{e}");
 }

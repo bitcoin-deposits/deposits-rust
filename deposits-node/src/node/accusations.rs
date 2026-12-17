@@ -94,6 +94,13 @@ fn answer_key(spent: &str, txid: &[u8; 32]) -> String {
     format!("{}:{}", spent.to_ascii_lowercase(), hex::encode(txid))
 }
 
+/// The height until which a judge at `tip` has no verdict on a lapsed proof that is otherwise valid, and
+/// whether it waits: `kept` is what it keeps for the spend, `w` the signers' window. Vector `answer_by.json`.
+fn answer_by(kept: Option<u32>, tip: u32, w: u32) -> (u32, bool) {
+    let until = kept.unwrap_or(tip.saturating_add(w));
+    (until, tip < until)
+}
+
 /// How the verdict on a lapsed proof starts whose signers may still answer.
 pub(crate) const MAY_ANSWER: &str = "the spend's signers may answer until block ";
 
@@ -185,10 +192,11 @@ impl crate::node::Node {
         let (spent, txid, anchor) = lapsed_challenge(proof)?;
         let key = answer_key(spent, &txid);
         let tip = self.wallet.get_block_height().unwrap_or(0);
-        if let Some(until) = self.with_answer_by(|held| (held.get(&key).copied(), false)) {
-            return (tip < until).then_some(until);
+        let kept = self.with_answer_by(|held| (held.get(&key).copied(), false));
+        let (until, waits) = answer_by(kept, tip, w);
+        if kept.is_some() {
+            return waits.then_some(until);
         }
-        let until = tip.saturating_add(w);
         let FraudEvidence::UnauthorizedVaultSpend {
             challenge_update: Some(challenge),
             ..
@@ -393,6 +401,35 @@ impl crate::node::Node {
                         ((), std::mem::replace(&mut a.judged, judged == Judged::Done) != a.judged)
                     }
                 });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod answer_by_tests {
+    use super::answer_by;
+
+    /// The shared vector (DEP-06 §Spend challenge, "The window is the judge's own").
+    #[test]
+    fn a_judge_waits_from_when_the_challenge_was_published() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/answer_by.json")).unwrap();
+        for c in v["cases"].as_array().unwrap() {
+            let mut kept: Option<u32> = None;
+            for s in c["steps"].as_array().unwrap() {
+                let n = |k: &str| s[k].as_u64().map(|x| x as u32);
+                let mut waits = None;
+                if let Some(end) = n("challenged") {
+                    kept = kept.or(Some(end));
+                } else {
+                    let (until, w) = answer_by(kept, n("proof").unwrap(), n("w").unwrap());
+                    waits = Some(w);
+                    if s["unpublished"].as_bool() != Some(true) {
+                        kept = kept.or(Some(until));
+                    }
+                }
+                assert_eq!((kept, waits), (n("until"), s["waits"].as_bool()), "{}", c["name"]);
             }
         }
     }

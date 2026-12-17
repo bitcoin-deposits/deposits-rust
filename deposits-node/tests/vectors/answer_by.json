@@ -1,0 +1,119 @@
+{
+ "description": "DEP-06 §Spend challenge, \"The window is the judge's own\": the height T until which a judge has no verdict on a lapsed proof that is otherwise valid. Each case is one judge and one spend; its steps are in order. `challenged`: the judge's own challenge of it, whose window ends at `end`. `proof`: it is shown such a proof at its tip `tip` and can publish the challenge the proof carries (`unpublished`: it cannot), the signers' window being `w`. `until` is the T kept after the step (null: none), `waits` whether it still has no verdict.",
+ "cases": [
+  {
+   "name": "shown a proof: the window runs from then",
+   "steps": [
+    {
+     "proof": 1000,
+     "w": 72,
+     "until": 1072,
+     "waits": true
+    },
+    {
+     "proof": 1071,
+     "w": 72,
+     "until": 1072,
+     "waits": true
+    },
+    {
+     "proof": 1072,
+     "w": 72,
+     "until": 1072,
+     "waits": false
+    }
+   ]
+  },
+  {
+   "name": "it challenged the spend itself",
+   "steps": [
+    {
+     "challenged": 1000,
+     "until": 1000,
+     "waits": null
+    },
+    {
+     "proof": 999,
+     "w": 72,
+     "until": 1000,
+     "waits": true
+    },
+    {
+     "proof": 1000,
+     "w": 72,
+     "until": 1000,
+     "waits": false
+    }
+   ]
+  },
+  {
+   "name": "its own challenge, after a proof, changes nothing",
+   "steps": [
+    {
+     "proof": 1000,
+     "w": 72,
+     "until": 1072,
+     "waits": true
+    },
+    {
+     "challenged": 1090,
+     "until": 1072,
+     "waits": null
+    },
+    {
+     "proof": 1072,
+     "w": 72,
+     "until": 1072,
+     "waits": false
+    }
+   ]
+  },
+  {
+   "name": "a challenge it could not publish starts nothing",
+   "steps": [
+    {
+     "proof": 1000,
+     "w": 72,
+     "unpublished": true,
+     "until": null,
+     "waits": true
+    },
+    {
+     "proof": 1072,
+     "w": 72,
+     "until": 1144,
+     "waits": true
+    },
+    {
+     "proof": 1144,
+     "w": 72,
+     "until": 1144,
+     "waits": false
+    }
+   ]
+  },
+  {
+   "name": "another window, by the spent ledger's terms",
+   "steps": [
+    {
+     "proof": 1000,
+     "w": 160,
+     "until": 1160,
+     "waits": true
+    },
+    {
+     "proof": 1159,
+     "w": 160,
+     "until": 1160,
+     "waits": true
+    },
+    {
+     "proof": 1160,
+     "w": 160,
+     "until": 1160,
+     "waits": false
+    }
+   ]
+  }
+ ]
+}
