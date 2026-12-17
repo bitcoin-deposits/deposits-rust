@@ -1862,15 +1862,33 @@ async fn a_gap_on_the_relay_is_said_and_asked_for_alone() {
     assert_eq!(again.standing(), format!("verified through seq {}", c.updates.len() - 1));
     let views = Views::read(&w, &[id(&c)], dir.path()).await;
     assert_eq!(views.outcome(&id(&c), &transfer_id).await, LockOutcome::Pending);
-    // a stranger, or one who once had a seat, cannot have us think there is a gap
-    let mut stranger = c.clone();
-    stranger.updates.push(c.updates[gap].clone());
-    stranger.updates.last_mut().unwrap().sequence_number += 100;
-    stranger.push(&kp(66), open(91), 31, &[]);
-    publish_old(&net, &stranger.updates[stranger.updates.len() - 1..]).await;
-    again.ask_again_now();
-    again.refresh(&w).await;
-    assert_eq!(again.goes_on(), None);
+    // An update far past the tip on one that nobody has seen. A stranger's, or one by a member alone,
+    // is no gap; its operator's is.
+    let far = |by: &Keypair| {
+        let mut l = c.clone();
+        l.push(by, open(91), 31, &[]);
+        l.updates.last_mut().unwrap().sequence_number += 50;
+        l.push(by, open(92), 31, &[]);
+        l.updates.pop().unwrap()
+    };
+    let end = c.updates.len() as u64 + 50;
+    for (by, goes_on) in [(&kp(66), None), (&m[0], None), (&kp(OP), Some(end + 1))] {
+        w.broadcast_ledger_update(&far(by)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        again.ask_again_now();
+        again.refresh(&w).await;
+        let log = std::fs::read_to_string(kept_file(&dir, &c, "log")).unwrap();
+        let line = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, deposits_core::TlvEncode::tlv_encode(&far(by)));
+        assert!(log.contains(&line), "it was read");
+        assert_eq!(again.goes_on(), goes_on);
+    }
+    // What was pending as far as it was read is still to be claimed: a courier that has paid leg 2 has
+    // until leg 1's timeout. What it does not see is not known, and nothing is spent on it.
+    let views = Views::read(&w, &[id(&c)], dir.path()).await;
+    assert_eq!(views.available(&id(&c), &deposit(PAYER)).await, None);
+    assert_eq!(views.pending_to(&id(&c), &deposit(US)).await.len(), 1);
+    assert_eq!(views.outcome(&id(&c), &transfer_id).await, LockOutcome::Pending);
+    assert_eq!(views.outcome(&id(&c), &[0x77; 32]).await, LockOutcome::Unread);
 }
 
 /// Two programs on one directory (a swap maker, and a wallet command) write to the same log. A state

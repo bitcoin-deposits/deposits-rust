@@ -302,20 +302,30 @@ impl Reader {
     }
 
     /// The highest sequence of an update past the chain's end that stands on one we do not have: the
-    /// ledger goes on, and what it says now is not known. Only whoever may write there counts, its
-    /// operator and its quorum: a member of long ago could have us wait for ever.
+    /// ledger goes on, and what it says now is not known. Its operator wrote it, or a majority of its
+    /// quorum cosigned it: one member alone, who can sign anything at any sequence, would have every
+    /// reader believe that for ever.
     pub fn goes_on(&self) -> Option<u64> {
-        self.loose().map(|b| b.u.sequence_number).max()
+        let l = self.ledger.as_ref().ok()?;
+        let writer = x_only(&l.state.parent_pubkey);
+        let quorum: HashSet<_> = l.state.quorum_members.iter().map(|m| x_only(&m.pubkey)).collect();
+        let vouched = |u: &SignedLedgerUpdate| {
+            let by: HashSet<_> = u.cosignatures.iter().map(|c| x_only(&c.cosigner_pubkey)).collect();
+            x_only(&u.operator_id) == writer
+                || !quorum.is_empty() && by.intersection(&quorum).count() * 2 > quorum.len()
+        };
+        let loose = self.loose().filter(|b| vouched(&b.u));
+        loose.map(|b| b.u.sequence_number).max()
     }
 
-    /// The lowest sequences missing between the chain's end and [`goes_on`](Self::goes_on), at most
-    /// `most`.
+    /// The lowest sequences missing between the chain's end and the updates past it that stand on one we
+    /// do not have, whoever of the ledger's writers they are by; at most `most`.
     pub fn missing(&self, most: usize) -> Vec<u64> {
-        let (Some(to), Ok(l)) = (self.goes_on(), &self.ledger) else {
+        let had: HashSet<u64> = self.loose().map(|b| b.u.sequence_number).collect();
+        let (Some(to), Ok(l)) = (had.iter().max(), &self.ledger) else {
             return Vec::new();
         };
-        let had: HashSet<u64> = self.loose().map(|b| b.u.sequence_number).collect();
-        let lacks = (l.state.sequence + 1..to).filter(|seq| !had.contains(seq));
+        let lacks = (l.state.sequence + 1..*to).filter(|seq| !had.contains(seq));
         lacks.take(most).collect()
     }
 

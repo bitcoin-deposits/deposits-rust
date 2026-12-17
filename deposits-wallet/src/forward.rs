@@ -181,14 +181,15 @@ impl Views {
         self.view(ledger_id)?.lock().await.operator()
     }
 
+    /// The transfers pending to `deposit`, as far as the chain was read.
     pub async fn pending_to(&self, ledger_id: &str, deposit: &[u8; 16]) -> Vec<PendingTransfer> {
-        self.of(ledger_id, |l| {
-            let all = l.state.pending_transfers.values();
-            let to_us = all.filter(|t| t.destination_deposit_id == *deposit);
-            Some(to_us.cloned().collect())
-        })
-        .await
-        .unwrap_or_default()
+        let Some(view) = self.view(ledger_id) else {
+            return Vec::new();
+        };
+        let view = view.lock().await;
+        let all = view.verified().map(|l| l.state.pending_transfers.values());
+        let to_us = all.into_iter().flatten().filter(|t| t.destination_deposit_id == *deposit);
+        to_us.cloned().collect()
     }
 
     pub async fn outcome(&self, ledger_id: &str, transfer_id: &[u8; 32]) -> LockOutcome {
@@ -237,10 +238,11 @@ fn outcome_in(view: &LedgerView, transfer_id: &[u8; 32]) -> LockOutcome {
     match view.ended(transfer_id) {
         Some(Ended::Completed(revealed)) => LockOutcome::Completed(revealed),
         Some(Ended::Failed) => LockOutcome::Failed,
-        // it goes on, and we cannot read how: a lock we do not see may be there, one that was
-        // pending may have been opened
-        None if view.goes_on().is_some() => LockOutcome::Unread,
+        // (Also when the ledger goes on and we cannot read how: a lock to us that was opened or
+        // lapsed since is claimed for nothing, one that was not has to be claimed in time.)
         None if ledger.state.pending_transfers.contains_key(transfer_id) => LockOutcome::Pending,
+        // one we do not see may be there
+        None if view.goes_on().is_some() => LockOutcome::Unread,
         None => LockOutcome::Absent,
     }
 }
