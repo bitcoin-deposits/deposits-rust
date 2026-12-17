@@ -239,10 +239,9 @@ impl Files {
             .truncate(false)
             .write(true)
             .open(self.path("settled"))?;
-        // over whatever was written after the last state was kept
-        let end = (self.rows * ROW) as u64;
-        f.set_len(end)?;
-        f.seek(SeekFrom::Start(end))?;
+        // Over whatever was written after the last state was kept, and not cut short: the state may
+        // be one another program kept meanwhile, of the same chain further on.
+        f.seek(SeekFrom::Start((self.rows * ROW) as u64))?;
         f.write_all(&rows)?;
         f.sync_data()?;
         self.digest.input(&rows);

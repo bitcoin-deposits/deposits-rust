@@ -104,36 +104,57 @@ pub trait Chains: LedgerSide {
     ) -> impl Future<Output = Vec<PendingTransfer>> + Send;
 }
 
-/// The verified chains of the ledgers a program of ours works on.
-pub struct Views(HashMap<String, tokio::sync::Mutex<LedgerView>>);
+/// The verified chains of the ledgers a program of ours works on. One that is being read for the
+/// first time since the start is none of it yet: what is asked about it has no answer, at once, and
+/// the work on the others goes on.
+pub struct Views(HashMap<String, Arc<tokio::sync::OnceCell<tokio::sync::Mutex<LedgerView>>>>);
+
+/// How long a start waits for the ledgers to be read: that of one read before takes a second, the
+/// first time a long one is read many minutes.
+const START_WAITS: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl Views {
+    /// Read them, side by side. Returns when all are read, or after [`START_WAITS`]: the rest go on
+    /// being read.
     pub async fn read(
-        reader: &NostrTransport,
+        reader: &Arc<NostrTransport>,
         ledger_ids: &[String],
         data_dir: &std::path::Path,
     ) -> Self {
-        let mut views = HashMap::new();
+        let (mut views, mut reading) = (HashMap::new(), tokio::task::JoinSet::new());
         for id in ledger_ids {
-            let view = LedgerView::read(reader, id, Some(data_dir)).await;
-            eprintln!(
-                "  ledger {}...: {}",
-                &id[..16.min(id.len())],
-                view.standing()
-            );
-            views.insert(id.clone(), tokio::sync::Mutex::new(view));
+            let cell = Arc::new(tokio::sync::OnceCell::new());
+            if views.insert(id.clone(), cell.clone()).is_some() {
+                continue; // named twice
+            }
+            let (reader, id, dir) = (reader.clone(), id.clone(), data_dir.to_path_buf());
+            reading.spawn(async move {
+                let view = LedgerView::read(&reader, &id, Some(&dir)).await;
+                let short = &id[..16.min(id.len())];
+                eprintln!("  ledger {short}...: {}", view.standing());
+                let _ = cell.set(tokio::sync::Mutex::new(view));
+            });
         }
+        let all = async { while reading.join_next().await.is_some() {} };
+        if tokio::time::timeout(START_WAITS, all).await.is_err() {
+            eprintln!("  {} ledger(s) still being read; going on with the others", reading.len());
+        }
+        reading.detach_all();
         Self(views)
+    }
+
+    fn view(&self, ledger_id: &str) -> Option<&tokio::sync::Mutex<LedgerView>> {
+        self.0.get(ledger_id)?.get()
     }
 
     /// What `f` makes of the ledger, if its chain is verified to its end.
     async fn of<T>(&self, ledger_id: &str, f: impl FnOnce(&Ledger) -> Option<T>) -> Option<T> {
-        let view = self.0.get(ledger_id)?.lock().await;
+        let view = self.view(ledger_id)?.lock().await;
         f(view.verified().filter(|_| view.goes_on().is_none())?)
     }
 
     pub async fn refresh(&self, reader: &NostrTransport, ledger_id: &str) {
-        if let Some(v) = self.0.get(ledger_id) {
+        if let Some(v) = self.view(ledger_id) {
             v.lock().await.refresh(reader).await;
         }
     }
@@ -157,7 +178,7 @@ impl Views {
 
     /// The ledger's operator, as its chain names it.
     pub async fn operator(&self, ledger_id: &str) -> Option<PublicKey> {
-        self.0.get(ledger_id)?.lock().await.operator()
+        self.view(ledger_id)?.lock().await.operator()
     }
 
     pub async fn pending_to(&self, ledger_id: &str, deposit: &[u8; 16]) -> Vec<PendingTransfer> {
@@ -171,7 +192,7 @@ impl Views {
     }
 
     pub async fn outcome(&self, ledger_id: &str, transfer_id: &[u8; 32]) -> LockOutcome {
-        match self.0.get(ledger_id) {
+        match self.view(ledger_id) {
             Some(v) => outcome_in(&*v.lock().await, transfer_id),
             None => LockOutcome::Unread,
         }
@@ -184,8 +205,8 @@ impl Views {
         source: &[u8; 16],
         script: &str,
     ) -> Result<Option<[u8; 32]>, String> {
-        let Some(view) = self.0.get(ledger_id) else {
-            return Err("not one of our ledgers".into());
+        let Some(view) = self.view(ledger_id) else {
+            return Err("not one of our ledgers, or still being read".into());
         };
         let view = view.lock().await;
         match view.lock_behind(source, script) {
@@ -942,6 +963,20 @@ mod tests {
     use super::*;
 
     const TIP: u32 = 1000;
+
+    /// A ledger still being read has no answer yet, and is not waited for: "no such lock" would have
+    /// us pay twice, and waiting would hold up the work on the others.
+    #[tokio::test]
+    async fn a_ledger_still_being_read_is_unread() {
+        let views = Views([("l".to_string(), Arc::default())].into());
+        let key = SecretKey::from_slice(&[9; 32]).unwrap();
+        let reader = NostrTransport::new(key, vec![]).await.unwrap();
+        views.refresh(&reader, "l").await;
+        assert_eq!(views.outcome("l", &LEG1).await, LockOutcome::Unread);
+        assert!(views.own_lock("l", &[1; 16], "s").await.is_err());
+        assert_eq!(views.available("l", &[1; 16]).await, None);
+        assert_eq!(views.transfer_fees("l", &[1; 16]).await, None);
+    }
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const LEG1: [u8; 32] = [1; 32];

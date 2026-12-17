@@ -21,6 +21,7 @@ use deposits_core::messages::LedgerOperation;
 use deposits_core::tlv::{TlvDecode, TlvEncode};
 use deposits_core::SignedLedgerUpdate;
 use deposits_nostr::NostrTransport;
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -36,7 +37,7 @@ pub struct LedgerView {
     files: Option<Files>,
     /// How many of the newest updates stay in memory.
     keep: usize,
-    /// How much of the log we have read or written.
+    /// How much of the log we know, from its start: nobody else's lines are in it unread.
     log: u64,
     /// The tip that was kept, until a relay is found to have it.
     unconfirmed: Option<(u64, [u8; 32])>,
@@ -54,9 +55,6 @@ const NEWEST: usize = 1000;
 
 /// How many missing updates are asked for at once.
 const MISSING: usize = 50;
-
-/// How many updates are judged at a time: no more are in memory decoded.
-const AT_ONCE: usize = 4000;
 
 /// The x-only form nostr signs events with.
 pub fn nostr_key(pk: &PublicKey) -> nostr_sdk::PublicKey {
@@ -120,7 +118,7 @@ impl LedgerView {
         let (mut reread, mut whole, mut settled) = (false, false, false);
         let mut fresh = fresh.into_iter().peekable();
         loop {
-            let some: Vec<_> = fresh.by_ref().take(AT_ONCE).collect();
+            let some: Vec<_> = fresh.by_ref().take(self.at_once()).collect();
             let more = fresh.peek().is_some();
             if whole {
                 // it is judged with all the rest, once the log has it
@@ -145,6 +143,11 @@ impl LedgerView {
         reread
     }
 
+    /// How many updates are judged at a time: no more are in memory decoded.
+    fn at_once(&self) -> usize {
+        4 * self.keep
+    }
+
     /// Append to the log.
     fn log_also(&mut self, updates: &[SignedLedgerUpdate]) {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -161,13 +164,29 @@ impl LedgerView {
         let dir = path.parent().map_or(Ok(()), std::fs::create_dir_all);
         let mut log = std::fs::OpenOptions::new();
         let written = dir
-            .and_then(|_| log.create(true).append(true).open(&path))
+            .and_then(|_| log.create(true).read(true).append(true).open(&path))
             .and_then(|mut f| {
+                use std::os::unix::fs::FileExt;
+                let before = f.metadata()?.len();
+                // A line a crash cut short would take the next one with it.
+                let mut last = [b'\n'];
+                if before > 0 {
+                    f.read_exact_at(&mut last, before - 1)?;
+                }
+                if last != [b'\n'] {
+                    text.insert(0, '\n');
+                }
                 f.write_all(text.as_bytes())?;
-                f.metadata()
+                Ok((before, f.metadata()?.len()))
             });
         match written {
-            Ok(now) => self.log = now.len(),
+            // Another program of ours on the same directory (a wallet command beside a swap maker)
+            // may have written to it too: what we did not read, the next start is to.
+            Ok((before, now)) => {
+                if before == self.log && now == before + text.len() as u64 {
+                    self.log = now;
+                }
+            }
             Err(e) => self.keep_nothing(&e.to_string()),
         }
     }
@@ -189,6 +208,19 @@ impl LedgerView {
         if let Err(e) = files.settle(updates, &mut self.facts) {
             self.keep_nothing(&e.to_string());
         }
+    }
+
+    /// What tells the log's updates from others.
+    fn in_log(&self) -> HashSet<[u8; 32]> {
+        let lines = self.files.as_ref().map(|f| Lines::open(&f.path("log"), 0));
+        let Some(Ok(mut lines)) = lines else {
+            return HashSet::new();
+        };
+        let mut had = HashSet::new();
+        while let Some(line) = lines.next_of(1).pop() {
+            had.insert(line_hash(&line));
+        }
+        had
     }
 
     /// Keep the state if updates were `settled`; if none were and too many are in memory (they came
@@ -220,19 +252,50 @@ impl LedgerView {
     /// Judge all of the log anew, as someone who reads it for the first time.
     fn judge_anew(&mut self) {
         tracing::info!("ledger {}: judging all of it again", self.ledger_id);
-        let Some(files) = &mut self.files else {
+        self.nothing_kept();
+        self.judge_log(0);
+    }
+
+    fn nothing_kept(&mut self) {
+        if let Some(files) = &mut self.files {
+            let _ = files.unsettle();
+        }
+        self.reader = Reader::new(&self.ledger_id).keep_newest(self.keep);
+        self.facts = Facts::default();
+    }
+
+    /// Judge the log from byte `from` on, in the order of the sequence numbers and a part at a time.
+    fn judge_log(&mut self, from: u64) {
+        let Some(files) = &self.files else { return };
+        let log = files.path("log");
+        let Ok((index, end)) = index_of(&log, from) else {
             return;
         };
-        let _ = files.unsettle();
-        let lines = read_lines(&files.path("log"), 0).unwrap_or_default();
-        let mut reader = Reader::new(&self.ledger_id).keep_newest(self.keep);
-        reader.take(decode_authentic_all(&lines));
+        self.log = end;
+        let (mut settled, mut whole) = (false, false);
+        for part in index.chunks(self.at_once()) {
+            // checked again: a file is only a file
+            let lines = read_at(&log, part).unwrap_or_default();
+            let taken = self.reader.take(decode_authentic_all(&lines));
+            settled |= !taken.settled.is_empty();
+            whole = taken.whole;
+            self.settle(&taken.settled);
+            if whole {
+                break;
+            }
+        }
+        if !whole {
+            self.keep_if(settled);
+            return;
+        }
+        // A branch to judge leaves the chain below what is in memory: all of it at once, then.
+        self.nothing_kept();
+        let (index, end) = index_of(&log, 0).unwrap_or_default();
+        self.log = end;
+        let lines = read_at(&log, &index).unwrap_or_default();
+        self.reader.take(decode_authentic_all(&lines));
         drop(lines);
-        self.facts = Facts::default();
-        let settled = reader.settle_now();
-        self.reader = reader;
-        self.settle(&settled);
-        self.keep_state();
+        self.keep_if(false);
     }
 
     /// Ask the relays for what is new and judge it.
@@ -347,13 +410,35 @@ impl LedgerView {
 
     /// Whether everything has to be read again ([`deposits_core::chain::Taken::reread`]).
     async fn fetch(&mut self, transport: &NostrTransport, since: Option<u64>) -> bool {
-        match transport
-            .fetch_ledger_updates_since(&self.ledger_id, since)
-            .await
-        {
-            Ok((updates, newest)) => {
+        // What came, until it is too much to hold: then in the log, to be judged from there.
+        let (mut came, mut spooled): (Vec<SignedLedgerUpdate>, Option<HashSet<[u8; 32]>>) = (vec![], None);
+        let id = self.ledger_id.clone();
+        let newest = transport
+            .ledger_history_pages(&id, since, |page| {
+                let mut page = decode_authentic_all(&page);
+                page.retain(|u| u.ledger_id_hex() == id);
+                came.extend(page);
+                if self.files.is_some() && came.len() > self.at_once() {
+                    let had = spooled.get_or_insert_with(|| self.in_log());
+                    came.retain(|u| had.insert(line_hash(&u.tlv_encode())));
+                    self.log_also(&came);
+                    came.clear();
+                }
+            })
+            .await;
+        match newest {
+            Ok(newest) => {
                 self.unanswered = None;
-                let reread = self.take(updates);
+                let reread = if let Some(mut had) = spooled {
+                    came.retain(|u| had.insert(line_hash(&u.tlv_encode())));
+                    self.log_also(&came);
+                    drop((came, had));
+                    self.judge_anew();
+                    false
+                } else {
+                    came.sort_by_key(|u| u.sequence_number);
+                    self.take(came)
+                };
                 // No later than now: an event is dated by whoever signs it, and one dated next
                 // year would have us ask for nothing that comes before it.
                 let now = std::time::SystemTime::now()
@@ -395,7 +480,6 @@ impl LedgerView {
             let _ = files.unsettle();
             return;
         };
-        self.log = length;
         let kept = files.load().and_then(|(kept, hashes, facts, read)| {
             if read > length {
                 return Err("the log is shorter than when the state was kept".into());
@@ -414,33 +498,8 @@ impl LedgerView {
                 0
             }
         };
-        self.load_log(from);
+        self.judge_log(from);
         self.unconfirmed = self.reader.last().map(|u| (u.sequence_number, u.chain_hash()));
-    }
-
-    /// Judge the log from byte `from` on.
-    fn load_log(&mut self, from: u64) {
-        let Some(files) = &self.files else { return };
-        let Ok(mut lines) = Lines::open(&files.path("log"), from) else {
-            return;
-        };
-        let (mut settled, mut whole) = (false, false);
-        loop {
-            // checked again: a file is only a file
-            let some = lines.next_of(AT_ONCE);
-            if some.is_empty() || whole {
-                break;
-            }
-            let taken = self.reader.take(decode_authentic_all(&some));
-            settled |= !taken.settled.is_empty();
-            whole = taken.whole;
-            self.settle(&taken.settled);
-        }
-        if whole {
-            self.judge_anew();
-        } else {
-            self.keep_if(settled);
-        }
     }
 
     /// The ledger, if its chain was built.
@@ -505,9 +564,9 @@ impl LedgerView {
         let mut all = Vec::new();
         if let (Some(files), true) = (&self.files, self.reader.settled() > 0) {
             let mut lines = Lines::open(&files.path("log"), 0)?;
-            let mut had = std::collections::HashSet::new();
+            let mut had = HashSet::new();
             loop {
-                let some = lines.next_of(AT_ONCE);
+                let some = lines.next_of(self.at_once());
                 if some.is_empty() {
                     break;
                 }
@@ -606,8 +665,50 @@ impl Lines {
     }
 }
 
-fn read_lines(path: &Path, from: u64) -> std::io::Result<Vec<Vec<u8>>> {
-    Ok(Lines::open(path, from)?.next_of(usize::MAX))
+/// Where a line of the log is: its update's sequence, its first byte, its length.
+type Place = (u64, u64, usize);
+
+/// Where the updates in the log from byte `from` on are, by sequence, and where its last line ends.
+fn index_of(path: &Path, from: u64) -> std::io::Result<(Vec<Place>, u64)> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use std::io::{BufRead, Seek};
+    let mut f = std::fs::File::open(path)?;
+    f.seek(std::io::SeekFrom::Start(from))?;
+    let mut f = std::io::BufReader::with_capacity(1 << 20, f);
+    let (mut places, mut at, mut line) = (Vec::new(), from, Vec::new());
+    loop {
+        line.clear();
+        let read = f.read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            break; // the end, or a line still being written
+        }
+        let update = BASE64.decode(line.trim_ascii()).ok();
+        if let Some(u) = update.and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok()) {
+            places.push((u.sequence_number, at, read));
+        }
+        at += read as u64;
+    }
+    places.sort_unstable();
+    Ok((places, at))
+}
+
+/// The updates at `places`, decoded from base64.
+fn read_at(path: &Path, places: &[Place]) -> std::io::Result<Vec<Vec<u8>>> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::File::open(path)?;
+    let mut lines = Vec::with_capacity(places.len());
+    for &(_, at, length) in places {
+        let mut line = vec![0; length];
+        f.read_exact_at(&mut line, at)?;
+        lines.extend(BASE64.decode(line.trim_ascii()).ok());
+    }
+    Ok(lines)
+}
+
+fn line_hash(encoded: &[u8]) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash};
+    sha256::Hash::hash(encoded).to_byte_array()
 }
 
 #[cfg(test)]

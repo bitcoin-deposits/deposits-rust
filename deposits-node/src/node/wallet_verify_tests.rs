@@ -1821,7 +1821,7 @@ async fn a_kept_tip_the_relay_does_not_have_is_read_again() {
 async fn a_gap_on_the_relay_is_said_and_asked_for_alone() {
     use deposits_wallet::forward::{LockOutcome, Views};
     let net = TestNet::new(100).await;
-    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let (dir, w) = (tempfile::tempdir().unwrap(), std::sync::Arc::new(publisher(&net).await));
     let mut c = longer(funded(&net), 14);
     let gap = c.updates.len();
     let m = members();
@@ -1871,4 +1871,192 @@ async fn a_gap_on_the_relay_is_said_and_asked_for_alone() {
     again.ask_again_now();
     again.refresh(&w).await;
     assert_eq!(again.goes_on(), None);
+}
+
+/// Two programs on one directory (a swap maker, and a wallet command) write to the same log. A state
+/// one of them keeps does not say that it read the other's lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_programs_on_one_directory_lose_nothing() {
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let c = longer(funded(&net), 24);
+    let n = c.updates.len();
+    let read = async || LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 5).await;
+    publish_old(&net, &c.updates[..n - 14]).await;
+    let mut maker = read().await;
+    // another program reads what the relay then has, and the relay loses some of that
+    let other = TestNet::new(100).await;
+    publish_old(&other, &c.updates[..n - 8]).await;
+    let o = publisher(&other).await;
+    LedgerView::read_keeping(&o, &id(&c), Some(dir.path()), 5).await;
+    for u in &c.updates[n - 8..] {
+        w.broadcast_ledger_update(u).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for _ in 0..3 {
+        maker.ask_again_now();
+        maker.refresh(&w).await;
+    }
+    assert_eq!(maker.goes_on(), Some(n as u64 - 1), "{}", maker.standing());
+    assert_eq!(tip(&read().await), c.updates.last().map(|u| u.chain_hash()));
+}
+
+/// A first read brings more than is held in memory: it goes to the log as it comes, newest first, and
+/// is judged from there in order. What a relay gives twice is in it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_first_read_goes_through_the_log() {
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let c = longer(funded(&net), 40);
+    let gap = 30;
+    let without: Vec<_> = c.updates.iter().filter(|u| u.sequence_number != gap).cloned().collect();
+    publish_old(&net, &without).await;
+    let lines = || {
+        let log = std::fs::read_to_string(kept_file(&dir, &c, "log")).unwrap();
+        log.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    let mut view = LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    assert_eq!(view.goes_on(), Some(39));
+    assert_eq!(view.last().unwrap().sequence_number, gap - 1);
+    assert_eq!(lines().len(), without.len());
+    // the same once more, and the one that was missing
+    std::fs::remove_file(kept_file(&dir, &c, "at")).unwrap();
+    publish_old(&net, &c.updates).await;
+    view = LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    assert_eq!(view.standing(), "verified through seq 39");
+    assert_eq!(lines().len(), c.updates.len());
+    let whole = deposits_core::chain::verified_ledger(&c.updates, &id(&c)).unwrap();
+    assert_eq!(view.verified().unwrap().state, whole.state);
+}
+
+/// What a first read of a long ledger off a relay takes, and whether the others wait for it. Two
+/// processes, so that each one's memory is its own: `ROLE=relay RECORDED=<updates in base64, one a
+/// line> TAKE=.. ADDR=127.0.0.1:port cargo test --release -p deposits-node --lib
+/// recorded_first_read -- --ignored --nocapture`, then `ROLE=reader ADDR=.. LEDGERS=<long>,<short>
+/// KEEP=<a directory>`. The relay gives the first 2,000 updates of the second file as the short one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn recorded_first_read() {
+    let var = |k: &str| std::env::var(k).unwrap();
+    let addr = var("ADDR");
+    if var("ROLE") == "relay" {
+        let files = var("RECORDED");
+        let take: usize = var("TAKE").parse().unwrap();
+        let mut ledgers = std::collections::HashMap::new();
+        for (path, take) in files.split(',').zip([take, 2000]) {
+            let (id, events) = recorded_events(path, take);
+            println!("{id}: {} updates", events.len());
+            ledgers.insert(id[..deposits_nostr::ledger_tag(&id).len()].to_string(), events);
+        }
+        println!("serving");
+        return serve_recorded(&addr, std::sync::Arc::new(ledgers)).await;
+    }
+    use deposits_wallet::forward::{LockOutcome, Views};
+    let dir = std::path::PathBuf::from(var("KEEP"));
+    let ids: Vec<String> = var("LEDGERS").split(',').map(str::to_string).collect();
+    let t = crate::nostr::NostrTransport::new(kp(9).secret_key(), vec![format!("ws://{addr}")]);
+    let t = std::sync::Arc::new(t.await.unwrap());
+    let began = std::time::Instant::now();
+    let memory = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let lines = status.lines().filter(|l| l.starts_with("VmHWM") || l.starts_with("VmRSS"));
+        lines.map(|l| l.replace('\t', " ")).collect::<Vec<_>>().join(", ")
+    };
+    let views = Views::read(&t, &ids, &dir).await;
+    println!("the courier serves after {:?}", began.elapsed());
+    let mut open = ids.clone();
+    while !open.is_empty() {
+        let mut still = vec![];
+        for id in open {
+            if views.outcome(&id, &[7; 32]).await == LockOutcome::Unread && views.operator(&id).await.is_none() {
+                still.push(id);
+            } else {
+                println!("{}: read after {:?}; {}", &id[..8], began.elapsed(), memory());
+            }
+        }
+        open = still;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let now = std::time::Instant::now();
+    views.refresh(&t, &ids[0]).await;
+    println!("one more refresh: {:?}", now.elapsed());
+}
+
+/// The updates in `path` as a relay's events, oldest first, and their ledger.
+fn recorded_events(path: &str, take: usize) -> (String, Vec<(u64, String, String)>) {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use deposits_core::TlvDecode;
+    use nostr_sdk::{EventBuilder, JsonUtil, Kind, Tag, TagKind};
+    use std::io::BufRead;
+    let lines = std::io::BufReader::new(std::fs::File::open(path).unwrap()).lines();
+    let lines = lines.map(|l| l.unwrap().trim_matches(['[', ']', ',', '"', ' ']).to_string());
+    let lines: Vec<String> = lines.filter(|l| !l.is_empty()).take(take).collect();
+    let update = |l: &String| SignedLedgerUpdate::tlv_decode(&BASE64.decode(l).unwrap()).unwrap();
+    let id = update(&lines[0]).ledger_id_hex();
+    let keys = nostr_sdk::Keys::generate();
+    let first = nostr_sdk::Timestamp::now().as_u64() - lines.len() as u64 - 1000;
+    let event = |(i, l): (usize, &String)| {
+        let seq = update(l).sequence_number.to_string();
+        let at = first + i as u64;
+        let tags = [
+            Tag::custom(TagKind::SingleLetter(deposits_nostr::TAG_LEDGER_ID), [deposits_nostr::ledger_tag(&id)]),
+            Tag::custom(TagKind::SingleLetter(deposits_nostr::TAG_SEQUENCE), [seq.clone()]),
+        ];
+        let e = EventBuilder::new(Kind::Custom(deposits_nostr::KIND_LEDGER_UPDATE), l.as_str())
+            .tags(tags)
+            .custom_created_at(nostr_sdk::Timestamp::from(at));
+        (at, seq, e.sign_with_keys(&keys).unwrap().as_json())
+    };
+    let events = std::thread::scope(|s| {
+        let size = lines.len().div_ceil(16);
+        let parts = lines.chunks(size).enumerate().map(|(n, part)| {
+            let event = &event;
+            s.spawn(move || part.iter().enumerate().map(|(i, l)| event((n * size + i, l))).collect::<Vec<_>>())
+        });
+        let parts: Vec<_> = parts.collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    (id, events)
+}
+
+/// A relay of those events alone: at most 500 an answer, by `#d`, `#n`, `since` and `until`.
+async fn serve_recorded(
+    addr: &str,
+    ledgers: std::sync::Arc<std::collections::HashMap<String, Vec<(u64, String, String)>>>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Ws;
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    while let Ok((tcp, _)) = listener.accept().await {
+        let ledgers = ledgers.clone();
+        tokio::spawn(async move {
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+            while let Some(Ok(m)) = ws.next().await {
+                let Ws::Text(text) = m else { continue };
+                let m: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                if m[0] != "REQ" {
+                    continue;
+                }
+                for f in &m.as_array().unwrap()[2..] {
+                    let Some(events) = f["#d"][0].as_str().and_then(|d| ledgers.get(d)) else { continue };
+                    let from = events.partition_point(|e| e.0 < f["since"].as_u64().unwrap_or(0));
+                    let to = events.partition_point(|e| e.0 <= f["until"].as_u64().unwrap_or(u64::MAX));
+                    let most = f["limit"].as_u64().unwrap_or(500).min(500) as usize;
+                    let seqs: Option<Vec<&str>> = f["#n"].as_array().map(|n| n.iter().filter_map(|n| n.as_str()).collect());
+                    let wanted = events[from..to.max(from)].iter().rev();
+                    let wanted = wanted.filter(|e| seqs.as_ref().is_none_or(|s| s.contains(&e.1.as_str())));
+                    for e in wanted.take(most) {
+                        let m = format!("[\"EVENT\",{},{}]", m[1], e.2);
+                        if ws.feed(Ws::Text(m.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let eose = format!("[\"EOSE\",{}]", m[1]);
+                if ws.send(Ws::Text(eose.into())).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
 }
