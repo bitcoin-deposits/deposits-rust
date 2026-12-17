@@ -43,19 +43,20 @@ impl From<u32> for Limits {
     }
 }
 
-/// QuorumBegin, DisputeEnter, DisputeAcquire, DisputeYield, DisputeArmed: what a dispute is read from.
-const DISPUTE_OPS: [&str; 5] = ["12", "54", "55", "56", "57"];
+/// LedgerOpen, QuorumBegin, DisputeEnter, DisputeAcquire, DisputeYield, DisputeArmed, ObligationRecord:
+/// what a dispute is read from.
+const DISPUTE_OPS: [u8; 7] = [1, 12, 54, 55, 56, 57, 106];
 /// Read of one party to a dispute at most: events, and bytes of them. One that publishes more arms for
 /// nothing there, and holds nobody up: the largest on record is 1,130 events, 1.1 MB, of one key on one
 /// ledger (regtest, every copy counted).
-const MOST_OF_ONE: Limits = Limits {
+pub(super) const MOST_OF_ONE: Limits = Limits {
     pages: 400,
     events: if cfg!(test) { 2_000 } else { 10_000 },
     bytes: 32_000_000,
 };
 /// Members asked by name whom only a QuorumBegin read in a flood seats. Any member can sign one that
 /// names as many as it likes; those our replica knows are asked first.
-const MOST_LEARNED: usize = 64;
+pub(super) const MOST_LEARNED: usize = 64;
 /// Read again from this long before the last finished read: clocks differ.
 const OVERLAP_SECS: u64 = 600;
 const PAGE: usize = 500;
@@ -176,7 +177,7 @@ pub(crate) async fn walk_relay(
     Walk::More
 }
 
-fn nostr_key(k: &bitcoin::secp256k1::PublicKey) -> Option<nostr_sdk::PublicKey> {
+pub(super) fn nostr_key(k: &bitcoin::secp256k1::PublicKey) -> Option<nostr_sdk::PublicKey> {
     nostr_sdk::PublicKey::from_slice(&k.x_only_public_key().0.serialize()).ok()
 }
 
@@ -217,7 +218,7 @@ impl Default for Read {
 impl Node {
     pub(crate) const WHOLE_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-    async fn walk_updates(
+    pub(super) async fn walk_updates(
         &self,
         ledger_id: &str,
         narrow: impl Fn(Filter) -> Filter,
@@ -300,7 +301,7 @@ impl Node {
             None => f,
         };
         let named: Vec<String> = match types {
-            [] => DISPUTE_OPS.map(String::from).to_vec(),
+            [] => DISPUTE_OPS.map(|t| t.to_string()).to_vec(),
             t => t.iter().map(|t| t.to_string()).collect(),
         };
         let typed = |f: Filter| from(f).custom_tag(crate::nostr::TAG_OP_TYPE, named.clone());
@@ -354,12 +355,28 @@ impl Node {
         &self,
         ledger_id: &str,
     ) -> Result<Vec<SignedLedgerUpdate>, (Vec<SignedLedgerUpdate>, String)> {
+        self.walk_dispute_of(ledger_id, &[]).await
+    }
+
+    /// [`Self::walk_dispute`], of the dispute's own updates alone.
+    pub(crate) async fn walk_dispute_ops(
+        &self,
+        ledger_id: &str,
+    ) -> Result<Vec<SignedLedgerUpdate>, (Vec<SignedLedgerUpdate>, String)> {
+        self.walk_dispute_of(ledger_id, &DISPUTE_OPS).await
+    }
+
+    async fn walk_dispute_of(
+        &self,
+        ledger_id: &str,
+        types: &[u8],
+    ) -> Result<Vec<SignedLedgerUpdate>, (Vec<SignedLedgerUpdate>, String)> {
         let Read {
             updates: mut all,
             end,
             flooders,
             ..
-        } = self.read_updates(ledger_id, &[], None).await;
+        } = self.read_updates(ledger_id, types, None).await;
         // Builder and voters stop at different points of a flood: neither counts its arm. Its entry
         // still gives the dispute its shape.
         if !flooders.is_empty() {

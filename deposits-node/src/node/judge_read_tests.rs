@@ -1,0 +1,238 @@
+//! A judge that holds no replica, and whatever can cut its reading short: it excuses an honest
+//! confiscation or says nothing yet, and never that it was none.
+
+use super::confiscation_rebuild::{outcomes_judged, Asker};
+use super::named_dispute_tests::{lapse_proof, Spread};
+use super::test_net::{cap, give, refuse, Chain, TestNode};
+use deposits_core::messages::LedgerOperation;
+use super::*;
+use bitcoin::Transaction;
+use nostr_sdk::{EventBuilder, Filter, Keys, Kind, Tag, Timestamp};
+
+/// All three enter and arm at the tip of a ledger `credits` updates longer than it need be, and one
+/// confiscates. The relay gives 500 events at a time, as real ones do.
+async fn confiscated(credits: u64) -> (Spread, Transaction, u32) {
+    let s = Spread::deep(credits).await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    cap(&s.net.relay, 500);
+    (s, tx, h)
+}
+
+async fn verdict(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> Option<bool> {
+    let n = &judge.node;
+    let mut said = n.confiscation_verdict(&s.id, tx, Some(h), Asker::Watch).await;
+    if said.is_none() {
+        outcomes_judged().await;
+        said = n.confiscation_verdict(&s.id, tx, Some(h), Asker::Watch).await;
+    }
+    said
+}
+
+/// A spend of the same vault that is no confiscation of it.
+fn theft(tx: &Transaction) -> Transaction {
+    let mut other = tx.clone();
+    other.output[0].value = bitcoin::Amount::from_sat(1_000);
+    other
+}
+
+fn of_sequences(f: &Filter) -> bool {
+    f.generic_tags.contains_key(&deposits_nostr::TAG_SEQUENCE)
+}
+
+/// The ledger's last updates published again `n` times by anyone (a node that heals does), newer than all
+/// there is: four pages that held only copies ended the read, and the ledger's beginning was never reached.
+fn published_again(s: &Spread, n: u64) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    let (keys, now) = (Keys::generate(), Timestamp::now().as_u64());
+    let last = &s.chain.updates[s.chain.updates.len() - 3..];
+    let copies = (0..n).map(|i| {
+        let u = &last[i as usize % 3];
+        EventBuilder::new(Kind::Custom(9100), STANDARD.encode(u.tlv_encode()))
+            .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+            .tag(Tag::parse(["n", &u.sequence_number.to_string()]).unwrap())
+            .tag(Tag::parse(["t", &u.message[2].to_string()]).unwrap())
+            .custom_created_at(Timestamp::from(now + 60 + i))
+            .sign_with_keys(&keys)
+            .unwrap()
+    });
+    give(&s.net.relay, copies.collect());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pages_of_copies_hide_nothing_from_a_judge() {
+    let (s, tx, h) = confiscated(0).await;
+    published_again(&s, 3_000);
+    let judge = s.net.node(77).await;
+    assert_eq!(verdict(&s, &judge, &theft(&tx), h).await, Some(false));
+    assert_eq!(verdict(&s, &judge, &tx, h).await, Some(true));
+}
+
+/// A member seats a quorum of its own on its fork before it arms, as each does that means to acquire. Those
+/// updates are of no operation a dispute is read by, and its arm chains back through them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_judge_reads_what_lies_between_an_entry_and_its_arm() {
+    let s = Spread::new().await;
+    for i in 0..2 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    super::named_dispute_tests::arms_after(&s, 2, s.tip, s.net.chain.tip(), 3).await;
+    let (tx, h) = s.confiscate(0).await;
+    cap(&s.net.relay, 500);
+    let judge = s.net.node(77).await;
+    assert_eq!(verdict(&s, &judge, &theft(&tx), h).await, Some(false));
+    assert_eq!(verdict(&s, &judge, &tx, h).await, Some(true));
+}
+
+/// The whole consequence, on a live node: it holds no replica of a long ledger that was honestly
+/// confiscated, and is a member of a ledger one of the signers operates. A proof that the confiscation was
+/// challenged and the challenge lapsed is published against that signer. The member disputed its ledger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_disputes_no_honest_signers_ledger() {
+    use super::acquisition_tests::with_vault;
+    use super::repeat_proof_tests::signed;
+    for stolen in [false, true] {
+        let (s, mut tx, h) = confiscated(600).await;
+        if stolen {
+            let other = super::named_dispute_tests::resigned(&s, &tx);
+            s.net.chain.swap(&tx, &other);
+            tx = other;
+        }
+        let mut m = s.net.node(78).await;
+        s.net.chain.fund(m.script(), 1_000_000_000);
+        let (signer, others) = (&s.ms[0], &s.ms[1..]);
+        let seat = |k: &TestNode, name: &str| (k.kp, hex::encode(Chain::open(&k.kp, name, 0, 0).id));
+        let mut quorum = vec![seat(&m, "bcrt1qown")];
+        quorum.extend(others.iter().map(|o| seat(o, "bcrt1qown")));
+        let accused = with_vault(&s.net, &signer.kp, "bcrt1qsigner", &quorum, 9000, 20_000_000_000, 30_000_000_000);
+        m.hold(&accused);
+        let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+        let joined = LedgerOperation::QuorumJoin {
+            operator_id: accused.opener,
+            ledger_id: hex::encode(accused.id),
+            membership_expires: 9000,
+        };
+        own.push(&m.kp, joined, 20, &[]);
+        m.hold(&own);
+        m.start().await;
+        let p = super::verified_inbound_tests::publisher(&s.net).await;
+        for u in &accused.updates {
+            p.broadcast_ledger_update(u).await.unwrap();
+        }
+        published_again(&s, 3_000);
+        let proof = lapse_proof(&s, &tx, h, signer, &hex::encode(accused.id));
+        p.broadcast_fraud_proof(&proof).await.unwrap();
+        // as its main loop does: what comes, what it missed, and what waits for a verdict, again
+        for _ in 0..4 {
+            while let Some(fp) = m.node.nostr.try_recv_fraud_proof() {
+                m.node.handle_fraud_proof(fp).await;
+            }
+            m.node.read_missed_proofs().await;
+            outcomes_judged().await;
+            s.net.mine(1, &[&m]);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let entered = signed(&s.net, &m, &accused).await.0;
+        assert_eq!(entered, usize::from(stolen), "stolen {stolen}");
+    }
+}
+
+/// The relay gives nothing to the requests `which` is true of, closing them or, `silent`, not answering:
+/// no verdict, and the right one once it answers again.
+async fn refused(which: fn(&Filter) -> bool, silent: bool) {
+    let (s, tx, h) = confiscated(0).await;
+    for (seed, spend) in [(77, &tx), (78, &theft(&tx))] {
+        let judge = s.net.node(seed).await; // what one has read it keeps
+        refuse(&s.net.relay, Some(Box::new(which)), silent);
+        let n = &judge.node;
+        let said = n.confiscation_verdict(&s.id, spend, Some(h), Asker::Watch).await;
+        assert_eq!(said, None);
+        refuse(&s.net.relay, None, false);
+        assert_eq!(verdict(&s, &judge, spend, h).await, Some(*spend == tx));
+        if silent {
+            return; // the wait is long
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_never_answers_gives_no_verdict() {
+    refused(|_| true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_closes_our_requests_gives_no_verdict() {
+    refused(|_| true, false).await;
+}
+
+/// The dispute is read, the ledger below it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_that_never_comes_gives_no_verdict() {
+    refused(of_sequences, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_refused_gives_no_verdict() {
+    refused(of_sequences, false).await;
+}
+
+/// No relay is connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_relay_gives_no_verdict() {
+    let (s, tx, h) = confiscated(0).await;
+    let judge = s.net.node(77).await;
+    let _ = judge.node.nostr.fetch_client().disconnect().await;
+    assert_eq!(verdict(&s, &judge, &tx, h).await, None);
+}
+
+/// A ledger longer than one call reads: no verdict meanwhile, and each call gets further.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_ledger_is_read_over_several_calls() {
+    let (s, tx, h) = confiscated(700).await;
+    let judge = s.net.node(77).await;
+    let (mut had, mut calls) = (0, 0);
+    loop {
+        let none = std::time::Duration::ZERO;
+        let (read, whole) = judge.node.relay_for_judge_within(&s.id, none).await;
+        calls += 1;
+        assert!(read.len() > had, "{calls}: {} after {had}", read.len());
+        had = read.len();
+        if whole {
+            break;
+        }
+        assert!(calls < 10);
+    }
+    assert!(calls >= 4, "{calls}");
+    assert_eq!(verdict(&s, &judge, &tx, h).await, Some(true));
+}
+
+/// A relay that has lost one update of the ledger has finished, and what it lacks is missing all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_the_relay_lost_gives_no_verdict_without_a_replica() {
+    let (s, tx, h) = confiscated(0).await;
+    let gone = Tag::parse(["n", &s.low.to_string()]).unwrap();
+    let mut lost = Vec::new();
+    let kept = std::sync::Mutex::new(&mut lost);
+    super::test_net::lose(&s.net.relay, |e| {
+        let it = e.kind == Kind::Custom(9100) && e.tags.iter().any(|t| *t == gone);
+        if it {
+            kept.lock().unwrap().push(e.clone());
+        }
+        it
+    });
+    assert!(!lost.is_empty());
+    let (judge, member) = (s.net.node(77).await, s.net.node(78).await);
+    member.hold(&s.chain);
+    for spend in [&tx, &theft(&tx)] {
+        assert_eq!(verdict(&s, &judge, spend, h).await, None);
+    }
+    assert_eq!(verdict(&s, &member, &theft(&tx), h).await, Some(false));
+    give(&s.net.relay, lost);
+    assert_eq!(verdict(&s, &judge, &theft(&tx), h).await, Some(false));
+    assert_eq!(verdict(&s, &judge, &tx, h).await, Some(true));
+}

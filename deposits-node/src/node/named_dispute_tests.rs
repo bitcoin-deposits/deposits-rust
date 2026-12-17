@@ -46,9 +46,18 @@ impl Spread {
         Self::with_behind(&[]).await
     }
 
+    /// The same, the ledger `credits` updates longer.
+    pub async fn deep(credits: u64) -> Spread {
+        Self::with(&[], credits).await
+    }
+
     /// The same, where the members `behind` hold the chain only to `low`, and so does the relay:
     /// the operator has kept the finished credit from them.
     pub async fn with_behind(behind: &[usize]) -> Spread {
+        Self::with(behind, 0).await
+    }
+
+    async fn with(behind: &[usize], credits: u64) -> Spread {
         // A ledger and coins of its own each time: what a node published, what it excused and what it
         // found of a pledge are remembered by txid for the whole process, and two equal worlds would
         // answer for each other.
@@ -116,6 +125,23 @@ impl Spread {
                 c.push(&op, step, h, &signers);
                 h += 1;
             }
+        }
+        let last = deposits_core::compute_deposit_id(&format!("pk({})", kp(98).public_key()));
+        let mut at = state(&c);
+        for n in 0..credits {
+            let mut txid = [0x77; 32];
+            txid[..8].copy_from_slice(&n.to_be_bytes());
+            let step = LedgerOperation::OnchainCredit {
+                txid,
+                vout: 0,
+                deposit_id: last,
+                amount: 1000,
+                funding_address: "bcrt1qfund".into(),
+                commitment: None,
+            };
+            let step = at.fill_balance_commitments_at(step, h);
+            c.push(&op, step.clone(), h, &signers);
+            at = at.apply_for(c.updates.last().unwrap(), &step).unwrap();
         }
         let vault = c
             .ops()
@@ -1400,15 +1426,15 @@ async fn settled(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> Opti
     again
 }
 
-/// Whether a lapsed challenge of `tx`, the confiscation confirmed at `h`, convicts `signer`: what
-/// any node makes of the proof that a lapse publishes against each of its signers.
-pub(super) async fn convicts(
+/// The proof that a lapsed challenge of `tx`, the confiscation confirmed at `h`, publishes against its
+/// signer `signer` on the ledger `accused` it operates. Mines past the lapse.
+pub(super) fn lapse_proof(
     s: &Spread,
-    judge: &TestNode,
     tx: &Transaction,
     h: u32,
     signer: &TestNode,
-) -> bool {
+    accused: &str,
+) -> deposits_core::fraud::FraudBroadcast {
     use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
     use deposits_core::TlvEncode;
     let challenger = kp(181);
@@ -1441,7 +1467,7 @@ pub(super) async fn convicts(
     let proof = FraudProof {
         proof_type: FraudProofType::UnauthorizedVaultSpend,
         accused: signer.pk().to_string(),
-        ledger_id: hex::encode(Chain::open(&signer.kp, "bcrt1qown", 0, 0).id),
+        ledger_id: accused.into(),
         evidence: FraudEvidence::UnauthorizedVaultSpend {
             spent_ledger_id: s.id.clone(),
             governing_quorumbegin_seq: qb.unwrap().sequence_number,
@@ -1452,11 +1478,23 @@ pub(super) async fn convicts(
             lapse_block_hash: Some(FakeChain::hash_at(h + 79)),
         },
     };
-    let broadcast = FraudBroadcast {
+    FraudBroadcast {
         embedding: None,
         causal_chain: vec![],
         proof,
-    };
+    }
+}
+
+/// Whether [`lapse_proof`] convicts `signer`: what any node makes of it.
+pub(super) async fn convicts(
+    s: &Spread,
+    judge: &TestNode,
+    tx: &Transaction,
+    h: u32,
+    signer: &TestNode,
+) -> bool {
+    let own = hex::encode(Chain::open(&signer.kp, "bcrt1qown", 0, 0).id);
+    let broadcast = lapse_proof(s, tx, h, signer, &own);
     let verdict = judge.node.verify_fraud_grounds(&broadcast, u64::MAX).await;
     eprintln!("the lapsed challenge against an honest signer: {verdict:?}");
     verdict.is_ok()
@@ -1534,7 +1572,7 @@ async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
 }
 
 /// `tx` paying one satoshi less, signed anew by whoever signed it: a theft its signers really made.
-fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
+pub(super) fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
     use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
     use bitcoin::taproot::{LeafVersion, TapLeafHash};
     let mut theft = tx.clone();
@@ -2130,6 +2168,11 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
 
 /// Member `i` enters the lapsed quorum at `lvs` by hand and arms, both dated `at`.
 async fn arms_by_hand(s: &Spread, i: usize, lvs: u64, at: u32) {
+    arms_after(s, i, lvs, at, 0).await
+}
+
+/// The same, with `adds` members seated on its fork before it arms.
+pub(super) async fn arms_after(s: &Spread, i: usize, lvs: u64, at: u32, adds: u8) {
     let by = &s.ms[i].kp;
     let (tip, hash) = s.ms[i].node.wallet.fetch_block_info().unwrap();
     let coin = s.net.chain.fund(s.ms[i].script(), 70_000_000);
@@ -2151,6 +2194,10 @@ async fn arms_by_hand(s: &Spread, i: usize, lvs: u64, at: u32) {
         at,
         &[],
     );
+    for n in 0..adds {
+        let seat = super::acquisition_tests::add(&c, by, &kp(200 + n), &"cd".repeat(32), None);
+        c.push(by, seat, at, &[]);
+    }
     c.push(
         by,
         LedgerOperation::DisputeArmed {

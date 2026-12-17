@@ -1294,16 +1294,6 @@ impl crate::node::Node {
         }
     }
 
-    /// What the relays have of a dispute on `ledger_id`, or of a rotation of it, and whether they
-    /// gave all of it.
-    pub(crate) async fn relay_for_judge(&self, ledger_id: &str) -> (Vec<SignedLedgerUpdate>, bool) {
-        match self.walk_dispute(ledger_id).await {
-            Ok(all) => (all, true),
-            // it can still excuse
-            Err((part, _)) => (part, false),
-        }
-    }
-
     /// [`crate::handler::DepositsHandler::whole_replica`], read off the async threads.
     pub(crate) async fn whole_replica(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
         let (handler, id) = (std::sync::Arc::clone(&self.handler), ledger_id.to_string());

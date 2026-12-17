@@ -696,6 +696,8 @@ pub struct Node {
     confiscation_ladders: Mutex<HashMap<String, (Vec<bitcoin::Transaction>, u32)>>,
     /// Ledgers whose dispute the relays have not finished giving us, and since when (unix).
     dispute_waits: Mutex<HashMap<String, u64>>,
+    /// What judges have read of ledgers' chains so far (judge_read.rs).
+    judge_chains: judge_read::ChainReads,
     /// The proofs (by hash) [`Node::read_missed_proofs`] has handled: its reads overlap.
     missed_proofs_handled: Mutex<std::collections::HashSet<String>>,
     /// The arm manifests we published, on disk too, and when we last looked for them on the relays.
@@ -971,6 +973,9 @@ pub mod write_ahead;
 mod manifests;
 #[cfg(test)]
 mod manifests_tests;
+mod judge_read;
+#[cfg(test)]
+mod judge_read_tests;
 mod missed;
 #[cfg(test)]
 mod missed_tests;

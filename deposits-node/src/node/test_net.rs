@@ -567,6 +567,27 @@ pub(crate) fn mute(url: &str, on: bool) {
     }
 }
 
+/// Relays, by url, and the requests each refuses ([`refuse`]): which, and whether it says so.
+type Refused = (Box<dyn Fn(&nostr_sdk::Filter) -> bool + Send>, bool);
+fn refusing() -> &'static Mutex<HashMap<String, Refused>> {
+    static M: OnceLock<Mutex<HashMap<String, Refused>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` give nothing to the requests `which` is true of: it closes them, as one that
+/// has had enough of us does, or with `silent` never answers. `None`: answer them all again.
+pub(crate) fn refuse(
+    url: &str,
+    which: Option<Box<dyn Fn(&nostr_sdk::Filter) -> bool + Send>>,
+    silent: bool,
+) {
+    let mut m = refusing().lock().unwrap();
+    match which {
+        Some(w) => m.insert(url.into(), (w, silent)),
+        None => m.remove(url),
+    };
+}
+
 type Withheld = fn(&nostr_sdk::Event) -> bool;
 /// Relays, by url, that never finish an answer ([`stall`]): what they leave out of it, and whether
 /// they only start at the next request a node sends another.
@@ -662,6 +683,13 @@ async fn spawn_relay_full(
                                     if muted().lock().unwrap().contains(&name)
                                         || !answers(asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed), &filters)
                                     {
+                                        continue;
+                                    }
+                                    let refused = refusing().lock().unwrap().get(&name)
+                                        .and_then(|(w, silent)| filters.iter().any(w).then_some(*silent));
+                                    if let Some(silent) = refused {
+                                        let no = RelayMessage::closed(subscription_id, "rate-limited: slow down");
+                                        if !silent && out.send(Ws::Text(no.as_json().into())).await.is_err() { return }
                                         continue;
                                     }
                                     // Each filter's newest `limit`, as a relay answers it.

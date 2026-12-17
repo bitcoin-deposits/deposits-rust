@@ -88,9 +88,10 @@ async fn recorded_spends() {
             found.dedup_by_key(|(t, _)| t.compute_txid());
             let mut out = Vec::new();
             for (tx, h) in found {
-                // no verdict while the outcomes of unjudged grounds are being tried: ask again after
+                // no verdict while the outcomes of unjudged grounds are being tried, or a long ledger is
+                // not read to its fork point: ask again after
                 let mut ok = judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch).await;
-                for _ in 0..3 {
+                for _ in 0..40 {
                     if ok.is_none() {
                         super::confiscation_rebuild::outcomes_judged().await;
                         ok = judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch).await;
