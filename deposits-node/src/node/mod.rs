@@ -837,6 +837,7 @@ pub(crate) mod acquisition_rules;
 pub mod armers;
 pub mod auto_tasks;
 pub mod confiscation_rebuild;
+pub(crate) mod consent_bounds;
 pub mod coordination;
 pub mod cosign_policy;
 pub mod cosign_restage;
@@ -848,6 +849,8 @@ pub(crate) mod second_dispute_tests;
 mod acquisition_tests;
 #[cfg(test)]
 mod named_dispute_tests;
+#[cfg(test)]
+mod recorded_spends;
 #[cfg(test)]
 mod offer_evidence_tests;
 #[cfg(test)]

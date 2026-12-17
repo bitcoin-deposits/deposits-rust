@@ -115,10 +115,9 @@ async fn cosign(m: &super::test_net::TestNode, c: &Chain, op: &Op) -> Result<(),
         "content_hash_hex": hex::encode(u.content_hash),
         "message_type": u.message_type,
     });
-    let (ok, _, e) = m
-        .node
-        .process_cosign_request(&request("cosign_update", c, params))
-        .await;
+    let mut req = request("cosign_update", c, params);
+    req.sender = kp(OP).x_only_public_key().0.to_string();
+    let (ok, _, e) = m.node.process_cosign_request(&req).await;
     if ok {
         Ok(())
     } else {

@@ -732,9 +732,17 @@ impl Node {
         }
 
         // Send the multicast request to the ledger
+        let attested = self
+            .operator_attestation()
+            .map_err(|e| CosignFailure::Failed(e.to_string()))?;
         let request_id = self
             .nostr
-            .send_ledger_request(ledger_id, "cosign_update", params)
+            .send_ledger_request_ext(
+                ledger_id,
+                "cosign_update",
+                params,
+                Some((&attested.0, &attested.1)),
+            )
             .await
             .map_err(|e| {
                 CosignFailure::Failed(format!("Failed to send co_sign request: {:?}", e))
@@ -964,6 +972,7 @@ impl Node {
             ledger_id: our_ledger_id.to_string(),
             tx,
         };
+        let attested = self.operator_attestation()?;
         let request_id = self
             .nostr
             .send_agent_request_noted(
@@ -971,6 +980,7 @@ impl Node {
                 member_ledger_id,
                 "consent_request",
                 params,
+                Some((&attested.0, &attested.1)),
                 |id| {
                     let mut pending = self.pending_consent_requests.lock().unwrap();
                     // what a failed publish, or an asker that gave up, left behind

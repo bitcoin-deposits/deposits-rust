@@ -2676,7 +2676,7 @@ impl NostrTransport {
         action: &str,
         params: serde_json::Value,
     ) -> Result<String, Error> {
-        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, |_| ())
+        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, None, |_| ())
             .await
     }
 
@@ -2688,6 +2688,7 @@ impl NostrTransport {
         ledger_id: &str,
         action: &str,
         params: serde_json::Value,
+        subkey_credential: Option<(&str, &str)>,
         note: impl FnOnce(&str),
     ) -> Result<String, Error> {
         let content = serde_json::to_string(&params)
@@ -2702,7 +2703,7 @@ impl NostrTransport {
             agent_pubkey.to_string()
         };
 
-        let event = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
+        let mut builder = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
             .tag(Tag::custom(
                 TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::P)),
                 [p_tag_value.as_str()],
@@ -2711,7 +2712,16 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_REQ),
                 [ledger_id],
             ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]))
+            .tag(Tag::custom(TagKind::custom("action"), [action]));
+        if let Some((account_xonly, attestation_sig)) = subkey_credential {
+            builder = builder
+                .tag(Tag::custom(
+                    TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::V)),
+                    [account_xonly],
+                ))
+                .tag(Tag::custom(TagKind::custom("va"), [attestation_sig]));
+        }
+        let event = builder
             .sign_with_keys(&self.keys)
             .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
 

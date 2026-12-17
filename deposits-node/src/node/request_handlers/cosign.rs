@@ -554,6 +554,13 @@ impl Node {
                 );
             }
         };
+        // DEP-04 §Who may ask: its operator's word, as our replica has it once it caught up. The
+        // request carries no signature of the operator's, and a stranger's draft at the next
+        // sequence, once signed, is the one a separate signer remembers: it refused the operator's
+        // own there for good, and the ledger stood still (2026-12-17).
+        if let Err(why) = self.check_asked_by_operator(request) {
+            return (false, None, Some(why));
+        }
         let target_operator_id = Some(target_operator_id);
         let operator_ledger_arc = Some(operator_ledger_arc);
 
@@ -1181,6 +1188,8 @@ impl Node {
                         // (capped at `history_retain`): decide on the whole chain, or a rotating
                         // QuorumBegin is judged as a fresh one whose new outpoint must already be
                         // on chain (signet soak, 2026-11-14: every reference rotation refused).
+                        // Only the custody rows of the part on disk: a rotation is judged by
+                        // nothing else, and whoever asks has 30 s.
                         snap.and_then(|(history, state)| {
                             let history = if deposits_core::rotation_order::rotating_quorum_begin_seq(
                                 &history,
@@ -1189,7 +1198,7 @@ impl Node {
                             {
                                 history
                             } else {
-                                self.handler.complete_history(&request.ledger_id, history)
+                                self.handler.custody_history(&request.ledger_id, history)
                             };
                             deposits_core::rotation_order::rotating_quorum_begin_seq(&history)
                                 .map(|_| (history, state))
@@ -1208,7 +1217,7 @@ impl Node {
                             tracing::warn!("Refusing cosign: {}", msg);
                             return (false, None, Some(msg));
                         }
-                        let history = self.handler.complete_history(&request.ledger_id, history);
+                        let history = self.handler.custody_history(&request.ledger_id, history);
                         // DEP-03 §Rotation ordering: the unsigned rungs, rebuilt byte for byte.
                         let rungs: Vec<bitcoin::Transaction> = request
                             .params
@@ -1348,9 +1357,12 @@ impl Node {
                         };
                         let judged = match held {
                             Some((history, state)) => {
-                                let history =
-                                    self.handler.complete_history(&request.ledger_id, history);
-                                self.check_new_vault(&operation, &state, &history)
+                                self.check_new_vault_of(
+                                    &request.ledger_id,
+                                    &operation,
+                                    &state,
+                                    history,
+                                )
                             }
                             None => Err("not yet: no replica of this ledger".into()),
                         };
