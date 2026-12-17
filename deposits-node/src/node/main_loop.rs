@@ -3100,6 +3100,7 @@ impl Node {
             // Fraud proofs parked while our replica was behind, judged again
             // once the updates they rest on have arrived.
             self.rejudge_parked_fraud_proofs().await;
+            self.drive_accusations().await;
 
             // Check for outbound messages (non-blocking)
             while let Ok(outbound) = self.outbound_rx.lock().unwrap().try_recv() {

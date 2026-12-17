@@ -905,91 +905,17 @@ pub async fn recovery_start(args: &[String]) -> Result<(), Box<dyn std::error::E
 
     // Fetch and validate ledger from Nostr
     println!("Fetching ledger from Nostr...");
-    let client = get_or_create_client(&relay_url).await?;
-
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
-
-    // Decode and sort updates
-    let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
-    for event in events.iter() {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                updates.push(update);
-            }
-        }
-    }
-    updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
-    updates.dedup_by(|a, b| {
-        a.sequence_number == b.sequence_number
-            && a.operator_id == b.operator_id
-            && a.content_hash == b.content_hash
-    });
-
+    let transport = NostrTransportBuilder::new(secret_key)
+        .relay(&relay_url)
+        .build()
+        .await?;
+    let updates = transport.fetch_ledger_updates(&ledger_id).await?;
     println!("  Found {} updates", updates.len());
 
-    // Validate the hash chain to find the violation
-    let mut last_valid_hash = [0u8; 32];
-    let mut last_valid_sequence: i64 = -1;
-    let mut violation_details = String::new();
-    let mut violation_sequence: Option<u64> = None;
-
-    for update in &updates {
-        let expected_seq = (last_valid_sequence + 1) as u64;
-        if update.sequence_number != expected_seq && last_valid_sequence >= 0 {
-            violation_details = format!(
-                "Sequence gap at seq {}: expected {}, got {}",
-                update.sequence_number, expected_seq, update.sequence_number
-            );
-            violation_sequence = Some(update.sequence_number);
-            break;
-        }
-
-        let expected_prev = if update.sequence_number == 0 {
-            [0u8; 32]
-        } else {
-            last_valid_hash
-        };
-
-        if update.previous_hash != expected_prev {
-            violation_details = format!(
-                "Hash chain broken at seq {}: expected {}..., got {}...",
-                update.sequence_number,
-                hex::encode(&expected_prev[..4]),
-                hex::encode(&update.previous_hash[..4])
-            );
-            violation_sequence = Some(update.sequence_number);
-            break;
-        }
-
-        let computed_hash = update.compute_hash();
-        if computed_hash != update.content_hash {
-            violation_details = format!(
-                "Invalid hash at seq {}: computed {}..., stored {}...",
-                update.sequence_number,
-                hex::encode(&computed_hash[..4]),
-                hex::encode(&update.content_hash[..4])
-            );
-            violation_sequence = Some(update.sequence_number);
-            break;
-        }
-
-        // Chain links via chain_hash() (folds in operator_signature),
-        // not content_hash. See `commit_staged` in deposits-core/src/ledger.rs
-        // which sets `state.chain_tip_hash = update.chain_hash()`.
-        last_valid_hash = update.chain_hash();
-        last_valid_sequence = update.sequence_number as i64;
-    }
+    let read = read_fault(&updates, &ledger_id)?;
+    let last_valid_sequence_u64 = read.last_valid.sequence_number;
+    let last_valid_hash = read.last_valid.chain_hash();
+    let (violation_sequence, violation_details) = read.fault.clone().unzip();
 
     if violation_sequence.is_none() {
         println!();
@@ -998,11 +924,7 @@ pub async fn recovery_start(args: &[String]) -> Result<(), Box<dyn std::error::E
         return Ok(());
     }
 
-    let last_valid_sequence_u64 = if last_valid_sequence >= 0 {
-        last_valid_sequence as u64
-    } else {
-        0
-    };
+    let violation_details = violation_details.unwrap_or_default();
 
     println!();
     println!("Violation detected!");
@@ -1016,10 +938,6 @@ pub async fn recovery_start(args: &[String]) -> Result<(), Box<dyn std::error::E
 
     // Publish dispute to Nostr
     println!("Publishing dispute to Nostr...");
-    let transport = NostrTransportBuilder::new(secret_key)
-        .relay(&relay_url)
-        .build()
-        .await?;
 
     // publish_dispute takes &dyn Signer post phase-3; wrap the
     // CLI-derived secret in a LocalSigner.
@@ -1126,79 +1044,14 @@ pub async fn recovery_agree(args: &[String]) -> Result<(), Box<dyn std::error::E
     // Independently validate the ledger
     println!("Independently validating ledger...");
 
-    let client = get_or_create_client(&relay_url).await?;
-
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
-
-    // Decode and sort updates
-    let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
-    for event in events.iter() {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                updates.push(update);
-            }
-        }
-    }
-    updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
-    updates.dedup_by(|a, b| {
-        a.sequence_number == b.sequence_number
-            && a.operator_id == b.operator_id
-            && a.content_hash == b.content_hash
-    });
-
+    let updates = transport.fetch_ledger_updates(&ledger_id).await?;
     println!("  Found {} updates", updates.len());
 
-    // Validate the hash chain
-    let mut last_valid_hash = [0u8; 32];
-    let mut last_valid_sequence: i64 = -1;
-    let mut found_violation = false;
+    let read = read_fault(&updates, &ledger_id)?;
+    let our_last_valid = read.last_valid.sequence_number;
+    let last_valid_hash = read.last_valid.chain_hash();
 
-    for update in &updates {
-        let expected_seq = (last_valid_sequence + 1) as u64;
-        if update.sequence_number != expected_seq && last_valid_sequence >= 0 {
-            found_violation = true;
-            break;
-        }
-
-        let expected_prev = if update.sequence_number == 0 {
-            [0u8; 32]
-        } else {
-            last_valid_hash
-        };
-
-        if update.previous_hash != expected_prev {
-            found_violation = true;
-            break;
-        }
-
-        let computed_hash = update.compute_hash();
-        if computed_hash != update.content_hash {
-            found_violation = true;
-            break;
-        }
-
-        last_valid_hash = update.chain_hash();
-        last_valid_sequence = update.sequence_number as i64;
-    }
-
-    let our_last_valid = if last_valid_sequence >= 0 {
-        last_valid_sequence as u64
-    } else {
-        0
-    };
-
-    if !found_violation {
+    if read.fault.is_none() {
         println!();
         println!("We did NOT find a violation. Ledger appears conforming.");
         println!("Not publishing agreement.");
@@ -1238,6 +1091,109 @@ pub async fn recovery_agree(args: &[String]) -> Result<(), Box<dyn std::error::E
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod fault_read_tests {
+    use super::*;
+
+    /// Over cl-deposits' `verified_chain.json`: the stranger's updates beside a chain, and a gap in it,
+    /// are no fault of its operator's; a rule break and a second update are, at their sequence.
+    #[test]
+    fn only_the_operators_own_fault_is_one() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/verified_chain.json")).unwrap();
+        let mut seen = 0;
+        for c in v["cases"].as_array().unwrap() {
+            let name = c["name"].as_str().unwrap();
+            let want = match name {
+                "without its LedgerOpen" | "only a stranger's LedgerOpen under this id" => Err(()),
+                // in the first two, beside a lock its quorum cosigned, one its operator signed alone
+                "the lock a majority cosigned, among the forged ones"
+                | "the operator's longer branch, uncosigned, against the cosigned update"
+                | "a cosigned update that breaks a rule, and one built on it" => Ok(Some(9)),
+                _ => Ok(None),
+            };
+            let updates: Vec<SignedLedgerUpdate> = c["updates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|u| {
+                    let b = hex::decode(u.as_str().unwrap()).unwrap();
+                    SignedLedgerUpdate::tlv_decode(&b).unwrap()
+                })
+                .collect();
+            let got = read_fault(&updates, c["ledger_id"].as_str().unwrap());
+            if let Ok(r) = &got {
+                let chain = c["chain"].as_array().unwrap();
+                let at = r.last_valid.sequence_number as usize;
+                assert_eq!(hex::encode(r.last_valid.chain_hash()), chain[at].as_str().unwrap());
+                let last = r.fault.as_ref().map_or(chain.len(), |(seq, _)| *seq as usize);
+                assert_eq!(at + 1, last, "{name}");
+            }
+            let got = got.map(|r| r.fault.map(|(seq, _)| seq)).map_err(|_| ());
+            assert_eq!(got, want, "{name}");
+            seen += 1;
+        }
+        assert!(seen >= 10, "{seen}");
+    }
+}
+
+/// What the relays prove of a ledger and of its operator's fault in it.
+struct FaultRead {
+    /// Who opened the ledger.
+    opener: PublicKey,
+    /// The last update before the fault, or the tip when there is none.
+    last_valid: SignedLedgerUpdate,
+    /// The sequence of the fault, and what it is.
+    fault: Option<(u64, String)>,
+}
+
+/// The ledger `ledger_id` as `updates` (whatever a relay returned under its tag) prove it, and the
+/// first fault of its operator's: an update its quorum cosigned that breaks a rule, or a second
+/// update of its own beside one on the chain. A gap in what was read is no fault, and nor is
+/// anything another key signed: any stranger's update read as a broken chain, and the commands below
+/// signed a dispute at a sequence the stranger chose (found 2026-12-16).
+fn read_fault(updates: &[SignedLedgerUpdate], ledger_id: &str) -> Result<FaultRead, String> {
+    use deposits_core::chain::{
+        first_rule_break, ledger_open_of, valid_chain_from_genesis, verified_ledger,
+    };
+    let of_it: Vec<SignedLedgerUpdate> = updates
+        .iter()
+        .filter(|u| hex::encode(u.ledger_id) == ledger_id && u.verify_authentic().is_ok())
+        .cloned()
+        .collect();
+    let (opener, reserves, genesis) =
+        ledger_open_of(&of_it, ledger_id).ok_or("No LedgerOpen that derives this ledger's id")?;
+    let history = verified_ledger(&of_it, ledger_id)?.history;
+    let signed = valid_chain_from_genesis(&of_it, Default::default(), opener, &reserves, genesis);
+    let broke = first_rule_break(&signed)?;
+    let twice = history
+        .iter()
+        .filter(|u| {
+            of_it.iter().any(|o| {
+                o.operator_id == u.operator_id
+                    && o.sequence_number == u.sequence_number
+                    && o.previous_hash == u.previous_hash
+                    && o.message != u.message
+            })
+        })
+        .map(|u| u.sequence_number)
+        .min()
+        .map(|seq| (seq, format!("its operator signed two updates at seq {seq}")));
+    let fault = [broke, twice]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(seq, _)| *seq);
+    let last_valid = match &fault {
+        Some((seq, _)) => history.iter().rfind(|u| u.sequence_number < *seq),
+        None => history.last(),
+    };
+    Ok(FaultRead {
+        opener,
+        last_valid: last_valid.ok_or("no update before the fault")?.clone(),
+        fault,
+    })
 }
 
 /// Show recovery status for a ledger
@@ -1338,87 +1294,25 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
     println!("Fetching ledger from Nostr...");
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
-
-    let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
-    for event in events.iter() {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
-                updates.push(update);
-            }
-        }
-    }
-
-    updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
-    updates.dedup_by(|a, b| {
-        a.sequence_number == b.sequence_number
-            && a.operator_id == b.operator_id
-            && a.content_hash == b.content_hash
-    });
-
+    let transport = NostrTransportBuilder::new(secret_key)
+        .relay(&relay_url)
+        .build()
+        .await?;
+    let updates = transport.fetch_ledger_updates(&ledger_id).await?;
     println!("  Found {} updates", updates.len());
 
-    if updates.is_empty() {
-        return Err("No ledger updates found".into());
-    }
-
-    let mut last_valid_sequence = 0u64;
-    let mut last_valid_hash = [0u8; 32];
-    let mut violation_details = String::new();
-    let mut original_operator = None;
-
-    for (idx, update) in updates.iter().enumerate() {
-        if idx == 0 {
-            original_operator = Some(update.operator_id);
-        }
-
-        if idx > 0 {
-            let prev = &updates[idx - 1];
-            if update.previous_hash != prev.content_hash {
-                violation_details = format!("Hash chain broken at seq {}", update.sequence_number);
-                break;
-            }
-        }
-
-        last_valid_sequence = update.sequence_number;
-        last_valid_hash = update.chain_hash();
-    }
-
-    if violation_details.is_empty() {
-        let dispute_filter = Filter::new()
-            .kind(Kind::Custom(KIND_LEDGER_DISPUTE))
-            .custom_tag(crate::nostr::TAG_LEDGER_ID, [ledger_id.as_str()])
-            .limit(10);
-
-        let disputes = client
-            .fetch_events(vec![dispute_filter], None)
-            .await
-            .map_err(|e| format!("Failed to fetch disputes: {}", e))?;
-
-        if disputes.is_empty() {
-            return Err(
-                "No violation found and no dispute published. Run 'recovery start' first.".into(),
-            );
-        }
-
-        violation_details = "Dispute published - preparing candidate branch".to_string();
-    }
+    let read = read_fault(&updates, &ledger_id)?;
+    let original_operator = read.opener;
+    let last_valid_sequence = read.last_valid.sequence_number;
+    let last_valid_hash = read.last_valid.chain_hash();
+    // Only the operator's own fault is one. Anybody publishes a dispute under a ledger's tag, and one
+    // made this member sign a `DisputeEnter` on a conforming ledger (found 2026-12-16).
+    let violation_details = (read.fault.map(|(_, why)| why))
+        .ok_or("No violation found: the ledger is conforming, whatever dispute is published of it.")?;
 
     println!("  Last valid sequence: {}", last_valid_sequence);
     println!("  Violation: {}", violation_details);
 
-    let original_operator = original_operator.ok_or("Could not determine original operator")?;
     println!(
         "  Original operator: {}...",
         &original_operator.to_string()[..16]
@@ -1488,7 +1382,7 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
@@ -1712,7 +1606,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
@@ -1983,7 +1877,7 @@ pub async fn recovery_dispute(args: &[String]) -> Result<(), Box<dyn std::error:
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
@@ -2676,7 +2570,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     let entropy_block = current_block_height + 6;
@@ -2946,7 +2840,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             .await?;
 
         publish_transport
-            .broadcast_ledger_update(&signed_update)
+            .publish_ledger_update_confirmed(&signed_update)
             .await?;
 
         println!();
@@ -3022,7 +2916,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             .await?;
 
         publish_transport
-            .broadcast_ledger_update(&signed_update)
+            .publish_ledger_update_confirmed(&signed_update)
             .await?;
 
         println!();
@@ -3229,7 +3123,7 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
         sign_once_record(&config, &signed_update)?;
 
         publish_transport
-            .broadcast_ledger_update(&signed_update)
+            .publish_ledger_update_confirmed(&signed_update)
             .await?;
 
         println!(
@@ -5444,7 +5338,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
@@ -5842,7 +5736,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
@@ -6874,30 +6768,18 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         );
     }
 
-    // Extract DisputeArmed participants + RCs.
-    let mut participants: Vec<(PublicKey, LotteryParticipant)> = Vec::new();
-    let mut rc_decls: std::collections::HashMap<PublicKey, ReplacementCollateral> =
-        std::collections::HashMap::new();
-    for u in &updates {
-        if let Ok(LedgerOperation::DisputeArmed {
-            commitment_hash,
-            target_reserves,
-            replacement_collateral,
-            ..
-        }) = LedgerOperation::tlv_decode(&u.message)
-        {
-            let xonly = u.operator_id.x_only_public_key().0;
-            if !participants.iter().any(|(_, p)| p.pubkey == xonly) {
-                participants.push((
-                    u.operator_id,
-                    LotteryParticipant::new(xonly, commitment_hash, target_reserves),
-                ));
-            }
-            if let Some(rc) = replacement_collateral {
-                rc_decls.insert(u.operator_id, rc);
-            }
-        }
-    }
+    // The lottery's participants and what each pledged, by the DEP-03 cut: as the signers read them.
+    let set = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &updates)?;
+    let rc_decls: std::collections::HashMap<PublicKey, ReplacementCollateral> = set
+        .participants
+        .iter()
+        .filter_map(|a| Some((a.key, a.collateral.clone()?)))
+        .collect();
+    let participants: Vec<(PublicKey, LotteryParticipant)> = set
+        .participants
+        .into_iter()
+        .map(|a| (a.key, a.participant))
+        .collect();
     if participants.is_empty() {
         return Err(format!(
             "only {} lottery participants — need at least 1",
@@ -6905,11 +6787,6 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         )
         .into());
     }
-    participants = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &updates)?
-        .participants
-        .into_iter()
-        .map(|a| (a.key, a.participant))
-        .collect();
     println!("  {} lottery participants", participants.len());
     println!("  {} replacement-collateral declarations", rc_decls.len());
 

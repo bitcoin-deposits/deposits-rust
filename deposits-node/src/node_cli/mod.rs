@@ -1178,7 +1178,7 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
     let mut published = 0;
 
     for ledger_id in ledger_ids {
-        let mut ad = match node.nostr.fetch_ledger_advertisement(&ledger_id).await {
+        let mut ad = match node.nostr.fetch_own_ledger_advertisement(&ledger_id).await {
             Ok(Some(ad)) => ad,
             Ok(None) => {
                 // No prior ad — this ledger has never been advertised. The
@@ -1282,6 +1282,9 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
                     .iter()
                     .map(|m| m.pubkey.to_string())
                     .collect();
+                // who answers and where the reserves are: never as an ad says, ours included
+                ad.operator_pubkey = hex::encode(l.operator_key().serialize());
+                ad.reserves_address = l.reserves_key().to_string();
                 (
                     l.reserves_amount(),
                     l.state.collateral_amount,
@@ -1295,6 +1298,9 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
             continue;
         };
 
+        if let Some(delegate) = node.nostr.delegate_pubkey() {
+            ad.delegate_pubkey = hex::encode(delegate.serialize());
+        }
         ad.reserves_amount_msats = reserves;
         ad.collateral_amount_msats = collateral;
         // obligations/headroom intentionally omitted — see comment at the
