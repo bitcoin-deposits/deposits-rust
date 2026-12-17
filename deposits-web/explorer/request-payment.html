@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-h1lze1MrnhJ7jULl0Xx4UWOCzIz5HC1+fZc1jh0NelE='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Request to Pay · deposits</title>
   <style>
@@ -228,8 +229,7 @@ function showInvoice(pr, amountSats, message, deposit, paymentHash) {
 // ── Payment detection ──────────────────────────────────────────────
 // When the invoice is paid the operator commits an InvoiceCredit (op type 30)
 // on the ledger, tagged with our deposit id and carrying the payment_hash
-// (TLV tag 14). Watch the relay for it and flip the UI to "paid". Best-effort
-// UX only — the payment itself doesn't depend on this.
+// (TLV tag 14). Watch the relay for it and say that one was published.
 let ws = null, watching = false, watchTimer = null;
 
 function decodeCredit(content) {
@@ -246,20 +246,19 @@ function decodeCredit(content) {
     return { ph, amt };
   } catch { return null; }
 }
-window.__rp = { decodeCredit, markPaid };  // exposed for tests
+window.__rp = { decodeCredit, creditPublished, watchPayment };  // exposed for tests
 
 function setWaiting() {
   $('status').className = 'status';
   $('status').innerHTML = '<span class="dot"></span> waiting for payment…';
 }
 
-function markPaid() {
+// Not "paid": anyone who has the invoice can publish such an event, the payer first of all, and this
+// page does not check who signed it. The invoice stays: it may yet be paid.
+function creditPublished() {
   stopWatch();
-  $('qr-wrap').style.display = 'none';
-  $('r-invoice').style.display = 'none';
-  $('copy').style.display = 'none';
-  $('status').className = 'status paid';
-  $('status').innerHTML = '<div class="paid-check">✓</div>paid';
+  $('status').className = 'status';
+  $('status').textContent = 'A credit for this invoice was published. It is NOT verified here, and anyone can publish one. Look at the balance in the wallet that holds this deposit before you hand anything over.';
 }
 
 function stopWatch() {
@@ -287,10 +286,8 @@ function watchPayment(deposit, paymentHash, amountMsats) {
         if (d[0] !== 'EVENT' || d[1] !== sub) return;
         const c = decodeCredit(d[2].content);
         if (!c) return;
-        // Prefer an exact payment_hash match; fall back to amount when the
-        // operator didn't forward attestations.
-        const hit = paymentHash ? (c.ph === paymentHash.toLowerCase()) : (c.amt === amountMsats);
-        if (hit) markPaid();
+        // An equal amount says nothing: without a payment hash there is nothing to look for.
+        if (paymentHash && c.ph === paymentHash.toLowerCase()) creditPublished();
       } catch {}
     };
     ws.onclose = () => { if (watching) setTimeout(connect, 3000); };

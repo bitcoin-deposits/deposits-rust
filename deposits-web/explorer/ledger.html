@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-HQtZMDCbeNU7AO0NaaRC6rjUOCoqV2LIPtEeCVB89bE='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Ledger · Deposits Explorer</title>
   <style>
@@ -368,7 +369,7 @@
 
     <div id="deposits-link" style="margin:0.25rem 0 0.5rem;"></div>
 
-    <h1 class="section-title">solvency audit</h1>
+    <h1 class="section-title">solvency</h1>
     <div id="audit-panel">
       <button id="audit-run" class="audit-run">compute solvency</button>
       <span class="audit-hint">verifies the ledger's chain from its first update and adds it up (wasm), as the <code>replay-ledger</code> CLI does; everything else on this page is as published, and anyone can publish</span>
@@ -546,6 +547,7 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
     return;
   }
 
+  const members = Array.isArray(ad.quorum_members) ? ad.quorum_members : [];
   // Quorum state derived strictly from messages we trust independently
   // of the operator's advertisement: the cosigned QuorumBegin (op 12)
   // gives `quorum_expiry`; the cross-operator Kind 39101 oracle stream
@@ -563,7 +565,7 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
   }
   document.getElementById('hero-meta').innerHTML = `
     ${quorumBadge(derivedState)}
-    ${ad.quorum_members?.length ? `<span class="badge q">Q=${ad.quorum_members.length}</span>` : ''}
+    ${Array.isArray(ad.quorum_members) && ad.quorum_members.length ? `<span class="badge q">Q=${ad.quorum_members.length}</span>` : ''}
     ${ad.access_control ? `<span class="badge gated">gated</span>` : ''}
     <span style="color:var(--fg-dim)">·</span>
     <span>${escapeHtml(ad.network || '')}</span>
@@ -585,7 +587,7 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
       <div class="card">
         <h3>annual fees</h3>
         <div class="big">${escapeHtml(fmt.bps(ad.annual_fee_bps))} <span style="font-size:0.85rem;color:var(--fg-muted);">+ ${escapeHtml(fmt.msats(ad.annualized_fixed_msats))}</span></div>
-        <div class="big-sub">period: ${ad.fee_period_blocks} blocks</div>
+        <div class="big-sub">period: ${escapeHtml(ad.fee_period_blocks)} blocks</div>
       </div>
       <div class="card">
         <h3>operator</h3>
@@ -601,10 +603,10 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
         ${quorumStatusBlock(quorumExpiry, chainTip)}
       </div>
       <div class="card">
-        <h3>quorum (${ad.quorum_members?.length || 0})</h3>
-        ${ad.quorum_members?.length ? `
+        <h3>quorum (${members.length})</h3>
+        ${members.length ? `
           <div class="quorum-list">
-            ${ad.quorum_members.map((m, i) => {
+            ${members.map((m, i) => {
               // Member's pubkey on the ad is 33-byte compressed (66
               // hex). Look up their member_ledger_id; link to it when
               // we found one. Until we have an operator view, we just
@@ -891,7 +893,7 @@ function vsRender() {
     let forkLink = '';
     const fp = vsState.forkPoints[u.branch];
     if (fp && u.seq === fp.branchSeq) {
-      forkLink = ` <a href="#seq=${fp.forkSeq}" class="forklink" style="color:${branchColor};" onclick="event.stopPropagation();">forked from #${fp.forkSeq}</a>`;
+      forkLink = ` <a href="#seq=${fp.forkSeq}" class="forklink" style="color:${branchColor};">forked from #${fp.forkSeq}</a>`;
     }
     html += `<div class="vs-row ${isExpanded ? 'active' : ''}" style="top:${top}px; height:${VS_ROW_H}px; border-left-color:${branchColor};" data-idx="${i}">
       <div class="top">
@@ -903,7 +905,7 @@ function vsRender() {
   }
   rows.innerHTML = html;
   rows.querySelectorAll('.vs-row').forEach(r => {
-    r.onclick = () => vsToggle(Number(r.dataset.idx));
+    r.onclick = (e) => { if (!e.target.closest('a')) vsToggle(Number(r.dataset.idx)); };
   });
 }
 
@@ -927,12 +929,13 @@ function vsToggle(idx) {
     <div class="head">
       <div class="title"><span style="color:var(--fg-dim);">#${u.seq}</span> <span style="color:${color};">${escapeHtml(u.opName)}</span></div>
       <div class="actions">
-        <a href="/update#event=${u.eventId}&relay=${encodeURIComponent(RELAY_URL)}">open ↗</a>
-        <button class="close" onclick="window._vsClose()">close</button>
+        <a href="/update#event=${encodeURIComponent(u.eventId)}&relay=${encodeURIComponent(RELAY_URL)}">open ↗</a>
+        <button class="close">close</button>
       </div>
     </div>
     <div class="submeta">${escapeHtml(time)} · block ${u.blockHeight} · hash ${u.curHash.slice(0, 16)}… · prev ${u.prevHash.slice(0, 16)}…</div>
     <pre class="hexdump">${hexDump(u.rawTlv)}</pre>`;
+  detail.querySelector('.close').onclick = closeDetail;
   detail.style.display = 'block';
   vsRender();
 }
@@ -944,7 +947,6 @@ function closeDetail() {
   history.replaceState(null, '', '#');
   vsRender();
 }
-window._vsClose = closeDetail;
 
 async function loadMoreOlder() {
   if (vsState.fetching || !vsState.hasMoreOlder) return;
@@ -1180,8 +1182,6 @@ async function main() {
   }
 
   renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip);
-  const auditBtn = document.getElementById('audit-run');
-  if (auditBtn) auditBtn.addEventListener('click', () => runAudit(ledgerId));
   const dl = document.getElementById('deposits-link');
   if (dl) {
     const frag = `ledger=${encodeURIComponent(ledgerId)}&relay=${encodeURIComponent(RELAY_URL)}`;

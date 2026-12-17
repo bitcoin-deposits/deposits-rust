@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-dEiWNn6drgFrnmuPNsAA8jqVR9Bm+6JoE2ixkheK7UY='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Deposits Explorer</title>
   <style>
@@ -402,7 +403,10 @@ async function main() {
   for (const e of events) {
     try {
       const ad = JSON.parse(e.content);
-      ad.signer_pubkey = e.pubkey;
+      // One that is none would end the page for all.
+      if (!/^[0-9a-f]{64}$/.test(ad.ledger_id)) continue;
+      for (const f of ['operator_name', 'operator_pubkey', 'network']) if (typeof ad[f] !== 'string') delete ad[f];
+      ad.signer_pubkey = String(e.pubkey);
       ads.push(ad);
     } catch {}
   }
@@ -495,7 +499,7 @@ async function main() {
               <div class="lid">${escapeHtml(fmt.short(ad.ledger_id, 32))}</div>
               <div class="row">
                 <span>${quorumBadge(ad.derived_quorum_state)} ${
-                  ad.quorum_members?.length ? `<span class="badge q">Q=${ad.quorum_members.length}</span>` : ''
+                  Array.isArray(ad.quorum_members) && ad.quorum_members.length ? `<span class="badge q">Q=${ad.quorum_members.length}</span>` : ''
                 } ${ad.access_control ? '<span class="badge gated">gated</span>' : ''}</span>
                 <span class="muted">${escapeHtml(ad.network || '')}</span>
               </div>
