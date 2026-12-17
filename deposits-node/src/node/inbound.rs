@@ -2522,7 +2522,7 @@ impl Node {
                 super::dispute::fork_for_dispute(&exact, true, &ours)
             {
                 tracing::info!("Not entering on proof {}: {}", &proof_hash_hex[..16], why);
-                return;
+                return Judged::Done;
             }
         }
 
