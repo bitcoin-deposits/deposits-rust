@@ -36,7 +36,68 @@ pub(crate) const UNBACKED_SHARE_BPS: u64 = 5000;
 /// the output, not its amount, so a payment the room cannot hold in full is credited what the
 /// room holds, and one it cannot hold at all 1 msat of this slack. The rest of such a payment
 /// stays with us on the chain, owed back to its payer by hand (logged); nothing refunds it.
-pub(crate) const REPEAT_CREDIT_SLACK_MSAT: u64 = 1000;
+///
+/// The slack is that many payments nobody was promised. Past it one is owed and cannot be
+/// credited, and from its due block we sign nothing: whoever makes that many has stopped the
+/// ledger. Each is an output of 330 sats or more and its fees, kept by us. So 1,000,000 msat (the
+/// default, 2026-12-16; it was 1000) makes it 1,000,000 payments and 330,000,000 sats, and costs
+/// 1000 sats of room. Operator policy, never judged: `DEPOSITS_REPEAT_CREDIT_SLACK_MSAT`, or
+/// `CLD_REPEAT_CREDIT_SLACK_MSAT` in cl-deposits, with the same default.
+pub(crate) fn repeat_credit_slack_msat() -> u64 {
+    slack_setting(
+        std::env::var("DEPOSITS_REPEAT_CREDIT_SLACK_MSAT")
+            .ok()
+            .as_deref(),
+    )
+}
+pub(crate) const DEFAULT_REPEAT_CREDIT_SLACK_MSAT: u64 = 1_000_000;
+
+/// A whole number below 2^64, else the default.
+pub(crate) fn slack_setting(text: Option<&str>) -> u64 {
+    text.and_then(|t| t.trim().parse().ok())
+        .unwrap_or(DEFAULT_REPEAT_CREDIT_SLACK_MSAT)
+}
+
+/// Whether to say that `left` msat of `slack` are left, `last` being what was left when we last
+/// did: when half is gone, and again each time half of what was left then is.
+pub(crate) fn slack_alarm(slack: u64, left: u64, last: Option<u64>) -> bool {
+    slack > 0 && left <= slack / 2 && last.is_none_or(|last| left < last && left <= last / 2)
+}
+
+/// Ledger id -> the slack left when we last said it runs out.
+pub(crate) static SAID: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// After a credit that leaves `left` msat of `ledger_id`'s reserves free: say so while there is
+/// time to act. Returns whether it did.
+pub(crate) fn note_slack(ledger_id: &str, left: u64) -> bool {
+    let slack = repeat_credit_slack_msat();
+    let mut said = SAID.lock().unwrap();
+    if left > slack / 2 {
+        said.remove(ledger_id);
+        return false;
+    }
+    if !slack_alarm(slack, left, said.get(ledger_id).copied()) {
+        return false;
+    }
+    said.insert(ledger_id.to_string(), left);
+    tracing::error!(
+        "WARNING: SLACK RUNNING OUT on ledger {}: {left} of {slack} msat left. Each payment to an \
+         offer that the ledger has no room for takes 1 msat of it; after the last, such a payment \
+         cannot be credited and stops the ledger. Unless you have just raised the setting or lost \
+         reserves, someone is paying offers again and again to do that: make room (more reserves, \
+         or deposits paid out) and make no new offers",
+        &ledger_id[..16.min(ledger_id.len())]
+    );
+    true
+}
+
+/// What the ledger can take for one payment: `room`, and what it has `free` with the slack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CreditRoom {
+    pub room: u64,
+    pub free: u64,
+}
 /// An offer still counts this many blocks past its deadline: its payment confirms by the
 /// deadline, and we may read it late.
 pub(crate) const OFFER_GRACE_BLOCKS: u32 = 6;
@@ -293,7 +354,7 @@ impl Node {
                 what,
                 state
                     .reserves_amount
-                    .saturating_sub(REPEAT_CREDIT_SLACK_MSAT),
+                    .saturating_sub(repeat_credit_slack_msat()),
                 owed,
                 open.iter()
                     .fold(accepted, |a, p| a.saturating_add(p.amount)),
@@ -314,17 +375,40 @@ impl Node {
         })
     }
 
-    /// What the ledger can still take for a payment to `offer` once every other promise is kept
-    /// and the slack is left alone: the offer's own maximum is held while it is open, and is this
-    /// payment's to use. `None` on a ledger not held to its reserves; an error while it is not known
+    /// What the ledger can still take for output `funding` of `sats`, a payment to `offer`, once
+    /// every other promise is kept and the slack is left alone. What the offer itself holds is this
+    /// payment's to use: its maximum while it is open, then what the watch read. Its first payment
+    /// was promised, so it is not cut short to keep the slack: that matters only where the slack
+    /// was raised, or reserves were lost, after the promise. `None` on a ledger not held to its reserves; an error while it is not known
     /// what residue the ledger must keep room for, when the payment is tried again.
-    pub(crate) fn offer_credit_room(&self, offer: &DepositOffer) -> Result<Option<u64>, String> {
+    pub(crate) fn offer_credit_room(
+        &self,
+        offer: &DepositOffer,
+        funding: &bitcoin::OutPoint,
+        sats: u64,
+    ) -> Result<Option<CreditRoom>, String> {
         let open = self.open_promises(&offer.ledger_id);
         let tip = self.wallet.get_block_height().unwrap_or(0);
-        let own = if Self::offer_open(offer, tip, self.load_offer_watch().scanned) {
+        let watch = self.load_offer_watch();
+        let status = self
+            .deposit_offers
+            .lock()
+            .unwrap()
+            .get(&offer.offer_id)
+            .map(|(_, s)| s.clone());
+        let txid = funding.txid.to_string();
+        let own = if Self::offer_open(offer, tip, watch.scanned) {
             offer.max_amount_sats.saturating_mul(1000)
         } else {
-            0
+            // each way `open_promises` holds this payment
+            let read = watch.owed.iter().any(|o| {
+                o.offer_id == hex::encode(offer.offer_id)
+                    && o.txid == txid
+                    && o.vout == funding.vout
+            });
+            let named = matches!(&status, Some(DepositOfferStatus::FundingReceived { txid: t, .. }) if *t == txid);
+            (u64::from(read) + u64::from(named))
+                .saturating_mul(sats.min(offer.max_amount_sats).saturating_mul(1000))
         };
         let (key, _) = match self.get_ledger_by_ledger_id(&offer.ledger_id) {
             Some(l) => l,
@@ -341,6 +425,9 @@ impl Node {
         {
             return Ok(None);
         }
+        // The offer's own record can lag the ledger after a crash, so the ledger is asked too.
+        let first = !matches!(status, Some(DepositOfferStatus::Completed { .. }))
+            && !ledger.credited_address(&offer.funding_address);
         let promised = open
             .iter()
             .fold(
@@ -348,13 +435,18 @@ impl Node {
                 |a, p| a.saturating_add(p.amount),
             )
             .saturating_sub(own);
-        Ok(Some(
-            state
-                .reserves_amount
-                .saturating_sub(REPEAT_CREDIT_SLACK_MSAT)
-                .saturating_sub(super::operations::ledger_obligation_msats(state))
-                .saturating_sub(promised),
-        ))
+        let free = state
+            .reserves_amount
+            .saturating_sub(super::operations::ledger_obligation_msats(state))
+            .saturating_sub(promised);
+        let room = free.saturating_sub(repeat_credit_slack_msat());
+        let full = sats.min(offer.max_amount_sats).saturating_mul(1000);
+        let room = if first && full <= own.min(free) {
+            full
+        } else {
+            room
+        };
+        Ok(Some(CreditRoom { room, free }))
     }
 
     /// An operator's own credit (an admin command) must leave room for what it has promised.
@@ -380,7 +472,7 @@ impl Node {
             "credit",
             state
                 .reserves_amount
-                .saturating_sub(REPEAT_CREDIT_SLACK_MSAT),
+                .saturating_sub(repeat_credit_slack_msat()),
             super::operations::ledger_obligation_msats(state),
             promised,
             amount,

@@ -4,7 +4,7 @@
 
 use super::swept_migration_tests::migrated;
 use super::*;
-use crate::node::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
+use crate::node::promise_policy::repeat_credit_slack_msat;
 use deposits_core::fraud::{FraudEvidence, FraudProof};
 use deposits_core::TlvEncode;
 use std::sync::atomic::Ordering;
@@ -122,7 +122,7 @@ async fn the_winner_credits_the_residue_under_its_new_quorum() {
     let w = world(|_| Vec::new()).await;
     let qb = w.settle(6).await.unwrap();
     let (_, reserves, _, _) = w.vault_of(&qb);
-    assert!(reserves >= OWED + 601_000 + REPEAT_CREDIT_SLACK_MSAT);
+    assert!(reserves >= OWED + 601_000 + repeat_credit_slack_msat());
     assert_eq!(w.credits().0, [0u64; 0], "nothing yet");
     assert!(w.pending());
     assert_eq!(

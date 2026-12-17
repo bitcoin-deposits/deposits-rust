@@ -520,7 +520,9 @@ async fn a_true_proof_among_more_than_wait_is_found() {
     }
     assert!(waiting.len() >= 128, "{}", waiting.len());
     for _ in 0..2000 {
-        // the crowd goes on faster than we judge
+        // The crowd goes on faster than we judge, but slower than a relay's page a second: of one
+        // second a relay gives its newest page and no more.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         for proof in more(2) {
             publish(proof).await;
         }
@@ -672,7 +674,7 @@ pub(super) fn offered(
         None,
         Network::Regtest,
     );
-    let offer = deposits_core::types::DepositOffer {
+    let mut offer = deposits_core::types::DepositOffer {
         operator_id: m.pk(),
         ledger_id: hex::encode(ledger.id),
         deposit_id: deposits_core::compute_deposit_id(&descriptor),
@@ -687,6 +689,9 @@ pub(super) fn offered(
         fees: None,
         transfer_fees: None,
     };
+    offer.operator_signature = Secp256k1::new()
+        .sign_schnorr_no_aux_rand(&Message::from_digest(offer.digest()), &m.kp)
+        .serialize();
     m.node
         .deposit_offers
         .lock()
@@ -962,7 +967,7 @@ async fn an_offer_paid_past_the_room_is_credited_what_the_room_holds() {
         .collect();
     assert_eq!(
         credits,
-        [9_000_000, 6_599_000, 1, 1],
+        [9_000_000, 5_600_000, 1, 1],
         "one in full, what the room had left, then 1 msat each from the slack"
     );
     for p in &paid {
