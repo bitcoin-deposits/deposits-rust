@@ -23,12 +23,20 @@
 //!   LNURL_NSEC          - Service key (hex or nsec) for signing Nostr requests
 //!   LNURL_RELAYS        - Comma-separated relay URLs
 //!   LNURL_DOMAIN        - Base domain (e.g. pay.example.com). Subdomains = ledger IDs.
+//!   LNURL_EXPLORER_HOST - The explorer's own name (default: ledgers.<domain>). It must lead to this gateway,
+//!                         and must be one where the web wallet was never used: a seed may still be stored
+//!                         where it was. Before 2026-12-17 every name that led here had the wallet, so if
+//!                         *.<domain> did, choose a name that did not.
 //!   LNURL_LISTEN        - HTTP listen address (default: 0.0.0.0:3000)
 //!   LNURL_MIN_SATS      - Minimum payment (default: 1)
 //!   LNURL_MAX_SATS      - Maximum payment (default: 1000000)
+//!
+//! Behind a proxy: it must pass the Host header on (nginx: `proxy_set_header Host $host;`). X-Forwarded-Host
+//! and Forwarded are not read, since anybody can send them: they put the explorer, for everyone behind a
+//! shared cache, on names where a wallet's seed is stored.
 
 use axum::{
-    extract::{Host, Path, Query, State},
+    extract::{Path, Query, State},
     http::{header, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{Html, IntoResponse, Json, Redirect},
     routing::get,
@@ -307,11 +315,61 @@ fn site(host: &str, state: &AppState) -> Site {
     }
 }
 
+/// The name a request was sent to: its `Host`, which only the sender's own browser and proxy set.
+struct AskedHost(String);
+
+#[axum::async_trait]
+impl<S: Sync> axum::extract::FromRequestParts<S> for AskedHost {
+    type Rejection = StatusCode;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, StatusCode> {
+        let mut named = parts.headers.get_all(header::HOST).iter();
+        let host = named.next().map(|h| h.to_str().map_err(|_| StatusCode::BAD_REQUEST)).transpose()?;
+        // HTTP/2 has it here; a request that says both says one name.
+        let target = parts.uri.authority().map(|a| a.as_str());
+        match (host, target, named.next()) {
+            (Some(h), Some(t), None) if !h.eq_ignore_ascii_case(t) => Err(StatusCode::BAD_REQUEST),
+            (Some(h), _, None) | (None, Some(h), None) => Ok(Self(h.to_string())),
+            _ => Err(StatusCode::BAD_REQUEST),
+        }
+    }
+}
+
+/// A setting that names a host, as browsers write it: in lower case, without the dot that may end it,
+/// with its port if it has one. Anything but a plain host name is an error.
+fn plain_host(setting: &str, value: &str) -> Result<String, String> {
+    let value = value.trim().to_lowercase();
+    let (host, port) = match value.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (value.as_str(), None),
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    let fits = host.len() <= 253
+        && host.split('.').all(label)
+        && port.is_none_or(|p| p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok());
+    if !fits {
+        return Err(format!("{setting} is {value:?}: give a host name, such as pay.example.com"));
+    }
+    Ok(port.map_or(host.to_string(), |p| format!("{host}:{p}")))
+}
+
 /// The explorer's host name: `LNURL_EXPLORER_HOST`, or `ledgers.<domain>`. Not one that had the wallet.
+/// `domain` is a [`plain_host`].
 fn explorer_host(set: Option<String>, domain: &str) -> Result<String, String> {
-    let host = set.unwrap_or_else(|| format!("ledgers.{domain}"));
+    let host = match set {
+        Some(host) => plain_host("LNURL_EXPLORER_HOST", &host)?,
+        None => format!("ledgers.{domain}"),
+    };
     let it = name(&host);
-    if it == name(domain) || it.starts_with("wallet.") || it.starts_with("explorer.") {
+    if it == name(domain) || ["wallet.", "explorer.", "www."].iter().any(|p| it.starts_with(p)) {
         return Err(format!(
             "LNURL_EXPLORER_HOST is {host}, where the web wallet was served: a seed may be stored there, \
              and any page of that name could read it. Give the explorer a name of its own"
@@ -381,10 +439,25 @@ fn only_json(mut answer: axum::response::Response) -> axum::response::Response {
     answer
 }
 
-/// Before every route: which of them the host has.
+/// Before every route: which of them the host has. What depends on the host is kept by no cache, which
+/// might give it to somebody who asked another: all but the explorer's scripts.
 async fn by_site(
     State(state): State<Arc<AppState>>,
-    Host(host): Host,
+    AskedHost(host): AskedHost,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let file = matches!(site(&host, &state), Site::Explorer | Site::Both) && is_script(request.uri().path());
+    let mut answer = of_site(state, host, request, next).await;
+    if !(file && matches!(answer.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)) {
+        answer.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    answer
+}
+
+async fn of_site(
+    state: Arc<AppState>,
+    host: String,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -551,7 +624,7 @@ fn web_assets_service(
 /// What no route has: a file of the explorer's (`by_site` lets no other name get here).
 async fn web_file(
     State(state): State<Arc<AppState>>,
-    Host(host): Host,
+    AskedHost(host): AskedHost,
     request: axum::extract::Request,
 ) -> axum::response::Response {
     use tower::ServiceExt;
@@ -580,7 +653,7 @@ fn assets() -> &'static StaticAssets {
 /// `deposit_id` is the 32-char hex deposit identifier (descriptor hash).
 async fn lnurlp_metadata(
     State(state): State<Arc<AppState>>,
-    Host(host): Host,
+    AskedHost(host): AskedHost,
     Path(deposit_id): Path<String>,
 ) -> Result<Json<LnurlPayResponse>, (StatusCode, Json<LnurlError>)> {
     let ledger_hex = extract_ledger_from_host(&host, &state.domain)
@@ -760,7 +833,7 @@ fn gift_unwrap_response(recipient: &Keys, event: &Event) -> Option<serde_json::V
 /// Creates an invoice via the operator's deposits-node. Ledger from Host subdomain.
 async fn lnurlp_callback(
     State(state): State<Arc<AppState>>,
-    Host(host): Host,
+    AskedHost(host): AskedHost,
     Path(deposit_id): Path<String>,
     Query(params): Query<CallbackParams>,
 ) -> Result<Json<CallbackResponse>, (StatusCode, Json<LnurlError>)> {
@@ -1353,6 +1426,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     let domain = std::env::var("LNURL_DOMAIN").unwrap_or_else(|_| "localhost:3000".to_string());
+    let domain = plain_host("LNURL_DOMAIN", &domain)?;
     let explorer_host = explorer_host(std::env::var("LNURL_EXPLORER_HOST").ok(), &domain)?;
     let listen = std::env::var("LNURL_LISTEN").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
     let min_sats: u64 = std::env::var("LNURL_MIN_SATS")
@@ -1369,7 +1443,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("  domain: {}", domain);
     log::info!(
         "  explorer: at {explorer_host} (LNURL_EXPLORER_HOST). That name has to lead here too, or there \
-         is no explorer: every other name sends its pages there"
+         is no explorer: every other name sends its pages there. If it led to this gateway before \
+         2026-12-17 (as *.{domain} would), somebody may have used the web wallet there: choose another"
     );
     log::info!("  web wallet (paused): /wallet on every name but the explorer's, and at wallet.{domain}");
     log::info!("  relays: {:?}", relay_urls);
@@ -1648,10 +1723,58 @@ mod one_site_a_host_tests {
 
     #[test]
     fn the_explorer_gets_no_name_that_had_the_wallet() {
-        for bad in ["example.com", "Example.com:443", "wallet.example.com", "explorer.example.com"] {
+        for bad in [
+            "example.com", "Example.com:443", "wallet.example.com", "explorer.example.com", "example.com.",
+            " example.com", "example.com ", "example.com.:443", "WALLET.example.com.", "www.example.com",
+            "https://example.com", "//example.com", "example.com/", "example.com\t", "exam ple.com", "",
+            "a@example.com", "example.com:", "example.com:x", ".example.com", "example.com..", "ex\u{e4}mple.com",
+        ] {
             assert!(explorer_host(Some(bad.into()), "example.com").is_err(), "{bad}");
         }
         assert_eq!(explorer_host(Some("see.example.org".into()), "example.com").unwrap(), "see.example.org");
+        assert_eq!(explorer_host(Some(" See.example.org.:8443".into()), "example.com").unwrap(), "see.example.org:8443");
+        // the domain is put in the same form first, so that nothing differs from it by its spelling
+        for domain in ["example.com.", " example.com", "EXAMPLE.com"] {
+            assert_eq!(plain_host("LNURL_DOMAIN", domain).unwrap(), "example.com", "{domain:?}");
+        }
+        for bad in ["https://example.com", "example.com/pay", ""] {
+            assert!(plain_host("LNURL_DOMAIN", bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A shared cache keeps one answer for a name: nobody but the one who asks may choose which.
+    #[tokio::test]
+    async fn only_the_host_header_names_the_site_and_no_cache_keeps_it() {
+        let app = gateway("example.com");
+        let there = "ledgers.example.com";
+        for (by, value) in [
+            ("x-forwarded-host", there.to_string()),
+            ("forwarded", format!("host={there}")),
+            ("x-host", there.into()),
+            ("x-original-host", there.into()),
+            ("x-forwarded-server", there.into()),
+        ] {
+            let ask = Request::builder().uri("/ledger").header("host", "example.com").header(by, &value);
+            let r = app.clone().oneshot(ask.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.headers()[header::LOCATION], "//ledgers.example.com/ledger", "{by}");
+        }
+        // named twice, or two ways
+        for ask in [
+            Request::builder().uri("/ledger").header("host", "example.com").header("host", there),
+            Request::builder().uri(format!("http://{there}/ledger")).header("host", "example.com"),
+            Request::builder().uri("/ledger"),
+        ] {
+            let r = app.clone().oneshot(ask.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
+        for host in ["example.com", "wallet.example.com", there] {
+            for path in WALLET.iter().chain(&WITH_IT).chain(&PAGES).chain(&["/", "/nothing", "/.well-known/lnurlp/x"]) {
+                let r = ask(&app, "GET", host, path).await;
+                assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store", "{host}{path}");
+            }
+        }
+        // the name with its last dot is another origin: not the explorer's
+        assert_eq!(at(&app, "ledgers.example.com.", "/ledger").await, "//ledgers.example.com/ledger");
     }
 
     #[tokio::test]
