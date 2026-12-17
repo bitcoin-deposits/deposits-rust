@@ -669,6 +669,7 @@ impl TestNet {
         std::fs::create_dir_all(&config.data_dir).unwrap();
         let secret = crate::node_cli::derive_operator_secret(&config.seed, config.network).unwrap();
         let node = Arc::new(Node::new(config).await.unwrap());
+        let _ = node.me.set(Arc::downgrade(&node));
         node.wallet.fetch_block_info().unwrap();
         TestNode {
             kp: Keypair::from_secret_key(&Secp256k1::new(), &secret),

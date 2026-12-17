@@ -682,3 +682,153 @@ async fn judging_proofs_takes_a_quarter_of_the_loop() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!w.m.node.rests_from_judging());
 }
+
+impl Receiver {
+    /// The source's ledger goes on for `n` updates.
+    fn source_is_long(&mut self, n: usize) {
+        let keys: Vec<Keypair> = seats().into_iter().map(|(k, _)| k).collect();
+        let signers: Vec<&Keypair> = keys.iter().collect();
+        let pad = LedgerOperation::QuorumJoin {
+            operator_id: kp(1).public_key(),
+            ledger_id: "x".into(),
+            membership_expires: 5000,
+        };
+        for i in 0..n {
+            self.src.push(&kp(40), pad.clone(), 24 + (i * 60 / n) as u32, &signers);
+        }
+    }
+
+    /// The relay holds `updates`, ten to a second.
+    async fn relay_holds(&self, updates: &[SignedLedgerUpdate]) {
+        for u in updates {
+            let at = 1_700_000_000 + u.sequence_number / 10;
+            self.m.node.nostr.broadcast_ledger_update_at(u, Some(at)).await.unwrap();
+        }
+    }
+
+    /// What the member answers the receiver asking it to cosign the credit of the migration, in
+    /// the time it has for that, or that it did not.
+    async fn cosigns_the_credit(&self) -> Result<(), String> {
+        let (source_notice_update, source_qb_update) = pair(&self.src);
+        let credit = LedgerOperation::MigrationCredit {
+            source_notice_update,
+            source_qb_update,
+            confiscation_tx: None,
+        };
+        let mut next = self.chain.clone();
+        next.push(&kp(1), credit, self.net.chain.tip(), &[]);
+        let u = next.updates.last().unwrap();
+        let request = crate::nostr::LedgerRequest {
+            action: "cosign_update".into(),
+            ledger_id: hex::encode(self.chain.id),
+            params: serde_json::json!({
+                "sequence_number": u.sequence_number,
+                "cosign_data_hex": hex::encode(u.cosign_data()),
+                "content_hash_hex": hex::encode(u.content_hash),
+                "message_type": u.message_type,
+            }),
+            event_id: String::new(),
+            sender: String::new(),
+            timestamp: 0,
+            gift_wrap_sender: None,
+            subkey_account: None,
+            subkey_attestation: None,
+            addressee: None,
+        };
+        let budget = std::time::Duration::from_secs(crate::Node::COSIGN_WORKER_BUDGET_SECS);
+        match tokio::time::timeout(budget, self.m.node.process_cosign_request(&request)).await {
+            Ok((true, ..)) => Ok(()),
+            Ok((_, _, e)) => Err(e.unwrap_or_default()),
+            Err(_) => Err("no answer".into()),
+        }
+    }
+}
+
+/// A source too long to be read while a member is asked to cosign the credit of a migration from
+/// it: the reading goes on, the member says so at once, and has it when it is asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_credit_of_a_migration_from_a_long_ledger_is_cosigned() {
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.publish(&w.src).await;
+    let slow = std::time::Duration::from_secs(crate::Node::COSIGN_WORKER_BUDGET_SECS + 2);
+    *w.m.node.slow_reads.lock().unwrap() = Some(slow);
+    let mut said = Vec::new();
+    for _ in 0..4 {
+        said.push(w.cosigns_the_credit().await);
+        if said.last() == Some(&Ok(())) {
+            break;
+        }
+    }
+    let Some((Ok(()), before)) = said.split_last() else {
+        panic!("never cosigned: {said:?}")
+    };
+    let waits = |s: &Result<(), String>| matches!(s, Err(e) if e.starts_with("not yet"));
+    assert!(!before.is_empty() && before.iter().all(waits), "{said:?}");
+}
+
+/// The watch does not hold the loop while it judges an accusation whose source takes long to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_accusation_is_judged_beside_the_loop() {
+    for credited in [false, true] {
+        let mut w = Receiver::new().await;
+        w.migrates();
+        w.goes_on();
+        w.publish(&w.src).await;
+        let p = w.proof(pair(&w.src));
+        assert!(!w.receives(&p).await, "its window is open");
+        if credited {
+            let (source_notice_update, source_qb_update) = pair(&w.src);
+            let credit = LedgerOperation::MigrationCredit {
+                source_notice_update,
+                source_qb_update,
+                confiscation_tx: None,
+            };
+            w.signs(credit, 181);
+            w.m.hold(&w.chain);
+        }
+        let window = deposits_core::fraud::answer_window(&p, &w.chain.updates);
+        w.net.mine(window, &[&w.m]);
+        let node = w.m.node.clone();
+        *node.slow_reads.lock().unwrap() = Some(std::time::Duration::from_secs(4));
+        node.aside.lock().unwrap().in_loop = Some(std::time::Duration::from_millis(500));
+        let began = std::time::Instant::now();
+        node.drive_accusations().await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(3), "the loop is held");
+        let held = || node.accusations.lock().unwrap().as_ref().map_or(0, |a| a.len());
+        for _ in 0..400 {
+            node.drive_aside();
+            node.drive_accusations().await;
+            if held() == 0 || w.disputes() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(held(), usize::from(!credited), "credited: {credited}");
+        assert_eq!(w.disputes(), !credited, "credited: {credited}");
+    }
+}
+
+/// How long a source may be for a member to cosign the credit of a migration from it in time. By
+/// hand, optimised: `... how_long_a_source_may_be -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn how_long_a_source_may_be() {
+    for n in [1_000, 5_000, 7_500, 10_000, 15_000, 20_000, 30_000] {
+        let mut w = Receiver::new().await;
+        w.source_is_long(n);
+        w.migrates();
+        w.relay_holds(&w.src.updates).await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let began = std::time::Instant::now();
+        let read = w.m.node.source_chains(&hex::encode(w.src.id), Vec::new()).await;
+        let (read, took) = (read.first().map_or(0, Vec::len), began.elapsed().as_secs_f64());
+        eprintln!("SOURCE {n:5} updates, read {read}: {took:6.1} s");
+        for turn in 1..=2 {
+            let began = std::time::Instant::now();
+            let said = w.cosigns_the_credit().await;
+            let took = began.elapsed().as_secs_f64();
+            eprintln!("SOURCE {n:5} updates, asked {turn}: {took:6.1} s {said:?}");
+        }
+    }
+}

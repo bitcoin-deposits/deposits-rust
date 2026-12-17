@@ -716,6 +716,11 @@ pub struct Node {
     recent_verified_proofs: Mutex<inbound::RecentVerified>,
     /// Proofs whose verification takes long, and how long the loop rests from judging.
     aside: Mutex<judge_aside::Aside>,
+    readings: Mutex<source_reading::Readings>,
+    /// This node, for work that goes on past whoever asked for it. Set once it is shared.
+    me: std::sync::OnceLock<std::sync::Weak<Node>>,
+    #[cfg(test)]
+    pub(crate) slow_reads: Mutex<Option<std::time::Duration>>,
 
     /// Our dispute forks whose own updates did not all reach the relay;
     /// retried every periodic (see `fork_publish`).
@@ -930,6 +935,7 @@ pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;
 pub(crate) mod accusations;
+mod source_reading;
 pub(crate) mod judge_aside;
 pub mod parked_proofs;
 pub mod proof_visitors;

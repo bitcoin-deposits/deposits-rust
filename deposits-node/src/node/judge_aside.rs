@@ -63,8 +63,7 @@ impl Node {
     /// Judge `fp`, or leave it to [`Self::drive_aside`] if that takes long.
     pub(crate) async fn judge_in_time(&self, fp: FraudProofEvent) {
         let copy = fp.clone();
-        let in_loop = self.aside.lock().unwrap().in_loop.unwrap_or(IN_LOOP);
-        if tokio::time::timeout(in_loop, self.handle_fraud_proof(fp)).await.is_err() {
+        if tokio::time::timeout(self.in_loop(), self.handle_fraud_proof(fp)).await.is_err() {
             self.judge_aside(copy);
         }
     }
@@ -138,6 +137,21 @@ impl Node {
         }
         let (at, verdict) = aside.verdicts.get(&RecentVerified::key(broadcast)?)?;
         (at.elapsed() < ASIDE_STANDS).then(|| verdict.clone())
+    }
+
+    /// Whether `broadcast` is being verified beside the loop, or waits for it.
+    pub(crate) fn is_aside(&self, broadcast: &deposits_core::fraud::FraudBroadcast) -> bool {
+        let Some(key) = RecentVerified::key(broadcast) else {
+            return false;
+        };
+        let aside = self.aside.lock().unwrap();
+        let waits = aside.waiting.iter().any(|w| w.0 == key);
+        waits || aside.now == Some(key)
+    }
+
+    /// What one proof may hold the loop.
+    pub(crate) fn in_loop(&self) -> Duration {
+        self.aside.lock().unwrap().in_loop.unwrap_or(IN_LOOP)
     }
 
     #[cfg(test)]

@@ -129,6 +129,30 @@ pub fn best_chain_from_genesis(
     // `auto_import_joined_ledgers`) stopped at seq 0 under the unified
     // dispute-recovery chaining convention.
     let mut chain: Vec<&U> = Vec::new();
+    // What a branch holds from an update on: a DisputeAcquire, and how many updates. Kept, or a
+    // walk past F forks of N updates takes F * N steps, and anybody makes a fork of every update:
+    // a copy with a cosigner's parity byte flipped has its hash.
+    let mut reach: std::collections::HashMap<*const U, (bool, usize)> =
+        std::collections::HashMap::new();
+    let mut reach_of = |child: &U| -> (bool, usize) {
+        let mut walked: Vec<&U> = Vec::new();
+        let mut cur = Some(child);
+        let (mut has_acquire, mut depth) = (false, 0usize);
+        while let Some(u) = cur {
+            if let Some(known) = reach.get(&std::ptr::from_ref(u)) {
+                (has_acquire, depth) = *known;
+                break;
+            }
+            walked.push(u);
+            cur = children_of(Some(u)).first().copied();
+        }
+        for u in walked.into_iter().rev() {
+            has_acquire |= is_acquire(u);
+            depth += 1;
+            reach.insert(std::ptr::from_ref(u), (has_acquire, depth));
+        }
+        (has_acquire, depth)
+    };
     loop {
         let children = children_of(chain.last().copied());
         let next = match children.len() {
@@ -146,16 +170,7 @@ pub fn best_chain_from_genesis(
                     // check never sees it and the resolved branch loses the tiebreak to the
                     // stale disputed branch. Only continuing children are followed, so a
                     // stranger's run off this branch adds no depth.
-                    let mut has_acquire = is_acquire(child);
-                    let mut depth = 1usize;
-                    let mut cur = child;
-                    while let Some(&first) = children_of(Some(cur)).first() {
-                        if is_acquire(first) {
-                            has_acquire = true;
-                        }
-                        cur = first;
-                        depth += 1;
-                    }
+                    let (has_acquire, depth) = reach_of(child);
                     let is_better = best_child.is_none()
                         || (has_acquire && !best_has_acquire)
                         || (has_acquire == best_has_acquire && depth > best_depth);
@@ -400,4 +415,61 @@ fn conforming_until(
         ledger.history.push(update.clone());
     }
     Ok((ledger, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvEncode;
+    use crate::types::{CosignEntry, SignedLedgerUpdate};
+    use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+
+    /// A copy with a cosigner's parity byte flipped has its update's hash and verifies, so each is
+    /// a fork, and at each fork both branches were walked to their ends.
+    #[test]
+    fn a_chain_of_which_anybody_copied_every_update_is_walked_once() {
+        let key = SecretKey::from_slice(&[7; 32]).unwrap();
+        let by = PublicKey::from_secret_key(&Secp256k1::new(), &key);
+        let mut chain: Vec<SignedLedgerUpdate> = Vec::new();
+        for seq in 0..3000u64 {
+            let o = LedgerOperation::QuorumJoin {
+                operator_id: by,
+                ledger_id: "x".into(),
+                membership_expires: 5000,
+            };
+            let prev = chain.last().map_or([0; 32], |u| u.chain_hash());
+            let mut u = SignedLedgerUpdate {
+                message: o.tlv_encode(),
+                message_type: o.message_type(),
+                operator_id: by,
+                ledger_id: [5; 32],
+                sequence_number: seq,
+                previous_hash: prev,
+                content_hash: [0; 32],
+                block_height: 1,
+                block_hash: [9; 32],
+                operator_signature: [seq as u8; 64],
+                cosignatures: vec![CosignEntry {
+                    cosigner_pubkey: by,
+                    cosign_signature: [1; 64],
+                    member_ledger_hash: [1; 32],
+                }],
+            };
+            u.content_hash = u.compute_hash();
+            chain.push(u);
+        }
+        let flipped = chain.iter().map(|u| {
+            let mut u = u.clone();
+            u.cosignatures[0].cosigner_pubkey = by.negate(&Secp256k1::new());
+            u
+        });
+        let all: Vec<_> = flipped.chain(chain.iter().cloned()).collect();
+        let began = std::time::Instant::now();
+        let best = best_chain_from_genesis(&all, &Default::default(), Some(&by));
+        let took = began.elapsed();
+        let hashes = |c: &[SignedLedgerUpdate]| c.iter().map(|u| u.chain_hash()).collect::<Vec<_>>();
+        assert_eq!(hashes(&best), hashes(&chain));
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
 }

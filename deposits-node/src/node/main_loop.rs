@@ -1737,6 +1737,7 @@ impl Node {
     }
 
     pub async fn run(self: &Arc<Self>) -> Result<(), Error> {
+        let _ = self.me.set(Arc::downgrade(self));
         // Apply-edge dispute driver. When an actor signals
         // `dispute_wakeup` (after observing a fork-branch
         // DisputeArmed), fire `auto_confiscate` immediately instead

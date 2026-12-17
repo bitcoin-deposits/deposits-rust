@@ -1112,7 +1112,10 @@ impl Node {
                             .and_then(|b| bitcoin::consensus::deserialize(b).ok());
                         let source = state.dormancy_accept.as_ref().and_then(|a| a.source);
                         let chains = match source {
-                            Some(s) => self.source_chains(&hex::encode(s), Vec::new()).await,
+                            Some(s) => match self.source_chains_soon(&hex::encode(s)).await {
+                                Ok(chains) => chains,
+                                Err(msg) => return (false, None, Some(msg)),
+                            },
                             None => Vec::new(),
                         };
                         if let Err(msg) = self.check_migration_credit(
