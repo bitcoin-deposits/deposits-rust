@@ -503,44 +503,54 @@ fn operators_proof(s: &Spread, tx: &Transaction, block: u32) -> deposits_core::f
     }
 }
 
-/// Member `to` is told of the expiry: by a `QuorumExpired` proof, as anyone can publish one, and by the
-/// notice of member 0.
-async fn told(s: &Spread, to: &TestNode) {
-    use bitcoin::secp256k1::{Message, Secp256k1};
-    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
-    let (_, anchor_block_hash) = to.node.wallet.fetch_block_info().unwrap();
-    let proof = FraudProof {
-        proof_type: FraudProofType::QuorumExpired,
-        accused: kp(1).public_key().to_string(),
+/// `m` has a ledger of its own, where it joined the quorum of ours: it acts on no proof or notice about
+/// a ledger it did not join.
+fn joined(s: &Spread, m: &TestNode) {
+    let mut own = super::test_net::Chain::open(&m.kp, "bcrt1qjoined", 1_000_000_000, 1_000_000_000);
+    let join = LedgerOperation::QuorumJoin {
+        operator_id: kp(1).public_key(),
         ledger_id: s.id.clone(),
-        evidence: FraudEvidence::QuorumExpired { anchor_block_hash, quorum_expiry: EXPIRY },
+        membership_expires: EXPIRY + 4000,
     };
-    to.node
-        .handle_fraud_proof(crate::nostr::FraudProofEvent {
+    own.push(&m.kp, join, 20, &[]);
+    m.hold(&own);
+    assert!(m.node.is_quorum_member_of_ledger(&s.id));
+}
+
+/// Member `to` is told of the expiry: by a `QuorumExpired` proof, as anyone can publish one, or by the
+/// `DisputeEnter` of member 0, on the same old copy.
+async fn told(s: &Spread, to: &TestNode, by_proof: bool) {
+    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+    let (height, anchor_block_hash) = to.node.wallet.fetch_block_info().unwrap();
+    if by_proof {
+        let proof = FraudProof {
+            proof_type: FraudProofType::QuorumExpired,
+            accused: kp(1).public_key().to_string(),
+            ledger_id: s.id.clone(),
+            evidence: FraudEvidence::QuorumExpired { anchor_block_hash, quorum_expiry: EXPIRY },
+        };
+        let event = crate::nostr::FraudProofEvent {
             broadcast: FraudBroadcast { embedding: None, causal_chain: vec![], proof },
             event_id: String::new(),
             sender: String::new(),
-        })
-        .await;
-    let mut notice = crate::nostr::LedgerDispute {
-        disputer_pubkey: s.ms[0].pk().to_string(),
-        ledger_id: s.id.clone(),
-        reason: "quorum_expired".into(),
-        details: String::new(),
-        last_valid_hash: "00".repeat(32),
+        };
+        return to.node.handle_fraud_proof(event).await;
+    }
+    let mut fork = s.chain.clone();
+    let enter = LedgerOperation::DisputeEnter {
         last_valid_sequence: s.tip,
-        violation_sequence: None,
-        signature: String::new(),
-        event_id: String::new(),
-        timestamp: 0,
+        reason: "quorum_expired".into(),
+        anchor_block_hash: Some(anchor_block_hash),
+        anchor_block_height: Some(height),
+        fraud_proof_hash: None,
+        fraud_proof: None,
     };
-    let digest = Message::from_digest(notice.signing_digest().unwrap());
-    let signed = Secp256k1::new().sign_schnorr_no_aux_rand(&digest, &s.ms[0].kp);
-    notice.signature = signed.to_string();
-    to.node.handle_dispute(notice).await;
+    fork.push(&s.ms[0].kp, enter, height, &[]);
+    let entry = super::verified_inbound_tests::arrived(fork.updates.last().unwrap());
+    to.node.handle_ledger_update(entry).await;
 }
 
-/// The wait holds whatever prompts the entry: a peer's `DisputeEnter`, its notice, and a
+/// The wait holds whatever prompts the entry: a peer's `DisputeEnter`, and a
 /// `QuorumExpired` proof, which anyone can publish. And a setting past the quorum's bound is cut to
 /// it, so the arm window still closes before + 720.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -551,7 +561,9 @@ async fn a_peers_early_entry_does_not_shorten_the_operators_time() {
     s.ms[0].node.auto_dispute_expired_quorums().await;
     assert!(s.entered(0), "a setting of 3 stands");
     pause().await;
-    told(&s, &s.ms[1]).await;
+    joined(&s, &s.ms[1]);
+    told(&s, &s.ms[1], true).await;
+    told(&s, &s.ms[1], false).await;
     s.ms[1].node.auto_dispute_expired_quorums().await;
     assert!(!s.entered(1), "its own wait");
     s.to(EXPIRY + 145);
@@ -565,20 +577,24 @@ async fn a_peers_early_entry_does_not_shorten_the_operators_time() {
     assert!(s.entered(2), "cut to the bound");
 }
 
-/// Nor, the wait over, does anyone's proof or a peer's notice have a member dispute on a copy it has
+/// Nor, the wait over, does anyone's proof or a peer's `DisputeEnter` have a member dispute on a copy it has
 /// not asked the relays about: the operator's next update is there, and may be a rotation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_others_say_of_an_expiry_is_judged_by_our_own_watch() {
-    let s = Spread::new().await;
-    let mut on = s.chain.clone();
-    on.push(&kp(1), LedgerOperation::LedgerClose, s.net.chain.tip(), &[]);
-    s.publish(&s.ms[0], on.updates.last().unwrap()).await;
-    pause().await;
-    s.to(EXPIRY + 145);
-    told(&s, &s.ms[1]).await;
-    assert!(!s.entered(1), "its copy is old, and it has not asked");
-    s.ms[1].node.auto_dispute_expired_quorums().await;
-    assert!(!s.entered(1), "its own watch asks");
+    for by_proof in [true, false] {
+        let s = Spread::new().await;
+        joined(&s, &s.ms[1]);
+        let mut on = s.chain.clone();
+        on.push(&kp(1), LedgerOperation::LedgerClose, s.net.chain.tip(), &[]);
+        s.publish(&s.ms[0], on.updates.last().unwrap()).await;
+        pause().await;
+        s.to(EXPIRY + 145);
+        told(&s, &s.ms[1], by_proof).await;
+        pause().await;
+        assert!(!s.entered(1), "by a proof: {by_proof}: its copy is old, and it has not asked");
+        s.ms[1].node.auto_dispute_expired_quorums().await;
+        assert!(!s.entered(1), "its own watch asks");
+    }
 }
 
 /// DEP-05 §"The wait before an expiry dispute", against the vector both implementations read.
