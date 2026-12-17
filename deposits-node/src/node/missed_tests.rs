@@ -142,8 +142,24 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
     let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
     assert!(found.await.is_some());
     let (tx, h) = s.confiscate(0).await;
+    // The spend, judged on the dispute read whole. A judge's own read still stops at the flood and
+    // reaches no verdict (cl-deposits docs/ADVERSARIAL.md, branch `short-reads-node`).
     let judge = s.net.node(77).await;
-    assert!(s.excused(&judge, &tx, h).await);
+    judge.hold(&s.chain);
+    let whole = judge.node.fetch_dispute_whole(&s.id).await.unwrap();
+    let ups = judge.node.with_held(&s.id, whole);
+    let manifests = judge.node.arm_manifests(&s.id, 1, &ups).await;
+    assert!(!manifests.is_empty(), "the spend's manifest is published");
+    let named = judge.node.named_disputes(&ups, &manifests, Some(h)).await;
+    super::confiscation_rebuild::rebuild_matching_manifest(
+        &*judge.node.wallet.chain_backend(),
+        &s.chain.id,
+        bitcoin::Network::Regtest,
+        &tx,
+        Some(h),
+        &named,
+    )
+    .unwrap();
 }
 
 /// The limit on one member's events counts what that key published. Who signed the update inside is

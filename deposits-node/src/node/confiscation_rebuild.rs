@@ -916,18 +916,40 @@ impl crate::node::Node {
     /// Why nobody builds or signs a confiscation yet, or `None`. The block a spend confirms in lies
     /// above our tip, and a judge counts every entry dated up to it: while an entry dated within the
     /// next [`AHEAD`] blocks would move the fork point, the shape or who is accused, the spend we would
-    /// build now is not the one a judge rebuilds. It ends: once the chain reaches that entry both
-    /// readings have it, and only so many can change anything.
+    /// build now is not the one a judge rebuilds. Only a member's first entry of the dispute is waited
+    /// for: its latest is the one that counts, so it could enter high, then low, then high again, each
+    /// time a few blocks ahead, and hold everybody up until one signature is enough.
     pub(super) async fn entry_ahead(&self, updates: &[SignedLedgerUpdate]) -> Option<String> {
         let tip = self.tip()?;
-        let ahead = |u: &SignedLedgerUpdate| {
-            u.block_height > tip
-                && u.block_height <= tip.saturating_add(AHEAD)
-                && deposits_core::vault_spend::op_is(&u.message, 54)
+        let custody = Custody::of(updates)?;
+        // who entered, and the quorum whose dispute it is
+        let entry = |u: &SignedLedgerUpdate| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::DisputeEnter {
+                last_valid_sequence,
+                ..
+            }) => {
+                let q = custody.quorum_begin_at(updates, last_valid_sequence);
+                Some((
+                    u.operator_id.x_only_public_key().0,
+                    q.map(|q| q.sequence_number),
+                ))
+            }
+            _ => None,
         };
-        if !updates.iter().any(ahead) {
+        let entered: std::collections::HashSet<_> = (updates.iter())
+            .filter(|u| u.block_height <= tip)
+            .filter_map(entry)
+            .collect();
+        let first = |u: &SignedLedgerUpdate| entry(u).is_some_and(|e| !entered.contains(&e));
+        let to = tip.saturating_add(AHEAD);
+        if !(updates.iter()).any(|u| u.block_height > tip && u.block_height <= to && first(u)) {
             return None;
         }
+        let updates: Vec<SignedLedgerUpdate> = (updates.iter())
+            .filter(|u| u.block_height <= tip || entry(u).is_none() || first(u))
+            .cloned()
+            .collect();
+        let updates = &updates[..];
         let mut read = Vec::new();
         for closes in [tip, tip.saturating_add(AHEAD)] {
             let first = dispute_readings(updates, None, Some(closes), None)
