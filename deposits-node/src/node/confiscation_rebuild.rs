@@ -1210,7 +1210,7 @@ mod tests {
     #[test]
     fn confiscation_unjudgeable_vector() {
         let text = include_str!("../../tests/vectors/confiscation_unjudgeable.txt");
-        assert_eq!(text.lines().filter(|l| l.starts_with("entry ")).count(), 1);
+        assert_eq!(text.lines().filter(|l| l.starts_with("entry ")).count(), 3);
         authorised_confiscation_cases(text, 2);
     }
 
