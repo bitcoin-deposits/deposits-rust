@@ -2203,6 +2203,66 @@ async fn what_a_fork_publishes_is_on_disk_first() {
     assert!(saved(seq), "published from memory alone");
 }
 
+/// What an older build published under its messaging key goes out again under the operator key, once:
+/// the entries and arms of a dispute that has ended too, and the newest QuorumBegin of a ledger the
+/// node operates. A start sends of a live fork only what the relay does not hold under that key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_old_updates_go_out_once_under_our_operator_key() {
+    use nostr_sdk::{Filter, Keys, Kind};
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    let m = &w.ms[0];
+    let by = |t: &'static str| {
+        let own = Keys::new(m.kp.secret_key().into()).public_key();
+        let f = Filter::new().kind(Kind::Custom(9100)).author(own);
+        let f = f.custom_tag(crate::nostr::TAG_OP_TYPE, [t]);
+        let client = m.node.nostr.fetch_client();
+        async move {
+            let wait = Some(std::time::Duration::from_secs(5));
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            client.fetch_events(vec![f], wait).await.unwrap().len()
+        }
+    };
+    // a live fork: a start sends what the relay lacks, and then nothing
+    let key = entered_on_the_inherited_expiry(&w, m);
+    let was = by("54").await;
+    m.node.forks_to_look_for.lock().unwrap().insert(key.clone());
+    assert_eq!(m.node.publish_fork(&key).await.unwrap(), 1);
+    assert_eq!(by("54").await, was + 1);
+    m.node.forks_to_look_for.lock().unwrap().insert(key.clone());
+    assert_eq!(m.node.publish_fork(&key).await.unwrap(), 0, "the relay holds it");
+    assert_eq!(by("54").await, was + 1);
+    // the dispute over, its fork is no longer live: still sent, once
+    let fork = m.node.handler.ledgers.lock().unwrap()[&key].clone();
+    fork.write().unwrap().state.dispute_state = deposits_core::types::DisputeState::Normal;
+    m.node.handler.persist_ledger_durable(&key, true).unwrap();
+    m.node.queue_live_forks_for_publication();
+    assert!(m.node.pending_fork_publications.lock().unwrap().is_empty(), "not live");
+    assert_eq!(m.node.republish_under_our_operator_key().await, Ok(1), "the entry");
+    assert_eq!(by("54").await, was + 2);
+    assert_eq!(m.node.republish_under_our_operator_key().await, Ok(0), "once");
+    assert_eq!(by("54").await, was + 2);
+    // a ledger we operate: its newest QuorumBegin
+    let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+    let some = m.ledger(&w.id).history.iter().find_map(|u| {
+        LedgerOperation::tlv_decode(&u.message)
+            .ok()
+            .filter(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+    });
+    let begin = |e: u32| {
+        let mut op = some.clone().unwrap();
+        if let LedgerOperation::QuorumBegin { quorum_expiry, .. } = &mut op {
+            *quorum_expiry = e;
+        }
+        op
+    };
+    own.push(&m.kp, begin(1100), 10, &[]);
+    own.push(&m.kp, begin(1200), 20, &[]);
+    m.hold(&own);
+    std::fs::remove_file(m.node.data_dir.join("own-updates-under-operator-key")).unwrap();
+    assert_eq!(m.node.republish_under_our_operator_key().await, Ok(2), "the entry and one QuorumBegin");
+    assert_eq!(by("12").await, 1);
+}
+
 /// B, the winner's side: the ledger recorded for a member may be closed or lost since. It is
 /// asked there first and then at another ledger of its own that we hold, never at the ledger it
 /// is asked into.

@@ -58,6 +58,8 @@ use deposits_core::SignedLedgerUpdate;
 const SEND_ATTEMPTS: u32 = 4;
 /// First retry delay; doubles each attempt (250ms, 500ms, 1s).
 const RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+/// In the data dir once [`Node::republish_under_our_operator_key`] is done.
+const UNDER_OPERATOR_KEY: &str = "own-updates-under-operator-key";
 /// Pause after every `PACE_EVERY` updates, so a long tail drains through the
 /// relay connection's 1024-slot queue instead of overflowing it.
 const PACE_EVERY: usize = 100;
@@ -304,6 +306,16 @@ impl Node {
             fork_tail(&fork.history, last_valid_seq)
         };
         let nostr = &self.nostr;
+        // A start sends what the relay lost, or holds under another key only: not a copy of
+        // everything each time.
+        let looked_for = self.forks_to_look_for.lock().unwrap().remove(fork_key);
+        let tail = if looked_for {
+            let seqs: Vec<u64> = tail.iter().map(|u| u.sequence_number).collect();
+            let held = nostr.updates_we_published(&fork_key[..64], &seqs).await;
+            tail.into_iter().filter(|u| !held.contains(&u.chain_hash())).collect()
+        } else {
+            tail
+        };
         publish_in_order(
             &tail,
             SEND_ATTEMPTS,
@@ -437,8 +449,77 @@ impl Node {
         }
         if !live.is_empty() {
             tracing::info!("Queued {} live dispute fork(s) for publication", live.len());
+            self.forks_to_look_for.lock().unwrap().extend(live.iter().cloned());
             self.pending_fork_publications.lock().unwrap().extend(live);
         }
+    }
+
+    /// Once: what we published before our own updates went out under our operator key, and is now
+    /// asked for by it. Every `DisputeEnter` and `DisputeArmed` of ours, whatever became of the
+    /// dispute (a member whose entry is not found is reported for sitting it out, and no time
+    /// limit ends that), and the newest `QuorumBegin` of each ledger we operate. A file says it is
+    /// done; until every one is out it is tried again at the next start. Returns how many went out.
+    pub(crate) async fn republish_under_our_operator_key(&self) -> Result<usize, String> {
+        let done = self.data_dir.join(UNDER_OPERATOR_KEY);
+        if done.exists() {
+            return Ok(0);
+        }
+        let void = |key: &str, facts: &ForkFacts| {
+            facts.fork_owner != self.node_id
+                || fork_fate(&self.node_id, facts) == ForkFate::Void
+                || self.fork_conflicts_with_our_base(key).is_some()
+        };
+        let mut keys: Vec<String> = self
+            .fork_facts()
+            .into_iter()
+            .filter(|(key, facts)| !void(key, facts))
+            .map(|(key, _)| key)
+            .collect();
+        {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let operated = |l: &Arc<std::sync::RwLock<deposits_core::ledger::Ledger>>| {
+                l.read().unwrap().state.parent_pubkey == self.node_id
+            };
+            keys.extend(ledgers.iter().filter(|(k, l)| k.len() == 64 && operated(l)).map(|(k, _)| k.clone()));
+        }
+        let (dir, us) = (self.handler.data_dir.clone(), self.node_id);
+        let found = tokio::task::spawn_blocking(move || {
+            let mut out: std::collections::BTreeMap<(String, u64, [u8; 32]), SignedLedgerUpdate> =
+                Default::default();
+            for key in keys {
+                let rows = DepositsHandler::read_persisted_ops_at(&dir, &key, &[12, 54, 57]);
+                let mut begin: Option<SignedLedgerUpdate> = None;
+                for u in rows.unwrap_or_default().into_iter().filter(|u| u.operator_id == us) {
+                    if u.message.get(2) == Some(&12) {
+                        if begin.as_ref().is_none_or(|b| b.sequence_number < u.sequence_number) {
+                            begin = Some(u);
+                        }
+                    } else {
+                        out.insert((key[..64].into(), u.sequence_number, u.chain_hash()), u);
+                    }
+                }
+                if let Some(u) = begin.filter(|_| key.len() == 64) {
+                    out.insert((key, u.sequence_number, u.chain_hash()), u);
+                }
+            }
+            out.into_values().collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let nostr = &self.nostr;
+        let sent = publish_in_order(
+            &found,
+            SEND_ATTEMPTS,
+            RETRY_BASE_DELAY,
+            PACE_EVERY,
+            PACE_DELAY,
+            |u| async move { nostr.broadcast_ledger_update(&u).await.map(|_| ()).map_err(|e| e.to_string()) },
+        )
+        .await
+        .map_err(|f| format!("seq {}: {}; {} of {} sent", f.sequence, f.error, f.sent, found.len()))?;
+        std::fs::write(&done, format!("{sent}\n")).map_err(|e| format!("{}: {e}", done.display()))?;
+        tracing::info!("published {sent} update(s) of ours again, under our operator key");
+        Ok(sent)
     }
 }
 

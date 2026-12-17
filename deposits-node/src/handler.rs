@@ -2372,33 +2372,46 @@ impl DepositsHandler {
         after: u64,
         below: u64,
     ) -> Option<Vec<SignedLedgerUpdate>> {
+        let rows = Self::read_persisted_ops_at(data_dir, ledger_id, &[12])?;
+        let mut by_seq: std::collections::BTreeMap<u64, SignedLedgerUpdate> = Default::default();
+        for u in rows {
+            if u.sequence_number > after && u.sequence_number < below {
+                by_seq.entry(u.sequence_number).or_insert(u);
+            }
+        }
+        Some(by_seq.into_values().collect())
+    }
+
+    /// The authentic updates of a ledger's persisted log whose operation is one of `ops` (by
+    /// discriminant), in the log's order: one sequential read, decoding only those rows
+    /// ([`QUORUM_BEGIN_ROW_MARK`]).
+    pub fn read_persisted_ops_at(
+        data_dir: &std::path::Path,
+        ledger_id: &str,
+        ops: &[u8],
+    ) -> Option<Vec<SignedLedgerUpdate>> {
         use deposits_core::messages::LedgerOperation;
         use deposits_core::tlv::TlvDecode;
         use std::io::BufRead;
+        let marks: Vec<String> = ops.iter().map(|o| format!("\"message\":[0,1,{o},")).collect();
         let ledger_file = data_dir
             .join("ledgers")
             .join(format!("{}.jsonl", ledger_id));
         let reader = std::io::BufReader::new(fs::File::open(&ledger_file).ok()?);
-        let mut by_seq: std::collections::BTreeMap<u64, SignedLedgerUpdate> = Default::default();
+        let mut out = Vec::new();
         for line in reader.lines() {
             let line = line.ok()?;
-            if !line.starts_with("{\"type\":\"Update\"") || !line.contains(QUORUM_BEGIN_ROW_MARK) {
+            if !line.starts_with("{\"type\":\"Update\"") || !marks.iter().any(|m| line.contains(m)) {
                 continue;
             }
             if let Ok(LedgerLogRow::Update(u)) = serde_json::from_str::<LedgerLogRow>(&line) {
-                if u.sequence_number > after
-                    && u.sequence_number < below
-                    && matches!(
-                        LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::QuorumBegin { .. })
-                    )
-                    && u.verify_authentic().is_ok()
-                {
-                    by_seq.entry(u.sequence_number).or_insert(u);
+                let op = LedgerOperation::tlv_decode(&u.message);
+                if op.is_ok_and(|o| ops.contains(&o.discriminant())) && u.verify_authentic().is_ok() {
+                    out.push(u);
                 }
             }
         }
-        Some(by_seq.into_values().collect())
+        Some(out)
     }
 
     /// The first `n` updates (sequence 0..n) of a ledger's persisted chain,

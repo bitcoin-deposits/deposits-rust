@@ -97,6 +97,9 @@ fn spawn_signer(
 fn signer_binary() -> PathBuf {
     // Location of the just-built `deposits-signer` binary. Cargo's CARGO_BIN_*
     // doesn't help us across crates, so we walk the workspace target dir.
+    if let Ok(p) = std::env::var("DEPOSITS_SIGNER_BIN") {
+        return p.into();
+    }
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     p.pop();
     p.push("target");
@@ -190,6 +193,44 @@ fn remote_signer_signs_an_event_under_the_operator_key() {
     let sig = remote.bip340_sign(&ctx, &unsigned.id.unwrap().to_bytes()).unwrap();
     let sig = bitcoin::secp256k1::schnorr::Signature::from_slice(&sig).unwrap();
     unsigned.add_signature(sig).unwrap().verify().unwrap();
+}
+
+/// What one update of ours costs at the signer: its own signature, and the event's.
+/// `DEPOSITS_SIGNER_BIN=.../release/deposits-signer cargo test --release --test remote_signer_e2e signer_time -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn signer_time_per_update() {
+    let node_transport = TransportKey::random();
+    let (proc, signer_transport_pubkey) = spawn_signer([0x45u8; 32], node_transport.public);
+    let remote = RemoteSigner::connect(
+        &proc.socket,
+        node_transport.secret,
+        signer_transport_pubkey,
+        Network::Bitcoin,
+    )
+    .unwrap();
+    let event = SignContext::no_ledger(SigPurpose::NostrEvent);
+    let (mut own, mut outer) = (Vec::new(), Vec::new());
+    for seq in 0..2_000u64 {
+        let digest = sha256::Hash::hash(&seq.to_be_bytes()).to_byte_array();
+        let t = Instant::now();
+        remote.bip340_sign(&SignContext::operator_update([0xAB; 32], seq), &digest).unwrap();
+        own.push(t.elapsed());
+        let t = Instant::now();
+        remote.bip340_sign(&event, &digest).unwrap();
+        outer.push(t.elapsed());
+    }
+    for (what, mut t) in [("the update", own), ("its event", outer)] {
+        t.sort();
+        println!(
+            "{what}: median {:?}, 99% {:?}, most {:?}, mean {:?} (data dir {})",
+            t[1_000],
+            t[1_980],
+            t[1_999],
+            t.iter().sum::<Duration>() / 2_000,
+            proc.data_dir.display()
+        );
+    }
 }
 
 #[test]
