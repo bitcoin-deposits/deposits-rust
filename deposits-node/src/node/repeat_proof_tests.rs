@@ -36,12 +36,17 @@ pub(super) fn proof(c: &Chain, seq: usize, n: u8) -> FraudBroadcast {
 }
 
 /// A chain that added three members to its next quorum, then began it (a second `QuorumBegin`).
-pub(super) fn rotated(net: &TestNet, c: &mut Chain, members: &[bitcoin::secp256k1::Keypair]) {
+pub(super) fn rotated(
+    net: &TestNet,
+    c: &mut Chain,
+    members: &[bitcoin::secp256k1::Keypair],
+    h: u32,
+) {
     let signers: Vec<_> = members.iter().collect();
     let lid = |k| hex::encode(Chain::open(k, "bcrt1qown", 0, 0).id);
     for m in members {
         let op = add(c, &kp(OP), m, &lid(m), None);
-        c.push(&kp(OP), op, 40, &signers);
+        c.push(&kp(OP), op, h, &signers);
     }
     let spec = VaultSpec {
         members: members.iter().map(|m| m.public_key().to_string()).collect(),
@@ -65,7 +70,7 @@ pub(super) fn rotated(net: &TestNet, c: &mut Chain, members: &[bitcoin::secp256k
         20_000_000,
         30_000_000,
     );
-    c.push(&kp(OP), op, 41, &signers);
+    c.push(&kp(OP), op, h + 1, &signers);
 }
 
 /// How many different DisputeEnters and DisputeArmeds of `m` the relay holds.
@@ -126,7 +131,7 @@ async fn a_proof_sent_again_draws_no_second_entry() {
     let members = [m.kp, kp(11), kp(12)];
     let mut c = ledger(&net, &members, 3);
     let faults = [c.updates.len() - 2, c.updates.len() - 1];
-    rotated(&net, &mut c, &members);
+    rotated(&net, &mut c, &members, 40);
     m.hold(&c);
     let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
     let joined = LedgerOperation::QuorumJoin {
@@ -174,7 +179,8 @@ async fn a_proof_sent_again_draws_no_second_entry() {
     }
     assert_eq!(signed(&net, &m, &c).await, (1, 1), "after a restart");
 
-    // What the operator signs twice under the vault in effect is not for that fork to answer.
+    // That fork is from the tip of a cosigned chain, under the vault in effect, so it answers what
+    // the operator signs twice under the same vault too.
     let op = add(&c, &kp(OP), &kp(60), &"ab".repeat(32), None);
     c.push(&kp(OP), op, 42, &members.iter().collect::<Vec<_>>());
     m.node
@@ -183,9 +189,23 @@ async fn a_proof_sent_again_draws_no_second_entry() {
     assert!(until(5, || m.ledger(&id(&c)).history.len() == len).await);
     let three = proof(&c, len - 1, 0);
     again(&net, &m, &three).await;
+    assert_eq!(signed(&net, &m, &c).await, (1, 1), "under the same QuorumBegin");
+
+    // Under another QuorumBegin it does not.
+    let from = c.updates.len();
+    rotated(&net, &mut c, &members, 43);
+    let op = add(&c, &kp(OP), &kp(61), &"ab".repeat(32), None);
+    c.push(&kp(OP), op, 45, &members.iter().collect::<Vec<_>>());
+    for u in &c.updates[from..] {
+        m.node.deliver_update(&id(&c), u.clone());
+    }
+    let len = c.updates.len();
+    assert!(until(5, || m.ledger(&id(&c)).history.len() == len).await);
+    let four = proof(&c, len - 1, 0);
+    again(&net, &m, &four).await;
     let after = signed(&net, &m, &c).await;
     assert_eq!(after.0, 2, "a new fault");
-    for p in [&one, &three, &two, &three, &same] {
+    for p in [&one, &three, &four, &two, &four, &same] {
         again(&net, &m, p).await;
     }
     assert_eq!(signed(&net, &m, &c).await, after, "all in turn");

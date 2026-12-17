@@ -348,6 +348,7 @@ impl Node {
             joined_ledger_cache_total: Mutex::new(None),
             imported_joined_ledgers: Mutex::new(std::collections::HashSet::new()),
             pending_confiscations: Mutex::new(HashMap::new()),
+            arm_manifests_sent: Default::default(),
             confiscation_ladders: Mutex::new(HashMap::new()),
             dispute_waits: Mutex::new(HashMap::new()),
             missed_proofs_handled: Mutex::new(Default::default()),
