@@ -212,6 +212,32 @@ async fn an_offer_no_member_answered_for_is_still_credited() {
     assert_eq!(q.balance(), before + 3_000_000);
 }
 
+/// Whoever has a copy of the ledger may answer a request to cosign, a member it had before among
+/// them: the operator waits for one of its quorum.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_is_cosigned_by_a_member_alone() {
+    let q = Quorum::new().await;
+    let descriptor = format!("pk({})", kp(99).public_key());
+    let offer = (q.op.node)
+        .create_deposit_offer(&q.id, &descriptor, 4000, 1000, 144, None)
+        .unwrap();
+    let got = q.op.node.request_offer_cosign(&q.id, &offer).await.unwrap();
+    let answer = serde_json::json!({
+        "signature_hex": hex::encode(got.signature),
+        "cosigner_pubkey": got.cosigner_pubkey.to_string(),
+        "member_ledger_hash_hex": hex::encode(got.member_ledger_hash),
+    });
+    let members: Vec<_> = q.ms.iter().map(|m| m.pk()).collect();
+    let taken = |members: &[_]| super::coordination::offer_cosignature(&offer, members, &answer);
+    assert!(taken(&members).is_ok());
+    let others: Vec<_> = (members.iter().copied())
+        .filter(|m| *m != got.cosigner_pubkey)
+        .collect();
+    assert_eq!(others.len() + 1, members.len());
+    let why = taken(&others).err().unwrap().to_string();
+    assert!(why.contains("not in the ledger's quorum"), "{why}");
+}
+
 /// An offer made before 2026-12-16 and open at the upgrade: stored with its hash for an id and a
 /// signature nothing reads. It is evidence of nothing ("unsigned", above), and the operator still
 /// credits what it is paid.
