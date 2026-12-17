@@ -104,6 +104,13 @@ pub fn ruleset_yield_claim_witness(ruleset_name: &str) -> bool {
     carries_v10_rules(ruleset_name)
 }
 
+/// DEP-09 §Transfer ID, "One lock for an id", `confirmed-vault-v10` (waits for its ruling,
+/// decision 41): a lock under an id that is pending does not conform. Judged under the ledger's
+/// active ruleset before the carrying update. Shared with cl-deposits' `:one-pending-id`.
+pub fn ruleset_one_pending_id(ruleset_name: &str) -> bool {
+    carries_v10_rules(ruleset_name)
+}
+
 /// Whether a ruleset carries `anchor-ladder-v5`'s gated rules (v5 itself, v6 and v7).
 fn carries_v5_rules(ruleset_name: &str) -> bool {
     ruleset_name == ANCHOR_LADDER_V5
@@ -3570,6 +3577,18 @@ impl LedgerState {
                 }
             }
             _ => {}
+        }
+
+        // DEP-09 §Transfer ID: one lock for an id (until v10 a matter of policy alone). A Batch's
+        // operations are judged one by one above.
+        if let Some(pre) = pre_state.filter(|p| ruleset_one_pending_id(&p.active_ruleset_name)) {
+            let leaf = !matches!(operation, LedgerOperation::Batch(_));
+            if let Some(detail) = leaf.then(|| pre.pending_id_refusal(operation, |_| None)).flatten() {
+                violations.push(ConformanceViolation::ProtocolRule {
+                    rule: "one-pending-id",
+                    detail,
+                });
+            }
         }
 
         // Lock-class operations must not be zero-amount. The state

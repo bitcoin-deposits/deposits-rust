@@ -23,6 +23,7 @@ fn rule(ruleset: &str, name: &str) -> bool {
         "canonical_arms" => ls::ruleset_canonical_arms(ruleset),
         "confirmed_rotation" => ls::ruleset_confirmed_rotation(ruleset),
         "yield_claim_witness" => ls::ruleset_yield_claim_witness(ruleset),
+        "one_pending_id" => ls::ruleset_one_pending_id(ruleset),
         other => panic!("unknown gated rule {other}"),
     }
 }
@@ -46,6 +47,6 @@ fn ruleset_rules_vector() {
         assert_eq!(rule(ruleset, w[2]), w[3] == "1", "{line}");
         n += 1;
     }
-    assert_eq!(n, 160);
+    assert_eq!(n, 170);
     assert!(rulesets.contains("confirmed-vault-v10"));
 }
