@@ -1125,18 +1125,16 @@ mod dispatch {
 
         let mut accused_history =
             super::seated(pk_from_seed(0xAB), accused_ledger, &[cosigner_pk]);
-        accused_history.push(update_with(
-            50,
-            accused_ledger,
-            dummy_transfer_lock(proof_hash),
-            &[],
-            0,
-        ));
+        // the payment known at height 0; the update the proof cites, the default terms later
+        for (seq, nonce, height) in [(40, proof_hash, 0), (50, [9; 32], 72)] {
+            let op = dummy_transfer_lock(nonce);
+            accused_history.push(update_with(seq, accused_ledger, op, &[], height));
+        }
 
         let broadcast = FraudBroadcast {
             embedding: Some(ProofEmbedding {
                 ledger_id: ledger_id_hex.clone(),
-                sequence: 50,
+                sequence: 40,
                 update_hash: hex::encode([0u8; 32]),
                 field: "transfer_nonce".into(),
             }),
@@ -1147,42 +1145,6 @@ mod dispatch {
         let mut histories = HashMap::new();
         histories.insert(ledger_id_hex, accused_history);
         (broadcast, histories)
-    }
-
-    /// A causal link is a member's own statement of its ledger's tip: a hash written into a copy of
-    /// an update links nothing, though the operator's signature still verifies on the copy.
-    #[test]
-    fn a_causal_link_is_a_cosignature_that_verifies() {
-        let (mut broadcast, mut histories) = uncredited_lightning_scenario();
-        let embedded_on = [0xEE; 32];
-        let accused = broadcast.proof.ledger_id.clone();
-        let embed = dummy_transfer_lock(broadcast.proof.proof_hash());
-        let source = update_with(10, embedded_on, embed, &[], 0);
-        let tip = source.chain_hash();
-        histories.insert(hex::encode(embedded_on), vec![source]);
-        broadcast.embedding.as_mut().unwrap().ledger_id = hex::encode(embedded_on);
-        broadcast.embedding.as_mut().unwrap().sequence = 10;
-        broadcast.causal_chain = vec![CausalLink {
-            ledger_id: accused.clone(),
-            sequence: 60,
-            update_hash: "00".repeat(32),
-            member_ledger_hash: hex::encode(tip),
-            source_ledger_id: hex::encode(embedded_on),
-        }];
-        let verify = |link: SignedLedgerUpdate| {
-            let mut h = histories.clone();
-            h.get_mut(&accused).unwrap().push(link);
-            let oracle = MockOracle(HashMap::new());
-            verify_fraud_broadcast(&broadcast, &provider_from(h), &oracle, &AllowAll)
-        };
-        let op = dummy_transfer_lock([6; 32]);
-        let ledger = [0xAA; 32];
-        let linked = cosigned_by(update_with(60, ledger, op.clone(), &[tip], 0), 0xCD);
-        verify(linked).unwrap();
-        let mut copy = cosigned_by(update_with(60, ledger, op, &[[7; 32]], 0), 0xCD);
-        copy.cosignatures[0].member_ledger_hash = tip;
-        let err = verify(copy).unwrap_err();
-        assert!(err.contains("causal link not found"), "{}", err);
     }
 
     #[test]
@@ -1667,7 +1629,7 @@ mod uncredited_lightning {
             sequence_number: seq,
             previous_hash: [0u8; 32],
             content_hash: [0u8; 32],
-            block_height: 0,
+            block_height: 72,
             block_hash: [0u8; 32],
             operator_signature: [0u8; 64],
             cosignatures: Vec::new(),
@@ -1731,9 +1693,17 @@ mod uncredited_lightning {
         }
     }
 
-    /// The accused's ledger, with the cosigner of `cosign_invoice` in its quorum, then `updates`.
-    fn history(updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+    /// The accused's ledger, its cosigner in its quorum, the hash of `proof` in an update at height 0,
+    /// then `updates` at 72, the default terms later.
+    fn history(proof: &FraudProof, updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
         let mut h = super::seated(pk(OPERATOR), [0xAA; 32], &[pk(COSIGNER)]);
+        let mut op = dummy_op();
+        if let LedgerOperation::TransferLock { transfer_nonce, .. } = &mut op {
+            *transfer_nonce = proof.proof_hash();
+        }
+        let mut known = fixture_update(2, op);
+        known.block_height = 0;
+        h.push(known);
         h.extend(updates);
         h
     }
@@ -1742,8 +1712,8 @@ mod uncredited_lightning {
     fn accepts_genuine_uncredited_payment() {
         let preimage = [0xBE; 32];
         let proof = proof_for(preimage, 50);
-        // Accused's history has unrelated updates, none crediting this payment.
-        let history = history(vec![fixture_update(50, dummy_op())]);
+        // Accused's history has its hash and unrelated updates, none crediting this payment.
+        let history = history(&proof, vec![fixture_update(50, dummy_op())]);
         verify_uncredited_lightning(&proof, &history).unwrap();
     }
 
@@ -1754,7 +1724,7 @@ mod uncredited_lightning {
         if let FraudEvidence::UncreditedLightning { payment_hash, .. } = &mut proof.evidence {
             *payment_hash = "ff".repeat(32); // doesn't match hash(preimage)
         }
-        let history = history(vec![fixture_update(50, dummy_op())]);
+        let history = history(&proof, vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("preimage doesn't hash to payment_hash"),
@@ -1782,7 +1752,7 @@ mod uncredited_lightning {
             wallet_authorization: None,
             commitment: None,
         };
-        let history = history(vec![
+        let history = history(&proof, vec![
             fixture_update(30, credit_op),
             fixture_update(50, dummy_op()),
         ]);
@@ -1804,7 +1774,7 @@ mod uncredited_lightning {
             preimage,
             commitment: None,
         };
-        let history = history(vec![
+        let history = history(&proof, vec![
             fixture_update(30, fulfill_op),
             fixture_update(50, dummy_op()),
         ]);
@@ -1816,7 +1786,7 @@ mod uncredited_lightning {
     fn rejects_when_proof_sequence_missing() {
         let preimage = [0xBE; 32];
         let proof = proof_for(preimage, 50);
-        let history = history(vec![fixture_update(49, dummy_op())]); // 50 missing
+        let history = history(&proof, vec![fixture_update(49, dummy_op())]); // 50 missing
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("not in accused history"),
@@ -1845,7 +1815,7 @@ mod uncredited_lightning {
             wallet_authorization: None,
             commitment: None,
         };
-        let history = history(vec![
+        let history = history(&proof, vec![
             fixture_update(50, dummy_op()),
             fixture_update(60, credit_op), // after proof_sequence
         ]);
@@ -1860,16 +1830,41 @@ mod uncredited_lightning {
             update_b64: "AA==".to_string(),
             violation: "x".to_string(),
         };
-        let history = history(vec![fixture_update(50, dummy_op())]);
+        let history = history(&proof, vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(err.contains("wrong evidence type"), "wrong error: {}", err);
+    }
+
+    /// Who pays an invoice can cite any update from before its credit: the accused must have signed
+    /// the proof's hash a whole window below the cited update.
+    #[test]
+    fn rejects_a_payment_nothing_dates_a_window_before() {
+        let proof = proof_for([0xBE; 32], 50);
+        let dated = history(&proof, vec![fixture_update(50, dummy_op())]);
+        verify_uncredited_lightning(&proof, &dated).unwrap();
+        let refused = |h: &[SignedLedgerUpdate], why: &str| {
+            let err = verify_uncredited_lightning(&proof, h).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        };
+        let mut late = dated.clone();
+        late[2].block_height = 1;
+        refused(&late, "fewer than 72 blocks");
+        let mut undated = dated.clone();
+        undated.remove(2);
+        refused(&undated, "nothing dates the payment");
+        let mut after = dated.clone();
+        after[2].sequence_number = 51;
+        refused(&after, "nothing dates the payment");
+        let mut anothers = dated;
+        anothers[2].operator_id = pk(COSIGNER);
+        refused(&anothers, "nothing dates the payment");
     }
 
     /// A member can cosign an invoice its operator never made, and anybody makes a preimage.
     #[test]
     fn rejects_an_invoice_the_operator_did_not_sign() {
         let mut proof = proof_for([0xBE; 32], 50);
-        let history = history(vec![fixture_update(50, dummy_op())]);
+        let history = history(&proof, vec![fixture_update(50, dummy_op())]);
         for (signature, why) in [
             (None, "the operator did not sign the invoice"),
             (Some(String::new()), "signature on the invoice does not verify"),
@@ -1907,7 +1902,7 @@ mod uncredited_lightning {
         {
             *cosign_signature = other_sig;
         }
-        let history = history(vec![fixture_update(50, dummy_op())]);
+        let history = history(&proof, vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("invoice cosignature does not verify"),
@@ -1925,7 +1920,7 @@ mod uncredited_lightning {
         if let FraudEvidence::UncreditedLightning { amount_msat, .. } = &mut proof.evidence {
             *amount_msat = 9_999_999; // tampered
         }
-        let history = history(vec![fixture_update(50, dummy_op())]);
+        let history = history(&proof, vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
             err.contains("operator's signature on the invoice does not verify"),

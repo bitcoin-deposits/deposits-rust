@@ -1151,6 +1151,35 @@ pub fn verify_stale_cosignature(
     Ok(())
 }
 
+/// DEP-06 §Uncredited Lightning payments: the height by which the payment of the type-2 `proof` is
+/// shown to have been made: the lowest signed height of an update below `proof_update` that the
+/// accused signed on this ledger and that holds the proof's hash, which the preimage is part of
+/// ([`LedgerOperation::embedded_hash`]; neither operation can be in a batch). Nothing else dates a
+/// Lightning payment. cl-deposits' `payment-known-height`.
+///
+/// [`LedgerOperation::embedded_hash`]: crate::messages::LedgerOperation::embedded_hash
+fn payment_known_height(
+    proof: &FraudProof,
+    history: &[crate::types::SignedLedgerUpdate],
+    proof_update: &crate::types::SignedLedgerUpdate,
+) -> Result<u32, String> {
+    use crate::tlv::TlvDecode;
+    let hash = proof.proof_hash();
+    history
+        .iter()
+        .filter(|u| {
+            u.sequence_number < proof_update.sequence_number
+                && u.operator_id == proof_update.operator_id
+                && crate::messages::LedgerOperation::tlv_decode(&u.message)
+                    .is_ok_and(|op| op.embedded_hash() == Some(&hash))
+        })
+        .map(|u| u.block_height)
+        .min()
+        .ok_or_else(|| {
+            "the proof's hash is in no earlier update of the accused's: nothing dates the payment"
+                .into()
+        })
+}
 
 /// Verify an `UncreditedLightningPayment` claim.
 ///
@@ -1168,6 +1197,8 @@ pub fn verify_stale_cosignature(
 ///
 ///   4. The accused signed the invoice, and a member of a quorum it had on the ledger cosigned that
 ///      ([`check_cosigner`]): anyone can make a preimage, its hash, and a key to sign with.
+///   5. The update at `proof_sequence` is at least the ledger's `service_response_blocks` above
+///      [`payment_known_height`]: who pays an invoice can cite any update before the credit.
 pub fn verify_uncredited_lightning(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
@@ -1247,6 +1278,16 @@ pub fn verify_uncredited_lightning(
         .ok_or_else(|| format!("proof_sequence {} not in accused history", proof_sequence))?;
     check_cosigner(accused_history, proof, &cosigner, proof_update, None)
         .map_err(|e| e.to_string())?;
+
+    // (2b) a window after the payment was known, as an on-chain payment's after its block; signed,
+    // as there.
+    let known = payment_known_height(proof, accused_history, proof_update)?;
+    let terms = governing_service_response_blocks(accused_history, *proof_sequence);
+    if i64::from(proof_update.block_height) - i64::from(known) < i64::from(terms) {
+        return Err(format!(
+            "the proof update is fewer than {terms} blocks (the ledger's terms) after the payment was known"
+        ));
+    }
 
     // (3) no InvoiceCredit / InvoiceFulfill for this payment_hash
     //     anywhere at seq ≤ proof_sequence. Recurses into Batch contents

@@ -4,7 +4,7 @@ use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
 use deposits_core::types::DescriptorWitness;
 use deposits_core::fraud::{
-    FraudBroadcast, FraudEvidence, FraudProof, FraudProofType, ProofEmbedding,
+    governing_service_response_blocks, FraudBroadcast, FraudEvidence, FraudProof, FraudProofType, ProofEmbedding,
 };
 use deposits_core::messages::LedgerOperation;
 
@@ -185,4 +185,52 @@ async fn an_invoice_the_operator_never_made_convicts_nobody() {
         assert!(!receives(&w, &p, at).await, "an honest operator is disputed");
         assert!(matches!(grounds(&w, &p).await, Verdict::Ungrounded));
     }
+}
+
+/// Whoever paid an invoice that was credited cites an update from before the credit, and has the hash
+/// embedded afterwards: nothing dates the payment before the update it cites.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credited_payment_convicts_nobody_by_an_earlier_update() {
+    let mut w = World::new().await;
+    funded(&mut w);
+    let all = [w.m.kp, kp(11), kp(12)];
+    let all: Vec<&Keypair> = all.iter().collect();
+    let before = w.chain.updates.last().unwrap().sequence_number;
+    w.chain.push(&kp(1), credit(hash()), 181, &all);
+    let p = proof(&w, &kp(1), &kp(11), before);
+    w.m.hold(&w.chain);
+    assert!(matches!(grounds(&w, &p).await, Verdict::Ungrounded));
+    w.chain.push(&kp(1), embed(p.proof_hash()), 182, &all);
+    let at = w.chain.updates.last().unwrap().sequence_number;
+    w.m.hold(&w.chain);
+    assert!(!receives(&w, &p, at).await, "an honest operator is disputed");
+    assert!(matches!(grounds(&w, &p).await, Verdict::Ungrounded));
+}
+
+/// A paid invoice never credited convicts, once the ledger's terms have passed since the payment was
+/// known and no sooner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncredited_invoice_convicts_a_window_after_its_payment_was_known() {
+    let mut w = World::new().await;
+    funded(&mut w);
+    let all = [w.m.kp, kp(11), kp(12)];
+    let all: Vec<&Keypair> = all.iter().collect();
+    let p = proof(&w, &kp(1), &kp(11), 0);
+    w.chain.push(&kp(1), embed(p.proof_hash()), 181, &all);
+    let at = w.chain.updates.last().unwrap().sequence_number;
+    let terms = governing_service_response_blocks(&w.chain.updates, at);
+    let citing = |w: &World| {
+        let at = w.chain.updates.last().unwrap().sequence_number;
+        proof(w, &kp(1), &kp(11), at)
+    };
+    w.chain.push(&kp(1), embed([9; 32]), 181 + terms - 1, &all);
+    w.m.hold(&w.chain);
+    let early = citing(&w);
+    assert!(!receives(&w, &early, at).await, "inside the window");
+    assert!(matches!(grounds(&w, &early).await, Verdict::Ungrounded));
+    w.chain.push(&kp(1), embed([10; 32]), 181 + terms, &all);
+    w.m.hold(&w.chain);
+    let now = citing(&w);
+    assert!(matches!(grounds(&w, &now).await, Verdict::Grounded));
+    assert!(receives(&w, &now, at).await, "a theft goes unpunished");
 }
