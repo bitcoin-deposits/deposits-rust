@@ -4931,21 +4931,22 @@ impl NostrTransport {
     /// ledger-update chains means the genesis / QuorumBegin (oldest events)
     /// never come back. Mirrors the wallet's `fetch_all_events_paginated`.
     async fn fetch_events_paginated(&self, base_filter: Filter) -> Result<Vec<Event>, Error> {
-        let read = self.fetch_history(base_filter, self.read_timeout()).await;
-        read.map(|(all, _)| all)
+        let read = self.fetch_history(base_filter, self.read_timeout(), true);
+        read.await.map(|(all, _)| all)
     }
 
     /// Every event `base_filter` matches, and whether a relay answered it to the end
-    /// ([`EventPages::is_whole`]). A page is given `timeout`.
+    /// ([`EventPages::is_whole`]). A page is given `timeout`; `patient`: see there.
     async fn fetch_history(
         &self,
         base_filter: Filter,
         timeout: std::time::Duration,
+        patient: bool,
     ) -> Result<(Vec<Event>, bool), Error> {
         // Runaway guard only (5M events); real chains end via the stall long
         // before this.
         let mut pages = EventPages::new(self.history_client.clone(), base_filter, 10_000);
-        pages.timeout = timeout;
+        (pages.timeout, pages.patient) = (timeout, patient);
         let mut all: Vec<Event> = Vec::new();
         while let Some(page) = pages.next().await? {
             all.extend(page);
@@ -5058,7 +5059,7 @@ impl NostrTransport {
         if let Some(ts) = since {
             filter = filter.since(Timestamp::from(ts));
         }
-        let (events, whole) = self.fetch_history(filter, timeout).await?;
+        let (events, whole) = self.fetch_history(filter, timeout, false).await?;
         if events.is_empty() && !whole {
             return Err(Error::Nostr("no relay answered".into()));
         }
@@ -6757,6 +6758,8 @@ struct EventPages {
     done: bool,
     /// What a page is given to come in.
     timeout: std::time::Duration,
+    /// Go on after a page that did not come in time, for whatever there is.
+    patient: bool,
     /// The connections that were up at the start, and whether each page came in time.
     connected: Option<std::collections::HashSet<(String, usize)>>,
     in_time: bool,
@@ -6786,6 +6789,7 @@ impl EventPages {
             pages: 0,
             done: false,
             timeout: READ_TIMEOUT,
+            patient: false,
             connected: None,
             in_time: true,
         }
@@ -6855,7 +6859,7 @@ impl EventPages {
             }
         }
         // It will not be whole, and the next page would take as long.
-        self.done |= !self.in_time;
+        self.done |= !self.in_time && !self.patient;
         Ok(Some(page))
     }
 }
