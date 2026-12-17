@@ -349,6 +349,7 @@ impl Node {
             reported_derelictions: Mutex::new(std::collections::HashSet::new()),
             chain_health: Default::default(),
             vault_scanned: Mutex::new(None),
+            accusations: Mutex::new(None),
             reported_vault_spends: Mutex::new(std::collections::HashSet::new()),
             owed_vault_spends: Mutex::new(std::collections::HashMap::new()),
             vault_watch_loaded: std::sync::atomic::AtomicBool::new(false),

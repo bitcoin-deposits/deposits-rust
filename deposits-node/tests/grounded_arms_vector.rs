@@ -65,11 +65,12 @@ fn grounded_arms_vector() {
                             fields["enter"].parse().unwrap(),
                             opt(&fields, "expiry").map(|e| e.parse().unwrap()),
                             op.as_ref(),
+                            0,
                         );
                         let got = match class {
                             GroundsClass::Expiry => "expiry",
                             GroundsClass::Ungrounded(_) => "ungrounded",
-                            GroundsClass::Verify(_) => "verify",
+                            GroundsClass::Verify(..) => "verify",
                         };
                         assert_eq!(got, expect, "grounded_arms class {name}");
                     }
