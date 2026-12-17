@@ -3531,29 +3531,13 @@ impl Node {
         ledger_id: &str,
         history: &[deposits_core::SignedLedgerUpdate],
     ) -> Vec<Vec<u8>> {
-        use deposits_core::fraud::{FraudBroadcast, FraudEvidence};
-        use nostr_sdk::{Filter, Kind};
-        let filter = Filter::new()
-            .kind(Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF))
-            .custom_tag(
-                deposits_nostr::TAG_LEDGER_ID,
-                [deposits_nostr::ledger_tag(ledger_id)],
-            )
-            .limit(200);
-        let Ok(events) = self
-            .nostr
-            .fetch_client()
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
-            .await
-        else {
+        use deposits_core::fraud::FraudEvidence;
+        let Ok(events) = self.nostr.fetch_fraud_proofs(ledger_id).await else {
             return Vec::new();
         };
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut seen: Vec<(String, u32)> = Vec::new();
-        for e in events.iter() {
-            let Ok(b) = serde_json::from_str::<FraudBroadcast>(&e.content) else {
-                continue;
-            };
+        for b in events.into_iter().map(|e| e.broadcast) {
             let FraudEvidence::UncreditedOnchain { txid, vout, .. } = &b.proof.evidence else {
                 continue;
             };
@@ -3576,21 +3560,7 @@ impl Node {
         &self,
         ledger_id: &str,
     ) -> Option<deposits_core::fraud::FraudProofType> {
-        use deposits_core::fraud::FraudBroadcast;
-        use nostr_sdk::{Filter, Kind};
-
-        let client = self.nostr.fetch_client();
-        let filter = Filter::new()
-            .kind(Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF))
-            .custom_tag(
-                deposits_nostr::TAG_LEDGER_ID,
-                [deposits_nostr::ledger_tag(ledger_id)],
-            )
-            .limit(50);
-        let events = client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
-            .await
-            .ok()?;
+        let events = self.nostr.fetch_fraud_proofs(ledger_id).await.ok()?;
 
         // A relay kind:9101 is only a SIGNAL — anyone can publish a
         // well-formed-looking FraudBroadcast with any proof_type. Independently
@@ -3601,27 +3571,25 @@ impl Node {
         // evidence + on-chain steps, plus structural + embedding + causal
         // chain for embedding-required types: the same checks the inbound
         // receive path runs.
-        let mut candidates: Vec<(u64, FraudBroadcast)> = events
-            .iter()
-            .filter_map(|e| {
-                serde_json::from_str::<FraudBroadcast>(&e.content)
-                    .ok()
-                    .map(|b| (e.created_at.as_u64(), b))
-            })
-            .collect();
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.0)); // newest first
+        let mut candidates: Vec<_> = events.into_iter().map(|e| e.broadcast).collect();
+        // Those that verified here before come first: behind a crowd of false ones a true one would
+        // wait for each of them to be judged.
+        candidates.sort_by_key(|b| {
+            let known = super::inbound::known_broadcast_json(&b.proof.proof_hash());
+            known.is_none() || known != serde_json::to_string(b).ok()
+        });
         // Once the ledger has changed hands, the proofs against whoever it was taken from ground
         // nothing of the custodian's (and their type would give its confiscation their shape).
         let custodian = self
             .get_ledger(ledger_id)
             .filter(|l| l.state.custody_fork_sequence.is_some())
             .map(|l| hex::encode(l.state.operator_key.serialize()));
-        candidates.retain(|(_, b)| {
+        candidates.retain(|b| {
             custodian
                 .as_ref()
                 .is_none_or(|c| b.proof.accused.eq_ignore_ascii_case(c))
         });
-        for (_ts, broadcast) in &candidates {
+        for broadcast in &candidates {
             match self.verify_fraud_broadcast_locally(broadcast).await {
                 Ok(()) => return Some(broadcast.proof.proof_type.clone()),
                 Err(e) => tracing::debug!(

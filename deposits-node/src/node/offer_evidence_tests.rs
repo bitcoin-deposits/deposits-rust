@@ -320,6 +320,61 @@ async fn what_the_chain_cannot_show_yet_is_judged_again() {
     assert_eq!(w.parked(), 0);
 }
 
+/// Anyone can fill a ledger's set of waiting proofs with false ones, and the relays' newest answers
+/// too: the same offer, truly signed, and payments that never were. The true one is found again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn false_proofs_crowd_no_true_one_out() {
+    let w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    let say = |p: &FraudProof| FraudBroadcast {
+        proof: p.clone(),
+        embedding: None,
+        causal_chain: vec![],
+    };
+    let stranger = w.net.node(77).await;
+    stranger.node.nostr.broadcast_fraud_proof(&say(&p)).await.unwrap();
+    let mut crowd = Vec::new();
+    for i in 0..210u32 {
+        let mut f = p.clone();
+        let FraudEvidence::UncreditedOnchain { txid, .. } = &mut f.evidence else {
+            unreachable!()
+        };
+        *txid = format!("{i:064x}");
+        stranger.node.nostr.broadcast_fraud_proof(&say(&f)).await.unwrap();
+        crowd.push(f);
+    }
+    let ledger_id = hex::encode(w.chain.id);
+    let owed = w.m.node.fetch_uncredited_payment_proofs(&ledger_id, &w.chain.updates).await;
+    assert_eq!(owed.len(), 1, "what the confiscation owes is found behind them");
+    let of = w.m.node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
+    assert!(matches!(of, Some(FraudProofType::UncreditedOnchainPayment)));
+
+    w.net.chain.blind.store(true, Ordering::Relaxed);
+    for f in &crowd[..super::parked_proofs::PARK_CAP_PER_LEDGER] {
+        assert!(!w.receives(f).await);
+    }
+    assert!(!w.receives(&p).await);
+    assert_eq!(w.parked(), super::parked_proofs::PARK_CAP_PER_LEDGER);
+    w.net.chain.blind.store(false, Ordering::Relaxed);
+    w.m.node
+        .parked_fraud_proofs
+        .lock()
+        .unwrap()
+        .progress_rejudge = std::time::Duration::ZERO;
+    w.m.node.rejudge_parked_fraud_proofs().await;
+    assert!(!w.disputing(), "none of those kept was the true one");
+    for _ in 0..600 {
+        while let Some(fp) = w.m.node.nostr.try_recv_fraud_proof() {
+            w.m.node.handle_fraud_proof(fp).await;
+        }
+        if w.disputing() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(w.disputing());
+}
+
 /// The winner of the ledger owes what its confiscation left unpaid: a payment its own chain shows,
 /// and nothing on a fork's record alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
