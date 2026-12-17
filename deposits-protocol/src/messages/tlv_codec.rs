@@ -1046,17 +1046,7 @@ impl TlvDecode for LedgerOperation {
                 protocol_version: reader.read_string_opt(PROTOCOL_VERSION)?,
             }),
             12 => {
-                let members_bytes = reader.read_raw_opt(QUORUM_MEMBERS).unwrap_or(&[]);
-                let mut pubkeys = Vec::new();
-                let mut off = 0;
-                while off + 33 <= members_bytes.len() {
-                    if let Ok(pk) =
-                        bitcoin::secp256k1::PublicKey::from_slice(&members_bytes[off..off + 33])
-                    {
-                        pubkeys.push(pk);
-                    }
-                    off += 33;
-                }
+                let pubkeys = read_pubkeys(reader.read_raw_opt(QUORUM_MEMBERS), QUORUM_MEMBERS)?;
                 // Parallel ledger_id list. New field; absent in older
                 // events. Each entry is `u8 len || ledger_id_bytes`.
                 let lids_bytes = reader.read_raw_opt(QUORUM_MEMBER_LEDGER_IDS).unwrap_or(&[]);
@@ -2417,6 +2407,29 @@ fn read_pubkey_opt(
         })
     })
     .transpose()
+}
+
+/// Keys back to back, 33 bytes each. One that is no key, or bytes left over, and the list is
+/// refused: skipped, it seated another quorum than the one its signers and cl-deposits read.
+fn read_pubkeys(
+    raw: Option<&[u8]>,
+    field_type: u64,
+) -> Result<Vec<bitcoin::secp256k1::PublicKey>, TlvError> {
+    raw.unwrap_or(&[])
+        .chunks(33)
+        .map(|c| {
+            if c.len() != 33 {
+                return Err(TlvError::InvalidFieldValue {
+                    field_type,
+                    reason: "not a multiple of 33 bytes".into(),
+                });
+            }
+            bitcoin::secp256k1::PublicKey::from_slice(c).map_err(|e| TlvError::InvalidFieldValue {
+                field_type,
+                reason: format!("invalid pubkey: {e}"),
+            })
+        })
+        .collect()
 }
 
 /// DEP-02 type 280 / 336: repeated `deposit_id(16) ‖ amount_msats(8) ‖ vout(4)`.

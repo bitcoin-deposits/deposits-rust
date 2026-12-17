@@ -846,7 +846,7 @@ fn update_acceptance_vector() {
         SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
     };
     let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() >= 12);
+    assert!(cases.len() >= 24);
     for c in cases {
         let chain = v["chains"][c["after"].as_str().unwrap()]
             .as_array()
@@ -986,13 +986,41 @@ async fn write_update_acceptance_vector() {
         ("and none there", "acquired", begin(5032, &[])),
         ("the same 8064 past it: the custodian is alone", "acquired", begin(9064, &[])),
     ];
+    // Where no cosignature is needed: before a quorum is seated, and on a member's dispute fork.
+    let mut unseated = active.clone();
+    unseated.updates.truncate(unseated.ops().iter().position(|o| matches!(o, LedgerOperation::QuorumBegin { .. })).unwrap());
+    let mut fork = active.clone();
+    fork.updates.push(enter(&ms[1]));
+    let adds = |on: &Chain, author: &Keypair, height: u32, by: &[&Keypair]| {
+        let mut f = on.clone();
+        let op = add(&f, author, &kp(50), &"ab".repeat(32), None);
+        f.push(author, op, height, by);
+        last(&f)
+    };
+    let mut cosigned_enter = active.clone();
+    let op = LedgerOperation::tlv_decode(&enter(&ms[1]).message).unwrap();
+    cosigned_enter.push(&ms[1], op, 1100, &[&ms[0]]);
+    let cases = cases.into_iter().chain([
+        ("8064 past the expiry, cosigned all the same by a member", "active", cosigned(9064, &[&ms[0]])),
+        ("8064 past it, cosigned by one outside the quorum", "active", cosigned(9064, &[&kp(66)])),
+        ("a member's DisputeEnter cosigned by another member", "active", last(&cosigned_enter)),
+        ("before a quorum is seated, with no cosignature", "unseated", adds(&unseated, &kp(OP), 20, &[])),
+        ("before a quorum is seated, cosigned by a staged member", "unseated", adds(&unseated, &kp(OP), 20, &[&ms[0]])),
+        ("on a member's fork, with no cosignature", "fork", adds(&fork, &ms[1], 1101, &[])),
+        ("on a member's fork, cosigned by another member", "fork", adds(&fork, &ms[1], 1101, &[&ms[0]])),
+    ]).collect::<Vec<_>>();
     let hexes = |us: &[SignedLedgerUpdate]| -> Vec<String> {
         us.iter().map(|u| hex::encode(u.tlv_encode())).collect()
     };
     let cases: Vec<_> = cases
         .iter()
         .map(|(name, after, u)| {
-            let chain = if *after == "active" { &active } else { &won };
+            let chain = match *after {
+                "active" => &active,
+                "unseated" => &unseated,
+                "fork" => &fork,
+                _ => &won,
+            };
             serde_json::json!({
                 "name": name, "after": after, "update": hex::encode(u.tlv_encode()),
                 "accepted": takes(&chain.updates, u),
@@ -1000,8 +1028,8 @@ async fn write_update_acceptance_vector() {
         })
         .collect();
     let v = serde_json::json!({
-        "_doc": "DEP-02 §Co-signing, DEP-05 §Lifecycle: whether a replica takes an update next, judged by its signatures alone. Shared cl-deposits / deposits-rust vector. `chains`: the updates (TLV hex) a replica holds; `cases`: an `update` that follows the last of `after`, and whether it is `accepted`. `active`: a ledger whose quorum of three expires at height 1000. `acquired`: the same after a member disputed and acquired it and staged three others, its QuorumBegin not yet recorded. A refused update changes nothing and accuses no one.",
-        "chains": { "active": hexes(&active.updates), "acquired": hexes(&won.updates) },
+        "_doc": "DEP-02 §Co-signing, DEP-05 §Lifecycle: whether a replica takes an update next, judged by its signatures alone. Shared cl-deposits / deposits-rust vector. `chains`: the updates (TLV hex) a replica holds; `cases`: an `update` that follows the last of `after`, and whether it is `accepted`. `active`: a ledger whose quorum of three expires at height 1000. `acquired`: the same after a member disputed and acquired it and staged three others, its QuorumBegin not yet recorded. `unseated`: the same ledger before its first QuorumBegin. `fork`: `active` with a member's DisputeEnter. A refused update changes nothing and accuses no one.",
+        "chains": { "active": hexes(&active.updates), "acquired": hexes(&won.updates), "unseated": hexes(&unseated.updates), "fork": hexes(&fork.updates) },
         "cases": cases,
     });
     let path = concat!(

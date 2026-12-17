@@ -405,6 +405,12 @@ pub fn encode_pubkey(pubkey: &bitcoin::secp256k1::PublicKey) -> Vec<u8> {
 
 /// Decode a PublicKey (33 bytes compressed)
 pub fn decode_pubkey(data: &[u8]) -> TlvResult<bitcoin::secp256k1::PublicKey> {
+    if data.len() != 33 {
+        return Err(TlvError::InvalidFieldValue {
+            field_type: 0,
+            reason: format!("a compressed pubkey is 33 bytes, not {}", data.len()),
+        });
+    }
     bitcoin::secp256k1::PublicKey::from_slice(data).map_err(|e| TlvError::InvalidFieldValue {
         field_type: 0,
         reason: format!("invalid pubkey: {}", e),

@@ -72,6 +72,11 @@ pub struct SignedLedgerUpdate {
     pub cosignatures: Vec<CosignEntry>,
 }
 
+/// The most cosignatures an update can carry and count: a cosigner outside the quorum refuses it
+/// (DEP-05 §"Only the quorum's"), and a quorum has at most this many members (DEP-05 §Size
+/// policy).
+pub const MAX_COSIGNATURES: usize = crate::constants::MAX_QUORUM_SIZE_POLICY;
+
 /// DEP-02 §Co-signing tag.
 pub const COSIGN_TAG: &[u8] = b"deposits/cosign/v2";
 /// DEP-02 §Operator tag.
@@ -315,6 +320,14 @@ impl SignedLedgerUpdate {
     /// see `deposits_core::acceptance`.
     pub fn verify_authentic(&self) -> Result<(), String> {
         let at = |e: String| format!("seq {}: {e}", self.sequence_number);
+        // No quorum need be known to say so, and nothing is hashed or verified for it: anyone can
+        // sign an update of their own with tens of thousands.
+        if self.cosignatures.len() > MAX_COSIGNATURES {
+            return Err(at(format!(
+                "{} cosignatures: some are by no member",
+                self.cosignatures.len()
+            )));
+        }
         if !self.verify_hash() {
             return Err(at("content_hash is not the update's hash".into()));
         }
@@ -1696,12 +1709,12 @@ mod tests {
         let one = std::time::Instant::now();
         u.cosign_digest(&[5; 32]);
         let (one, all) = (one.elapsed(), std::time::Instant::now());
-        u.verify_authentic().unwrap();
+        let signers: Vec<_> = u.cosignatures.iter().map(|c| c.cosigner_pubkey).collect();
+        u.verify_cosign_signatures(&signers, 300).unwrap();
         let all = all.elapsed();
         assert!(all < one * 60, "one hash {one:?}, all {all:?}");
         u.cosignatures[299].member_ledger_hash = [6; 32];
         assert!(!u.cosignature_verifies(&u.cosignatures[299]));
-        u.content_hash = u.compute_hash();
-        assert!(u.verify_authentic().is_err());
+        assert!(u.verify_cosign_signatures(&signers, 300).is_err());
     }
 }
