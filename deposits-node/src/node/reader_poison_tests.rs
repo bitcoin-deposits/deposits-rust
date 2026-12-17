@@ -295,3 +295,104 @@ async fn a_wallet_that_saved_a_copy_recovers() {
         format!("verified through seq {}", last.sequence_number)
     );
 }
+
+/// What a stranger can publish under `c`'s tag that is no update of `c`'s, as event contents.
+fn strangers_contents(c: &Chain) -> Vec<(&'static str, String)> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use deposits_core::tlv::{TlvBuilder, TlvEncode};
+    let b64 = |h: &str| BASE64.encode(hex::decode(h).unwrap());
+    // signed by its own key over any message, on any ledger id
+    let signed = |id: [u8; 32], op: Option<Vec<u8>>| {
+        let mut s = Chain::open(&kp(99), "bcrt1qstranger", 1, 1);
+        s.id = id;
+        s.updates = c.updates.clone();
+        s.push(&kp(99), open(41), 100, &[]);
+        let mut u = s.updates.pop().unwrap();
+        if let Some(message) = op {
+            u.message = message;
+            let digest = bitcoin::secp256k1::Message::from_digest(u.operator_digest());
+            u.operator_signature = bitcoin::secp256k1::Secp256k1::new()
+                .sign_schnorr_no_aux_rand(&digest, &kp(99))
+                .serialize();
+            u.content_hash = u.compute_hash();
+        }
+        u.verify_authentic().unwrap();
+        BASE64.encode(u.tlv_encode())
+    };
+    let mut deep = LedgerOperation::LedgerClose.tlv_encode();
+    for _ in 0..2_800 {
+        let mut blob = vec![0u8, 1];
+        blob.extend_from_slice(&(deep.len() as u32).to_be_bytes());
+        blob.extend_from_slice(&deep);
+        deep = TlvBuilder::new().u8_field(0, 90).bytes_field(298, &blob).build();
+    }
+    vec![
+        ("empty", String::new()),
+        ("not base64", "!!!".into()),
+        ("does not decode", b64("00")),
+        ("huge declared length", b64("00ff7fffffffffffffff00")),
+        ("huge length within the decoder's cap", b64("00fe0100000003")),
+        ("another ledger's", signed([0x0f; 32], None)),
+        ("its own update at the next sequence", signed(c.id, None)),
+        ("thousands of nested batches", signed(c.id, Some(deep))),
+    ]
+}
+
+/// `contents` under `c`'s tag at its next sequence, stored by the relay when this returns.
+async fn strangers_events(net: &TestNet, c: &Chain, contents: &[(&str, String)]) {
+    use nostr_sdk::{Client, EventBuilder, Filter, Keys, Kind, Tag, Timestamp};
+    let client = Client::new(Keys::generate());
+    client.add_relay(&net.relay).await.unwrap();
+    client.connect().await;
+    let mut ids = Vec::new();
+    for (what, content) in contents {
+        let e = EventBuilder::new(Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE), content.clone())
+            .tag(Tag::parse(["d", &id(c)[..16]]).unwrap())
+            .tag(Tag::parse(["n", &c.updates.len().to_string()]).unwrap())
+            .custom_created_at(Timestamp::now());
+        let sent = client.send_event_builder(e).await;
+        ids.push(sent.unwrap_or_else(|e| panic!("{what}: {e}")).val);
+    }
+    let stored = client
+        .fetch_events(
+            vec![Filter::new().ids(ids.clone())],
+            Some(std::time::Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), ids.len(), "the relay stored them");
+    client.disconnect().await.unwrap();
+}
+
+/// Anyone publishes under a ledger's tag. A node that follows the ledger reads each of these off
+/// its live subscription and in its catch-up, and goes on following.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strangers_events_stop_nobody_following() {
+    let net = TestNet::new(100).await;
+    let (mut m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    // behind by one, which only a read of the relay's history brings
+    c.push(&kp(OP), open(40), 100, &[&kp(11), &kp(12)]);
+    publish_old(&net, &c.updates).await;
+    strangers_events(&net, &c, &strangers_contents(&c)).await;
+    m.start().await;
+    for _ in 0..10 {
+        let _ = m.node.reimport_joined_ledger(&lid).await;
+        if tip(&m, &lid).as_ref() == c.updates.last() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert_eq!(tip(&m, &lid).as_ref(), c.updates.last(), "caught up");
+    // live
+    strangers_events(&net, &c, &strangers_contents(&c)).await;
+    c.push(&kp(OP), open(42), 100, &[&kp(11), &kp(12)]);
+    let p = super::verified_inbound_tests::publisher(&net).await;
+    p.broadcast_ledger_update(c.updates.last().unwrap()).await.unwrap();
+    assert!(
+        until(15, || tip(&m, &lid).as_ref() == c.updates.last()).await,
+        "live: at {} of {}",
+        m.ledger(&lid).state.sequence,
+        c.updates.len() - 1
+    );
+}
