@@ -332,7 +332,7 @@ impl AgentTransport {
             .map_err(|e| format!("Invalid key: {}", e))?;
         let keys = Keys::new(nostr_secret);
 
-        let opts = Options::default().notification_channel_size(65536);
+        let opts = Options::default().notification_channel_size(65536).relay_limits(deposits_nostr::read_limits());
         let client = Client::builder().signer(keys.clone()).opts(opts).build();
 
         for url in relay_urls {
@@ -821,7 +821,7 @@ async fn fetch_advertisements(
     relay_url: &str,
 ) -> Result<HashMap<String, OperatorAdInfo>, Box<dyn std::error::Error>> {
     let keys = Keys::generate();
-    let client = Client::builder().signer(keys).build();
+    let client = deposits_nostr::client(keys);
 
     client
         .add_relay(relay_url)
@@ -904,7 +904,7 @@ async fn publish_agent_advertisement(
     ledger_fees: &HashMap<String, LedgerFees>,
     network: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::builder().signer(keys.clone()).build();
+    let client = deposits_nostr::client(keys.clone());
     client
         .add_relay(ledgers_relay)
         .await

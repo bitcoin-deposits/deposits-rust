@@ -148,7 +148,7 @@ async fn ledger_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     println!();
 
     let keys = Keys::generate();
-    let client = Client::new(keys);
+    let client = deposits_nostr::client(keys);
     client.add_relay(&relay_url).await?;
     client.connect().await;
 
@@ -275,7 +275,7 @@ async fn ledger_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     );
 
     let keys = Keys::generate();
-    let client = Client::new(keys);
+    let client = deposits_nostr::client(keys);
     client.add_relay(&relay_url).await?;
     client.connect().await;
 
@@ -465,7 +465,7 @@ async fn ledger_validate(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     );
 
     let keys = Keys::generate();
-    let client = Client::new(keys);
+    let client = deposits_nostr::client(keys);
     client.add_relay(&relay_url).await?;
     client.connect().await;
 
@@ -612,7 +612,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
     println!();
 
     let keys = Keys::generate();
-    let client = Client::new(keys);
+    let client = deposits_nostr::client(keys);
     client.add_relay(&relay_url).await?;
     client.connect().await;
 

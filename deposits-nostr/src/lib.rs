@@ -472,6 +472,13 @@ pub fn read_limits() -> RelayLimits {
     limits
 }
 
+/// A client that reads events up to [`MAX_READ_EVENT_BYTES`], as every reader of a ledger must: an
+/// update of 64 KiB is an event of 87 kB, which the library's own limit drops.
+pub fn client(keys: Keys) -> Client {
+    let opts = Options::default().relay_limits(read_limits());
+    Client::builder().signer(keys).opts(opts).build()
+}
+
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
 pub fn ledger_tag(ledger_id: &str) -> &str {
     short(ledger_id, LEDGER_TAG_LEN)

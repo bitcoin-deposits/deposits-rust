@@ -40,7 +40,7 @@ async fn get_or_create_client(relay_url: &str) -> Result<Client, Box<dyn std::er
 
     // Create new client
     let keys = Keys::generate();
-    let client = Client::new(keys);
+    let client = deposits_nostr::client(keys);
     client
         .add_relay(relay_url)
         .await

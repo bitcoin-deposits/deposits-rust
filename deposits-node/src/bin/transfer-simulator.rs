@@ -145,7 +145,7 @@ impl SimTransport {
             .map_err(|e| format!("Invalid key: {}", e))?;
         let keys = Keys::new(nostr_secret);
 
-        let opts = Options::default().notification_channel_size(65536);
+        let opts = Options::default().notification_channel_size(65536).relay_limits(deposits_nostr::read_limits());
         let client = Client::builder().signer(keys.clone()).opts(opts).build();
 
         for url in relay_urls {
@@ -551,7 +551,7 @@ async fn fetch_advertisements(
     Box<dyn std::error::Error>,
 > {
     let keys = Keys::generate();
-    let opts = Options::default();
+    let opts = Options::default().relay_limits(deposits_nostr::read_limits());
     let client = Client::builder().signer(keys).opts(opts).build();
 
     client

@@ -38,7 +38,7 @@ async fn get_or_create_client(relay_url: &str) -> Result<Client, Box<dyn std::er
 
     // Create new client
     let keys = Keys::generate();
-    let client = Client::new(keys);
+    let client = deposits_nostr::client(keys);
     client
         .add_relay(relay_url)
         .await
@@ -2180,7 +2180,7 @@ pub async fn recovery_rebuild_quorum_add(
         nostr_sdk::SecretKey::from_slice(&config.seed)
             .map_err(|e| format!("Invalid key: {}", e))?,
     );
-    let publishing_client = Client::new(publishing_keys.clone());
+    let publishing_client = deposits_nostr::client(publishing_keys.clone());
     publishing_client
         .add_relay(&relay_url)
         .await
@@ -5998,7 +5998,7 @@ pub async fn recovery_publish_fraud_broadcast(
     let nostr_sk = NostrSecret::from_slice(&secret_key.secret_bytes())?;
     let keys = Keys::new(nostr_sk);
 
-    let client = Client::new(keys.clone());
+    let client = deposits_nostr::client(keys.clone());
     client.add_relay(relay_url).await?;
     client.connect().await;
 

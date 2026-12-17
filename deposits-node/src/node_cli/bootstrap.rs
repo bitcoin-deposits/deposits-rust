@@ -174,7 +174,7 @@ async fn validate_admin_profile(
     relay: &str,
     admin_pk: &nostr_sdk::PublicKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::default();
+    let client = deposits_nostr::client(Keys::generate());
     client
         .add_relay(relay)
         .await
@@ -232,7 +232,7 @@ async fn send_private_msg_nip17(
         .map_err(|e| format!("nostr key: {}", e))?;
     let keys = Keys::new(nostr_sk);
 
-    let client = Client::builder().signer(keys.clone()).build();
+    let client = deposits_nostr::client(keys.clone());
     client
         .add_relay(relay)
         .await

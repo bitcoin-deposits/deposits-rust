@@ -972,7 +972,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // operation via the in-params signature, not the event signer).
     let nostr_secret = nostr_sdk::SecretKey::from_slice(&id.keypair.secret_key().secret_bytes())?;
     let keys = Keys::new(nostr_secret);
-    let opts = Options::default().notification_channel_size(8192);
+    let opts = Options::default().notification_channel_size(8192).relay_limits(deposits_nostr::read_limits());
     let client = Client::builder().signer(keys.clone()).opts(opts).build();
     client.add_relay(cfg.relay.as_str()).await?;
     client.connect_with_timeout(Duration::from_secs(10)).await;

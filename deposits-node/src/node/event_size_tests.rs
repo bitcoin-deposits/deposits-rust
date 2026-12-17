@@ -91,3 +91,25 @@ async fn an_answer_that_cannot_be_delivered_is_no_answer() {
     all.pop();
     assert!(read(&net, 4).await == sorted(all), "the rest is read");
 }
+
+/// The wallet's, the CLI's and the bridge's client reads what the library's own drops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_client_of_ours_reads_a_large_event() {
+    let keys = nostr_sdk::Keys::generate();
+    let event = nostr_sdk::EventBuilder::new(nostr_sdk::Kind::Custom(9100), "x".repeat(100_000))
+        .sign_with_keys(&keys)
+        .unwrap();
+    let relay = super::test_net::spawn_relay_with(vec![event.clone()]).await;
+    let read = |client: nostr_sdk::Client| {
+        let (relay, id) = (relay.clone(), event.id);
+        async move {
+            client.add_relay(relay).await.unwrap();
+            client.connect().await;
+            let filter = nostr_sdk::Filter::new().id(id);
+            let wait = Some(std::time::Duration::from_secs(3));
+            client.fetch_events(vec![filter], wait).await.unwrap().len()
+        }
+    };
+    assert_eq!(read(crate::nostr::client(keys.clone())).await, 1);
+    assert_eq!(read(nostr_sdk::Client::new(keys)).await, 0, "the library's limit");
+}

@@ -829,7 +829,7 @@ async fn deposit_verify_custodian(args: &[String]) -> Result<(), Box<dyn std::er
 
     // Create a Nostr client to send requests
     let keys = Keys::generate();
-    let client = Client::new(keys.clone());
+    let client = deposits_nostr::client(keys.clone());
     client.add_relay(&relay_url).await?;
     client.connect().await;
 
