@@ -5,9 +5,7 @@ use super::batch_rules_tests::{
     conforms, cosign, credit, declared, deposit_of, funded, open, vector_chain, H, VICTIM,
 };
 use super::test_net::{Chain, TestNet};
-use super::verified_inbound_tests::{
-    arrived, disputed, id, kp, last, member, state_of, until, OP,
-};
+use super::verified_inbound_tests::{arrived, disputed, id, kp, last, member, state_of, until, OP};
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::Keypair;
 use deposits_core::messages::LedgerOperation as Op;
@@ -95,17 +93,77 @@ fn cases() -> Vec<(&'static str, Op, u32, bool, bool)> {
     }
     .calculate_fee(5_000_000, PERIOD);
     vec![
-        ("a fee of 1000 sats on a deposit with no schedule", fee(VICTIM, 1_000_000, H), H, true, false),
-        ("the fee a schedule allows", fee(PAYS, most, due), due, true, true),
+        (
+            "a fee of 1000 sats on a deposit with no schedule",
+            fee(VICTIM, 1_000_000, H),
+            H,
+            true,
+            false,
+        ),
+        (
+            "the fee a schedule allows",
+            fee(PAYS, most, due),
+            due,
+            true,
+            true,
+        ),
         ("a msat more", fee(PAYS, most + 1, due), due, true, false),
-        ("the fee a schedule allows, a block before its window", fee(PAYS, most, due - 1), due - 1, true, false),
-        ("a transfer completed by its preimage", complete([0x5e; 32]), H, true, true),
-        ("a transfer completed by another", complete([0x5f; 32]), H, true, false),
-        ("a transfer completed, its balances not declared", complete([0x5e; 32]), H, false, false),
-        ("a transfer failed at its timeout", fail(), H + 100, true, true),
-        ("a transfer failed, its balance not declared", fail(), H + 100, false, false),
-        ("an upgrade to a ruleset nobody knows", upgrade("no-such-v1"), H, true, false),
-        ("an upgrade to one its members declared", upgrade("fee-cap-v3"), H, true, true),
+        (
+            "the fee a schedule allows, a block before its window",
+            fee(PAYS, most, due - 1),
+            due - 1,
+            true,
+            false,
+        ),
+        (
+            "a transfer completed by its preimage",
+            complete([0x5e; 32]),
+            H,
+            true,
+            true,
+        ),
+        (
+            "a transfer completed by another",
+            complete([0x5f; 32]),
+            H,
+            true,
+            false,
+        ),
+        (
+            "a transfer completed, its balances not declared",
+            complete([0x5e; 32]),
+            H,
+            false,
+            false,
+        ),
+        (
+            "a transfer failed at its timeout",
+            fail(),
+            H + 100,
+            true,
+            true,
+        ),
+        (
+            "a transfer failed, its balance not declared",
+            fail(),
+            H + 100,
+            false,
+            false,
+        ),
+        (
+            "an upgrade to a ruleset nobody knows",
+            upgrade("no-such-v1"),
+            H,
+            true,
+            false,
+        ),
+        (
+            "an upgrade to one its members declared",
+            upgrade("fee-cap-v3"),
+            H,
+            true,
+            true,
+        ),
     ]
 }
 
@@ -141,7 +199,10 @@ async fn write_fault_search_vector() {
         "chain": hexes(&base.updates),
         "cases": out,
     });
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/fault_search.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/fault_search.json"
+    );
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
 

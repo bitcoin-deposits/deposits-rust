@@ -833,11 +833,40 @@ impl crate::node::Node {
         self.settled_updates(ledger_id, updates).await
     }
 
+    /// Every update of `ledger_id` the relays hold, custody settled: what evidence is looked for in.
+    /// What its operator signed beside the chain is in it, and may be the fault itself.
+    pub(crate) async fn fetch_evidence_updates(
+        &self,
+        ledger_id: &str,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        let updates = self.fetch_all_ledger_updates_paginated(ledger_id).await;
+        self.custody_settled(ledger_id, updates).await
+    }
+
+    /// What a dispute of `ledger_id` is read from: `updates`, custody settled
+    /// ([`Self::custody_settled`]), on the chain we hold if we hold the ledger, since its operator can
+    /// sign another beside it ([`deposits_core::custody::of_held_vault`]).
+    pub(crate) async fn settled_updates(
+        &self,
+        ledger_id: &str,
+        updates: Vec<deposits_core::SignedLedgerUpdate>,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        let updates = self.custody_settled(ledger_id, updates).await;
+        let held = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let held = ledgers.get(ledger_id);
+            held.map(|l| l.read().unwrap().history.clone())
+                .unwrap_or_default()
+        };
+        let tip = self.wallet.get_block_height().ok();
+        deposits_core::custody::of_held_vault(&updates, &held, tip).into_owned()
+    }
+
     /// [`deposits_core::custody::settled`] on what we know: each acquire is judged on the chain
     /// ([`judge_own_acquire`], final verdicts remembered); one the chain says nothing of yet moved
     /// custody only if our own replica follows it. Asks nothing of the chain for a ledger that has
     /// never changed hands.
-    pub(crate) async fn settled_updates(
+    pub(crate) async fn custody_settled(
         &self,
         ledger_id: &str,
         updates: Vec<deposits_core::SignedLedgerUpdate>,

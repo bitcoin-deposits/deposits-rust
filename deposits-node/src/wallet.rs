@@ -127,6 +127,11 @@ impl deposits_core::fraud::BlockOracle for Wallet {
         let chain = self.chain_backend();
         crate::chain_backend::ChainOracle(&*chain).output_in_block(txid, vout, block_hash)
     }
+
+    fn output_confirmed(&self, txid: &[u8; 32], vout: u32) -> deposits_core::fraud::ChainOutput {
+        let chain = self.chain_backend();
+        crate::chain_backend::ChainOracle(&*chain).output_confirmed(txid, vout)
+    }
 }
 
 impl Wallet {

@@ -678,6 +678,14 @@ pub struct MigrationEvidence {
     pub migrated: Vec<crate::messages::ManifestEntry>,
     pub txid: [u8; 32],
     pub vout: u32,
+    /// Whether the QuorumBegin names that output at all.
+    pub has_vout: bool,
+    /// What the notice offered, the update it is of, and the output of the rotation that is the
+    /// source's own next vault ([`crate::fraud::migration_fault`]).
+    pub offered: Vec<crate::messages::ManifestEntry>,
+    pub notice_update: crate::types::SignedLedgerUpdate,
+    pub accept_update: crate::types::SignedLedgerUpdate,
+    pub vault_vout: u32,
 }
 
 /// Validate a source's notice and consuming QuorumBegin against `ledger_id` (the accept's
@@ -707,6 +715,7 @@ pub fn migration_evidence(
         dormancy_accept: Some(acc_bytes),
         manifest_hash: Some(manifest_hash),
         premium,
+        migration_manifest: offered,
         ..
     } = notice
     else {
@@ -724,6 +733,7 @@ pub fn migration_evidence(
         migration_receiver,
         migration_vout,
         new_outpoint_txid,
+        new_outpoint_vout,
         ..
     } = qb
     else {
@@ -746,6 +756,11 @@ pub fn migration_evidence(
         migrated: migration_manifest,
         txid: new_outpoint_txid,
         vout: migration_vout.unwrap_or(0),
+        has_vout: migration_vout.is_some(),
+        offered,
+        notice_update: nu,
+        accept_update: acc,
+        vault_vout: new_outpoint_vout,
     })
 }
 
@@ -753,6 +768,32 @@ pub fn migration_evidence(
 pub const ACCEPT_GRACE_BLOCKS: u32 = 6;
 
 impl AcceptState {
+    /// What a ledger keeps of a `DormancyAccept`; `None` for any other operation.
+    pub fn of(op: &crate::messages::LedgerOperation) -> Option<Self> {
+        match op {
+            crate::messages::LedgerOperation::DormancyAccept {
+                premium_deposit,
+                exit_address,
+                expires_at_height,
+                manifest_hash,
+                accepted_total,
+                source_ledger_id,
+                ..
+            } => Some(Self {
+                manifest_hash: *manifest_hash,
+                spk: exit_address.clone(),
+                total: *accepted_total,
+                expires: *expires_at_height,
+                premium_deposit: *premium_deposit,
+                source: *source_ledger_id,
+                resolved: false,
+                outpoint: None,
+                since_acquire: false,
+            }),
+            _ => None,
+        }
+    }
+
     /// Outstanding at `height`: unresolved and below `expires + 6` — it reserves capacity and
     /// freezes the receiver's rotation.
     pub fn outstanding(&self, height: u32) -> bool {

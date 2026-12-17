@@ -80,13 +80,17 @@ pub(crate) fn confiscating_acquire(
         })
 }
 
-/// The migration form of the `ObligationRecord`s in `updates` that names `manifest_hash`.
+/// The first migration form of the `ObligationRecord`s in `updates` that counts, as it did for the
+/// confiscation (`migration_on_chain`): one that does not must not stand in the way of one that
+/// does. `Err` while our chain cannot say.
 fn recorded_source<'a>(
     updates: impl Iterator<Item = &'a SignedLedgerUpdate>,
     ledger_id: &[u8; 32],
-    manifest_hash: &[u8; 32],
-) -> Option<Source> {
-    updates
+    accept: &deposits_core::types::AcceptState,
+    chain: &dyn crate::chain_backend::ChainBackend,
+) -> Result<Option<Source>, String> {
+    use deposits_core::fraud::Unproven;
+    let recorded = updates
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::ObligationRecord {
                 source_notice_update: Some(n),
@@ -95,9 +99,18 @@ fn recorded_source<'a>(
             }) => Some((n, q)),
             _ => None,
         })
-        .find(|(n, q)| {
-            migration_evidence(ledger_id, n, q).is_ok_and(|e| e.manifest_hash == *manifest_hash)
-        })
+        .filter_map(|(n, q)| {
+            let ev = migration_evidence(ledger_id, &n, &q).ok()?;
+            ev.to_us.then_some(((n, q), ev))
+        });
+    for (source, ev) in recorded {
+        match super::request_handlers::dormancy::migration_on_chain(chain, accept, &ev) {
+            Ok(()) => return Ok(Some(source)),
+            Err(Unproven::Invalid(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(None)
 }
 
 impl Node {
@@ -310,21 +323,28 @@ impl Node {
         };
         let conf = self.confiscation_of(txid).map_err(Error::Protocol)?;
         let forks = self.held_forks(ledger_id);
-        let mut missing = false;
+        let mut missing: Option<String> = None;
         let source = match state.accept_taken_over().filter(|a| !a.resolved) {
             None => None,
             Some(a) => {
                 let known = recorded_source(
                     history.iter().chain(&forks),
                     &state.ledger_id,
-                    &a.manifest_hash,
+                    a,
+                    &*self.wallet.chain_backend(),
                 );
-                let found = match (known, a.source) {
-                    (Some(s), _) => Some(s),
-                    (None, Some(s)) => self.migration_source(&s, &a.manifest_hash).await,
+                let found = match (&known, a.source) {
+                    (Ok(Some(s)), _) => Some(s.clone()),
+                    (Ok(None), Some(s)) => self.migration_source(&s, &a.manifest_hash).await,
                     _ => None,
                 };
-                missing = found.is_none() && conf.input.len() > 1;
+                missing = match known {
+                    Err(why) => Some(why),
+                    _ if found.is_none() && conf.input.len() > 1 => Some(
+                        "the migration it swept: its source's updates are not on our relays".into(),
+                    ),
+                    _ => None,
+                };
                 found
             }
         };
@@ -348,10 +368,7 @@ impl Node {
             &proven,
             u64::MAX,
         );
-        if missing {
-            r.undecided
-                .push("the migration it swept: its source's updates are not on our relays".into());
-        }
+        r.undecided.extend(missing);
         Ok(Some((r, conf)))
     }
 
@@ -460,8 +477,19 @@ impl Node {
         let source = state
             .accept_taken_over()
             .filter(|a| !a.resolved)
-            .and_then(|a| recorded_source(history.iter(), &state.ledger_id, &a.manifest_hash));
-        self.residue_of(
+            .map_or(Ok(None), |a| {
+                recorded_source(
+                    history.iter(),
+                    &state.ledger_id,
+                    a,
+                    &*self.wallet.chain_backend(),
+                )
+            });
+        let (source, unread) = match source {
+            Ok(s) => (s, None),
+            Err(why) => (None, Some(why)),
+        };
+        let mut r = self.residue_of(
             state,
             history,
             acquire,
@@ -470,7 +498,9 @@ impl Node {
             &records,
             &[],
             through,
-        )
+        );
+        r.undecided.extend(unread);
+        r
     }
 
     /// No value moved on the chain since its `DisputeAcquire` at `acquired`, the custodian's
@@ -493,7 +523,7 @@ impl Node {
         if next <= state.sequence {
             return Err(format!("not yet: our replica lacks seq {next}"));
         }
-        if early_op_refused(&ops, &[], |_| false).is_none() {
+        if early_op_refused(&ops, &[], |_, _| false).is_none() {
             return Ok(());
         }
         let found = match confiscating_acquire(history) {
@@ -518,12 +548,38 @@ impl Node {
             })
             .collect();
         let unread = std::cell::RefCell::new(r.undecided);
-        let reached = |qb: &[u8]| match conf.map(|conf| self.migration_unpaid(qb, conf)) {
-            Some(Err(why)) => {
-                unread.borrow_mut().push(why);
-                false
+        // No member was asked for it: it stands as the migration the accept, as the ledger had it
+        // at the acquire, and our chain bear out. One that only ended the accept was anyone's word.
+        let accept = history
+            .iter()
+            .rev()
+            .filter(|u| u.sequence_number < acquired)
+            .find_map(|u| {
+                deposits_core::types::AcceptState::of(
+                    &LedgerOperation::tlv_decode(&u.message).ok()?,
+                )
+            });
+        let reached = |notice: &[u8], qb: &[u8]| {
+            use deposits_core::fraud::Unproven;
+            let (Some(_), Some(a), Ok(ev)) = (
+                conf,
+                &accept,
+                migration_evidence(&state.ledger_id, notice, qb),
+            ) else {
+                return false;
+            };
+            match super::request_handlers::dormancy::migration_on_chain(
+                &*self.wallet.chain_backend(),
+                a,
+                &ev,
+            ) {
+                Ok(()) => ev.to_us,
+                Err(Unproven::Invalid(_)) => false,
+                Err(e) => {
+                    unread.borrow_mut().push(e.to_string());
+                    false
+                }
             }
-            at => at == Some(Ok(None)),
         };
         let refused = early_op_refused(&ops, &owed, reached);
         let undecided = unread.into_inner();
