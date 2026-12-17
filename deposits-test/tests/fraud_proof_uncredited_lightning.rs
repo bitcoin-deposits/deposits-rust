@@ -120,17 +120,27 @@ fn fraud_proof_uncredited_lightning_triggers_confiscation() {
     let cosigner_pubkey = cosigner_keypair.public_key();
     let cosigner_pubkey_hex = hex::encode(cosigner_pubkey.serialize());
 
-    let msg_hash = deposits_protocol::signature_utils::invoice_cosign_signing_message(
+    // The accused operator signs the invoice, and the peer that signature (DEP-10).
+    let operator =
+        bitcoin::secp256k1::Keypair::from_secret_key(&secp, &derive_operator_secret_for_op(0));
+    let sign = |digest: [u8; 32], by: &bitcoin::secp256k1::Keypair| {
+        let msg = bitcoin::secp256k1::Message::from_digest(digest);
+        secp.sign_schnorr_no_aux_rand(&msg, by).serialize()
+    };
+    let terms = deposits_protocol::signature_utils::invoice_digest(
         &accused_ledger,
         &payment_hash,
         &deposit_id,
         amount_msat,
+    );
+    let operator_signature = sign(terms, &operator);
+    let digest = deposits_protocol::signature_utils::invoice_cosign_digest(
+        &terms,
+        &operator.public_key(),
+        &operator_signature,
         &cosigner_ledger_hash,
     );
-    let msg = bitcoin::secp256k1::Message::from_digest(msg_hash);
-    let cosign_signature = secp
-        .sign_schnorr_no_aux_rand(&msg, &cosigner_keypair)
-        .serialize();
+    let cosign_signature = sign(digest, &cosigner_keypair);
     eprintln!(
         "[cosig]    cosigner={}…  sig={}…",
         &cosigner_pubkey_hex[..16],
@@ -155,6 +165,7 @@ fn fraud_proof_uncredited_lightning_triggers_confiscation() {
             cosign_signature: hex::encode(cosign_signature),
             preimage: hex::encode(preimage),
             proof_sequence,
+            operator_signature: Some(hex::encode(operator_signature)),
         },
     };
     let proof_hash = proof.proof_hash();

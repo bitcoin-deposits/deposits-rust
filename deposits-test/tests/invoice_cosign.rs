@@ -19,7 +19,7 @@
 //!      response, including the cosign trio.
 //!   3. Asserts the cosigner is one of the advertised quorum members.
 //!   4. Reconstructs the canonical signing message via
-//!      `invoice_cosign_signing_message` and verifies the BIP-340
+//!      `invoice_cosign_digest` and verifies the BIP-340
 //!      Schnorr signature against the cosigner's x-only pubkey.
 //!
 //! Requires:
@@ -29,7 +29,7 @@
 //! Run with:
 //!   cargo test -p deposits-test --test invoice_cosign -- --ignored
 
-use deposits_core::signature_utils::invoice_cosign_signing_message;
+use deposits_core::signature_utils::{invoice_cosign_digest, invoice_digest, schnorr_verifies};
 use deposits_core::types::compute_deposit_id;
 use deposits_node::nostr::NostrTransportBuilder;
 use deposits_test::regtest::*;
@@ -235,13 +235,20 @@ async fn make_invoice_returns_valid_cosignature() {
 
     let deposit_id = compute_deposit_id(&descriptor);
     let amount_msat = amount_sats * 1000;
-    let msg_hash = invoice_cosign_signing_message(
-        &ledger_id,
-        &payment_hash,
-        &deposit_id,
-        amount_msat,
-        &cosigner_ledger_hash,
-    );
+    let operator: bitcoin::secp256k1::PublicKey = result["operator_pubkey"]
+        .as_str()
+        .expect("missing operator_pubkey")
+        .parse()
+        .expect("operator_pubkey");
+    let operator_signature: [u8; 64] =
+        hex::decode(result["operator_signature"].as_str().expect("missing operator_signature"))
+            .expect("operator_signature hex")
+            .try_into()
+            .expect("operator_signature 64 bytes");
+    let terms = invoice_digest(&ledger_id, &payment_hash, &deposit_id, amount_msat);
+    assert!(schnorr_verifies(&operator, &terms, &operator_signature));
+    let msg_hash =
+        invoice_cosign_digest(&terms, &operator, &operator_signature, &cosigner_ledger_hash);
 
     let secp = bitcoin::secp256k1::Secp256k1::verification_only();
     let sig = bitcoin::secp256k1::schnorr::Signature::from_slice(&sig_bytes)

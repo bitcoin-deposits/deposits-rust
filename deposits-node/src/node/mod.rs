@@ -856,6 +856,8 @@ mod offer_evidence_tests;
 #[cfg(test)]
 mod signed_offer_tests;
 #[cfg(test)]
+mod signed_invoice_tests;
+#[cfg(test)]
 mod vault_spend_tests;
 #[cfg(test)]
 mod verified_inbound_tests;

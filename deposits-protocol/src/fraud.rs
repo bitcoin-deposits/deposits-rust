@@ -339,6 +339,10 @@ pub enum FraudEvidence {
         preimage: String,
         /// Operator signed an update after the preimage was known.
         proof_sequence: u64,
+        /// The accused's own signature on the invoice (DEP-10), hex. Without one the evidence is of
+        /// nothing: a member can cosign an invoice its operator never made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_signature: Option<String>,
     },
 
     /// Co-signer backdated their ledger hash.
@@ -1147,6 +1151,7 @@ pub fn verify_stale_cosignature(
     Ok(())
 }
 
+
 /// Verify an `UncreditedLightningPayment` claim.
 ///
 /// The accusation: operator cosigned a Lightning invoice, the preimage
@@ -1161,7 +1166,7 @@ pub fn verify_stale_cosignature(
 ///      accused history at sequence ≤ `proof_sequence` (operator did
 ///      not credit).
 ///
-///   4. The invoice's cosignature is valid, by a member of a quorum the accused had on the ledger
+///   4. The accused signed the invoice, and a member of a quorum it had on the ledger cosigned that
 ///      ([`check_cosigner`]): anyone can make a preimage, its hash, and a key to sign with.
 pub fn verify_uncredited_lightning(
     proof: &FraudProof,
@@ -1180,6 +1185,7 @@ pub fn verify_uncredited_lightning(
         cosign_signature,
         preimage,
         proof_sequence,
+        operator_signature,
     } = &proof.evidence
     else {
         return Err("verify_uncredited_lightning: wrong evidence type".into());
@@ -1199,40 +1205,38 @@ pub fn verify_uncredited_lightning(
         ));
     }
 
-    // (1b) cosignature on the invoice is a valid BIP-340 schnorr sig
-    // from cosigner_pubkey over the canonical invoice signing message.
+    // (1b) the accused signed the invoice, and the cosigner the accused's signature on it.
+    let key = |k: &str| match k.parse::<bitcoin::secp256k1::PublicKey>() {
+        Ok(key) if k.len() == 66 => Ok(key),
+        _ => Err(format!("invoice key {k}: expected a compressed public key")),
+    };
+    let cosigner = key(cosigner_pubkey)?;
     {
-        use bitcoin::secp256k1::{schnorr::Signature, Message, PublicKey, Secp256k1};
-        use std::str::FromStr;
-
-        let cosigner_pk = PublicKey::from_str(cosigner_pubkey)
-            .map_err(|e| format!("invalid cosigner_pubkey: {}", e))?;
-        let sig_bytes = hex::decode(cosign_signature)
-            .map_err(|e| format!("cosign_signature hex decode: {}", e))?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| "cosign_signature: expected 64 bytes".to_string())?;
-        let sig = Signature::from_slice(&sig_arr)
-            .map_err(|e| format!("cosign_signature parse: {}", e))?;
-
-        let msg_hash = crate::signature_utils::invoice_cosign_signing_message(
+        use crate::signature_utils as sigs;
+        let operator = key(&proof.accused)?;
+        let terms = sigs::invoice_digest(
             &proof.ledger_id,
             &payment_hash_bytes,
             deposit_id,
             *amount_msat,
+        );
+        let signature: [u8; 64] = operator_signature
+            .as_ref()
+            .ok_or("the operator did not sign the invoice")
+            .map(|sig| hex::decode(sig).unwrap_or_default())?
+            .try_into()
+            .ok()
+            .filter(|sig: &[u8; 64]| sigs::schnorr_verifies(&operator, &terms, sig))
+            .ok_or("the operator's signature on the invoice does not verify")?;
+        let digest = sigs::invoice_cosign_digest(
+            &terms,
+            &operator,
+            &signature,
             &cosigner_ledger_hash_bytes,
         );
-        let msg = Message::from_digest(msg_hash);
-        let (xonly, _) = cosigner_pk.x_only_public_key();
-
-        if Secp256k1::verification_only()
-            .verify_schnorr(&sig, &msg, &xonly)
-            .is_err()
-        {
-            return Err(format!(
-                "invoice cosignature failed BIP-340 verification (cosigner {})",
-                hex::encode(&cosigner_pk.serialize()[..8])
-            ));
+        let cosignature = hex::decode(cosign_signature).unwrap_or_default();
+        if !sigs::schnorr_verifies(&cosigner, &digest, &cosignature) {
+            return Err("invoice cosignature does not verify".into());
         }
     }
 
@@ -1241,13 +1245,8 @@ pub fn verify_uncredited_lightning(
         .iter()
         .find(|u| u.sequence_number == *proof_sequence)
         .ok_or_else(|| format!("proof_sequence {} not in accused history", proof_sequence))?;
-    {
-        use std::str::FromStr;
-        let cosigner = bitcoin::secp256k1::PublicKey::from_str(cosigner_pubkey)
-            .map_err(|e| format!("invalid cosigner_pubkey: {}", e))?;
-        check_cosigner(accused_history, proof, &cosigner, proof_update, None)
-            .map_err(|e| e.to_string())?;
-    }
+    check_cosigner(accused_history, proof, &cosigner, proof_update, None)
+        .map_err(|e| e.to_string())?;
 
     // (3) no InvoiceCredit / InvoiceFulfill for this payment_hash
     //     anywhere at seq ≤ proof_sequence. Recurses into Batch contents
@@ -5188,12 +5187,16 @@ impl FraudEvidence {
                 deposit_id,
                 amount_msat,
                 preimage,
+                operator_signature,
                 ..
             } => {
                 out.extend_from_slice(payment_hash.as_bytes());
                 out.extend_from_slice(deposit_id);
                 out.extend_from_slice(&amount_msat.to_le_bytes());
                 out.extend_from_slice(preimage.as_bytes());
+                if let Some(sig) = operator_signature {
+                    out.extend_from_slice(sig.as_bytes());
+                }
             }
             Self::StaleCosign {
                 stale_update_hash,

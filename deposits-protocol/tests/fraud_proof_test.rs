@@ -167,6 +167,38 @@ fn make_onchain_proof() -> FraudProof {
     }
 }
 
+/// An invoice's two signatures (DEP-10), by the keys of these seeds: the operator's, hex, the
+/// cosigner's over it, hex, and the cosigner.
+fn sign_invoice(
+    (operator, cosigner): (u8, u8),
+    ledger_id: &str,
+    payment_hash: &[u8; 32],
+    deposit_id: &deposits_protocol::DepositId,
+    amount_msat: u64,
+    cosigner_ledger_hash: &[u8; 32],
+) -> (String, String, bitcoin::secp256k1::PublicKey) {
+    use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+    let secp = Secp256k1::new();
+    let key = |seed: u8| {
+        Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap())
+    };
+    let sign = |digest: [u8; 32], by: &Keypair| {
+        secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), by).serialize()
+    };
+    let (operator, cosigner) = (key(operator), key(cosigner));
+    let terms =
+        deposits_protocol::invoice_digest(ledger_id, payment_hash, deposit_id, amount_msat);
+    let signature = sign(terms, &operator);
+    let digest = deposits_protocol::invoice_cosign_digest(
+        &terms,
+        &operator.public_key(),
+        &signature,
+        cosigner_ledger_hash,
+    );
+    let cosignature = sign(digest, &cosigner);
+    (hex::encode(signature), hex::encode(cosignature), cosigner.public_key())
+}
+
 fn make_lightning_proof() -> FraudProof {
     FraudProof {
         proof_type: FraudProofType::UncreditedLightningPayment,
@@ -182,6 +214,7 @@ fn make_lightning_proof() -> FraudProof {
             cosign_signature: "dd".repeat(32),
             preimage: "11".repeat(32),
             proof_sequence: 50,
+            operator_signature: None,
         },
     }
 }
@@ -843,30 +876,6 @@ mod dispatch {
         Keypair::from_secret_key(&secp, &secret).public_key()
     }
 
-    fn sign_invoice_cosig(
-        cosigner_seed: u8,
-        ledger_id: &str,
-        payment_hash: &[u8; 32],
-        deposit_id: &deposits_protocol::DepositId,
-        amount_msat: u64,
-        cosigner_ledger_hash: &[u8; 32],
-    ) -> ([u8; 64], bitcoin::secp256k1::PublicKey) {
-        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
-        let secp = Secp256k1::new();
-        let secret = SecretKey::from_slice(&[cosigner_seed; 32]).unwrap();
-        let keypair = Keypair::from_secret_key(&secp, &secret);
-        let msg_hash = deposits_protocol::invoice_cosign_signing_message(
-            ledger_id,
-            payment_hash,
-            deposit_id,
-            amount_msat,
-            cosigner_ledger_hash,
-        );
-        let msg = Message::from_digest(msg_hash);
-        let sig = secp.sign_schnorr_no_aux_rand(&msg, &keypair);
-        (sig.serialize(), keypair.public_key())
-    }
-
     /// LedgerProvider backed by a HashMap<String, Vec<SignedLedgerUpdate>>.
     fn provider_from(m: HashMap<String, Vec<SignedLedgerUpdate>>) -> impl LedgerProvider {
         move |id: &str| m.get(id).cloned()
@@ -1086,8 +1095,8 @@ mod dispatch {
         let cosigner_ledger_hash = [0xCC; 32];
 
         let ledger_id_hex = hex::encode(accused_ledger);
-        let (sig, cosigner_pk) = sign_invoice_cosig(
-            0xAA,
+        let (operator_signature, cosign_signature, cosigner_pk) = super::sign_invoice(
+            (0xAB, 0xAA),
             &ledger_id_hex,
             &payment_hash,
             &deposit_id,
@@ -1106,9 +1115,10 @@ mod dispatch {
                 amount_msat,
                 cosigner_pubkey: hex::encode(cosigner_pk.serialize()),
                 cosigner_ledger_hash: hex::encode(cosigner_ledger_hash),
-                cosign_signature: hex::encode(sig),
+                cosign_signature,
                 preimage: hex::encode(preimage),
                 proof_sequence: 50,
+                operator_signature: Some(operator_signature),
             },
         };
         let proof_hash = proof_template.proof_hash();
@@ -1640,54 +1650,19 @@ mod uncredited_lightning {
     use deposits_protocol::types::SignedLedgerUpdate;
     use sha2::{Digest, Sha256};
 
-    fn dummy_pk() -> bitcoin::secp256k1::PublicKey {
-        use std::str::FromStr;
-        bitcoin::secp256k1::PublicKey::from_str(
-            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-        )
-        .unwrap()
-    }
+    const OPERATOR: u8 = 0xAB;
+    const COSIGNER: u8 = 0xAA;
 
-    /// Build a real BIP-340 schnorr cosignature over the canonical
-    /// invoice signing message. Returns (cosigner_pubkey, sig_hex,
-    /// cosigner_ledger_hash).
-    fn cosign_invoice(
-        ledger_id: &str,
-        payment_hash: &[u8; 32],
-        deposit_id: &deposits_protocol::DepositId,
-        amount_msat: u64,
-        cosigner_seed: u8,
-    ) -> (bitcoin::secp256k1::PublicKey, String, [u8; 32]) {
-        use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
-
-        let cosigner_ledger_hash = [0xCC; 32];
-        let secp = Secp256k1::new();
-        let secret = bitcoin::secp256k1::SecretKey::from_slice(&[cosigner_seed; 32]).unwrap();
-        let keypair = Keypair::from_secret_key(&secp, &secret);
-        let cosigner_pubkey = keypair.public_key();
-
-        let msg_hash = deposits_protocol::invoice_cosign_signing_message(
-            ledger_id,
-            payment_hash,
-            deposit_id,
-            amount_msat,
-            &cosigner_ledger_hash,
-        );
-        let msg = Message::from_digest(msg_hash);
-        let sig = secp.sign_schnorr_no_aux_rand(&msg, &keypair);
-
-        (
-            cosigner_pubkey,
-            hex::encode(sig.serialize()),
-            cosigner_ledger_hash,
-        )
+    fn pk(seed: u8) -> bitcoin::secp256k1::PublicKey {
+        let secret = bitcoin::secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
+        secret.public_key(&bitcoin::secp256k1::Secp256k1::new())
     }
 
     fn fixture_update(seq: u64, op: LedgerOperation) -> SignedLedgerUpdate {
         SignedLedgerUpdate {
             message: op.tlv_encode(),
             message_type: op.message_type(),
-            operator_id: dummy_pk(),
+            operator_id: pk(OPERATOR),
             ledger_id: [0xAA; 32],
             sequence_number: seq,
             previous_hash: [0u8; 32],
@@ -1727,12 +1702,19 @@ mod uncredited_lightning {
         let ledger_id = hex::encode([0xAA; 32]);
         let deposit_id = deposits_protocol::DepositId::default();
         let amount_msat = 1_000_000u64;
-        let (cosigner_pk, sig_hex, cosigner_ledger_hash) =
-            cosign_invoice(&ledger_id, &payment_hash, &deposit_id, amount_msat, 0xAA);
+        let cosigner_ledger_hash = [0xCC; 32];
+        let (operator_signature, cosign_signature, cosigner_pk) = super::sign_invoice(
+            (OPERATOR, COSIGNER),
+            &ledger_id,
+            &payment_hash,
+            &deposit_id,
+            amount_msat,
+            &cosigner_ledger_hash,
+        );
 
         FraudProof {
             proof_type: FraudProofType::UncreditedLightningPayment,
-            accused: hex::encode(dummy_pk().serialize()),
+            accused: hex::encode(pk(OPERATOR).serialize()),
             ledger_id,
             evidence: FraudEvidence::UncreditedLightning {
                 invoice: "lnbcrt1ptest".to_string(),
@@ -1741,17 +1723,17 @@ mod uncredited_lightning {
                 amount_msat,
                 cosigner_pubkey: hex::encode(cosigner_pk.serialize()),
                 cosigner_ledger_hash: hex::encode(cosigner_ledger_hash),
-                cosign_signature: sig_hex,
+                cosign_signature,
                 preimage: hex::encode(preimage),
                 proof_sequence,
+                operator_signature: Some(operator_signature),
             },
         }
     }
 
     /// The accused's ledger, with the cosigner of `cosign_invoice` in its quorum, then `updates`.
     fn history(updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
-        let cosigner = cosign_invoice("", &[0; 32], &Default::default(), 0, 0xAA).0;
-        let mut h = super::seated(dummy_pk(), [0xAA; 32], &[cosigner]);
+        let mut h = super::seated(pk(OPERATOR), [0xAA; 32], &[pk(COSIGNER)]);
         h.extend(updates);
         h
     }
@@ -1883,6 +1865,27 @@ mod uncredited_lightning {
         assert!(err.contains("wrong evidence type"), "wrong error: {}", err);
     }
 
+    /// A member can cosign an invoice its operator never made, and anybody makes a preimage.
+    #[test]
+    fn rejects_an_invoice_the_operator_did_not_sign() {
+        let mut proof = proof_for([0xBE; 32], 50);
+        let history = history(vec![fixture_update(50, dummy_op())]);
+        for (signature, why) in [
+            (None, "the operator did not sign the invoice"),
+            (Some(String::new()), "signature on the invoice does not verify"),
+            (Some("11".repeat(64)), "signature on the invoice does not verify"),
+        ] {
+            if let FraudEvidence::UncreditedLightning {
+                operator_signature, ..
+            } = &mut proof.evidence
+            {
+                *operator_signature = signature;
+            }
+            let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+    }
+
     #[test]
     fn rejects_invalid_cosignature() {
         // Signature that's syntactically a 64-byte schnorr but doesn't
@@ -1907,7 +1910,7 @@ mod uncredited_lightning {
         let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
-            err.contains("invoice cosignature failed BIP-340 verification"),
+            err.contains("invoice cosignature does not verify"),
             "wrong error: {}",
             err
         );
@@ -1925,7 +1928,7 @@ mod uncredited_lightning {
         let history = history(vec![fixture_update(50, dummy_op())]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(
-            err.contains("invoice cosignature failed BIP-340 verification"),
+            err.contains("operator's signature on the invoice does not verify"),
             "wrong error: {}",
             err
         );

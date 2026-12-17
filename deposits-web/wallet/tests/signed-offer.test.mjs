@@ -11,7 +11,8 @@ import { schnorr } from '../vendor/noble-curves-secp256k1.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const page = readFileSync(join(here, '..', 'index.html'), 'utf8');
-const src = page.match(/function offerFault\([\s\S]*?\n}\n/)[0];
+const take = f => page.match(new RegExp(`function ${f}\\([\\s\\S]*?\\n}\\n`))[0];
+const src = take('attested') + take('offerFault');
 const offerFault = new Function(`${src}; return offerFault;`)();
 const v = JSON.parse(readFileSync(join(here, '..', '..', '..', 'deposits-core', 'tests', 'vectors', 'signed_offer.json'), 'utf8'));
 const bytes = h => Uint8Array.from(h.match(/../g) || [], b => parseInt(b, 16));

@@ -1501,32 +1501,24 @@ function storeEvidence(type, depositAlias, data) {
   saveState();
 }
 
-// Verify an invoice cosignature using BIP-340 tagged hashing.
-// tag: "deposits/invoice_cosign"
-// signingData: Uint8Array of the canonical signing data
-// memberLedgerHash: 32 bytes
-// signature: 64 bytes (compact ECDSA)
-// cosignerPubkey: 33 bytes (compressed secp256k1)
-async function verifyCosignature(tag, signingData, memberLedgerHash, signature, cosignerPubkey) {
-  try {
-    // BIP-340 tagged hash: SHA256(SHA256(tag) || SHA256(tag) || data || member_hash)
-    const tagBytes = new TextEncoder().encode(tag);
-    const tagHash = sha256(tagBytes);
-    const input = new Uint8Array(tagHash.length * 2 + signingData.length + memberLedgerHash.length);
-    input.set(tagHash, 0);
-    input.set(tagHash, tagHash.length);
-    input.set(signingData, tagHash.length * 2);
-    input.set(memberLedgerHash, tagHash.length * 2 + signingData.length);
-    const hash = sha256(input);
-
-    // Verify Schnorr (BIP-340) signature — cosigners sign with sign_schnorr
-    // schnorr.verify expects x-only pubkey (32 bytes), strip 02/03 prefix if present
-    const xonly = cosignerPubkey.length === 33 ? cosignerPubkey.slice(1) : cosignerPubkey;
-    return schnorr.verify(signature, hash, xonly);
-  } catch (e) {
-    console.warn('Cosignature verification failed:', e);
-    return false;
-  }
+// What a member cosigns for an operator (DEP-10), read from the answer `r`. `crypto` is
+// { sha256, verify(signature, hash, xOnlyKey), bytes(hex) }.
+function attested(r, { sha256, verify, bytes }) {
+  const text = s => new TextEncoder().encode(s);
+  const le = (n, size) => { const b = new Uint8Array(size); let v = BigInt(n); for (let i = 0; i < size; i++) { b[i] = Number(v & 255n); v >>= 8n; } return b; };
+  const cat = parts => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of parts) { out.set(p, at); at += p.length; } return out; };
+  const tagged = (tag, parts) => { const t = sha256(text(tag)); return sha256(cat([t, t, ...parts])); };
+  const hex = (k, size) => typeof r[k] === 'string' && r[k].length === size * 2 && /^[0-9a-fA-F]*$/.test(r[k]);
+  const signed = (sig, hash, key) => { try { return verify(bytes(sig), hash, bytes(key).slice(1)) === true; } catch { return false; } };
+  const byOperator = (digest, operator) => hex('operator_signature', 64) && signed(r.operator_signature, digest, operator);
+  // The member's signature, over the operator's: null when it stands, or when nobody promised one.
+  const cosignFault = (tag, digest, operator) => {
+    if (r.cosign_signature === undefined && r.cosigner_pubkey === undefined && !r.cosign_required) return null;
+    if (!hex('cosign_signature', 64) || !hex('cosigner_pubkey', 33) || !hex('cosigner_ledger_hash', 32)) return 'its cosignature is malformed';
+    const cosigned = tagged(tag, [digest, bytes(operator).slice(1), bytes(r.operator_signature), bytes(r.cosigner_ledger_hash)]);
+    return signed(r.cosign_signature, cosigned, r.cosigner_pubkey) ? null : 'its cosignature does not verify';
+  };
+  return { text, le, tagged, hex, byOperator, cosignFault };
 }
 
 // DEP-10: what is wrong with an offer (the `make_offer` answer `r`) asked of ledger `ledgerId` for
@@ -1534,16 +1526,10 @@ async function verifyCosignature(tag, signingData, memberLedgerHash, signature, 
 // ledger's operator (33 bytes, hex): its own signature must be on these terms, which its messaging
 // delegate cannot make, and the cosignature must be over the same terms and that signature.
 // A range the operator did not sign for, or an ended offer (`height`, 0 when unknown), is refused.
-// `crypto` is { sha256, verify(signature, hash, xOnlyKey), bytes(hex) }.
 function offerFault(r, { ledgerId, depositIdHex, operator, minSats, maxSats, height }, crypto) {
-  const { sha256, verify, bytes } = crypto;
-  const text = s => new TextEncoder().encode(s);
-  const le = (n, size) => { const b = new Uint8Array(size); let v = BigInt(n); for (let i = 0; i < size; i++) { b[i] = Number(v & 255n); v >>= 8n; } return b; };
-  const cat = parts => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of parts) { out.set(p, at); at += p.length; } return out; };
-  const tagged = (tag, parts) => { const t = sha256(text(tag)); return sha256(cat([t, t, ...parts])); };
-  const hex = (k, size) => typeof r[k] === 'string' && r[k].length === size * 2 && /^[0-9a-fA-F]*$/.test(r[k]);
+  const { bytes } = crypto;
+  const { text, le, tagged, hex, byOperator, cosignFault } = attested(r, crypto);
   const whole = (k, below) => Number.isSafeInteger(r[k]) && r[k] >= 0 && r[k] < below;
-  const signed = (sig, hash, key) => { try { return verify(bytes(sig), hash, bytes(key).slice(1)) === true; } catch { return false; } };
   if (String(r.operator_id).toLowerCase() !== operator.toLowerCase()) return "it does not name the ledger's operator";
   if (r.deposit_id !== undefined && String(r.deposit_id).toLowerCase() !== depositIdHex) return 'it is for another deposit';
   const address = typeof r.funding_address === 'string' ? text(r.funding_address) : text('');
@@ -1551,33 +1537,28 @@ function offerFault(r, { ledgerId, depositIdHex, operator, minSats, maxSats, hei
       || address.length < 1 || address.length > 255) return 'its terms are missing';
   const digest = tagged('deposits/offer/v2', [text(ledgerId), bytes(r.offer_id), bytes(depositIdHex), new Uint8Array([address.length]), address,
     le(r.deadline_block, 4), le(r.min_sats, 8), le(r.max_sats, 8)]);
-  if (!hex('operator_signature', 64) || !signed(r.operator_signature, digest, operator)) return "its operator's signature is missing or does not verify";
+  if (!byOperator(digest, operator)) return "its operator's signature is missing or does not verify";
   if (r.min_sats > minSats || r.max_sats < maxSats) return `its operator signed for ${r.min_sats} to ${r.max_sats} sats, not what was asked for`;
   if (height && r.deadline_block <= height) return `it ended at block ${r.deadline_block}`;
-  if (r.cosign_signature === undefined && r.cosigner_pubkey === undefined && !r.cosign_required) return null;
-  if (!hex('cosign_signature', 64) || !hex('cosigner_pubkey', 33) || !hex('cosigner_ledger_hash', 32)) return 'its cosignature is malformed';
-  const cosigned = tagged('deposits/offer_cosign/v2', [digest, bytes(operator).slice(1), bytes(r.operator_signature), bytes(r.cosigner_ledger_hash)]);
-  return signed(r.cosign_signature, cosigned, r.cosigner_pubkey) ? null : 'its cosignature does not verify';
+  return cosignFault('deposits/offer_cosign/v2', digest, operator);
 }
 
-// Build invoice signing data: ledger_id_bytes || payment_hash || deposit_id || amount_msat_le64
-function buildInvoiceSigningData(ledgerIdHex, paymentHashHex, depositIdHex, amountMsat) {
-  const parts = [];
-  parts.push(new TextEncoder().encode(ledgerIdHex));
-  parts.push(hexToBytes(paymentHashHex));
-  parts.push(hexToBytes(depositIdHex));
-  const amtBuf = new Uint8Array(8);
-  // Write u64 little-endian
-  const lo = amountMsat & 0xFFFFFFFF;
-  const hi = Math.floor(amountMsat / 0x100000000);
-  new DataView(amtBuf.buffer).setUint32(0, lo, true);
-  new DataView(amtBuf.buffer).setUint32(4, hi, true);
-  parts.push(amtBuf);
-  const total = parts.reduce((s, p) => s + p.length, 0);
-  const result = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) { result.set(p, off); off += p.length; }
-  return result;
+// DEP-10: what is wrong with an invoice (the `make_invoice` answer `r`) asked of ledger `ledgerId`
+// for deposit `depositIdHex` and `amountMsat`; null when nothing is. The BOLT11 must ask for that
+// amount under the payment hash that `operator` signed for that deposit: a payment to any other
+// hash is evidence of nothing. `crypto` has `decode(bolt11)` besides: { paymentHash, amountMsat }.
+function invoiceFault(r, { ledgerId, depositIdHex, operator, amountMsat }, crypto) {
+  const { bytes, decode } = crypto;
+  const { text, le, tagged, hex, byOperator, cosignFault } = attested(r, crypto);
+  if (!hex('payment_hash', 32)) return 'it names no payment hash';
+  let asks;
+  try { asks = decode(r.invoice); } catch { return 'it is not a BOLT11 invoice'; }
+  const hash = bytes(r.payment_hash);
+  if (asks.paymentHash.length !== 32 || asks.paymentHash.some((b, i) => b !== hash[i])) return 'its BOLT11 pays another hash';
+  if (asks.amountMsat !== amountMsat) return 'its BOLT11 is for another amount';
+  const digest = tagged('deposits/invoice/v2', [text(ledgerId), hash, bytes(depositIdHex), le(amountMsat, 8)]);
+  if (!byOperator(digest, operator)) return "its operator's signature is missing or does not verify";
+  return cosignFault('deposits/invoice_cosign/v2', digest, operator);
 }
 
 // ============================================================
@@ -2951,6 +2932,7 @@ window.doAutoSpread = async function() {
         continue;
       }
       const bolt11 = (invResp.result || invResp).invoice;
+      if (!await invoiceUsable(invResp.result || invResp, dest, destIdent.descriptor, amount)) continue;
 
       // 2. Pay from source
       const { paymentHash, amountMsat } = decodeBolt11(bolt11);
@@ -3049,6 +3031,7 @@ window.doRebalance = async function() {
         continue;
       }
       const bolt11 = (invResp.result || invResp).invoice;
+      if (!await invoiceUsable(invResp.result || invResp, dest, destIdent.descriptor, amount)) continue;
 
       // 2. Pay from source
       const { paymentHash, amountMsat } = decodeBolt11(bolt11);
@@ -3508,28 +3491,9 @@ window.doWalletRecvLightning = async function() {
     if (response.success) {
       const r = response.result || response;
       if (r.invoice) {
+        if (!await invoiceUsable(r, deposit, params.descriptor, amount)) return;
         showRecvResult(r.invoice);
         try { await navigator.clipboard.writeText(r.invoice); log('Invoice copied to clipboard', 'success'); } catch {}
-        // Verify and store cosignature as evidence
-        if (r.cosign_signature && r.cosigner_pubkey) {
-          const sigData = buildInvoiceSigningData(deposit.ledger_id, r.payment_hash, r.deposit_id, (r.amount_sats || amount) * 1000);
-          const memberHash = hexToBytes(r.cosigner_ledger_hash || '0'.repeat(64));
-          const sig = hexToBytes(r.cosign_signature);
-          const cosignerPk = hexToBytes(r.cosigner_pubkey);
-          const valid = await verifyCosignature('deposits/invoice_cosign', sigData, memberHash, sig, cosignerPk);
-          storeEvidence('invoice', deposit.alias, {
-            invoice: r.invoice, payment_hash: r.payment_hash, deposit_id: r.deposit_id,
-            amount_sats: r.amount_sats || amount, ledger_id: deposit.ledger_id,
-            cosigner_pubkey: r.cosigner_pubkey, cosigner_ledger_hash: r.cosigner_ledger_hash,
-            cosign_signature: r.cosign_signature, cosign_verified: valid,
-          });
-          log(valid ? 'Invoice cosignature verified' : 'Invoice cosignature INVALID', valid ? 'success' : 'error');
-        } else {
-          storeEvidence('invoice', deposit.alias, {
-            invoice: r.invoice, payment_hash: r.payment_hash, deposit_id: r.deposit_id,
-            amount_sats: r.amount_sats || amount, ledger_id: deposit.ledger_id, cosign_verified: null,
-          });
-        }
       }
     } else {
       log(`Invoice failed: ${response.error}`, 'error');
@@ -3614,6 +3578,31 @@ async function offerAddressUsable(r, deposit, params) {
     operator_signature: r.operator_signature, cosigner_pubkey: r.cosigner_pubkey,
     cosigner_ledger_hash: r.cosigner_ledger_hash, cosign_signature: r.cosign_signature,
     cosign_verified: r.cosign_signature ? true : null, ledger_id: deposit.ledger_id,
+  });
+  return true;
+}
+
+// The same for an invoice. Nothing is shown or paid, and nothing is kept, unless it stands.
+async function invoiceUsable(r, deposit, descriptor, amountSats) {
+  const who = await ledgerResponders(deposit.ledger_id);
+  const depositIdHex = bytesToHex(computeDepositIdFromDescriptor(descriptor));
+  const fault = !who ? "the ledger's operator is not known" : invoiceFault(r, {
+    ledgerId: deposit.ledger_id, depositIdHex, operator: who.opener, amountMsat: amountSats * 1000,
+  }, { sha256, verify: (sig, hash, key) => schnorr.verify(sig, hash, key), bytes: hexToBytes, decode: decodeBolt11 });
+  if (fault) {
+    log(`Invoice refused (${fault}): it is NOT used. Do not pay an invoice from this answer.`, 'error');
+    return false;
+  }
+  if (r.cosign_signature) {
+    log(`Invoice signed by its operator and cosigned by ${r.cosigner_pubkey.slice(0, 12)}...; UNVERIFIED that this key is in the ledger's quorum (this wallet does not read the chain)`, 'error');
+  } else {
+    log('This invoice carries NO cosignature: its operator signed it, and nobody else answers for it', 'error');
+  }
+  storeEvidence('invoice', deposit.alias, {
+    invoice: r.invoice, payment_hash: r.payment_hash, deposit_id: depositIdHex, amount_sats: amountSats,
+    ledger_id: deposit.ledger_id, operator_id: who.opener, operator_signature: r.operator_signature,
+    cosigner_pubkey: r.cosigner_pubkey, cosigner_ledger_hash: r.cosigner_ledger_hash,
+    cosign_signature: r.cosign_signature, cosign_verified: r.cosign_signature ? true : null,
   });
   return true;
 }
@@ -3974,17 +3963,12 @@ function uncreditedOnchainEvidenceBytes(offerId, txid, amountSats, confirmedAtBl
   return out;
 }
 
-// Build canonical evidence bytes for an uncredited lightning payment.
-function uncreditedLightningEvidenceBytes(paymentHash, preimage) {
-  const parts = [
-    new TextEncoder().encode(paymentHash),
-    new TextEncoder().encode(preimage),
-  ];
-  const total = parts.reduce((s, p) => s + p.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) { out.set(p, off); off += p.length; }
-  return out;
+// Canonical evidence bytes of an uncredited Lightning payment (DEP-06), as the node hashes them.
+function uncreditedLightningEvidenceBytes({ payment_hash, deposit_id, amount_sats, operator_signature }, preimage) {
+  const text = t => new TextEncoder().encode(t);
+  const amount = new Uint8Array(new BigUint64Array([BigInt(amount_sats) * 1000n]).buffer);
+  return Uint8Array.from([payment_hash, null, amount, preimage, operator_signature || '']
+    .flatMap(p => [...(p === null ? hexToBytes(deposit_id) : typeof p === 'string' ? text(p) : p)]));
 }
 
 // Check stored evidence for uncredited payments and initiate fraud proofs.
@@ -4047,7 +4031,7 @@ async function checkForFraud() {
       if (!ev.fraud_proof_hash) {
         log(`Uncredited lightning payment for ${ev.deposit_alias} — preimage verified`, 'error');
 
-        const evidenceBytes = uncreditedLightningEvidenceBytes(ev.payment_hash, ev.preimage);
+        const evidenceBytes = uncreditedLightningEvidenceBytes(ev, ev.preimage);
         const proofHash = computeFraudProofHash(
           2, // UncreditedLightningPayment
           ev.operator_id || '',
@@ -4361,31 +4345,12 @@ window.doFundLightning = async function() {
       const r = response.result || response;
       const invoice = r.invoice;
       if (invoice) {
+        if (!await invoiceUsable(r, selectedDeposit, params.descriptor, amount)) return;
         log(`Invoice created — pay to fund deposit`, 'success');
         document.getElementById('invoice-text').textContent = invoice;
         document.getElementById('invoice-display').style.display = 'block';
         try { renderQR(document.getElementById('invoice-qr'), invoice); } catch {}
         try { await navigator.clipboard.writeText(invoice); log('Copied to clipboard'); } catch {}
-        // Verify and store cosignature as evidence
-        if (r.cosign_signature && r.cosigner_pubkey) {
-          const sigData = buildInvoiceSigningData(selectedDeposit.ledger_id, r.payment_hash, r.deposit_id, (r.amount_sats || amount) * 1000);
-          const memberHash = hexToBytes(r.cosigner_ledger_hash || '0'.repeat(64));
-          const sig = hexToBytes(r.cosign_signature);
-          const cosignerPk = hexToBytes(r.cosigner_pubkey);
-          const valid = await verifyCosignature('deposits/invoice_cosign', sigData, memberHash, sig, cosignerPk);
-          storeEvidence('invoice', selectedDeposit.alias, {
-            invoice, payment_hash: r.payment_hash, deposit_id: r.deposit_id,
-            amount_sats: r.amount_sats || amount, ledger_id: selectedDeposit.ledger_id,
-            cosigner_pubkey: r.cosigner_pubkey, cosigner_ledger_hash: r.cosigner_ledger_hash,
-            cosign_signature: r.cosign_signature, cosign_verified: valid,
-          });
-          log(valid ? 'Invoice cosignature verified' : 'Invoice cosignature INVALID', valid ? 'success' : 'error');
-        } else {
-          storeEvidence('invoice', selectedDeposit.alias, {
-            invoice, payment_hash: r.payment_hash, deposit_id: r.deposit_id,
-            amount_sats: r.amount_sats || amount, ledger_id: selectedDeposit.ledger_id, cosign_verified: null,
-          });
-        }
       } else {
         log('Response missing invoice', 'error');
       }
@@ -5398,6 +5363,7 @@ window.doMakeInvoice = async function() {
     if (response.success) {
       const r = response.result || response;
       const invoice = r.invoice;
+      if (!await invoiceUsable(r, deposit, params.descriptor, amount)) return;
       log(`Invoice: ${invoice}`, 'success');
       alert(`Lightning Invoice:\n\n${invoice}`);
     } else {

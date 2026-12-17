@@ -31,7 +31,7 @@ pub use constants::{
 pub use error::{DepositsError, DepositsResult, HandlerError};
 pub use messages::{DepositsMessage, HashStrategy, LedgerOperation, ReplacementCollateral};
 pub use signature_utils::{
-    invoice_cosign_signing_message, offer_cosign_signing_message, offer_digest,
+    invoice_cosign_digest, invoice_digest, offer_cosign_signing_message, offer_digest,
     signed_offer_cosign_digest,
 };
 pub use tlv::{TlvBuilder, TlvDecode, TlvEncode, TlvError, TlvReader, TlvResult, TlvStream};

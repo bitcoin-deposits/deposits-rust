@@ -81,6 +81,9 @@ struct LedgerInfo {
     /// The keys whose answer about this ledger counts: its operator, as its verified chain
     /// names it, and the delegate that operator's own advertisement names.
     responders: Vec<PublicKey>,
+    /// The key the ledger's verified chain ends with, and the members it seats.
+    operator: deposits_wallet::wallet_cli::view::PublicKey,
+    members: Vec<deposits_wallet::wallet_cli::view::PublicKey>,
     /// Per-deposit balance cap (msats). 0 = unlimited.
     /// Reflected into LNURL `maxSendable`.
     max_deposit_balance_msats: u64,
@@ -528,6 +531,8 @@ async fn discover_ledger_info(state: &AppState, ledger_id: &str) -> Option<Ledge
     let info = LedgerInfo {
         operator_pubkey: messaging_pubkey,
         responders,
+        operator,
+        members: view.members(),
         max_deposit_balance_msats: ad.map_or(0, |ad| ad.max_deposit_balance_msats),
     };
     state
@@ -793,6 +798,28 @@ async fn make_lnurl_invoice(
                 .unwrap_or("No invoice in response");
             lnurl_err(error)
         })?;
+    // The payer gets no invoice that the ledger's operator did not sign for this deposit and amount:
+    // its delegate answers us too, and a payment to an unsigned invoice is evidence of nothing.
+    let vouched = hex::decode(&deposit_id)
+        .ok()
+        .and_then(|id| <[u8; 16]>::try_from(id).ok())
+        .ok_or("the deposit id is malformed".into())
+        .and_then(|id| {
+            deposits_wallet::wallet_cli::invoice_vouched(
+                &ledger_id,
+                &info.operator,
+                &info.members,
+                &response,
+                &id,
+                amount_sats * 1000,
+            )
+        })
+        .map_err(|e| e.to_string());
+    if let Err(e) = vouched {
+        // The quorum may have rotated since we read the chain: read it afresh for the next one.
+        state.ledger_info.lock().await.remove(&ledger_id);
+        return Err(lnurl_err(&e));
+    }
     let payment_hash_hex = response
         .get("payment_hash")
         .and_then(|v| v.as_str())
@@ -879,7 +906,6 @@ async fn make_lnurl_invoice(
             "deposit_id",
             "payment_hash",
             "operator_pubkey",
-            "operator_ledger_hash",
             "operator_signature",
             "cosigner_pubkey",
             "cosigner_ledger_hash",
