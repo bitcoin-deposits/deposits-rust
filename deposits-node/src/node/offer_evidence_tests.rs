@@ -874,7 +874,7 @@ async fn a_confiscations_judge_that_has_not_read_every_proof_says_so() {
     assert!(unread.is_some());
 
     // the relay, from now on, finishes no answer
-    let (url, keep_back) = super::test_net::unfinishing(&w.net.relay).await;
+    let (url, keep_back) = super::test_net::unfinishing(&w.net.relay, &[9100, 9101]).await;
     keep_back.store(1000, Ordering::SeqCst);
     w.net.relay = url;
     let cut_off = w.net.node(13).await;
