@@ -922,23 +922,21 @@ pub fn eligible_armers_round(
 }
 
 /// Whose entries count in the dispute `updates` hold (DEP-03 "Only a member's entry counts"): the keys
-/// the disputed vault's `QuorumBegin` seats, as it lists them; `None` where everybody's do, before
-/// `strict-lottery-v8`.
+/// the disputed vault's `QuorumBegin` seats, as it lists them; `None` where everybody's do: before
+/// `strict-lottery-v8`, or with no `QuorumBegin` at the fork point (it seats nobody, and there is no vault).
 fn entrants(updates: &[SignedLedgerUpdate]) -> Option<Vec<PublicKey>> {
     let scoped = deposits_core::rotation_order::dispute_scope(updates);
     let lvs = dispute_last_valid_sequence(&scoped)?;
     if !deposits_core::types::ruleset_strict_lottery(&ruleset_at(&scoped, lvs)) {
         return None;
     }
-    let qb = Custody::of(&scoped).and_then(|c| c.quorum_begin_at(&scoped, lvs));
-    Some(
-        match qb.and_then(|u| LedgerOperation::tlv_decode(&u.message).ok()) {
-            Some(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
-                quorum_members.iter().map(|m| m.pubkey).collect()
-            }
-            _ => Vec::new(),
-        },
-    )
+    let qb = Custody::of(&scoped).and_then(|c| c.quorum_begin_at(&scoped, lvs))?;
+    match LedgerOperation::tlv_decode(&qb.message) {
+        Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
+            Some(quorum_members.iter().map(|m| m.pubkey).collect())
+        }
+        _ => None,
+    }
 }
 
 /// The ledger's own update at the dispute's fork point `lvs`: its signer is the operator the
@@ -2119,6 +2117,11 @@ mod tests {
         let mut cases = vec![("nothing".to_string(), vec![])];
         cases.extend(entries);
         cases.push(("all of them".into(), every));
+        // Before any `QuorumBegin` there is nobody to seat, and an entry counts as it did.
+        let early = rows("early");
+        let g = GroundsVerdicts::pure(&[held[0].clone(), dec(&early[0][2])]);
+        let counts: Vec<String> = g.by_key.keys().map(|k| k.to_string()).collect();
+        assert_eq!((counts, g.strangers.len()), (vec![early[0][1].clone()], 0));
         for (name, late) in cases {
             let after = [held.clone(), late.clone()].concat();
             let back = after.iter().rev().cloned().collect();
