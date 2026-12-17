@@ -394,25 +394,126 @@ async fn a_refused_broadcast_signs_nothing_else() {
     assert_eq!(p.payments(), [signed]);
 }
 
-/// Two passes at once, and the `withdraw` command beside the node: one pays, and what either wrote stays.
+/// Two passes at once, and the `withdraw` command beside the node: one pays, broadcasts once, and what
+/// either wrote stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_at_once_pay_once() {
-    let p = Payer::new().await;
+    let mut p = Payer::new().await;
+    p.wake().await;
     let cli = p.another().await;
-    let before = p.net.chain.broadcasts.load(Relaxed);
     tokio::join!(
-        pass(&p.op.node, 1500),
-        pass(&p.op.node, 1500),
-        pass(&cli, 1500)
+        p.op.node.auto_complete_withdrawals(),
+        p.op.node.auto_complete_withdrawals(),
+        cli.auto_complete_withdrawals()
     );
-    assert_eq!(p.net.chain.broadcasts.load(Relaxed), before + 1);
+    assert_eq!(p.net.chain.handed.lock().unwrap().len(), 1);
     // the command's copy is from before: it goes by the file
-    pass(&cli, 1500).await;
-    pass(&p.op.node, 1500).await;
+    cli.auto_complete_withdrawals().await;
+    p.op.node.auto_complete_withdrawals().await;
+    assert_eq!(p.net.chain.handed.lock().unwrap().len(), 1);
     assert_eq!(p.payments().len(), 1);
+    assert_eq!(p.fulfilled().len(), 1);
     // and it cannot be cancelled any more, by either
     for n in [&cli, &p.op.node] {
         assert!(n.cancel_withdrawal(&ID, "no".into()).is_err());
+    }
+}
+
+/// Where a pass is cut off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    /// Its payment signed, and not on file: the file cannot be written.
+    BeforeTheWrite,
+    /// On file, and not broadcast: the process dies.
+    BeforeTheBroadcast,
+    /// Broadcast, and the process dies.
+    AfterTheBroadcast,
+    /// Broadcast, and dropped while it waits for the quorum.
+    WaitingForTheQuorum,
+}
+
+/// Cut off at any point, the node restarted or not, the next pass goes on with the payment that is on
+/// file: one transaction is ever handed to the network, however often, and one fulfilment names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_cut_off_anywhere_pays_once() {
+    use Cut::*;
+    for (cut, restarts) in [
+        (BeforeTheWrite, false), // nothing is signed yet: a restart has nothing to go on from
+        (BeforeTheBroadcast, true),
+        (AfterTheBroadcast, true),
+        (WaitingForTheQuorum, false),
+        (WaitingForTheQuorum, true),
+    ] {
+        let mut p = Payer::new().await;
+        let chain = p.net.chain.clone();
+        let handed = || chain.handed.lock().unwrap().clone();
+        let tmp = (p.op.node.data_dir.join("wallet")).join("withdrawals.json.tmp");
+        match cut {
+            BeforeTheWrite => std::fs::create_dir(&tmp).unwrap(),
+            BeforeTheBroadcast => p.net.chain.dies.store(1, Relaxed),
+            AfterTheBroadcast => p.net.chain.dies.store(2, Relaxed),
+            WaitingForTheQuorum => {}
+        }
+        let (node, id) = (p.op.node.clone(), p.id.clone());
+        let one = tokio::spawn(async move { node.complete_withdrawal(&id, &ID).await.map(|_| ()) });
+        match cut {
+            BeforeTheWrite => assert!(one.await.unwrap().is_err()),
+            BeforeTheBroadcast | AfterTheBroadcast => assert!(one.await.unwrap_err().is_panic()),
+            WaitingForTheQuorum => {
+                while handed().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(!one.is_finished());
+                one.abort();
+                assert!(one.await.unwrap_err().is_cancelled());
+            }
+        }
+        // what it left on file, and how much of it the network has
+        match (cut, p.status()) {
+            (BeforeTheWrite, S::Locked { unpaid: true, .. }) => std::fs::remove_dir(&tmp).unwrap(),
+            (BeforeTheBroadcast | AfterTheBroadcast | WaitingForTheQuorum, S::Signed { .. }) => {}
+            (_, other) => panic!("{cut:?}: {other:?}"),
+        }
+        let sent = usize::from(matches!(cut, AfterTheBroadcast | WaitingForTheQuorum));
+        assert_eq!(handed().len(), sent, "{cut:?}");
+        let signed = match p.status() {
+            S::Signed { txid, .. } => Some(txid),
+            _ => None,
+        };
+
+        if restarts {
+            // the quorum is silent still: another process goes on from the file, as far as it can
+            let again = p.another().await;
+            tokio::select! {
+                e = again.complete_withdrawal(&p.id, &ID) => {
+                    let sent = handed().len();
+                    assert!(e.is_err() && sent > 0, "{cut:?}: {e:?}");
+                }
+                _ = async {
+                    while handed().len() == sent {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            assert_eq!(handed().len(), sent + 1, "{cut:?}");
+        }
+        p.wake().await;
+        for _ in 0..10 {
+            p.op.node.auto_complete_withdrawals().await;
+            if matches!(p.status(), S::Broadcast { .. }) {
+                break;
+            }
+        }
+        let S::Broadcast { txid, .. } = p.status() else {
+            panic!("{cut:?}: {:?}", p.status())
+        };
+        assert!(signed.is_none_or(|s| s == txid), "{cut:?}: signed anew");
+        let handed: std::collections::HashSet<_> =
+            handed().iter().map(|t| t.to_string()).collect();
+        assert_eq!(handed, [txid.clone()].into(), "{cut:?}");
+        assert_eq!(p.payments().len(), 1, "{cut:?}");
+        let named: Vec<_> = (p.fulfilled().iter()).map(hex::encode).collect();
+        assert_eq!(named, [txid], "{cut:?}");
     }
 }
 

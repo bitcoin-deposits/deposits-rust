@@ -538,7 +538,7 @@ async fn fuzz() {
             ];
             let node = m.node.clone();
             let l = l.clone();
-            let _ = tokio::spawn(async move { node.keep_challenge_answers(&l, &answers) }).await;
+            let _ = tokio::spawn(async move { node.keep_challenge_answers(&l, &answers, &keys) }).await;
             eprintln!("round {round}: fetched answers, rotations, disputes, updates, ad: {fetched:?}");
         }
         eprintln!("round {round}: sent by kind {of_kind:?}; at the decoders (kind, read): {:?}; proofs and disputes judged {:?}",

@@ -561,6 +561,18 @@ async fn a_dropped_connection_that_comes_back_misses_nobody() {
     for i in [1, 2] {
         s.dispute(i, s.tip).await;
     }
+    // a send does not wait for the relay to have it
+    let armed = |u: &deposits_core::SignedLedgerUpdate| {
+        deposits_core::vault_spend::op_is(&u.message, 57)
+    };
+    for n in 0.. {
+        let ups = s.ms[1].node.fetch_dispute_whole(&s.id).await.unwrap();
+        if ups.into_iter().filter(armed).count() == 3 {
+            break;
+        }
+        assert!(n < 100, "the relay never had the three arms");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     s.mine(1);
     assert!(m.node.fetch_dispute_whole(&s.id).await.is_err());
     assert!(!m.node.read_missed_proofs().await);

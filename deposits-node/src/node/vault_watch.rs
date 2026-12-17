@@ -1079,16 +1079,17 @@ impl crate::Node {
         let history = self.whole_replica(&theft.ledger_id).await;
         let mut pool = history.clone();
         pool.extend(relay);
+        let parties = self.parties_known(&theft.ledger_id, &pool);
         match self
             .nostr
             .fetch_challenge_answers(
                 &theft.ledger_id,
-                &self.parties_held(&theft.ledger_id),
+                &parties,
                 Some(&hex::encode(theft.spend.tx.compute_txid().to_byte_array())),
             )
             .await
         {
-            Ok(answers) => self.keep_challenge_answers(&theft.ledger_id, &answers),
+            Ok(answers) => self.keep_challenge_answers(&theft.ledger_id, &answers, &parties),
             Err(_) => readable = false,
         }
         pool.extend(self.handler.spend_answers_for(&theft.ledger_id));
@@ -1145,17 +1146,31 @@ impl crate::Node {
         out
     }
 
+    /// Those, and whom the chain that `read`, what a relay gave of it, proves has seated. A judge that
+    /// holds no replica of the spent ledger knew nobody to ask for by name, and the thief's 32 answers,
+    /// or anyone's, kept it from ever saying that nobody had answered (found 2026-12-17, on a recorded
+    /// spend).
+    pub(crate) fn parties_known(&self, ledger_id: &str, read: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
+        let mut out = self.parties_held(ledger_id);
+        for p in super::confiscation_rebuild::ledger_parties(read) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
     /// Kind 9112 contents, each with who published it: keep the answering updates of `ledger_id`,
-    /// the last heard [`UPDATES_PER_PUBLISHER`] of each key seated on or operating it and as many
+    /// the last heard [`UPDATES_PER_PUBLISHER`] of each of `parties` ([`Self::parties_known`]) and as many
     /// of everyone else's together. By who published them, not who signed them: a stranger can
     /// publish an honest signer's own old updates, and those pushed its answer out.
     pub(crate) fn keep_challenge_answers(
         &self,
         ledger_id: &str,
         answers: &[(nostr_sdk::PublicKey, serde_json::Value)],
+        parties: &[[u8; 32]],
     ) {
         use base64::Engine;
-        let parties = self.parties_held(ledger_id);
         let mut map = self.handler.spend_answers.lock().unwrap();
         let have = map.entry(ledger_id.to_string()).or_default();
         for (by, a) in answers {
