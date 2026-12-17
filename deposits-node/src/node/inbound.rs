@@ -1467,17 +1467,7 @@ impl Node {
 
         // Verify the cited anchor evidence. The oracle uses our wallet's
         // esplora client (same one `verify_fraud_broadcast` uses).
-        struct WalletOracle<'a> {
-            wallet: &'a crate::wallet::Wallet,
-        }
-        impl<'a> deposits_core::fraud::BlockOracle for WalletOracle<'a> {
-            fn confirms(&self, h: &[u8; 32]) -> Option<u32> {
-                self.wallet.confirms_block(h)
-            }
-        }
-        let oracle = WalletOracle {
-            wallet: &self.wallet,
-        };
+        let oracle = &*self.wallet;
         if let Err(reason) =
             deposits_core::operation_validation::validate_dispute_enter_quorum_expired(
                 &anchor_block_hash,
@@ -1485,7 +1475,7 @@ impl Node {
                 last_valid_sequence,
                 quorum_expiry,
                 tip_seq,
-                &oracle,
+                oracle,
             )
         {
             tracing::warn!(
@@ -1513,7 +1503,14 @@ impl Node {
         // height as our own anchor produces an anchor < quorum_expiry —
         // the very predicate we just verified the disputer's anchor
         // satisfies — and peers refuse to arm against our fork.
-        let (our_height, our_hash) = self.wallet.fetch_block_info().unwrap_or((0, [0u8; 32]));
+        // An entry anchored at no block has no grounds, and would keep us out of the lottery.
+        let (our_height, our_hash) = match self.wallet.fetch_block_info() {
+            Ok(tip) => tip,
+            Err(e) => {
+                tracing::warn!("not entering {ledger_prefix}'s dispute yet: no tip read ({e})");
+                return;
+            }
+        };
         match self
             .auto_arm_for_dispute_with_anchor(
                 ledger_id,
@@ -1589,7 +1586,9 @@ impl Node {
         if super::expiry_watch::is_expiry_reason(&dispute.reason)
             && self.awaits_custodian_begin(&dispute.ledger_id)
         {
-            tracing::info!("Ignoring the dispute notice: its custodian has begun no quorum to lapse");
+            tracing::info!(
+                "Ignoring the dispute notice: its custodian has begun no quorum to lapse"
+            );
             return;
         }
         if self.ledger_grounds_arms(&dispute.ledger_id)
@@ -1637,7 +1636,9 @@ impl Node {
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
     ) -> Result<(), String> {
-        let r = self.verify_fraud_broadcast_inner(broadcast).await;
+        let r = self
+            .verify_fraud_broadcast_inner(broadcast, None)
+            .await;
         if r.is_ok() {
             remember_broadcast(broadcast);
         }
@@ -1645,18 +1646,25 @@ impl Node {
     }
 
     /// DEP-03 §Grounded arms: a carried proof's evidence verifies (DEP-06 §Verification, the
-    /// per-type check): the judgement a member enters a dispute on, nothing less.
+    /// per-type check): the judgement a member enters a dispute on, nothing less. It is judged on
+    /// the chain the fork that carries it left, at `last_valid_sequence`.
     pub(crate) async fn verify_fraud_grounds(
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
+        last_valid_sequence: u64,
     ) -> Result<(), String> {
-        self.verify_fraud_broadcast_inner(broadcast).await
+        self.verify_fraud_broadcast_inner(broadcast, Some(last_valid_sequence))
+            .await
     }
 
     async fn verify_fraud_broadcast_inner(
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
+        grounds_at: Option<u64>,
     ) -> Result<(), String> {
+        if let Some(f) = self.chain_fault() {
+            return Err(format!("{}{}", deposits_core::fraud::NO_VERDICT, f.why));
+        }
         // A log we keep but do not vouch for proves nothing.
         let id = &broadcast.proof.ledger_id;
         let before = fraud_proof_last_valid_seq(&broadcast.proof.evidence, id, u64::MAX);
@@ -1820,9 +1828,17 @@ impl Node {
                         spend_block_hash,
                     );
                     if let deposits_core::fraud::ChainOutput::Paid { height, .. } = &read {
-                        confiscation_answer = self
-                            .authorised_confiscation_spend(spent_ledger_id, &tx, Some(*height))
+                        let verdict = self
+                            .confiscation_verdict(
+                                spent_ledger_id,
+                                &tx,
+                                Some(*height),
+                                super::confiscation_rebuild::Asker::Proof,
+                            )
                             .await;
+                        confiscation_answer = verdict == Some(true);
+                        // it may be the answer: no lapse is judged until we can say
+                        answers_readable &= verdict.is_some();
                     }
                     spend_read = Some((txid, *spend_block_hash, read));
                     answer_pool = {
@@ -1839,9 +1855,11 @@ impl Node {
                         answers_readable = false;
                     }
                     if relay.is_empty() && answer_pool.is_empty() {
-                        return Err("UnauthorizedVaultSpend: no relay history for the spent \
-                                    ledger; not judged"
-                            .into());
+                        return Err(format!(
+                            "UnauthorizedVaultSpend: {}spent ledger {} is held neither here nor on a relay",
+                            deposits_core::fraud::NO_VERDICT,
+                            spent_ledger_id
+                        ));
                     }
                     answer_pool.extend(relay);
                     answer_pool.extend(self.handler.spend_answers_for(spent_ledger_id));
@@ -1907,15 +1925,14 @@ impl Node {
                 UncreditedOnchain { .. } | UncreditedMigration { .. } | UncreditedLightning { .. }
             )
         };
-        let rests_on = match &broadcast.proof.evidence {
-            e if uncredited(e) => Some(&broadcast.proof.ledger_id),
-            deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. }
-                if uncredited(&original_proof.evidence) =>
-            {
-                Some(&original_proof.ledger_id)
-            }
-            _ => None,
-        };
+        let rests_on =
+            match &broadcast.proof.evidence {
+                e if uncredited(e) => Some(&broadcast.proof.ledger_id),
+                deposits_core::fraud::FraudEvidence::DisputeDereliction {
+                    original_proof, ..
+                } if uncredited(&original_proof.evidence) => Some(&original_proof.ledger_id),
+                _ => None,
+            };
         if let Some(lid) = rests_on {
             let held = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
@@ -1960,6 +1977,7 @@ impl Node {
         // Per-type evidence, in
         // the protocol-layer verifier so unit tests exercise the same path.
         struct DaemonLedgers<'a> {
+            answers_through: u64,
             fork_pool: &'a [deposits_core::types::SignedLedgerUpdate],
             sources: &'a [Vec<deposits_core::types::SignedLedgerUpdate>],
             handler: &'a Arc<crate::handler::DepositsHandler>,
@@ -1969,6 +1987,9 @@ impl Node {
             >,
         }
         impl<'a> deposits_core::fraud::LedgerProvider for DaemonLedgers<'a> {
+            fn answers_through(&self) -> u64 {
+                self.answers_through
+            }
             fn source_chains(
                 &self,
                 _: &[u8; 32],
@@ -2037,6 +2058,7 @@ impl Node {
         // an await — keeps this helper usable from spawned (Send) tasks like
         // the confiscation driver.
         let provider = DaemonLedgers {
+            answers_through: grounds_at.unwrap_or(u64::MAX),
             fork_pool: &fork_pool,
             sources: &sources,
             handler: &self.handler,
@@ -2049,6 +2071,23 @@ impl Node {
         // the replica's apply_and_check uses: a proof of a forged spend
         // verifies here whether or not we watched the update land.
         let authorizer = deposits_core::dep16::Dep16Authorizer::new();
+        // A chain that stops short of the QuorumBegin a vault-spend proof names says nothing of it: not
+        // "no such QuorumBegin", which refused a true proof for good wherever a relay cut the ledger short.
+        if let deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend {
+            spent_ledger_id,
+            governing_quorumbegin_seq: governing,
+            ..
+        } = &broadcast.proof.evidence
+        {
+            use deposits_core::fraud::LedgerProvider;
+            let held = provider.ledger_history(spent_ledger_id).unwrap_or_default();
+            if !held.iter().any(|u| u.sequence_number >= *governing) {
+                return Err(format!(
+                    "UnauthorizedVaultSpend: {}the spent ledger is not held as far as seq {governing}",
+                    deposits_core::fraud::NO_VERDICT
+                ));
+            }
+        }
         deposits_core::fraud::verify_fraud_broadcast(broadcast, &provider, oracle, &authorizer)?;
 
         // WinnerCollateralDeviation's evidence is the on-chain claim TX,
@@ -2167,6 +2206,12 @@ impl Node {
                     &ledger_id[..16.min(ledger_id.len())],
                     why
                 );
+                if deposits_core::fraud::is_migration_proof(&broadcast.proof)
+                    && current_operator == Some(self.node_id)
+                    && self.verify_fraud_broadcast_locally(broadcast).await.is_ok()
+                {
+                    self.answer_accusation(broadcast).await;
+                }
                 return;
             }
         }
@@ -2176,7 +2221,9 @@ impl Node {
         // on-chain WinnerCollateralDeviation step) before acting on it.
         let proof_hash_hex = hex::encode(broadcast.proof.proof_hash());
         let recent_key = RecentVerified::key(broadcast);
-        let recently_verified = recent_key.is_some_and(|k| {
+        // One that can still be answered is judged afresh each time.
+        let answerable = deposits_core::fraud::is_migration_proof(&broadcast.proof);
+        let recently_verified = !answerable && recent_key.is_some_and(|k| {
             self.recent_verified_proofs
                 .lock()
                 .unwrap()
@@ -2221,6 +2268,7 @@ impl Node {
                     std::time::Instant::now(),
                     &|l: &str| self.replica_tip(l),
                 );
+                self.note_displaced_proofs();
                 {
                     // One whose proof found no room is not waited for: anybody can name ledgers.
                     let parked = outcome != super::parked_proofs::ParkOutcome::Full;
@@ -2246,12 +2294,17 @@ impl Node {
             }
             // DEP-06 §The payment: our chain did not answer, or is not there yet. Not a verdict.
             if deposits_core::fraud::is_no_verdict(&e) {
+                self.await_verdict(
+                    &super::parked_proofs::parked_name(ledger_id, &parked_key(&broadcast.proof)),
+                    &format!("{e} (proof {})", &proof_hash_hex[..16]),
+                );
                 let outcome = self.parked_fraud_proofs.lock().unwrap().park_for_chain(
                     ledger_id,
                     parked_key(&broadcast.proof),
                     fp.clone(),
                     std::time::Instant::now(),
                 );
+                self.note_displaced_proofs();
                 tracing::warn!(
                     "Fraud proof not judgeable yet ({}...): {}; {:?}",
                     &proof_hash_hex[..16],
@@ -2261,10 +2314,16 @@ impl Node {
                 return;
             }
             self.settle_parked_proof(ledger_id, &parked_key(&broadcast.proof));
+            if answerable {
+                self.forget_accusation(broadcast);
+            }
             tracing::warn!("Fraud proof rejected ({}...): {}", &proof_hash_hex[..16], e);
             return;
         }
         self.settle_parked_proof(ledger_id, &parked_key(&broadcast.proof));
+        if self.awaits_answer(broadcast) {
+            return;
+        }
 
         tracing::warn!(
             "Fraud proof VERIFIED: {}, evidence type {:?}",
@@ -2908,10 +2967,7 @@ fn authentic_for(
     update: &deposits_core::SignedLedgerUpdate,
 ) -> Result<(), String> {
     if update.ledger_id_hex() != ledger_id {
-        return Err(format!(
-            "seq {}: another ledger's",
-            update.sequence_number
-        ));
+        return Err(format!("seq {}: another ledger's", update.sequence_number));
     }
     update.verify_authentic()
 }
@@ -4045,14 +4101,15 @@ impl crate::node::Node {
             let v = match class {
                 GroundsClass::Expiry => (Verdict::Grounded, "an expiry ground".to_string()),
                 GroundsClass::Ungrounded(w) => (Verdict::Ungrounded, w),
-                GroundsClass::Verify(b) => match self.verify_fraud_grounds(&b).await {
+                #[cfg(test)]
+                GroundsClass::Verify(..)
+                    if super::named_dispute_tests::holds_the_evidence(&self.node_id, updates) =>
+                {
+                    (Verdict::Grounded, "its proof verifies".to_string())
+                }
+                GroundsClass::Verify(b, lvs) => match self.verify_fraud_grounds(&b, lvs).await {
                     Ok(()) => (Verdict::Grounded, "its proof verifies".to_string()),
-                    Err(e)
-                        if e.contains("not available")
-                            || deposits_core::fraud::is_no_verdict(&e) =>
-                    {
-                        (Verdict::Unknown, e)
-                    }
+                    Err(e) if self.grounds_unjudged(&b.proof, &e) => (Verdict::Unknown, e),
                     Err(e) => (
                         Verdict::Ungrounded,
                         format!("its proof does not verify: {e}"),
@@ -4062,6 +4119,28 @@ impl crate::node::Node {
             judged.push((k, reason, v));
         }
         GroundsVerdicts::from_judged(updates, judged)
+    }
+
+    /// Whether `e`, the failure of a `DisputeEnter`'s proof here, is no verdict on it: what it rests
+    /// on is not held, or not held far enough (DEP-06 §Judging a proof, as for a received one).
+    pub(crate) fn grounds_unjudged(
+        &self,
+        proof: &deposits_core::fraud::FraudProof,
+        e: &str,
+    ) -> bool {
+        // a vault spend's chain is read, and measured, where it is verified
+        let spend = matches!(
+            proof.evidence,
+            deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { .. }
+        );
+        e.contains("not available")
+            || deposits_core::fraud::is_no_verdict(e)
+            || deposits_core::acceptance::is_not_vouched(e)
+            || !spend
+                && !super::parked_proofs::unmet_needs(&proof.history_needs(), |l| {
+                    self.replica_tip(l)
+                })
+                .is_empty()
     }
 
     /// The lottery's recovery voters and threshold, judged with this node's grounds verdicts

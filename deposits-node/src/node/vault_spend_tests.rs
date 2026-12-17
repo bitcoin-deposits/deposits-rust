@@ -14,7 +14,7 @@ use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
 
 use super::acquisition_tests::kp;
 use super::offer_evidence_tests::World;
-use super::test_net::FakeChain;
+use super::test_net::{Chain, FakeChain, TestNet};
 
 /// A spend of the vault of `w`'s ledger to a key of nobody's, signed on tier 0 by every voter, with
 /// no anchor: theft on its face. (the spend, its prevouts as a proof carries them, the QuorumBegin's
@@ -149,36 +149,78 @@ async fn a_vault_spend_is_judged_in_the_block_our_chain_holds_it_in() {
 
     // signed, and never confirmed
     let unmined = proof(&w, &tx, &prevouts, seq, 100);
-    let e = node.verify_fraud_grounds(&unmined).await.unwrap_err();
+    let e = node.verify_fraud_grounds(&unmined, u64::MAX).await.unwrap_err();
     assert!(e.contains("not in the block the proof names"), "{e}");
 
     w.net.mine(5, &[&w.m]);
     w.net.chain.confirm(tx.clone());
     let at = w.net.chain.tip();
-    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at), u64::MAX)
         .await
         .unwrap();
     // confirmed, and a copy names another block of our chain
     let e = node
-        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at - 3))
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at - 3), u64::MAX)
         .await
         .unwrap_err();
     assert!(e.contains("not in the block the proof names"), "{e}");
     // ... or a block our chain does not hold
     let e = node
-        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at + 1000))
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at + 1000), u64::MAX)
         .await
         .unwrap_err();
     assert!(e.contains("spend block not in our chain"), "{e}");
 
     w.net.chain.blind.store(true, Ordering::Relaxed);
     let e = node
-        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at), u64::MAX)
         .await
         .unwrap_err();
     assert!(deposits_core::fraud::is_no_verdict(&e), "{e}");
     w.net.chain.blind.store(false, Ordering::Relaxed);
-    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at), u64::MAX)
         .await
         .unwrap();
+}
+
+/// A spent ledger not held as far as the QuorumBegin the proof names is no verdict, whatever the
+/// proof is worth: a relay that cut the ledger short made a true proof invalid for good, and took
+/// the grounds of the dispute entered on it (found 2026-12-16). Shared with cl-deposits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spent_ledger_held_vector() {
+    use deposits_core::TlvDecode;
+    let text = include_str!("../../tests/vectors/spent_ledger_held.txt");
+    let of = |k: &'static str| text.lines().filter_map(move |l| l.strip_prefix(k));
+    let updates: Vec<deposits_core::SignedLedgerUpdate> = of("update ")
+        .map(|h| deposits_core::SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap())
+        .collect();
+    let broadcast: FraudBroadcast = serde_json::from_str(of("proof ").next().unwrap()).unwrap();
+    let net = TestNet::new(1010).await;
+    let mut cases = 0;
+    for line in of("held ") {
+        let (n, want) = line.split_once(' ').unwrap();
+        let n: usize = n.parse().unwrap();
+        let node = net.node(60 + n as u8).await;
+        if n > 0 {
+            node.hold(&Chain {
+                id: updates[0].ledger_id,
+                opener: updates[0].operator_id,
+                reserves: String::new(),
+                updates: updates[..n].to_vec(),
+            });
+        }
+        let e = node
+            .node
+            .verify_fraud_grounds(&broadcast, u64::MAX)
+            .await
+            .unwrap_err();
+        let unknown = e.contains("not available") || deposits_core::fraud::is_no_verdict(&e);
+        assert_eq!(
+            if unknown { "u" } else { "0" },
+            want,
+            "{n} updates held: {e}"
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, updates.len() + 1);
 }

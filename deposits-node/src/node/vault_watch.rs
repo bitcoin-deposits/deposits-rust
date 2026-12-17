@@ -127,6 +127,50 @@ pub(crate) fn spent_histories(
         .collect()
 }
 
+/// How far back the vault watch waits for a block its chain does not give: what a pruned node keeps.
+const VAULT_UNREAD_BLOCKS: u32 = 288;
+
+/// What a scan of some blocks for spends found, and what it did not read.
+#[derive(Default)]
+pub(crate) struct BlockScan {
+    pub spends: Vec<ScannedSpend>,
+    /// The lowest block not read that the chain should still give: the scan waits there.
+    pub hold: Option<(u32, String)>,
+    /// The highest block not read that a pruned chain no longer gives: a theft in it goes unseen.
+    pub blind: Option<(u32, String)>,
+}
+
+/// The spends of `watched` in blocks `from..=to` of a chain at `tip`. One block not read stopped the
+/// watch for good, and every theft after it went unseen. A chain that does not give its tip's block
+/// either answers nothing: all of them wait.
+pub(crate) fn spends_in_blocks(
+    chain: &dyn crate::chain_backend::ChainBackend,
+    (from, to, tip): (u32, u32, u32),
+    watched: &HashSet<OutPoint>,
+) -> BlockScan {
+    let mut scan = BlockScan::default();
+    let scan_of = |from, to| chain.scan_outpoint_spends(from, to, watched);
+    match scan_of(from, to) {
+        Ok(spends) => scan.spends = spends,
+        Err(_) => {
+            if let Err(e) = scan_of(tip, tip) {
+                scan.hold = Some((from, e.to_string()));
+                return scan;
+            }
+            for h in from..=to {
+                match scan_of(h, h) {
+                    Ok(s) => scan.spends.extend(s),
+                    Err(e) if h > tip.saturating_sub(VAULT_UNREAD_BLOCKS) => {
+                        scan.hold.get_or_insert((h, e.to_string()));
+                    }
+                    Err(e) => scan.blind = Some((h, e.to_string())),
+                }
+            }
+        }
+    }
+    scan
+}
+
 /// A theft found by the scan: which ledger's vault, the governing
 /// `QuorumBegin`, the spend, and the keys that signed it.
 #[derive(Debug)]
@@ -371,11 +415,7 @@ pub(crate) struct VaultWatchState {
 }
 
 /// The last `cap` of `have` of each `owner`, in order.
-fn keep_newest<T, K: std::hash::Hash + Eq>(
-    have: &mut Vec<T>,
-    cap: usize,
-    owner: impl Fn(&T) -> K,
-) {
+fn keep_newest<T, K: std::hash::Hash + Eq>(have: &mut Vec<T>, cap: usize, owner: impl Fn(&T) -> K) {
     let mut left: std::collections::HashMap<K, usize> = Default::default();
     for t in have.iter() {
         *left.entry(owner(t)).or_default() += 1;
@@ -386,6 +426,8 @@ fn keep_newest<T, K: std::hash::Hash + Eq>(
         *n < cap
     });
 }
+
+use super::confiscation_rebuild::Asker;
 
 impl crate::Node {
     /// Scan the blocks that are now `VAULT_SPEND_GRACE_BLOCKS` deep for spends
@@ -398,9 +440,15 @@ impl crate::Node {
         {
             self.load_vault_watch();
         }
-        let Ok(tip) = backend.get_tip_height() else {
-            return;
+        let fault = self.chain_fault(); // asked whether or not anything needs judging, and said
+        let tip = match backend.get_tip_height() {
+            Ok(tip) => tip,
+            Err(e) => {
+                let why = fault.map_or(e.to_string(), |f| f.why);
+                return self.await_verdict("the vault watch", &format!("no height read: {why}"));
+            }
         };
+        self.verdict_reached("the vault watch");
         // DEP-06 §Phase 4 (strict-lottery-v8): an acquire moves custody once its claim confirms
         // and spends the dispute's lottery outpoint. Judged here, off the co-sign path, which
         // only reads the verdicts.
@@ -411,6 +459,9 @@ impl crate::Node {
         crate::node::acquire_binding::note_verdicts(backend.as_ref(), &acquires);
         // Retry what we still owe even when there is nothing new to scan.
         self.publish_owed_vault_spends(tip).await;
+        if !backend.reads_blocks() {
+            return; // it can scan none
+        }
         let Some(to) = tip.checked_sub(VAULT_SPEND_GRACE_BLOCKS) else {
             return;
         };
@@ -433,18 +484,32 @@ impl crate::Node {
             let scan = {
                 let watched = watched.clone();
                 tokio::task::spawn_blocking(move || {
-                    backend.scan_outpoint_spends(from, to, &watched)
+                    spends_in_blocks(&*backend, (from, to, tip), &watched)
                 })
                 .await
             };
-            let spends = match scan {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    tracing::debug!("vault watch: scan {}..={} failed: {}", from, to, e);
-                    return;
-                }
-                Err(_) => return,
+            let Ok(scan) = scan else {
+                return;
             };
+            if let Some((block, why)) = scan.blind {
+                tracing::error!(
+                    "VAULT WATCH BLIND: block {block} cannot be read ({why}) and is {} below the tip; a \
+                     theft in it goes unseen",
+                    tip - block
+                );
+            }
+            match scan.hold {
+                // what was found above it is owed all the same
+                Some((block, why)) => {
+                    self.await_verdict(
+                        "the spends of our vaults",
+                        &format!("block {block} is not read: {why}"),
+                    );
+                    hold = Some(block);
+                }
+                None => self.verdict_reached("the spends of our vaults"),
+            }
+            let spends = scan.spends;
             // Only the replicas whose vault a spend touches are judged: clone those, so the
             // judging below can await without the lock.
             let histories: HashMap<String, Vec<SignedLedgerUpdate>> = {
@@ -599,11 +664,8 @@ impl crate::Node {
             };
             // DEP-06: its block was reorganised out. Not a fault, and not proof: forget it and
             // rescan from below it, so the spend is judged again where it confirms.
-            if self
-                .wallet
-                .confirms_block(&theft.spend.block_hash.to_byte_array())
-                .is_none()
-            {
+            let block = theft.spend.block_hash.to_byte_array();
+            if matches!(self.wallet.confirms_block(&block), Ok(None)) {
                 tracing::warn!(
                     "vault spend {}: its block was reorganised out; re-checking",
                     key
@@ -630,19 +692,6 @@ impl crate::Node {
                 if entry.challenge_update.is_none() {
                     entry.challenge_update = self.open_spend_challenge(&theft, &anchor).await;
                 }
-                let relay = self
-                    .fetch_ledger_updates_paginated_filtered(&theft.ledger_id, &[])
-                    .await;
-                let (answered, readable) = self.spend_answered_read(&theft, &anchor, relay).await;
-                if answered {
-                    tracing::info!(
-                        "the challenge of {}'s spend is answered; nothing to prove",
-                        key
-                    );
-                    self.owed_vault_spends.lock().unwrap().remove(&key);
-                    self.reported_vault_spends.lock().unwrap().insert(key);
-                    continue;
-                }
                 if let Some(cu) = entry.challenge_update.as_ref().and_then(|h| {
                     hex::decode(h)
                         .ok()
@@ -663,13 +712,34 @@ impl crate::Node {
                         }
                     }
                 }
+                // At the lapse it is judged on what is published by then, not on an earlier pass's.
+                let asker = match lapsed {
+                    Some(_) => Asker::Lapse,
+                    None => Asker::Watch,
+                };
+                let relay = self
+                    .fetch_ledger_updates_paginated_filtered(&theft.ledger_id, &[])
+                    .await;
+                let (answered, readable) = self
+                    .spend_answered_read(&theft, &anchor, relay, asker)
+                    .await;
+                if answered {
+                    tracing::info!(
+                        "the challenge of {}'s spend is answered; nothing to prove",
+                        key
+                    );
+                    self.verdict_reached(&format!("vault spend {key}"));
+                    self.owed_vault_spends.lock().unwrap().remove(&key);
+                    self.reported_vault_spends.lock().unwrap().insert(key);
+                    continue;
+                }
                 // DEP-06: a lapse asserts that no answer exists, which only a judge that reads
                 // where answers go can say. One that cannot reaches no verdict and judges again
                 // later (regtest confiscation-answer, 2026-11-04).
                 if lapsed.is_some() && !readable {
-                    tracing::warn!(
-                        "the challenge of {}'s spend has lapsed, but we cannot read where its answers go: no verdict",
-                        key
+                    self.await_verdict(
+                        &format!("vault spend {key}"),
+                        "its challenge has lapsed, but whether it was answered cannot be judged yet",
                     );
                     lapsed = None;
                 }
@@ -678,6 +748,12 @@ impl crate::Node {
                     continue;
                 }
             }
+            if let Some(f) = self.chain_fault() {
+                self.await_verdict(&format!("vault spend {key}"), &f.why);
+                self.owed_vault_spends.lock().unwrap().insert(key, entry);
+                continue;
+            }
+            self.verdict_reached(&format!("vault spend {key}"));
             let complete = self
                 .report_vault_spend(&theft, &mut entry.published, lapsed.as_ref())
                 .await;
@@ -763,7 +839,9 @@ impl crate::Node {
                 .complete_history(&id, source.clone())]);
             match uncredited_migration_proof(&source, &receiver, confirmed_hash, confirmed) {
                 Some(proof) => {
-                    if let Err(e) = verify_uncredited_migration(&proof, &receiver, &*self.wallet, &view) {
+                    if let Err(e) =
+                        verify_uncredited_migration(&proof, &receiver, &*self.wallet, &view)
+                    {
                         tracing::warn!(
                             "uncredited-migration proof against {} does not verify: {}",
                             &rid[..8],
@@ -879,11 +957,9 @@ impl crate::Node {
                 }
             }
             let forks = self.held_forks(&id);
-            for json in deposits_core::fraud::recorded_payments(
-                &history,
-                acquire.sequence_number,
-                &forks,
-            ) {
+            for json in
+                deposits_core::fraud::recorded_payments(&history, acquire.sequence_number, &forks)
+            {
                 let key = format!(
                     "obligation:{id}:{}",
                     hex::encode(bitcoin::hashes::sha256::Hash::hash(&json).to_byte_array())
@@ -912,7 +988,13 @@ impl crate::Node {
                 let Some(proof) = proof else {
                     continue;
                 };
-                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet, &super::request_handlers::dormancy::MigrationView(Vec::new())) {
+                if let Err(e) = verify_unhonoured_obligation(
+                    &proof,
+                    &history,
+                    &forks,
+                    &*self.wallet,
+                    &super::request_handlers::dormancy::MigrationView(Vec::new()),
+                ) {
                     tracing::warn!(
                         "unhonoured-obligation proof on {} does not verify: {}",
                         &id[..8],
@@ -946,7 +1028,9 @@ impl crate::Node {
         anchor: &[u8; 32],
         relay: Vec<SignedLedgerUpdate>,
     ) -> bool {
-        self.spend_answered_read(theft, anchor, relay).await.0
+        self.spend_answered_read(theft, anchor, relay, Asker::Watch)
+            .await
+            .0
     }
 
     /// [`Self::spend_answered`], and whether we could read the places answers go: the relay holds
@@ -957,6 +1041,7 @@ impl crate::Node {
         theft: &VaultTheft,
         anchor: &[u8; 32],
         relay: Vec<SignedLedgerUpdate>,
+        asker: Asker,
     ) -> (bool, bool) {
         let mut readable = !relay.is_empty();
         let history = {
@@ -989,15 +1074,23 @@ impl crate::Node {
             &txid,
             theft.tier,
         )
-        .is_some()
-            || self
-                .authorised_confiscation_spend(
-                    &theft.ledger_id,
-                    &theft.spend.tx,
-                    Some(theft.spend.height),
-                )
-                .await;
-        (answered, readable)
+        .is_some();
+        if answered {
+            return (true, readable);
+        }
+        match self
+            .confiscation_verdict(
+                &theft.ledger_id,
+                &theft.spend.tx,
+                Some(theft.spend.height),
+                asker,
+            )
+            .await
+        {
+            Some(answered) => (answered, readable),
+            // it may be the confiscation: no lapse is judged until we can say
+            None => (false, false),
+        }
     }
 
     /// The keys of everyone seated on or operating `ledger_id`, as our replica has it.
@@ -1534,7 +1627,11 @@ mod tests {
             let mut qbs: Vec<(u64, Vec<OutPoint>)> = history
                 .iter()
                 .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-                    Ok(op @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. }) => Some((
+                    Ok(
+                        op @ LedgerOperation::QuorumBegin {
+                            new_outpoint_vout, ..
+                        },
+                    ) => Some((
                         u.sequence_number,
                         deposits_core::vault_spend::quorum_begin_rungs(&op)
                             .into_iter()
@@ -1585,10 +1682,14 @@ mod tests {
         }
         fn qb_vault(m: &[u8]) -> Option<Vec<OutPoint>> {
             match LedgerOperation::tlv_decode(m).ok()? {
-                op @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. } => Some(
+                op @ LedgerOperation::QuorumBegin {
+                    new_outpoint_vout, ..
+                } => Some(
                     deposits_core::vault_spend::quorum_begin_rungs(&op)
                         .into_iter()
-                        .map(|t| OutPoint::new(bitcoin::Txid::from_byte_array(t), new_outpoint_vout))
+                        .map(|t| {
+                            OutPoint::new(bitcoin::Txid::from_byte_array(t), new_outpoint_vout)
+                        })
                         .collect(),
                 ),
                 _ => None,
@@ -1636,21 +1737,40 @@ mod tests {
             out
         }
         fn enter_reason_full(history: &[SignedLedgerUpdate]) -> Option<String> {
-            history.iter().rev().find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-                Ok(LedgerOperation::DisputeEnter { reason, .. }) => Some(reason),
-                _ => None,
-            })
+            history
+                .iter()
+                .rev()
+                .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                    Ok(LedgerOperation::DisputeEnter { reason, .. }) => Some(reason),
+                    _ => None,
+                })
         }
 
         let full = mixed_history();
         let mut found_acquire = false;
         for n in 0..=full.len() {
             let h = &full[..n];
-            assert_eq!(recent_vaults(h), recent_vaults_full(h), "recent_vaults at {n}");
-            assert_eq!(current_vault(h), current_vault_full(h), "current_vault at {n}");
-            assert_eq!(authorised_spend_txids(h), authorised_full(h), "authorised at {n}");
+            assert_eq!(
+                recent_vaults(h),
+                recent_vaults_full(h),
+                "recent_vaults at {n}"
+            );
+            assert_eq!(
+                current_vault(h),
+                current_vault_full(h),
+                "current_vault at {n}"
+            );
+            assert_eq!(
+                authorised_spend_txids(h),
+                authorised_full(h),
+                "authorised at {n}"
+            );
             for seq in 0..9 {
-                assert_eq!(vault_at(h, seq), vault_at_full(h, seq), "vault_at {seq} at {n}");
+                assert_eq!(
+                    vault_at(h, seq),
+                    vault_at_full(h, seq),
+                    "vault_at {seq} at {n}"
+                );
             }
             let got: Vec<_> = acquires_in(h, usize::MAX, None)
                 .into_iter()
@@ -1658,7 +1778,11 @@ mod tests {
                 .collect();
             assert_eq!(got, acquires_full(h), "acquires_in at {n}");
             found_acquire |= !got.is_empty() && got.iter().all(|(v, _)| v.is_some());
-            assert_eq!(dispute_enter_reason(h), enter_reason_full(h), "reason at {n}");
+            assert_eq!(
+                dispute_enter_reason(h),
+                enter_reason_full(h),
+                "reason at {n}"
+            );
             assert_eq!(
                 dispute_enter_is_expiry(h, Some(5000)).is_some(),
                 enter_reason_full(h).is_some(),
@@ -1670,7 +1794,10 @@ mod tests {
         assert_eq!(recent_vaults(&full).len(), 3);
         assert_eq!(authorised_spend_txids(&full).len(), 5);
         assert!(found_acquire);
-        assert_eq!(dispute_enter_reason(&full).as_deref(), Some("quorum_expired"));
+        assert_eq!(
+            dispute_enter_reason(&full).as_deref(),
+            Some("quorum_expired")
+        );
         assert_eq!(dispute_enter_is_expiry(&full, Some(5000)), Some(true));
     }
 
@@ -1693,7 +1820,10 @@ mod tests {
         quiet.remove(1); // its vault is the rotating one, which nothing spends
         let mut all: HashMap<String, Vec<SignedLedgerUpdate>> = HashMap::new();
         all.insert(theft_id.clone(), history([9; 32]));
-        all.insert(format!("{theft_id}_000001_0123456789abcdef"), history([9; 32]));
+        all.insert(
+            format!("{theft_id}_000001_0123456789abcdef"),
+            history([9; 32]),
+        );
         all.insert("q".repeat(64), quiet);
         all.insert("e".repeat(64), Vec::new());
         let ledgers: HashMap<String, Arc<RwLock<deposits_core::Ledger>>> = all
@@ -1713,7 +1843,11 @@ mod tests {
         assert_eq!(watched_before.len(), 3);
 
         let subset = spent_histories(&ledgers, &spends);
-        assert_eq!(subset.keys().collect::<Vec<_>>(), vec![&theft_id], "only the spent replica");
+        assert_eq!(
+            subset.keys().collect::<Vec<_>>(),
+            vec![&theft_id],
+            "only the spent replica"
+        );
         let show = |t: Vec<VaultTheft>| {
             let mut v: Vec<String> = t.iter().map(|t| format!("{t:?}")).collect();
             v.sort();
@@ -1734,7 +1868,16 @@ mod tests {
             let after = show(find_vault_thefts(&subset, &spends, &known, &reported));
             assert_eq!(before, after);
         }
-        assert_eq!(show(find_vault_thefts(&subset, &spends, &HashSet::new(), &HashSet::new())).len(), 1);
+        assert_eq!(
+            show(find_vault_thefts(
+                &subset,
+                &spends,
+                &HashSet::new(),
+                &HashSet::new()
+            ))
+            .len(),
+            1
+        );
         assert!(spent_histories(&ledgers, &[]).is_empty());
     }
 

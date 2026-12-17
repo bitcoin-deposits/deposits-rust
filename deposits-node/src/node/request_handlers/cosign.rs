@@ -256,6 +256,9 @@ impl Node {
             "PROC cosign_update: ledger={}...",
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
+        if let Some(f) = self.chain_fault_known().filter(|f| f.cosign_too) {
+            return (false, None, Some(format!("not yet: {}", f.why)));
+        }
 
         // Extract sequence_number early — we need it for the freshness check.
         let sequence_number = match request
@@ -1064,7 +1067,10 @@ impl Node {
                             deposits_core::SignedLedgerUpdate::tlv_decode(q),
                         );
                         let check = match decoded {
-                            (Ok(au), Ok(qu)) => self.check_migration_receiver(&au, &qu).await,
+                            (Ok(au), Ok(qu)) => {
+                                self.check_migration_receiver(&au, &qu, &request.ledger_id)
+                                    .await
+                            },
                             _ => Err(
                                 "the notice's accept or receiver QuorumBegin does not decode"
                                     .into(),
@@ -1125,9 +1131,15 @@ impl Node {
                     if let LedgerOperation::DormancyAccept {
                         manifest_hash,
                         exit_address,
+                        source_ledger_id,
                         ..
                     } = &operation
                     {
+                        if source_ledger_id.is_none() {
+                            let msg = "the accept does not name its source ledger".to_string();
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
+                        }
                         let terms = self.complete_ledger_history(&request.ledger_id);
                         if let Err(msg) = self.check_migration_terms(&terms) {
                             tracing::warn!("Refusing cosign: {}", msg);
@@ -1560,6 +1572,9 @@ impl Node {
             "Processing cosign_offer request for ledger {}...",
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
+        if let Some(f) = self.chain_fault_known().filter(|f| f.cosign_too) {
+            return (false, None, Some(format!("not yet: {}", f.why)));
+        }
 
         // Refuse to co-sign if the ledger is in a disputed state.
         // Don't block on reimport — the background sync will catch up.

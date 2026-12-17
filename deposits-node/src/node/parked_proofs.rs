@@ -95,6 +95,8 @@ pub(crate) struct ParkedProofs<E> {
     /// When a ledger's set last had no room for a proof; `None` for a ledger whose proofs on the
     /// relays were never read.
     crowded: HashMap<String, Option<Instant>>,
+    /// What found no room or lost its place, until [`super::Node::note_displaced_proofs`].
+    displaced: Vec<(String, [u8; 32])>,
     /// The ledgers we cosign, when last looked.
     members: HashSet<String>,
     looked_at: Option<Instant>,
@@ -111,6 +113,7 @@ impl<E> Default for ParkedProofs<E> {
         Self {
             by_ledger: HashMap::new(),
             crowded: HashMap::new(),
+            displaced: Vec::new(),
             members: HashSet::new(),
             looked_at: None,
             size_of: |_| 0,
@@ -174,10 +177,8 @@ impl<E: Clone> ParkedProofs<E> {
         now: Instant,
         tip_of: &impl Fn(&str) -> Option<u64>,
     ) -> ParkOutcome {
-        let ttl = self.ttl;
         let (cap, cap_bytes) = (self.cap, self.cap_bytes);
         let set = self.by_ledger.entry(ledger.to_string()).or_default();
-        set.retain(|p| now.duration_since(p.parked_at) < ttl);
         if set.iter().any(|p| p.hash == hash) {
             return ParkOutcome::AlreadyParked;
         }
@@ -198,7 +199,9 @@ impl<E: Clone> ParkedProofs<E> {
             let worst = (0..set.len())
                 .max_by_key(|&i| shortfall(&set[i].needs, tip_of))
                 .expect("a full set is not empty");
-            if set.remove(worst).hash == hash {
+            let gone = set.remove(worst).hash;
+            self.displaced.push((ledger.to_string(), gone));
+            if gone == hash {
                 outcome = ParkOutcome::Full;
             } else if outcome == ParkOutcome::Parked {
                 outcome = ParkOutcome::ParkedDisplacing;
@@ -254,7 +257,7 @@ impl<E: Clone> ParkedProofs<E> {
     }
 
     /// Drop expired proofs; return every parked proof to judge again, with
-    /// the number expired. A proof whose needs are all met leaves the set; one
+    /// the expired ones' ledgers and hashes. A proof whose needs are all met leaves the set; one
     /// whose replicas merely ADVANCED since it was last judged is returned
     /// (at most every `progress_rejudge`) and stays parked, so a failed
     /// re-judge finds it already parked and its expiry is not reset.
@@ -262,16 +265,18 @@ impl<E: Clone> ParkedProofs<E> {
         &mut self,
         now: Instant,
         tip_of: &impl Fn(&str) -> Option<u64>,
-    ) -> (Vec<E>, usize) {
+        chain_fault: bool,
+    ) -> (Vec<E>, Vec<(String, [u8; 32])>) {
         let ttl = self.ttl;
         let every = self.progress_rejudge;
         let mut ready = Vec::new();
-        let mut expired = 0;
-        for set in self.by_ledger.values_mut() {
+        let mut expired = Vec::new();
+        for (ledger, set) in &mut self.by_ledger {
             let mut keep = Vec::with_capacity(set.len());
             for mut p in set.drain(..) {
-                if now.duration_since(p.parked_at) >= ttl {
-                    expired += 1;
+                // while our chain cannot say, it is not the proof that is late
+                if now.duration_since(p.parked_at) >= ttl && !(p.waits_on_chain && chain_fault) {
+                    expired.push((ledger.clone(), p.hash));
                 } else if p.waits_on_chain {
                     if now.duration_since(p.judged_at) >= every {
                         ready.push(p.event.clone());
@@ -298,6 +303,13 @@ impl<E: Clone> ParkedProofs<E> {
     }
 }
 
+/// What a parked proof, known by `hash` as [`ParkedProofs::park`] does, is called among what
+/// awaits a verdict.
+pub(crate) fn parked_name(ledger_id: &str, hash: &[u8; 32]) -> String {
+    let ledger = &ledger_id[..8.min(ledger_id.len())];
+    format!("fraud proof {} against {ledger}", hex::encode(&hash[..8]))
+}
+
 impl super::Node {
     /// Our replica's highest sequence of `ledger_id`, `None` if we hold none.
     pub(crate) fn replica_tip(&self, ledger_id: &str) -> Option<u64> {
@@ -312,7 +324,17 @@ impl super::Node {
         l.history.last().map(|u| u.sequence_number)
     }
 
+    /// A proof that is not parked any more is not said to await a verdict: the relays keep it, and
+    /// a stranger can send any number.
+    pub(crate) fn note_displaced_proofs(&self) {
+        let displaced = std::mem::take(&mut self.parked_fraud_proofs.lock().unwrap().displaced);
+        for (ledger, hash) in displaced {
+            self.verdict_reached(&parked_name(&ledger, &hash));
+        }
+    }
+
     pub(crate) fn settle_parked_proof(&self, ledger_id: &str, hash: &[u8; 32]) {
+        self.verdict_reached(&parked_name(ledger_id, hash));
         self.parked_fraud_proofs
             .lock()
             .unwrap()
@@ -335,6 +357,7 @@ impl super::Node {
             let ours = self.cosigned_replicas();
             self.parked_fraud_proofs.lock().unwrap().note_members(ours, Some(now));
         }
+        let fault = self.chain_fault().is_some();
         let (ready, expired, crowded) = {
             let mut parked = self.parked_fraud_proofs.lock().unwrap();
             let crowded = parked.take_crowded(Instant::now());
@@ -342,7 +365,7 @@ impl super::Node {
                 return;
             }
             let (ready, expired) =
-                parked.take_ready(Instant::now(), &|l: &str| self.replica_tip(l));
+                parked.take_ready(Instant::now(), &|l: &str| self.replica_tip(l), fault);
             (ready, expired, crowded)
         };
         for l in crowded {
@@ -356,11 +379,11 @@ impl super::Node {
                 }
             }
         }
-        if expired > 0 {
+        for (ledger, hash) in expired {
+            let name = parked_name(&ledger, &hash);
+            self.verdict_reached(&name);
             tracing::warn!(
-                "Dropped {} parked fraud proof(s) unjudged: what they wait for did not come within {:?}",
-                expired,
-                PARK_TTL
+                "Dropped the parked {name} unjudged: what it waits for did not come within {PARK_TTL:?}"
             );
         }
         for fp in ready {
@@ -406,12 +429,12 @@ mod tests {
             parked.park(L, h(1), needs, "proof", now, &behind),
             ParkOutcome::AlreadyParked
         );
-        let (ready, expired) = parked.take_ready(now, &behind);
+        let (ready, expired) = parked.take_ready(now, &behind, false);
         assert!(ready.is_empty());
-        assert_eq!(expired, 0);
+        assert_eq!(expired.len(), 0);
         assert_eq!(parked.len(), 1);
         let caught_up = |l: &str| (l == L).then_some(8);
-        let (ready, _) = parked.take_ready(now, &caught_up);
+        let (ready, _) = parked.take_ready(now, &caught_up, false);
         assert_eq!(ready, vec!["proof"]);
         assert_eq!(parked.len(), 0);
     }
@@ -422,9 +445,9 @@ mod tests {
         let t0 = Instant::now();
         let behind = |_: &str| Some(0);
         parked.park(L, h(1), vec![(L.to_string(), 8)], "p", t0, &behind);
-        let (ready, expired) = parked.take_ready(t0 + PARK_TTL, &behind);
+        let (ready, expired) = parked.take_ready(t0 + PARK_TTL, &behind, false);
         assert!(ready.is_empty());
-        assert_eq!(expired, 1);
+        assert_eq!(expired.len(), 1);
         assert_eq!(parked.len(), 0);
     }
 
@@ -462,7 +485,7 @@ mod tests {
             ParkOutcome::Full
         );
         assert_eq!(parked.len(), 3);
-        let (ready, _) = parked.take_ready(now, &|_: &str| Some(8));
+        let (ready, _) = parked.take_ready(now, &|_: &str| Some(8), false);
         assert_eq!(ready, vec![9]);
         // The cap is per accused ledger.
         let other = "ab".repeat(32);
@@ -489,6 +512,22 @@ mod tests {
         assert_eq!(parked.take_crowded(later), vec![L.to_string()]);
     }
 
+    /// A proof that waits for our chain is not late while the chain cannot say.
+    #[test]
+    fn a_proof_waits_out_a_chain_fault() {
+        let mut parked = ParkedProofs::<u32>::default();
+        let t0 = Instant::now();
+        let tip = |_: &str| Some(7);
+        parked.park_for_chain(L, h(1), 1, t0);
+        let (ready, expired) = parked.take_ready(t0 + PARK_TTL, &tip, true);
+        assert_eq!((ready, expired.len()), (vec![1], 0));
+        // nor does another that comes put it out
+        parked.park_for_chain(L, h(2), 2, t0 + PARK_TTL);
+        assert_eq!(parked.len(), 2);
+        let (ready, expired) = parked.take_ready(t0 + PARK_TTL, &tip, false);
+        assert_eq!((ready, expired), (vec![], vec![(L.to_string(), h(1))]));
+    }
+
     /// A skip (fault at T+2 onto T) needs only T; the needs say T+1. A member
     /// that was behind is given the proof again once its replica advances,
     /// rate-limited, and the proof stays parked meanwhile.
@@ -501,25 +540,25 @@ mod tests {
         });
         // No progress: nothing.
         assert!(parked
-            .take_ready(t0 + PROGRESS_REJUDGE, &|_: &str| Some(2))
+            .take_ready(t0 + PROGRESS_REJUDGE, &|_: &str| Some(2), false)
             .0
             .is_empty());
         // Progress, too soon: nothing.
         assert!(parked
-            .take_ready(t0 + Duration::from_secs(1), &|_: &str| Some(7))
+            .take_ready(t0 + Duration::from_secs(1), &|_: &str| Some(7), false)
             .0
             .is_empty());
         // Progress, after the interval: judged again, still parked.
-        let (ready, _) = parked.take_ready(t0 + PROGRESS_REJUDGE, &|_: &str| Some(7));
+        let (ready, _) = parked.take_ready(t0 + PROGRESS_REJUDGE, &|_: &str| Some(7), false);
         assert_eq!(ready, vec!["skip"]);
         assert_eq!(parked.len(), 1);
         // Same tip again: not re-judged.
         assert!(parked
-            .take_ready(t0 + PROGRESS_REJUDGE * 3, &|_: &str| Some(7))
+            .take_ready(t0 + PROGRESS_REJUDGE * 3, &|_: &str| Some(7), false)
             .0
             .is_empty());
         // Still expires from when it was FIRST parked.
-        let (_, expired) = parked.take_ready(t0 + PARK_TTL, &|_: &str| Some(7));
-        assert_eq!(expired, 1);
+        let (_, expired) = parked.take_ready(t0 + PARK_TTL, &|_: &str| Some(7), false);
+        assert_eq!(expired.len(), 1);
     }
 }

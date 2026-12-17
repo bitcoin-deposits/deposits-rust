@@ -48,6 +48,28 @@ impl LedgerProvider for Sources {
     }
 }
 
+/// [`Sources`], for an entry that forked from the accused's chain at `1`.
+pub struct Through(pub Sources, pub u64);
+
+impl LedgerProvider for Through {
+    fn ledger_history(&self, _: &str) -> Option<Vec<SignedLedgerUpdate>> {
+        None
+    }
+    fn source_chains(
+        &self,
+        id: &[u8; 32],
+        carried: &[SignedLedgerUpdate],
+    ) -> Vec<Vec<SignedLedgerUpdate>> {
+        self.0.source_chains(id, carried)
+    }
+    fn answers_through(&self) -> u64 {
+        self.1
+    }
+    fn vault_script(&self, qb: &SignedLedgerUpdate) -> Result<Vec<u8>, Unproven> {
+        self.0.vault_script(qb)
+    }
+}
+
 impl BlockOracle for Chain<'_> {
     fn confirms(&self, b: &[u8; 32]) -> Option<u32> {
         self.0.get(b).copied()

@@ -1326,6 +1326,9 @@ impl Node {
 
         let our_pubkey = self.node_id;
 
+        if let Some(f) = self.chain_fault() {
+            return Err(Error::Protocol(format!("not yet: {}", f.why)));
+        }
         // DEP-06 §Enter: the operator never disputes its own ledger, whatever
         // the caller (a fraud proof, our own expiry sweep, an auto-arm pass).
         if self.operates_ledger(ledger_id) {
@@ -1941,7 +1944,7 @@ impl Node {
                 let chain = self.wallet.chain_backend();
                 let rc = *rc;
                 let check = tokio::task::spawn_blocking(move || {
-                    let tip = chain.get_tip_height().unwrap_or(0);
+                    let tip = chain.get_tip_height().map_err(|e| e.to_string())?;
                     super::armers::pledge_failure(&*chain, &rc, tip, 0)
                 });
                 let custody_rearm = {
@@ -3655,17 +3658,7 @@ impl Node {
         // 3. Build a block oracle that consults our own wallet's
         //    chain view — same pattern as the inbound DisputeEnter
         //    receiver verification.
-        struct WalletOracle<'a> {
-            wallet: &'a crate::wallet::Wallet,
-        }
-        impl<'a> deposits_core::fraud::BlockOracle for WalletOracle<'a> {
-            fn confirms(&self, h: &[u8; 32]) -> Option<u32> {
-                self.wallet.confirms_block(h)
-            }
-        }
-        let oracle = WalletOracle {
-            wallet: &self.wallet,
-        };
+        let oracle = &*self.wallet;
 
         // 4. Walk fork-branch updates and check each DisputeEnter that
         //    carries inline anchor evidence + reason=quorum_expired.
@@ -3704,7 +3697,7 @@ impl Node {
                 last_valid_sequence,
                 ledger_quorum_expiry,
                 main_tip_seq,
-                &oracle,
+                oracle,
             )
             .is_ok()
             {
@@ -4210,6 +4203,9 @@ impl Node {
         // predicate is used in `inbound.rs` to detect "our fork."
         // Using `operator_key()` here would always be false for any
         // disputer-owned fork, silently disabling auto-confiscate.
+        if self.chain_fault().is_some() {
+            return;
+        }
         let armed_ledger_ids: Vec<String> = self
             .our_armed_forks(true)
             .into_iter()
@@ -4273,7 +4269,13 @@ impl Node {
             // Of those, the ones our own arm set chains to give the fork point (§Arm manifests): what
             // every voter checks and every judge rebuilds from the manifest we send.
             let (paginated_updates, grounds, manifest) =
-                self.dispute_to_confiscate(&paginated_updates).await;
+                match self.dispute_to_confiscate(&paginated_updates).await {
+                    Ok(dispute) => dispute,
+                    Err(e) => {
+                        tracing::warn!("not confiscating {ledger_prefix} yet: {e}");
+                        continue;
+                    }
+                };
 
             // Extract DisputeArmed participants, quorum members, and reserves info.
             //
@@ -6539,7 +6541,7 @@ impl crate::node::Node {
     ) -> Option<([u8; 32], String, &'static str)> {
         use deposits_core::messages::LedgerOperation;
         use deposits_core::TlvDecode;
-        let candidates: Vec<([u8; 32], String)> = {
+        let candidates: Vec<([u8; 32], String, u64)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let mut c = Vec::new();
             for (key, arc) in ledgers.iter() {
@@ -6551,21 +6553,22 @@ impl crate::node::Node {
                     if let Ok(LedgerOperation::DisputeEnter {
                         fraud_proof_hash: Some(h),
                         fraud_proof: Some(body),
+                        last_valid_sequence,
                         ..
                     }) = LedgerOperation::tlv_decode(&u.message)
                     {
-                        c.push((h, body));
+                        c.push((h, body, last_valid_sequence));
                         break;
                     }
                 }
             }
             c
         };
-        for (h, body) in candidates {
+        for (h, body, lvs) in candidates {
             let Ok(b) = serde_json::from_str::<deposits_core::fraud::FraudBroadcast>(&body) else {
                 continue;
             };
-            if b.proof.proof_hash() == h && self.verify_fraud_grounds(&b).await.is_ok() {
+            if b.proof.proof_hash() == h && self.verify_fraud_grounds(&b, lvs).await.is_ok() {
                 return Some((h, body, b.proof.proof_type.dispute_reason()));
             }
         }

@@ -693,7 +693,7 @@ impl Node {
         };
         let mut ads = Vec::new();
         for lid in ledger_ids {
-            match self.nostr.fetch_ledger_advertisement(&lid).await {
+            match self.nostr.fetch_own_ledger_advertisement(&lid).await {
                 Ok(Some(ad)) => ads.push(serde_json::json!({
                     "ledger_id": lid,
                     "advertised": true,
@@ -766,7 +766,7 @@ impl Node {
         }
 
         // Base ad: existing (preserve untouched fields) or a fresh build.
-        let mut ad = match self.nostr.fetch_ledger_advertisement(&ledger_id).await {
+        let mut ad = match self.nostr.fetch_own_ledger_advertisement(&ledger_id).await {
             Ok(Some(a)) => a,
             _ => {
                 let Some((_, l)) = self.get_ledger_with_id(&ledger_id) else {

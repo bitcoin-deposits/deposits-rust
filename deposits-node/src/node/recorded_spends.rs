@@ -7,6 +7,7 @@
 //! `RELAY=dir` (a file of events per ledger, and needs.txt: each disputed ledger and those its
 //! proofs rest on), `TXS=file` ("block height hash" and "height txid hex" lines), `CHAIN=regtest|signet`, `ONLY=prefix,prefix` of ledger ids.
 
+use super::confiscation_rebuild::Asker;
 use super::test_net::TestNet;
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction, Txid};
@@ -87,23 +88,34 @@ async fn recorded_spends() {
             found.dedup_by_key(|(t, _)| t.compute_txid());
             let mut out = Vec::new();
             for (tx, h) in found {
-                let ok = judge.node.authorised_confiscation_spend(&id, tx, Some(*h)).await;
+                // no verdict while the outcomes of unjudged grounds are being tried: ask again after
+                let mut ok = judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch).await;
+                for _ in 0..3 {
+                    if ok.is_none() {
+                        super::confiscation_rebuild::outcomes_judged().await;
+                        ok = judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch).await;
+                    }
+                }
                 println!(
                     "SPEND {} {} at {h}: {}",
                     &id[..16],
                     tx.compute_txid(),
-                    if ok { "excused" } else { "no confiscation" }
+                    match ok {
+                        Some(true) => "excused",
+                        Some(false) => "no confiscation",
+                        None => "no verdict",
+                    }
                 );
                 out.push(ok);
             }
             out
         });
     }
-    let verdicts: Vec<Vec<bool>> = judges.join_all().await;
+    let verdicts: Vec<Vec<Option<bool>>> = judges.join_all().await;
     println!(
         "{} disputed ledgers, {} spends of their vaults, {} confiscations excused",
         verdicts.len(),
         verdicts.iter().map(Vec::len).sum::<usize>(),
-        verdicts.iter().flatten().filter(|v| **v).count()
+        verdicts.iter().flatten().filter(|v| **v == Some(true)).count()
     );
 }

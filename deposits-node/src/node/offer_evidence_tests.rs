@@ -360,6 +360,9 @@ async fn false_proofs_crowd_no_true_one_out() {
     }
     assert!(!w.receives(&p).await);
     assert_eq!(w.parked(), super::parked_proofs::PARK_CAP_PER_LEDGER);
+    let awaited = w.m.node.awaited();
+    let proofs = awaited.iter().filter(|(what, ..)| what.starts_with("fraud proof"));
+    assert_eq!(proofs.count(), super::parked_proofs::PARK_CAP_PER_LEDGER, "and no more are named");
     w.net.chain.blind.store(false, Ordering::Relaxed);
     w.m.node
         .parked_fraud_proofs
