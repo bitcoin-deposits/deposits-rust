@@ -264,7 +264,7 @@ impl Node {
         // the armers' collateral at its window's close by replaying the ledger, which a
         // `t`-filtered fetch cannot ("replay failed at seq 8: DepositNotFound", rearm-mixed).
         // A sign request is rare; the claim task's periodic keeps the filtered fetch.
-        let updates = self.fetch_settled_updates(ledger_id).await;
+        let updates = self.fetch_dispute_whole(ledger_id).await?;
         if updates.is_empty() {
             return Err("no ledger updates on the relay".into());
         }

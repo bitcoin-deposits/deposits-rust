@@ -368,6 +368,32 @@ pub(crate) async fn spawn_relay() -> String {
 
 /// A relay that holds `events` already.
 pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
+    spawn_relay_that(events, |_, _| true).await.0
+}
+
+/// Relays, by url, that answer no request for now ([`mute`]).
+fn muted() -> &'static Mutex<std::collections::HashSet<String>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` answer no request, or answer again.
+pub(crate) fn mute(url: &str, on: bool) {
+    let mut m = muted().lock().unwrap();
+    if on {
+        m.insert(url.into());
+    } else {
+        m.remove(url);
+    }
+}
+
+/// One that answers a request only when `answers` says so of it: how many it was asked before, and
+/// what for. The others get neither events nor the end of them, as from a relay too busy to finish.
+/// Also what it stores.
+pub(crate) async fn spawn_relay_that(
+    events: Vec<nostr_sdk::Event>,
+    answers: impl Fn(usize, &[nostr_sdk::Filter]) -> bool + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<nostr_sdk::Event>>>) {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
@@ -376,9 +402,12 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(events));
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
+    let (kept, name) = (stored.clone(), url.clone());
+    let (answers, asked) = (Arc::new(answers), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (stored, live) = (stored.clone(), live.clone());
+            let (answers, asked, name) = (answers.clone(), asked.clone(), name.clone());
             tokio::spawn(async move {
                 let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
                     return;
@@ -403,6 +432,11 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
                                     if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
                                 }
                                 Ok(ClientMessage::Req { subscription_id, filters }) => {
+                                    if muted().lock().unwrap().contains(&name)
+                                        || !answers(asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed), &filters)
+                                    {
+                                        continue;
+                                    }
                                     // Each filter's newest `limit`, as a relay answers it.
                                     let had: Vec<Event> = {
                                         let stored = stored.lock().unwrap();
@@ -444,7 +478,7 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
             });
         }
     });
-    url
+    (url, kept)
 }
 
 /// One relay and one chain, and the nodes on them.

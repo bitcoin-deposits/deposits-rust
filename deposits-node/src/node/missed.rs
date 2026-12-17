@@ -1,0 +1,302 @@
+//! What was published while we were not listening, and reads that say whether they finished.
+//!
+//! The pool's `fetch_events` answers `Ok` with whatever had come when its time ran out, when a
+//! relay dropped, and, with nothing, when none was connected: a builder or a voter then took half a
+//! dispute for the whole. Each relay is asked here by itself, which does say; and walked by itself,
+//! since the oldest event of one relay's page says nothing of how far another's reached.
+
+use super::*;
+use deposits_core::messages::LedgerOperation;
+use deposits_core::{SignedLedgerUpdate, TlvDecode};
+use nostr_sdk::{Event, Filter, Kind, Timestamp};
+use std::collections::HashSet;
+
+/// How a walk through the stored events ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Walk {
+    /// Every relay finished: there is no more.
+    Done,
+    /// The pages allowed were not enough.
+    More,
+    /// A relay did not finish a page, or none is connected.
+    Cut,
+}
+
+/// QuorumBegin, DisputeEnter, DisputeAcquire, DisputeYield, DisputeArmed: what a dispute is read from.
+const DISPUTE_OPS: [&str; 5] = ["12", "54", "55", "56", "57"];
+/// Read again from this long before the last finished read: clocks differ.
+const OVERLAP_SECS: u64 = 600;
+const PAGE: usize = 500;
+
+/// Walk the stored events matching `base` back from the newest, on every connected relay, handing
+/// each page's new ones to `take` as it arrives.
+pub(crate) async fn walk_events(
+    client: &nostr_sdk::Client,
+    base: &Filter,
+    max_pages: u32,
+    page_timeout: std::time::Duration,
+    mut take: impl FnMut(Event),
+) -> Walk {
+    let mut seen: HashSet<nostr_sdk::EventId> = HashSet::new();
+    let mut end = Walk::Cut;
+    for relay in client.relays().await.into_values() {
+        if !relay.is_connected() {
+            continue;
+        }
+        if end == Walk::Cut {
+            end = Walk::Done;
+        }
+        let mut here: HashSet<nostr_sdk::EventId> = HashSet::new();
+        let mut until: Option<u64> = None;
+        let mut pages = 0;
+        loop {
+            if pages == max_pages {
+                end = Walk::More;
+                break;
+            }
+            pages += 1;
+            let mut f = base.clone().limit(PAGE);
+            if let Some(t) = until {
+                f = f.until(Timestamp::from(t));
+            }
+            let Ok(events) = relay
+                .fetch_events(vec![f], page_timeout, nostr_sdk::FilterOptions::ExitOnEOSE)
+                .await
+            else {
+                return Walk::Cut;
+            };
+            let Some(oldest) = events.iter().map(|e| e.created_at.as_u64()).min() else {
+                break;
+            };
+            let full_second =
+                events.len() > 1 && events.iter().all(|e| e.created_at.as_u64() == oldest);
+            let mut fresh = false;
+            for e in events {
+                if here.insert(e.id) {
+                    fresh = true;
+                    if seen.insert(e.id) {
+                        take(e);
+                    }
+                }
+            }
+            until = match (fresh, until) {
+                (true, _) => Some(oldest),
+                // a second that fills a page shows nothing new: go on below it
+                (false, Some(t)) if full_second && t > 0 => Some(t - 1),
+                _ => break,
+            };
+        }
+    }
+    end
+}
+
+impl Node {
+    const WHOLE_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+    async fn walk_updates(
+        &self,
+        ledger_id: &str,
+        narrow: impl Fn(Filter) -> Filter,
+        pages: u32,
+        into: &mut Vec<SignedLedgerUpdate>,
+        seen: &mut HashSet<([u8; 33], [u8; 32])>,
+    ) -> Walk {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let base = narrow(
+            Filter::new()
+                .kind(Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
+                .custom_tag(
+                    crate::nostr::TAG_LEDGER_ID,
+                    [crate::nostr::ledger_tag(ledger_id)],
+                ),
+        );
+        walk_events(
+            self.nostr.fetch_client(),
+            &base,
+            pages,
+            Self::WHOLE_PAGE_TIMEOUT,
+            |e| {
+                let Ok(tlv) = BASE64.decode(&e.content) else {
+                    return;
+                };
+                let Ok(u) = SignedLedgerUpdate::decode_authentic(&tlv) else {
+                    return;
+                };
+                if crate::nostr::update_is_of(&u, ledger_id)
+                    && seen.insert((u.operator_id.serialize(), u.content_hash))
+                {
+                    into.push(u);
+                }
+            },
+        )
+        .await
+    }
+
+    /// Who our replica says `ledger_id` has seated or been operated by.
+    fn seated_ever(&self, ledger_id: &str) -> HashSet<nostr_sdk::PublicKey> {
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        let Some(l) = ledgers.get(ledger_id) else {
+            return HashSet::new();
+        };
+        let l = l.read().unwrap();
+        let mut keys: HashSet<bitcoin::secp256k1::PublicKey> = HashSet::new();
+        for u in &l.history {
+            keys.insert(u.operator_id);
+            if let Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) =
+                LedgerOperation::tlv_decode(&u.message)
+            {
+                keys.extend(quorum_members.iter().map(|m| m.pubkey));
+            }
+        }
+        keys.into_iter()
+            .filter_map(|k| {
+                nostr_sdk::PublicKey::from_slice(&k.x_only_public_key().0.serialize()).ok()
+            })
+            .collect()
+    }
+
+    /// Every update of `ledger_id` a dispute is read from, custody settled, as
+    /// [`Self::fetch_settled_updates`]; `Err` when the relays did not finish giving them, saying
+    /// since when we wait. Whoever proposes or signs a spend that rests on who entered and armed
+    /// reads it by this: built from part of a dispute, an honest confiscation leaves armers out,
+    /// and its builder is accused (regtest 466c0c31, deec8c47).
+    pub(crate) async fn fetch_dispute_whole(
+        &self,
+        ledger_id: &str,
+    ) -> Result<Vec<SignedLedgerUpdate>, String> {
+        let (mut all, mut seen) = (Vec::new(), HashSet::new());
+        let mut end = self
+            .walk_updates(
+                ledger_id,
+                |f| f,
+                Self::RELAY_FETCH_MAX_PAGES,
+                &mut all,
+                &mut seen,
+            )
+            .await;
+        // A deep ledger is longer than the pages allowed: the dispute's own updates must be whole.
+        if end == Walk::More {
+            let typed = |f: Filter| f.custom_tag(crate::nostr::TAG_OP_TYPE, DISPUTE_OPS);
+            end = self
+                .walk_updates(
+                    ledger_id,
+                    typed,
+                    Self::RELAY_FETCH_MAX_PAGES,
+                    &mut all,
+                    &mut seen,
+                )
+                .await;
+            // Anyone may publish as many of those as it likes: then its members' by name.
+            if end == Walk::More {
+                end = Walk::Done;
+                for k in self.seated_ever(ledger_id) {
+                    end = end.max(
+                        self.walk_updates(
+                            ledger_id,
+                            |f| typed(f).author(k),
+                            Self::RELAY_FETCH_MAX_PAGES,
+                            &mut all,
+                            &mut seen,
+                        )
+                        .await,
+                    );
+                }
+            }
+        }
+        if end == Walk::Done {
+            let waited = self.dispute_waits.lock().unwrap().remove(ledger_id);
+            if let Some(since) = waited {
+                tracing::info!(
+                    "dispute {}: read whole from the relays, waited since {}",
+                    ledger_tag_of(ledger_id),
+                    Timestamp::from(since).to_human_datetime()
+                );
+            }
+            return Ok(self.settled_updates(ledger_id, all).await);
+        }
+        let since = *self
+            .dispute_waits
+            .lock()
+            .unwrap()
+            .entry(ledger_id.to_string())
+            .or_insert_with(|| Timestamp::now().as_u64());
+        let why = format!(
+            "the relays have not finished giving us the dispute (waiting since {})",
+            Timestamp::from(since).to_human_datetime()
+        );
+        tracing::warn!(
+            "dispute {}: {}; proposing and signing nothing",
+            ledger_tag_of(ledger_id),
+            why
+        );
+        Err(why)
+    }
+
+    /// The fraud proofs published about the ledgers we hold since the last such read that finished,
+    /// handled as if they had just arrived. The live subscription starts seconds before it is made,
+    /// so one sent while we were down or cut off was never seen. The mark moves only when every read
+    /// finished, and is on disk. Updates are fetched where a dispute is read, and challenges by
+    /// [`Self::answer_spend_challenges`].
+    pub(crate) async fn read_missed_proofs(&self) -> bool {
+        let file = self.data_dir.join("read_through");
+        let mark: Option<u64> = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        let now = Timestamp::now().as_u64();
+        let ids: Vec<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.keys().filter(|k| k.len() == 64).cloned().collect()
+        };
+        let mut whole = true;
+        for batch in ids.chunks(40) {
+            let mut f = Filter::new()
+                .kind(Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF))
+                .custom_tag(
+                    crate::nostr::TAG_LEDGER_ID,
+                    batch.iter().map(|id| crate::nostr::ledger_tag(id)),
+                );
+            if let Some(m) = mark {
+                f = f.since(Timestamp::from(m.saturating_sub(OVERLAP_SECS)));
+            }
+            let mut proofs = Vec::new();
+            let end = walk_events(
+                self.nostr.fetch_client(),
+                &f,
+                Self::RELAY_FETCH_MAX_PAGES,
+                Self::WHOLE_PAGE_TIMEOUT,
+                |e| {
+                    if let Ok(p) = self.nostr.process_fraud_proof(&e) {
+                        proofs.push(p);
+                    }
+                },
+            )
+            .await;
+            whole &= end == Walk::Done;
+            for p in proofs {
+                // it would only be dropped, and counted as handled before we were seated
+                if !self.is_quorum_member_of_ledger(&p.broadcast.proof.ledger_id) {
+                    continue;
+                }
+                let key = hex::encode(p.broadcast.proof.proof_hash());
+                if !self.missed_proofs_handled.lock().unwrap().insert(key) {
+                    continue;
+                }
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    Box::pin(self.handle_fraud_proof(p)),
+                )
+                .await;
+            }
+        }
+        if whole {
+            let _ = std::fs::write(&file, now.to_string());
+        } else {
+            tracing::warn!("the relays have not finished giving us the fraud proofs published since {:?}; asking again", mark);
+        }
+        whole
+    }
+}
+
+fn ledger_tag_of(id: &str) -> &str {
+    &id[..8.min(id.len())]
+}

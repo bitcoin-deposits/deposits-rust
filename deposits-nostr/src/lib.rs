@@ -6259,7 +6259,7 @@ impl NostrTransport {
         Ok(dispute)
     }
 
-    fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
+    pub fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
         let broadcast: deposits_protocol::fraud::FraudBroadcast =
             serde_json::from_str(&event.content)
                 .map_err(|e| Error::Serialization(format!("Failed to parse fraud proof: {}", e)))?;
