@@ -170,6 +170,28 @@ fn remote_signer_bip340_matches_local_signer() {
         .expect("remote signer's sig must verify against operator xonly");
 }
 
+/// A node behind a remote signer publishes its own updates in events the operator key signs
+/// (`NostrTransport::sign_as_operator`): the signer signs an event id, and the event verifies.
+#[test]
+fn remote_signer_signs_an_event_under_the_operator_key() {
+    let node_transport = TransportKey::random();
+    let (proc, signer_transport_pubkey) = spawn_signer([0x44u8; 32], node_transport.public);
+    let remote = RemoteSigner::connect(
+        &proc.socket,
+        node_transport.secret,
+        signer_transport_pubkey,
+        Network::Bitcoin,
+    )
+    .unwrap();
+    let author = nostr_sdk::PublicKey::from_slice(&remote.xonly_pubkey().serialize()).unwrap();
+    let unsigned =
+        nostr_sdk::EventBuilder::new(nostr_sdk::Kind::Custom(9100), "an update").build(author);
+    let ctx = SignContext::no_ledger(SigPurpose::NostrEvent);
+    let sig = remote.bip340_sign(&ctx, &unsigned.id.unwrap().to_bytes()).unwrap();
+    let sig = bitcoin::secp256k1::schnorr::Signature::from_slice(&sig).unwrap();
+    unsigned.add_signature(sig).unwrap().verify().unwrap();
+}
+
 #[test]
 fn remote_signer_ecdsa_matches_local_signer() {
     let operator_seed = [0x33u8; 32];
