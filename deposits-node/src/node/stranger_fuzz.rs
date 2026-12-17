@@ -365,6 +365,7 @@ async fn fuzz() {
     eprintln!("corpus {} actions {}", corpus.len(), actions.len());
     let end = std::time::Instant::now() + std::time::Duration::from_secs(env("FUZZ_SECS", 30));
     let (mut sent, mut round) = (0u64, 0u8);
+    let mut said: BTreeMap<String, usize> = BTreeMap::new();
     while std::time::Instant::now() < end {
         // a fresh member every so often: a mutated update may rightly have ended the ledger
         round = round.wrapping_add(1);
@@ -374,7 +375,8 @@ async fn fuzz() {
         let client = stranger_client(&net).await;
         let (lid, me) = (id(&c), xonly(&m));
         let own = { let l = m.node.handler.ledgers.lock().unwrap(); l.keys().find(|k| **k != lid).cloned().unwrap_or_default() };
-        for _ in 0..1_500 {
+        let mut batch = Vec::new();
+        for _ in 0..1_536 {
             let on = if r.n(3) == 0 { &own } else { &lid };
             let (kind, content, mut tags): (u16, String, Vec<Vec<String>>) = match r.n(4) {
                 0 if !corpus.is_empty() => {
@@ -409,10 +411,27 @@ async fn fuzz() {
             let keys = Keys::new(nostr_sdk::SecretKey::from_slice(&[*r.pick(&[99, 99, OP, 11]); 32]).unwrap());
             let tags: Vec<Tag> = tags.iter().filter_map(|t| Tag::parse(t).ok()).collect();
             let Ok(e) = EventBuilder::new(Kind::Custom(kind), content).tags(tags).sign_with_keys(&keys) else { continue };
-            let _ = client.send_event(e).await;
+            batch.push(e);
             sent += 1;
+            if batch.len() == 64 {
+                futures_util::future::join_all(batch.drain(..).map(|e| client.send_event(e))).await;
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+        // how far the requests got, by what was answered
+        let answers = client
+            .fetch_events(
+                vec![nostr_sdk::Filter::new().kind(Kind::Custom(20102))],
+                Some(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        for a in answers.iter() {
+            let v: serde_json::Value = serde_json::from_str(&a.content).unwrap_or_default();
+            let why: String = v["error"].as_str().unwrap_or("(granted)").chars()
+                .map(|c| if c.is_ascii_digit() { '#' } else { c }).take(70).collect();
+            *said.entry(why).or_default() += 1;
+        }
         let started = std::time::Instant::now();
         let p = publisher(&net).await;
         let _ = p.broadcast_ledger_update(c.updates.last().unwrap()).await;
@@ -423,6 +442,11 @@ async fn fuzz() {
         }).await;
         eprintln!("round {round}: sent {sent}, goes on: {alive:?} ({:?}) poisoned: {}", started.elapsed(), m.node.handler.ledgers.is_poisoned());
         client.disconnect().await.unwrap();
+    }
+    let mut said: Vec<_> = said.into_iter().collect();
+    said.sort_by_key(|s| std::cmp::Reverse(s.1));
+    for (why, n) in said.iter().take(150) {
+        eprintln!("SAID {n} {why:?}");
     }
     let f = found.lock().unwrap();
     eprintln!("panicked at {} places: {:#?}", f.len(), *f);
