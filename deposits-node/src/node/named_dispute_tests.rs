@@ -301,6 +301,7 @@ async fn a_member_that_stays_behind_loses_and_holds_nobody_up_for_good() {
         s.dispute(i, lvs).await;
     }
     s.settle().await;
+    s.mine(6); // the arm window has closed, and it is asked
     assert!(
         !s.confiscates(1).await,
         "member 0 is given time to enter again"
@@ -2309,7 +2310,17 @@ async fn a_quorum_change_dated_ahead_moves_no_spend() {
         r.unwrap()[0].fork.0
     };
     assert_eq!((fork(LAST - 1), fork(LAST)), (s.tip, s.tip + 1));
-    let (tx, h) = s.confiscate(0).await;
+    for _ in 0..300 {
+        if s.net.chain.spender(s.vault).is_some() {
+            break;
+        }
+        n.initiate_confiscations().await;
+        n.collect_confiscation_signatures().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let tx = s.net.chain.spender(s.vault).expect("confiscated");
+    s.mine(1);
+    let h = s.net.chain.tip();
     assert_eq!(h, LAST);
     let judge = s.net.node(77).await;
     assert!(s.excused(&judge, &tx, h).await);

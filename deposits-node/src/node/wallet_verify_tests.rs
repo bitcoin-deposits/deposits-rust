@@ -1323,6 +1323,10 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
             assert!(!seats.is_empty());
             let seats: Vec<&Keypair> = seats.iter().collect();
             c.push(winner, ops[begin].clone(), 1150, &seats);
+            // whom it seated, of those staged
+            let l = deposits_core::chain::verified_ledger(&c.updates, &hex::encode(c.id)).unwrap();
+            let seated = |k: &&Keypair| l.state.quorum_members.iter().any(|m| m.pubkey == k.public_key());
+            let seats: Vec<&Keypair> = seats.into_iter().filter(seated).collect();
             c.push(winner, open(70), 1150, &seats);
         }
         let m = net.node(40 + u8::from(seated)).await;
