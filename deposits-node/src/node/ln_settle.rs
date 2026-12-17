@@ -278,14 +278,14 @@ impl Node {
             Ok(_) => {
                 tracing::warn!(
                     "self-pay {}: the backend has no preimage for our own invoice yet; nothing committed",
-                    &payment_hex[..16]
+                    crate::nostr::short(&payment_hex, 16)
                 );
                 return Ok(None);
             }
             Err(e) => {
                 tracing::warn!(
                     "self-pay {}: preimage lookup failed ({}); nothing committed",
-                    &payment_hex[..16],
+                    crate::nostr::short(&payment_hex, 16),
                     e
                 );
                 return Ok(None);

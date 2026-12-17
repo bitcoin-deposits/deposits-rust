@@ -57,7 +57,7 @@ impl Node {
         use deposits_core::{SignedLedgerUpdate, TlvDecode};
         use deposits_signer_api::{SigPurpose, SignContext};
 
-        let ledger_prefix = &request.ledger_id[..16.min(request.ledger_id.len())];
+        let ledger_prefix = crate::nostr::short(&request.ledger_id, 16);
 
         // 1. Parse required params: unsigned_tx (hex), input_index (u64),
         //    sighash (hex).
@@ -345,7 +345,7 @@ impl Node {
                 Some(format!(
                     "input {} RC belongs to {}, not us",
                     input_index,
-                    &our_rc.0.to_string()[..16]
+                    crate::nostr::short(&our_rc.0.to_string(), 16)
                 )),
             );
         }

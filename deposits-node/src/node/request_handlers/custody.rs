@@ -10,7 +10,7 @@ impl Node {
     ) -> (bool, Option<String>, Option<String>) {
         tracing::info!(
             "Processing confiscation_sign request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            crate::nostr::short(&request.ledger_id, 16)
         );
 
         // Extract sighash from request params
@@ -31,7 +31,7 @@ impl Node {
         // Check that we have a fork in Armed state for this ledger
         // (meaning we're participating in the dispute). The fork's
         // `dispute_state == Armed` is the authoritative signal.
-        let ledger_prefix = &request.ledger_id[..16.min(request.ledger_id.len())];
+        let ledger_prefix = crate::nostr::short(&request.ledger_id, 16);
         let armed = match self.handler.find_our_fork(&request.ledger_id) {
             Some(key) => {
                 let ledgers = self.handler.ledgers.lock().unwrap();
@@ -241,7 +241,7 @@ impl Node {
         use deposits_core::TlvDecode;
         use deposits_signer_api::{SigPurpose, SignContext};
 
-        let ledger_prefix = &request.ledger_id[..16.min(request.ledger_id.len())];
+        let ledger_prefix = crate::nostr::short(&request.ledger_id, 16);
         tracing::info!(
             "Processing forfeit_sweep_sign request for ledger {}...",
             ledger_prefix
@@ -741,7 +741,7 @@ impl Node {
         use deposits_core::{LedgerOperation, QuorumState, TlvDecode};
         use deposits_signer_api::{SigPurpose, SignContext};
 
-        let ledger_prefix = &request.ledger_id[..16.min(request.ledger_id.len())];
+        let ledger_prefix = crate::nostr::short(&request.ledger_id, 16);
         let refuse = |m: String| {
             tracing::info!("[rotation_sign] refused for {}: {}", ledger_prefix, m);
             (false, None, Some(m))
@@ -1385,7 +1385,7 @@ impl Node {
 
         tracing::info!(
             "lottery inputs (verifier) for {}: {}",
-            &ledger_id[..16.min(ledger_id.len())],
+            crate::nostr::short(&ledger_id, 16),
             crate::node::dispute::lottery_inputs_line(
                 &participants,
                 &recovery_voters,

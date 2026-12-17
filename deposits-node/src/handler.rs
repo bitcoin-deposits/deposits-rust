@@ -886,8 +886,8 @@ impl DepositsHandler {
         self.persist_ledger_to_disk(ledger_id)?;
         tracing::info!(
             "Promoted resolved dispute fork {} to operate base ledger {} as new custodian",
-            &fork_key[..32.min(fork_key.len())],
-            &ledger_id[..16.min(ledger_id.len())],
+            crate::nostr::short(&fork_key, 32),
+            crate::nostr::short(&ledger_id, 16),
         );
         Ok(true)
     }
@@ -1330,14 +1330,14 @@ impl DepositsHandler {
                 match w.finish(last_state_line.as_deref()) {
                     Ok((before, after)) => tracing::info!(
                         "ledger log {}…: dropped {} superseded State rows, {} -> {} bytes",
-                        &ledger_id[..16.min(ledger_id.len())],
+                        crate::nostr::short(&ledger_id, 16),
                         state_rows - 1,
                         before,
                         after
                     ),
                     Err(e) => tracing::warn!(
                         "ledger log {}…: State-row strip abandoned: {}",
-                        &ledger_id[..16.min(ledger_id.len())],
+                        crate::nostr::short(&ledger_id, 16),
                         e
                     ),
                 }
@@ -1537,7 +1537,7 @@ impl DepositsHandler {
 
         tracing::info!(
             "[PROFILE] load {}…: read+parse {:?}, decode+replay {} ops {:?}",
-            &ledger_id[..16.min(ledger_id.len())],
+            crate::nostr::short(&ledger_id, 16),
             parsed_in,
             replayed,
             t_replay.elapsed()
@@ -1634,7 +1634,7 @@ impl DepositsHandler {
         if hex::encode(sha256::Hash::hash(&state_bytes).to_byte_array()) != digest {
             tracing::warn!(
                 "checkpoint for {}…: digest mismatch, ignored",
-                &ledger_id[..16.min(ledger_id.len())]
+                crate::nostr::short(&ledger_id, 16)
             );
             return;
         }
@@ -1649,7 +1649,7 @@ impl DepositsHandler {
         if !on_chain || state.sequence != seq {
             tracing::warn!(
                 "checkpoint for {}… at seq {} is not on this chain; ignored",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 seq
             );
             return;
@@ -1676,7 +1676,7 @@ impl DepositsHandler {
         save: Option<&deposits_core::ledger::VerifiedCheckpoint>,
     ) {
         use deposits_core::ledger::CheckpointOutcome as C;
-        let short = &ledger_id[..16.min(ledger_id.len())];
+        let short = crate::nostr::short(&ledger_id, 16);
         match outcome {
             C::NotDue => return,
             C::Taken => tracing::debug!("checkpoint {}…: verified", short),
@@ -1903,7 +1903,7 @@ impl DepositsHandler {
                 if disk_tip > mem_tip {
                     tracing::debug!(
                         "Reloaded ledger {}... from disk (seq {} -> {}, {} entries)",
-                        &ledger_id[..16.min(ledger_id.len())],
+                        crate::nostr::short(&ledger_id, 16),
                         mem_tip,
                         disk_tip,
                         disk_len
@@ -1923,7 +1923,7 @@ impl DepositsHandler {
                 // New ledger — all updates are new
                 tracing::debug!(
                     "Discovered new ledger {}... ({} entries)",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     disk_len
                 );
                 for update in &disk_ledger.history {
@@ -2569,7 +2569,7 @@ impl DepositsHandler {
     /// On subsequent saves, only appends new Update lines to the JSONL file.
     /// State line is written every 100 appends (not every time) to reduce file bloat.
     /// Full compaction (rewrite) triggers every 1000 appends to cap file size.
-    #[tracing::instrument(name = "persist_ledger_to_disk", skip(self), fields(ledger = &ledger_id[..16.min(ledger_id.len())]))]
+    #[tracing::instrument(name = "persist_ledger_to_disk", skip(self), fields(ledger = crate::nostr::short(&ledger_id, 16)))]
     pub fn persist_ledger_to_disk(&self, ledger_id: &str) -> Result<(), String> {
         self.persist_ledger_durable(ledger_id, false)
     }
@@ -3512,7 +3512,7 @@ impl DepositsHandler {
             if new_updates.is_empty() {
                 tracing::info!(
                     "Ledger {} already up to date (seq {})",
-                    &ledger_id[..16],
+                    crate::nostr::short(&ledger_id, 16),
                     local_seq
                 );
                 return Ok((report, ledger_arc));
@@ -3524,7 +3524,7 @@ impl DepositsHandler {
 
             tracing::info!(
                 "Ledger {} exists with {} entries, applying {} new updates",
-                &ledger_id[..16],
+                crate::nostr::short(&ledger_id, 16),
                 local_seq,
                 sorted_updates.len()
             );
@@ -3839,7 +3839,7 @@ impl DepositsHandler {
         if next.peek().is_some() && next.all(|u| u.previous_hash != local_tip_hash) {
             tracing::error!(
                 "adopt_owned_updates {}…: relay diverges from our tip at seq {} — not adopting (manual reconciliation needed)",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 local_next_seq,
             );
             return 0;
@@ -3857,7 +3857,7 @@ impl DepositsHandler {
                         .unwrap_or(0);
                     tracing::info!(
                         "adopt_owned_updates {}…: adopted {} cosigned update(s) from relay, tip now seq {}",
-                        &ledger_id[..16.min(ledger_id.len())],
+                        crate::nostr::short(&ledger_id, 16),
                         applied,
                         tip,
                     );
@@ -3867,7 +3867,7 @@ impl DepositsHandler {
             Err(e) => {
                 tracing::warn!(
                     "adopt_owned_updates {}…: apply failed: {}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     e
                 );
                 0
@@ -4186,7 +4186,7 @@ mod load_tests {
         assert_eq!(appended.history.last().unwrap().sequence_number, 8);
 
         // One State row: nothing to drop, the log is left as it is.
-        let one = write(dir.path(), "one", &lines[..3]);
+        let one = write(dir.path(), "one", crate::nostr::short(&lines, 3));
         let mtime = std::fs::metadata(&one).unwrap().len();
         DepositsHandler::load_ledger_log("one", &one, true).unwrap();
         assert_eq!(std::fs::metadata(&one).unwrap().len(), mtime);
@@ -4284,7 +4284,7 @@ mod load_tests {
         let seqs: Vec<u64> = l.history.iter().map(|u| u.sequence_number).collect();
         assert_eq!(seqs, (0..=17).collect::<Vec<u64>>());
         let winner = l.history[13].operator_id;
-        assert_eq!(hex::encode(&winner.serialize()[..4]), "023d42a6");
+        assert_eq!(hex::encode(crate::nostr::short(&winner.serialize(), 4)), "023d42a6");
         assert!(l.history[..13].iter().all(|u| u.operator_id != winner));
         assert!(l.history[13..].iter().all(|u| u.operator_id == winner));
         let ops: Vec<&str> = l.history[13..].iter().map(op_name).collect();
@@ -5979,7 +5979,7 @@ mod tests {
         assert_eq!(ScanMark::resume(at(1), trimmed), 0);
         assert_eq!(ScanMark::resume(at(3), trimmed), 1);
         // Rolled back below the mark.
-        assert_eq!(ScanMark::resume(at(4), &h[..3]), 0);
+        assert_eq!(ScanMark::resume(at(4), crate::nostr::short(&h, 3)), 0);
         // Replaced: same sequence, another update.
         let mut forked = h.clone();
         forked[2] = mk_update(pk, 7, 0xee);

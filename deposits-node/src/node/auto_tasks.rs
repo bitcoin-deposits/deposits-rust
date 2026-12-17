@@ -395,7 +395,7 @@ impl Node {
             tracing::info!(
                 "Auto-completing locked withdrawal: id={}... to {} for {} sats",
                 hex::encode(&withdrawal_id[..8]),
-                &withdrawal.destination_address[..20.min(withdrawal.destination_address.len())],
+                crate::nostr::short(&withdrawal.destination_address, 20),
                 withdrawal.amount_sats
             );
 
@@ -403,7 +403,7 @@ impl Node {
                 Ok(result) => {
                     tracing::info!(
                         "Withdrawal completed! txid={}, final balance={} msats",
-                        &result.txid[..16.min(result.txid.len())],
+                        crate::nostr::short(&result.txid, 16),
                         result.final_balance_msats
                     );
                     // Sync wallet after each successful broadcast to update UTXO set
@@ -678,7 +678,7 @@ impl Node {
                     if received_msat.is_some_and(|r| r < invoice.amount_msat) {
                         tracing::error!(
                             "Invoice {}... settled for {:?} msat, less than the {} it asked: not credited",
-                            &payment_hash_hex[..16],
+                            crate::nostr::short(&payment_hash_hex, 16),
                             received_msat,
                             invoice.amount_msat
                         );
@@ -731,11 +731,11 @@ impl Node {
             "Invoice paid! Crediting deposit {}... with {} msat (hash: {}...)",
             hex::encode(&invoice.deposit_id[..8]),
             invoice.amount_msat,
-            &payment_hash_hex[..16]
+            crate::nostr::short(&payment_hash_hex, 16)
         );
         let invoice_id = format!(
             "bolt11:{}",
-            &invoice.invoice[..32.min(invoice.invoice.len())]
+            crate::nostr::short(&invoice.invoice, 32)
         );
         match self
             .credit_deposit(
@@ -755,7 +755,7 @@ impl Node {
                 // Kept: owed, and tried again on the next pass.
                 tracing::error!(
                     "Failed to credit deposit for invoice {}...: {}",
-                    &payment_hash_hex[..16],
+                    crate::nostr::short(&payment_hash_hex, 16),
                     e
                 );
                 false
@@ -858,7 +858,7 @@ impl Node {
                         Err(e) => {
                             tracing::warn!(
                                 "auto_complete_outbound: self-pay {}…: {}",
-                                &payment_hex[..16],
+                                crate::nostr::short(&payment_hex, 16),
                                 e
                             );
                             false
@@ -927,7 +927,7 @@ impl Node {
                                      outbound succeeded but neither list-payments nor \
                                      get-payment-details returned a preimage — skipping. \
                                      LDK record: id={} amount_msat={:?}",
-                                    &payment_hex[..16],
+                                    crate::nostr::short(&payment_hex, 16),
                                     p.id,
                                     p.amount_msat
                                 );
@@ -938,7 +938,7 @@ impl Node {
                                     "auto_complete_outbound: payment {}: outbound has \
                                      no preimage and get-payment-details failed: {} — \
                                      skipping. LDK record: id={}",
-                                    &payment_hex[..16],
+                                    crate::nostr::short(&payment_hex, 16),
                                     e,
                                     p.id
                                 );
@@ -953,7 +953,7 @@ impl Node {
                                     "auto_complete_outbound: payment {}: LDK preimage \
                                      wrong length ({} bytes, expected 32) — skipping; \
                                      LDK record: id={} preimage={:?}",
-                                    &payment_hex[..16],
+                                    crate::nostr::short(&payment_hex, 16),
                                     b.len(),
                                     p.id,
                                     preimage_hex_opt
@@ -965,7 +965,7 @@ impl Node {
                                     "auto_complete_outbound: payment {}: LDK preimage \
                                      not valid hex ({}) — skipping; LDK record: id={} \
                                      preimage={:?}",
-                                    &payment_hex[..16],
+                                    crate::nostr::short(&payment_hex, 16),
                                     e,
                                     p.id,
                                     preimage_hex_opt
@@ -999,7 +999,7 @@ impl Node {
                                          hashes to payment_hash — list-payments gave {}, \
                                          get-payment-details fallback={:?}. Leaving lock open; \
                                          LDK id={}",
-                                        &payment_hex[..16],
+                                        crate::nostr::short(&payment_hex, 16),
                                         preimage_hex_opt.as_deref().unwrap_or("(none)"),
                                         other.map(|o| o.map(hex::encode)),
                                         p.id
@@ -1030,7 +1030,7 @@ impl Node {
                              witness (pre-fix InvoiceLock) — refusing to commit a \
                              guaranteed-invalid Fulfill. lock_sequence={} \
                              deposit_id={}",
-                            &payment_hex[..16],
+                            crate::nostr::short(&payment_hex, 16),
                             lock.lock_sequence,
                             hex::encode(lock.deposit_id)
                         );
@@ -1050,14 +1050,14 @@ impl Node {
                     match self.commit_operation(&ledger_id, op).await {
                         Ok(_) => tracing::info!(
                             "auto_complete_outbound: fulfilled payment {}..., {} msat (preimage via {})",
-                            &payment_hex[..16],
+                            crate::nostr::short(&payment_hex, 16),
                             lock.amount,
                             preimage_source
                         ),
                         Err(e) => tracing::error!(
                             "auto_complete_outbound: payment {}: commit failed: {} \
                              (lock_sequence={} deposit_id={} preimage_hex={:?})",
-                            &payment_hex[..16],
+                            crate::nostr::short(&payment_hex, 16),
                             e,
                             lock.lock_sequence,
                             hex::encode(lock.deposit_id),
@@ -1092,12 +1092,12 @@ impl Node {
                     match self.commit_operation(&ledger_id, op).await {
                         Ok(_) => tracing::info!(
                             "auto_complete_outbound: failed payment {}..., {} msat unlocked",
-                            &payment_hex[..16],
+                            crate::nostr::short(&payment_hex, 16),
                             lock.amount
                         ),
                         Err(e) => tracing::error!(
                             "auto_complete_outbound: failed to record fail {}...: {}",
-                            &payment_hex[..16],
+                            crate::nostr::short(&payment_hex, 16),
                             e
                         ),
                     }
@@ -1108,7 +1108,7 @@ impl Node {
                     // does not bound. The lock waits for the backend's verdict.
                     tracing::debug!(
                         "auto_complete_outbound: payment {}... still in flight",
-                        &payment_hex[..16]
+                        crate::nostr::short(&payment_hex, 16)
                     );
                 }
                 None => {
@@ -1120,7 +1120,7 @@ impl Node {
                     if !expired || self.ln_seen(&payment_hex) {
                         tracing::debug!(
                             "auto_complete_outbound: payment {}... unknown to the backend; the lock waits",
-                            &payment_hex[..16]
+                            crate::nostr::short(&payment_hex, 16)
                         );
                         continue;
                     }
@@ -1232,7 +1232,7 @@ impl Node {
             if snap.active_members.is_empty() && snap.pending_members.is_empty() {
                 tracing::debug!(
                     "auto_quorum_refresh: ledger {}... has no quorum members; nothing to rotate to",
-                    &snap.ledger_id[..16]
+                    crate::nostr::short(&snap.ledger_id, 16)
                 );
                 continue;
             }
@@ -1247,7 +1247,7 @@ impl Node {
                 if in_flight.contains(&snap.ledger_id) {
                     tracing::debug!(
                         "auto_quorum_refresh: ledger {}... per-cycle work already in flight; skipping",
-                        &snap.ledger_id[..16]
+                        crate::nostr::short(&snap.ledger_id, 16)
                     );
                     continue;
                 }
@@ -1309,7 +1309,7 @@ impl Node {
             tracing::info!(
                 "auto_quorum_refresh: ledger {}... the rotation its QuorumBegin at seq {} recorded \
                  was never executed; completing it before any new rotation",
-                &snap.ledger_id[..16],
+                crate::nostr::short(&snap.ledger_id, 16),
                 qb.sequence_number
             );
             return;
@@ -1339,7 +1339,7 @@ impl Node {
                     "auto_quorum_refresh: ledger {}... past quorum_expiry={} \
                      (current {}), skipping (cascade_active={}, disabled={}) — \
                      use `quorum repair` to invoke the cascade explicitly",
-                    &snap.ledger_id[..16],
+                    crate::nostr::short(&snap.ledger_id, 16),
                     snap.quorum_expiry,
                     current_block,
                     cascade_active,
@@ -1350,7 +1350,7 @@ impl Node {
             tracing::info!(
                 "auto_quorum_refresh: ledger {}... quorum_expiry={} \
                  within {}-block threshold of current {}, refreshing",
-                &snap.ledger_id[..16],
+                crate::nostr::short(&snap.ledger_id, 16),
                 snap.quorum_expiry,
                 threshold_blocks,
                 current_block
@@ -1451,7 +1451,7 @@ impl Node {
                     tracing::warn!(
                         "auto_quorum_refresh: trying candidate {}... as replacement \
                          for {} (attempt {}/{})",
-                        &candidate.pubkey[..16.min(candidate.pubkey.len())],
+                        crate::nostr::short(&candidate.pubkey, 16),
                         prefix,
                         attempts,
                         MAX_CANDIDATE_ATTEMPTS_PER_CYCLE
@@ -1496,7 +1496,7 @@ impl Node {
                         tracing::warn!(
                             "auto_quorum_refresh: candidate {}... didn't consent: {} \
                              — dropping from queue, trying next",
-                            &candidate.pubkey[..16.min(candidate.pubkey.len())],
+                            crate::nostr::short(&candidate.pubkey, 16),
                             cerr.unwrap_or_default()
                         );
                     }
@@ -1540,7 +1540,7 @@ impl Node {
                     Ok(q) => tracing::warn!(
                         "auto_quorum_refresh: ledger {}... within {} blocks of expiry: \
                          rotating with the {} members that consented, dropping the silent ones",
-                        &snap.ledger_id[..16],
+                        crate::nostr::short(&snap.ledger_id, 16),
                         drop_margin,
                         q
                     ),
@@ -1548,7 +1548,7 @@ impl Node {
                         tracing::warn!(
                             "auto_quorum_refresh: ledger {}... cannot rotate without the silent \
                              members: {}",
-                            &snap.ledger_id[..16],
+                            crate::nostr::short(&snap.ledger_id, 16),
                             e
                         );
                         return;
@@ -1566,13 +1566,13 @@ impl Node {
                         "auto_quorum_refresh: ledger {}... post-expiry self-\
                          rescue — proceeding without all-fresh gate (some \
                          members may be unreachable)",
-                        &snap.ledger_id[..16]
+                        crate::nostr::short(&snap.ledger_id, 16)
                     );
                 } else {
                     tracing::info!(
                         "auto_quorum_refresh: ledger {}... not all members fresh; \
                          will retry next cycle",
-                        &snap.ledger_id[..16]
+                        crate::nostr::short(&snap.ledger_id, 16)
                     );
                     return;
                 }
@@ -1584,7 +1584,7 @@ impl Node {
             // slot when this function returns.
             tracing::info!(
                 "auto_quorum_refresh: ledger {}... rotating",
-                &snap.ledger_id[..16]
+                crate::nostr::short(&snap.ledger_id, 16)
             );
 
             let begin_req = crate::nostr::LedgerRequest {
@@ -1604,13 +1604,13 @@ impl Node {
                 self.note_rotation_attempt(&snap.ledger_id, true);
                 tracing::info!(
                     "auto_quorum_refresh: ledger {}... rotated",
-                    &snap.ledger_id[..16]
+                    crate::nostr::short(&snap.ledger_id, 16)
                 );
             } else {
                 let n = self.note_rotation_attempt(&snap.ledger_id, false);
                 tracing::warn!(
                     "auto_quorum_refresh: ledger {}... rotate failed ({} in a row, backing off {}s): {}",
-                    &snap.ledger_id[..16],
+                    crate::nostr::short(&snap.ledger_id, 16),
                     n,
                     crate::node::rung_recovery::rotation_backoff_delay(n.saturating_sub(1))
                         .as_secs(),
@@ -1752,7 +1752,7 @@ impl Node {
                             out.index,
                             plan.target_deposit_sats,
                             plan.alias,
-                            &plan.ledger_id[..16.min(plan.ledger_id.len())],
+                            crate::nostr::short(&plan.ledger_id, 16),
                         );
                     }
                     Err(e) => {

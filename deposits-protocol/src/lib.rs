@@ -46,3 +46,23 @@ pub use types::{
     QuorumVoteMsg, ReservesOutput, ReservesStatus, SignedLedgerUpdate, SignedLedgerUpdateLog,
     TransferFeeSchedule, Violation, WithdrawalCompleteResult, WithdrawalLockResult,
 };
+
+/// The first `n` bytes of `s`, or all of it if it is shorter or `n` is inside a character. A
+/// string off the network is whatever its sender put there: `&s[..n]` on it panics.
+pub fn short(s: &str, n: usize) -> &str {
+    s.get(..n).unwrap_or(s)
+}
+
+#[cfg(test)]
+mod short_tests {
+    use super::short;
+
+    #[test]
+    fn a_string_is_cut_between_characters_or_not_at_all() {
+        assert_eq!(short("0123456789", 4), "0123");
+        assert_eq!(short("01", 4), "01");
+        assert_eq!(short("", 4), "");
+        assert_eq!(short("012\u{20ac}", 4), "012\u{20ac}");
+        assert_eq!(short("012\u{20ac}", 3), "012");
+    }
+}

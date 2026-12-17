@@ -124,7 +124,7 @@ impl super::Node {
             .map_err(|e| {
                 tracing::warn!(
                     "yield backfill {}: relay query at seq {}: {:?}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     tip.sequence_number + 1,
                     e
                 )
@@ -158,7 +158,7 @@ impl super::Node {
             .filter(|(k, _, _)| self.lottery_marked(&self.fork_label(k)))
             .collect();
         for (fork_key, ledger_id, tip) in candidates {
-            let pfx = &ledger_id[..16];
+            let pfx = crate::nostr::short(&ledger_id, 16);
             match self.yield_backfill_for(&ledger_id, &tip, true).await {
                 Backfill::Adopt(y) => match self.handler.commit_self_authored_update(
                     &fork_key,
@@ -425,7 +425,7 @@ mod tests {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ref6_armed_fork.jsonl");
         let ledger = DepositsHandler::load_single_ledger_from_jsonl(key, &src).expect("fixture loads");
         let ref6 = ledger.history.last().unwrap().operator_id;
-        assert_eq!(&ref6.serialize()[..8], &hex::decode("02a417593a974f4f").unwrap()[..]);
+        assert_eq!(crate::nostr::short(&ref6.serialize(), 8), &hex::decode("02a417593a974f4f").unwrap()[..]);
         assert_eq!(ledger.state.dispute_state, deposits_core::types::DisputeState::Armed);
         let tip = armed_round1_tip(&ledger.history, &ref6).expect("tip is ref6's round-1 arm").clone();
         let held = |h: &[SignedLedgerUpdate]| super::super::dispute::fork_holds(&super::super::dispute::fork_events(h, &ref6, &|_| false), false, &[]).0;

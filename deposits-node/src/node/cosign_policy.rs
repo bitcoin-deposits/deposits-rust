@@ -212,7 +212,7 @@ pub(crate) fn pending_acquires(
         }
         let base_vault = || {
             (k.len() > 64)
-                .then(|| ledgers.get(&k[..64]))
+                .then(|| ledgers.get(crate::nostr::short(&k, 64)))
                 .flatten()
                 .and_then(|b| {
                     b.read().ok().and_then(|b| {

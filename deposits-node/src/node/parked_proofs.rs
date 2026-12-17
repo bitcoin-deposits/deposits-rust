@@ -276,7 +276,7 @@ impl super::Node {
             tracing::info!(
                 "Re-judging parked fraud proof {}... on {}...",
                 &hex::encode(fp.broadcast.proof.proof_hash())[..16],
-                &fp.broadcast.proof.ledger_id[..16.min(fp.broadcast.proof.ledger_id.len())]
+                crate::nostr::short(&fp.broadcast.proof.ledger_id, 16)
             );
             if tokio::time::timeout(Duration::from_secs(5), self.handle_fraud_proof(fp))
                 .await

@@ -246,7 +246,7 @@ fn find_spend_or_unknown(
             tracing::warn!(
                 "re-arm {}: the spend of {} is beyond this backend's scan window from {}; \
                  treated as unknown and not looked for again ({})",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 outpoint,
                 from,
                 e
@@ -516,7 +516,7 @@ impl Node {
                 .collect();
             tracing::info!(
                 "re-arm {}: our round-1 lottery: participants [{}], voters [{}] of {}, ruleset {:?}",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 keys.join(" "),
                 voters.join(" "),
                 ctx.recovery_threshold,
@@ -535,7 +535,7 @@ impl Node {
                     .collect();
             tracing::info!(
                 "re-arm {}: grounds {}; accused [{}]; view voters {} of {}",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 verdicts.join(", "),
                 accused.join(" "),
                 view.voters.len(),
@@ -651,7 +651,7 @@ impl Node {
         &self,
         request: &crate::nostr::LedgerRequest,
     ) -> (bool, Option<String>, Option<String>) {
-        let ledger_prefix = &request.ledger_id[..16.min(request.ledger_id.len())];
+        let ledger_prefix = crate::nostr::short(&request.ledger_id, 16);
         match self.check_lottery_rearm_sign(request).await {
             Ok((sighash, round, tier, spend, arms)) => {
                 use deposits_signer_api::{SigPurpose, SignContext};
@@ -1191,7 +1191,7 @@ impl Node {
                         if !next.contains_key(&id) {
                             tracing::info!(
                                 "re-arm {}: first pass, {} s after its fork was first seen",
-                                &id[..16],
+                                crate::nostr::short(&id, 16),
                                 seen.get(&id)
                                     .map(|t| now.saturating_duration_since(*t).as_secs())
                                     .unwrap_or(0)
@@ -1211,13 +1211,13 @@ impl Node {
                         RearmPass::Progress => {}
                         RearmPass::Idle(why) => tracing::debug!(
                             "re-arm {}: idle ({}); next pass in {} s",
-                            &id[..16],
+                            crate::nostr::short(&id, 16),
                             why,
                             wait
                         ),
                         RearmPass::NoOutput(why) => tracing::debug!(
                             "re-arm {}: no lottery output ({}); next pass in {} s",
-                            &id[..16],
+                            crate::nostr::short(&id, 16),
                             why,
                             wait
                         ),
@@ -1225,7 +1225,7 @@ impl Node {
                     wait
                 }
                 Err(e) => {
-                    tracing::info!("re-arm {}: {}", &id[..16], e);
+                    tracing::info!("re-arm {}: {}", crate::nostr::short(&id, 16), e);
                     300
                 }
             };
@@ -1324,7 +1324,7 @@ impl Node {
         use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
         use bitcoin::taproot::{LeafVersion, TapLeafHash};
         use deposits_signer_api::{SigPurpose, SignContext};
-        let pfx = &ledger_id[..16];
+        let pfx = crate::nostr::short(&ledger_id, 16);
         let leaves = cur.lottery.recovery_leaves();
         let open: Vec<usize> = leaves
             .iter()
@@ -1451,7 +1451,7 @@ impl Node {
                         tracing::info!(
                             "re-arm {}: signature from {} ({}/{})",
                             pfx,
-                            &signer.to_string()[..16],
+                            crate::nostr::short(&signer.to_string(), 16),
                             p.signatures.len(),
                             threshold
                         );
@@ -1509,7 +1509,7 @@ impl Node {
         use deposits_core::messages::LedgerOperation;
         use deposits_core::tapscript_reserves::LOTTERY_REVEAL_CSV_BLOCKS;
         use deposits_core::tlv::TlvDecode;
-        let pfx = &ledger_id[..16];
+        let pfx = crate::nostr::short(&ledger_id, 16);
         let round = cur.round;
         // Our arm that counts for this round (`our_round_arm`): its declared collateral is the
         // claim's input 1 (DEP-03 §Claim transaction; vector claim_collateral.json).

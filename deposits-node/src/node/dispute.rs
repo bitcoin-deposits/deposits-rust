@@ -205,7 +205,7 @@ pub(crate) fn lottery_inputs_line(
             .iter()
             .map(|p| format!(
                 "{}:{}:{}",
-                &p.pubkey.to_string()[..12],
+                crate::nostr::short(&p.pubkey.to_string(), 12),
                 &hex::encode(p.commitment_hash)[..12],
                 p.target_reserves
             ))
@@ -327,12 +327,12 @@ pub(crate) fn fork_for_dispute(
         return match kind {
             OwnForkKind::Tombstoned => ForkChoice::Refuse(format!(
                 "our fork {} at this base is over (yielded or lost)",
-                &exact[..32.min(exact.len())]
+                crate::nostr::short(&exact, 32)
             )),
             OwnForkKind::ExpiryUnarmed | OwnForkKind::ExpiryAnswered if punitive => ForkChoice::Refuse(format!(
                 "our fork {} at this base is an un-armed expiry dispute; a punitive \
                  DisputeEnter cannot be appended to it",
-                &exact[..32.min(exact.len())]
+                crate::nostr::short(&exact, 32)
             )),
             _ => ForkChoice::Use(exact.to_string()),
         };
@@ -1064,7 +1064,7 @@ impl Node {
                 .keys()
                 .filter(|k| k.len() > 64 && k.ends_with(&our_pk16))
                 .filter(|k| {
-                    let start = crate::handler::custody_start(&ledgers, &k[..64]);
+                    let start = crate::handler::custody_start(&ledgers, crate::nostr::short(&k, 64));
                     !super::dispute_era::left_behind(k, start)
                 })
                 .map(|k| k[..64].to_string())
@@ -1072,7 +1072,7 @@ impl Node {
         };
 
         for (ledger_id, tip_seq, operator) in candidates {
-            let ledger_prefix = &ledger_id[..16.min(ledger_id.len())];
+            let ledger_prefix = crate::nostr::short(&ledger_id, 16);
             if disputed.contains(&ledger_id) {
                 tracing::debug!(
                     "Auto-dispute: ledger {} is past quorum_expiry and already disputed by us",
@@ -1197,7 +1197,7 @@ impl Node {
                 .filter(|(key, _)| key.len() > 64 && key.ends_with(our_pk16))
                 .filter_map(|(key, arc)| {
                     let seq = super::fork_publish::fork_key_last_valid_seq(key)?;
-                    let start = crate::handler::custody_start(&ledgers, &key[..64]);
+                    let start = crate::handler::custody_start(&ledgers, crate::nostr::short(&key, 64));
                     if super::dispute_era::left_behind(key, start) {
                         return None;
                     }
@@ -1254,7 +1254,7 @@ impl Node {
             {
                 Ok(()) => {
                     backoff.lock().unwrap().remove(&ledger_id);
-                    tracing::debug!("Re-arm pass on {}... done", &ledger_id[..16]);
+                    tracing::debug!("Re-arm pass on {}... done", crate::nostr::short(&ledger_id, 16));
                 }
                 Err(e) => {
                     let mut b = backoff.lock().unwrap();
@@ -1273,7 +1273,7 @@ impl Node {
                     );
                     tracing::warn!(
                         "Re-arm pass on {}...: {} (next try in {}s)",
-                        &ledger_id[..16],
+                        crate::nostr::short(&ledger_id, 16),
                         e,
                         wait.as_secs()
                     );
@@ -1331,7 +1331,7 @@ impl Node {
         if self.operates_ledger(ledger_id) {
             return Err(Error::Protocol(format!(
                 "refusing to dispute ledger {}: we operate it (DEP-06 §Enter)",
-                &ledger_id[..16.min(ledger_id.len())]
+                crate::nostr::short(&ledger_id, 16)
             )));
         }
 
@@ -1340,7 +1340,7 @@ impl Node {
         if anchor.is_some() && self.awaits_custodian_begin(ledger_id) {
             return Err(Error::Protocol(format!(
                 "not disputing {}: its custodian has begun no quorum to lapse",
-                &ledger_id[..16.min(ledger_id.len())]
+                crate::nostr::short(&ledger_id, 16)
             )));
         }
 
@@ -1355,7 +1355,7 @@ impl Node {
             tracing::warn!(
                 "Dispute on {}: last_valid_seq {} is past the first non-conforming update \
                  (seq {}); forking at {}",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 requested,
                 last_valid_seq + 1,
                 last_valid_seq
@@ -1375,7 +1375,7 @@ impl Node {
             if logged_once(ledger_id) {
                 tracing::info!(
                     "Dispute on {}: its vault is spent on the confirmed chain; not entering or arming",
-                    &ledger_id[..16.min(ledger_id.len())]
+                    crate::nostr::short(&ledger_id, 16)
                 );
             }
             return Ok(());
@@ -1423,7 +1423,7 @@ impl Node {
                 {
                     tracing::info!(
                         "Dispute on {}: no grounds we can cite yet; not joining until we have a proof",
-                        &ledger_id[..16.min(ledger_id.len())]
+                        crate::nostr::short(&ledger_id, 16)
                     );
                     return Ok(());
                 }
@@ -1730,7 +1730,7 @@ impl Node {
             if own.is_none() {
                 tracing::debug!(
                     "no carried proof on our DisputeEnter for {}",
-                    &ledger_id_hex[..16]
+                    crate::nostr::short(&ledger_id_hex, 16)
                 );
             }
             if let Some(body) = own {
@@ -1760,7 +1760,7 @@ impl Node {
                             Err(e) if deposits_core::fraud::is_no_verdict(&e) => {
                                 return Err(Error::Protocol(format!(
                                     "not arming {} yet: our offer proof: {e}",
-                                    &ledger_id_hex[..16]
+                                    crate::nostr::short(&ledger_id_hex, 16)
                                 )));
                             }
                             Ok(_) => {
@@ -1771,7 +1771,7 @@ impl Node {
                             }
                             Err(e) => tracing::info!(
                                 "our DisputeEnter's offer proof on {} not recorded: {}",
-                                &ledger_id_hex[..16],
+                                crate::nostr::short(&ledger_id_hex, 16),
                                 e
                             ),
                         }
@@ -2109,7 +2109,7 @@ impl Node {
                 let decision = if redteam_no_arm() {
                     tracing::info!(
                         "DEPOSITS_REDTEAM_NO_ARM: not arming {}",
-                        &ledger_id[..16.min(ledger_id.len())]
+                        crate::nostr::short(&ledger_id, 16)
                     );
                     ArmDecision::Refuse("DEPOSITS_REDTEAM_NO_ARM".into())
                 } else {
@@ -2203,7 +2203,7 @@ impl Node {
         match not_armed {
             Some(why) => Err(Error::Protocol(format!(
                 "not arming dispute fork {} without replacement collateral: {}; will retry",
-                &fork_key[..32.min(fork_key.len())],
+                crate::nostr::short(&fork_key, 32),
                 why
             ))),
             None => Ok(()),
@@ -2218,7 +2218,7 @@ impl Node {
     pub(crate) fn own_lottery_preimage(&self, ledger_id: &str) -> Option<Vec<u8>> {
         let preimage_file = self.data_dir.join(format!(
             "lottery_preimage_{}.hex",
-            &ledger_id[..16.min(ledger_id.len())]
+            crate::nostr::short(&ledger_id, 16)
         ));
         if preimage_file.exists() {
             if let Ok(hex_str) = std::fs::read_to_string(&preimage_file) {
@@ -2324,13 +2324,13 @@ impl Node {
         let preimage = match self.own_lottery_preimage(ledger_id) {
             Some(p) => p,
             None => {
-                tracing::debug!("No preimage available for ledger {}", &ledger_id[..16]);
+                tracing::debug!("No preimage available for ledger {}", crate::nostr::short(&ledger_id, 16));
                 return;
             }
         };
 
         if self.have_revealed_lottery(ledger_id).await {
-            tracing::debug!("Already revealed preimage for ledger {}", &ledger_id[..16]);
+            tracing::debug!("Already revealed preimage for ledger {}", crate::nostr::short(&ledger_id, 16));
             return;
         }
         self.publish_lottery_reveal(ledger_id, &preimage).await;
@@ -2343,7 +2343,7 @@ impl Node {
 
         tracing::info!(
             "Auto-revealing lottery preimage for ledger {}...",
-            &ledger_id[..16]
+            crate::nostr::short(&ledger_id, 16)
         );
         tracing::info!(
             "  Preimage length: {} bytes (contribution: {})",
@@ -2366,7 +2366,7 @@ impl Node {
                 self.track_sent_event(&request_id);
                 tracing::info!(
                     "Lottery preimage revealed! Request ID: {}...",
-                    &request_id[..16.min(request_id.len())]
+                    crate::nostr::short(&request_id, 16)
                 );
                 let dispute = self.dispute_label(ledger_id);
                 self.revealed_ledgers.lock().unwrap().insert(dispute);
@@ -2543,7 +2543,7 @@ impl Node {
         if let Some(won) = self.lost_to_another(ledger_id, &our_armed) {
             tracing::info!(
                 "Lottery for {}: {} acquired with claim {} (binding, round {}); we lost. Publishing DisputeYield.",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 &hex::encode(won.acquirer.serialize())[..16],
                 bitcoin::Txid::from_byte_array(won.claim),
                 won.round
@@ -2566,7 +2566,7 @@ impl Node {
         if !super::dispute_tip::round1_pass_decides(&our_armed) {
             tracing::debug!(
                 "Lottery for {}: our arm (seq {}) is for round {:?}; the re-arm pass decides it",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 our_armed.sequence_number,
                 super::dispute_tip::arm_round(&our_armed)
             );
@@ -2611,7 +2611,7 @@ impl Node {
                     if let Some(found) = self.locate_lottery_output(&l, ctx.landed)? {
                         tracing::info!(
                             "Lottery for {}: the landed output pays a subset of the arms ({} of {})",
-                            &ledger_id[..16.min(ledger_id.len())],
+                            crate::nostr::short(&ledger_id, 16),
                             sub.participants.len(),
                             n
                         );
@@ -2625,7 +2625,7 @@ impl Node {
         if t_locate.elapsed().as_millis() >= 1000 {
             tracing::warn!(
                 "lottery {}: locate_lottery_output took {} ms",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 t_locate.elapsed().as_millis()
             );
         }
@@ -2641,7 +2641,7 @@ impl Node {
             tracing::info!(
                 "Lottery for {}: no unspent output pays our participant set yet; not claiming or yielding \
                  (derived: participants [{}] voters [{}] threshold {} spk {})",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 ctx.participants
                     .iter()
                     .map(|(pk, p)| format!("{}:{}", short(&pk.x_only_public_key().0.serialize()), short(&p.commitment_hash)))
@@ -2661,7 +2661,7 @@ impl Node {
         if !ctx.participants.iter().any(|(pk, _)| *pk == our_pubkey) {
             tracing::info!(
                 "Lottery for {}: we armed but are not in the landed lottery ({}); yielding",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 lottery_outpoint.txid
             );
             let reason = LedgerOperation::DisputeYield {
@@ -2692,7 +2692,7 @@ impl Node {
                     (Some(idx), pre, w)
                 }
                 LotteryClaimPath::Wait(why) => {
-                    tracing::info!("Lottery for {}: {}", &ledger_id[..16], why);
+                    tracing::info!("Lottery for {}: {}", crate::nostr::short(&ledger_id, 16), why);
                     return Ok(false);
                 }
             };
@@ -2706,19 +2706,19 @@ impl Node {
                 tracing::info!(
                     "We lost the lottery for ledger {}; awaiting the winner's binding claim to \
                      name (yield-evidence-v9)",
-                    &ledger_id[..16]
+                    crate::nostr::short(&ledger_id, 16)
                 );
                 return Ok(false);
             }
             tracing::info!(
                 "We lost the lottery for ledger {}. Publishing DisputeYield.",
-                &ledger_id[..16]
+                crate::nostr::short(&ledger_id, 16)
             );
             self.publish_custody_yield(ledger_id, &our_armed, LedgerOperation::dispute_yield())
                 .await?;
             return Ok(true);
         }
-        tracing::info!("We won the lottery for ledger {}!", &ledger_id[..16]);
+        tracing::info!("We won the lottery for ledger {}!", crate::nostr::short(&ledger_id, 16));
         self.claim_lottery(
             ledger_id,
             (lottery_outpoint, lottery_value),
@@ -2783,7 +2783,7 @@ impl Node {
             super::dispute_tip::acquire_slot(fork.as_deref(), our_armed).map_err(|why| {
                 Error::Protocol(format!(
                     "{}: {}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     why
                 ))
             })?
@@ -2874,7 +2874,7 @@ impl Node {
             if let Err(why) = claim_collateral_check(op, funding.as_ref().map(|t| t.as_ref())) {
                 tracing::error!(
                     "REFUSING to claim the lottery of {}: {}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     why
                 );
                 return Err(Error::Protocol(format!("claim refused: {}", why)));
@@ -3058,7 +3058,7 @@ impl Node {
                     return Err(Error::Protocol(format!(
                         "seq {} of {} already holds another update of ours; not signing an acquire there",
                         sequence,
-                        &ledger_id[..16.min(ledger_id.len())]
+                        crate::nostr::short(&ledger_id, 16)
                     )));
                 }
                 return Ok(Plan::Rebroadcast(stored));
@@ -3108,12 +3108,12 @@ impl Node {
                     Ok(true) => fresh = true,
                     Ok(false) => tracing::debug!(
                         "DisputeAcquire already present on fork {}",
-                        &fork_key[..16.min(fork_key.len())],
+                        crate::nostr::short(&fork_key, 16),
                     ),
                     Err(e) => {
                         return Err(Error::Protocol(format!(
                             "DisputeAcquire not persisted to fork {}: {}; not publishing it",
-                            &fork_key[..16.min(fork_key.len())],
+                            crate::nostr::short(&fork_key, 16),
                             e
                         )))
                     }
@@ -3154,7 +3154,7 @@ impl Node {
         if let (Some(fork_key), true) = (&own_fork, fresh) {
             tracing::info!(
                 "DisputeAcquire applied + persisted to local fork {} (custody rotated to us, dispute cleared)",
-                &fork_key[..16.min(fork_key.len())],
+                crate::nostr::short(&fork_key, 16),
             );
             // DEP-06 §Residue: what the confiscation left unpaid is credited once this ledger has
             // a quorum again (`residue.rs`), driven from what is recorded.
@@ -3275,7 +3275,7 @@ impl Node {
                 let why = format!(
                     "DisputeYield on {} not signed: our own judge reads it {:?} (DEP-06 \"What a \
                      yield must say\"){}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     v,
                     if v == ReentryVerdict::Pending { "; waiting" } else { "" }
                 );
@@ -3368,7 +3368,7 @@ impl Node {
             if !matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::DisputeYield { .. })) {
                 return Err(Error::Protocol(format!(
                     "{}: our fork acquired this arm's round at seq {}; not yielding",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     u.sequence_number
                 )));
             }
@@ -3397,7 +3397,7 @@ impl Node {
                 }
                 tracing::info!(
                     "DisputeYield for {} already published at seq {}; recorded those bytes",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     y.sequence_number
                 );
                 return Ok(());
@@ -3444,7 +3444,7 @@ impl Node {
                     return Err(Error::Protocol(format!(
                         "seq {} of {} already holds another update of ours; not signing a yield there",
                         seq,
-                        &ledger_id[..16.min(ledger_id.len())]
+                        crate::nostr::short(&ledger_id, 16)
                     )));
                 }
                 return Ok(Plan::Rebroadcast(stored));
@@ -3626,7 +3626,7 @@ impl Node {
                 Ok(()) => return Some(broadcast.proof.proof_type.clone()),
                 Err(e) => tracing::debug!(
                     "Ignoring unverifiable fraud broadcast for {}...: {}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     e
                 ),
             }
@@ -3779,7 +3779,7 @@ impl Node {
         let seq = deposits_core::fraud::find_equivocation(&updates, &operator)?;
         tracing::info!(
             "Ledger {}: Equivocation by its operator at seq {}",
-            &ledger_id[..16.min(ledger_id.len())],
+            crate::nostr::short(&ledger_id, 16),
             seq
         );
         Some(FraudProofType::Equivocation)
@@ -3821,7 +3821,7 @@ impl Node {
         )?;
         tracing::info!(
             "Ledger {}: NonConformingCosignature at seq {} (governing QuorumBegin {}): {}",
-            &ledger_id[..16.min(ledger_id.len())],
+            crate::nostr::short(&ledger_id, 16),
             seq,
             governing_qb,
             reason
@@ -3872,7 +3872,7 @@ impl Node {
         )?;
         tracing::info!(
             "Ledger {}: NonConformingUpdate by its operator at seq {}: {}",
-            &ledger_id[..16.min(ledger_id.len())],
+            crate::nostr::short(&ledger_id, 16),
             seq,
             reason
         );
@@ -3996,7 +3996,7 @@ impl Node {
                                     {
                                         e.insert(sigs);
                                         tracing::info!("  Confiscation {}: received signature from {}... ({}/{})",
-                                            &prefix, &signer.to_string()[..16], pc.signatures.len(), required_sigs);
+                                            &prefix, crate::nostr::short(&signer.to_string(), 16), pc.signatures.len(), required_sigs);
                                     }
                                 }
                             }
@@ -4434,7 +4434,7 @@ impl Node {
                                 .join(" "),
                             set.excluded
                                 .iter()
-                                .map(|(a, why)| format!("{} ({})", &a.key.to_string()[..16], why))
+                                .map(|(a, why)| format!("{} ({})", crate::nostr::short(&a.key.to_string(), 16), why))
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         );
@@ -4910,7 +4910,7 @@ impl Node {
 
             tracing::info!(
                 "  Sent confiscation_sign request {}..., will collect signatures on next cycle",
-                &request_id[..16.min(request_id.len())]
+                crate::nostr::short(&request_id, 16)
             );
 
             // Store pending state — signatures will be collected on subsequent periodic cycles
@@ -4974,7 +4974,7 @@ impl Node {
                 Ok(true) => {
                     tracing::info!(
                         "Confiscation TX confirmed +3 for ledger {}. Auto-revealing preimage.",
-                        &ledger_id[..16]
+                        crate::nostr::short(&ledger_id, 16)
                     );
                     self.auto_reveal_preimage(&ledger_id).await;
                 }
@@ -4984,7 +4984,7 @@ impl Node {
                 Err(e) => {
                     tracing::debug!(
                         "Could not check confiscation for {}: {}",
-                        &ledger_id[..16],
+                        crate::nostr::short(&ledger_id, 16),
                         e
                     );
                 }
@@ -5140,7 +5140,7 @@ impl Node {
                 Ok(true) => {
                     tracing::info!(
                         "We won lottery for {}; taking custody",
-                        &ledger_id[..16]
+                        crate::nostr::short(&ledger_id, 16)
                     );
 
                     // Promote our resolved fork to BE the base ledger so the
@@ -5169,14 +5169,14 @@ impl Node {
                             self.respawn_actor_for(&ledger_id);
                             tracing::info!(
                                 "Now operating base ledger {} as new custodian",
-                                &ledger_id[..16]
+                                crate::nostr::short(&ledger_id, 16)
                             );
                         }
                         Ok(false) => {}
                         Err(e) => {
                             tracing::warn!(
                                 "Failed to promote fork for {}: {}",
-                                &ledger_id[..16],
+                                crate::nostr::short(&ledger_id, 16),
                                 e
                             );
                             continue; // retried next pass
@@ -5201,7 +5201,7 @@ impl Node {
                     let _ = std::fs::write(&rotated_marker, "not_winner");
                 }
                 Err(e) => {
-                    tracing::debug!("Could not check win status for {}: {}", &ledger_id[..16], e);
+                    tracing::debug!("Could not check win status for {}: {}", crate::nostr::short(&ledger_id, 16), e);
                 }
             }
         }
@@ -6724,7 +6724,7 @@ impl Node {
         if fork_key.len() <= 64 {
             return Vec::new();
         }
-        let ledger = &fork_key[..64];
+        let ledger = crate::nostr::short(&fork_key, 64);
         let found = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let Some(fork) = ledgers.get(fork_key).cloned() else {
@@ -6909,7 +6909,7 @@ impl Node {
                     "Re-arm round {} of {} skipped for the reserve: {} free coin(s) cover {} sats, \
                      and a re-arm leaves the last {} for new disputes (DEPOSITS_REARM_PLEDGE_RESERVE)",
                     round,
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     free,
                     required_sats,
                     rearm_pledge_reserve()
@@ -6957,7 +6957,7 @@ impl Node {
         self.write_ahead_fork(fork_key).map_err(|e| e.to_string())?;
         tracing::info!(
             "re-arm {}: lottery round {} unclaimed; armed round {}",
-            &ledger_id[..16],
+            crate::nostr::short(&ledger_id, 16),
             round - 1,
             round
         );

@@ -19,7 +19,7 @@ impl Node {
 
         tracing::info!(
             "Processing resync request for ledger {}... from_seq={}",
-            &request.ledger_id[..16.min(request.ledger_id.len())],
+            crate::nostr::short(&request.ledger_id, 16),
             from_seq,
         );
 
@@ -54,7 +54,7 @@ impl Node {
                     });
                     tracing::info!(
                         "Resync for {}/from_seq={} deduped against broadcast {:?} ago",
-                        &request.ledger_id[..16.min(request.ledger_id.len())],
+                        crate::nostr::short(&request.ledger_id, 16),
                         from_seq,
                         prev.elapsed()
                     );
@@ -89,7 +89,7 @@ impl Node {
                         None,
                         Some(format!(
                             "Ledger not found: {}...",
-                            &request.ledger_id[..16.min(request.ledger_id.len())]
+                            crate::nostr::short(&request.ledger_id, 16)
                         )),
                     );
                 }
@@ -169,7 +169,7 @@ impl Node {
         tracing::info!(
             "Resync: re-broadcast {} updates (seq {}..{}) for ledger {}... ({} total available, has_more={})",
             rebroadcast_count, first_seq, last_seq,
-            &request.ledger_id[..16.min(request.ledger_id.len())],
+            crate::nostr::short(&request.ledger_id, 16),
             total_available, has_more,
         );
 
@@ -245,7 +245,7 @@ impl Node {
                 .map(|(lid, arc)| {
                     let l = arc.read().unwrap();
                     serde_json::json!({
-                        "id": &lid[..16.min(lid.len())],
+                        "id": crate::nostr::short(&lid, 16),
                         "role": format!("{:?}", l.role),
                         "sequence": l.state.sequence,
                         "deposits": l.state.deposits.len(),

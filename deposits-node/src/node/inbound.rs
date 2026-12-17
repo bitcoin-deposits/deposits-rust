@@ -25,7 +25,7 @@ impl Node {
             tracing::debug!(
                 "DROP own_event: action={}, ledger={}...",
                 request.action,
-                &request.ledger_id[..16.min(request.ledger_id.len())]
+                crate::nostr::short(&request.ledger_id, 16)
             );
             return;
         }
@@ -41,7 +41,7 @@ impl Node {
                 tracing::debug!(
                     "DROP not_addressee: action={}, p={}...",
                     request.action,
-                    &addressee[..16.min(addressee.len())]
+                    crate::nostr::short(&addressee, 16)
                 );
                 return;
             }
@@ -68,7 +68,7 @@ impl Node {
             tracing::debug!(
                 "DROP not_ours: action={}, ledger={}...",
                 request.action,
-                &request.ledger_id[..16.min(request.ledger_id.len())]
+                crate::nostr::short(&request.ledger_id, 16)
             );
             return;
         }
@@ -90,7 +90,7 @@ impl Node {
             tracing::info!(
                 "DROP stale_cosign: action={}, ledger={}..., age={:.0}s",
                 request.action,
-                &request.ledger_id[..16.min(request.ledger_id.len())],
+                crate::nostr::short(&request.ledger_id, 16),
                 request_age_secs,
             );
             return;
@@ -106,7 +106,7 @@ impl Node {
                 "Discarding stale {} request: age={:.0}s, event={}...",
                 request.action,
                 request_age_secs,
-                &request.event_id[..16.min(request.event_id.len())]
+                crate::nostr::short(&request.event_id, 16)
             );
             return;
         }
@@ -116,7 +116,7 @@ impl Node {
             tracing::info!(
                 "DROP not_quorum_member: action={}, ledger={}...",
                 request.action,
-                &request.ledger_id[..16.min(request.ledger_id.len())]
+                crate::nostr::short(&request.ledger_id, 16)
             );
             return;
         }
@@ -159,8 +159,8 @@ impl Node {
         tracing::debug!(
             "Ledger request: action={}, ledger={}..., event={}..., age={:.1}ms",
             request.action,
-            &request.ledger_id[..16.min(request.ledger_id.len())],
-            &request.event_id[..16.min(request.event_id.len())],
+            crate::nostr::short(&request.ledger_id, 16),
+            crate::nostr::short(&request.event_id, 16),
             request_age_secs * 1000.0,
         );
 
@@ -267,7 +267,7 @@ impl Node {
                 if !result.0 && !cosign_refusal_is_sent(result.2.as_deref()) {
                     tracing::info!(
                         "DROP cosign_failed: action=cosign_update, ledger={}..., error={}",
-                        &request.ledger_id[..16.min(request.ledger_id.len())],
+                        crate::nostr::short(&request.ledger_id, 16),
                         result.2.as_deref().unwrap_or("(silent)")
                     );
                     return;
@@ -289,7 +289,7 @@ impl Node {
                     tracing::info!(
                         "DROP cosign_failed: action={}, ledger={}..., error={}",
                         request.action,
-                        &request.ledger_id[..16.min(request.ledger_id.len())],
+                        crate::nostr::short(&request.ledger_id, 16),
                         result.2.as_deref().unwrap_or("(silent)")
                     );
                     return;
@@ -324,7 +324,7 @@ impl Node {
                     tracing::info!(
                         "DROP delivery_embed: not operator of ledger {}... — \
                          the actual operator will respond",
-                        &request.ledger_id[..16.min(request.ledger_id.len())]
+                        crate::nostr::short(&request.ledger_id, 16)
                     );
                     return;
                 }
@@ -440,14 +440,14 @@ impl Node {
             tracing::debug!(
                 "SEND response: action={}, ledger={}..., success=true, {:.0}ms",
                 request.action,
-                &request.ledger_id[..16.min(request.ledger_id.len())],
+                crate::nostr::short(&request.ledger_id, 16),
                 processing_time.as_secs_f64() * 1000.0
             );
         } else {
             tracing::info!(
                 "SEND response: action={}, ledger={}..., success=false, error={}",
                 request.action,
-                &request.ledger_id[..16.min(request.ledger_id.len())],
+                crate::nostr::short(&request.ledger_id, 16),
                 error.unwrap_or_default()
             );
         }
@@ -503,13 +503,13 @@ impl Node {
         {
             Ok(()) => tracing::warn!(
                 "Equivocation on {}... seq {}: armed dispute fork (last_valid={}) — confiscation cascade should follow",
-                &accused_ledger[..16.min(accused_ledger.len())],
+                crate::nostr::short(&accused_ledger, 16),
                 equiv_seq,
                 last_valid
             ),
             Err(e) => tracing::error!(
                 "Equivocation on {}... seq {}: failed to arm dispute: {}",
-                &accused_ledger[..16.min(accused_ledger.len())],
+                crate::nostr::short(&accused_ledger, 16),
                 equiv_seq,
                 e
             ),
@@ -568,14 +568,14 @@ impl Node {
             Ok(n) => {
                 tracing::warn!(
                     "replica {}... rebuilt from its verified checkpoint (+{} updates)",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     n
                 );
                 return;
             }
             Err(e) => tracing::debug!(
                 "replica {}...: no checkpoint repair ({}); trying a replay",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 e
             ),
         }
@@ -583,12 +583,12 @@ impl Node {
             match l.recompute_state() {
                 Ok(()) => tracing::warn!(
                     "replica {}... rebuilt from its history ({} updates)",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     l.history.len()
                 ),
                 Err(e) => tracing::error!(
                     "replica {}... rebuild failed: {}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     e
                 ),
             }
@@ -614,8 +614,8 @@ impl Node {
             tracing::warn!(
                 "not publishing {:?} against {}... on {}...: our own proof does not verify: {}",
                 broadcast.proof.proof_type,
-                &broadcast.proof.accused[..16.min(broadcast.proof.accused.len())],
-                &broadcast.proof.ledger_id[..16.min(broadcast.proof.ledger_id.len())],
+                crate::nostr::short(&broadcast.proof.accused, 16),
+                crate::nostr::short(&broadcast.proof.ledger_id, 16),
                 e
             );
             return Err(format!("own proof does not verify: {}", e));
@@ -661,10 +661,10 @@ impl Node {
         for b in &proofs {
             tracing::warn!(
                 "Contagion: {}... signed the fault on {}... seq {}; proof against its ledger {}...",
-                &b.proof.accused[..16.min(b.proof.accused.len())],
-                &fault_ledger[..16],
+                crate::nostr::short(&b.proof.accused, 16),
+                crate::nostr::short(&fault_ledger, 16),
                 fault.sequence_number,
-                &b.proof.ledger_id[..16.min(b.proof.ledger_id.len())],
+                crate::nostr::short(&b.proof.ledger_id, 16),
             );
             if let Err(e) = self.publish_fraud_proof(b).await {
                 tracing::error!("Contagion: fraud broadcast failed: {}", e);
@@ -711,7 +711,7 @@ impl Node {
         if let Err(why) = self.genuine_for(ledger_id, &update) {
             tracing::debug!(
                 "Ledger {}...: not delivering an update ({})",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 why
             );
             return false;
@@ -797,7 +797,7 @@ impl Node {
         }
         tracing::warn!(
             "EQUIVOCATION detected on {}... seq {}: operator double-signed ({} vs {}) — emitting fraud proof",
-            &ledger_id[..16.min(ledger_id.len())],
+            crate::nostr::short(&ledger_id, 16),
             update.sequence_number,
             &hex::encode(committed.content_hash)[..8],
             &hex::encode(update.content_hash)[..8],
@@ -815,7 +815,7 @@ impl Node {
         name = "handle_ledger_update",
         skip(self, inbound),
         fields(
-            ledger = &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+            ledger = crate::nostr::short(&inbound.ledger_id, 16),
             seq = inbound.update.sequence_number,
             content = hex::encode(&inbound.update.content_hash[..8]),
         ),
@@ -833,7 +833,7 @@ impl Node {
         if let Err(why) = self.genuine_for(&inbound.ledger_id, &inbound.update) {
             tracing::debug!(
                 "Ledger {}...: ignoring a published update ({})",
-                &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                crate::nostr::short(&inbound.ledger_id, 16),
                 why
             );
             return;
@@ -869,7 +869,7 @@ impl Node {
             tracing::trace!(
                 "Event store: indexed seq {} on ledger {}... ({})",
                 inbound.update.sequence_number,
-                &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                crate::nostr::short(&inbound.ledger_id, 16),
                 validity_str,
             );
         } else {
@@ -954,7 +954,7 @@ impl Node {
                             if !violations.is_empty() {
                                 tracing::warn!(
                                     "conformance of {}... seq {} at height {}: {}",
-                                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                                    crate::nostr::short(&inbound.ledger_id, 16),
                                     inbound.update.sequence_number,
                                     h,
                                     violations
@@ -984,7 +984,7 @@ impl Node {
                 let last_valid = inbound.update.sequence_number.saturating_sub(1);
                 tracing::warn!(
                     "NON-CONFORMING COSIGNED update on {}... seq {}: quorum cosigned an update that fails conformance — arming dispute",
-                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                    crate::nostr::short(&inbound.ledger_id, 16),
                     inbound.update.sequence_number,
                 );
                 let node = std::sync::Arc::clone(self);
@@ -1015,7 +1015,7 @@ impl Node {
                         tracing::warn!(
                             "Non-conforming-cosig on {}... seq {}: the history does not prove it \
                              ({}); our replica's state is suspect — repairing it, accusing no one",
-                            &ledger_id[..16.min(ledger_id.len())],
+                            crate::nostr::short(&ledger_id, 16),
                             fault.sequence_number,
                             e
                         );
@@ -1029,7 +1029,7 @@ impl Node {
                     if let Err(e) = node.publish_fraud_proof(&ncu).await {
                         tracing::error!(
                             "Non-conforming-cosig on {}... seq {}: could not publish the proof: {}",
-                            &ledger_id[..16.min(ledger_id.len())],
+                            crate::nostr::short(&ledger_id, 16),
                             fault.sequence_number,
                             e
                         );
@@ -1045,7 +1045,7 @@ impl Node {
                     {
                         tracing::error!(
                             "Non-conforming-cosig: failed to arm dispute on {}...: {}",
-                            &ledger_id[..16.min(ledger_id.len())],
+                            crate::nostr::short(&ledger_id, 16),
                             e
                         );
                     }
@@ -1054,7 +1054,7 @@ impl Node {
                         None => tracing::warn!(
                             "Non-conforming-cosig on {}... seq {}: no QuorumBegin at or before \
                              it in our history — no contagion proofs",
-                            &ledger_id[..16.min(ledger_id.len())],
+                            crate::nostr::short(&ledger_id, 16),
                             fault.sequence_number
                         ),
                     }
@@ -1149,7 +1149,7 @@ impl Node {
                 } else {
                     tracing::info!(
                         "Fork DisputeEnter (no anchor evidence) on ledger {}... from {}... — not applying",
-                        &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                        crate::nostr::short(&inbound.ledger_id, 16),
                         hex::encode(&inbound.update.operator_id.serialize()[..8]),
                     );
                 }
@@ -1169,7 +1169,7 @@ impl Node {
                         tracing::debug!(
                             "Non-operator update seq {} on disputed ledger {}... — reimported recently; dropping",
                             inbound.update.sequence_number,
-                            &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                            crate::nostr::short(&inbound.ledger_id, 16),
                         );
                         return;
                     }
@@ -1179,7 +1179,7 @@ impl Node {
                 // to pick up the new operator key, then re-check.
                 tracing::info!(
                     "Non-operator update on disputed ledger {}... — re-importing to check for custody transfer",
-                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                    crate::nostr::short(&inbound.ledger_id, 16),
                 );
                 let _ = self.reimport_joined_ledger(&inbound.ledger_id).await;
 
@@ -1196,7 +1196,7 @@ impl Node {
                     tracing::debug!(
                         "Still non-operator after reimport — dropping update seq {} on ledger {}...",
                         inbound.update.sequence_number,
-                        &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                        crate::nostr::short(&inbound.ledger_id, 16),
                     );
                     return;
                 }
@@ -1205,7 +1205,7 @@ impl Node {
                 tracing::debug!(
                     "Dropping update seq {} on ledger {}... from non-operator non-member {}...",
                     inbound.update.sequence_number,
-                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                    crate::nostr::short(&inbound.ledger_id, 16),
                     hex::encode(&inbound.update.operator_id.serialize()[..8]),
                 );
                 return;
@@ -1225,7 +1225,7 @@ impl Node {
                 // refuses to apply it.
                 tracing::warn!(
                     "Ledger {}...: update at seq {} does not follow our tip — ignored, not disputable",
-                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                    crate::nostr::short(&inbound.ledger_id, 16),
                     inbound.update.sequence_number,
                 );
                 return;
@@ -1237,14 +1237,14 @@ impl Node {
                 if !self.hold_early_update(&inbound) {
                     tracing::debug!(
                         "Ledger {}...: ignoring an update at seq {} its operator did not sign",
-                        &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                        crate::nostr::short(&inbound.ledger_id, 16),
                         inbound.update.sequence_number,
                     );
                     return;
                 }
                 tracing::info!(
                     "Ledger {}... has gap: local={}, incoming seq={}. Attempting event store catch-up.",
-                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                    crate::nostr::short(&inbound.ledger_id, 16),
                     local_seq,
                     inbound.update.sequence_number,
                 );
@@ -1314,7 +1314,7 @@ impl Node {
         if let Err(e) = validation_result {
             tracing::warn!(
                 "!!! INVALID UPDATE DETECTED on ledger {}...: {:?}",
-                &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
+                crate::nostr::short(&inbound.ledger_id, 16),
                 e
             );
             tracing::warn!(
@@ -1388,7 +1388,7 @@ impl Node {
         anchor_block_height: u32,
         disputer_pubkey: bitcoin::secp256k1::PublicKey,
     ) {
-        let ledger_prefix = &ledger_id[..16.min(ledger_id.len())];
+        let ledger_prefix = crate::nostr::short(&ledger_id, 16);
 
         // Snapshot ledger state (operator, quorum_expiry, tip sequence,
         // is-this-our-ledger, are-we-a-member) under the lock. Drop
@@ -1548,13 +1548,13 @@ impl Node {
     }
 
     /// Handle a dispute notification from Nostr
-    #[tracing::instrument(name = "handle_dispute", skip(self, dispute), fields(ledger = &dispute.ledger_id[..16.min(dispute.ledger_id.len())]))]
+    #[tracing::instrument(name = "handle_dispute", skip(self, dispute), fields(ledger = crate::nostr::short(&dispute.ledger_id, 16)))]
     pub(crate) async fn handle_dispute(&self, dispute: crate::nostr::LedgerDispute) {
         tracing::warn!(
             "!!! DISPUTE RECEIVED for ledger {}...: {} (by {}...)",
-            &dispute.ledger_id[..16.min(dispute.ledger_id.len())],
+            crate::nostr::short(&dispute.ledger_id, 16),
             dispute.reason,
-            &dispute.disputer_pubkey[..16.min(dispute.disputer_pubkey.len())]
+            crate::nostr::short(&dispute.disputer_pubkey, 16)
         );
 
         tracing::warn!("  Last valid seq: {}", dispute.last_valid_sequence);
@@ -1769,7 +1769,7 @@ impl Node {
                 tracing::warn!(
                     "Fraud-proof gap-fill failed for ledger {}: {} \
                      (verification will refuse if this ledger is referenced)",
-                    &lid[..16.min(lid.len())],
+                    crate::nostr::short(&lid, 16),
                     e
                 );
             }
@@ -1895,7 +1895,7 @@ impl Node {
                     None => tracing::warn!(
                         "UnhonouredObligation on {}: the chain through its proof update is not \
                          complete on the relay; judging against our replica",
-                        &lid[..16.min(lid.len())]
+                        crate::nostr::short(&lid, 16)
                     ),
                 }
             }
@@ -2134,7 +2134,7 @@ impl Node {
     /// Verifies the proof (its evidence, plus the embedding and causal chain
     /// for embedding-required types), then checks if we're a quorum member.
     /// If so, initiates a custody dispute.
-    #[tracing::instrument(name = "handle_fraud_proof", skip(self, fp), fields(ledger = &fp.broadcast.proof.ledger_id[..16.min(fp.broadcast.proof.ledger_id.len())]))]
+    #[tracing::instrument(name = "handle_fraud_proof", skip(self, fp), fields(ledger = crate::nostr::short(&fp.broadcast.proof.ledger_id, 16)))]
     pub(crate) async fn handle_fraud_proof(&self, fp: crate::nostr::FraudProofEvent) {
         let broadcast = &fp.broadcast;
         let ledger_id = &broadcast.proof.ledger_id;
@@ -2142,8 +2142,8 @@ impl Node {
         tracing::warn!(
             "Processing fraud proof: {:?} against {} on ledger {}...",
             broadcast.proof.proof_type,
-            &broadcast.proof.accused[..16.min(broadcast.proof.accused.len())],
-            &ledger_id[..16.min(ledger_id.len())]
+            crate::nostr::short(&broadcast.proof.accused, 16),
+            crate::nostr::short(&ledger_id, 16)
         );
 
         // Only a quorum member of the accused ledger acts on a proof (step 4),
@@ -2154,7 +2154,7 @@ impl Node {
         if !self.is_quorum_member_of_ledger(ledger_id) {
             tracing::info!(
                 "Not a quorum member of accused ledger {}, not verifying",
-                &ledger_id[..16.min(ledger_id.len())]
+                crate::nostr::short(&ledger_id, 16)
             );
             return;
         }
@@ -2182,7 +2182,7 @@ impl Node {
                 tracing::warn!(
                     "Not acting on {:?} proof on {}: {}; an operator never disputes its own ledger",
                     broadcast.proof.proof_type,
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     why
                 );
                 return;
@@ -2203,7 +2203,7 @@ impl Node {
         let verified = if recently_verified {
             tracing::debug!(
                 "Fraud proof {}... verified here in the last {} s; not verifying this copy again",
-                &proof_hash_hex[..16],
+                crate::nostr::short(&proof_hash_hex, 16),
                 RECENT_VERIFIED_TTL.as_secs()
             );
             // As a verification would (the known-broadcast map is bounded and may have cleared).
@@ -2251,9 +2251,9 @@ impl Node {
                 tracing::warn!(
                     "Fraud proof not judgeable yet ({}...): it needs seq {} of {}... and our \
                      replica is at {:?}; {:?}, catching up ({})",
-                    &proof_hash_hex[..16],
+                    crate::nostr::short(&proof_hash_hex, 16),
                     s,
-                    &l[..16.min(l.len())],
+                    crate::nostr::short(&l, 16),
                     self.replica_tip(l),
                     outcome,
                     e
@@ -2270,14 +2270,14 @@ impl Node {
                 );
                 tracing::warn!(
                     "Fraud proof not judgeable yet ({}...): {}; {:?}",
-                    &proof_hash_hex[..16],
+                    crate::nostr::short(&proof_hash_hex, 16),
                     e,
                     outcome
                 );
                 return;
             }
             self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
-            tracing::warn!("Fraud proof rejected ({}...): {}", &proof_hash_hex[..16], e);
+            tracing::warn!("Fraud proof rejected ({}...): {}", crate::nostr::short(&proof_hash_hex, 16), e);
             return;
         }
         self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
@@ -2286,16 +2286,16 @@ impl Node {
             Some(embedding) if broadcast.proof.requires_embedding() => {
                 tracing::warn!(
                     "Fraud proof VERIFIED: {} at seq {} on {}, evidence type {:?}",
-                    &proof_hash_hex[..16],
+                    crate::nostr::short(&proof_hash_hex, 16),
                     embedding.sequence,
-                    &embedding.ledger_id[..16.min(embedding.ledger_id.len())],
+                    crate::nostr::short(&embedding.ledger_id, 16),
                     broadcast.proof.proof_type,
                 );
             }
             _ => {
                 tracing::warn!(
                     "Fraud proof VERIFIED: {} (self-evident, no embedding), evidence type {:?}",
-                    &proof_hash_hex[..16],
+                    crate::nostr::short(&proof_hash_hex, 16),
                     broadcast.proof.proof_type,
                 );
             }
@@ -2325,7 +2325,7 @@ impl Node {
                 if let Err(e) = self.reimport_joined_ledger(ledger_id).await {
                     tracing::warn!(
                         "UnhonouredObligation on {}: could not adopt the new custodian's chain: {}",
-                        &ledger_id[..16.min(ledger_id.len())],
+                        crate::nostr::short(&ledger_id, 16),
                         e
                     );
                 }
@@ -2344,8 +2344,8 @@ impl Node {
             tracing::info!(
                 "Not disputing {}: proof against a former operator; custody already moved \
                  (accused {}, current operator {})",
-                &ledger_id[..16.min(ledger_id.len())],
-                &broadcast.proof.accused[..16.min(broadcast.proof.accused.len())],
+                crate::nostr::short(&ledger_id, 16),
+                crate::nostr::short(&broadcast.proof.accused, 16),
                 current_operator
                     .map(|k| hex::encode(&k.serialize()[..8]))
                     .unwrap_or_else(|| "unknown: ledger not held".into()),
@@ -2363,7 +2363,7 @@ impl Node {
             tracing::info!(
                 "Not disputing {} on a contagion proof: it is the fault ledger, \
                  judged by its own dispute from before the fault",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
             );
             return;
         }
@@ -2393,8 +2393,8 @@ impl Node {
             {
                 tracing::info!(
                     "Not disputing {} on proof {}: {}",
-                    &ledger_id[..16.min(ledger_id.len())],
-                    &proof_hash_hex[..16],
+                    crate::nostr::short(&ledger_id, 16),
+                    crate::nostr::short(&proof_hash_hex, 16),
                     why
                 );
                 return;
@@ -2405,7 +2405,7 @@ impl Node {
         if !self.is_quorum_member_of_ledger(ledger_id) {
             tracing::info!(
                 "Not a quorum member of accused ledger {}, skipping",
-                &ledger_id[..16]
+                crate::nostr::short(&ledger_id, 16)
             );
             return;
         }
@@ -2450,7 +2450,7 @@ impl Node {
 
         tracing::warn!(
             "INITIATING DISPUTE based on fraud proof: ledger={}, last_valid_seq={}, type={:?}",
-            &ledger_id[..16],
+            crate::nostr::short(&ledger_id, 16),
             last_valid_seq,
             broadcast.proof.proof_type
         );
@@ -2511,7 +2511,7 @@ impl Node {
                     .publish_dispute(
                         ledger_id,
                         &reason,
-                        &format!("Fraud proof verified: {}", &fp.event_id[..16]),
+                        &format!("Fraud proof verified: {}", crate::nostr::short(&fp.event_id, 16)),
                         broadcast.proof.proof_hash(),
                         last_valid_seq,
                         None,
@@ -2731,7 +2731,7 @@ impl Node {
         if self.operates_ledger(ledger_id) {
             return Err(Error::Protocol(format!(
                 "refusing to fork ledger {}: we operate it (DEP-06 §Enter)",
-                &ledger_id[..16.min(ledger_id.len())]
+                crate::nostr::short(&ledger_id, 16)
             )));
         }
 
@@ -2746,8 +2746,8 @@ impl Node {
             super::dispute::ForkChoice::Use(existing_fork) => {
                 tracing::info!(
                     "Already have fork for ledger {}: {}",
-                    &ledger_id[..16],
-                    &existing_fork[..32.min(existing_fork.len())]
+                    crate::nostr::short(&ledger_id, 16),
+                    crate::nostr::short(&existing_fork, 32)
                 );
                 return Ok(existing_fork);
             }
@@ -2757,8 +2757,8 @@ impl Node {
                     tracing::warn!(
                         "Dispute on {}: not absorbed by our un-armed expiry fork {} \
                          (it stands down when its ground is answered); forking at {}",
-                        &ledger_id[..16],
-                        &k[..32.min(k.len())],
+                        crate::nostr::short(&ledger_id, 16),
+                        crate::nostr::short(&k, 32),
                         last_valid_seq
                     );
                 }
@@ -2774,7 +2774,7 @@ impl Node {
             .get(ledger_id)
             .cloned()
             .ok_or_else(|| {
-                Error::Protocol(format!("Don't have disputed ledger: {}", &ledger_id[..16]))
+                Error::Protocol(format!("Don't have disputed ledger: {}", crate::nostr::short(&ledger_id, 16)))
             })?;
         let original = original_arc.read().unwrap();
 
@@ -2820,7 +2820,7 @@ impl Node {
                 return Err(Error::Protocol(format!(
                     "cannot rebuild ledger {} at fork point {}: no LedgerOpen (seq 0) \
                      in memory or on disk",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     last_valid_seq
                 )));
             }
@@ -2842,7 +2842,7 @@ impl Node {
 
         tracing::info!(
             "Created dispute fork: {} (diverged at seq {}, {} updates)",
-            &fork_key[..32.min(fork_key.len())],
+            crate::nostr::short(&fork_key, 32),
             last_valid_seq,
             fork.history.len(),
         );

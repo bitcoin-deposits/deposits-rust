@@ -161,7 +161,7 @@ impl Node {
                 .cosign_catch_up_from_relay(&request.ledger_id, want + 1)
                 .await;
         }
-        let short = &request.ledger_id[..16.min(request.ledger_id.len())];
+        let short = crate::nostr::short(&request.ledger_id, 16);
         match self.sign_lapsed_vault_move(request) {
             Ok(result) => {
                 tracing::info!(

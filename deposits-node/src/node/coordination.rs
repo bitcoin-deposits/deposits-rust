@@ -127,7 +127,7 @@ impl Node {
             tracing::warn!(
                 "Cosign refused by {} for request {} (draft block_height {:?}, our tip {}): {}",
                 who,
-                &response.request_id[..16.min(response.request_id.len())],
+                crate::nostr::short(&response.request_id, 16),
                 draft,
                 ours,
                 reason
@@ -137,7 +137,7 @@ impl Node {
             tracing::info!(
                 "Cosign refused by {} for request {} (draft block_height {:?}): {}",
                 who,
-                &response.request_id[..16.min(response.request_id.len())],
+                crate::nostr::short(&response.request_id, 16),
                 draft,
                 reason
             );
@@ -216,7 +216,7 @@ impl Node {
         tracing::info!(
             "republished {} update(s) of {}... from seq {}: a member expected seq {}",
             sent,
-            &ledger_id[..16.min(ledger_id.len())],
+            crate::nostr::short(&ledger_id, 16),
             n,
             n
         );
@@ -348,7 +348,7 @@ impl Node {
                                 collector.add(cosign_result);
                                 tracing::debug!(
                                     "Co-sign response received: sig + member_hash {}...",
-                                    &hash_hex[..8.min(hash_hex.len())]
+                                    crate::nostr::short(&hash_hex, 8)
                                 );
                                 return;
                             }
@@ -384,7 +384,7 @@ impl Node {
                     }
                     None => tracing::debug!(
                         "Ignoring error consent response for {}, not the member's word: {}",
-                        &response.request_id[..16.min(response.request_id.len())],
+                        crate::nostr::short(&response.request_id, 16),
                         error
                     ),
                 }
@@ -488,7 +488,7 @@ impl Node {
     ///
     /// # Returns
     /// A CoSignResult containing the co-signer's signature and the member's ledger hash
-    #[tracing::instrument(name = "request_cosign", skip(self, update), fields(ledger = &ledger_id[..16.min(ledger_id.len())], seq = update.sequence_number))]
+    #[tracing::instrument(name = "request_cosign", skip(self, update), fields(ledger = crate::nostr::short(&ledger_id, 16), seq = update.sequence_number))]
     #[tracing::instrument(
         name = "request_cosign",
         skip_all,
@@ -751,7 +751,7 @@ impl Node {
         let cosign_send_time = std::time::Instant::now();
         tracing::debug!(
             "Sent multicast co_sign request {} for seq={} (need {}/{} cosigs)",
-            &request_id[..16.min(request_id.len())],
+            crate::nostr::short(&request_id, 16),
             update.sequence_number,
             threshold,
             threshold, // will show quorum size once we have it
@@ -977,8 +977,8 @@ impl Node {
 
         tracing::info!(
             "Sent consent request {} to member ledger {}... (waiting for signature)",
-            &request_id[..16.min(request_id.len())],
-            &member_ledger_id[..16],
+            crate::nostr::short(&request_id, 16),
+            crate::nostr::short(&member_ledger_id, 16),
         );
 
         // Not the cosign budget: granting consent includes the member's own
@@ -1075,7 +1075,7 @@ impl Node {
 
         tracing::info!(
             "Sent cosign_offer request {} for offer {}... (waiting for first responder)",
-            &request_id[..16.min(request_id.len())],
+            crate::nostr::short(&request_id, 16),
             &hex::encode(&offer.offer_id[..4]),
         );
 
@@ -1182,8 +1182,8 @@ impl Node {
                                     }
 
                                     tracing::info!("Received offer co-signature from {} (member_hash: {}...)",
-                                        &cosigner_pubkey_str[..16.min(cosigner_pubkey_str.len())],
-                                        &member_hash_hex[..8]);
+                                        crate::nostr::short(&cosigner_pubkey_str, 16),
+                                        crate::nostr::short(&member_hash_hex, 8));
 
                                     return Ok(OfferCoSignResult {
                                         signature,
@@ -1342,8 +1342,8 @@ mod piggyback_tests {
         assert!(!fresh_after(15, old, 30), "one short of the parent: stale");
 
         // A short history sends what there is; a genesis-only one sends the genesis.
-        assert_eq!(cosign_piggyback(&actor_path[..3], 3, 20).len(), 3);
-        assert_eq!(cosign_piggyback(&actor_path[..1], 1, 20).len(), 1);
+        assert_eq!(cosign_piggyback(crate::nostr::short(&actor_path, 3), 3, 20).len(), 3);
+        assert_eq!(cosign_piggyback(crate::nostr::short(&actor_path, 1), 1, 20).len(), 1);
         assert!(cosign_piggyback(&[], 0, 20).is_empty());
         // A trimmed history (front gone) still ends at the parent.
         assert_eq!(

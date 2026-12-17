@@ -232,7 +232,7 @@ impl Node {
             );
             return Err(Error::Protocol(format!(
                 "fork {} not published: it would equivocate at seq {:?}",
-                &fork_key[..32.min(fork_key.len())],
+                crate::nostr::short(&fork_key, 32),
                 seqs
             )));
         }
@@ -260,7 +260,7 @@ impl Node {
                 .insert(fork_key.to_string());
             return Err(Error::Protocol(format!(
                 "fork {} not published: not saved first ({})",
-                &fork_key[..32.min(fork_key.len())],
+                crate::nostr::short(&fork_key, 32),
                 e
             )));
         }
@@ -272,7 +272,7 @@ impl Node {
                 self.published_all(fork_key);
                 tracing::info!(
                     "Published dispute fork {}: {} own update(s) past the fork point",
-                    &fork_key[..32.min(fork_key.len())],
+                    crate::nostr::short(&fork_key, 32),
                     n
                 );
             }
@@ -280,7 +280,7 @@ impl Node {
                 pending.insert(fork_key.to_string());
                 tracing::error!(
                     "Dispute fork {} not fully published ({}); will retry every periodic",
-                    &fork_key[..32.min(fork_key.len())],
+                    crate::nostr::short(&fork_key, 32),
                     e
                 );
             }
@@ -386,7 +386,7 @@ impl Node {
         }
         tracing::warn!(
             "Voided dispute fork {}: {} (DEP-06 §Enter); not published, not yielded",
-            &fork_key[..32.min(fork_key.len())],
+            crate::nostr::short(&fork_key, 32),
             why
         );
     }
@@ -398,7 +398,7 @@ impl Node {
             .iter()
             .filter(|(key, _)| key.len() > 64 && fork_key_last_valid_seq(key).is_some())
             .map(|(key, arc)| {
-                let base_arc = ledgers.get(&key[..64]);
+                let base_arc = ledgers.get(crate::nostr::short(&key, 64));
                 let fork = arc.read().unwrap();
                 let promoted = base_arc.is_some_and(|b| Arc::ptr_eq(b, arc));
                 let base_operator = match base_arc {

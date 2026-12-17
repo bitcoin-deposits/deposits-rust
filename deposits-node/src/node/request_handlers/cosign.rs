@@ -195,7 +195,7 @@ impl Node {
                 metrics::record_cosign_freshness_recovery("relay");
                 tracing::info!(
                     "Cosign freshness: caught up {}... from {} to {} from the relay",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     have,
                     need
                 );
@@ -254,7 +254,7 @@ impl Node {
 
         tracing::debug!(
             "PROC cosign_update: ledger={}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            crate::nostr::short(&request.ledger_id, 16)
         );
 
         // Extract sequence_number early — we need it for the freshness check.
@@ -301,7 +301,7 @@ impl Node {
                 tracing::debug!(
                     "Forwarded {} piggybacked updates to actor for {}...",
                     forwarded,
-                    &request.ledger_id[..16.min(request.ledger_id.len())]
+                    crate::nostr::short(&request.ledger_id, 16)
                 );
             }
         }
@@ -361,7 +361,7 @@ impl Node {
                         None,
                         Some(format!(
                             "Ledger {}...: the update at seq {} breaks a rule; not co-signing on it (DEP-05 §Co-signing)",
-                            &request.ledger_id[..16.min(request.ledger_id.len())],
+                            crate::nostr::short(&request.ledger_id, 16),
                             bad
                         )),
                     );
@@ -378,7 +378,7 @@ impl Node {
                         None,
                         Some(format!(
                             "Ledger {}... deposed: {}",
-                            &request.ledger_id[..16.min(request.ledger_id.len())],
+                            crate::nostr::short(&request.ledger_id, 16),
                             why
                         )),
                     );
@@ -395,7 +395,7 @@ impl Node {
                         metrics::record_cosign_freshness_recovery("recovered");
                         tracing::info!(
                             "Cosign freshness: caught up {} events from event store for ledger {}...",
-                            caught_up, &request.ledger_id[..16.min(request.ledger_id.len())],
+                            caught_up, crate::nostr::short(&request.ledger_id, 16),
                         );
                     }
 
@@ -445,7 +445,7 @@ impl Node {
                             "Cosign stale: have {}, need {} for {}...",
                             current_len,
                             sequence_number,
-                            &request.ledger_id[..16.min(request.ledger_id.len())]
+                            crate::nostr::short(&request.ledger_id, 16)
                         );
                         return (
                             false,
@@ -541,7 +541,7 @@ impl Node {
                 tracing::warn!(
                     "Cosign REFUSED: no local replica for ledger {} — \
                      can't validate without state",
-                    &request.ledger_id[..16.min(request.ledger_id.len())]
+                    crate::nostr::short(&request.ledger_id, 16)
                 );
                 return (
                     false,
@@ -549,7 +549,7 @@ impl Node {
                     Some(format!(
                         "No local replica for ledger {}; \
                          cosign requires a synced view to validate",
-                        &request.ledger_id[..16.min(request.ledger_id.len())]
+                        crate::nostr::short(&request.ledger_id, 16)
                     )),
                 );
             }
@@ -582,7 +582,7 @@ impl Node {
         ) {
             tracing::warn!(
                 "Cosign REFUSED for {}... seq {}: {}",
-                &request.ledger_id[..16.min(request.ledger_id.len())],
+                crate::nostr::short(&request.ledger_id, 16),
                 sequence_number,
                 msg
             );
@@ -604,7 +604,7 @@ impl Node {
                         Ok(sender_key) => {
                             tracing::debug!(
                                 "Using request sender as target operator: {}...",
-                                &request.sender[..16]
+                                crate::nostr::short(&request.sender, 16)
                             );
                             Some(sender_key)
                         }
@@ -617,7 +617,7 @@ impl Node {
                 _ => {
                     tracing::warn!(
                         "Invalid sender pubkey format: {}",
-                        &request.sender[..16.min(request.sender.len())]
+                        crate::nostr::short(&request.sender, 16)
                     );
                     None
                 }
@@ -667,7 +667,7 @@ impl Node {
                 None
             };
             already_committed = resign_matches == Some(true);
-            let lid = &request.ledger_id[..16.min(request.ledger_id.len())];
+            let lid = crate::nostr::short(&request.ledger_id, 16);
             match cosign_seq_gate(sequence_number, expected_seq, resign_matches) {
                 CosignSeqGate::Allow => {}
                 CosignSeqGate::Behind => {
@@ -768,7 +768,7 @@ impl Node {
                         });
                         tracing::info!(
                             "cosign scan: ledger={}..., history={}, joined_quorums={}, match={}",
-                            &ledger_key[..16.min(ledger_key.len())],
+                            crate::nostr::short(&ledger_key, 16),
                             history_len,
                             jq_count,
                             has_join
@@ -821,7 +821,7 @@ impl Node {
                         .unwrap_or([0u8; 32]);
                     tracing::trace!(
                         "Member ledger {} hash {}...",
-                        &member_key[..16.min(member_key.len())],
+                        crate::nostr::short(&member_key, 16),
                         &hex::encode(&hash[..4])
                     );
                     hash
@@ -1298,7 +1298,7 @@ impl Node {
                                 tracing::warn!(
                                     "Refusing cosign: {} (ledger {})",
                                     msg,
-                                    &request.ledger_id[..16]
+                                    crate::nostr::short(&request.ledger_id, 16)
                                 );
                                 return (false, None, Some(msg));
                             }
@@ -1313,7 +1313,7 @@ impl Node {
                                     "Refusing cosign: {} ({} for ledger {})",
                                     msg,
                                     o,
-                                    &request.ledger_id[..16]
+                                    crate::nostr::short(&request.ledger_id, 16)
                                 );
                                 return (false, None, Some(msg));
                             }
@@ -1473,7 +1473,7 @@ impl Node {
         tracing::debug!(
             "Co-signed update seq={} for ledger {}... (member_ledger_hash: {}...)",
             sequence_number,
-            &request.ledger_id[..16],
+            crate::nostr::short(&request.ledger_id, 16),
             &hex::encode(&member_ledger_hash[..4])
         );
 
@@ -1529,7 +1529,7 @@ impl Node {
 
         tracing::info!(
             "Processing cosign_offer request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            crate::nostr::short(&request.ledger_id, 16)
         );
 
         // Refuse to co-sign if the ledger is in a disputed state.
@@ -1546,7 +1546,7 @@ impl Node {
                 ) {
                     tracing::warn!(
                         "Refusing to cosign offer for ledger {} - deposed: {}",
-                        &request.ledger_id[..16.min(request.ledger_id.len())],
+                        crate::nostr::short(&request.ledger_id, 16),
                         why
                     );
                     return (
@@ -1743,8 +1743,8 @@ impl Node {
 
         tracing::info!(
             "Co-signed offer {} for ledger {}... (member_ledger_hash: {}...)",
-            &offer_id_hex[..16],
-            &request.ledger_id[..16],
+            crate::nostr::short(&offer_id_hex, 16),
+            crate::nostr::short(&request.ledger_id, 16),
             &hex::encode(&member_ledger_hash[..4])
         );
 

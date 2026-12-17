@@ -202,7 +202,7 @@ mod tests {
         let fork = load(&fixture());
         let ref7 = fork.history.last().unwrap().operator_id;
         assert_eq!(
-            &ref7.serialize()[..8],
+            crate::nostr::short(&ref7.serialize(), 8),
             &hex::decode("02c1e295f385acd7").unwrap()[..]
         );
         assert_eq!(fork.state.dispute_state, DisputeState::Tombstoned);
@@ -458,7 +458,7 @@ mod tests {
         let (seq, parent) = acquire_slot(None, &arm).unwrap();
         assert_eq!((seq, parent.unwrap().chain_hash()), (27, arm.chain_hash()));
         assert!(matches!(
-            after_our_arm(&fork.history[..20], &arm),
+            after_our_arm(crate::nostr::short(&fork.history, 20), &arm),
             AfterArm::NotOurs(_)
         ));
     }

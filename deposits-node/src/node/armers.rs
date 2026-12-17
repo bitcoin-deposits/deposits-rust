@@ -1780,7 +1780,7 @@ impl crate::node::Node {
         if t.elapsed().as_millis() >= 1000 {
             tracing::warn!(
                 "lottery {}: fetching {} updates took {} ms ({})",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 updates.len(),
                 t.elapsed().as_millis(),
                 kind
@@ -1828,7 +1828,7 @@ impl crate::node::Node {
         if t.elapsed().as_millis() >= 1000 {
             tracing::warn!(
                 "lottery {}: eligibility took {} ms",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 t.elapsed().as_millis()
             );
         }

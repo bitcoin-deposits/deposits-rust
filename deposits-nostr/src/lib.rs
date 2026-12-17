@@ -49,6 +49,7 @@ use bitcoin::secp256k1::{PublicKey, SecretKey};
 use deposits_protocol::messages::DepositsMessage;
 use deposits_protocol::tlv::{TlvDecode, TlvEncode};
 use deposits_protocol::types::SignedLedgerUpdate;
+pub use deposits_protocol::short;
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -436,12 +437,6 @@ pub fn update_is_of(
 ) -> bool {
     let id = hex::encode(update.ledger_id);
     ledger_id.starts_with(&id) || (ledger_id.len() < id.len() && id.starts_with(ledger_id))
-}
-
-/// The first `n` bytes of `s`, or all of it if it is shorter or `n` is inside a character. A
-/// string off the network is whatever its sender put there: `&s[..n]` on it panics.
-pub fn short(s: &str, n: usize) -> &str {
-    s.get(..n).unwrap_or(s)
 }
 
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
@@ -2482,8 +2477,8 @@ impl NostrTransport {
         tracing::warn!(
             "Broadcast fraud proof (kind:9101): {:?} against {}... on ledger {}...",
             broadcast.proof.proof_type,
-            &broadcast.proof.accused[..16.min(broadcast.proof.accused.len())],
-            &broadcast.proof.ledger_id[..16.min(broadcast.proof.ledger_id.len())]
+            short(&broadcast.proof.accused, 16),
+            short(&broadcast.proof.ledger_id, 16)
         );
         Ok(event_id)
     }
@@ -2619,7 +2614,7 @@ impl NostrTransport {
             "Sent ledger request: ledger={}, action={}, event={}",
             ledger_id,
             action,
-            &event_id[..16]
+            short(&event_id, 16)
         );
         metrics::record_request_sent(action);
 
@@ -3219,10 +3214,10 @@ impl NostrTransport {
 
         tracing::debug!(
             "Sent ledger response: request={}, action={}, status={}, event={}",
-            &request_id[..16],
+            short(&request_id, 16),
             action,
             status,
-            &event_id[..16]
+            short(&event_id, 16)
         );
         metrics::record_response_sent(action, success);
 
@@ -3298,7 +3293,7 @@ impl NostrTransport {
             "Published ledger dispute: ledger={}, reason={}, event={}",
             ledger_id,
             reason,
-            &event_id[..16]
+            short(&event_id, 16)
         );
 
         Ok(event_id)
@@ -3384,7 +3379,7 @@ impl NostrTransport {
         {
             let subs = self.active_subscriptions.read().unwrap();
             for lid in ledger_ids {
-                let prefix = &lid[..16.min(lid.len())];
+                let prefix = short(&lid, 16);
                 let req_key = format!("requests:{}", prefix);
                 let dis_key = format!("disputes:{}", lid);
                 let upd_key = format!("updates:{}", prefix);
@@ -3460,13 +3455,13 @@ impl NostrTransport {
         {
             let mut subs = self.active_subscriptions.write().unwrap();
             for lid in &new_request_ledgers {
-                subs.insert(format!("requests:{}", &lid[..16.min(lid.len())]));
+                subs.insert(format!("requests:{}", short(&lid, 16)));
             }
             for lid in &new_dispute_ledgers {
                 subs.insert(format!("disputes:{}", lid));
             }
             for lid in &new_update_ledgers {
-                subs.insert(format!("updates:{}", &lid[..16.min(lid.len())]));
+                subs.insert(format!("updates:{}", short(&lid, 16)));
             }
         }
 
@@ -3545,9 +3540,9 @@ impl NostrTransport {
 
         tracing::info!(
             "Published recovery agreement: ledger={}, dispute={}, event={}",
-            &ledger_id[..16.min(ledger_id.len())],
-            &dispute_event_id[..16],
-            &event_id[..16]
+            short(&ledger_id, 16),
+            short(&dispute_event_id, 16),
+            short(&event_id, 16)
         );
 
         Ok(event_id)
@@ -3656,9 +3651,9 @@ impl NostrTransport {
 
         tracing::info!(
             "Published custody-lottery reveal: ledger={}, member={}, event={}, preimage_len={}",
-            &ledger_id[..16.min(ledger_id.len())],
-            &member_pubkey_hex[..16.min(member_pubkey_hex.len())],
-            &event_id[..16],
+            short(&ledger_id, 16),
+            short(&member_pubkey_hex, 16),
+            short(&event_id, 16),
             preimage.len()
         );
 
@@ -3980,8 +3975,8 @@ impl NostrTransport {
 
         tracing::info!(
             "Published ledger advertisement: ledger={}, event={}",
-            &ad.ledger_id[..16.min(ad.ledger_id.len())],
-            &event_id[..16]
+            short(&ad.ledger_id, 16),
+            short(&event_id, 16)
         );
 
         Ok(event_id)
@@ -4112,8 +4107,8 @@ impl NostrTransport {
         }
         tracing::info!(
             "Retracted ledger advertisement: ledger={}, deletion={}, e-tags={}",
-            &ledger_id[..16.min(ledger_id.len())],
-            &event_id[..16],
+            short(&ledger_id, 16),
+            short(&event_id, 16),
             matched
         );
         Ok(event_id)
@@ -5169,13 +5164,13 @@ impl NostrTransport {
     /// dramatically reducing bandwidth (from ALL requests to just ~25% per ledger).
     pub async fn subscribe_to_requests(&self, ledger_id: &str) -> Result<(), Error> {
         // Per-ledger subscription to leverage relay-side filtering
-        let sub_key = format!("requests:{}", &ledger_id[..16.min(ledger_id.len())]);
+        let sub_key = format!("requests:{}", short(&ledger_id, 16));
         {
             let subs = self.active_subscriptions.read().unwrap();
             if subs.contains(&sub_key) {
                 tracing::debug!(
                     "Already subscribed to requests for ledger {}",
-                    &ledger_id[..16.min(ledger_id.len())]
+                    short(&ledger_id, 16)
                 );
                 return Ok(());
             }
@@ -5199,7 +5194,7 @@ impl NostrTransport {
         tracing::debug!(
             "Subscribed to ledger requests (kind {}) for ledger: {}",
             KIND_LEDGER_REQUEST,
-            &ledger_id[..16.min(ledger_id.len())]
+            short(&ledger_id, 16)
         );
         Ok(())
     }
@@ -5330,18 +5325,18 @@ impl NostrTransport {
         tracing::debug!(
             "Fetched {} response events, looking for request {}",
             events.len(),
-            &request_id[..16]
+            short(&request_id, 16)
         );
 
         for event in events.into_iter() {
             if let Ok(response) = self.process_ledger_response(&event) {
                 tracing::debug!(
                     "Found response for request {}, comparing with {}",
-                    &response.request_id[..16.min(response.request_id.len())],
-                    &request_id[..16]
+                    short(&response.request_id, 16),
+                    short(&request_id, 16)
                 );
                 if response.request_id == request_id {
-                    tracing::info!("Matched response for request: {}", &request_id[..16]);
+                    tracing::info!("Matched response for request: {}", short(&request_id, 16));
                     return Ok(Some(response));
                 }
             }
@@ -5460,7 +5455,7 @@ impl NostrTransport {
             if let Ok(response) = self.process_ledger_response(&event) {
                 tracing::debug!(
                     "  -> response for request: {}...",
-                    &response.request_id[..16.min(response.request_id.len())]
+                    short(&response.request_id, 16)
                 );
                 responses.push(response);
             }
@@ -5719,7 +5714,7 @@ impl NostrTransport {
             let kind_num_for_span = event.kind.as_u16();
             let _span = tracing::debug_span!(
                 "handle_notification",
-                event_id = &event_id_short[..16],
+                event_id = short(&event_id_short, 16),
                 kind = kind_num_for_span,
             )
             .entered();
@@ -5732,7 +5727,7 @@ impl NostrTransport {
                         .unwrap()
                         .contains(&event_id_bytes)
                 {
-                    tracing::trace!(event_id = &event_id_short[..16], "dedup'd duplicate");
+                    tracing::trace!(event_id = short(&event_id_short, 16), "dedup'd duplicate");
                     return false;
                 }
             }
@@ -5920,7 +5915,7 @@ impl NostrTransport {
 
         tracing::trace!(
             "Received ledger update: ledger={}, seq={}, hash={}",
-            &ledger_id[..16],
+            short(&ledger_id, 16),
             update.sequence_number,
             &hex::encode(update.content_hash)[..16]
         );
@@ -6016,7 +6011,7 @@ impl NostrTransport {
                 let content = rumor["content"].as_str().unwrap_or("").to_string();
                 tracing::debug!(
                     "Gift-unwrapped request from {}...",
-                    &real_sender[..16.min(real_sender.len())]
+                    short(&real_sender, 16)
                 );
                 (rumor_tags, content, real_sender, true)
             }
@@ -6226,7 +6221,7 @@ impl NostrTransport {
                     .insert(request_id.clone(), responder.to_hex());
                 tracing::warn!(
                     "dropped a response to {}... from {}: not who we asked",
-                    &request_id[..16.min(request_id.len())],
+                    short(&request_id, 16),
                     &responder.to_hex()[..16]
                 );
                 return Err(Error::Nostr("response from a stranger".to_string()));
@@ -6235,7 +6230,7 @@ impl NostrTransport {
 
         tracing::trace!(
             "Received ledger response: request={}, status={}, event={}",
-            &request_id[..16.min(request_id.len())],
+            short(&request_id, 16),
             status,
             &event.id.to_hex()[..16]
         );
@@ -6278,8 +6273,8 @@ impl NostrTransport {
         tracing::warn!(
             "Received fraud proof: type={:?}, accused={}, ledger={}, from={}",
             broadcast.proof.proof_type,
-            &broadcast.proof.accused[..16.min(broadcast.proof.accused.len())],
-            &broadcast.proof.ledger_id[..16.min(broadcast.proof.ledger_id.len())],
+            short(&broadcast.proof.accused, 16),
+            short(&broadcast.proof.ledger_id, 16),
             &event.pubkey.to_hex()[..16]
         );
 

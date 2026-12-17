@@ -242,13 +242,13 @@ impl LedgerActor {
                 if existing.operator_digest() == update.operator_digest() {
                     tracing::debug!(
                         "LedgerActor[{}…] dropping a copy of seq {} altered where its operator's signature does not reach",
-                        &self.ledger_id[..16.min(self.ledger_id.len())],
+                        crate::nostr::short(&self.ledger_id, 16),
                         update.sequence_number
                     );
                 } else if update.verify_operator_signature().is_ok() {
                     tracing::warn!(
                         "LedgerActor[{}…] equivocation at seq {}: existing content {} vs new {}",
-                        &self.ledger_id[..16.min(self.ledger_id.len())],
+                        crate::nostr::short(&self.ledger_id, 16),
                         update.sequence_number,
                         hex::encode(&existing.content_hash[..8]),
                         hex::encode(&update.content_hash[..8])
@@ -257,7 +257,7 @@ impl LedgerActor {
                 } else {
                     tracing::debug!(
                         "LedgerActor[{}…] dropping an update at seq {} whose operator signature does not verify",
-                        &self.ledger_id[..16.min(self.ledger_id.len())],
+                        crate::nostr::short(&self.ledger_id, 16),
                         update.sequence_number
                     );
                 }
@@ -272,7 +272,7 @@ impl LedgerActor {
         if update.sequence_number != expected_seq {
             tracing::trace!(
                 "LedgerActor[{}…] dropping seq {} (expected {})",
-                &self.ledger_id[..16.min(self.ledger_id.len())],
+                crate::nostr::short(&self.ledger_id, 16),
                 update.sequence_number,
                 expected_seq
             );
@@ -282,7 +282,7 @@ impl LedgerActor {
         if update.previous_hash != expected_prev {
             tracing::warn!(
                 "LedgerActor[{}…] chain-break at seq {}: previous_hash {} vs tip {}",
-                &self.ledger_id[..16.min(self.ledger_id.len())],
+                crate::nostr::short(&self.ledger_id, 16),
                 update.sequence_number,
                 hex::encode(&update.previous_hash[..8]),
                 hex::encode(&expected_prev[..8])
@@ -295,7 +295,7 @@ impl LedgerActor {
             Err(e) => {
                 tracing::warn!(
                     "LedgerActor[{}…] decode failed at seq {}: {}",
-                    &self.ledger_id[..16.min(self.ledger_id.len())],
+                    crate::nostr::short(&self.ledger_id, 16),
                     update.sequence_number,
                     e
                 );
@@ -311,7 +311,7 @@ impl LedgerActor {
         {
             tracing::warn!(
                 "LedgerActor[{}…] refused: {}",
-                &self.ledger_id[..16.min(self.ledger_id.len())],
+                crate::nostr::short(&self.ledger_id, 16),
                 why
             );
             drop(ledger);
@@ -374,7 +374,7 @@ impl LedgerActor {
             Err(e) => {
                 tracing::warn!(
                     "LedgerActor[{}…] apply_and_check failed at seq {}: {}",
-                    &self.ledger_id[..16.min(self.ledger_id.len())],
+                    crate::nostr::short(&self.ledger_id, 16),
                     update.sequence_number,
                     e
                 );
@@ -424,7 +424,7 @@ impl LedgerActor {
         if let Err(e) = self.handler.persist_ledger_to_disk(&self.ledger_id) {
             tracing::warn!(
                 "LedgerActor[{}…] persist_ledger_to_disk seq {} failed: {}",
-                &self.ledger_id[..16.min(self.ledger_id.len())],
+                crate::nostr::short(&self.ledger_id, 16),
                 update.sequence_number,
                 e
             );
@@ -462,7 +462,7 @@ impl LedgerActor {
             Err(e) => {
                 tracing::trace!(
                     "LedgerActor[{}…] fork update decode failed at seq {}: {}",
-                    &self.ledger_id[..16.min(self.ledger_id.len())],
+                    crate::nostr::short(&self.ledger_id, 16),
                     update.sequence_number,
                     e
                 );
@@ -485,7 +485,7 @@ impl LedgerActor {
             )) {
                 tracing::trace!(
                     "LedgerActor[{}…] MaybeConfiscate outbox send failed: {}",
-                    &self.ledger_id[..16.min(self.ledger_id.len())],
+                    crate::nostr::short(&self.ledger_id, 16),
                     e
                 );
             }
@@ -613,7 +613,7 @@ impl LedgerActor {
                     tracing::warn!(
                         "LedgerActor[{}…] re-staging seq {}: drafted at block_height {}, our tip is {} ({}); \
                          the draft is unsigned, so it is re-dated rather than resent",
-                        &self.ledger_id[..16.min(self.ledger_id.len())],
+                        crate::nostr::short(&self.ledger_id, 16),
                         staged.update.sequence_number,
                         draft_height,
                         h,
@@ -685,7 +685,7 @@ impl LedgerActor {
         .map_err(|e| {
             format!(
                 "LedgerActor[{}…] seq {} not persisted ({}); not publishing it",
-                &self.ledger_id[..16.min(self.ledger_id.len())],
+                crate::nostr::short(&self.ledger_id, 16),
                 update_for_return.sequence_number,
                 e
             )
@@ -729,7 +729,7 @@ impl LedgerActor {
     pub async fn run(mut self) {
         tracing::info!(
             "LedgerActor[{}…] starting",
-            &self.ledger_id[..16.min(self.ledger_id.len())]
+            crate::nostr::short(&self.ledger_id, 16)
         );
         while let Some(event) = self.inbox.recv().await {
             match event {
@@ -752,7 +752,7 @@ impl LedgerActor {
         }
         tracing::info!(
             "LedgerActor[{}…] inbox closed; exiting",
-            &self.ledger_id[..16.min(self.ledger_id.len())]
+            crate::nostr::short(&self.ledger_id, 16)
         );
     }
 }

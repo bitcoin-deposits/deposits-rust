@@ -786,8 +786,8 @@ impl crate::node::Node {
         {
             Ok(_) => tracing::info!(
                 "published the arm manifest of {}'s {} (round {}): {} arms",
-                &ledger_id[..8.min(ledger_id.len())],
-                &txid.to_string()[..16],
+                crate::nostr::short(&ledger_id, 8),
+                crate::nostr::short(&txid.to_string(), 16),
                 round,
                 arms.len()
             ),
@@ -795,7 +795,7 @@ impl crate::node::Node {
                 // Tried again at the next chance: without it an honest confiscation may not be
                 // the rebuild.
                 sent.lock().unwrap().remove(&key);
-                tracing::warn!("arm manifest of {}: {:?}", &ledger_id[..8], e)
+                tracing::warn!("arm manifest of {}: {:?}", crate::nostr::short(&ledger_id, 8), e)
             }
         }
     }
@@ -1042,8 +1042,8 @@ impl crate::node::Node {
             Ok(Ok(arms)) => self.publish_arm_manifest(ledger_id, spend, 1, &arms).await,
             Ok(Err(e)) => tracing::info!(
                 "arm manifest of {}'s {}: no rebuild ({})",
-                &ledger_id[..8.min(ledger_id.len())],
-                &spend.compute_txid().to_string()[..16],
+                crate::nostr::short(&ledger_id, 8),
+                crate::nostr::short(&spend.compute_txid().to_string(), 16),
                 e
             ),
             Err(_) => {}
@@ -1082,13 +1082,13 @@ impl crate::node::Node {
                     Ok(i) => {
                         tracing::info!(
                             "{}'s spend {} rebuilds from its arm manifest ({} arms)",
-                            &id_log[..8.min(id_log.len())],
-                            &tx.compute_txid().to_string()[..16],
+                            crate::nostr::short(&id_log, 8),
+                            crate::nostr::short(&tx.compute_txid().to_string(), 16),
                             manifests[i].manifest.len()
                         );
                         return Ok(());
                     }
-                    Err(e) => tracing::debug!("{}: {}", &id_log[..8.min(id_log.len())], e),
+                    Err(e) => tracing::debug!("{}: {}", crate::nostr::short(&id_log, 8), e),
                 }
             }
             rebuild_matching(&*chain, &lid, &updates, network, &tx, height, &grounds)
@@ -1102,8 +1102,8 @@ impl crate::node::Node {
             Ok(Err(why)) => {
                 tracing::info!(
                     "spend {} of {}'s vault is not its confiscation rebuilt from public state: {}",
-                    &txid.to_string()[..16],
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&txid.to_string(), 16),
+                    crate::nostr::short(&ledger_id, 16),
                     why
                 );
                 false

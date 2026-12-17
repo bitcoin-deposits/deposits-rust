@@ -488,8 +488,8 @@ impl crate::Node {
                     if relay.is_empty() {
                         tracing::warn!(
                             "vault watch: no relay history for {}; holding the spend {} to judge again",
-                            &theft.ledger_id[..8.min(theft.ledger_id.len())],
-                            &theft.spend.tx.compute_txid().to_string()[..16],
+                            crate::nostr::short(&theft.ledger_id, 8),
+                            crate::nostr::short(&theft.spend.tx.compute_txid().to_string(), 16),
                         );
                         hold = Some(
                             hold.map_or(theft.spend.height, |h: u32| h.min(theft.spend.height)),
@@ -499,16 +499,16 @@ impl crate::Node {
                     if self.spend_answered(&theft, &anchor, relay).await {
                         tracing::info!(
                             "vault watch: {}'s spend {} is answered by its anchor",
-                            &theft.ledger_id[..8.min(theft.ledger_id.len())],
-                            &theft.spend.tx.compute_txid().to_string()[..16],
+                            crate::nostr::short(&theft.ledger_id, 8),
+                            crate::nostr::short(&theft.spend.tx.compute_txid().to_string(), 16),
                         );
                         continue;
                     }
                     tracing::warn!(
                         "VAULT SPEND CHALLENGED: ledger {}'s reserves were spent by {}, anchored at \
                          {}, and nothing we hold answers it; challenging ({} signers)",
-                        &theft.ledger_id[..8.min(theft.ledger_id.len())],
-                        &theft.spend.tx.compute_txid().to_string()[..16],
+                        crate::nostr::short(&theft.ledger_id, 8),
+                        crate::nostr::short(&theft.spend.tx.compute_txid().to_string(), 16),
                         &hex::encode(anchor)[..16],
                         theft.signers.len(),
                     );
@@ -516,8 +516,8 @@ impl crate::Node {
                     tracing::warn!(
                         "VAULT SPEND: ledger {}'s reserves were spent by {}, which carries no \
                          anchor: theft on its face; {} signers",
-                        &theft.ledger_id[..8.min(theft.ledger_id.len())],
-                        &theft.spend.tx.compute_txid().to_string()[..16],
+                        crate::nostr::short(&theft.ledger_id, 8),
+                        crate::nostr::short(&theft.spend.tx.compute_txid().to_string(), 16),
                         theft.signers.len(),
                     );
                 }
@@ -766,15 +766,15 @@ impl crate::Node {
                     if let Err(e) = verify_uncredited_migration(&proof, &receiver, &*self.wallet, &view) {
                         tracing::warn!(
                             "uncredited-migration proof against {} does not verify: {}",
-                            &rid[..8],
+                            crate::nostr::short(&rid, 8),
                             e
                         );
                         continue;
                     }
                     tracing::warn!(
                         "UNCREDITED MIGRATION: {} has not credited {}'s migration; proof broadcast",
-                        &rid[..8],
-                        &id[..8]
+                        crate::nostr::short(&rid, 8),
+                        crate::nostr::short(&id, 8)
                     );
                     self.migrations_done.lock().unwrap().insert(key);
                     let b = FraudBroadcast {
@@ -915,14 +915,14 @@ impl crate::Node {
                 if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet, &super::request_handlers::dormancy::MigrationView(Vec::new())) {
                     tracing::warn!(
                         "unhonoured-obligation proof on {} does not verify: {}",
-                        &id[..8],
+                        crate::nostr::short(&id, 8),
                         e
                     );
                     continue;
                 }
                 tracing::warn!(
                     "UNHONOURED OBLIGATION: {}'s new operator left an obligation's residue uncredited; proof broadcast",
-                    &id[..8]
+                    crate::nostr::short(&id, 8)
                 );
                 self.migrations_done.lock().unwrap().insert(key);
                 let b = FraudBroadcast {
@@ -1100,8 +1100,8 @@ impl crate::Node {
             .await;
         tracing::info!(
             "vault watch: challenge of {}'s spend recorded on our ledger {} at seq {}",
-            &theft.ledger_id[..8.min(theft.ledger_id.len())],
-            &own[..8],
+            crate::nostr::short(&theft.ledger_id, 8),
+            crate::nostr::short(&own, 8),
             u.sequence_number
         );
         Some(hex::encode(u.tlv_encode()))
@@ -1182,7 +1182,7 @@ impl crate::Node {
                 };
                 tracing::info!(
                     "answering the challenge of {}'s spend {}: its rotation's QuorumBegin (seq {})",
-                    &id[..8],
+                    crate::nostr::short(&id, 8),
                     &hex::encode(&txid)[..16],
                     answer.sequence_number
                 );
@@ -1256,7 +1256,7 @@ impl crate::Node {
         }
         tracing::info!(
             "answering the challenge of {}'s spend {}: its confiscation's dispute ({} updates)",
-            &id[..8.min(id.len())],
+            crate::nostr::short(&id, 8),
             &hex::encode(txid)[..16],
             answer.len()
         );
@@ -1299,7 +1299,7 @@ impl crate::Node {
                         tracing::warn!(
                             "VAULT SPEND JUDGEMENT DISAGREES WITH OUR OWN CONDUCT: spend {} is one \
                              we signed; no proof against ourselves",
-                            &spend_txid[..16]
+                            crate::nostr::short(&spend_txid, 16)
                         );
                     }
                     continue;
@@ -1314,7 +1314,7 @@ impl crate::Node {
                     tracing::warn!(
                         "vault spend: {} signed it; proof against its ledger {}",
                         hex::encode(&x.serialize()[..4]),
-                        &t[..8.min(t.len())]
+                        crate::nostr::short(&t, 8)
                     );
                     let b = proof_against(&pk, &t, theft, lapsed);
                     match self.publish_fraud_proof(&b).await {

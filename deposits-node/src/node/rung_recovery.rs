@@ -486,7 +486,7 @@ impl Node {
             tracing::info!(
                 "rotation of {}...: the QuorumBegin at seq {} was recorded and never executed; \
                  its {} rungs rebuilt from the ledger (rung 0 {}), gathering their signatures",
-                &ledger_id[..16.min(ledger_id.len())],
+                crate::nostr::short(&ledger_id, 16),
                 qb.sequence_number,
                 plan.rungs.len(),
                 plan.rungs[0].compute_txid()

@@ -565,7 +565,7 @@ impl Node {
             tracing::debug!(
                 "Signed update seq={} for ledger {}",
                 update.sequence_number,
-                &ledger_id[..16.min(ledger_id.len())]
+                crate::nostr::short(&ledger_id, 16)
             );
         }
 
@@ -766,7 +766,7 @@ impl Node {
             });
         tracing::debug!(
             "ensure_actor_for: spawned actor for ledger {}",
-            &ledger_id[..16.min(ledger_id.len())]
+            crate::nostr::short(&ledger_id, 16)
         );
     }
 
@@ -889,7 +889,7 @@ impl Node {
             if let Err(e) = self.handler.persist_ledger_to_disk(ledger_id) {
                 tracing::warn!(
                     "Failed to persist dirty ledger {}: {}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    crate::nostr::short(&ledger_id, 16),
                     e
                 );
             }
@@ -924,7 +924,7 @@ impl Node {
 
         // Broadcast to Nostr
         let event_id = self.nostr.broadcast_ledger_update(&update).await?;
-        tracing::debug!("Broadcast update seq={} to Nostr: {}", seq, &event_id[..16]);
+        tracing::debug!("Broadcast update seq={} to Nostr: {}", seq, crate::nostr::short(&event_id, 16));
 
         Ok(event_id)
     }
@@ -961,7 +961,7 @@ impl Node {
                     tracing::debug!(
                         "Broadcast update seq={} to Nostr: {}",
                         update.sequence_number,
-                        &event_id[..16]
+                        crate::nostr::short(&event_id, 16)
                     );
                     count += 1;
                 }

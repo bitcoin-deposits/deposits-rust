@@ -130,7 +130,7 @@ impl Node {
         for u in ready {
             tracing::info!(
                 "Ledger {}...: the gap before seq {} has closed; handling the update held for it",
-                &u.ledger_id[..16.min(u.ledger_id.len())],
+                crate::nostr::short(&u.ledger_id, 16),
                 u.update.sequence_number,
             );
             self.handle_ledger_update(u).await;

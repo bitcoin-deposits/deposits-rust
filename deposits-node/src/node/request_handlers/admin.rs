@@ -556,7 +556,7 @@ impl Node {
             .get("force")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let short = &ledger_id[..16.min(ledger_id.len())];
+        let short = crate::nostr::short(&ledger_id, 16);
         let refuse = |msg: String| (false, None, Some(msg));
 
         // Role + state snapshot under the ledgers lock.
@@ -747,7 +747,7 @@ impl Node {
                 None => {
                     return refuse(format!(
                         "ledger {} not found",
-                        &ledger_id[..16.min(ledger_id.len())]
+                        crate::nostr::short(&ledger_id, 16)
                     ))
                 }
                 Some(arc) => {
@@ -872,7 +872,7 @@ impl Node {
                 None => {
                     return refuse(format!(
                         "ledger {} not found",
-                        &ledger_id[..16.min(ledger_id.len())]
+                        crate::nostr::short(&ledger_id, 16)
                     ))
                 }
                 Some(arc) => {
@@ -1090,7 +1090,7 @@ impl Node {
                 None => {
                     return refuse(format!(
                         "ledger {} not found on this node",
-                        &ledger_id[..16.min(ledger_id.len())]
+                        crate::nostr::short(&ledger_id, 16)
                     ))
                 }
                 Some(arc) => {
