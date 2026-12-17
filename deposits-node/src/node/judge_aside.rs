@@ -17,8 +17,13 @@ use crate::nostr::FraudProofEvent;
 
 /// What one proof may hold the loop.
 const IN_LOOP: Duration = Duration::from_secs(5);
-/// What it may take beside it.
+/// What it may take beside it, others waiting for their turn.
 const ASIDE: Duration = Duration::from_secs(600);
+/// A proof about a ledger we hold: so long for each of its updates, if that is more, or its own
+/// members could not judge a theft on a ledger of more than some 220,000. (2.7 ms measured, on a busy
+/// host.) Our replica is as long as we have cosigned it, so a stranger cannot name a longer one.
+const ASIDE_PER_UPDATE: Duration = Duration::from_millis(5);
+const ASIDE_MOST: Duration = super::parked_proofs::PARK_TTL;
 /// How many wait to be verified there. What finds no room is read on the relays again.
 const ASIDE_WAITING: usize = 32;
 /// How long a verdict from there stands.
@@ -57,6 +62,21 @@ impl Aside {
         }
         true
     }
+}
+
+/// What a proof may take beside the loop, `held` being how many updates we hold of its ledger.
+fn aside_for(held: u64) -> Duration {
+    let held = u32::try_from(held).unwrap_or(u32::MAX);
+    ASIDE_PER_UPDATE
+        .saturating_mul(held)
+        .clamp(ASIDE, ASIDE_MOST)
+}
+
+#[test]
+fn a_long_ledger_we_hold_is_given_time() {
+    let secs = |held| aside_for(held).as_secs();
+    assert_eq!((secs(0), secs(100_000)), (600, 600));
+    assert_eq!((secs(840_000), secs(u64::MAX)), (4200, 7200));
 }
 
 impl Node {
@@ -113,9 +133,15 @@ impl Node {
                     next
                 };
                 let verify = node.verify_fraud_broadcast_locally(&fp.broadcast);
-                let verdict = tokio::time::timeout(ASIDE, verify).await.unwrap_or_else(|_| {
+                let held = {
+                    let id = &fp.broadcast.proof.ledger_id;
+                    let ledger = node.handler.ledgers.lock().unwrap().get(id).cloned();
+                    ledger.map_or(0, |l| l.read().unwrap().next_sequence())
+                };
+                let time = aside_for(held);
+                let verdict = tokio::time::timeout(time, verify).await.unwrap_or_else(|_| {
                     let no = deposits_core::fraud::NO_VERDICT;
-                    Err(format!("{no}not verified within {ASIDE:?}"))
+                    Err(format!("{no}not verified within {time:?}"))
                 });
                 let mut aside = node.aside.lock().unwrap();
                 let now = Instant::now();
