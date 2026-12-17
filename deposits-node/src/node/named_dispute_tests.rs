@@ -2188,7 +2188,7 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
         s.dispute(i, s.tip).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    s.mine(1);
+    s.mine(6); // the arm window closes
     let marked = || s.ms.iter().filter(|m| m.node.lottery_completed(&s.id)).count();
     let claim_pass = async || {
         for m in &s.ms {
