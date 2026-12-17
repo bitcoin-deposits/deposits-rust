@@ -5176,6 +5176,18 @@ impl NostrTransport {
     /// Every event `base_filter` matches, and whether a relay answered it to the end: the library
     /// returns what had come when its time was up, or the connection went, as if it were all.
     async fn fetch_history(&self, base_filter: Filter) -> Result<(Vec<Event>, bool), Error> {
+        let mut all: Vec<Event> = Vec::new();
+        let whole = self.history_pages(base_filter, |page| all.extend(page)).await?;
+        Ok((all, whole))
+    }
+
+    /// [`Self::fetch_history`], each page given to `take` as it comes, newest first: hundreds of
+    /// thousands of events are gigabytes.
+    async fn history_pages(
+        &self,
+        base_filter: Filter,
+        mut take: impl FnMut(Vec<Event>),
+    ) -> Result<bool, Error> {
         const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
         let connected = self.history_connections().await;
         let mut in_time = true;
@@ -5188,7 +5200,6 @@ impl NostrTransport {
         // before this.
         const MAX_PAGES: u32 = 10_000;
 
-        let mut all: Vec<Event> = Vec::new();
         let mut seen: std::collections::HashSet<EventId> = std::collections::HashSet::new();
         let mut until: Option<Timestamp> = None;
         let mut stalls = 0u32;
@@ -5213,17 +5224,18 @@ impl NostrTransport {
             }
 
             let mut oldest: Option<u64> = None;
-            let mut fresh = 0usize;
+            let mut page = Vec::new();
             for event in events.into_iter() {
                 let ts = event.created_at.as_u64();
                 if oldest.is_none() || ts < oldest.unwrap() {
                     oldest = Some(ts);
                 }
                 if seen.insert(event.id) {
-                    all.push(event);
-                    fresh += 1;
+                    page.push(event);
                 }
             }
+            let fresh = page.len();
+            take(page);
 
             pages += 1;
             match plan_paged_fetch(fresh, oldest, pages, MAX_PAGES, &mut stalls) {
@@ -5237,8 +5249,7 @@ impl NostrTransport {
         }
 
         let still = self.history_connections().await;
-        let whole = in_time && !connected.is_disjoint(&still);
-        Ok((all, whole))
+        Ok(in_time && !connected.is_disjoint(&still))
     }
 
     /// [`Self::fetch_ledger_updates`] from `since` (a `created_at`, inclusive) on, with the newest
@@ -5289,6 +5300,35 @@ impl NostrTransport {
         }
         self.fetch_ledger_advertisement_by(ledger_id, self.operator_author_pubkey()?)
             .await
+    }
+
+    /// [`Self::fetch_ledger_updates_since`], with what the events carry given to `take` a page at a
+    /// time, as it came: not checked, newest first.
+    pub async fn ledger_history_pages(
+        &self,
+        ledger_id: &str,
+        since: Option<u64>,
+        mut take: impl FnMut(Vec<Vec<u8>>),
+    ) -> Result<Option<u64>, Error> {
+        use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
+        if let Some(ts) = since {
+            filter = filter.since(Timestamp::from(ts));
+        }
+        let mut newest = None;
+        let whole = self
+            .history_pages(filter, |page| {
+                newest = newest.max(page.iter().map(|e| e.created_at.as_u64()).max());
+                let carried = page.iter().filter_map(|e| BASE64.decode(&e.content).ok());
+                take(carried.collect())
+            })
+            .await?;
+        if newest.is_none() && !whole {
+            return Err(Error::Nostr("no relay answered".into()));
+        }
+        Ok(newest.filter(|_| whole))
     }
 
     /// The newest advertisement of `ledger_id` that `author` itself signed. Anyone may publish

@@ -828,7 +828,7 @@ pub fn quorum_backed_accept(
     }
     let majority = |u: &crate::types::SignedLedgerUpdate| {
         use bitcoin::secp256k1::{schnorr::Signature, Message};
-        let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+        let secp = crate::signature_utils::verifier();
         let mut seen: Vec<PublicKey> = Vec::new();
         for c in &u.cosignatures {
             if !members.contains(&c.cosigner_pubkey) || seen.contains(&c.cosigner_pubkey) {
@@ -893,9 +893,9 @@ pub fn pk_key_path_spk(descriptor: &str) -> Option<bitcoin::ScriptBuf> {
         return None;
     }
     let pk = PublicKey::from_slice(&hex::decode(hex_key).ok()?).ok()?;
-    let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+    let secp = crate::signature_utils::verifier();
     Some(bitcoin::ScriptBuf::new_p2tr(
-        &secp,
+        secp,
         pk.x_only_public_key().0,
         None,
     ))

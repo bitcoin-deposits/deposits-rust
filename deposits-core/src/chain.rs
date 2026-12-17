@@ -3,7 +3,7 @@
 //! ([`crate::acceptance`]). A node rebuilds a replica with this and a wallet reads a ledger with
 //! it ([`verified_ledger`]); what it leaves out is, to both, absent.
 
-pub use crate::chain_reader::{Reader, Taken, MAX_STRANGERS};
+pub use crate::chain_reader::{KeptReader, Reader, Taken, MAX_STRANGERS};
 
 /// The `LedgerOpen` fields of the genesis of `ledger_id` among `updates`. Anyone can sign a
 /// `LedgerOpen` of its own and publish it under this ledger's tag: the one that opens this ledger
@@ -211,10 +211,26 @@ pub fn valid_chain_from_genesis(
     reserves_id: &str,
     genesis_block: u32,
 ) -> Vec<crate::SignedLedgerUpdate> {
-    valid_steps(updates, &banned, operator_id, reserves_id, genesis_block, None).0
+    let genesis = genesis_of(operator_id, reserves_id, genesis_block);
+    valid_steps(updates, &banned, genesis, None, None).0
 }
 
-/// Every branch is folded from genesis, each update judged once on the state below it: by whoever
+/// The ledger before its `LedgerOpen`.
+pub(crate) fn genesis_of(
+    operator_id: bitcoin::secp256k1::PublicKey,
+    reserves_id: &str,
+    genesis_block: u32,
+) -> Box<crate::ledger::Ledger> {
+    Box::new(crate::ledger::Ledger::new(
+        operator_id,
+        reserves_id.to_string(),
+        crate::ledger::LedgerRole::Partner,
+        Vec::new(),
+        genesis_block,
+    ))
+}
+
+/// Every branch is folded from `base` (the ledger after `last`; `None`: before its genesis), each update judged once on the state below it: by whoever
 /// may write it there, cosigned at its tier ([`crate::acceptance`]), taken by its dispute state, and
 /// applying; for a reader (`reader`), breaking no rule. One refused is absent, with what stands on it, so it
 /// neither counts towards a branch's length nor lends it an acquire, and any number of them cost
@@ -222,23 +238,22 @@ pub fn valid_chain_from_genesis(
 /// was tried on it. (Until 2026-12 the walk chose first and validated after, and gave up past 64
 /// refusals with what came before the next one: 65 forged custody changes, by anybody at a fork
 /// point or by the deposed operator on its own branch, left a reader with the deposed operator.)
-fn valid_steps(
+pub(crate) fn valid_steps(
     updates: &[crate::SignedLedgerUpdate],
     banned: &std::collections::HashSet<[u8; 32]>,
-    operator_id: bitcoin::secp256k1::PublicKey,
-    reserves_id: &str,
-    genesis_block: u32,
+    base: Box<crate::ledger::Ledger>,
+    last: Option<&crate::SignedLedgerUpdate>,
     reader: Option<&mut Examined>,
 ) -> (
     Vec<crate::SignedLedgerUpdate>,
     Option<Box<crate::ledger::Ledger>>,
 ) {
-    use crate::ledger::{Ledger, LedgerRole};
+    use crate::ledger::Ledger;
     use crate::messages::LedgerOperation;
     use crate::TlvDecode;
     type U = crate::SignedLedgerUpdate;
     struct Step<'a> {
-        /// `None`: below the genesis.
+        /// `None`: where the walk starts.
         u: Option<&'a U>,
         below: usize,
         /// The state after `u`, until the last branch on it takes it over.
@@ -271,11 +286,14 @@ fn valid_steps(
             by_prev.entry(u.previous_hash).or_default().push((u, hash));
         }
     }
-    let id = hex::encode(crate::types::LedgerState::compute_ledger_id(
-        &operator_id,
-        reserves_id,
-        genesis_block,
-    ));
+    let id = match last {
+        Some(u) => hex::encode(u.ledger_id),
+        None => hex::encode(crate::types::LedgerState::compute_ledger_id(
+            &base.state.operator_key,
+            &base.state.reserves_key,
+            base.state.genesis_block,
+        )),
+    };
     // How many updates stand on each, refused or not.  The branch with the most goes last and takes
     // the state over, so of n updates at most log2(n) states are kept at a time: a member can
     // enter a dispute at every update of a long ledger, and each would have kept one.
@@ -301,18 +319,11 @@ fn valid_steps(
         }
         took.into_iter()
     };
-    let genesis = Box::new(Ledger::new(
-        operator_id,
-        reserves_id.to_string(),
-        LedgerRole::Partner,
-        Vec::new(),
-        genesis_block,
-    ));
     let mut steps = vec![Step {
         u: None,
         below: 0,
-        todo: next(&genesis, None, &[0; 32]),
-        ledger: Some(genesis),
+        todo: next(&base, last, &last.map_or([0; 32], |u| u.chain_hash())),
+        ledger: Some(base),
         acquires: false,
         best: None,
         place: 0,
@@ -569,7 +580,8 @@ pub(crate) fn ledger_of_authentic_but(
             )
         })?;
     let none = Default::default();
-    match valid_steps(&of_it, &none, operator, &reserves, genesis_block, Some(known)) {
+    let genesis = genesis_of(operator, &reserves, genesis_block);
+    match valid_steps(&of_it, &none, genesis, None, Some(known)) {
         (chain, Some(mut ledger)) => {
             ledger.history = chain;
             Ok(*ledger)
