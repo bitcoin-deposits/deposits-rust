@@ -7,6 +7,9 @@
 #[path = "../bin/htlc-agent.rs"]
 #[allow(dead_code)]
 mod courier;
+#[path = "../bin/deposit-bot.rs"]
+#[allow(dead_code)]
+mod deposit_bot;
 
 use super::acquisition_tests::{kp, with_vault};
 use super::bridge_tests::{funded, until, START};
@@ -567,4 +570,87 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
         w.balance(&w.b, w.wallet_deposit) == (b0 - 2_001_000, 0)
     })
     .await;
+}
+
+/// `deposit-bot` pays a deposit on another ledger by an invoice it asks that ledger's operator
+/// for. A stranger answers before it does, with its own invoice: the bot signed the payment of whatever
+/// the first answer to its request's public id said, at the amount and fee the answer named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_pays_no_invoice_a_stranger_answers_with() {
+    use crate::nostr::{TAG_EVENT_REF, TAG_LEDGER_REQ};
+    use nostr_sdk::prelude::*;
+    let w = World::new().await;
+    let dir = w.dir.join("wallet");
+    let deposits = serde_json::json!([
+        { "alias": "me", "ledger_id": w.a.id, "key_index": 0 },
+        { "alias": "peer", "ledger_id": w.b.id, "key_index": 1 },
+    ]);
+    std::fs::write(dir.join("deposits.json"), deposits.to_string()).unwrap();
+
+    let sk = kp(66).secret_key();
+    let theirs = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+        .description("x".into())
+        .payment_hash(sha256::Hash::hash(&[6; 32]))
+        .payment_secret(lightning_invoice::PaymentSecret([1; 32]))
+        .duration_since_epoch(Duration::from_secs(deposits_wallet::forward::now_unix()))
+        .min_final_cltv_expiry_delta(18)
+        .amount_milli_satoshis(40_000_000)
+        .build_signed(|m| Secp256k1::new().sign_ecdsa_recoverable(m, &sk))
+        .unwrap()
+        .to_string();
+    let hash = sha256::Hash::hash(&[6; 32]).to_string();
+    let client = Client::builder().signer(Keys::generate()).build();
+    client.add_relay(w.net.relay.as_str()).await.unwrap();
+    client.connect_with_timeout(Duration::from_secs(10)).await;
+    let mut seen = client.notifications();
+    let requests = Filter::new().kind(Kind::Custom(20101));
+    client.subscribe(vec![requests], None).await.unwrap();
+
+    let args = [
+        "deposit-bot",
+        "--relay",
+        &w.net.relay,
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "--alias",
+        "me",
+        "--interval-ms",
+        "400",
+        "--bitcoin-cli",
+        &format!("cat {} #", w.dir.join("tip").display()),
+    ]
+    .map(String::from);
+    // The peer's operator is slower than the stranger: here, away.
+    w.b.op.node.nostr.disconnect().await;
+    let _bot = Courier::run(move || async move { deposit_bot::run(&args).await });
+    let mut asked = 0;
+    let watch = async {
+        while asked < 3 {
+            let Ok(RelayPoolNotification::Event { event, .. }) = seen.recv().await else {
+                continue;
+            };
+            let tag = |k: TagKind| event.tags.iter().find(|t| t.kind() == k)?.content();
+            let action = tag(TagKind::custom("action")).unwrap_or("");
+            assert_ne!(action, "pay_invoice", "signed: {}", event.content);
+            let answer = match action {
+                "make_invoice" => serde_json::json!({
+                    "invoice": theirs, "payment_hash": hash, "amount_msat": 40_000_000,
+                }),
+                "quote_invoice" => serde_json::json!({ "total_fee_msats": 5_000_000 }),
+                _ => continue,
+            };
+            asked += u32::from(action == "make_invoice");
+            let answer = serde_json::json!({ "success": true, "result": answer }).to_string();
+            let ledger = tag(TagKind::SingleLetter(TAG_LEDGER_REQ)).unwrap();
+            let answer = EventBuilder::new(Kind::Custom(20102), answer)
+                .tag(Tag::custom(
+                    TagKind::SingleLetter(TAG_EVENT_REF),
+                    [event.id.to_hex()],
+                ))
+                .tag(Tag::custom(TagKind::SingleLetter(TAG_LEDGER_REQ), [ledger]));
+            client.send_event_builder(answer).await.unwrap();
+        }
+    };
+    let watched = tokio::time::timeout(Duration::from_secs(100), watch).await;
+    assert!(watched.is_ok(), "the bot asked for no invoice");
 }
