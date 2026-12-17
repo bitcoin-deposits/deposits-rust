@@ -407,6 +407,39 @@ async fn a_ledger_without_its_genesis_is_unverified() {
     assert!(view.is_member(&kp(11).public_key()) && !view.is_member(&kp(67).public_key()));
 }
 
+/// An event says itself when it was made. One dated ahead of now (a stranger's, for nothing) had
+/// the reader ask from then on, so that it read nothing newer until that day came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_event_dated_ahead_does_not_deafen_a_reader() {
+    let net = TestNet::new(100).await;
+    let c = ledger(&net, &members(), 2);
+    let next = c.updates.len() - 1;
+    let w = publisher(&net).await;
+    publish_old(&net, &c.updates[..next]).await;
+    let mut view = LedgerView::read(&w, &id(&c), None).await;
+    assert_eq!(view.verified().unwrap().state.sequence, next as u64 - 1);
+    let mut strangers = c.clone();
+    strangers.updates.truncate(next);
+    let seat = super::acquisition_tests::add(&c, &kp(66), &kp(67), &"ab".repeat(32), None);
+    strangers.push(&kp(66), seat, 100, &[]);
+    let ahead = nostr_sdk::Timestamp::now().as_u64() + 600;
+    publisher(&net)
+        .await
+        .broadcast_ledger_update_at(&strangers.updates[next], Some(ahead))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    view.refresh(&w).await;
+    publisher(&net)
+        .await
+        .broadcast_ledger_update(&c.updates[next])
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    view.refresh(&w).await;
+    assert_eq!(view.verified().unwrap().state.sequence, next as u64);
+}
+
 const CHAIN_VECTOR: &str = include_str!("../../tests/vectors/verified_chain.json");
 
 fn hexes(us: &[SignedLedgerUpdate]) -> Vec<String> {
@@ -1121,4 +1154,182 @@ async fn a_running_node_has_no_second_reader_until_it_waits() {
         r.answer(&late, 2).await;
     });
     heard.unwrap();
+}
+
+/// A relay connection that can be cut: a proxy before `relay`. Its URL, and what cuts every
+/// connection open through it (a new one may be made, once `open` says so).
+async fn cuttable(relay: &str) -> (String, tokio::sync::watch::Sender<bool>) {
+    let to = relay.trim_start_matches("ws://").to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (open, is_open) = tokio::sync::watch::channel(true);
+    tokio::spawn(async move {
+        while let Ok((mut a, _)) = listener.accept().await {
+            let (to, mut is_open) = (to.clone(), is_open.clone());
+            tokio::spawn(async move {
+                if !*is_open.borrow() {
+                    return;
+                }
+                let mut b = tokio::net::TcpStream::connect(to).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+                    _ = is_open.wait_for(|o| !o) => {}
+                }
+            });
+        }
+    });
+    (url, open)
+}
+
+/// Relays that cannot be reached have not answered. (The library gives an empty list, at once,
+/// and it was read as "nothing new": a wallet told its user that a payment which had gone through
+/// was not on the ledger.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_is_away_is_not_one_with_nothing_new() {
+    let net = TestNet::new(100).await;
+    let (url, open) = cuttable(&net.relay).await;
+    let c = ledger(&net, &members(), 2);
+    let next = c.updates.len() - 1;
+    publish_old(&net, &c.updates[..next]).await;
+    let t = crate::nostr::NostrTransport::new(kp(9).secret_key(), vec![url])
+        .await
+        .unwrap();
+    let mut view = LedgerView::read(&t, &id(&c), None).await;
+    assert_eq!(view.verified().unwrap().state.sequence, next as u64 - 1);
+    assert_eq!(view.unanswered, None);
+    view.refresh(&t).await;
+    assert_eq!(view.unanswered, None, "it answers, and has nothing new");
+
+    open.send(false).unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    publisher(&net)
+        .await
+        .broadcast_ledger_update(&c.updates[next])
+        .await
+        .unwrap();
+    view.refresh(&t).await;
+    assert!(view.unanswered.is_some(), "no answer passed for an empty one");
+    assert!(view.verified().is_some(), "what it had read stands");
+
+    open.send(true).unwrap();
+    let began = std::time::Instant::now();
+    while view.verified().unwrap().state.sequence < next as u64 {
+        assert!(began.elapsed().as_secs() < 60, "never read again");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        view.refresh(&t).await;
+    }
+    assert_eq!(view.unanswered, None);
+}
+
+/// A relay that does not finish: a proxy before `relay` that keeps back the end ("EOSE") of as many
+/// answers about ledger updates and fraud proofs as it is told to.
+async fn unfinishing(relay: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let to = relay.to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let keep_back = std::sync::Arc::new(AtomicUsize::new(0));
+    let left = keep_back.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (to, left) = (to.clone(), left.clone());
+            tokio::spawn(async move {
+                let a = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let (b, _) = tokio_tungstenite::connect_async(to).await.unwrap();
+                let ((mut a_out, mut a_in), (mut b_out, mut b_in)) = (a.split(), b.split());
+                let mut histories = std::collections::HashSet::new();
+                loop {
+                    tokio::select! {
+                        m = a_in.next() => {
+                            let Some(Ok(m)) = m else { return };
+                            if let Ok(serde_json::Value::Array(v)) = serde_json::from_str(m.to_text().unwrap_or("")) {
+                                let kinds = v.get(2).map(|f| f["kinds"].to_string()).unwrap_or_default();
+                                if v[0] == "REQ" && (kinds == "[9100]" || kinds == "[9101]") {
+                                    histories.insert(v[1].to_string());
+                                }
+                            }
+                            if b_out.send(m).await.is_err() { return }
+                        }
+                        m = b_in.next() => {
+                            let Some(Ok(m)) = m else { return };
+                            if let Ok(serde_json::Value::Array(v)) = serde_json::from_str(m.to_text().unwrap_or("")) {
+                                let less = |n: usize| n.checked_sub(1);
+                                if v[0] == "EOSE" && histories.contains(&v[1].to_string())
+                                    && left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, less).is_ok() {
+                                    continue;
+                                }
+                            }
+                            if a_out.send(m).await.is_err() { return }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (url, keep_back)
+}
+
+/// A ledger that verifies from what came, when the relays did not finish, may have gone on since. No
+/// value is moved on it and no secret given away; a question is asked all the same, and so is what
+/// would be lost by waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_read_moves_no_value_and_holds_back_no_claim() {
+    use deposits_wallet::forward::{LockOutcome, Views};
+    use std::sync::atomic::Ordering::SeqCst;
+    let net = TestNet::new(100).await;
+    let mut c = funded(&net);
+    let m = members();
+    c.push(&kp(OP), lock(1), 32, &[&m[0], &m[1]]);
+    publish_old(&net, &c.updates).await;
+    let (url, keep_back) = unfinishing(&net.relay).await;
+    let w = crate::nostr::NostrTransport::new(kp(88).secret_key(), vec![url]).await.unwrap();
+    w.set_read_timeout(std::time::Duration::from_millis(400));
+    let lid = id(&c);
+    let dir = tempfile::tempdir().unwrap();
+    let whole = LedgerView::read(&w, &lid, None).await;
+    assert_eq!(whole.unanswered, None);
+    let views = Views::read(&w, &[lid.clone()], dir.path()).await;
+    let refresh = || views.refresh(&w, &lid);
+    let (payer, script) = (deposit(PAYER), format!("sha256({})", hash()));
+    assert_eq!(views.own_lock(&lid, &payer, &script).await, Ok(Some([1; 32])));
+    assert_eq!(views.outcome(&lid, &[9; 32]).await, LockOutcome::Absent);
+
+    keep_back.store(usize::MAX, SeqCst);
+    let mut old = LedgerView::read(&w, &lid, None).await;
+    assert_eq!(old.verified().unwrap().state.sequence, c.updates.len() as u64 - 1);
+    let refused = old.require("lock").unwrap_err().to_string();
+    assert!(refused.contains("may have gone on since"), "{refused}");
+    assert!(old.require_verified("show a history of it").is_ok());
+    assert_eq!(old.pending_lock(|_| true), None, "nothing is revealed against it");
+    assert!(watch_for_lock(&w, &lid, &hash(), deposit(US), AMOUNT, 0, 1).await.is_err());
+    refresh().await;
+    assert!(views.own_lock(&lid, &payer, &script).await.is_err(), "it would be made again");
+    assert_eq!(views.outcome(&lid, &[9; 32]).await, LockOutcome::Unread);
+    assert_eq!(views.outcome(&lid, &[1; 32]).await, LockOutcome::Pending);
+    let mut pages = w.fraud_proof_pages(&lid);
+    assert!(pages.next().await.is_err(), "not the end of the proofs there are");
+
+    let ask = |action: &'static str| {
+        let (w, lid) = (&w, &lid);
+        async move { w.request(lid, action, serde_json::json!({})).await.map_err(|e| e.to_string()) }
+    };
+    for action in ["transfer_lock", "withdraw", "pay_invoice", "make_offer", "make_invoice", "deposit_open"] {
+        let refused = ask(action).await.expect_err(action);
+        assert!(refused.contains(&format!("refusing to send {action}")), "{refused}");
+    }
+    for action in ["balance_query", "offer_status", "quote_invoice", "transfer_complete", "complete_offer", "exit_cancel", "delivery_embed"] {
+        ask(action).await.expect(action);
+    }
+
+    // cut once, the longer read is whole: nothing is refused
+    keep_back.store(1, SeqCst);
+    ask("transfer_lock").await.unwrap();
+    assert_eq!(keep_back.load(SeqCst), 0);
+    old.refresh(&w).await;
+    assert!(old.require("lock").is_ok());
+    assert_eq!(old.pending_lock(|_| true), Some([1; 32]));
+    refresh().await;
+    assert_eq!(views.outcome(&lid, &[9; 32]).await, LockOutcome::Absent);
+    assert!(pages.next().await.unwrap().is_none());
 }

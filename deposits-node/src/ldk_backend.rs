@@ -58,6 +58,65 @@ impl LdkBackendConfig {
     }
 }
 
+/// How long an `ldk-server-cli` call may take. It sets no limit of its own, and a server that
+/// takes the connection and does not answer held its caller for good: the bridge settles its
+/// hold invoices in a loop that asks the node first. Giving up says nothing about what the
+/// server did with the request.
+const CLI_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`Command::output`], killed and an error after `limit`.
+fn output_within(
+    cmd: &mut Command,
+    limit: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    fn all(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = tx.send(pipe.read_to_end(&mut bytes).map(|_| bytes));
+        });
+        rx
+    }
+    let stdout = all(child.stdout.take().expect("piped"));
+    let stderr = all(child.stderr.take().expect("piped"));
+    let end = std::time::Instant::now() + limit;
+    let rest = || end.saturating_duration_since(std::time::Instant::now());
+    let done = (|| {
+        let stdout = stdout.recv_timeout(rest()).ok()?;
+        let stderr = stderr.recv_timeout(rest()).ok()?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some((status, stdout, stderr)),
+                Ok(None) if !rest().is_zero() => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                _ => break None,
+            }
+        }
+    })();
+    let Some((status, stdout, stderr)) = done else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer in {limit:?}"),
+        ));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout?,
+        stderr: stderr?,
+    })
+}
+
 /// LDK Server client - uses ldk-server-cli binary
 pub struct LdkBackend {
     config: LdkBackendConfig,
@@ -93,8 +152,7 @@ impl LdkBackend {
 
         tracing::debug!("Running ldk-server-cli: {:?}", cmd);
 
-        let output = cmd
-            .output()
+        let output = output_within(&mut cmd, CLI_DEADLINE)
             .map_err(|e| Error::Protocol(format!("Failed to execute ldk-server-cli: {}", e)))?;
 
         if !output.status.success() {
@@ -730,5 +788,27 @@ mod tests {
     fn ldk_backend_implements_lightning_backend() {
         fn assert_backend<T: LightningBackend>() {}
         assert_backend::<LdkBackend>();
+    }
+
+    /// A server that takes the request and never answers: the caller gets an error, in time.
+    #[test]
+    fn a_cli_that_does_not_return_is_given_up() {
+        let within = |script: &str, ms| {
+            let limit = std::time::Duration::from_millis(ms);
+            output_within(Command::new("sh").args(["-c", script]), limit)
+        };
+        let out = within("echo out; echo err >&2; exit 3", 20_000).unwrap();
+        assert_eq!(
+            (&out.stdout[..], &out.stderr[..]),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+        assert_eq!(out.status.code(), Some(3));
+        let started = std::time::Instant::now();
+        // itself, and a child of it that keeps its output open
+        for script in ["exec sleep 60", "sleep 60; echo late"] {
+            let e = within(script, 200).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 }

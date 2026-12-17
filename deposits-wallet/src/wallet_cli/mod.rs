@@ -486,7 +486,8 @@ pub async fn operator_ad(
     }
 }
 
-/// Read `ledger_id` ([`view::LedgerView`]) and say on stderr when it could not be verified.
+/// Read `ledger_id` ([`view::LedgerView`]) and say on stderr when it could not be verified, or
+/// may be old.
 pub async fn ledger_view(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
@@ -502,6 +503,13 @@ pub async fn ledger_view(
             "         What follows about it is unverified: it is whatever the relays, and \
              whoever the newest advertisement names, say."
         );
+    } else if let Some(why) = &v.unanswered {
+        eprintln!(
+            "WARNING: ledger {}... is {}, and may have gone on since: {why}.",
+            &ledger_id[..16.min(ledger_id.len())],
+            v.standing()
+        );
+        eprintln!("         What follows about it may be old.");
     }
     v
 }
@@ -510,10 +518,15 @@ pub async fn ledger_view(
 /// asked these, and the answer shown as unverified.
 const QUESTIONS: &[&str] = &["balance_query", "offer_status", "quote_invoice"];
 
+/// The requests that are sent though the ledger we know may be old, after a warning. Each has a
+/// deadline (a lock's timeout, an offer's, the settling of an exit, the one an escalation is made
+/// for); what waiting loses is money, and one that comes too late or twice is refused.
+const CLAIMS: &[&str] = &["transfer_complete", "complete_offer", "exit_cancel", "delivery_embed"];
+
 /// How the wallet asks. Before the first request about a ledger it reads the ledger's chain
 /// ([`ledger_view`]), which tells the transport who may answer: a response from anyone else is
 /// dropped. A request that moves value is not sent about a ledger whose chain could not be
-/// verified. A request to an agent (a courier, a bridge) is answered by that agent's key alone.
+/// verified, or whose last read was cut short, and a longer one too. A request to an agent (a courier, a bridge) is answered by that agent's key alone.
 #[allow(async_fn_in_trait)]
 pub trait WalletRequests {
     async fn request(
@@ -555,13 +568,21 @@ impl WalletRequests for deposits_nostr::NostrTransport {
         params: serde_json::Value,
         subkey_credential: Option<(&str, &str)>,
     ) -> Result<String, deposits_nostr::Error> {
-        if self.responders(ledger_id).is_none() {
+        if self.responders(ledger_id).is_none() || self.is_unfinished(ledger_id) {
             ledger_view(self, ledger_id).await;
         }
         if is_unverified(self, ledger_id) && !QUESTIONS.contains(&action) {
             return Err(deposits_nostr::Error::Nostr(format!(
                 "refusing to send {action}: ledger {}... is UNVERIFIED. Nothing the relays \
                  returned for it is proven to be its chain.",
+                &ledger_id[..16.min(ledger_id.len())]
+            )));
+        }
+        let may_be_old = self.is_unfinished(ledger_id);
+        if may_be_old && !QUESTIONS.contains(&action) && !CLAIMS.contains(&action) {
+            return Err(deposits_nostr::Error::Nostr(format!(
+                "refusing to send {action}: the relays did not finish answering, and ledger \
+                 {}... may have gone on since what we know of it. Try again when they do.",
                 &ledger_id[..16.min(ledger_id.len())]
             )));
         }

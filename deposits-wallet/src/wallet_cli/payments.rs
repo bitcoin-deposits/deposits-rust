@@ -582,6 +582,61 @@ pub async fn transfer_complete(args: &[String]) -> Result<(), Box<dyn std::error
     }
 }
 
+/// Complete `transfer_id`, pending to us on `ledger_id`, and ask again until its chain shows it: an
+/// answer may be lost, and what the request reveals is out.
+pub(super) async fn claim(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    transfer_id: &[u8; 32],
+    opening: crate::forward::Opening,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let request = crate::forward::complete_request(transfer_id, opening);
+    let mut view = super::ledger_view(transport, ledger_id).await;
+    for _ in 0..10 {
+        let sent = transport.request(ledger_id, "transfer_complete", request.clone());
+        let answer = match sent.await {
+            Ok(id) => transport.wait_for_response(&id, 15_000).await,
+            Err(e) => Err(e),
+        };
+        match answer {
+            Ok(r) if r.success => {}
+            Ok(r) => println!("  the operator refuses it: {}", r.error.unwrap_or_default()),
+            Err(e) => println!("  no answer from the operator: {e}"),
+        }
+        for _ in 0..5 {
+            view.refresh(transport).await;
+            if view.revealed(transfer_id).is_some() {
+                return Ok(());
+            }
+            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        }
+        if let Some(why) = &view.unanswered {
+            println!(
+                "  the ledger cannot be read ({why}): whether the claim is on it is not known"
+            );
+        }
+    }
+    let (kind, opening) = match opening {
+        crate::forward::Opening::Preimage(p) => ("preimage", p),
+        crate::forward::Opening::Scalar(s) => ("scalar", s),
+    };
+    Err(format!(
+        "the claim was sent and is not seen on the ledger. It may have gone through: do not pay \
+         again. Look at the ledger, and if the lock is still there claim again before it ends: \
+         deposits-wallet transfer_complete {} --{kind} {} --ledger {ledger_id}",
+        hex::encode(transfer_id),
+        hex::encode(opening)
+    )
+    .into())
+}
+
+/// What the ledger `view` verified charges `deposit` to send `amount`, or the protocol's default.
+pub(super) fn transfer_fee(view: &super::view::LedgerView, deposit: &[u8; 16], amount: u64) -> u64 {
+    let deposit = view.verified().and_then(|l| l.state.deposits.get(deposit));
+    let fees = deposit.map(|d| d.transfer_fees.clone());
+    fees.unwrap_or_default().calculate_fee(amount)
+}
+
 /// Route a transfer across ledgers via a courier (DEP-13)
 ///
 /// Usage: deposits-wallet route <from-alias> <to-alias> <amount_sats> --relay <url> [--relay <url>...]
@@ -592,6 +647,8 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     use bitcoin::secp256k1::rand::RngCore;
     use deposits_core::types::compute_deposit_id;
 
+    let (lock_opts, args) = super::locks::LockOptions::take(args)?;
+    let args = &args[..];
     let mut from_alias: Option<String> = None;
     let mut to_alias: Option<String> = None;
     let mut amount_sats: Option<u64> = None;
@@ -740,12 +797,22 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     // Step 1: Find a courier that bridges both ledgers
     println!("Finding courier...");
     let agent_ads = transport.fetch_agent_advertisements(network_str).await?;
+    // The cheapest, as they advertise. The courier's answer says what it really takes.
+    let advertised_fee = |ad: &deposits_nostr::AgentAdvertisement| -> Option<u64> {
+        let entry = |id: &str| ad.ledgers.iter().find(|l| l.ledger_id == id);
+        let (src, dst) = (entry(from_ledger)?, entry(to_ledger)?);
+        let part = |bps: u64| (amount_msats as u128 * bps as u128 / 10_000) as u64;
+        Some(
+            src.fee_in_fixed_msats
+                .saturating_add(part(src.fee_in_rate_bps))
+                .saturating_add(dst.fee_out_fixed_msats)
+                .saturating_add(part(dst.fee_out_rate_bps)),
+        )
+    };
     let courier = agent_ads
         .iter()
-        .find(|ad| {
-            ad.ledgers.iter().any(|l| l.ledger_id == from_ledger)
-                && ad.ledgers.iter().any(|l| l.ledger_id == to_ledger)
-        })
+        .filter(|ad| advertised_fee(ad).is_some())
+        .min_by_key(|ad| advertised_fee(ad))
         .ok_or_else(|| {
             format!(
                 "No courier bridges {} and {}. Run 'discover' to check available couriers.",
@@ -753,28 +820,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
                 &to_ledger[..8]
             )
         })?;
-
-    let src_entry = courier
-        .ledgers
-        .iter()
-        .find(|l| l.ledger_id == from_ledger)
-        .unwrap();
-    let dst_entry = courier
-        .ledgers
-        .iter()
-        .find(|l| l.ledger_id == to_ledger)
-        .unwrap();
-    let fee_in = src_entry.fee_in_fixed_msats + amount_msats * src_entry.fee_in_rate_bps / 10000;
-    let fee_out = dst_entry.fee_out_fixed_msats + amount_msats * dst_entry.fee_out_rate_bps / 10000;
-    let route_fee = fee_in + fee_out;
-    let forward = amount_msats.saturating_sub(route_fee);
-
     println!("  Courier: {}...", &courier.agent_pubkey[..16]);
-    println!(
-        "  Route fee: {} msats (in={}, out={})",
-        route_fee, fee_in, fee_out
-    );
-    println!("  Forward:  {} msats ({} sats)", forward, forward / 1000);
     println!();
 
     // Step 2: Generate lock material and request route.
@@ -891,6 +937,13 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     }
 
     println!("  Courier deposit: {}", courier_deposit_id_hex);
+    let forward = match result["forward_amount_msats"].as_u64() {
+        Some(f) if f <= amount_msats => f,
+        Some(f) => return Err(format!("the courier offers {f} msats of {amount_msats}").into()),
+        None => amount_msats.saturating_sub(advertised_fee(courier).unwrap_or(0)),
+    };
+    let route_fee = amount_msats - forward;
+    println!("  Route fee: {route_fee} msats; '{to_alias}' receives {forward} msats");
     println!();
 
     // Step 3: Lock transfer to courier
@@ -918,15 +971,28 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     }
     let timeout = block_height + 288;
 
-    // Operator's per-transfer fee matches the default schedule stored on the
-    // deposit at make_offer time. Advertisements don't always carry it, so
-    // compute it the same way `send` does.
-    let operator_fee = {
-        let default = deposits_core::types::TransferFeeSchedule::default();
-        default
-            .fixed_msats
-            .saturating_add(amount_msats.saturating_mul(default.rate_bps as u64) / 10_000)
+    // Only a lock pending on the destination ledger's verified chain is revealed against: one that
+    // cannot be read is found out before anything is locked.
+    let mut to_view = super::ledger_view(&transport, to_ledger).await;
+    to_view.require("reveal against a lock on it")?;
+    // The source operator's word for the height would let a lock about to lapse pass for leg 2.
+    let seen = |v: &super::view::LedgerView| v.ops().last().map_or(0, |(u, _)| u.block_height);
+    let dest_height = match super::operator_ad(&transport, to_ledger).await {
+        Ok(Some(ad)) => ad.current_block,
+        _ => 0,
     };
+    let locked_at = block_height.max(dest_height).max(seen(&to_view));
+
+    let from_view = super::ledger_view(&transport, from_ledger).await;
+    let operator_fee = transfer_fee(&from_view, &from_deposit_id, amount_msats);
+    super::locks::LockTerms {
+        amount_msats,
+        service_fee_msats: route_fee,
+        operator_fee_msats: operator_fee,
+        tip: block_height,
+        timeout,
+    }
+    .agree(&lock_opts)?;
 
     // Leg 1 lock: HTLC uses sha256(H) against the hash both legs commit to;
     // PTLC uses pointlock(P_b) where P_b = P + T is the wallet-computed
@@ -942,8 +1008,8 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     rng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
+    // It lands soon or not at all: the courier will not wait for it.
+    let op_expiry = block_height + crate::forward::LEG2_LANDS_WITHIN;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: from_deposit_id,
@@ -1004,17 +1070,18 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut outbound_transfer_id = None;
     let leg2_marker: &str = if use_ptlc { &point_p_hex } else { &hash_hex };
 
-    // Only a lock pending on the destination ledger's verified chain: we reveal against it.
-    let mut to_view = super::ledger_view(&transport, to_ledger).await;
-    to_view.require("reveal against a lock on it")?;
     while tokio::time::Instant::now() < deadline {
         // What was agreed, all of it: the recipient, the amount the courier's fees leave, the
         // very script (the hash, or the unblinded point), and a timeout that leaves the
         // completion time to land. A courier that locks 1 msat, or a lock about to lapse,
         // would otherwise take leg 1 with what we reveal here.
-        let want = format!("{}({})", if use_ptlc { "pointlock" } else { "sha256" }, leg2_marker);
+        let want = format!(
+            "{}({})",
+            if use_ptlc { "pointlock" } else { "sha256" },
+            leg2_marker
+        );
         let agreed =
-            super::locks::AgreedLock::forwarded(to_deposit_id, want, forward, block_height, timeout);
+            super::locks::AgreedLock::forwarded(to_deposit_id, want, forward, locked_at, timeout);
         outbound_transfer_id = to_view.pending_lock(|t| agreed.accepts(t));
         if outbound_transfer_id.is_some() {
             break;
@@ -1025,7 +1092,12 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     }
     eprintln!();
 
-    let outbound_tid = outbound_transfer_id.ok_or("Courier did not forward within 90 seconds")?;
+    let outbound_tid = outbound_transfer_id.ok_or_else(|| {
+        format!(
+            "The courier did not forward within 90 seconds. Nothing was revealed, so it cannot \
+             claim the lock; the funds come back at block {timeout}"
+        )
+    })?;
     println!(
         "  Courier forwarded! Outbound ID: {}...",
         hex::encode(&outbound_tid[..8])
@@ -1036,30 +1108,12 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     // HTLC: reveal the preimage. PTLC: reveal the scalar `s`. The courier
     // observes the revealed value on Leg 2 and uses it to claim Leg 1 (for
     // PTLC it adds the courier's secret blinding `t` first, producing `s+t`).
-    let complete_params = if use_ptlc {
-        println!("Revealing scalar...");
-        serde_json::json!({
-            "transfer_id": hex::encode(outbound_tid),
-            "scalar": hex::encode(scalar_s.expect("scalar_s populated in PTLC branch")),
-        })
-    } else {
-        println!("Revealing preimage...");
-        serde_json::json!({
-            "transfer_id": hex::encode(outbound_tid),
-            "preimage": hex::encode(preimage),
-        })
+    println!("Revealing...");
+    let opening = match scalar_s {
+        Some(s) => crate::forward::Opening::Scalar(s),
+        None => crate::forward::Opening::Preimage(preimage),
     };
-    let complete_req_id = transport
-        .request(to_ledger, "transfer_complete", complete_params)
-        .await?;
-    let complete_resp = transport.wait_for_response(&complete_req_id, 15000).await?;
-    if !complete_resp.success {
-        return Err(format!(
-            "Complete failed: {}",
-            complete_resp.error.unwrap_or_default()
-        )
-        .into());
-    }
+    claim(&transport, to_ledger, &outbound_tid, opening).await?;
 
     println!();
     println!("Routed transfer complete!");
@@ -1738,7 +1792,7 @@ pub async fn show_history(args: &[String]) -> Result<(), Box<dyn std::error::Err
     // History is the ledger's verified chain, and nothing else: a relay returns whatever anyone
     // published under the ledger's tag, whatever author filter it was asked to apply.
     let view = super::ledger_view(&transport, &ledger_id).await;
-    view.require("show a history of it")?;
+    view.require_verified("show a history of it")?;
     println!("Ledger {}...: {}", &ledger_id[..16], view.standing());
     let updates: Vec<&deposits_core::SignedLedgerUpdate> = view
         .ops()
@@ -2514,21 +2568,8 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
     );
 
     // 4. Reveal r — this credits us AND (only then) lets the bridge settle upstream.
-    let complete_params = serde_json::json!({
-        "transfer_id": hex::encode(lock_tid),
-        "preimage": hex::encode(preimage),
-    });
-    let req_id = transport
-        .request(&ledger_id, "transfer_complete", complete_params)
-        .await?;
-    let resp = transport.wait_for_response(&req_id, 20000).await?;
-    if !resp.success {
-        return Err(format!(
-            "transfer_complete failed: {}",
-            resp.error.unwrap_or_default()
-        )
-        .into());
-    }
+    let opening = crate::forward::Opening::Preimage(preimage);
+    claim(&transport, &ledger_id, &lock_tid, opening).await?;
 
     println!();
     println!(
@@ -2553,6 +2594,8 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     use bitcoin::secp256k1::rand::{rngs::OsRng, RngCore};
     use deposits_core::types::compute_deposit_id;
 
+    let (lock_opts, args) = super::locks::LockOptions::take(args)?;
+    let args = &args[..];
     let mut alias: Option<String> = None;
     let mut bolt11_arg: Option<String> = None;
     let mut bridge_pk: Option<String> = None;
@@ -2659,7 +2702,8 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .ok_or("Missing bridge_deposit_id")?
         .to_string();
     let service_fee = result["service_fee_msats"].as_u64().unwrap_or(0);
-    let min_lock_window = result["min_lock_window_blocks"].as_u64().unwrap_or(18) as u32;
+    let min_lock_window = result["min_lock_window_blocks"].as_u64().unwrap_or(18);
+    let min_lock_window = u32::try_from(min_lock_window).unwrap_or(u32::MAX);
 
     let dest_id: [u8; 16] = {
         let bytes = hex::decode(&bridge_deposit_hex)?;
@@ -2668,19 +2712,11 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
             .map_err(|_| "bridge_deposit_id must be 16 bytes (32 hex chars)")?
     };
 
-    let amount_msats = invoice_msats + service_fee;
-    println!(
-        "  invoice {} msats + bridge service fee {} = lock {} msats",
-        invoice_msats, service_fee, amount_msats
-    );
+    let amount_msats = invoice_msats.saturating_add(service_fee);
 
     // Operator transfer fee (separate from the bridge's service fee).
-    let fee_msats = {
-        let default = deposits_core::types::TransferFeeSchedule::default();
-        default
-            .fixed_msats
-            .saturating_add(amount_msats.saturating_mul(default.rate_bps as u64) / 10_000)
-    };
+    let mut view = super::ledger_view(&transport, &ledger_id).await;
+    let fee_msats = transfer_fee(&view, &source_id, amount_msats);
 
     // Timeout: the bridge refuses locks closing sooner than its minimum
     // window past the LN tip; pad a little so propagation can't undercut it.
@@ -2690,7 +2726,18 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     if ad.current_block == 0 {
         return Err("Operator did not advertise a chain tip; cannot pick timeout.".into());
     }
-    let timeout_height = ad.current_block + min_lock_window + 12;
+    let timeout_height = ad
+        .current_block
+        .saturating_add(min_lock_window)
+        .saturating_add(12);
+    super::locks::LockTerms {
+        amount_msats,
+        service_fee_msats: service_fee,
+        operator_fee_msats: fee_msats,
+        tip: ad.current_block,
+        timeout: timeout_height,
+    }
+    .agree(&lock_opts)?;
 
     // 2. TransferLock gated on the invoice's payment_hash.
     let completion_script = format!("sha256({})", hash_hex);
@@ -2700,8 +2747,8 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     OsRng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
+    // It lands soon or not at all: held back, it would leave the bridge less of its window.
+    let op_expiry = ad.current_block + crate::forward::LEG2_LANDS_WITHIN;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: source_id,
@@ -2761,7 +2808,6 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     //    witness stack[0] must hash to the invoice's payment_hash.
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
     let mut proof: Option<[u8; 32]> = None;
-    let mut view = super::ledger_view(&transport, &ledger_id).await;
     while tokio::time::Instant::now() < deadline {
         proof = view.revealed(&transfer_id);
         if proof.is_some() {
@@ -2772,10 +2818,15 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         view.refresh(&transport).await;
     }
     eprintln!();
-    let proof = proof.ok_or(
-        "Bridge did not claim before timeout — invoice may be unpaid; \
-         the lock refunds at its timeout height",
-    )?;
+    let proof = proof.ok_or_else(|| {
+        format!(
+            "The bridge has not claimed the lock after {timeout_secs} s. The payment may have \
+             failed or may still go through: do not pay this invoice another way yet. The funds \
+             stay locked until block {timeout_height} and come back then unless it is paid \
+             (transfer {})",
+            hex::encode(transfer_id)
+        )
+    })?;
 
     // Verify the proof against the invoice's hash.
     let check: [u8; 32] = {

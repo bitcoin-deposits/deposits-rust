@@ -849,6 +849,11 @@ async fn batch_open_deposits(
 }
 
 async fn run_bootstrap(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+    // It funds whatever address the first answer to its `make_offer` names, from anyone. That is
+    // play money on regtest, the only network it can mine its funding on.
+    if config.network != bitcoin::Network::Regtest {
+        return Err("--bootstrap funds deposits on regtest only".into());
+    }
     if config.nodes.is_empty() {
         return Err("No nodes specified for bootstrap".into());
     }
