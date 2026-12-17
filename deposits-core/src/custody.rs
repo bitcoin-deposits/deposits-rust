@@ -592,8 +592,8 @@ fn cosigned_by(u: &SignedLedgerUpdate, members: &[XOnlyPublicKey]) -> usize {
 }
 
 /// No one but a member of `members` cosigned `u`: a replica refuses one that a stranger cosigned as
-/// well, so a judge that took it would put every honest member on a chain it cannot enter on. (Where
-/// no signature is asked for, at the last tier, a replica looks at none, and so does a judge.)
+/// well, so a judge that took it would put every honest member on a chain it cannot enter on.
+/// However many are asked for, none too (DEP-05 §"Only the quorum's").
 fn by_members_only(u: &SignedLedgerUpdate, members: &[XOnlyPublicKey]) -> bool {
     u.cosignatures
         .iter()
@@ -625,12 +625,12 @@ fn follows(u: &SignedLedgerUpdate, qb: &SignedLedgerUpdate, tip: Option<u32>) ->
         u.block_height.min(tip.unwrap_or(u32::MAX)),
     );
     asked.is_some_and(|n| {
-        n == 0 || by_members_only(u, &members) && cosigned_by(u, &members) >= n
+        by_members_only(u, &members) && (n == 0 || cosigned_by(u, &members) >= n)
     })
 }
 
 /// `u` is the chain's, cosigned: by the quorum of `qb`, the `QuorumBegin` in force before it; with
-/// none, a `QuorumBegin` by a majority of the members it seats, and nothing else needs one.
+/// none, a `QuorumBegin` by a majority of the members it seats, and nothing else by anyone.
 pub fn cosigned_on(
     u: &SignedLedgerUpdate,
     qb: Option<&SignedLedgerUpdate>,
@@ -642,7 +642,7 @@ pub fn cosigned_on(
             let own = members(u);
             by_members_only(u, &own) && cosigned_by(u, &own) >= majority(own.len())
         }
-        None => true,
+        None => u.cosignatures.is_empty(),
     }
 }
 

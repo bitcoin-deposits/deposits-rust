@@ -722,7 +722,7 @@ async fn cosigned_means_what_dep_05_asks_for_that_operation_at_that_height() {
             let mut by: Vec<&Keypair> = b.ms.iter().collect();
             by.push(&stranger);
             let name = format!("{kind} at {h} by 3 and a stranger");
-            let want = need == Some(0); // where none is asked for, nobody looks
+            let want = false; // also where none is asked for
             let u = judged(name.clone(), sign(op, h, &by), None, want);
             let ours = deposits_core::acceptance::cosigned(&replica, op, &u);
             assert_eq!(ours.is_ok(), want, "a replica: {name}");
