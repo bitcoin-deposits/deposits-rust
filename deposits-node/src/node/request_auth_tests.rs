@@ -105,16 +105,16 @@ fn open_deposit(c: &mut Chain, by: &Keypair, owner: &Keypair, signers: &[&Keypai
 }
 
 /// An operator and three members, all running, on a ledger with one deposit (`kp(99)`'s).
-struct Quorum {
-    net: TestNet,
-    op: TestNode,
-    ms: Vec<TestNode>,
-    id: String,
-    deposit: String,
+pub(crate) struct Quorum {
+    pub(crate) net: TestNet,
+    pub(crate) op: TestNode,
+    pub(crate) ms: Vec<TestNode>,
+    pub(crate) id: String,
+    pub(crate) deposit: String,
 }
 
 impl Quorum {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let net = TestNet::new(100).await;
         let mut op = net.node(1).await;
         let mut ms = Vec::new();
@@ -165,7 +165,7 @@ impl Quorum {
             .unwrap_or_else(|| panic!("{action}: no answer"))
     }
 
-    fn balance(&self) -> u64 {
+    pub(crate) fn balance(&self) -> u64 {
         let d: [u8; 16] = hex::decode(&self.deposit).unwrap().try_into().unwrap();
         self.op.ledger(&self.id).state.deposits[&d].balance
     }
@@ -322,62 +322,122 @@ async fn a_stranger_gets_nothing_of_the_operators() {
     }
 }
 
-/// DEP-10: a member's signature on an offer or an invoice proves a debt of the operator's.
+/// DEP-10: a member's signature on an offer or an invoice proves a debt of the operator's. It signs
+/// an offer only when the operator's own signature is on those terms, whoever asks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_cosigns_offers_and_invoices_for_the_operator_only() {
+    use deposits_core::types::DepositOffer;
     let q = Quorum::new().await;
-    let offer = |operator: &PublicKey| {
+    let descriptor = format!("pk({})", kp(99).public_key());
+    let offer = |operator: &PublicKey, min: u64, by: &Keypair| {
+        let mut o = DepositOffer {
+            operator_id: *operator,
+            ledger_id: q.id.clone(),
+            deposit_id: deposits_core::compute_deposit_id(&descriptor),
+            descriptor: descriptor.clone(),
+            funding_address: "bcrt1qours".into(),
+            max_amount_sats: 2000,
+            min_amount_sats: min,
+            deadline_block: 200,
+            created_at_block: 100,
+            offer_id: [7; 32],
+            operator_signature: [0; 64],
+            fees: Default::default(),
+            transfer_fees: None,
+        };
+        let msg = bitcoin::secp256k1::Message::from_digest(o.digest());
+        let sig = bitcoin::secp256k1::Secp256k1::new().sign_schnorr_no_aux_rand(&msg, by);
+        o.operator_signature = sig.serialize();
+        o
+    };
+    let params = |o: &DepositOffer| {
         serde_json::json!({
-            "offer_id": "22".repeat(32), "deposit_id": q.deposit, "operator_id": operator.to_string(),
-            "funding_address": "bcrt1qmine", "deadline_block": 200,
+            "offer_id": hex::encode(o.offer_id), "deposit_id": hex::encode(o.deposit_id),
+            "operator_id": o.operator_id.to_string(), "funding_address": o.funding_address,
+            "deadline_block": o.deadline_block, "min_sats": o.min_amount_sats,
+            "max_sats": o.max_amount_sats, "operator_signature": hex::encode(o.operator_signature),
         })
     };
+    let good = params(&offer(&q.op.pk(), 1000, &q.op.kp));
     let invoice = serde_json::json!({
         "payment_hash": "33".repeat(32), "deposit_id": q.deposit, "amount_msat": 5000,
         "invoice": "lnbcrt1",
     });
     let stranger = SecretKey::from_slice(&[0x51; 32]).unwrap();
-    for (action, params) in [
-        ("cosign_offer", offer(&q.op.pk())),
-        ("cosign_invoice", invoice.clone()),
-    ] {
+    let asks = q.op.kp.secret_key();
+    for (action, params) in [("cosign_offer", good.clone()), ("cosign_invoice", invoice)] {
         for who in [stranger, q.ms[1].kp.secret_key()] {
             let r = q.ask(&who, action, params.clone()).await;
             let e = r.error.unwrap_or_default();
             assert!(!r.success && e.contains("this ledger's operator"), "{e}");
         }
-        let r = q.ask(&q.op.kp.secret_key(), action, params.clone()).await;
+        let r = q.ask(&asks, action, params.clone()).await;
         assert!(r.success, "{action}: {:?}", r.error);
     }
-    let r = q
-        .ask(&q.op.kp.secret_key(), "cosign_offer", offer(&q.ms[0].pk()))
-        .await;
-    assert!(!r.success, "an offer in another operator's name");
+    let with = |k: &str, v: Option<serde_json::Value>| {
+        let mut p = good.clone();
+        let fields = p.as_object_mut().unwrap();
+        match v {
+            Some(v) => fields.insert(k.into(), v),
+            None => fields.remove(k),
+        };
+        p
+    };
+    let another = params(&offer(&q.ms[0].pk(), 1000, &q.ms[0].kp));
+    let r = q.ask(&asks, "cosign_offer", another).await;
+    assert!(r.error.unwrap_or_default().contains("another operator"));
+    // These it does not answer: another member may yet sign.
+    let asked = LedgerRequest {
+        action: "cosign_offer".into(),
+        ledger_id: q.id.clone(),
+        params: serde_json::Value::Null,
+        event_id: "22".repeat(32),
+        sender: hex::encode(q.op.pk().x_only_public_key().0.serialize()),
+        timestamp: 0,
+        gift_wrap_sender: None,
+        subkey_account: None,
+        subkey_attestation: None,
+        addressee: None,
+    };
+    for (what, params, why) in [
+        ("unsigned", with("operator_signature", None), "operator's signature"),
+        // what the delegate that answers for the operator could ask for with its own key
+        (
+            "signed by another key",
+            params(&offer(&q.op.pk(), 1000, &kp(0x51))),
+            "operator's signature",
+        ),
+        (
+            "for another address",
+            with("funding_address", Some("bcrt1qmine".into())),
+            "operator's signature",
+        ),
+        ("for more", with("max_sats", Some(2001.into())), "operator's signature"),
+        ("without its range", with("min_sats", None), "min_sats and max_sats"),
+        (
+            "for nothing",
+            params(&offer(&q.op.pk(), 2001, &q.op.kp)),
+            "out of bounds",
+        ),
+    ] {
+        let request = LedgerRequest {
+            params,
+            ..asked.clone()
+        };
+        let (signed, _, e) = q.ms[0].node.process_cosign_offer_request(&request).await;
+        let e = e.unwrap_or_default();
+        assert!(!signed && e.contains(why), "{what}: {e}");
+    }
     // The operator's daemon asks with its own Nostr key, which its operator key attests.
-    let descriptor = format!("pk({})", kp(99).public_key());
-    let got =
-        q.op.node
-            .request_offer_cosign(
-                &q.id,
-                &deposits_core::types::DepositOffer {
-                    operator_id: q.op.pk(),
-                    ledger_id: q.id.clone(),
-                    deposit_id: deposits_core::compute_deposit_id(&descriptor),
-                    descriptor,
-                    funding_address: "bcrt1qours".into(),
-                    max_amount_sats: 2000,
-                    min_amount_sats: 1000,
-                    deadline_block: 200,
-                    created_at_block: 100,
-                    offer_id: [7; 32],
-                    operator_signature: [0; 64],
-                    fees: Default::default(),
-                    transfer_fees: None,
-                },
-            )
-            .await
-            .unwrap();
+    let ours = offer(&q.op.pk(), 1000, &q.op.kp);
+    let got = q.op.node.request_offer_cosign(&q.id, &ours).await.unwrap();
     assert!(q.ms.iter().any(|m| m.pk() == got.cosigner_pubkey));
+    let digest = ours.cosign_digest(&got.member_ledger_hash);
+    assert!(deposits_core::signature_utils::schnorr_verifies(
+        &got.cosigner_pubkey,
+        &digest,
+        &got.signature
+    ));
 }
 
 /// The same file is cl-deposits' inspect/vectors/request_auth.json.

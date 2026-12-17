@@ -203,6 +203,8 @@ fn unhonoured_obligation_matches_cl() {
             "late-on-an-unarmed-fork" => forks["5"].clone(),
             "late-on-a-strangers-fork" => forks["8"].clone(),
             "late-on-a-forged-fork" => forks["forged"].clone(),
+            "late-unsigned-on-a-fork" => forks["unsigned"].clone(),
+            "late-other-amount-on-a-fork" => forks["other-amount"].clone(),
             _ => Vec::new(),
         };
         let proven = |kind: &str| match kind {
@@ -350,7 +352,7 @@ fn unhonoured_obligation_matches_cl() {
             }
         }
     }
-    assert_eq!(n, 36);
+    assert_eq!(n, 50);
 }
 
 /// A proof 11's history is the chain ending at its proof_update (DEP-06): rebuilt by

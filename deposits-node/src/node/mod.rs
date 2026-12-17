@@ -856,6 +856,8 @@ mod named_dispute_tests;
 #[cfg(test)]
 mod offer_evidence_tests;
 #[cfg(test)]
+mod signed_offer_tests;
+#[cfg(test)]
 mod vault_spend_tests;
 #[cfg(test)]
 mod verified_inbound_tests;
@@ -879,6 +881,8 @@ mod reserve_rules_tests;
 mod promise_policy_tests;
 #[cfg(test)]
 mod ln_settle_tests;
+#[cfg(test)]
+mod bridge_tests;
 #[cfg(test)]
 mod rung_finality_tests;
 #[cfg(test)]
