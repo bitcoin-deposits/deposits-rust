@@ -624,6 +624,26 @@ impl ChainBackend for BitcoindRpcBackend {
         }
     }
 
+    fn spent_in_a_block(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+        _script: &bitcoin::Script,
+    ) -> Result<crate::chain_backend::ConfirmedSpend, Error> {
+        use crate::chain_backend::{missing_output_verdict, ConfirmedSpend};
+        let unspent: Option<GetTxOut> = self.call(
+            "gettxout",
+            serde_json::json!([outpoint.txid.to_string(), outpoint.vout, false]),
+        )?;
+        if unspent.is_some() {
+            return Ok(ConfirmedSpend::Unspent);
+        }
+        // In a block and not among the unspent: spent, in some block up to the tip.
+        Ok(missing_output_verdict(
+            self.get_tx_block_height(&outpoint.txid)?,
+            self.get_tip_height()?.saturating_add(1),
+        ))
+    }
+
     fn spent_within(
         &self,
         outpoint: &bitcoin::OutPoint,
@@ -924,6 +944,46 @@ mod tests {
             assert_eq!(n > 0, walks, "{says}");
             if !walks {
                 assert!(matches!(got, Ok(ConfirmedSpend::Unknown)), "{got:?}");
+            }
+        }
+    }
+
+    /// Whether a vault is spent is answered without reading a block, the vault in one or in none.
+    #[test]
+    fn whether_an_output_is_spent_takes_no_walk() {
+        use crate::chain_backend::ConfirmedSpend;
+        for confirmed in [true, false] {
+            let url = stub_rpc_of(move |body| {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                match v["method"].as_str().unwrap() {
+                    "gettxout" => r#"{"result":null,"error":null,"id":"x"}"#.into(),
+                    "getblockcount" => r#"{"result":5000,"error":null,"id":"x"}"#.into(),
+                    // the header alone, for the height
+                    "getblock" if v["params"][1] == 1 => {
+                        r#"{"result":{"height":7,"confirmations":4994},"error":null,"id":"x"}"#.into()
+                    }
+                    "getrawtransaction" if confirmed => format!(
+                        r#"{{"result":{{"hex":"","blockhash":"{}","confirmations":4994}},"error":null,"id":"x"}}"#,
+                        "11".repeat(32)
+                    ),
+                    "getrawtransaction" => r#"{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction."},"id":"x"}"#.into(),
+                    other => panic!("read {other}"),
+                }
+            });
+            let b = BitcoindRpcBackend {
+                url,
+                auth: AuthSource::UserPass {
+                    user: "u".into(),
+                    pass: "p".into(),
+                },
+                client: BitcoindRpcBackend::http_client(Duration::from_secs(5)).unwrap(),
+            };
+            let got = b
+                .spent_in_a_block(&bitcoin::OutPoint::null(), bitcoin::Script::new())
+                .unwrap();
+            match confirmed {
+                true => assert!(matches!(got, ConfirmedSpend::SpentBefore(_)), "{got:?}"),
+                false => assert!(matches!(got, ConfirmedSpend::Unknown), "{got:?}"),
             }
         }
     }

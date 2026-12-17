@@ -612,7 +612,12 @@ impl Node {
                 )
             }
         };
-        match backend.find_spending_tx(&lottery_outpoint, &lottery_spk, confiscation_height) {
+        // Unspent, it has no claim to look for (a search reads every block since).
+        let claim = match backend.is_output_unspent(&confiscation_txid, 0) {
+            Ok(Some(true)) => Ok(None),
+            _ => backend.find_spending_tx(&lottery_outpoint, &lottery_spk, confiscation_height),
+        };
+        match claim {
             Ok(Some(claim_tx)) => {
                 let claim_input = claim_tx
                     .input

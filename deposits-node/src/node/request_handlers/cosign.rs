@@ -1279,12 +1279,9 @@ impl Node {
                             .and_then(|a| a.require_network(self.wallet.network()).ok())
                             .map(|a| a.script_pubkey());
                         if let (Some(o), Some(spk)) = (governing_vault, reserves_spk) {
-                            let backend = self.wallet.chain_backend();
-                            let from = backend
-                                .get_tip_height()
-                                .unwrap_or(0)
-                                .saturating_sub(1008);
-                            let spend = backend.confirmed_spend(&o, &spk, from);
+                            // Whether, not where: the request is anyone's to send, so it must
+                            // not set off a search of the chain for the spend.
+                            let spend = self.wallet.chain_backend().spent_in_a_block(&o, &spk);
                             // A vault in no block was never created: the rotation recorded to
                             // create it never executed. Refused as before, but not as a
                             // confiscation (P1 decides which vault such a ledger names).
