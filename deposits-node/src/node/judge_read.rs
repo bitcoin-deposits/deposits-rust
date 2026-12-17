@@ -11,7 +11,6 @@
 use super::missed::{Read, Walk};
 use super::*;
 use deposits_core::custody::Custody;
-use deposits_core::vault_spend::op_is;
 use deposits_core::SignedLedgerUpdate;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -38,24 +37,70 @@ pub(crate) struct ChainRead {
 }
 pub(crate) type ChainReads = Mutex<HashMap<String, ChainRead>>;
 
-/// The sequences of the ledger's chain up to the fork point of its dispute that `updates` lack, and
-/// the last they have. Only a seated member's entry names a fork point, and only one that is there.
-fn lacking(updates: &[SignedLedgerUpdate]) -> (Vec<u64>, u64) {
+/// What `updates` lack of the ledger's chain, from its start up to the fork point of its dispute.
+struct Lack {
+    /// The sequences, lowest first; of what is past the last we have, no more than a part at a time.
+    seqs: Vec<u64>,
+    /// Up to here the chain is there to be had: custody moved at it, or a seated member entered on it.
+    needed: u64,
+    /// The last we have.
+    last: u64,
+    /// The sequences of the updates members entered on that are not here: which chain they are of.
+    bases: Vec<u64>,
+    /// The members that entered: whose forks those may be on.
+    entrants: HashSet<bitcoin::secp256k1::PublicKey>,
+    custodians: HashSet<bitcoin::secp256k1::PublicKey>,
+}
+
+fn lacking(updates: &[SignedLedgerUpdate]) -> Lack {
     let Some(custody) = Custody::of(updates) else {
-        return (vec![0], 0);
+        return Lack {
+            seqs: vec![0],
+            needed: 0,
+            last: 0,
+            bases: vec![],
+            entrants: HashSet::new(),
+            custodians: HashSet::new(),
+        };
     };
     let have: HashSet<u64> = (updates.iter())
         .filter(|u| custody.on_chain(u))
         .map(|u| u.sequence_number)
         .collect();
     let last = have.iter().copied().max().unwrap_or(0);
-    let named = (updates.iter())
-        .filter_map(|u| custody.dispute_enter(u).filter(|l| custody.seated(updates, u, *l)))
-        .max()
-        .unwrap_or(0);
-    // what is past the last we have is asked for a window at a time: a member may name any number
-    let end = named.min(last + WINDOW as u64);
-    ((0..=end).filter(|s| !have.contains(s)).collect(), last)
+    let on: HashMap<[u8; 32], bool> = (updates.iter())
+        .map(|u| (u.chain_hash(), custody.on_chain(u)))
+        .collect();
+    let (mut needed, mut others, mut bases) = (custody.start(), 0, vec![]);
+    let mut entrants = HashSet::new();
+    for u in updates {
+        if let Some(lvs) = custody.dispute_enter(u) {
+            if custody.seated(updates, u, lvs) {
+                entrants.insert(u.operator_id);
+                match on.get(&u.previous_hash) {
+                    // it entered on a fork that the ledger did not follow (regtest 2fea4c6b)
+                    Some(false) => continue,
+                    Some(true) => {}
+                    None => bases.push(lvs),
+                }
+                needed = needed.max(lvs);
+            } else {
+                others = others.max(lvs);
+            }
+        }
+    }
+    // Anyone may enter and name any number, and nobody is made to wait for one that is not there.
+    let end = needed.max(others.min(last + WINDOW as u64));
+    // a member may name any number too: the part asked for grows with what there is
+    let end = end.min(last + WINDOW as u64 + 4 * have.len() as u64);
+    Lack {
+        seqs: (0..=end).filter(|s| !have.contains(s)).collect(),
+        needed,
+        last,
+        bases,
+        entrants,
+        custodians: custody.custodians().collect(),
+    }
 }
 
 /// Where a fork read by operation lacks an update its signer made between two we have: the sequences,
@@ -125,126 +170,167 @@ impl Node {
         };
         let replica = held.is_some();
         let mut all: Vec<SignedLedgerUpdate> = held.unwrap_or_default();
-        if replica && !lacking(&[&relay[..], &all[..]].concat()).0.is_empty() {
+        if replica && !lacking(&[&relay[..], &all[..]].concat()).seqs.is_empty() {
             all = self.whole_replica(ledger_id).await; // memory keeps the newest only
         }
         all.retain(|u| !seen.contains(&u.chain_hash()));
         all.extend(relay.iter().cloned());
 
         let began = Instant::now();
-        let mut absent: BTreeSet<u64> = BTreeSet::new();
-        let mut asked = 0;
+        let late = || began.elapsed() > budget;
+        // asked for, and what the relays have of them has come
+        let mut read: BTreeSet<u64> = BTreeSet::new();
+        let mut based: BTreeSet<u64> = BTreeSet::new();
+        // nothing of the chain's signers from here on
+        let mut nothing_from = u64::MAX;
         let whole = 'read: loop {
-            let (lack, last) = lacking(&all);
-            let ask: Vec<u64> = lack.iter().copied().filter(|s| !absent.contains(s)).collect();
-            if ask.is_empty() {
-                let open: Vec<(Vec<u64>, ([u8; 32], u64))> = (fork_gaps(&all).into_iter())
-                    .map(|(s, u)| {
-                        let k = (u.chain_hash(), s[0]);
-                        (s, k)
-                    })
-                    .filter(|(_, u)| !gaps.contains_key(u))
-                    .collect();
-                if !open.is_empty() {
-                    let seqs: BTreeSet<u64> = open.iter().flat_map(|(s, _)| s.clone()).collect();
-                    let seqs: Vec<u64> = seqs.into_iter().collect();
-                    for some in seqs.chunks(WINDOW) {
-                        if asked > 0 && began.elapsed() > budget {
-                            break 'read false;
-                        }
-                        asked += 1;
-                        let mut read = Read::default();
-                        let end = self.read_chain_window(ledger_id, some, &all, &mut read).await;
-                        for u in read.updates {
-                            if seen.insert(u.chain_hash()) {
-                                all.push(u.clone());
-                                relay.push(u);
-                            }
-                        }
-                        if end > Walk::Crowded {
-                            break 'read false;
-                        }
-                        // a gap is read when its last sequence is, in order
-                        let to = *some.last().expect("a chunk is not empty");
-                        for (_, u) in open.iter().filter(|(s, _)| s[s.len() - 1] <= to) {
-                            gaps.insert(*u, Instant::now());
-                        }
-                    }
-                    continue;
-                }
-                // The relays finished and do not have these. Past the last there is, the ledger ends.
-                // Below it one is lost: a judge with a replica has what there is, another cannot say.
-                break replica || lack.iter().all(|s| *s > last);
-            }
-            for some in ask.chunks(WINDOW) {
-                // at least one a call, or a slow relay would have us start over for good
-                if asked > 0 && began.elapsed() > budget {
-                    break 'read false;
-                }
-                asked += 1;
-                let mut read = Read::default();
-                let end = self.read_chain_window(ledger_id, some, &all, &mut read).await;
-                let mut came = false;
-                for u in read.updates {
+            let lack = lacking(&all);
+            let bases: BTreeSet<u64> = (lack.bases.iter().copied())
+                .filter(|s| !based.contains(s))
+                .collect();
+            if !bases.is_empty() {
+                let some: Vec<u64> = bases.into_iter().take(WINDOW).collect();
+                let who = lack.custodians.union(&lack.entrants).copied().collect();
+                let (got, all_read) = self.read_window(ledger_id, &some, &who, late).await;
+                based.extend(some);
+                for u in got {
                     if seen.insert(u.chain_hash()) {
-                        came = true;
                         all.push(u.clone());
                         relay.push(u);
                     }
                 }
-                if end > Walk::Crowded {
+                if !all_read || late() {
+                    break false;
+                }
+                continue;
+            }
+            let ask: Vec<u64> = (lack.seqs.iter().copied())
+                .filter(|s| *s < nothing_from && !read.contains(s))
+                .collect();
+            for some in ask.chunks(WINDOW) {
+                if some[0] >= nothing_from {
+                    break;
+                }
+                let (got, all_read) = self.read_window(ledger_id, some, &lack.custodians, late).await;
+                if some[0] > lack.last && !got.iter().any(|u| lack.custodians.contains(&u.operator_id)) {
+                    nothing_from = some[0];
+                }
+                read.extend(some);
+                for u in got {
+                    if seen.insert(u.chain_hash()) {
+                        all.push(u.clone());
+                        relay.push(u);
+                    }
+                }
+                // after one window at the least, or a slow relay would have us start over for good
+                if !all_read || late() {
                     break 'read false;
                 }
-                let there: HashSet<u64> = all.iter().map(|u| u.sequence_number).collect();
-                absent.extend(some.iter().filter(|s| !came || !there.contains(s)));
+            }
+            if !ask.is_empty() {
+                continue;
+            }
+            let open: Vec<(Vec<u64>, bitcoin::secp256k1::PublicKey, ([u8; 32], u64))> =
+                (fork_gaps(&all).into_iter())
+                    .map(|(s, u)| {
+                        let k = (u.chain_hash(), s[0]);
+                        (s, u.operator_id, k)
+                    })
+                    .filter(|(_, _, k)| !gaps.contains_key(k))
+                    .collect();
+            if open.is_empty() {
+                // The relays finished, and do not have these. One below what we have is lost. So is one
+                // below what a member entered on: but a judge with a replica takes the chain to end
+                // there, or any member could hold its verdict off for good by naming a number.
+                let lost = |s: &&u64| **s < lack.last || (!replica && **s <= lack.needed);
+                let mut gone = lack.seqs.iter().filter(lost);
+                let Some(first) = gone.next() else {
+                    break true;
+                };
+                tracing::warn!(
+                    "no verdict on {}: no relay has its update {} ({} more missing)",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    first,
+                    gone.count()
+                );
+                break false;
+            }
+            let seqs: BTreeSet<u64> = open.iter().flat_map(|(s, ..)| s.clone()).collect();
+            let seqs: Vec<u64> = seqs.into_iter().collect();
+            for some in seqs.chunks(WINDOW) {
+                let (from, to) = (some[0], some[some.len() - 1]);
+                let here = |s: &Vec<u64>| s[0] <= to && s[s.len() - 1] >= from;
+                let who = (open.iter()).filter(|(s, ..)| here(s)).map(|o| o.1).collect();
+                let (got, all_read) = self.read_window(ledger_id, some, &who, late).await;
+                for u in got {
+                    if seen.insert(u.chain_hash()) {
+                        all.push(u.clone());
+                        relay.push(u);
+                    }
+                }
+                if !all_read {
+                    break 'read false;
+                }
+                // a gap is read when its last sequence is, in order
+                for (_, _, k) in open.iter().filter(|(s, ..)| s[s.len() - 1] <= to) {
+                    gaps.insert(*k, Instant::now());
+                }
+                if late() {
+                    break 'read false;
+                }
             }
         };
         self.keep_judge_chain(ledger_id, &relay, gaps);
         (relay, whole)
     }
 
-    /// The updates of `ledger_id` at the sequences `some`: everyone's, or where that is too many those
-    /// of its custodians and of who has a fork there, by name, as `known` has them.
-    async fn read_chain_window(
+    /// The updates of `ledger_id` at the sequences `some`, and whether that is all the relays have there:
+    /// what `who` published, whom no stranger can crowd out, then for what that leaves what anyone did
+    /// (a ledger's operator need not publish under its own key). Where strangers crowd those, for fewer
+    /// sequences at once: they hide only the ones they fill.
+    async fn read_window(
         &self,
         ledger_id: &str,
         some: &[u64],
-        known: &[SignedLedgerUpdate],
-        read: &mut Read,
-    ) -> Walk {
-        let at = |f: nostr_sdk::Filter| {
-            f.custom_tag(deposits_nostr::TAG_SEQUENCE, some.iter().map(|s| s.to_string()))
+        who: &HashSet<bitcoin::secp256k1::PublicKey>,
+        late: impl Fn() -> bool,
+    ) -> (Vec<SignedLedgerUpdate>, bool) {
+        let at = |f: nostr_sdk::Filter, seqs: &[u64]| {
+            f.custom_tag(deposits_nostr::TAG_SEQUENCE, seqs.iter().map(|s| s.to_string()))
         };
-        let end = self.walk_updates(ledger_id, at, 4, read).await;
-        if matches!(end, Walk::Done | Walk::Cut) {
-            return end;
-        }
-        // whoever may have operated it: the signers of its LedgerOpen and of its QuorumBegins
-        let custodians = known.iter().filter(|u| {
-            u.sequence_number == 0 || op_is(&u.message, deposits_core::vault_spend::QUORUM_BEGIN)
-        });
-        let forks = (fork_gaps(known).into_iter())
-            .filter(|(s, _)| s.iter().any(|s| some.contains(s)))
-            .map(|(_, u)| u);
-        let mut names: Vec<nostr_sdk::PublicKey> = Vec::new();
-        for u in custodians.chain(forks) {
-            if let Some(k) = super::missed::nostr_key(&u.operator_id) {
-                if !names.contains(&k) && names.len() < super::missed::MOST_LEARNED {
-                    names.push(k);
-                }
+        let names: Vec<_> = who.iter().filter_map(super::missed::nostr_key).collect();
+        let mut read = Read::default();
+        if !names.is_empty() {
+            let by = |f| at(f, some).authors(names.clone());
+            let most = super::missed::MOST_OF_ONE;
+            if self.walk_updates(ledger_id, by, most, &mut read).await == Walk::Cut {
+                return (read.updates, false);
             }
         }
-        if names.is_empty() {
-            return Walk::Cut; // nobody to ask for: we cannot say
+        let mut parts = vec![some.to_vec()];
+        while let Some(part) = parts.pop() {
+            let got: HashSet<u64> = (read.updates.iter())
+                .filter(|u| who.contains(&u.operator_id))
+                .map(|u| u.sequence_number)
+                .collect();
+            let rest: Vec<u64> = part.into_iter().filter(|s| !got.contains(s)).collect();
+            if rest.is_empty() {
+                continue;
+            }
+            let pages = if rest.len() > 1 { 4 } else { Self::RELAY_FETCH_MAX_PAGES };
+            match self.walk_updates(ledger_id, |f| at(f, &rest), pages, &mut read).await {
+                Walk::Cut => return (read.updates, false),
+                Walk::More | Walk::Crowded if rest.len() > 1 => {
+                    let (a, b) = rest.split_at(rest.len() / 2);
+                    parts.extend([b.to_vec(), a.to_vec()]);
+                }
+                _ => {}
+            }
+            if late() && !parts.is_empty() {
+                return (read.updates, false);
+            }
         }
-        let mut end = Walk::Done;
-        for k in names {
-            let one = self
-                .walk_updates(ledger_id, |f| at(f).author(k), super::missed::MOST_OF_ONE, read)
-                .await;
-            end = end.max(one);
-        }
-        end
+        (read.updates, true)
     }
 
     fn keep_judge_chain(

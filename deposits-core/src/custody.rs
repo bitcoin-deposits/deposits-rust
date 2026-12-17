@@ -296,6 +296,11 @@ impl Custody {
         self.span_at(seq).custodian
     }
 
+    /// Everyone who has operated the ledger, the first operator first.
+    pub fn custodians(&self) -> impl Iterator<Item = PublicKey> + '_ {
+        self.spans.iter().map(|s| s.custodian)
+    }
+
     /// The sequence of the latest acquire that moved custody; 0 with none. A dispute forking
     /// below it is one the ledger has left behind.
     pub fn start(&self) -> u64 {
