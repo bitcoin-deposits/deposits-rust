@@ -814,7 +814,7 @@ async fn a_held_accusation_is_judged_beside_the_loop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn how_long_a_source_may_be() {
-    for n in [1_000, 5_000, 7_500, 10_000, 15_000, 20_000, 30_000] {
+    for n in [1_000, 5_000, 10_000, 20_000] {
         let mut w = Receiver::new().await;
         w.source_is_long(n);
         w.migrates();
@@ -824,7 +824,7 @@ async fn how_long_a_source_may_be() {
         let read = w.m.node.source_chains(&hex::encode(w.src.id), Vec::new()).await;
         let (read, took) = (read.first().map_or(0, Vec::len), began.elapsed().as_secs_f64());
         eprintln!("SOURCE {n:5} updates, read {read}: {took:6.1} s");
-        for turn in 1..=2 {
+        for turn in 1..=6 {
             let began = std::time::Instant::now();
             let said = w.cosigns_the_credit().await;
             let took = began.elapsed().as_secs_f64();
