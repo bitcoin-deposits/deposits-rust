@@ -198,7 +198,8 @@ impl Node {
             (!credited(p)).then_some((p.height, o))
         });
         // Only what would convict us: an offer we did not sign is no evidence (DEP-10), and one from
-        // before operators signed theirs, paid and never creditable, would stop us for nothing.
+        // before operators signed theirs, paid and never creditable, would stop us for nothing. Nor
+        // is one for a descriptor no ledger may open (DEP-06 §The payment).
         let mut at: Vec<_> = unread.chain(owed).collect();
         at.sort_by_key(|(h, _)| *h);
         let (first, _) = at.into_iter().find(|(_, o)| {
@@ -206,7 +207,7 @@ impl Node {
                 &o.operator_id,
                 &o.digest(),
                 &o.operator_signature,
-            )
+            ) && deposits_core::dep16::validity::descriptor_violation(&o.descriptor).is_none()
         })?;
         // What was paid before we took custody is the residue's, whose own credits come first.
         if self.older_than_custody(ledger_id, first) {

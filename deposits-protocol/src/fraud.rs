@@ -3654,8 +3654,10 @@ pub fn verify_uncredited_onchain(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
+    authorizer: &dyn crate::types::Authorizer,
 ) -> Result<u64, String> {
-    judge_uncredited_onchain(proof, accused_history, block_oracle).map_err(|e| e.to_string())
+    judge_uncredited_onchain(proof, accused_history, block_oracle, authorizer)
+        .map_err(|e| e.to_string())
 }
 
 /// The accusation: the operator signed a funding offer and a quorum member cosigned it, a transaction
@@ -3666,10 +3668,16 @@ pub fn verify_uncredited_onchain(
 /// §The payment): the operator signed the offer ([`check_offer_signatures`]), the cosigner sat in a quorum of the accused's by the time of the payment, and
 /// the output is in the named block of the verifier's own chain, paying the offer's address the
 /// stated amount. `accused_history` is the ledger's own chain from sequence 0.
+///
+/// `authorizer` says which descriptors are valid (DEP-16 §Descriptor validity), by the check a
+/// member makes before it cosigns a `DepositOpen`: an offer for a deposit no ledger may open is no
+/// evidence (DEP-06 §The payment). Outside tests pass deposits-core's `Dep16Authorizer`; one that
+/// keeps the default `validate_descriptor` takes every descriptor for valid.
 pub fn judge_uncredited_onchain(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
+    authorizer: &dyn crate::types::Authorizer,
 ) -> Result<u64, Unproven> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
@@ -3716,6 +3724,9 @@ pub fn judge_uncredited_onchain(
         .ok_or("deposit_id: expected 16 hex bytes")?;
     if crate::types::compute_deposit_id(descriptor) != deposit_id_bytes {
         return Err("descriptor does not hash to the offer's deposit_id".into());
+    }
+    if let Some(why) = authorizer.validate_descriptor(descriptor) {
+        return Err(format!("no ledger may open the offer's deposit: {why}").into());
     }
     let least = check_offer_signatures(proof, false)?;
 
@@ -4030,7 +4041,11 @@ fn obligation_owed(
     notice: &[u8],
     qb: &[u8],
     uncredited_proof: &str,
-    oracle: Option<(&dyn BlockOracle, &dyn LedgerProvider)>,
+    oracle: Option<(
+        &dyn BlockOracle,
+        &dyn LedgerProvider,
+        &dyn crate::types::Authorizer,
+    )>,
 ) -> Result<Owed, String> {
     if !uncredited_proof.is_empty() {
         let proof: FraudProof =
@@ -4056,8 +4071,8 @@ fn obligation_owed(
             .cloned()
             .collect();
         prefix.sort_by_key(|u| u.sequence_number);
-        if let Some((o, _)) = oracle {
-            sats = verify_uncredited_onchain(&proof, &prefix, o).map_err(|e| {
+        if let Some((o, _, authorizer)) = oracle {
+            sats = verify_uncredited_onchain(&proof, &prefix, o, authorizer).map_err(|e| {
                 format!("the payment proof does not verify before the custody change: {e}")
             })?;
         }
@@ -4080,7 +4095,7 @@ fn obligation_owed(
     }
     let (ev, accept, prefix) = obligation_context(history, acquire, notice, qb)?;
     // The producer's own pass reads no chain: what it makes is verified before it goes out.
-    if let Some((o, l)) = oracle {
+    if let Some((o, l, _)) = oracle {
         migration_fault(
             &accept,
             &ev,
@@ -4368,6 +4383,7 @@ pub fn verify_unhonoured_obligation(
     forks: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
     ledgers: &dyn LedgerProvider,
+    authorizer: &dyn crate::types::Authorizer,
 ) -> Result<(), String> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
@@ -4423,7 +4439,7 @@ pub fn verify_unhonoured_obligation(
         &hex::decode(source_notice_update).map_err(|e| e.to_string())?,
         &hex::decode(source_qb_update).map_err(|e| e.to_string())?,
         uncredited_proof,
-        Some((block_oracle, ledgers)),
+        Some((block_oracle, ledgers, authorizer)),
     )?;
     let prefix = &owed.prefix;
     let vault = prefix
@@ -5133,7 +5149,7 @@ pub fn verify_fraud_evidence(
             if matches!(proof.evidence, FraudEvidence::UncreditedMigration { .. }) {
                 verify_uncredited_migration(proof, &accused_history, block_oracle, ledgers)?;
             } else {
-                verify_uncredited_onchain(proof, &accused_history, block_oracle)?;
+                verify_uncredited_onchain(proof, &accused_history, block_oracle, authorizer)?;
             }
         }
         FraudProofType::NonConformingUpdate => {
@@ -5164,7 +5180,14 @@ pub fn verify_fraud_evidence(
                 )
             })?;
             let forks = ledgers.ledger_forks(&proof.ledger_id);
-            verify_unhonoured_obligation(proof, &accused_history, &forks, block_oracle, ledgers)?;
+            verify_unhonoured_obligation(
+                proof,
+                &accused_history,
+                &forks,
+                block_oracle,
+                ledgers,
+                authorizer,
+            )?;
         }
         FraudProofType::QuorumExpired => {
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {

@@ -2069,7 +2069,7 @@ mod uncredited_onchain {
     fn accepts_genuine_uncredited_onchain() {
         // Operator's update is 80 blocks past funding: past the ledger's terms (72 by default).
         let (proof, history, oracle, _) = fixture(80, 6);
-        verify_uncredited_onchain(&proof, &history, &oracle).unwrap();
+        verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap();
     }
 
     #[test]
@@ -2077,7 +2077,7 @@ mod uncredited_onchain {
         // DEP-06: a forger claiming required_confirmations 0 cannot frame an operator whose
         // update came only 10 blocks after the payment: the ledger's terms (72) decide.
         let (proof, history, oracle, _) = fixture(10, 0);
-        let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
+        let err = verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap_err();
         assert!(
             err.contains("the ledger's terms need 72"),
             "wrong error: {}",
@@ -2089,7 +2089,7 @@ mod uncredited_onchain {
     fn rejects_when_not_enough_confirmations() {
         // Operator's update only 3 blocks past funding; required = 6.
         let (proof, history, oracle, _) = fixture(3, 6);
-        let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
+        let err = verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap_err();
         assert!(
             err.contains("only 3 blocks past funding"),
             "wrong error: {}",
@@ -2108,7 +2108,7 @@ mod uncredited_onchain {
             *confirmed_at_block_hash = [0xFF; 32];
         }
         let err =
-            verify_uncredited_onchain(&proof, &history, &PaidOracle(HashMap::new())).unwrap_err();
+            verify_uncredited_onchain(&proof, &history, &PaidOracle(HashMap::new()), &deposits_protocol::types::DenyAll).unwrap_err();
         assert!(
             err.contains("confirmed_at_block_hash") && err.contains("not in verifier"),
             "wrong error: {}",
@@ -2133,7 +2133,7 @@ mod uncredited_onchain {
         let mut oracle_map = HashMap::new();
         oracle_map.insert(funding_block_hash, oracle.0[&funding_block_hash]);
         let oracle = PaidOracle(oracle_map);
-        verify_uncredited_onchain(&proof, &history, &oracle).unwrap();
+        verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap();
     }
 
     #[test]
@@ -2151,7 +2151,7 @@ mod uncredited_onchain {
             fixture_update(40, 1080, [0xCC; 32], credit_op),
             fixture_update(50, 1080, [0xCC; 32], dummy_op()),
         ]);
-        let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
+        let err = verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap_err();
         assert!(err.contains("OnchainCredit found"), "wrong error: {}", err);
     }
 
@@ -2171,14 +2171,14 @@ mod uncredited_onchain {
             fixture_update(40, 1080, [0xCC; 32], credit_op),
             fixture_update(50, 1080, [0xCC; 32], dummy_op()),
         ]);
-        verify_uncredited_onchain(&proof, &history, &oracle).unwrap();
+        verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap();
     }
 
     #[test]
     fn rejects_when_proof_sequence_missing() {
         let (proof, _, oracle, _) = fixture(80, 6);
         let history: Vec<SignedLedgerUpdate> = vec![]; // no update at seq 50
-        let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
+        let err = verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap_err();
         assert!(
             err.contains("not in accused history"),
             "wrong error: {}",
@@ -2194,7 +2194,7 @@ mod uncredited_onchain {
             update_b64: "AA==".to_string(),
             violation: "x".to_string(),
         };
-        let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
+        let err = verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap_err();
         assert!(err.contains("wrong evidence type"), "wrong error: {}", err);
     }
 
@@ -2205,7 +2205,7 @@ mod uncredited_onchain {
         if let FraudEvidence::UncreditedOnchain { deadline_block, .. } = &mut proof.evidence {
             *deadline_block = 999_999;
         }
-        let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
+        let err = verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap_err();
         assert!(
             err.contains("the operator's signature on the offer does not verify"),
             "wrong error: {}",
@@ -2222,7 +2222,7 @@ mod uncredited_onchain {
         {
             *funding_address = "bcrt1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qzf4jry".to_string();
         }
-        let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
+        let err = verify_uncredited_onchain(&proof, &history, &oracle, &deposits_protocol::types::DenyAll).unwrap_err();
         assert!(
             err.contains("the operator's signature on the offer does not verify"),
             "wrong error: {}",

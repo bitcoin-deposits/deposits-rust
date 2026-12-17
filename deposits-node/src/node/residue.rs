@@ -277,7 +277,12 @@ impl Node {
             {
                 continue;
             }
-            match deposits_core::fraud::verify_uncredited_onchain(&proof, &before, &*self.wallet) {
+            match deposits_core::fraud::verify_uncredited_onchain(
+                &proof,
+                &before,
+                &*self.wallet,
+                &deposits_core::dep16::Dep16Authorizer::new(),
+            ) {
                 Ok(sats) => {
                     seen.push(at);
                     let entry = ManifestEntry {

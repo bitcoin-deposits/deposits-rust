@@ -237,7 +237,7 @@ fn unhonoured_obligation_matches_cl() {
                     .filter(|u| u.sequence_number <= 5)
                     .cloned()
                     .collect();
-                let v = verify_uncredited_onchain(&p, &pre, &chain);
+                let v = verify_uncredited_onchain(&p, &pre, &chain, &deposits_core::dep16::Dep16Authorizer::new());
                 assert_eq!(v.is_ok(), w[3] == "1", "offer {}: {v:?}", w[1]);
                 n += 1;
             }
@@ -323,7 +323,7 @@ fn unhonoured_obligation_matches_cl() {
                     w[1]
                 );
                 assert!(!proof.requires_embedding());
-                let v = verify_unhonoured_obligation(&proof, &history, &fork(w[1]), &chain, &common::Sources(Vec::new()));
+                let v = verify_unhonoured_obligation(&proof, &history, &fork(w[1]), &chain, &common::Sources(Vec::new()), &deposits_core::dep16::Dep16Authorizer::new());
                 assert_eq!(v.is_ok(), w[4] == "1", "{} verdict at {seq}: {v:?}", w[1]);
                 hashes.insert((w[1].to_string(), w[2].to_string()), w[6].to_string());
                 n += 1;

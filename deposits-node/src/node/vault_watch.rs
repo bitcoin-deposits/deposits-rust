@@ -912,7 +912,7 @@ impl crate::Node {
                 let Some(proof) = proof else {
                     continue;
                 };
-                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet, &super::request_handlers::dormancy::MigrationView(Vec::new())) {
+                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet, &super::request_handlers::dormancy::MigrationView(Vec::new()), &deposits_core::dep16::Dep16Authorizer::new()) {
                     tracing::warn!(
                         "unhonoured-obligation proof on {} does not verify: {}",
                         &id[..8],

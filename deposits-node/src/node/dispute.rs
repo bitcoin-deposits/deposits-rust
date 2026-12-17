@@ -1752,6 +1752,7 @@ impl Node {
                                 &p,
                                 &operator_history,
                                 &*self.wallet,
+                                &deposits_core::dep16::Dep16Authorizer::new(),
                             )
                         };
                         match verdict {
@@ -3560,8 +3561,13 @@ impl Node {
             if b.proof.ledger_id != ledger_id || seen.contains(&(txid.clone(), *vout)) {
                 continue;
             }
-            if deposits_core::fraud::verify_uncredited_onchain(&b.proof, history, &*self.wallet)
-                .is_ok()
+            if deposits_core::fraud::verify_uncredited_onchain(
+                &b.proof,
+                history,
+                &*self.wallet,
+                &deposits_core::dep16::Dep16Authorizer::new(),
+            )
+            .is_ok()
             {
                 seen.push((txid.clone(), *vout));
                 if let Ok(j) = serde_json::to_vec(&b.proof) {

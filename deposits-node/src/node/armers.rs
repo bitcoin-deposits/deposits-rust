@@ -625,7 +625,8 @@ pub fn confiscation_obligations(
             // The amount is the payment's on our chain. A payment we cannot read yet is no
             // reason to build a confiscation without it: the others' would differ.
             use deposits_core::fraud::{judge_uncredited_onchain, Unproven};
-            let sats = match judge_uncredited_onchain(&proof, &canonical_all, &oracle) {
+            let valid = deposits_core::dep16::Dep16Authorizer::new();
+            let sats = match judge_uncredited_onchain(&proof, &canonical_all, &oracle, &valid) {
                 Ok(sats) => sats,
                 Err(Unproven::Invalid(_)) => continue,
                 Err(e) => return Err(format!("an obligation's payment: {e}")),

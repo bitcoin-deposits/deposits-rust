@@ -68,7 +68,7 @@ async fn no_offer_is_made_for_a_deposit_that_cannot_be_opened() {
 }
 
 /// Below the minimum, above the maximum, twice, after the deadline, to a deposit since closed, and to an
-/// offer from before operators signed theirs that names no deposit anyone can open.
+/// offer from before operators signed theirs, and one it signed, that name no deposit anyone can open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_small_payment_stops_a_ledger() {
     let q = Quorum::new().await;
@@ -107,6 +107,19 @@ async fn no_small_payment_stops_a_ledger() {
         o.operator_signature = [9; 64];
     }
     pay(&q, &old.funding_address, 1000);
+    // one it signed before it looked at descriptors: no evidence either (DEP-06 §The payment)
+    let signed = offer(95, 144);
+    {
+        let mut offers = node.deposit_offers.lock().unwrap();
+        let o = &mut offers.get_mut(&signed.offer_id).unwrap().0;
+        o.descriptor = "garbage".into();
+        o.deposit_id = deposits_core::compute_deposit_id("garbage");
+        let digest = bitcoin::secp256k1::Message::from_digest(o.digest());
+        o.operator_signature = bitcoin::secp256k1::Secp256k1::new()
+            .sign_schnorr_no_aux_rand(&digest, &q.op.kp)
+            .serialize();
+    }
+    pay(&q, &signed.funding_address, 1000);
     blocks(&q, 3).await;
     pay(&q, &short.funding_address, 1000);
     blocks(&q, 80).await;
@@ -118,8 +131,8 @@ async fn no_small_payment_stops_a_ledger() {
     assert_eq!(balance(92), Some(1_000_000));
     assert_eq!(
         node.load_offer_watch().owed.len(),
-        1,
-        "the unsigned one is still tried"
+        2,
+        "the payments nobody can credit are still tried"
     );
 }
 

@@ -313,7 +313,12 @@ async fn an_offer_signed_before_its_payment_is_deep_is_owed_and_the_wait_convict
         };
         // the member signs over the signature the operator gave the offer
         sign_offer_evidence(&mut proof, &q.op.kp, &q.ms[0].kp, true);
-        deposits_core::fraud::verify_uncredited_onchain(&proof, history, &*q.ms[0].node.wallet)
+        deposits_core::fraud::verify_uncredited_onchain(
+            &proof,
+            history,
+            &*q.ms[0].node.wallet,
+            &deposits_core::dep16::Dep16Authorizer::new(),
+        )
     };
     node.auto_complete_deposits().await;
     for _ in 0..4 {

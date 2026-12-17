@@ -1,6 +1,7 @@
 //! DEP-06 §The payment, §The cosigner: what an uncredited payment's evidence proves against one
 //! history and one chain view. `offer_evidence.json` is cl-deposits' inspect/vectors/ file, byte
 //! for byte (inspect/gen-offer-evidence.lisp).
+use deposits_core::dep16::Dep16Authorizer;
 use deposits_core::fraud::{
     is_no_verdict, verify_uncredited_lightning, verify_uncredited_migration,
     verify_uncredited_onchain, BlockOracle, ChainOutput, FraudEvidence, FraudProof,
@@ -55,7 +56,7 @@ fn offer_evidence_matches_cl() {
         let chain = Says(&c["chain"]);
         let got = match proof.evidence {
             FraudEvidence::UncreditedOnchain { .. } => {
-                verify_uncredited_onchain(&proof, &history, &chain).map(Some)
+                verify_uncredited_onchain(&proof, &history, &chain, &Dep16Authorizer::new()).map(Some)
             }
             FraudEvidence::UncreditedMigration { .. } => {
                 let dec = |h: &str| {
@@ -84,7 +85,7 @@ fn offer_evidence_matches_cl() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert_eq!(v["cases"].as_array().unwrap().len(), 94);
+    assert_eq!(v["cases"].as_array().unwrap().len(), 107);
 }
 
 /// DEP-06 §Recorded offers. `recorded_offers.json` is cl-deposits' file: the offers that convicted
@@ -137,7 +138,7 @@ fn recorded_offers_match_cl() {
         let paid = serde_json::json!({
             "answer": "paid", "height": o["height"], "sats": o["sats"], "script": script.to_hex_string(),
         });
-        let got = verify_uncredited_onchain(&proof, &history, &Says(&paid));
+        let got = verify_uncredited_onchain(&proof, &history, &Says(&paid), &Dep16Authorizer::new());
         assert_eq!(got.ok(), o["sats"].as_u64());
         // the same evidence of any other offer: one block longer, say, and cosigned again
         let mut other = proof.clone();

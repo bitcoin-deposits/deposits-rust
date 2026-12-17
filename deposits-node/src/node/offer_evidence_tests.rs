@@ -399,8 +399,12 @@ fn the_confiscation_pays_what_the_chain_shows_was_paid() {
     let grounds = GroundsVerdicts::with_verifier(&ups, |b| {
         let mut base: Vec<_> = ups.clone();
         base.retain(|u| u.sequence_number <= d["fork_point"].as_u64().unwrap());
-        match deposits_core::fraud::verify_uncredited_onchain(&b.proof, &base, &ChainOracle(&chain))
-        {
+        match deposits_core::fraud::verify_uncredited_onchain(
+            &b.proof,
+            &base,
+            &ChainOracle(&chain),
+            &deposits_core::dep16::Dep16Authorizer::new(),
+        ) {
             Ok(_) => (Verdict::Grounded, String::new()),
             Err(e) => (Verdict::Ungrounded, e),
         }
