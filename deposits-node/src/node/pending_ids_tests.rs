@@ -229,8 +229,8 @@ async fn a_strangers_lock_does_not_take_the_place_of_a_pending_one() {
     let x = [0xc3; 32];
     let node = &l.op.node;
     let (a, b) = tokio::join!(
-        node.commit_operation(&l.id, lock(2, ALICE, BOB, 1000, x)),
-        node.commit_operation(&l.id, lock(2, MALLORY, BOB, 1000, x))
+        node.commit_operation(&l.id, to_hash(lock(2, ALICE, BOB, 1000, x), ALICE, [0x7b; 32])),
+        node.commit_operation(&l.id, to_hash(lock(2, MALLORY, BOB, 1000, x), MALLORY, [0x7b; 32]))
     );
     assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
     let no = a.err().or(b.err()).unwrap().to_string();
@@ -255,10 +255,10 @@ async fn members_do_not_cosign_a_second_lock_of_a_pending_id() {
     }
 }
 
-/// We do not offer `pointlock`. An operator that does (cl's completes one with its scalar) has our
-/// cosignature, and one that is pending is completed on the ledger as any other.
+/// A `pointlock` is taken, cosigned, and completed with its scalar and nothing else. It is not
+/// advertised until a route over both implementations has been run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pointlock_is_cosigned_and_not_taken() {
+async fn a_pointlock_is_completed_with_its_scalar() {
     let l = ledger().await;
     let scalar = kp(0x42).secret_key();
     let of = |nonce, id| {
@@ -272,26 +272,87 @@ async fn a_pointlock_is_cosigned_and_not_taken() {
         *completion_script = format!("pointlock({})", kp(0x42).public_key());
         sign_op(o, &kp(ALICE).secret_key()).unwrap()
     };
-    let no = l.ask("transfer_lock", params(&of(1, [1; 32]))).await.unwrap_err();
-    assert!(no.contains("does not offer pointlock"), "{no}");
-    assert_eq!(l.locked(ALICE), 0);
-    for m in &l.ms {
-        l.hostile(m, of(1, [1; 32])).await.unwrap();
-    }
-    let node = &l.op.node;
-    node.commit_operation(&l.id, of(1, [1; 32])).await.unwrap();
-    let open = Op::TransferComplete {
-        transfer_id: [1; 32],
-        script_witness: DescriptorWitness {
-            stack: vec![scalar.secret_bytes().to_vec()],
-        },
-        commitment: None,
-        dest_commitment: None,
+    l.ask("transfer_lock", params(&of(1, [1; 32]))).await.unwrap();
+    let with = |key: &str, secret: [u8; 32]| {
+        serde_json::json!({"transfer_id": hex::encode([1; 32]), key: hex::encode(secret)})
     };
-    node.commit_operation(&l.id, open).await.unwrap();
+    let other = kp(0x43).secret_key().secret_bytes();
+    let no = l.ask("transfer_complete", with("scalar", other)).await.unwrap_err();
+    assert!(no.contains("Does not open pointlock("), "{no}");
+    let no = l.ask("transfer_complete", with("preimage", PRE)).await.unwrap_err();
+    assert!(no.contains("Does not open pointlock("), "{no}");
+    let right = with("scalar", scalar.secret_bytes());
+    l.ask("transfer_complete", right).await.unwrap();
+    assert_eq!(l.op.ledger(&l.id).state.deposits[&dep(BOB)].balance, 1_000_000);
     assert_eq!(l.locked(ALICE), 0);
     let caps = crate::operator_policy::default_advertised_capabilities();
     assert!(!caps.supports_obligation("pointlock") && caps.supports_obligation("hashlock"));
+}
+
+/// `o` from the same deposit, locked to the hash of `preimage`.
+fn to_hash(o: Op, from: u8, preimage: [u8; 32]) -> Op {
+    let mut o = o;
+    let Op::TransferLock {
+        completion_script, ..
+    } = &mut o
+    else {
+        unreachable!()
+    };
+    let hash = sha256::Hash::hash(&preimage).to_byte_array();
+    *completion_script = format!("sha256({})", hex::encode(hash));
+    sign_op(o, &kp(from).secret_key()).unwrap()
+}
+
+/// `bridge-pay` locks a transfer to an invoice's hash. A second lock of that deposit to it, asked
+/// for again because the first answer was lost, pays twice: one preimage opens both. Another
+/// deposit's lock is its own business, whoever was first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposit_does_not_lock_twice_to_one_hash() {
+    let l = ledger().await;
+    let complete = |id: [u8; 32]| serde_json::json!({"transfer_id": hex::encode(id), "preimage": hex::encode(PRE)});
+    let again = |nonce, id: u8| lock(nonce, ALICE, BOB, 1_000_000, [id; 32]);
+    let refused = |nonce: u64, words: &'static str| {
+        let l = &l;
+        async move {
+            let seq = l.op.ledger(&l.id).state.sequence;
+            let no = l.ask("transfer_lock", params(&again(nonce, nonce as u8))).await.unwrap_err();
+            assert!(no.contains(words), "the operator: {no}");
+            l.settled().await;
+            for m in &l.ms {
+                for op in [again(nonce, nonce as u8), invoice(nonce, PRE)] {
+                    let no = l.hostile(m, op).await.unwrap_err();
+                    assert!(no.contains(words), "a member: {no}");
+                }
+            }
+            assert_eq!(l.op.ledger(&l.id).state.sequence, seq);
+        }
+    };
+    // mallory first: that keeps nobody from paying
+    l.ask("transfer_lock", params(&lock(1, MALLORY, MALLORY, 1, [1; 32]))).await.unwrap();
+    l.ask("transfer_lock", params(&again(2, 2))).await.unwrap();
+    refused(3, "pending already, transfer_id").await;
+    // of two at once to one new hash, one
+    let new = |nonce, id| to_hash(again(nonce, id), ALICE, [0x79; 32]);
+    let node = &l.op.node;
+    let (a, b) = tokio::join!(
+        node.commit_operation(&l.id, new(20, 20)),
+        node.commit_operation(&l.id, new(21, 21))
+    );
+    assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+    l.ask("transfer_complete", complete([2; 32])).await.unwrap();
+    refused(4, "has paid for the preimage").await;
+    // a member that has just started knows it from its file
+    l.settled().await;
+    let path = (l.ms[0].node.data_dir).join(format!("wallet/ledgers/{}.jsonl", l.id));
+    let fresh = crate::handler::DepositsHandler::load_single_ledger_from_jsonl(&l.id, &path);
+    let fresh = fresh.unwrap();
+    let hash = sha256::Hash::hash(&PRE).to_byte_array();
+    assert!(fresh.bought(&dep(ALICE), &hash) && !fresh.bought(&dep(MALLORY), &hash));
+    // and an invoice, then the bridge
+    node.commit_operation(&l.id, invoice(5, [0x7a; 32])).await.unwrap();
+    let no = node.commit_operation(&l.id, to_hash(again(6, 6), ALICE, [0x7a; 32])).await;
+    let no = no.unwrap_err().to_string();
+    assert!(no.contains("pending already, payment_id"), "{no}");
 }
 
 fn invoice(nonce: u64, preimage: [u8; 32]) -> Op {

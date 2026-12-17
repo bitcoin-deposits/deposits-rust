@@ -112,6 +112,62 @@ impl LedgerState {
     }
 }
 
+/// The hash of a completion script that is `sha256(H)` and nothing else.
+pub fn script_hash(script: &str) -> Option<[u8; 32]> {
+    let hex = script.strip_prefix("sha256(")?.strip_suffix(')')?;
+    hex::decode(hex).ok()?.try_into().ok()
+}
+
+impl LedgerState {
+    /// DEP-09 §"One lock for a hash": why a member does not cosign (and an operator does not build)
+    /// `op`: its deposit has a lock to the same hash pending, or has paid for the preimage already
+    /// (`bought`, with a transfer; `paid`, the deposit that paid that invoice). One preimage opens
+    /// both locks. Policy, never conformance, and of one deposit only: were another's lock to
+    /// count, a stranger could keep somebody from paying by locking to the hash first.
+    pub fn repeated_hash_refusal(
+        &self,
+        op: &O,
+        paid: impl Fn(&[u8; 32]) -> Option<DepositId>,
+        bought: impl Fn(&DepositId, &[u8; 32]) -> bool,
+    ) -> Option<String> {
+        op.leaves().iter().find_map(|leaf| {
+            let (by, hash) = match leaf {
+                O::TransferLock {
+                    source_deposit_id,
+                    completion_script,
+                    ..
+                } => (source_deposit_id, script_hash(completion_script)?),
+                O::InvoiceLock {
+                    deposit_id,
+                    payment_id,
+                    ..
+                } => (deposit_id, *payment_id),
+                _ => return None,
+            };
+            let who = format!("HashLockedAgain: deposit {}", hex::encode(by));
+            let mut transfers = self.pending_transfers.iter().filter(|(_, t)| {
+                t.source_deposit_id == *by && script_hash(&t.completion_script) == Some(hash)
+            });
+            // (an invoice lock's is the one its hash names)
+            let invoice = (self.open_invoice_locks.get(&hash))
+                .filter(|l| l.deposit_id == *by)
+                .map(|_| ("payment_id", hash));
+            let pending = (transfers.next().map(|(id, _)| ("transfer_id", *id))).or(invoice);
+            if let Some((kind, id)) = pending {
+                return Some(format!(
+                    "{who} has a lock to sha256 {} pending already, {kind} {}",
+                    hex::encode(hash),
+                    hex::encode(id)
+                ));
+            }
+            (paid(&hash) == Some(*by) || bought(by, &hash)).then(|| {
+                let hash = hex::encode(hash);
+                format!("{who} has paid for the preimage of sha256 {hash} already")
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +237,37 @@ mod tests {
             }
         }
         s
+    }
+
+    /// `hash_locks.json`: locks to one hash from one deposit.
+    #[test]
+    fn one_lock_for_a_hash_the_shared_vector() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/hash_locks.json")).unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        for c in cases {
+            let mut s = state_of(c);
+            for p in c["pending"].as_array().unwrap() {
+                let id: [u8; 32] = bytes(&p["id"]).try_into().unwrap();
+                if let Some(t) = s.pending_transfers.get_mut(&id) {
+                    t.completion_script = p["script"].as_str().unwrap().into();
+                }
+            }
+            let at = |list: &str, id: &[u8; 32]| -> Vec<DepositId> {
+                let all = c[list].as_array().unwrap().iter();
+                all.filter(|p| bytes(&p["id"]) == id)
+                    .map(|p| bytes(&p["deposit"]).try_into().unwrap())
+                    .collect()
+            };
+            let op = O::tlv_decode(&bytes(&c["operation"])).unwrap();
+            let why = s.repeated_hash_refusal(
+                &op,
+                |h| at("paid", h).first().copied(),
+                |d, h| at("bought", h).contains(d),
+            );
+            assert_eq!(why.as_deref(), c["refusal"].as_str(), "{}", c["name"]);
+        }
+        assert_eq!(cases.len(), 16);
     }
 
     #[test]

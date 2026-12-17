@@ -291,6 +291,10 @@ pub fn signed_nonce(op: &LedgerOperation) -> Option<(crate::types::DepositId, u6
     }
 }
 
+/// For how many blocks a deposit's completed transfer keeps it from locking to the same hash again:
+/// the default cap on a lock's timeout (cl-deposits `+bought-blocks+`).
+const BOUGHT_BLOCKS: u32 = 1008;
+
 /// The payment hash an `InvoiceFulfill` paid, and the deposit.
 fn invoice_paid(op: &LedgerOperation) -> Option<([u8; 32], crate::types::DepositId)> {
     match op {
@@ -2171,9 +2175,51 @@ impl Ledger {
         held.or_else(|| self.payments_dropped.get(id).map(|(_, by)| *by))
     }
 
+    /// Whether `by` completed a transfer locked to `sha256(hash)` in the last [`BOUGHT_BLOCKS`], as
+    /// far back as `history` goes. Read afresh for each lock: to remember every transfer would
+    /// take an entry for each of millions.
+    pub fn bought(&self, by: &crate::types::DepositId, hash: &[u8; 32]) -> bool {
+        let Some(tip) = self.history.last().map(|u| u.block_height) else {
+            return false;
+        };
+        let script = format!("sha256({})", hex::encode(hash));
+        // an operation's TLV starts with its discriminant
+        let of = |m: &[u8], d: u8| m.starts_with(&[0, 1, d]);
+        let holds = |m: &[u8], what: &[u8]| m.windows(what.len()).any(|w| w == what);
+        let decoded = |m: &[u8]| <LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(m).ok();
+        // the lock may be as old again as the longest timeout
+        let recent = (self.history.iter().rev())
+            .take_while(|u| u.block_height.saturating_add(2 * BOUGHT_BLOCKS) >= tip);
+        let locks = recent
+            .clone()
+            .filter(|u| of(&u.message, 70) && holds(&u.message, script.as_bytes()));
+        let ids: Vec<[u8; 32]> = locks
+            .filter_map(|u| match decoded(&u.message)? {
+                LedgerOperation::TransferLock {
+                    source_deposit_id,
+                    transfer_id,
+                    ..
+                } if source_deposit_id == *by => Some(transfer_id),
+                _ => None,
+            })
+            .collect();
+        !ids.is_empty()
+            && recent
+                .take_while(|u| u.block_height.saturating_add(BOUGHT_BLOCKS) >= tip)
+                .filter(|u| of(&u.message, 71))
+                .any(|u| {
+                    matches!(decoded(&u.message), Some(LedgerOperation::TransferComplete { transfer_id, .. })
+                        if ids.contains(&transfer_id))
+                })
+    }
+
     fn check_pending_ids(&self, operation: &LedgerOperation) -> DepositsResult<()> {
         let paid = |id: &[u8; 32]| self.invoice_payer(id);
-        match self.state.pending_id_refusal(operation, paid) {
+        let again = || {
+            let bought = |by: &crate::types::DepositId, hash: &[u8; 32]| self.bought(by, hash);
+            (self.state).repeated_hash_refusal(operation, paid, bought)
+        };
+        match self.state.pending_id_refusal(operation, paid).or_else(again) {
             None => Ok(()),
             Some(details) => Err(DepositsError::ProtocolViolation {
                 violation_type: "pending_id_taken".to_string(),
