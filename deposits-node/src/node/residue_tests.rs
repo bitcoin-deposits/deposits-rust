@@ -355,3 +355,110 @@ async fn a_migration_whose_output_is_not_read_is_undecided() {
     w.net.chain.forget(made.txid);
     assert_eq!(owed(&conf), (vec![], 0), "never made: nothing");
 }
+
+/// A winner owes what is on record beneath the arms its lottery drew among, as its claim names them,
+/// and no more: any member could date a fork back, with a payment on it, and convict a winner that
+/// never saw it (ruled 2026-12-16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_winner_owes_what_is_beneath_the_arms_its_lottery_counted() {
+    use deposits_core::tapscript_reserves::{build_claim_body, LotteryParticipant};
+    use deposits_core::SignedLedgerUpdate;
+    let w = World::owing(4, OWED, 49_000_000, &[], |_| Vec::new()).await;
+    let history = w.w.ledger(&w.id).history;
+    let is_enter = |u: &&SignedLedgerUpdate| {
+        matches!(
+            LedgerOperation::tlv_decode(&u.message),
+            Ok(LedgerOperation::DisputeEnter { .. })
+        )
+    };
+    let enter = history.iter().find(is_enter).unwrap();
+    let enter_op = LedgerOperation::tlv_decode(&enter.message).unwrap();
+    let json = b"{\"a\":\"payment\"}".to_vec();
+    let arm = |commitment: u8| LedgerOperation::DisputeArmed {
+        armed_block: 1802,
+        commitment_hash: [commitment; 20],
+        target_reserves: "t".into(),
+        replacement_collateral: None,
+        rearm_round: None,
+    };
+    // member `i`'s fork, with the payment on record or without, armed with `commitment`
+    let fork = |i: usize, recorded: bool, commitment: u8| {
+        let mut c = w.chain.clone();
+        c.updates
+            .retain(|u| u.sequence_number < enter.sequence_number);
+        let from = c.updates.len();
+        c.push(&w.ms[i].kp, enter_op.clone(), 1800, &[]);
+        if recorded {
+            let record = LedgerOperation::ObligationRecord {
+                source_notice_update: None,
+                source_qb_update: None,
+                uncredited_proof: Some(json.clone()),
+            };
+            c.push(&w.ms[i].kp, record, 1800, &[]);
+        }
+        c.push(&w.ms[i].kp, arm(commitment), 1802, &[]);
+        c.updates.split_off(from)
+    };
+    // a claim of a lottery drawn among the winner (1) and members 0 (2) and 1 (3)
+    let drew = [(&w.w.kp, 1), (&w.ms[0].kp, 2), (&w.ms[1].kp, 3)]
+        .map(|(k, c)| LotteryParticipant::new(k.x_only_public_key().0, [c; 20], String::new()));
+    let leaf = build_claim_body(&drew);
+    let all = w.net.chain.confirmed();
+    let mut claim = all
+        .into_iter()
+        .find(|(t, _)| t.compute_txid() == w.claim.txid)
+        .unwrap()
+        .0;
+    claim.input[0].witness =
+        bitcoin::Witness::from_slice(&[&[7; 64][..], leaf.as_bytes(), &[0xc0; 33][..]]);
+    claim.lock_time = bitcoin::absolute::LockTime::from_consensus(7);
+    let mut acquire = history
+        .iter()
+        .rfind(|u| {
+            u.sequence_number > enter.sequence_number
+                && matches!(
+                    LedgerOperation::tlv_decode(&u.message),
+                    Ok(LedgerOperation::DisputeAcquire { .. })
+                )
+        })
+        .unwrap()
+        .clone();
+    let Ok(LedgerOperation::DisputeAcquire {
+        new_custodian,
+        new_reserves_address,
+        confiscation_txid,
+        ..
+    }) = LedgerOperation::tlv_decode(&acquire.message)
+    else {
+        unreachable!()
+    };
+    acquire.message = LedgerOperation::DisputeAcquire {
+        new_custodian,
+        claim_txid: *claim.compute_txid().as_ref(),
+        new_reserves_address,
+        confiscation_txid,
+    }
+    .tlv_encode();
+    let records = |forks: &[Vec<SignedLedgerUpdate>]| {
+        let all =
+            w.w.node
+                .payment_records(&history, &acquire, &forks.concat());
+        all.map(|(duty, noted)| (duty.len(), noted.len()))
+    };
+    let unread = records(&[fork(0, true, 2)]).unwrap_err();
+    assert!(unread.contains("is not on our chain"), "{unread}");
+    assert_eq!(
+        records(&[fork(0, false, 2)]),
+        Ok((0, 0)),
+        "nothing to ask the claim for"
+    );
+    w.net.chain.confirm(claim);
+    assert_eq!(records(&[fork(0, true, 2)]), Ok((1, 0)));
+    assert_eq!(records(&[fork(2, true, 2)]), Ok((0, 1)), "not drawn among");
+    assert_eq!(records(&[fork(0, true, 9)]), Ok((0, 1)), "another arm");
+    let two = [fork(0, false, 2), fork(0, true, 2)];
+    assert_eq!(records(&two), Ok((0, 1)), "a second fork of the same arm");
+    let mut gapped = fork(0, true, 2);
+    gapped.remove(0);
+    assert_eq!(records(&[gapped]), Ok((0, 1)), "it reaches no entry");
+}
