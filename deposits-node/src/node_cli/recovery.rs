@@ -76,15 +76,38 @@ async fn sign_once_guard(
     }
     let relay_url = config.relays.first().ok_or("No relay configured")?.clone();
     let client = get_or_create_client(&relay_url).await?;
+    Ok(not_signed_on_relay(&client, ledger_id, draft).await?)
+}
+
+/// `Err` when the relay holds an update of ours at `draft`'s sequence or on its parent, and when it
+/// did not finish giving what it holds there: anyone can publish enough under the ledger's tag that
+/// a read runs out of time before it comes to ours.
+pub(crate) async fn not_signed_on_relay(
+    client: &Client,
+    ledger_id: &str,
+    draft: &SignedLedgerUpdate,
+) -> Result<(), String> {
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_LEDGER_UPDATE))
         .custom_tag(crate::nostr::TAG_LEDGER_ID, [crate::nostr::ledger_tag(ledger_id)])
-        .limit(5000);
-    let events = client
-        .fetch_events(vec![filter], None)
+        .custom_tag(crate::nostr::TAG_SEQUENCE, [draft.sequence_number.to_string()]);
+    let connected = async {
+        while !client.relays().await.values().any(|r| r.is_connected()) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), connected).await;
+    let read = crate::nostr::read_whole(client, &filter, 5_000, 256 << 20)
         .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
-    for event in events.iter() {
+        .map_err(|e| format!("cannot tell whether we signed here already, so not signing: {e}"))?;
+    if !read.finished {
+        return Err(format!(
+            "the relay holds more at seq {} than we read: cannot tell whether we signed here \
+             already, so not signing",
+            draft.sequence_number
+        ));
+    }
+    for event in read.events.iter() {
         let Ok(bytes) = BASE64.decode(&event.content) else { continue };
         let Ok(u) = SignedLedgerUpdate::decode_authentic(&bytes) else { continue };
         if u.operator_id == draft.operator_id
@@ -97,8 +120,7 @@ async fn sign_once_guard(
                  not signing another",
                 u.sequence_number,
                 &hex::encode(u.content_hash)[..16]
-            )
-            .into());
+            ));
         }
     }
     Ok(())

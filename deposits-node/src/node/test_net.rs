@@ -368,6 +368,11 @@ pub(crate) async fn spawn_relay() -> String {
 
 /// A relay that holds `events` already.
 pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
+    spawn_slow_relay(events, u64::MAX).await
+}
+
+/// One that holds `events` and sends `rate` bytes a second on each connection.
+pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
@@ -420,6 +425,10 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
                                     };
                                     for e in had {
                                         let m = RelayMessage::event(subscription_id.clone(), e);
+                                        let wait = m.as_json().len() as u64 * 1000 / rate;
+                                        if wait > 0 {
+                                            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                                        }
                                         if out.send(Ws::Text(m.as_json().into())).await.is_err() { return }
                                     }
                                     let eose = RelayMessage::eose(subscription_id.clone());

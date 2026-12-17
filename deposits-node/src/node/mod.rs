@@ -872,6 +872,8 @@ mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
 #[cfg(test)]
+mod whole_read_tests;
+#[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]
 mod repeat_proof_tests;
