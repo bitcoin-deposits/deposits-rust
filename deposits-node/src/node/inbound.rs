@@ -1945,6 +1945,8 @@ impl Node {
 
         // A migration proof rests on its source's ledger too: our replica's, what the relays prove,
         // and what the proof brought of it.
+        // To read and fold that ledger takes long, and the verifier asks for it last: only if all
+        // else bears the proof out. Anyone can name a long ledger.
         let mut sources: Vec<Vec<deposits_core::types::SignedLedgerUpdate>> = Vec::new();
         let migration = match &broadcast.proof.evidence {
             deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. } => {
@@ -1962,6 +1964,23 @@ impl Node {
             let dec = |h: &String| {
                 deposits_core::types::SignedLedgerUpdate::tlv_decode(&hex::decode(h).ok()?).ok()
             };
+            let without = DaemonLedgers {
+                answers_through: grounds_at.unwrap_or(u64::MAX),
+                fork_pool: &fork_pool,
+                sources: &[],
+                handler: &self.handler,
+                overrides: &overrides,
+            };
+            let first = deposits_core::fraud::verify_fraud_broadcast(
+                broadcast,
+                &without,
+                &*self.wallet,
+                &deposits_core::dep16::Dep16Authorizer::new(),
+            );
+            match first {
+                Err(e) if deposits_core::fraud::is_no_verdict(&e) => {}
+                r => return r,
+            }
             if let Some(qb) = dec(source_qb_update) {
                 let carried = if source_chain.len() <= deposits_core::fraud::MAX_SOURCE_CHAIN {
                     source_chain.iter().filter_map(dec).collect()
@@ -2234,7 +2253,9 @@ impl Node {
                 .unwrap()
                 .hit(&k, std::time::Instant::now())
         });
-        let verified = if recently_verified {
+        let verified = if let Some(r) = self.verdict_from_aside(broadcast) {
+            r
+        } else if recently_verified {
             tracing::debug!(
                 "Fraud proof {}... verified here in the last {} s; not verifying this copy again",
                 &proof_hash_hex[..16],

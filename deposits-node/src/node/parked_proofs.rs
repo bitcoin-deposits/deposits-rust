@@ -119,10 +119,14 @@ pub(crate) struct Parked<E> {
 /// was behind and has reached T can judge it although T+1 may never exist.
 pub(crate) const PROGRESS_REJUDGE: Duration = Duration::from_secs(60);
 
+/// Proofs are judged again for so long at a time; the rest, in turn.
+const REJUDGE_FOR: Duration = Duration::from_secs(2);
+
 /// The parked set. Generic over the event so tests need no relay types.
 pub(crate) struct ParkedProofs<E> {
     by_ledger: HashMap<String, Vec<Parked<E>>>,
-    /// When a ledger's set last had no room for a proof; `None` for a ledger whose proofs on the
+    /// When a ledger's set first had no room for a proof since they were last read: or whoever sends
+    /// another every minute puts the reading off for good. `None` for a ledger whose proofs on the
     /// relays were never read.
     crowded: HashMap<String, Option<Instant>>,
     /// What found no room or lost its place, until [`super::Node::note_displaced_proofs`].
@@ -221,7 +225,7 @@ impl<E: Clone> ParkedProofs<E> {
         let bytes = |set: &[Parked<E>]| set.iter().map(|p| p.size).sum::<usize>();
         let copies = set.iter().filter(|p| p.id.hash == id.hash).count();
         if copies >= PARK_VARIANTS || copies > 0 && bytes(set) + size > cap_bytes {
-            self.crowded.insert(ledger.to_string(), Some(now));
+            self.crowded.entry(ledger.to_string()).or_insert(Some(now));
             return ParkOutcome::Full;
         }
         set.push(Parked {
@@ -249,7 +253,7 @@ impl<E: Clone> ParkedProofs<E> {
             if copies > 0 || kinds.len() <= cap && bytes(set) <= cap_bytes {
                 return outcome;
             }
-            self.crowded.insert(ledger.to_string(), Some(now));
+            self.crowded.entry(ledger.to_string()).or_insert(Some(now));
             // the furthest-reaching goes; of equals the newest
             let worst = kinds.iter().max_by_key(|k| k.1).expect("a full set is not empty").0;
             set.retain(|p| p.id.hash != worst);
@@ -287,8 +291,8 @@ impl<E: Clone> ParkedProofs<E> {
         held.any(|p| p.needs.iter().any(|(l, _)| l == ledger))
     }
 
-    fn read_later(&mut self, ledger: String, now: Instant) {
-        self.crowded.insert(ledger, Some(now));
+    pub(crate) fn read_later(&mut self, ledger: String, now: Instant) {
+        self.crowded.entry(ledger).or_insert(Some(now));
     }
 
     /// The ledgers whose proofs on the relays are to be read: their set was full, or they are new.
@@ -440,19 +444,18 @@ impl super::Node {
                 "Dropped the parked {name} unjudged: what it waits for did not come within {PARK_TTL:?}"
             );
         }
-        for fp in ready {
+        let began = Instant::now();
+        let mut ready = ready.into_iter();
+        while let Some(fp) = ready.next() {
             tracing::info!(
                 "Re-judging parked fraud proof {}... on {}...",
                 &hex::encode(fp.broadcast.proof.proof_hash())[..16],
                 &fp.broadcast.proof.ledger_id[..16.min(fp.broadcast.proof.ledger_id.len())]
             );
-            if tokio::time::timeout(Duration::from_secs(5), self.handle_fraud_proof(fp))
-                .await
-                .is_err()
-            {
-                tracing::error!(
-                    "handle_fraud_proof (re-judging a parked proof) timed out after 5s"
-                );
+            self.judge_in_time(fp).await;
+            if began.elapsed() > REJUDGE_FOR {
+                // they may have left the set
+                self.judge_next(ready.by_ref());
             }
         }
     }
