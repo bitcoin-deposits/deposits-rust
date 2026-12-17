@@ -313,7 +313,7 @@ impl super::Node {
     /// ledger updates, so a proof is judged within one pass of the update it
     /// was waiting for.
     pub(crate) async fn rejudge_parked_fraud_proofs(&self) {
-        let fault = self.chain_fault().is_some();
+        let fault = self.chain_fault().is_some() || self.awaits_a_relay();
         let (ready, expired) = {
             let mut parked = self.parked_fraud_proofs.lock().unwrap();
             if parked.len() == 0 {

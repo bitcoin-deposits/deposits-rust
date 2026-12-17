@@ -710,6 +710,8 @@ pub struct Node {
     missed_proofs_handled: Mutex<std::collections::HashSet<String>>,
     /// The arm manifests we published, on disk too, and when we last looked for them on the relays.
     kept_manifests: Mutex<Vec<manifests::KeptManifest>>,
+    relays_gone: Mutex<relays_gone::RelaysGone>,
+    outbox_weeded: Mutex<Option<std::time::Instant>>,
     manifests_mended: Mutex<Option<std::time::Instant>>,
 
     /// Ledger id -> the spend we hold ready for the height at which one signature is enough.
@@ -930,6 +932,8 @@ mod rule_break_tests;
 #[cfg(test)]
 mod whole_read_tests;
 #[cfg(test)]
+mod lasting_events_tests;
+#[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]
 mod event_size_tests;
@@ -994,7 +998,9 @@ pub mod rung_recovery;
 pub mod rung_signatures;
 pub mod vault_watch;
 pub mod write_ahead;
+mod lasting_events;
 mod manifests;
+mod relays_gone;
 #[cfg(test)]
 mod manifests_tests;
 mod judge_read;

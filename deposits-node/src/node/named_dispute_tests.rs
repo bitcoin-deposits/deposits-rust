@@ -1090,7 +1090,7 @@ async fn a_challenge_brings_an_old_manifest_back_by_digest() {
         let (t, a) = (hex::encode(txid), hex::encode(anchor));
         let nostr = &member.node.nostr;
         let old = nostr.arm_manifest_event(&id, &t, &a, 1, &arms).await;
-        nostr.send_kept_event(old.unwrap()).await.unwrap();
+        nostr.send_kept_event(&id, old.unwrap(), None).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         if answered {
             let n = &member.node;

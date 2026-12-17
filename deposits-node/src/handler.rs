@@ -466,6 +466,17 @@ pub struct DepositsHandler {
     /// Content-addressed event store for ledger sync.
     /// Events are indexed by content_hash with memoized validation.
     pub event_store: Mutex<EventStore>,
+
+    /// What each relay holds of our own ledgers, held while a pass goes on (`node::heal`).
+    pub(crate) relay_checks: tokio::sync::Mutex<crate::node::heal::RelayChecks>,
+}
+
+/// The update in a row of a ledger's log.
+pub(crate) fn update_row(line: &str) -> Option<SignedLedgerUpdate> {
+    match serde_json::from_str::<LedgerLogRow>(line) {
+        Ok(LedgerLogRow::Update(u)) => Some(u),
+        _ => None,
+    }
 }
 
 /// A run of sequences a ledger's JSONL skips: `first..=last` are missing
@@ -712,6 +723,7 @@ impl DepositsHandler {
             appends_since_compaction: Mutex::new(HashMap::new()),
             since_state_row: Mutex::new(HashMap::new()),
             event_store,
+            relay_checks: Default::default(),
         };
 
         (handler, outbound_rx)
@@ -5234,7 +5246,7 @@ mod tests {
     ///      them — i.e. sourcing from disk is exactly what restores them.
     #[test]
     fn heal_sources_full_on_disk_history_including_genesis_and_quorumbegin() {
-        use crate::node::heal::{missing_updates, HEAL_BATCH_LIMIT};
+        use crate::node::heal::missing_updates;
 
         let temp_dir = TempDir::new().unwrap();
         let wallet = create_mock_wallet(&temp_dir);
@@ -5307,7 +5319,7 @@ mod tests {
         // (3) Heal diff over the DISK history against an EMPTY relay (post-wipe):
         // the missing set is the whole chain, INCLUDING genesis + QuorumBegin.
         let empty_relay: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
-        let missing_from_disk = missing_updates(&empty_relay, &disk, HEAL_BATCH_LIMIT);
+        let missing_from_disk = missing_updates(&empty_relay, &disk, 500);
         let missing_disk_seqs: Vec<u64> = missing_from_disk
             .iter()
             .map(|u| u.sequence_number)
@@ -5332,7 +5344,7 @@ mod tests {
 
         // (4) Contrast — the pre-fix behavior. The same diff over the truncated
         // IN-MEMORY history can NEVER surface the old span: it isn't there.
-        let missing_from_mem = missing_updates(&empty_relay, &in_mem, HEAL_BATCH_LIMIT);
+        let missing_from_mem = missing_updates(&empty_relay, &in_mem, 500);
         assert!(
             !missing_from_mem
                 .iter()
