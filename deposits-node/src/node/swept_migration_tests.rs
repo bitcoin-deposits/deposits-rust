@@ -434,3 +434,67 @@ async fn a_receiver_answers_a_migration_kept_from_it() {
         assert_eq!(entered(), if answers { 0 } else { members.len() }, "answers: {answers}");
     }
 }
+
+/// A ledger whose deposed operator had accepted a migration from `source`, which nobody credited.
+async fn dangling(source: [u8; 32]) -> World {
+    let before = move |_: &TestNet, c: &mut Chain, op: &Keypair, signers: &[&Keypair]| {
+        let Some(LedgerOperation::QuorumBegin { reserves_id, .. }) = ops(&c.updates)
+            .into_iter()
+            .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+        else {
+            panic!("no vault")
+        };
+        let vault = reserves_id
+            .parse::<bitcoin::Address<_>>()
+            .unwrap()
+            .assume_checked()
+            .script_pubkey();
+        let e = entry(95);
+        let accept = LedgerOperation::DormancyAccept {
+            premium_deposit: None,
+            exit_address: vault.to_bytes(),
+            expires_at_height: 800,
+            manifest_hash: manifest_hash(&e),
+            offer_event_id: [0; 32],
+            accepted_total: e.amount,
+            source_ledger_id: Some(source),
+        };
+        c.push(op, accept, 310, signers);
+        Vec::new()
+    };
+    World::after(4, 2_000_000_000, 49_000_000, &[], before, |_| Vec::new()).await
+}
+
+/// How long what reads the source of a migration that a confiscation left open takes. By hand,
+/// optimised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn how_long_the_residue_takes() {
+    for n in [0u64, 10_000, 50_000] {
+        let by = kp(40);
+        let mut src = Chain::open(&by, "bcrt1qsource", 0, 0);
+        let w = dangling(src.id).await;
+        for _ in 0..n {
+            let op = LedgerOperation::QuorumJoin {
+                operator_id: kp(1).public_key(),
+                ledger_id: "x".into(),
+                membership_expires: 5000,
+            };
+            src.push(&by, op, 300, &[]);
+        }
+        for u in &src.updates {
+            let at = 1_700_000_000 + u.sequence_number / 10;
+            w.w.node.nostr.broadcast_ledger_update_at(u, Some(at)).await.unwrap();
+        }
+        for turn in 1..=2 {
+            let began = std::time::Instant::now();
+            w.ms[0].node.drive_obligation_watch().await;
+            let took = began.elapsed().as_secs_f64();
+            eprintln!("HELD {n} updates, obligation watch, pass {turn}: {took:.1} s");
+        }
+        let began = std::time::Instant::now();
+        let said = w.w.node.acquisition_owed(&w.id).await;
+        let took = began.elapsed().as_secs_f64();
+        eprintln!("HELD {n} updates, residue of the acquisition: {took:.1} s {said:?}");
+    }
+}

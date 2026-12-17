@@ -832,3 +832,79 @@ async fn how_long_a_source_may_be() {
         }
     }
 }
+
+async fn held_for<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+    let began = std::time::Instant::now();
+    let out = f.await;
+    eprintln!("HELD {what}: {:.1} s", began.elapsed().as_secs_f64());
+    out
+}
+
+/// `n` updates of `c`'s tag, all authentic: a key of its own signs them.
+fn filler(c: &Chain, n: usize) -> Chain {
+    let liar = kp(66);
+    let mut f = Chain::open(&liar, "bcrt1qfiller", 0, 0);
+    f.id = c.id;
+    for i in 0..n {
+        f.push(
+            &liar,
+            LedgerOperation::QuorumJoin {
+                operator_id: kp(1).public_key(),
+                ledger_id: "x".into(),
+                membership_expires: 5000,
+            },
+            20 + (i % 60) as u32,
+            &[],
+        );
+    }
+    f
+}
+
+/// How long a pass takes that reads a ledger its node does not hold. By hand, optimised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn how_long_the_watches_take() {
+    for n in [0, 10_000, 50_000] {
+        // the member of the source watches whether the receiver, whose ledger is long, credits it
+        let mut w = Receiver::new().await;
+        w.migrates();
+        for i in 0..n {
+            let op = LedgerOperation::QuorumJoin {
+                operator_id: kp(1).public_key(),
+                ledger_id: "x".into(),
+                membership_expires: 5000,
+            };
+            w.signs(op, 100 + (i * 60 / n.max(1)) as u32);
+        }
+        w.relay_holds(&w.chain.updates).await;
+        let mut sm = w.net.node(41).await;
+        sm.hold(&w.src);
+        sm.start().await;
+        for turn in 1..=2 {
+            let what = format!("{n} updates, migration watch, pass {turn}");
+            held_for(&what, sm.node.drive_migration_watch()).await;
+        }
+
+        // the same with a short ledger and a stranger's updates under its tag
+        let mut w = Receiver::new().await;
+        w.migrates();
+        w.relay_holds(&w.chain.updates).await;
+        w.relay_holds(&filler(&w.chain, n).updates).await;
+        let mut sm = w.net.node(41).await;
+        sm.hold(&w.src);
+        sm.start().await;
+        for turn in 1..=2 {
+            let what = format!("{n} updates of a stranger's, migration watch, pass {turn}");
+            held_for(&what, sm.node.drive_migration_watch()).await;
+        }
+
+        // a member about to arm against an operator whose accept names a long source
+        let mut w = Receiver::new().await;
+        w.source_is_long(n.max(1));
+        w.relay_holds(&w.src.updates).await;
+        let (id, tip) = (hex::encode(w.chain.id), w.chain.updates.len() as u64 - 1);
+        let arming = w.m.node.auto_arm_for_dispute_on_proof(&id, tip, [7; 32], "equivocation");
+        let said = held_for(&format!("{n} updates, arming"), arming).await;
+        eprintln!("     arming said {:?}", said.map_err(|e| e.to_string()));
+    }
+}
