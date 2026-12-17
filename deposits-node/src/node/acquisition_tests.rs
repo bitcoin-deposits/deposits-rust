@@ -2062,7 +2062,7 @@ async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
     let source = "ab".repeat(32);
     let accept = LedgerOperation::DormancyAccept {
         premium_deposit: None,
-        exit_address: Vec::new(),
+        exit_address: m.script().to_bytes(),
         expires_at_height: 2400,
         manifest_hash: [0; 32],
         offer_event_id: [0; 32],

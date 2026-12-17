@@ -274,7 +274,7 @@ impl Receiver {
             ..
         } = &mut asks
         {
-            *service_response_blocks = Some(160);
+            *service_response_blocks = Some(76);
         }
         chain.push(&kp(1), asks, 90, &[&m.kp, &kp(11), &kp(12)]);
         let accept = LedgerOperation::DormancyAccept {
@@ -464,7 +464,7 @@ async fn a_receiver_that_credits_nothing_is_convicted_on_its_sources_chain() {
         // its window to answer runs from here, the first time this member could judge it
         assert!(!w.receives(&p).await, "its window is open");
         let window = deposits_core::fraud::answer_window(&p, &w.chain.updates);
-        assert_eq!(window, 160);
+        assert_eq!(window, 76, "its own terms, not the usual 72");
         w.net.mine(window - 1, &[&w.m]);
         assert!(!w.driven(&p).await, "nor a block before it closes");
         // a member that restarts remembers when it was
