@@ -1052,6 +1052,11 @@ impl Node {
             "operator_id": offer.operator_id.to_string(),
             "funding_address": offer.funding_address,
             "deadline_block": offer.deadline_block,
+            // and the operator's own signature (with its terms): nobody cosigns an offer that its
+            // operator did not make.
+            "min_sats": offer.min_amount_sats,
+            "max_sats": offer.max_amount_sats,
+            "operator_signature": hex::encode(offer.operator_signature),
         });
 
         // Create notification receiver BEFORE sending the request so we don't miss
@@ -1173,6 +1178,15 @@ impl Node {
                                     }
                                     let mut member_ledger_hash = [0u8; 32];
                                     member_ledger_hash.copy_from_slice(&hash_bytes);
+
+                                    if !deposits_core::signature_utils::schnorr_verifies(
+                                        &cosigner_pubkey,
+                                        &offer.cosign_digest(&member_ledger_hash),
+                                        &signature,
+                                    ) {
+                                        tracing::warn!("{cosigner_pubkey}'s offer cosignature does not verify: waiting for another");
+                                        continue;
+                                    }
 
                                     tracing::info!("Received offer co-signature from {} (member_hash: {}...)",
                                         &cosigner_pubkey_str[..16.min(cosigner_pubkey_str.len())],
