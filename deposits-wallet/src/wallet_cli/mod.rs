@@ -458,40 +458,6 @@ pub fn save_deposit_key_index(
     std::fs::write(&index_file, index.to_string())
 }
 
-/// Verify an offer co-signature from a quorum member
-pub fn verify_offer_cosignature(
-    ledger_id: &str,
-    offer_id: &[u8; 32],
-    deposit_id: &[u8; 16],
-    operator_id: &PublicKey,
-    funding_address: &str,
-    deadline_block: u32,
-    cosigner_pubkey: &PublicKey,
-    member_ledger_hash: &[u8; 32],
-    signature: &[u8; 64],
-) -> bool {
-    // Canonical signing message in deposits-protocol; same routine the
-    // operator uses to produce the signature.
-    let msg_hash = deposits_core::signature_utils::offer_cosign_signing_message(
-        ledger_id,
-        offer_id,
-        deposit_id,
-        operator_id,
-        funding_address,
-        deadline_block,
-        member_ledger_hash,
-    );
-
-    let secp = Secp256k1::verification_only();
-    let msg = Message::from_digest(msg_hash);
-
-    let (xonly, _parity) = cosigner_pubkey.x_only_public_key();
-    match schnorr::Signature::from_slice(signature) {
-        Ok(sig) => secp.verify_schnorr(&sig, &msg, &xonly).is_ok(),
-        Err(_) => false,
-    }
-}
-
 /// Where the wallet keeps what it has read of each ledger's chain (`parse_config` sets it).
 pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -619,24 +585,70 @@ impl WalletRequests for deposits_nostr::NostrTransport {
     }
 }
 
-/// Judge a `make_offer` answer before its funding address is shown (DEP-10). `Ok(true)`: the
-/// offer names the ledger's operator and a seated member's cosignature over exactly this offer
-/// (id, deposit, operator, address, deadline) verifies. `Ok(false)`: the ledger has no quorum,
-/// so there is nobody to cosign; the caller says so. `Err`: the address must not be shown.
+/// Judge a `make_offer` answer before its funding address is shown (DEP-10). The offer must be the
+/// ledger's operator's, by that operator's own signature on it (the key the ledger's verified chain
+/// ends with; its messaging delegate cannot make one), for this deposit, crediting the range asked
+/// for (`min_sats` to `max_sats`), and still open by the chain's own clock. `Ok(true)`: a seated
+/// member's cosignature over the same offer verifies too. `Ok(false)`: the ledger has no quorum, so
+/// there is nobody to cosign; the caller says so. `Err`: the address must not be shown.
 pub fn offer_vouched(
     view: &view::LedgerView,
     offer: Option<&serde_json::Value>,
     deposit_id: &[u8; 16],
+    min_sats: u64,
+    max_sats: u64,
 ) -> Result<bool, Box<dyn std::error::Error>> {
+    use deposits_core::signature_utils as sigs;
     let ledger = view.require("take a funding address for it")?;
+    let operator = ledger.state.parent_pubkey;
     let offer = offer.ok_or("the operator's answer carries no offer")?;
     let text = |k: &str| offer.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    let number = |k: &str| offer.get(k).and_then(|v| v.as_u64());
     let key = |k: &str| hex::decode(text(k)).ok().and_then(|b| PublicKey::from_slice(&b).ok());
+    fn fixed<const N: usize>(text: &str) -> Option<[u8; N]> {
+        hex::decode(text).ok().and_then(|b| b.try_into().ok())
+    }
     let refuse = |why: &str| -> Box<dyn std::error::Error> {
         format!("the offer is not vouched for ({why}): NOT showing its funding address").into()
     };
-    if key("operator_id") != Some(ledger.state.parent_pubkey) {
+    if key("operator_id") != Some(operator) {
         return Err(refuse("it does not name this ledger's operator"));
+    }
+    if offer.get("deposit_id").is_some() && fixed(text("deposit_id")) != Some(*deposit_id) {
+        return Err(refuse("it is for another deposit"));
+    }
+    let (Some(offer_id), Some(least), Some(most), Some(Ok(deadline))) = (
+        fixed::<32>(text("offer_id")),
+        number("min_sats"),
+        number("max_sats"),
+        number("deadline_block").map(u32::try_from),
+    ) else {
+        return Err(refuse("its terms are missing"));
+    };
+    let address = text("funding_address");
+    if !(1..=255).contains(&address.len()) {
+        return Err(refuse("it names no funding address"));
+    }
+    let digest = sigs::offer_digest(
+        &view.ledger_id,
+        &offer_id,
+        deposit_id,
+        address,
+        deadline,
+        least,
+        most,
+    );
+    let signature = fixed::<64>(text("operator_signature"))
+        .filter(|sig| sigs::schnorr_verifies(&operator, &digest, sig))
+        .ok_or_else(|| refuse("its operator's signature is missing or does not verify"))?;
+    if least > min_sats || most < max_sats {
+        return Err(refuse(&format!(
+            "its operator signed for {least} to {most} sats, not the {min_sats} to {max_sats} asked for"
+        )));
+    }
+    let now = ledger.history.last().map_or(0, |u| u.block_height);
+    if deadline <= now {
+        return Err(refuse(&format!("it ended at block {deadline}")));
     }
     if ledger.state.quorum_members.is_empty() {
         return Ok(false);
@@ -645,26 +657,14 @@ pub fn offer_vouched(
     if !view.is_member(&cosigner) {
         return Err(refuse("its cosigner is not in the ledger's quorum"));
     }
-    let fixed = |k: &str, n: usize| hex::decode(text(k)).ok().filter(|b| b.len() == n);
-    let (Some(offer_id), Some(member_hash), Some(signature)) = (
-        fixed("offer_id", 32),
-        fixed("cosigner_ledger_hash", 32),
-        fixed("cosign_signature", 64),
+    let (Some(member_hash), Some(cosignature)) = (
+        fixed::<32>(text("cosigner_ledger_hash")),
+        fixed::<64>(text("cosign_signature")),
     ) else {
         return Err(refuse("its cosignature is malformed"));
     };
-    let deadline = offer.get("deadline_block").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    if !verify_offer_cosignature(
-        &view.ledger_id,
-        offer_id.as_slice().try_into().unwrap(),
-        deposit_id,
-        &ledger.state.parent_pubkey,
-        text("funding_address"),
-        deadline,
-        &cosigner,
-        member_hash.as_slice().try_into().unwrap(),
-        signature.as_slice().try_into().unwrap(),
-    ) {
+    let digest = sigs::signed_offer_cosign_digest(&digest, &operator, &signature, &member_hash);
+    if !sigs::schnorr_verifies(&cosigner, &digest, &cosignature) {
         return Err(refuse("its cosignature does not verify"));
     }
     Ok(true)

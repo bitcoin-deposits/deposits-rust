@@ -51,12 +51,74 @@ pub fn invoice_cosign_signing_message(
     sha256::Hash::hash(&tagged).to_byte_array()
 }
 
-/// Build the message a quorum member signs when co-signing a deposit
-/// offer. Format must match what producers (operator-side cosign
-/// handler, wallet-side `verify_offer_cosignature`) construct:
+fn tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let tag = sha256::Hash::hash(tag).to_byte_array();
+    sha256::Hash::hash(&[&tag, &tag, parts.concat().as_slice()].concat()).to_byte_array()
+}
+
+/// DEP-10: the digest an operator signs of its offer, BIP-340 tagged hash `deposits/offer/v2` over
+/// `ledger_id (hex text) || offer_id || deposit_id || u8(addr_len) || funding_address
+///   || u32_le(deadline_block) || u64_le(min_sats) || u64_le(max_sats)`.
+pub fn offer_digest(
+    ledger_id: &str,
+    offer_id: &[u8; 32],
+    deposit_id: &[u8; 16],
+    funding_address: &str,
+    deadline_block: u32,
+    min_sats: u64,
+    max_sats: u64,
+) -> [u8; 32] {
+    tagged(
+        b"deposits/offer/v2",
+        &[
+            ledger_id.as_bytes(),
+            offer_id,
+            deposit_id,
+            &[funding_address.len() as u8],
+            funding_address.as_bytes(),
+            &deadline_block.to_le_bytes(),
+            &min_sats.to_le_bytes(),
+            &max_sats.to_le_bytes(),
+        ],
+    )
+}
+
+/// Whether `sig` is `by`'s BIP-340 signature on `digest`.
+pub fn schnorr_verifies(by: &PublicKey, digest: &[u8; 32], sig: &[u8]) -> bool {
+    use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+    Signature::from_slice(sig).is_ok_and(|s| {
+        Secp256k1::verification_only()
+            .verify_schnorr(&s, &Message::from_digest(*digest), &by.x_only_public_key().0)
+            .is_ok()
+    })
+}
+
+/// DEP-10: the digest a quorum member signs of an offer, BIP-340 tagged hash
+/// `deposits/offer_cosign/v2` over `offer_digest || operator x-only key || operator_signature
+/// || cosigner_ledger_hash`: the operator's statement and its signature on it, so both name one set
+/// of terms.
+pub fn signed_offer_cosign_digest(
+    offer_digest: &[u8; 32],
+    operator_id: &PublicKey,
+    operator_signature: &[u8; 64],
+    cosigner_ledger_hash: &[u8; 32],
+) -> [u8; 32] {
+    tagged(
+        b"deposits/offer_cosign/v2",
+        &[
+            offer_digest,
+            &operator_id.serialize()[1..],
+            operator_signature,
+            cosigner_ledger_hash,
+        ],
+    )
+}
+
+/// What a quorum member signed of an offer before operators signed theirs (2026-12); read in
+/// recorded evidence only.
 ///
 /// BIP-340 tagged hash with tag `deposits/offer_cosign` over
-/// `ledger_id_bytes || offer_id || operator_id.serialize()[1..]
+/// `ledger_id (hex text) || offer_id || deposit_id || operator_id.serialize()[1..]
 ///   || u8(addr_len) || funding_address || u32_le(deadline_block)
 ///   || cosigner_ledger_hash`.
 pub fn offer_cosign_signing_message(

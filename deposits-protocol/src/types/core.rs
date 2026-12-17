@@ -1460,12 +1460,12 @@ pub struct DepositOffer {
     /// Block height when offer was created.
     pub created_at_block: u32,
 
-    /// Unique offer ID (hash of offer parameters before signature).
+    /// Unique offer ID, random.
     #[serde(with = "serde_32")]
     pub offer_id: [u8; 32],
 
-    /// Operator's signature over the offer commitment.
-    /// Signs: "DEPOSIT_OFFER:{offer_id}:{operator}:{ledger}:{deposit_id}:{address}:{max}:{min}:{deadline}"
+    /// The operator's signature on [`DepositOffer::digest`] (DEP-10). An offer stored before
+    /// 2026-12 holds one on other bytes, which nothing reads.
     #[serde(with = "serde_64")]
     pub operator_signature: [u8; 64],
 
@@ -1479,35 +1479,28 @@ pub struct DepositOffer {
 }
 
 impl DepositOffer {
-    /// Create the message to be signed for an offer.
-    ///
-    /// Returns the canonical message format that should be signed by the operator.
-    pub fn signing_message(
-        operator_id: &PublicKey,
-        ledger_id: &str,
-        deposit_id: &DepositId,
-        funding_address: &str,
-        max_amount_sats: u64,
-        min_amount_sats: u64,
-        deadline_block: u32,
-    ) -> String {
-        // Create a deterministic message that commits to all offer parameters
-        format!(
-            "DEPOSIT_OFFER:{}:{}:{}:{}:{}:{}:{}",
-            hex::encode(operator_id.serialize()),
-            ledger_id,
-            hex::encode(deposit_id),
-            funding_address,
-            max_amount_sats,
-            min_amount_sats,
-            deadline_block,
+    /// What the operator signs of the offer (DEP-10).
+    pub fn digest(&self) -> [u8; 32] {
+        crate::signature_utils::offer_digest(
+            &self.ledger_id,
+            &self.offer_id,
+            &self.deposit_id,
+            &self.funding_address,
+            self.deadline_block,
+            self.min_amount_sats,
+            self.max_amount_sats,
         )
     }
 
-    /// Compute the offer ID from the signing message.
-    pub fn compute_offer_id(signing_message: &str) -> [u8; 32] {
-        let hash = sha256::Hash::hash(signing_message.as_bytes());
-        hash.to_byte_array()
+    /// What a quorum member signs of the offer, its own ledger's tip being `member_ledger_hash`
+    /// (DEP-10).
+    pub fn cosign_digest(&self, member_ledger_hash: &[u8; 32]) -> [u8; 32] {
+        crate::signature_utils::signed_offer_cosign_digest(
+            &self.digest(),
+            &self.operator_id,
+            &self.operator_signature,
+            member_ledger_hash,
+        )
     }
 
     /// Check if the offer has expired.
@@ -1518,19 +1511,6 @@ impl DepositOffer {
     /// Check if an amount is within the offer's limits.
     pub fn is_amount_valid(&self, amount_sats: u64) -> bool {
         amount_sats >= self.min_amount_sats && amount_sats <= self.max_amount_sats
-    }
-
-    /// Get the signing message for this offer.
-    pub fn get_signing_message(&self) -> String {
-        Self::signing_message(
-            &self.operator_id,
-            &self.ledger_id,
-            &self.deposit_id,
-            &self.funding_address,
-            self.max_amount_sats,
-            self.min_amount_sats,
-            self.deadline_block,
-        )
     }
 }
 

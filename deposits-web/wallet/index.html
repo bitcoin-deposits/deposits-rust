@@ -1501,8 +1501,8 @@ function storeEvidence(type, depositAlias, data) {
   saveState();
 }
 
-// Verify ECDSA cosignature using BIP-340 tagged hashing.
-// tag: "deposits/offer_cosign" or "deposits/invoice_cosign"
+// Verify an invoice cosignature using BIP-340 tagged hashing.
+// tag: "deposits/invoice_cosign"
 // signingData: Uint8Array of the canonical signing data
 // memberLedgerHash: 32 bytes
 // signature: 64 bytes (compact ECDSA)
@@ -1529,23 +1529,35 @@ async function verifyCosignature(tag, signingData, memberLedgerHash, signature, 
   }
 }
 
-// Build offer signing data: ledger_id_bytes || offer_id || operator_x || len(addr) || addr || deadline_le32
-function buildOfferSigningData(ledgerIdHex, offerIdHex, operatorPubkeyHex, fundingAddress, deadlineBlock) {
-  const parts = [];
-  parts.push(new TextEncoder().encode(ledgerIdHex)); // raw hex chars as bytes
-  parts.push(hexToBytes(offerIdHex));
-  parts.push(hexToBytes(operatorPubkeyHex.length === 66 ? operatorPubkeyHex.slice(2) : operatorPubkeyHex)); // x-only
-  const addrBytes = new TextEncoder().encode(fundingAddress);
-  parts.push(new Uint8Array([addrBytes.length]));
-  parts.push(addrBytes);
-  const deadlineBuf = new Uint8Array(4);
-  new DataView(deadlineBuf.buffer).setUint32(0, deadlineBlock, true); // little-endian
-  parts.push(deadlineBuf);
-  const total = parts.reduce((s, p) => s + p.length, 0);
-  const result = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) { result.set(p, off); off += p.length; }
-  return result;
+// DEP-10: what is wrong with an offer (the `make_offer` answer `r`) asked of ledger `ledgerId` for
+// deposit `depositIdHex` crediting `minSats` to `maxSats`; null when nothing is. `operator` is the
+// ledger's operator (33 bytes, hex): its own signature must be on these terms, which its messaging
+// delegate cannot make, and the cosignature must be over the same terms and that signature.
+// A range the operator did not sign for, or an ended offer (`height`, 0 when unknown), is refused.
+// `crypto` is { sha256, verify(signature, hash, xOnlyKey), bytes(hex) }.
+function offerFault(r, { ledgerId, depositIdHex, operator, minSats, maxSats, height }, crypto) {
+  const { sha256, verify, bytes } = crypto;
+  const text = s => new TextEncoder().encode(s);
+  const le = (n, size) => { const b = new Uint8Array(size); let v = BigInt(n); for (let i = 0; i < size; i++) { b[i] = Number(v & 255n); v >>= 8n; } return b; };
+  const cat = parts => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of parts) { out.set(p, at); at += p.length; } return out; };
+  const tagged = (tag, parts) => { const t = sha256(text(tag)); return sha256(cat([t, t, ...parts])); };
+  const hex = (k, size) => typeof r[k] === 'string' && r[k].length === size * 2 && /^[0-9a-fA-F]*$/.test(r[k]);
+  const whole = (k, below) => Number.isSafeInteger(r[k]) && r[k] >= 0 && r[k] < below;
+  const signed = (sig, hash, key) => { try { return verify(bytes(sig), hash, bytes(key).slice(1)) === true; } catch { return false; } };
+  if (String(r.operator_id).toLowerCase() !== operator.toLowerCase()) return "it does not name the ledger's operator";
+  if (r.deposit_id !== undefined && String(r.deposit_id).toLowerCase() !== depositIdHex) return 'it is for another deposit';
+  const address = typeof r.funding_address === 'string' ? text(r.funding_address) : text('');
+  if (!hex('offer_id', 32) || !whole('deadline_block', 2 ** 32) || !whole('min_sats', 2 ** 53) || !whole('max_sats', 2 ** 53)
+      || address.length < 1 || address.length > 255) return 'its terms are missing';
+  const digest = tagged('deposits/offer/v2', [text(ledgerId), bytes(r.offer_id), bytes(depositIdHex), new Uint8Array([address.length]), address,
+    le(r.deadline_block, 4), le(r.min_sats, 8), le(r.max_sats, 8)]);
+  if (!hex('operator_signature', 64) || !signed(r.operator_signature, digest, operator)) return "its operator's signature is missing or does not verify";
+  if (r.min_sats > minSats || r.max_sats < maxSats) return `its operator signed for ${r.min_sats} to ${r.max_sats} sats, not what was asked for`;
+  if (height && r.deadline_block <= height) return `it ended at block ${r.deadline_block}`;
+  if (r.cosign_signature === undefined && r.cosigner_pubkey === undefined && !r.cosign_required) return null;
+  if (!hex('cosign_signature', 64) || !hex('cosigner_pubkey', 33) || !hex('cosigner_ledger_hash', 32)) return 'its cosignature is malformed';
+  const cosigned = tagged('deposits/offer_cosign/v2', [digest, bytes(operator).slice(1), bytes(r.operator_signature), bytes(r.cosigner_ledger_hash)]);
+  return signed(r.cosign_signature, cosigned, r.cosigner_pubkey) ? null : 'its cosignature does not verify';
 }
 
 // Build invoice signing data: ledger_id_bytes || payment_hash || deposit_id || amount_msat_le64
@@ -3561,35 +3573,13 @@ window.doWalletRecvOnchain = async function() {
 
     if (response.success) {
       const r = response.result || response;
-      if (r.funding_address && !(await offerAddressUsable(r, deposit.ledger_id))) {
-        // shown nowhere: see offerAddressUsable
-      } else if (r.funding_address) {
+      if (await offerAddressUsable(r, deposit, params)) {
         deposit.funding_address = r.funding_address;
         if (r.offer_id) deposit.offer_id = r.offer_id;
         saveState(); renderDeposits();
         showRecvResult(r.funding_address);
         logCreditDepth(r);
         try { await navigator.clipboard.writeText(r.funding_address); log('Address copied to clipboard', 'success'); } catch {}
-        // Verify and store cosignature as evidence
-        if (r.cosign_signature && r.cosigner_pubkey) {
-          const sigData = buildOfferSigningData(deposit.ledger_id, r.offer_id, r.operator_id, r.funding_address, r.deadline_block);
-          const memberHash = hexToBytes(r.cosigner_ledger_hash || '0'.repeat(64));
-          const sig = hexToBytes(r.cosign_signature);
-          const cosignerPk = hexToBytes(r.cosigner_pubkey);
-          const valid = await verifyCosignature('deposits/offer_cosign', sigData, memberHash, sig, cosignerPk);
-          storeEvidence('offer', deposit.alias, {
-            offer_id: r.offer_id, funding_address: r.funding_address,
-            operator_id: r.operator_id, deadline_block: r.deadline_block,
-            cosigner_pubkey: r.cosigner_pubkey, cosigner_ledger_hash: r.cosigner_ledger_hash,
-            cosign_signature: r.cosign_signature, cosign_verified: valid, ledger_id: deposit.ledger_id,
-          });
-          log(valid ? 'Offer cosignature verified' : 'Offer cosignature INVALID', valid ? 'success' : 'error');
-        } else {
-          storeEvidence('offer', deposit.alias, {
-            offer_id: r.offer_id, funding_address: r.funding_address,
-            ledger_id: deposit.ledger_id, cosign_verified: null,
-          });
-        }
       }
     } else {
       log(`Offer failed: ${response.error}`, 'error');
@@ -3603,27 +3593,35 @@ function logCreditDepth(r) {
   if (Number.isInteger(n)) log(`A payment is credited once it has ${n} confirmation${n === 1 ? '' : 's'}`);
 }
 
-// DEP-10: a member of the ledger's quorum cosigns an offer, and the answer that carries it is
-// only the word of whoever holds the operator's messaging key. An address whose cosignature
-// does not verify is not shown. What this wallet CANNOT check is that the cosigner sits in the
-// ledger's quorum (it does not read the chain), nor anything when the offer carries no
-// cosignature: both are shown with a warning that says so, not as safe.
-async function offerAddressUsable(r, ledgerId) {
-  if (r.cosign_signature && r.cosigner_pubkey) {
-    let valid = false;
-    try {
-      const sigData = buildOfferSigningData(ledgerId, r.offer_id, r.operator_id, r.funding_address, r.deadline_block);
-      valid = await verifyCosignature('deposits/offer_cosign', sigData, hexToBytes(r.cosigner_ledger_hash || '0'.repeat(64)),
-        hexToBytes(r.cosign_signature), hexToBytes(r.cosigner_pubkey));
-    } catch {}
-    if (!valid) {
-      log('Offer cosignature INVALID: its funding address is NOT shown. Do not pay an address from this answer.', 'error');
-      return false;
-    }
-    log(`Offer cosigned by ${r.cosigner_pubkey.slice(0, 12)}...; UNVERIFIED that this key is in the ledger's quorum (this wallet does not read the chain)`, 'error');
-    return true;
+// DEP-10: the operator signs an offer and a member of the ledger's quorum cosigns it; the answer
+// that carries it is only the word of whoever holds the operator's messaging key. An address is
+// not shown unless the operator signed it for this deposit and this range, and the cosignature,
+// when there is one, verifies. The operator is the ledger's opener, proven from its LedgerOpen:
+// this wallet does not read the chain, so for a ledger that has changed hands it takes no offer,
+// and it CANNOT check that the cosigner sits in the ledger's quorum: that is said, not hidden.
+async function offerAddressUsable(r, deposit, params) {
+  const who = await ledgerResponders(deposit.ledger_id);
+  const fault = !who ? "the ledger's operator is not known" : offerFault(r, {
+    ledgerId: deposit.ledger_id, depositIdHex: bytesToHex(computeDepositIdFromDescriptor(params.descriptor)),
+    operator: who.opener, minSats: params.min_sats, maxSats: params.max_sats, height: cachedBlockHeight || 0,
+  }, { sha256, verify: (sig, hash, key) => schnorr.verify(sig, hash, key), bytes: hexToBytes });
+  if (fault) {
+    log(`Offer refused (${fault}): its funding address is NOT shown. Do not pay an address from this answer.`, 'error');
+    return false;
   }
-  log('This offer carries NO cosignature: the address is the operator\'s word alone, UNVERIFIED', 'error');
+  if (r.cosign_signature) {
+    log(`Offer signed by its operator and cosigned by ${r.cosigner_pubkey.slice(0, 12)}...; UNVERIFIED that this key is in the ledger's quorum (this wallet does not read the chain)`, 'error');
+  } else {
+    log('This offer carries NO cosignature: its operator signed it, and nobody else answers for it', 'error');
+  }
+  // Whole, its signatures included: the evidence if the payment is never credited.
+  storeEvidence('offer', deposit.alias, {
+    offer_id: r.offer_id, funding_address: r.funding_address, operator_id: r.operator_id,
+    descriptor: params.descriptor, deadline_block: r.deadline_block, min_sats: r.min_sats, max_sats: r.max_sats,
+    operator_signature: r.operator_signature, cosigner_pubkey: r.cosigner_pubkey,
+    cosigner_ledger_hash: r.cosigner_ledger_hash, cosign_signature: r.cosign_signature,
+    cosign_verified: r.cosign_signature ? true : null, ledger_id: deposit.ledger_id,
+  });
   return true;
 }
 
@@ -4333,7 +4331,7 @@ window.doAddOffer = async function() {
 
     if (response.success) {
       const r = response.result || response;
-      if (!(await offerAddressUsable(r, selectedDeposit.ledger_id))) return;
+      if (!(await offerAddressUsable(r, selectedDeposit, params))) return;
       const addr = r.funding_address;
       selectedDeposit.funding_address = addr;
       if (r.offer_id) selectedDeposit.offer_id = r.offer_id;
@@ -4345,21 +4343,6 @@ window.doAddOffer = async function() {
       document.getElementById('invoice-display').style.display = 'block';
       try { renderQR(document.getElementById('invoice-qr'), addr); } catch {}
       try { await navigator.clipboard.writeText(addr); log('Copied to clipboard'); } catch {}
-      // Verify and store cosignature as evidence
-      if (r.cosign_signature && r.cosigner_pubkey) {
-        const sigData = buildOfferSigningData(selectedDeposit.ledger_id, r.offer_id, r.operator_id, r.funding_address, r.deadline_block);
-        const memberHash = hexToBytes(r.cosigner_ledger_hash || '0'.repeat(64));
-        const sig = hexToBytes(r.cosign_signature);
-        const cosignerPk = hexToBytes(r.cosigner_pubkey);
-        const valid = await verifyCosignature('deposits/offer_cosign', sigData, memberHash, sig, cosignerPk);
-        storeEvidence('offer', selectedDeposit.alias, {
-          offer_id: r.offer_id, funding_address: r.funding_address,
-          operator_id: r.operator_id, deadline_block: r.deadline_block,
-          cosigner_pubkey: r.cosigner_pubkey, cosigner_ledger_hash: r.cosigner_ledger_hash,
-          cosign_signature: r.cosign_signature, cosign_verified: valid, ledger_id: selectedDeposit.ledger_id,
-        });
-        log(valid ? 'Offer cosignature verified' : 'Offer cosignature INVALID', valid ? 'success' : 'error');
-      }
     } else {
       log(`Offer failed: ${response.error}`, 'error');
     }

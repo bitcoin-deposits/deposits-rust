@@ -273,6 +273,14 @@ pub enum FraudEvidence {
         /// oracle) proves the operator saw enough confirmations but
         /// still didn't credit by then.
         proof_sequence: u64,
+        /// DEP-10: the least and the most the operator signed to credit, and its signature on the
+        /// offer (hex). Absent in evidence recorded before operators signed their offers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_sats: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_sats: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_signature: Option<String>,
     },
 
     /// DEP-20 §8.3: a receiver didn't credit a dormancy migration it accepted (proof type
@@ -3511,6 +3519,110 @@ pub fn verify_winner_collateral_deviation(
     )
 }
 
+/// DEP-06 §Recorded offers: the cosign digests of the offers that convicted an operator before
+/// operators signed their offers (regtest, 2026-12). Their disputes, confiscations and residue are
+/// history and are judged as they were; no other unsigned offer is evidence. Shared vector:
+/// `recorded_offers.json`.
+pub const RECORDED_UNSIGNED_OFFERS: [&str; 10] = [
+    "f35c645c52cba39a13138a11ed2dc6abe19d66773a782a9a7bac8ab1ea6db31b",
+    "af828903ae5003480cfd083ab7db87acbdd76de8691b0dfb5de97c120ca0511c",
+    "1ec5fdb192c75fb3f280ae9f84587af028ba3cd49d4052de7a38d8d42e274501",
+    "caeb8e6e19f59f3e29060b17f521af67db9f8916b16d89c81459d196edd60e8e",
+    "94d1cf865af4ca20acc618f6890a9da574c24e3d4503d135b3ab5e76eed43d1a",
+    "626476dcebadf9294a441d72fb4190b5ad0cd95d23713968c157feaebd31bb9f",
+    "577cee55219b89f14d03f9509c09fc5aff6c9ad0f47009997b4ecf7c743b47cf",
+    "39f6b27957b3964021e156ecf91380f2aa31e9ec15d5ae89c7ffb0bf2de48229",
+    "e2b04bdd8990b571fc66208be2e86a1beca06ed0157dbb033b3ddf1bcbbff5b5",
+    "6f7769b49abf28c9aeb6175b455af11c3d1f17bbd90ea530f3c6fbee4e409104",
+];
+
+/// The offer `proof`'s evidence carries is the accused operator's, by its signature, and the stated
+/// cosigner's, by its own, over one set of terms (DEP-10). The least the operator signed to credit,
+/// in sats. An unsigned offer passes only when it is one of [`RECORDED_UNSIGNED_OFFERS`], or
+/// `on_record`: where a record is read, not judged.
+pub fn check_offer_signatures(proof: &FraudProof, on_record: bool) -> Result<u64, String> {
+    use crate::signature_utils::schnorr_verifies;
+    use bitcoin::secp256k1::PublicKey;
+    use std::str::FromStr;
+    let FraudEvidence::UncreditedOnchain {
+        offer_id,
+        deposit_id,
+        funding_address,
+        accused_operator_pubkey,
+        deadline_block,
+        cosigner_pubkey,
+        cosigner_ledger_hash,
+        cosign_signature,
+        min_sats,
+        max_sats,
+        operator_signature,
+        ..
+    } = &proof.evidence
+    else {
+        return Err("not offer evidence".into());
+    };
+    let key = |k: &str| match PublicKey::from_str(k) {
+        Ok(key) if k.len() == 66 => Ok(key),
+        _ => Err(format!("offer key {k}: expected a compressed public key")),
+    };
+    let operator = key(accused_operator_pubkey)?;
+    let offer_id = parse_hex32(offer_id, "offer_id")?;
+    let cosigner_ledger_hash = parse_hex32(cosigner_ledger_hash, "cosigner_ledger_hash")?;
+    let deposit: [u8; 16] = hex::decode(deposit_id)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("deposit_id: expected 16 hex bytes")?;
+    let (digest, least, recorded) = match operator_signature {
+        None => {
+            let digest = crate::signature_utils::offer_cosign_signing_message(
+                &proof.ledger_id,
+                &offer_id,
+                &deposit,
+                &operator,
+                funding_address,
+                *deadline_block,
+                &cosigner_ledger_hash,
+            );
+            let recorded = RECORDED_UNSIGNED_OFFERS.contains(&hex::encode(digest).as_str());
+            (digest, 0, recorded)
+        }
+        Some(sig) => {
+            let (Some(min), Some(max)) = (*min_sats, *max_sats) else {
+                return Err("a signed offer names its minimum and maximum".into());
+            };
+            let terms = crate::signature_utils::offer_digest(
+                &proof.ledger_id,
+                &offer_id,
+                &deposit,
+                funding_address,
+                *deadline_block,
+                min,
+                max,
+            );
+            let sig: [u8; 64] = hex::decode(sig)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .filter(|sig: &[u8; 64]| schnorr_verifies(&operator, &terms, sig))
+                .ok_or("the operator's signature on the offer does not verify")?;
+            let digest = crate::signature_utils::signed_offer_cosign_digest(
+                &terms,
+                &operator,
+                &sig,
+                &cosigner_ledger_hash,
+            );
+            (digest, min, true)
+        }
+    };
+    let cosig = hex::decode(cosign_signature).unwrap_or_default();
+    if !schnorr_verifies(&key(cosigner_pubkey)?, &digest, &cosig) {
+        return Err("offer cosignature does not verify".into());
+    }
+    if !recorded && !on_record {
+        return Err("the operator did not sign the offer".into());
+    }
+    Ok(least)
+}
+
 /// Verify an `UncreditedOnchainPayment` claim with offer evidence: the sats the payment is owed,
 /// read from the verifier's chain, or why it is not proven ([`is_no_verdict`] when it cannot be
 /// judged yet). See [`judge_uncredited_onchain`].
@@ -3522,12 +3634,12 @@ pub fn verify_uncredited_onchain(
     judge_uncredited_onchain(proof, accused_history, block_oracle).map_err(|e| e.to_string())
 }
 
-/// The accusation: a quorum member cosigned the operator's funding offer, a transaction paid the
-/// offer's address by its deadline, and the operator signed an update its ledger's governing
+/// The accusation: the operator signed a funding offer and a quorum member cosigned it, a transaction
+/// paid the offer's address, no less than its minimum, by its deadline, and the operator signed an update its ledger's governing
 /// `service_response_blocks` later without having credited it.
 ///
 /// Every party to it is checked, since the proof can come from anyone (DEP-06 §The cosigner,
-/// §The payment): the cosigner sat in a quorum of the accused's by the time of the payment, and
+/// §The payment): the operator signed the offer ([`check_offer_signatures`]), the cosigner sat in a quorum of the accused's by the time of the payment, and
 /// the output is in the named block of the verifier's own chain, paying the offer's address the
 /// stated amount. `accused_history` is the ledger's own chain from sequence 0.
 pub fn judge_uncredited_onchain(
@@ -3537,19 +3649,16 @@ pub fn judge_uncredited_onchain(
 ) -> Result<u64, Unproven> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
-    use bitcoin::secp256k1::{schnorr::Signature, Message, PublicKey, Secp256k1};
+    use bitcoin::secp256k1::PublicKey;
     use std::str::FromStr;
 
     let FraudEvidence::UncreditedOnchain {
-        offer_id,
         deposit_id,
         descriptor,
         funding_address,
         accused_operator_pubkey,
         deadline_block,
         cosigner_pubkey,
-        cosigner_ledger_hash,
-        cosign_signature,
         txid,
         vout,
         amount_sats,
@@ -3557,6 +3666,7 @@ pub fn judge_uncredited_onchain(
         // Never read (DEP-06): a carried value let anyone lower it and frame an honest operator.
         required_confirmations: _,
         proof_sequence,
+        ..
     } = &proof.evidence
     else {
         return Err("verify_uncredited_onchain: wrong evidence type".into());
@@ -3569,17 +3679,13 @@ pub fn judge_uncredited_onchain(
         .map_err(|e| format!("invalid cosigner_pubkey: {}", e))?;
     let script = offer_address_script(funding_address)?;
 
-    // (0) the offer: the accused's, its descriptor the deposit's, its cosignature valid.
+    // (0) the offer: the accused's, its descriptor the deposit's, its signatures valid.
     if !proof
         .accused
         .eq_ignore_ascii_case(&hex::encode(accused_op_pk.serialize()))
     {
         return Err("the offer is not the accused's".into());
     }
-    let sig = hex::decode(cosign_signature)
-        .ok()
-        .and_then(|b| Signature::from_slice(&b).ok())
-        .ok_or("cosign_signature: expected 64 hex bytes")?;
     let deposit_id_bytes: [u8; 16] = hex::decode(deposit_id)
         .ok()
         .and_then(|b| b.try_into().ok())
@@ -3587,29 +3693,7 @@ pub fn judge_uncredited_onchain(
     if crate::types::compute_deposit_id(descriptor) != deposit_id_bytes {
         return Err("descriptor does not hash to the offer's deposit_id".into());
     }
-    let msg = crate::signature_utils::offer_cosign_signing_message(
-        &proof.ledger_id,
-        &parse_hex32(offer_id, "offer_id")?,
-        &deposit_id_bytes,
-        &accused_op_pk,
-        funding_address,
-        *deadline_block,
-        &parse_hex32(cosigner_ledger_hash, "cosigner_ledger_hash")?,
-    );
-    if Secp256k1::verification_only()
-        .verify_schnorr(
-            &sig,
-            &Message::from_digest(msg),
-            &cosigner_pk.x_only_public_key().0,
-        )
-        .is_err()
-    {
-        return Err(format!(
-            "offer cosignature failed BIP-340 verification (cosigner {})",
-            hex::encode(&cosigner_pk.serialize()[..8])
-        )
-        .into());
-    }
+    let least = check_offer_signatures(proof, false)?;
 
     // (1) the proof update exists; it is dated by its signed block_height (DEP-02).
     let proof_update = accused_history
@@ -3656,6 +3740,9 @@ pub fn judge_uncredited_onchain(
     }
     if sats != *amount_sats {
         return Err(format!("the payment is {sats} sats, not the {amount_sats} the proof states").into());
+    }
+    if sats < least {
+        return Err(format!("the payment is {sats} sats, below the offer's minimum {least}").into());
     }
     if confirmed > *deadline_block {
         return Err(format!(
@@ -4168,16 +4255,6 @@ pub fn recorded_payments(
     out
 }
 
-/// Whether one of `records` ([`recorded_payments`]) is about the payment `txid`:`vout`.
-fn payment_recorded(records: &[Vec<u8>], txid: &[u8; 32], vout: u32) -> bool {
-    records.iter().any(|j| {
-        serde_json::from_slice::<FraudProof>(j).is_ok_and(|p| {
-            matches!(&p.evidence, FraudEvidence::UncreditedOnchain { txid: t, vout: v, .. }
-                if *v == vout && parse_hex32(t, "txid").is_ok_and(|t| t == *txid))
-        })
-    })
-}
-
 /// DEP-06 producer: an `UnhonouredObligation` against the new operator (`acquire`'s custodian)
 /// whose `history` (ascending) has an update past the residue's deadline ([`residue_due`]) without
 /// crediting it — of a dangling migration (`notice`, `qb`) or a proven-uncredited payment
@@ -4206,7 +4283,8 @@ pub fn unhonoured_obligation_proof(
     }
     if owed.payment {
         let records = recorded_payments(history, acquire.sequence_number, forks);
-        if !payment_recorded(&records, &owed.txid, owed.vout) {
+        // byte for byte, as in [`verify_unhonoured_obligation`]
+        if !records.iter().any(|r| r == up.as_bytes()) {
             return None;
         }
     }
@@ -4364,13 +4442,12 @@ pub fn verify_unhonoured_obligation(
         return Err("the residue was credited: not fraud".into());
     }
     if owed.payment
-        && !payment_recorded(
-            &recorded_payments(history, au.sequence_number, forks),
-            &owed.txid,
-            owed.vout,
-        )
+        && !recorded_payments(history, au.sequence_number, forks)
+            .iter()
+            .any(|r| r == uncredited_proof.as_bytes())
     {
-        // a fork that carries the record may yet reach us
+        // Byte for byte: the record is what the accused had to judge, and one of the same payment
+        // under an offer nobody signed, or with another amount, showed it nothing owed. A fork that carries the record may yet reach us
         return Err(format!(
             "{NO_VERDICT}the payment is on no record before the custody change that we hold"
         ));
@@ -4380,26 +4457,22 @@ pub fn verify_unhonoured_obligation(
 
 /// DEP-06 ObligationRecord (payment form), self-contained: `json` is an
 /// `UncreditedOnchainPayment` proof with offer evidence against `ledger_id`, its descriptor
-/// hashing to its deposit_id, its offer cosignature valid and by one of `members`.
+/// hashing to its deposit_id, signed by the operator it names and by one of `members`. One that
+/// carries no operator's signature is read, as recorded forks hold some, and adds nothing: what is
+/// owed is judged by [`verify_uncredited_onchain`].
 pub fn check_uncredited_record(
     ledger_id: &[u8; 32],
     members: &[bitcoin::secp256k1::PublicKey],
     json: &[u8],
 ) -> Result<FraudProof, String> {
-    use bitcoin::secp256k1::{schnorr::Signature, Message, PublicKey, Secp256k1};
+    use bitcoin::secp256k1::PublicKey;
     use std::str::FromStr;
     let proof: FraudProof =
         serde_json::from_slice(json).map_err(|e| format!("uncredited_proof: {e}"))?;
     let FraudEvidence::UncreditedOnchain {
-        offer_id,
         deposit_id,
         descriptor,
-        funding_address,
-        accused_operator_pubkey,
-        deadline_block,
         cosigner_pubkey,
-        cosigner_ledger_hash,
-        cosign_signature,
         ..
     } = &proof.evidence
     else {
@@ -4421,25 +4494,7 @@ pub fn check_uncredited_record(
     if !members.contains(&cosigner) {
         return Err("the offer's cosigner is not a member of the ledger's quorum".into());
     }
-    let op = PublicKey::from_str(accused_operator_pubkey).map_err(|e| e.to_string())?;
-    let msg = crate::signature_utils::offer_cosign_signing_message(
-        &proof.ledger_id,
-        &parse_hex32(offer_id, "offer_id")?,
-        &dep,
-        &op,
-        funding_address,
-        *deadline_block,
-        &parse_hex32(cosigner_ledger_hash, "cosigner_ledger_hash")?,
-    );
-    let sig = Signature::from_slice(&hex::decode(cosign_signature).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    Secp256k1::verification_only()
-        .verify_schnorr(
-            &sig,
-            &Message::from_digest(msg),
-            &cosigner.x_only_public_key().0,
-        )
-        .map_err(|_| "offer cosignature does not verify".to_string())?;
+    check_offer_signatures(&proof, true)?;
     Ok(proof)
 }
 
@@ -5152,6 +5207,9 @@ impl FraudEvidence {
                 vout,
                 amount_sats,
                 confirmed_at_block_hash,
+                min_sats,
+                max_sats,
+                operator_signature,
                 ..
             } => {
                 out.extend_from_slice(offer_id.as_bytes());
@@ -5161,6 +5219,12 @@ impl FraudEvidence {
                 out.extend_from_slice(&vout.to_le_bytes());
                 out.extend_from_slice(&amount_sats.to_le_bytes());
                 out.extend_from_slice(confirmed_at_block_hash);
+                for sats in [min_sats, max_sats].into_iter().flatten() {
+                    out.extend_from_slice(&sats.to_le_bytes());
+                }
+                if let Some(sig) = operator_signature {
+                    out.extend_from_slice(sig.as_bytes());
+                }
             }
             Self::UncreditedLightning {
                 payment_hash,
@@ -5315,6 +5379,9 @@ mod tests {
                 confirmed_at_block_hash: [0xAA; 32],
                 required_confirmations: 6,
                 proof_sequence: 42,
+                min_sats: None,
+                max_sats: None,
+                operator_signature: None,
             },
         }
     }

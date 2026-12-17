@@ -739,6 +739,8 @@ impl Node {
                                 "credit_confirmations": self.deposit_depth(),
                                 "max_sats": max_sats,
                                 "min_sats": min_sats,
+                                "deposit_id": hex::encode(offer.deposit_id),
+                                "operator_signature": hex::encode(offer.operator_signature),
                                 "cosign_required": true,
                                 "cosigner_pubkey": pubkey_hex(&cosign_result.cosigner_pubkey),
                                 "cosigner_ledger_hash": hex::encode(cosign_result.member_ledger_hash),
@@ -774,6 +776,8 @@ impl Node {
                         "credit_confirmations": self.deposit_depth(),
                         "max_sats": max_sats,
                         "min_sats": min_sats,
+                        "deposit_id": hex::encode(offer.deposit_id),
+                        "operator_signature": hex::encode(offer.operator_signature),
                         "cosign_required": false,
                     });
                     tracing::info!(

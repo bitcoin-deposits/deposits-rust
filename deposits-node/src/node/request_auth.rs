@@ -306,4 +306,4 @@ impl Node {
 
 #[cfg(test)]
 #[path = "request_auth_tests.rs"]
-mod tests;
+pub(super) mod tests;

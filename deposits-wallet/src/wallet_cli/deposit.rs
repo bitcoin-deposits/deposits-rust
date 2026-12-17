@@ -580,6 +580,9 @@ async fn run_verification_flow(
     }
 }
 
+/// The least an offer we ask for is to credit, in sats.
+const MIN_OFFER_SATS: u64 = 1000;
+
 /// Add funds to an existing deposit
 pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut alias: Option<String> = None;
@@ -691,7 +694,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let request_params = serde_json::json!({
         "descriptor": descriptor,
         "max_sats": amount_sats,
-        "min_sats": 1000_u64,
+        "min_sats": MIN_OFFER_SATS,
         "blocks_valid": 144_u64,
         "fee_fixed": fee_fixed,
         "fee_bps": fee_bps,
@@ -719,21 +722,23 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     Some(serde_json::Value::String(text)) => serde_json::from_str(text).ok(),
                     other => other.cloned(),
                 };
-                // DEP-10: a member of the quorum cosigns the offer, and that signature is what
-                // makes an unpaid credit the quorum's to answer for. The answer alone is the
-                // word of whoever holds the operator's messaging key; an address in it is
-                // shown only once the offer's cosignature verifies.
+                // DEP-10: the operator signs the offer and a member of the quorum cosigns it, and
+                // the two signatures are what an uncredited payment is proven with. The answer
+                // alone is the word of whoever holds the operator's messaging key; an address in
+                // it is shown only once both verify.
                 let view = super::ledger_view(&transport, ledger_id).await;
                 let vouched = super::offer_vouched(
                     &view,
                     parsed.as_ref(),
                     &deposits_core::types::compute_deposit_id(&descriptor),
+                    MIN_OFFER_SATS,
+                    amount_sats,
                 )?;
                 println!("Offer accepted!");
                 if !vouched {
                     println!();
                     println!("WARNING: this ledger has no quorum, so no member cosigned this offer.");
-                    println!("         The address below is its operator's word alone: UNVERIFIED.");
+                    println!("         Its operator signed it, and nobody else answers for it.");
                 }
                 let result = parsed.as_ref();
                 let funding_address = result
@@ -786,9 +791,13 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                                     serde_json::Value::String(id.clone()),
                                 );
                             }
+                            // Whole, signatures included: the evidence if it is never credited.
+                            if let Some(offer) = &parsed {
+                                obj.insert("offer".to_string(), offer.clone());
+                            }
                             obj.insert(
                                 "min_sats".to_string(),
-                                serde_json::Value::Number(1000u64.into()),
+                                serde_json::Value::Number(MIN_OFFER_SATS.into()),
                             );
                             obj.insert(
                                 "max_sats".to_string(),
