@@ -41,6 +41,10 @@
 //! | Wallet | Channel manager | BDK wallet |
 //! | Peer discovery | LN peer connections | Nostr pubkeys |
 
+/// The bridge binary names this crate from outside; `node::bridge_tests` runs it inside.
+#[cfg(test)]
+extern crate self as deposits_node;
+
 pub mod admin_api;
 pub mod bitcoind_backend;
 pub mod candidate_queue;
@@ -78,7 +82,7 @@ pub use node::{Node, NodeConfig};
 /// Replace `path` with `bytes` so that a crash or power cut leaves the old file or the new one,
 /// never part of either: a temporary file beside it, synced, renamed over it, and the directory
 /// synced. Returns once it is on disk.
-pub(crate) fn write_durably(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_durably(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");

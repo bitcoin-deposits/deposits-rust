@@ -876,3 +876,127 @@ async fn a_wallet_takes_a_running_nodes_answer_about_a_ledger_it_never_advertise
     assert!(heard.delegation.is_some(), "carrying the operator's word");
     assert!(heard.success, "{:?}", heard.error);
 }
+
+/// One wallet, the ledger's operator, and answers sent as the test says.
+struct Answering {
+    net: TestNet,
+    w: std::sync::Arc<crate::nostr::NostrTransport>,
+    operator: crate::nostr::NostrTransport,
+    lid: String,
+}
+
+impl Answering {
+    async fn new() -> Self {
+        let net = TestNet::new(100).await;
+        let c = funded(&net);
+        publish_old(&net, &c.updates).await;
+        let operator =
+            crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()])
+                .await
+                .unwrap();
+        let w = std::sync::Arc::new(wallet(&net).await);
+        let r = Answering {
+            net,
+            w,
+            operator,
+            lid: id(&c),
+        };
+        let first = r.ask(0).await;
+        r.answer(&first, 0).await;
+        r.w.wait_for_response(&first, 20_000).await.unwrap();
+        r
+    }
+
+    /// `n` makes each request an event of its own.
+    async fn ask(&self, n: u64) -> String {
+        let n = serde_json::json!({ "n": n });
+        self.w.request(&self.lid, "balance_query", n).await.unwrap()
+    }
+
+    async fn answer(&self, asked: &str, n: u64) {
+        let n = Some(serde_json::json!({ "n": n }));
+        self.operator
+            .send_ledger_response(asked, &self.lid, "balance_query", true, n, None, None)
+            .await
+            .unwrap();
+    }
+}
+
+async fn pause(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+/// Two waits at once, answered at once, and nothing after to wake either: one round in 60 lost an
+/// answer when each wait read the relay for itself and whichever came first took both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_waits_at_once_each_hear_their_answer() {
+    let r = Answering::new().await;
+    let mut lost = 0;
+    for n in 0..60 {
+        let (a, b) = (r.ask(1000 + 2 * n).await, r.ask(1001 + 2 * n).await);
+        let wait = |asked: &str| {
+            let (w, asked) = (r.w.clone(), asked.to_string());
+            tokio::spawn(async move { w.wait_for_response(&asked, 5000).await.is_ok() })
+        };
+        let (wa, wb) = (wait(&a), wait(&b));
+        pause(30).await;
+        tokio::join!(r.answer(&a, 1), r.answer(&b, 2));
+        lost += usize::from(!(wa.await.unwrap() && wb.await.unwrap()));
+    }
+    assert_eq!(lost, 0, "rounds of 60 that lost an answer");
+}
+
+/// A wait dropped midway (a `select!`, a timeout around it) costs the next one nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_dropped_midway_loses_no_later_answer() {
+    let r = Answering::new().await;
+    let a = r.ask(1).await;
+    let cut = std::time::Duration::from_millis(300);
+    let dropped = tokio::time::timeout(cut, r.w.wait_for_response(&a, 20_000)).await;
+    assert!(dropped.is_err());
+    let b = r.ask(2).await;
+    r.answer(&b, 2).await;
+    r.answer(&a, 1).await;
+    pause(1500).await;
+    r.w.wait_for_response(&b, 3000).await.unwrap();
+    // the one it was dropped from, asked for again
+    r.w.wait_for_response(&a, 3000).await.unwrap();
+}
+
+/// However many answers to others' requests a relay carries, ours stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn others_answers_push_out_none_of_ours() {
+    let r = Answering::new().await;
+    let (a, b) = (r.ask(1).await, r.ask(2).await);
+    r.answer(&b, 2).await;
+    for n in 0..300 {
+        r.answer(&format!("{:064x}", n + 7), n).await;
+    }
+    pause(1500).await;
+    r.answer(&a, 1).await;
+    r.w.wait_for_response(&a, 20_000).await.unwrap();
+    r.w.wait_for_response(&b, 3000).await.unwrap();
+}
+
+/// A node asks others all day and its own loop reads the answers: nothing else may hold on to what
+/// the relay sends (a receiver made for waits and never read kept 65,536 notifications in memory).
+/// Should it wait all the same, it hears the answer, whichever of the two read it, early or late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_node_has_no_second_reader_until_it_waits() {
+    let r = Answering::new().await;
+    let mut n = r.net.node(1).await;
+    n.start().await;
+    let nostr = &n.node.nostr;
+    let ask = |k: u64| nostr.send_ledger_request(&r.lid, "balance_query", serde_json::json!({ "k": k }));
+    let early = ask(1).await.unwrap();
+    assert!(!nostr.reads_answers());
+    r.answer(&early, 1).await;
+    pause(1500).await;
+    nostr.wait_for_response(&early, 3000).await.unwrap();
+    let late = ask(2).await.unwrap();
+    let (heard, ()) = tokio::join!(nostr.wait_for_response(&late, 5000), async {
+        pause(300).await;
+        r.answer(&late, 2).await;
+    });
+    heard.unwrap();
+}
