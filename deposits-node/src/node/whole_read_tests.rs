@@ -40,7 +40,7 @@ async fn large_answers_hide_no_members_answer() {
     net.relay = spawn_slow_relay(held, RATE).await;
     let m = net.node(10).await;
     let seats = [&thief, &honest].map(|k| k.public_key().to_bytes());
-    let got = m.node.nostr.fetch_challenge_answers(&l, &seats).await.unwrap();
+    let got = m.node.nostr.fetch_challenge_answers(&l, &seats, None).await.unwrap();
     assert!(
         got.iter().any(|(who, _)| *who == honest.public_key()),
         "{} answers, none the signer's",
@@ -59,8 +59,146 @@ async fn manifests_that_cannot_be_read_are_not_none() {
     let mut net = TestNet::new(100).await;
     net.relay = spawn_slow_relay(held.collect(), 1_000).await;
     let m = net.node(10).await;
-    assert!(m.node.arm_manifests(&l, 1, &[]).await.is_empty());
+    assert!(m.node.arm_manifests(&l, 1, &[], None).await.is_empty());
     assert_eq!(m.node.handler.answers_unread(&l), 1);
+}
+
+/// A signer that misses a challenge does not answer it, and is accused when it lapses. Large ones
+/// of a stranger's, or 600 in one second, do not hide it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_hides_no_challenge() {
+    let l = "ab".repeat(32);
+    let (judge, stranger) = (Keys::generate(), Keys::generate());
+    let body = |n: usize| serde_json::json!({"challenged_ledger_id": l, "update": "x".repeat(n)});
+    let heaps = [(32, LARGE, RATE, 1), (600, 10, 50_000_000, 0)];
+    for (count, size, rate, step) in heaps {
+        let mut held: Vec<Event> = (0..count)
+            .map(|i| dated(&stranger, 9111, &l, i, 5_000 + i * step, body(size).to_string()))
+            .collect();
+        let real = serde_json::json!({"challenged_ledger_id": l, "txid": "11".repeat(32)});
+        held.push(dated(&judge, 9111, &l, 0, 1_000, real.to_string()));
+        let mut net = TestNet::new(100).await;
+        net.relay = spawn_slow_relay(held, rate).await;
+        let m = net.node(10).await;
+        let (got, _) = m.node.nostr.fetch_spend_challenges(&l, None).await.unwrap();
+        assert!(got.iter().any(|c| c.get("txid").is_some()), "{} read, not the judge's", got.len());
+    }
+}
+
+/// Challenged over 70 other spends, an honest signer answers every one. Its answer to the spend
+/// that is judged is found all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_honest_signers_other_answers_do_not_bury_the_one_that_matters() {
+    let l = "ab".repeat(32);
+    let honest = Keys::generate();
+    let answer = |spend: String, at: u64| {
+        let body = serde_json::json!({"challenged_ledger_id": l, "txid": spend, "updates": []});
+        EventBuilder::new(Kind::Custom(9112), body.to_string())
+            .tag(Tag::parse(["l", &l]).unwrap())
+            .tag(Tag::parse(["x", &spend]).unwrap())
+            .custom_created_at(at.into())
+            .sign_with_keys(&honest)
+            .unwrap()
+    };
+    let spend = "11".repeat(32);
+    let mut held: Vec<Event> =
+        (0..70u64).map(|i| answer(format!("{:064x}", i + 1), 5_000 + i)).collect();
+    held.push(answer(spend.clone(), 1_000));
+    let mut net = TestNet::new(100).await;
+    net.relay = spawn_slow_relay(held, 1_000_000).await;
+    let m = net.node(10).await;
+    let seats = [honest.public_key().to_bytes()];
+    let got = m.node.nostr.fetch_challenge_answers(&l, &seats, Some(&spend)).await.unwrap();
+    assert!(got.iter().any(|(_, a)| a["txid"] == spend.as_str()), "{} answers", got.len());
+}
+
+/// A stranger can publish an honest signer's own old updates as answers. They are the stranger's:
+/// what the signer published stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_cannot_push_out_an_answer_with_the_signers_own_updates() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    let net = TestNet::new(100).await;
+    let (me, m) = (net.node(10).await.kp, net.node(11).await);
+    let mut c = Chain::open(&me, "bcrt1qanswers", 0, 0);
+    for _ in 0..600 {
+        c.push(&me, deposits_core::messages::LedgerOperation::LedgerClose, 100, &[]);
+    }
+    m.hold(&c);
+    let id = hex::encode(c.id);
+    let b64 = |u: &deposits_core::SignedLedgerUpdate| STANDARD.encode(u.tlv_encode());
+    let says = |by: [u8; 32], updates: Vec<String>| {
+        let by = nostr_sdk::PublicKey::from_slice(&by).unwrap();
+        (by, serde_json::json!({"updates": updates}))
+    };
+    let honest = me.x_only_public_key().0.serialize();
+    let stranger = Keys::generate().public_key().to_bytes();
+    let answers = [
+        says(honest, vec![b64(&c.updates[1])]),
+        says(stranger, c.updates[2..].iter().map(b64).collect()),
+    ];
+    m.node.keep_challenge_answers(&id, &answers);
+    let kept = m.node.handler.spend_answers_for(&id);
+    assert!(kept.iter().any(|u| u.chain_hash() == c.updates[1].chain_hash()), "{}", kept.len());
+}
+
+/// A stranger's large updates hide neither the operator's next one, which says that we are behind
+/// and its quorum has not lapsed, nor a member's DisputeEnter, without which it is reported for
+/// sitting idle. Where the relay cannot say, we do not know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_makes_no_member_lapsed_or_idle() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvEncode;
+    let mut net = TestNet::new(100).await;
+    let (me, member) = (net.node(10).await.kp, net.node(12).await.kp);
+    let mut c = Chain::open(&me, "bcrt1qlapse", 0, 0);
+    c.push(&me, LedgerOperation::LedgerClose, 100, &[]);
+    c.push(
+        &member,
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: 0,
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof: None,
+            reason: "quorum_expired".into(),
+            fraud_proof_hash: None,
+        },
+        100,
+        &[],
+    );
+    let id = hex::encode(c.id);
+    let stranger = Keys::generate();
+    let event = |by: &Keys, n: u64, t: &str, at: u64, content: String| {
+        EventBuilder::new(Kind::Custom(9100), content)
+            .tag(Tag::parse(["d", &id[..16]]).unwrap())
+            .tag(Tag::parse(["n", &n.to_string()]).unwrap())
+            .tag(Tag::parse(["t", t]).unwrap())
+            .custom_created_at(at.into())
+            .sign_with_keys(by)
+            .unwrap()
+    };
+    let mut held = Vec::new();
+    for i in 0..32 {
+        held.push(event(&stranger, 1 + i % 2, "54", 5_000 + i, "x".repeat(LARGE)));
+    }
+    held.push(event(&stranger, 1, "1", 1_000, STANDARD.encode(c.updates[1].tlv_encode())));
+    held.push(event(&stranger, 2, "54", 1_001, STANDARD.encode(c.updates[2].tlv_encode())));
+    net.relay = spawn_slow_relay(held, RATE).await;
+    let m = net.node(11).await;
+    let mut behind = None;
+    for _ in 0..12 {
+        behind = m.node.behind_operator(&id, &me.public_key(), 0).await;
+        if behind.is_some() {
+            break;
+        }
+    }
+    assert_eq!(behind, Some(true), "the operator's next update");
+    let acts = m.node.nostr.fetch_dispute_acts(&id).await.unwrap();
+    assert!(acts.iter().any(|u| u.operator_id == member.public_key()), "the member acted");
+    m.node.nostr.fetch_client().disconnect().await.unwrap();
+    assert_eq!(m.node.behind_operator(&id, &me.public_key(), 0).await, None);
+    assert!(m.node.nostr.fetch_dispute_acts(&id).await.is_err());
 }
 
 /// What we signed at a sequence is found below what a stranger published there, by the node and by

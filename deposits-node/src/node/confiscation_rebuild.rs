@@ -726,10 +726,12 @@ impl crate::node::Node {
         ledger_id: &str,
         round: u32,
         updates: &[SignedLedgerUpdate],
+        spend: Option<bitcoin::Txid>,
     ) -> Vec<Vec<NamedArm>> {
+        let spend = spend.map(|t| hex::encode(t.to_byte_array()));
         let events = match self
             .nostr
-            .fetch_challenge_answers(ledger_id, &ledger_parties(updates))
+            .fetch_challenge_answers(ledger_id, &ledger_parties(updates), spend.as_deref())
             .await
         {
             Ok(events) => events,
@@ -1019,7 +1021,7 @@ impl crate::node::Node {
         let updates = self.judge_updates(ledger_id).await;
         let updates = before_custody_left(&updates, spend, height).into_owned();
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
-        let published = self.arm_manifests(ledger_id, 1, &updates).await;
+        let published = self.arm_manifests(ledger_id, 1, &updates, Some(spend.compute_txid())).await;
         let named = self.named_disputes(&updates, &published, height).await;
         let chain = self.wallet.chain_backend();
         let network = self.wallet.network();
@@ -1078,7 +1080,7 @@ impl crate::node::Node {
         // DEP-03 §Grounded arms: each disputant's grounds, judged here before the rebuild.
         // Boxed: judging a carried vault-spend proof can ask this again for the spend it cites.
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
-        let manifests = self.arm_manifests(ledger_id, 1, &updates).await;
+        let manifests = self.arm_manifests(ledger_id, 1, &updates, Some(txid)).await;
         let manifests = self.named_disputes(&updates, &manifests, height).await;
         let id_log = ledger_id.to_string();
         let verdict = tokio::task::spawn_blocking(move || {

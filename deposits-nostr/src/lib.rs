@@ -311,6 +311,8 @@ pub fn ledger_req_filters(
         .collect()
 }
 
+/// `#x`: the txid of the spend a Challenge Answer (Kind 9112) answers, as its content writes it.
+pub const TAG_SPEND: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::X);
 /// `n` — sequence number within a ledger's hash chain.
 pub const TAG_SEQUENCE: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::N);
 /// `t` — operation type discriminant (numeric).
@@ -462,6 +464,8 @@ pub async fn read_whole(
     max_bytes: usize,
 ) -> Result<WholeRead, Error> {
     const PAGE_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+    /// No relay gives fewer than this of what it has when asked for more.
+    const RELAY_CAP: usize = 100;
     let cut = |why: &str| Error::Nostr(format!("relay read not finished: {why}"));
     let mut out = WholeRead { events: Vec::new(), finished: true };
     let mut seen = std::collections::HashSet::new();
@@ -489,9 +493,14 @@ pub async fn read_whole(
                 .fetch_events(vec![f], PAGE_TIME, nostr_sdk::FilterOptions::ExitOnEOSE)
                 .await
             else {
-                if stuck && relay.is_connected() {
+                if let (true, true, Some(t)) = (stuck, relay.is_connected(), until) {
                     out.finished = false;
-                    break;
+                    if t.as_u64() == 0 {
+                        break;
+                    }
+                    until = Some(t - 1u64);
+                    (page, stuck) = (8, false);
+                    continue;
                 }
                 if limit <= 1 || !relay.is_connected() {
                     return Err(cut("a page was cut"));
@@ -518,16 +527,22 @@ pub async fn read_whole(
                 if asked_at.elapsed() < PAGE_TIME / 8 {
                     page = (page * 4).min(512);
                 }
-            } else if n < limit {
+            } else if n < limit && n < RELAY_CAP {
                 break;
             } else if page < 4096 {
                 // One second fills the page: anyone can date as many events into it as they like,
-                // and what else is in it must not be passed over.
+                // and what else is in it must not be passed over. (Fewer than we asked for is no
+                // sign of the end either: relays give 500 or so at most, whatever is asked.)
                 page *= 4;
                 stuck = true;
             } else {
+                // The relay gives no more of it: what is older is read, and the gap is said.
                 out.finished = false;
-                break;
+                if oldest.as_u64() == 0 {
+                    break;
+                }
+                until = Some(oldest - 1u64);
+                (page, stuck) = (8, false);
             }
         }
     }
@@ -536,6 +551,37 @@ pub async fn read_whole(
     } else {
         Err(cut("no relay is connected"))
     }
+}
+
+/// The updates of `ledger_id` at exactly `seq`, any signer's, among the newest `max_events` or `max_bytes` there, and
+/// whether that is all of them.
+pub async fn updates_at_seq(
+    client: &Client,
+    ledger_id: &str,
+    seq: u64,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<(Vec<deposits_protocol::types::SignedLedgerUpdate>, bool), Error> {
+    use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+        .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
+        .custom_tag(TAG_SEQUENCE, [seq.to_string()]);
+    let read = read_whole(client, &filter, max_events, max_bytes).await?;
+    let events = read.events;
+    let mut updates = Vec::new();
+    for event in events.iter() {
+        if let Ok(bytes) = BASE64.decode(&event.content) {
+            if let Ok(update) =
+                deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
+            {
+                if update.sequence_number == seq && update_is_of(&update, ledger_id) {
+                    updates.push(update);
+                }
+            }
+        }
+    }
+    Ok((updates, read.finished))
 }
 
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
@@ -4249,6 +4295,11 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_ID),
                 [ledger_tag(ledger_id)],
             ));
+        let builder = if kind == KIND_CHALLENGE_ANSWER {
+            builder.tag(Tag::custom(TagKind::SingleLetter(TAG_SPEND), [txid_hex]))
+        } else {
+            builder
+        };
         let event = self.sign_as_operator(builder).await?;
         let event_id = event.id.to_hex();
         self.send_event_with_timeout(event)
@@ -4284,7 +4335,8 @@ impl NostrTransport {
             .tag(Tag::custom(
                 TagKind::SingleLetter(TAG_LEDGER_ID),
                 [ledger_tag(ledger_id)],
-            ));
+            ))
+            .tag(Tag::custom(TagKind::SingleLetter(TAG_SPEND), [txid_hex]));
         let event = self.sign_as_operator(builder).await?;
         let event_id = event.id.to_hex();
         self.send_event_with_timeout(event)
@@ -4293,78 +4345,100 @@ impl NostrTransport {
         Ok(event_id)
     }
 
-    /// DEP-06 §Spend challenge: the challenges (Kind 9111) or answers (Kind 9112) published
-    /// for spends of `ledger_id`'s vault, as their JSON contents.
-    pub async fn fetch_spend_challenge_events(
+    /// DEP-06 §Spend challenge: the challenges (Kind 9111) published since `since` for spends of
+    /// `ledger_id`'s vault, as their JSON contents, and whether that is all of them. Anyone may
+    /// challenge, so nobody is asked for by name: what a stranger heaps on top is read through. A
+    /// signer that misses the challenge does not answer it, and is accused when it lapses.
+    pub async fn fetch_spend_challenges(
         &self,
-        kind: u16,
         ledger_id: &str,
-    ) -> Result<Vec<serde_json::Value>, Error> {
-        let filters = vec![Filter::new()
-            .kind(Kind::Custom(kind))
-            .custom_tag(TAG_LEDGER_REQ, [ledger_id])];
-        let events = self
-            .client
-            .fetch_events(filters, Some(std::time::Duration::from_secs(10)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch challenge events: {}", e)))?;
-        Ok(events
+        since: Option<u64>,
+    ) -> Result<(Vec<serde_json::Value>, bool), Error> {
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(KIND_SPEND_CHALLENGE))
+            .custom_tag(TAG_LEDGER_REQ, [ledger_id]);
+        if let Some(t) = since {
+            filter = filter.since(Timestamp::from(t));
+        }
+        let read = read_whole(&self.client, &filter, 4096, 64 << 20).await?;
+        let of_it = read
+            .events
             .iter()
             .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.content).ok())
             .filter(|v| v.get("challenged_ledger_id").and_then(|l| l.as_str()) == Some(ledger_id))
-            .collect())
+            .collect();
+        Ok((of_it, read.finished))
     }
 
     /// DEP-06 §Spend challenge: the answers (Kind 9112) published for spends of `ledger_id`'s
     /// vault, as their JSON contents, each with its author. Anyone may publish one, and a relay
     /// returns its newest few hundred, so a stranger's flood hid an honest signer's. Every one of
     /// `members` (the x-only keys of the ledger's quorums) is asked for by name and has
-    /// [`ANSWERS_PER_MEMBER`] of its own; everyone else shares [`ANSWERS_OF_OTHERS`]. The members'
-    /// come first.
+    /// [`ANSWERS_PER_MEMBER`] of its own; everyone else shares [`ANSWERS_OF_OTHERS`]. And of its
+    /// answers to `spend` (a txid as answers write it) it has as many again: challenged over other
+    /// spends, an honest signer answers, and its own answers hid the one that matters. The members'
+    /// come last, those to `spend` at the very end.
     pub async fn fetch_challenge_answers(
         &self,
         ledger_id: &str,
         members: &[[u8; 32]],
+        spend: Option<&str>,
     ) -> Result<Vec<(nostr_sdk::PublicKey, serde_json::Value)>, Error> {
         let members: Vec<nostr_sdk::PublicKey> = members
             .iter()
             .filter_map(|m| nostr_sdk::PublicKey::from_slice(m).ok())
             .collect();
-        let of = || {
-            Filter::new()
-                .kind(Kind::Custom(KIND_CHALLENGE_ANSWER))
-                .custom_tag(TAG_LEDGER_REQ, [ledger_id])
-        };
-        let mut events: Vec<Event> = Vec::new();
+        let of_ledger = Filter::new()
+            .kind(Kind::Custom(KIND_CHALLENGE_ANSWER))
+            .custom_tag(TAG_LEDGER_REQ, [ledger_id]);
+        // An older node's answer has no tag for its spend.
+        let mut asked = vec![of_ledger.clone()];
+        asked.extend(spend.map(|t| of_ledger.custom_tag(TAG_SPEND, [t])));
+        if members.is_empty() {
+            // Nobody to ask for by name: an answer among them may be an honest signer's, so all of
+            // them, or we cannot tell.
+            let mut out = Vec::new();
+            for f in &asked {
+                let got =
+                    read_whole(&self.client, f, ANSWERS_OF_OTHERS, ANSWER_BYTES_PER_MEMBER).await?;
+                if !got.finished {
+                    return Err(Error::Nostr(format!(
+                        "more challenge answers for {} than we read, and we know none of its members",
+                        ledger_id
+                    )));
+                }
+                out.extend(bounded_answers(got.events, &members, ledger_id));
+            }
+            return Ok(out);
+        }
         // Each member's by itself, and finished: asked together, and with everyone else's, 32
         // large answers of a stranger's ran out the time before an honest signer's one came, and a
         // judge that takes a cut read for "nobody answered" accuses it. What a member publishes
         // past its bounds is its own loss: a thief's flood must not hold off the verdict either.
-        for m in &members {
-            let f = of().author(*m);
-            let got = read_whole(&self.client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
-            events.extend(got.events);
-        }
-        if members.is_empty() {
-            // Nobody to ask for by name: an answer among them may be an honest signer's, so all of
-            // them, or we cannot tell.
-            let got = read_whole(&self.client, &of(), ANSWERS_OF_OTHERS, ANSWER_BYTES_PER_MEMBER).await?;
-            if !got.finished {
-                return Err(Error::Nostr(format!(
-                    "more challenge answers for {} than we read, and we know none of its members",
-                    ledger_id
-                )));
+        let mut of_members = Vec::new();
+        for f in &asked {
+            let mut events: Vec<Event> = Vec::new();
+            for m in &members {
+                let f = f.clone().author(*m);
+                let got =
+                    read_whole(&self.client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
+                events.extend(got.events);
             }
-            return Ok(bounded_answers(got.events, &members, ledger_id));
+            of_members.extend(bounded_answers(events, &members, ledger_id));
         }
         // Nor may a stranger's: theirs are read as far as they come.
         let others = self
             .client
-            .fetch_events(vec![of().limit(ANSWERS_OF_OTHERS)], Some(std::time::Duration::from_secs(5)))
+            .fetch_events(
+                asked.into_iter().map(|f| f.limit(ANSWERS_OF_OTHERS)).collect(),
+                Some(std::time::Duration::from_secs(5)),
+            )
             .await
             .map_err(|e| Error::Nostr(format!("Failed to fetch challenge answers: {}", e)))?;
-        events.extend(others.into_iter());
-        Ok(bounded_answers(events, &members, ledger_id))
+        let strangers = others.into_iter().filter(|e| !members.contains(&e.pubkey)).collect();
+        let mut out = bounded_answers(strangers, &members, ledger_id);
+        out.append(&mut of_members);
+        Ok(out)
     }
 
     /// Publish one signed rung of a recorded rotation (Kind 9107, DEP-03 §"Rotation ordering",
@@ -5207,29 +5281,35 @@ impl NostrTransport {
         ledger_id: &str,
         seq: u64,
     ) -> Result<Vec<deposits_protocol::types::SignedLedgerUpdate>, Error> {
+        match updates_at_seq(&self.history_client, ledger_id, seq, 5_000, 256 << 20).await? {
+            (updates, true) => Ok(updates),
+            _ => Err(Error::Nostr(format!("more updates at seq {seq} than we read"))),
+        }
+    }
+
+    /// Every `DisputeEnter` and `DisputeArmed` the relays hold of `ledger_id`, whoever signed it.
+    /// `Err` when that could not be read to the end: who is missing from it may have acted.
+    pub async fn fetch_dispute_acts(
+        &self,
+        ledger_id: &str,
+    ) -> Result<Vec<deposits_protocol::types::SignedLedgerUpdate>, Error> {
         use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_UPDATE))
             .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
-            .custom_tag(TAG_SEQUENCE, [seq.to_string()]);
-        let read = read_whole(&self.history_client, &filter, 5_000, 256 * 1024 * 1024).await?;
+            // DisputeEnter and DisputeArmed ([`LedgerOperation::discriminant`]).
+            .custom_tag(TAG_OP_TYPE, ["54", "57"]);
+        let read = read_whole(&self.history_client, &filter, 5_000, 64 << 20).await?;
         if !read.finished {
-            return Err(Error::Nostr(format!("more updates at seq {seq} than we read")));
+            return Err(Error::Nostr(format!("more dispute entries of {ledger_id} than we read")));
         }
-        let events = read.events;
-        let mut updates = Vec::new();
-        for event in events.iter() {
-            if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) =
-                    deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
-                {
-                    if update.sequence_number == seq && update_is_of(&update, ledger_id) {
-                        updates.push(update);
-                    }
-                }
-            }
-        }
-        Ok(updates)
+        Ok(read
+            .events
+            .iter()
+            .filter_map(|e| BASE64.decode(&e.content).ok())
+            .filter_map(|b| deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&b).ok())
+            .filter(|u| update_is_of(u, ledger_id))
+            .collect())
     }
 
     /// Fetch a range of ledger updates [from_seq, to_seq] from the relay.

@@ -401,17 +401,19 @@ impl Node {
     }
 
     /// Round `round`'s lottery from a published arm manifest: one valid in a window of the round
-    /// (opening at `o`) that closed at or before `spend_height`, whose lottery pays `spk`.
+    /// (opening at `o`) that closed at or before `spend_height`, whose lottery pays `spk`: the
+    /// output of `spend`.
     pub(crate) async fn manifest_round_lottery(
         &self,
         ledger_id: &str,
         view: &RearmView,
         round: u32,
         o: u32,
+        spend: bitcoin::Txid,
         spend_height: u32,
         spk: &bitcoin::ScriptBuf,
     ) -> Option<(LotteryOutput, Vec<LotteryParticipant>)> {
-        let manifests = self.arm_manifests(ledger_id, round, &view.every_fork).await;
+        let manifests = self.arm_manifests(ledger_id, round, &view.every_fork, Some(spend)).await;
         for m in &manifests {
             for j in 0.. {
                 let (opens, closes) =
@@ -600,6 +602,7 @@ impl Node {
                     view,
                     round + 1,
                     rearm_round_opens(height, revealed),
+                    spend.compute_txid(),
                     spend_height,
                     &spend.output[0].script_pubkey,
                 )

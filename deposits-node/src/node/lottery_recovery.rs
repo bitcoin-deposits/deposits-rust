@@ -394,7 +394,7 @@ impl Node {
             // Each over every fork its armers signed: an entry signed since may have moved one of
             // them off the fork its arm is on.
             let manifests: Vec<Vec<(bitcoin::secp256k1::PublicKey, LotteryParticipant)>> = self
-                .arm_manifests(ledger_id, 1, &every_fork)
+                .arm_manifests(ledger_id, 1, &every_fork, None)
                 .await
                 .iter()
                 .filter_map(|m| {

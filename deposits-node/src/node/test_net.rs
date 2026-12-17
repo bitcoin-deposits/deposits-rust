@@ -417,7 +417,7 @@ pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -
                                                 .filter(|e| f.match_event(e)).collect();
                                             if let Some(n) = f.limit {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
-                                                hits.truncate(n);
+                                                hits.truncate(n.min(500)); // and none gives more
                                             }
                                             take.extend(hits.into_iter().map(|e| e.id));
                                         }

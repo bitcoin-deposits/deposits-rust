@@ -216,7 +216,7 @@ async fn confiscated_by(by: usize) {
 async fn judged(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> (bool, bool) {
     let n = &judge.node;
     let ups = n.fetch_settled_updates(&s.id).await;
-    let manifests = n.arm_manifests(&s.id, 1, &ups).await;
+    let manifests = n.arm_manifests(&s.id, 1, &ups, None).await;
     let named = n.named_disputes(&ups, &manifests, Some(h)).await;
     let scope = deposits_core::rotation_order::dispute_scope_final(&ups, Some(h));
     let grounds = n.grounds_verdicts(&scope).await;
