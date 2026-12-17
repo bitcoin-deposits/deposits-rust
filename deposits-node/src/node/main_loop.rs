@@ -2190,7 +2190,6 @@ impl Node {
                                     // First: the watch may wait long on a chain that does not answer.
                                     node.answer_spend_challenges().await;
                                     node.drive_vault_watch().await;
-                                    node.judge_own_grounds().await;
                                     node.drive_migration_watch().await;
                                     node.drive_obligation_watch().await;
                                     node.rebroadcast_inflight_rotations().await;
