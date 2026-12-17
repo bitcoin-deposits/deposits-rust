@@ -840,6 +840,8 @@ impl Node {
 pub mod acquire_binding;
 pub mod acquire_rotation;
 pub(crate) mod acquisition_checks;
+#[cfg(test)]
+mod amount_overflow_tests;
 mod withdraw_once;
 #[cfg(test)]
 mod withdraw_once_tests;
