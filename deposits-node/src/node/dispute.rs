@@ -915,7 +915,7 @@ impl Node {
         &self,
         ledger_id: &str,
         last_valid_seq: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         // Back-compat shim: callers that don't carry anchor evidence
         // (kind:9103 notification path, legacy invalid-update path)
         // produce a `DisputeEnter` without QuorumExpired evidence.
@@ -934,7 +934,7 @@ impl Node {
         last_valid_seq: u64,
         proof_hash: [u8; 32],
         reason: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.arm_dispute(
             ledger_id,
             last_valid_seq,
@@ -954,7 +954,7 @@ impl Node {
         ledger_id: &str,
         last_valid_seq: u64,
         reason: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.arm_dispute(
             ledger_id,
             last_valid_seq,
@@ -1128,19 +1128,11 @@ impl Node {
                 )
                 .await
             {
-                // It declines some without an error (the vault is spent), and says so itself.
-                Ok(()) if !self.holds_own_fork(&ledger_id) => {}
-                Ok(()) => tracing::info!("Auto-dispute fired for expired ledger {}", ledger_prefix),
+                Ok(false) => {}
+                Ok(true) => tracing::info!("Auto-dispute fired for expired ledger {}", ledger_prefix),
                 Err(e) => tracing::warn!("Auto-dispute for {} failed: {}", ledger_prefix, e),
             }
         }
-    }
-
-    /// Whether we hold a dispute fork of ours on `ledger_id`.
-    fn holds_own_fork(&self, ledger_id: &str) -> bool {
-        let ours = &hex::encode(self.node_id.serialize())[..16];
-        let ledgers = self.handler.ledgers.lock().unwrap();
-        (ledgers.keys()).any(|k| k.len() > 64 && k.starts_with(ledger_id) && k.ends_with(ours))
     }
 
     /// Whether our copy of `ledger_id` has a custodian that has begun no quorum yet.
@@ -1269,7 +1261,7 @@ impl Node {
                 )
                 .await
             {
-                Ok(()) => {
+                Ok(_) => {
                     backoff.lock().unwrap().remove(&ledger_id);
                     tracing::debug!("Re-arm pass on {}... done", &ledger_id[..16]);
                 }
@@ -1316,7 +1308,7 @@ impl Node {
         ledger_id: &str,
         last_valid_seq: u64,
         anchor: Option<([u8; 32], u32)>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.arm_dispute(
             ledger_id,
             last_valid_seq,
@@ -1328,6 +1320,9 @@ impl Node {
         .await
     }
 
+    /// Enter and arm. `Ok(false)`: we declined, and hold no dispute for having been asked (it is
+    /// logged why); a caller says or does nothing that presumes one. `Ok(true)`: a fork of ours
+    /// carries it, one already open included.
     async fn arm_dispute(
         &self,
         ledger_id: &str,
@@ -1336,7 +1331,7 @@ impl Node {
         fraud_proof_hash: Option<[u8; 32]>,
         reason: Option<&str>,
         scan_retry: &crate::chain_backend::ScanRetry,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         use bitcoin::hashes::{hash160, Hash};
 
         use deposits_core::messages::LedgerOperation;
@@ -1388,14 +1383,19 @@ impl Node {
         // confirmed chain is over. Entering or arming it again (after a restart, on a fork
         // DisputeEnter the relay replays, or on a pledge the confiscation itself spent)
         // only moved E, and with it every member's view of the set.
-        if self.dispute_vault_spent(ledger_id, last_valid_seq).await == Some(true) {
+        // A theft's dispute is about the spend itself: it is entered, which stops our cosigning for
+        // whoever signed the theft, and goes no further (below): no vault is left to confiscate.
+        let over = self.dispute_vault_spent(ledger_id, last_valid_seq).await == Some(true);
+        let theft =
+            reason == Some(deposits_core::fraud::FraudProofType::UnauthorizedVaultSpend.dispute_reason());
+        if over && !theft {
             if logged_once(ledger_id) {
                 tracing::info!(
                     "Dispute on {}: its vault is spent on the confirmed chain; not entering or arming",
                     &ledger_id[..16.min(ledger_id.len())]
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
 
         self.drop_expiry_disputes_of_unseated_custodians(ledger_id);
@@ -1413,7 +1413,7 @@ impl Node {
                     "Dispute on {}: neither entering nor arming yet: {why}",
                     &ledger_id[..16.min(ledger_id.len())]
                 );
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -1459,7 +1459,7 @@ impl Node {
                         "Dispute on {}: no grounds we can cite yet; not joining until we have a proof",
                         &ledger_id[..16.min(ledger_id.len())]
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
                 None => (None, None, reason),
             },
@@ -1535,6 +1535,10 @@ impl Node {
             added_new_operations = false;
         }
 
+        if over {
+            return Ok(true);
+        }
+
         // Test/recovery hook: when `<data_dir>/.pause_auto_dispute_actions`
         // exists, stop after publishing DisputeEnter and skip auto-arm.
         // The cooperative-refund Tier-3 test uses this marker so it
@@ -1561,7 +1565,7 @@ impl Node {
                  auto-arm (DisputeEnter published + persisted, manual \
                  orchestration takes over)"
             );
-            return Ok(());
+            return Ok(true);
         }
 
         // 2. Copy our existing attestations from ALL of our operator ledger histories
@@ -2240,7 +2244,7 @@ impl Node {
                 &fork_key[..32.min(fork_key.len())],
                 why
             ))),
-            None => Ok(()),
+            None => Ok(true),
         }
     }
 
@@ -3018,6 +3022,7 @@ impl Node {
 
         // Broadcast
         tracing::info!("Broadcasting claim transaction...");
+        self.keep_claim(&claim_tx)?;
         self.wallet.broadcast(&claim_tx)?;
 
         let claim_txid = claim_tx.compute_txid();

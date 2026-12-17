@@ -501,7 +501,8 @@ impl Node {
             )
             .await
         {
-            Ok(()) => tracing::warn!(
+            Ok(false) => {}
+            Ok(true) => tracing::warn!(
                 "Equivocation on {}... seq {}: armed dispute fork (last_valid={}) — confiscation cascade should follow",
                 &accused_ledger[..16.min(accused_ledger.len())],
                 equiv_seq,
@@ -1353,7 +1354,8 @@ impl Node {
                 .auto_arm_for_dispute(&inbound.ledger_id, last_valid_seq)
                 .await
             {
-                Ok(()) => {
+                Ok(false) => {}
+                Ok(true) => {
                     tracing::info!("Successfully auto-armed for dispute on invalid update");
                 }
                 Err(e) => {
@@ -1513,7 +1515,8 @@ impl Node {
             )
             .await
         {
-            Ok(()) => tracing::info!("Armed on verified fork DisputeEnter for {}", ledger_prefix),
+            Ok(false) => {}
+            Ok(true) => tracing::info!("Armed on verified fork DisputeEnter for {}", ledger_prefix),
             Err(e) => tracing::warn!(
                 "Failed to auto-arm after verifying fork DisputeEnter for {}: {}",
                 ledger_prefix,
@@ -1597,7 +1600,8 @@ impl Node {
             .auto_arm_for_dispute(&dispute.ledger_id, dispute.last_valid_sequence)
             .await
         {
-            Ok(()) => {
+            Ok(false) => {}
+            Ok(true) => {
                 tracing::info!("Successfully auto-armed for dispute");
             }
             Err(e) => {
@@ -2438,8 +2442,14 @@ impl Node {
             .await
         };
         match armed {
-            Ok(()) => {
-                tracing::warn!("Successfully armed for dispute based on fraud proof");
+            // Nothing entered: no notice that we did, and no watch for members that did not.
+            Ok(false) => tracing::info!(
+                "Not disputing {}... on proof {}...",
+                &ledger_id[..16],
+                &proof_hash_hex[..16]
+            ),
+            Ok(true) => {
+                tracing::warn!("In dispute based on fraud proof");
 
                 // DEP-19 §6: having disputed on a *punitive* proof, start a
                 // dereliction watch on the faulted ledger. A periodic task

@@ -2504,6 +2504,15 @@ async fn a_winners_custody_is_followed_before_its_request_takes_its_turn() {
     assert!(!e.clone().is_some_and(|e| e.contains("not yet") || e.contains("mismatch")), "{e:?}");
     assert_eq!(pages(), read, "the worker read nothing");
 
+    // While one ledger is read for an asker, another who asks about it waits for what that finds,
+    // and takes none of the places.
+    let busy = m.node.relay_walks.follow(&w.id).await;
+    let second = asks(kp(78).public_key(), &own);
+    let soon = std::time::Duration::from_millis(200);
+    assert!(tokio::time::timeout(soon, m.node.follow_asker(&second)).await.is_err());
+    assert_eq!(m.node.relay_walks.askers.available_permits(), 8);
+    drop(busy);
+
     // a stranger: read once before its turn, and not again in it
     m.node.consent_fetches.lock().unwrap().clear();
     let stranger = asks(kp(77).public_key(), &own);
@@ -2512,4 +2521,89 @@ async fn a_winners_custody_is_followed_before_its_request_takes_its_turn() {
     let (ok, _, e) = m.node.process_consent_request(&stranger).await;
     assert!(!ok && e.is_some_and(|e| e.contains("not yet")));
     assert_eq!(pages(), read);
+}
+
+/// A ledger of ours whose own quorum is silent holds nobody up: the request that met it is told to
+/// come back, the next winner's goes on another of our ledgers at once, and so does the first once
+/// its join can no longer be recorded. One seat, one join: not while it still can, and what is
+/// recorded late is what the next answer names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_goes_on_a_ledger_of_ours_that_takes_it() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    let m = &w.ms[0];
+    let own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+    let own_id = hex::encode(own.id);
+    let quorum: Vec<_> = (11..14).map(|s| (kp(s), "cd".repeat(32))).collect();
+    let silent = with_vault(&w.net, &m.kp, "bcrt1qsilent", &quorum, 9000, RES, COL);
+    let silent_id = hex::encode(silent.id);
+    m.hold(&silent);
+    let ask = |by: bitcoin::secp256k1::PublicKey, c: &Chain| {
+        let params = serde_json::json!({
+            "operator_pubkey": by.to_string(),
+            "operator_ledger_id": hex::encode(c.id),
+            "ledger_history":
+                c.updates.iter().map(|u| STANDARD.encode(u.tlv_encode())).collect::<Vec<_>>(),
+        });
+        request("consent_request", &silent_id, params)
+    };
+    let answer = async |req: &crate::nostr::LedgerRequest| {
+        let began = std::time::Instant::now();
+        let (ok, result, e) = m.node.process_consent_request(req).await;
+        let at = result.map(|r| serde_json::from_str::<serde_json::Value>(&r).unwrap());
+        let at = at.map(|r| r["member_ledger_id"].as_str().unwrap().to_string());
+        assert_eq!(ok, at.is_some());
+        (at.ok_or(e.unwrap_or_default()), began.elapsed().as_secs_f32())
+    };
+    let joins = |id: &str, theirs: &str| {
+        let l = m.node.get_ledger(id).unwrap();
+        l.state.joined_quorums.iter().filter(|j| j.ledger_id == theirs).count()
+    };
+    let first = ask(w.w.pk(), &w.chain);
+    let other = Chain::open(&kp(55), "bcrt1qother", 0, 0);
+    let second = ask(kp(55).public_key(), &other);
+
+    let (said, _) = answer(&first).await;
+    assert!(said.unwrap_err().contains("not yet"));
+    let (said, took) = answer(&second).await;
+    assert_eq!(said.as_ref(), Ok(&own_id));
+    assert!(took < 1.0, "{took}");
+    // its join may still land on the silent one
+    assert!(answer(&first).await.0.unwrap_err().contains("not yet"));
+    assert_eq!(joins(&own_id, &w.id), 0);
+
+    // it did not
+    let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    m.node.joins_under_way.lock().unwrap().insert(w.id.clone(), long_ago);
+    assert_eq!(answer(&first).await.0.as_ref(), Ok(&own_id));
+    // asked again, the same join stands
+    let before = m.node.get_ledger(&own_id).unwrap().state.sequence;
+    assert_eq!(answer(&first).await.0.as_ref(), Ok(&own_id));
+    assert_eq!(m.node.get_ledger(&own_id).unwrap().state.sequence, before);
+    assert_eq!((joins(&own_id, &w.id), joins(&silent_id, &w.id)), (1, 0));
+
+    // it did: a third winner's join is recorded on the silent ledger after we stopped waiting
+    let late = Chain::open(&kp(56), "bcrt1qlate", 0, 0);
+    let (third, late_id) = (ask(kp(56).public_key(), &late), hex::encode(late.id));
+    m.node.joins_under_way.lock().unwrap().insert(late_id.clone(), std::time::Instant::now());
+    assert!(answer(&third).await.0.unwrap_err().contains("not yet"));
+    let mut silent = silent.clone();
+    let join = LedgerOperation::QuorumJoin {
+        operator_id: kp(56).public_key(),
+        ledger_id: late_id.clone(),
+        membership_expires: m.node.wallet.get_block_height().unwrap() + 1000,
+    };
+    silent.push(&m.kp, join, 2000, &quorum.iter().map(|(k, _)| k).collect::<Vec<_>>());
+    m.hold(&silent);
+    assert_eq!(answer(&third).await.0.as_ref(), Ok(&silent_id));
+    assert_eq!(joins(&own_id, &late_id), 0);
+
+    // none left that takes one: said at once
+    let now = std::time::Instant::now();
+    m.node.stalled_joins.lock().unwrap().insert(own_id, now);
+    let fourth = ask(kp(57).public_key(), &Chain::open(&kp(57), "bcrt1qnone", 0, 0));
+    let (said, took) = answer(&fourth).await;
+    assert!(said.unwrap_err().contains("no ledger of ours takes a join"));
+    assert!(took < 1.0, "{took}");
 }

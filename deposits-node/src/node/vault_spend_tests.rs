@@ -182,3 +182,59 @@ async fn a_vault_spend_is_judged_in_the_block_our_chain_holds_it_in() {
         .await
         .unwrap();
 }
+
+/// A member that sees the theft disputes the robbed ledger, though its vault is spent: the dispute
+/// is about that spend. An honest rotation's spend of the vault, or any other ground, opens none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_disputes_the_ledger_whose_vault_was_stolen() {
+    let w = World::new().await;
+    let (tx, _, _) = theft(&w);
+    w.net.mine(5, &[&w.m]);
+    w.net.chain.confirm(tx);
+    w.net.mine(3, &[&w.m]);
+    let id = hex::encode(w.chain.id);
+    let tip = w.chain.updates.len() as u64 - 1;
+    let node = &w.m.node;
+    let forks = || {
+        let l = node.handler.ledgers.lock().unwrap();
+        l.keys().filter(|k| k.len() > 64 && k.starts_with(&id)).count()
+    };
+    let on = |reason| node.auto_arm_for_dispute_on_proof(&id, tip, [7; 32], reason);
+    assert!(!on("equivocation").await.unwrap(), "it says it entered");
+    assert_eq!(forks(), 0, "a spent vault's dispute is over");
+    assert!(on("unauthorized_vault_spend").await.unwrap());
+    assert_eq!(forks(), 1, "nobody disputes the theft");
+}
+
+/// The vault is stolen while a dispute of ours on the ledger is open: an entered punitive one
+/// carries the theft's. An expiry dispute not yet armed does not: the punitive entry would stand at
+/// its sequence, and we say that we did not enter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vault_stolen_during_a_dispute() {
+    for (open_on, carried) in [("equivocation", true), ("quorum_expired", false)] {
+        let w = World::new().await;
+        let id = hex::encode(w.chain.id);
+        let tip = w.chain.updates.len() as u64 - 1;
+        let node = &w.m.node;
+        std::fs::write(node.data_dir.join(".pause_auto_dispute_actions"), "").unwrap();
+        let on = |reason| node.auto_arm_for_dispute_on_proof(&id, tip, [7; 32], reason);
+        if carried {
+            assert!(on(open_on).await.unwrap());
+        } else {
+            let expiry = w.m.ledger(&id).state.quorum_expiry.unwrap();
+            w.net.mine(expiry + 10 - w.net.chain.tip(), &[&w.m]);
+            let (h, hash) = node.wallet.fetch_block_info().unwrap();
+            let entered = node.auto_arm_for_dispute_with_anchor(&id, tip, Some((hash, h)));
+            assert!(entered.await.unwrap());
+        }
+        w.net.chain.confirm(theft(&w).0);
+        w.net.mine(3, &[&w.m]);
+        let theft = on("unauthorized_vault_spend").await;
+        assert_eq!(theft.as_ref().ok(), carried.then_some(&true), "{theft:?}");
+        let forks = {
+            let l = node.handler.ledgers.lock().unwrap();
+            l.keys().filter(|k| k.len() > 64 && k.starts_with(&id)).count()
+        };
+        assert_eq!(forks, 1);
+    }
+}

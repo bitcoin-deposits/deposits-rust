@@ -12,7 +12,7 @@
 use deposits_core::SignedLedgerUpdate;
 use nostr_sdk::EventId;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long an unfinished walk's pages are kept.
@@ -25,6 +25,8 @@ const SHALLOW_PAGES: u32 = 3;
 const DEEP_WALKS: usize = 3;
 /// Ledgers of those who ask for our consent, read at once.
 const ASKERS: usize = 8;
+/// How long one of them keeps its place before it goes to the back of the queue.
+pub(crate) const ASKER_TURN: Duration = Duration::from_secs(6);
 /// Threads one page's signatures are checked on.
 const VERIFY_THREADS: usize = 8;
 
@@ -45,6 +47,8 @@ pub(crate) struct Walks {
     deep: tokio::sync::Semaphore,
     /// The walks of those who ask for our consent ([`crate::Node::follow_asker`]).
     pub(crate) askers: tokio::sync::Semaphore,
+    /// The ledgers being followed for them: one walk each.
+    followed: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
     pub(crate) pages_read: std::sync::atomic::AtomicU32,
 }
@@ -55,6 +59,7 @@ impl Default for Walks {
             kept: Default::default(),
             deep: tokio::sync::Semaphore::new(DEEP_WALKS),
             askers: tokio::sync::Semaphore::new(ASKERS),
+            followed: Default::default(),
             #[cfg(test)]
             pages_read: Default::default(),
         }
@@ -103,6 +108,16 @@ impl Walks {
             };
             kept.remove(&oldest);
         }
+    }
+
+    /// Wait until nobody else follows `ledger_id` for an asker.
+    pub(crate) async fn follow(&self, ledger_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let mut followed = self.followed.lock().unwrap();
+            followed.retain(|_, t| Arc::strong_count(t) > 1);
+            followed.entry(ledger_id.to_string()).or_default().clone()
+        };
+        turn.lock_owned().await
     }
 
     /// Whether a walk of `ledger_id` was cut short with pages to go on from.

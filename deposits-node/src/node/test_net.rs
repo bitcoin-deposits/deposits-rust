@@ -63,6 +63,11 @@ impl FakeChain {
         }
         s.tip += n;
     }
+    /// An unconfirmed transaction falls out of the mempool.
+    pub fn evict(&self, txid: Txid) {
+        let gone = self.state.lock().unwrap().txs.remove(&txid);
+        assert!(gone.is_some_and(|(_, at)| at.is_none()));
+    }
     /// Advance without confirming what is waiting.
     pub fn skip(&self, n: u32) {
         self.state.lock().unwrap().tip += n;

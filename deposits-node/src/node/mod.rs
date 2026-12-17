@@ -510,6 +510,10 @@ pub struct Node {
 
     /// When a consent request last had us read the relays for a ledger, by ledger.
     pub(crate) consent_fetches: Mutex<HashMap<String, std::time::Instant>>,
+    /// When a ledger of ours last failed to take a `QuorumJoin` (`record_join_on_one_of_ours`).
+    pub(crate) stalled_joins: Mutex<HashMap<String, std::time::Instant>>,
+    /// The ledgers we are recording a `QuorumJoin` for, or stopped waiting to, by when we began.
+    pub(crate) joins_under_way: Mutex<HashMap<String, std::time::Instant>>,
     /// DEP-06 §Phase 4: who was asked into an acquired ledger's quorum since we started, by
     /// ledger; each is asked once before we settle for fewer.
     pub(crate) acquisition_asked:

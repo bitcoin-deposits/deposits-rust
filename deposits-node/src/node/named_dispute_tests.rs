@@ -442,3 +442,63 @@ async fn write_proposal(file: &str) {
     });
     std::fs::write(file, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
+
+/// What a member takes for the end of a lottery (`lottery_completed`, which keeps it from disputing
+/// and from trying again) is the chain's word: nothing while the confiscation is unconfirmed. And
+/// the winner's own claim, marked so once broadcast, is sent again when it falls out of the mempool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(1);
+    let marked = || s.ms.iter().filter(|m| m.node.lottery_completed(&s.id)).count();
+    let claim_pass = async || {
+        for m in &s.ms {
+            m.node.auto_reveal_on_confiscation().await;
+            m.node.auto_lottery_claim_or_yield().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    for _ in 0..60 {
+        if s.net.chain.spender(s.vault).is_some() {
+            break;
+        }
+        s.ms[0].node.initiate_confiscations().await;
+        s.ms[0].node.collect_confiscation_signatures().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let confiscation = s.net.chain.spender(s.vault).expect("confiscated").compute_txid();
+    for _ in 0..3 {
+        claim_pass().await;
+    }
+    assert_eq!(marked(), 0, "over while the confiscation is in the mempool");
+    for m in &s.ms {
+        assert_ne!(m.node.dispute_vault_spent(&s.id, s.tip).await, Some(true));
+    }
+
+    let output = OutPoint::new(confiscation, 0);
+    let mut claim = None;
+    for _ in 0..40 {
+        s.mine(1);
+        claim_pass().await;
+        claim = s.net.chain.spender(output);
+        if claim.is_some() {
+            break;
+        }
+    }
+    let claim = claim.expect("somebody won").compute_txid();
+    let path = format!("lottery_claim_{claim}.hex");
+    let w = s.ms.iter().find(|m| m.node.data_dir.join(&path).exists()).unwrap();
+    assert!(w.node.lottery_completed(&s.id));
+    w.node.auto_post_win_cleanup().await;
+    s.net.chain.evict(claim);
+    let e = w.node.drive_acquired(&s.id).await.unwrap_err();
+    assert_eq!(
+        s.net.chain.spender(output).map(|t| t.compute_txid()),
+        Some(claim),
+        "the win is lost: {e}"
+    );
+}

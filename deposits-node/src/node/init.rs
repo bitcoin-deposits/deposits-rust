@@ -275,6 +275,8 @@ impl Node {
             staging_locks: Mutex::new(HashMap::new()),
             rotating_ledgers: Arc::new(Mutex::new(std::collections::HashSet::new())),
             consent_fetches: Mutex::new(HashMap::new()),
+            stalled_joins: Mutex::new(HashMap::new()),
+            joins_under_way: Mutex::new(HashMap::new()),
             acquisition_asked: Mutex::new(HashMap::new()),
             residue_passes: Mutex::new(HashMap::new()),
             acquisition_answers: Mutex::new(HashMap::new()),
