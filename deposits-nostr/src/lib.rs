@@ -438,9 +438,15 @@ pub fn update_is_of(
     ledger_id.starts_with(&id) || (ledger_id.len() < id.len() && id.starts_with(ledger_id))
 }
 
+/// The first `n` bytes of `s`, or all of it if it is shorter or `n` is inside a character. A
+/// string off the network is whatever its sender put there: `&s[..n]` on it panics.
+pub fn short(s: &str, n: usize) -> &str {
+    s.get(..n).unwrap_or(s)
+}
+
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
 pub fn ledger_tag(ledger_id: &str) -> &str {
-    &ledger_id[..LEDGER_TAG_LEN.min(ledger_id.len())]
+    short(ledger_id, LEDGER_TAG_LEN)
 }
 
 /// Default relay URLs for the network
