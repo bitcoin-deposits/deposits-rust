@@ -22,6 +22,13 @@ struct Waiting {
     reading: bool,
 }
 
+impl Waiting {
+    fn miss(&mut self, since: u64) -> bool {
+        self.missed = Some(self.missed.map_or(since, |at| at.min(since)));
+        !std::mem::replace(&mut self.reading, true)
+    }
+}
+
 impl FraudQueue {
     /// Keep `proof`, or note that it was missed: true when somebody has to start reading again.
     pub(crate) fn push(&self, proof: FraudProofEvent, size: usize, created_at: u64) -> bool {
@@ -31,8 +38,12 @@ impl FraudQueue {
             w.proofs.push_back((size, proof));
             return false;
         }
-        w.missed = Some(w.missed.map_or(created_at, |at| at.min(created_at)));
-        !std::mem::replace(&mut w.reading, true)
+        w.miss(created_at)
+    }
+
+    /// Proofs were lost before they came here, none published before `since`: true as in `push`.
+    pub(crate) fn lost(&self, since: u64) -> bool {
+        self.0.lock().unwrap().miss(since)
     }
 
     pub(crate) fn pop(&self) -> Option<FraudProofEvent> {
@@ -47,12 +58,6 @@ impl FraudQueue {
         let mut w = self.0.lock().unwrap();
         w.reading = w.missed.is_some();
         w.missed.take()
-    }
-
-    /// Reading from `since` on did not finish.
-    pub(crate) fn still_missed(&self, since: u64) {
-        let mut w = self.0.lock().unwrap();
-        w.missed = Some(w.missed.map_or(since, |at| at.min(since)));
     }
 }
 
@@ -98,8 +103,6 @@ mod tests {
             assert!(!q.push(proof(n), large, 2000 - n));
         }
         assert_eq!(q.take_missed(), Some(1996));
-        q.still_missed(1990);
-        assert_eq!(q.take_missed(), Some(1990));
         assert_eq!(q.take_missed(), None);
         assert_eq!(std::iter::from_fn(|| q.pop()).count(), 3);
         // one larger than the room is judged all the same

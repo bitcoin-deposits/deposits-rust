@@ -514,7 +514,7 @@ async fn a_true_proof_among_more_than_wait_is_found() {
     }
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     // what waits: the queue, and one page's worth of what is read again
-    let mut waiting = Vec::new();
+    let mut waiting = std::collections::VecDeque::new();
     for _ in 0..128 + 32 {
         waiting.extend(w.m.node.nostr.try_recv_fraud_proof());
     }
@@ -528,7 +528,8 @@ async fn a_true_proof_among_more_than_wait_is_found() {
         for proof in more(2) {
             publish(proof).await;
         }
-        if let Some(fp) = w.m.node.nostr.try_recv_fraud_proof() {
+        let next = waiting.pop_front().or_else(|| w.m.node.nostr.try_recv_fraud_proof());
+        if let Some(fp) = next {
             let found = fp.event_id == truth;
             w.m.node.handle_fraud_proof(fp).await;
             if found {
@@ -538,6 +539,86 @@ async fn a_true_proof_among_more_than_wait_is_found() {
         }
     }
     panic!("not found");
+}
+
+/// `n` proofs, ten to a second from `from` on, as events: the ids tell them apart.
+fn proof_events(p: &FraudProof, n: u64, from: u64) -> Vec<nostr_sdk::Event> {
+    use nostr_sdk::prelude::*;
+    let keys = Keys::generate();
+    let made = (0..n).map(|i| {
+        let mut proof = p.clone();
+        proof.ledger_id = format!("{i:064x}");
+        let b = FraudBroadcast {
+            proof,
+            embedding: None,
+            causal_chain: vec![],
+        };
+        EventBuilder::new(Kind::Custom(9101), serde_json::to_string(&b).unwrap())
+            .tag(Tag::custom(TagKind::SingleLetter(crate::nostr::TAG_LEDGER_ID), ["0".repeat(16)]))
+            .custom_created_at(Timestamp::from(from + i / 10))
+            .sign_with_keys(&keys)
+            .unwrap()
+    });
+    made.collect()
+}
+
+/// However many came after it, a proof that found no room is read again: more than one reading's
+/// pages (40 of 500) lie between here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_crowd_hides_a_proof_that_found_no_room() {
+    let w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    let events = proof_events(&p, 22_000, nostr_sdk::Timestamp::now().as_u64() + 60);
+    let missed: std::collections::HashSet<String> =
+        events[128..].iter().map(|e| e.id.to_hex()).collect();
+    let url = super::test_net::spawn_relay_with(events).await;
+    let nostr = crate::nostr::NostrTransport::new(kp(88).secret_key(), vec![url]).await.unwrap();
+    nostr.start_listening().await.unwrap();
+    nostr.subscribe_global().await.unwrap();
+    // all have come before the first is judged
+    let idle = std::time::Duration::from_secs(2);
+    let mut asked = std::time::Instant::now();
+    while asked.elapsed() < idle {
+        asked = std::time::Instant::now();
+        nostr.process_events_with_timeout(idle.as_millis() as u64).await.unwrap();
+    }
+    let mut came = std::collections::HashSet::new();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(150);
+    while !missed.is_subset(&came) {
+        assert!(std::time::Instant::now() < until, "{} of {}", came.len(), missed.len() + 128);
+        nostr.process_events_with_timeout(1).await.unwrap();
+        while let Some(fp) = nostr.try_recv_fraud_proof() {
+            came.insert(fp.event_id);
+        }
+    }
+}
+
+/// A reading cut far back and started again goes on to the end, and returns nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reading_cut_far_back_is_finished_when_started_again() {
+    let w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    let events = proof_events(&p, 5_000, 1_800_000_000);
+    let url = super::test_net::spawn_relay_with(events).await;
+    let (url, keep_back) = super::test_net::unfinishing(&url).await;
+    let nostr = crate::nostr::NostrTransport::new(kp(88).secret_key(), vec![url]).await.unwrap();
+    let mut pages = nostr.fraud_proof_pages(&hex::encode([0; 32]));
+    let mut came: Vec<String> = Vec::new();
+    let mut cut = 0;
+    for n in 0.. {
+        if n == 6 {
+            keep_back.store(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        match pages.next().await {
+            Ok(Some(page)) => came.extend(page.into_iter().map(|fp| fp.event_id)),
+            Ok(None) => break,
+            Err(_) => cut += 1,
+        }
+    }
+    assert_eq!((cut, came.len()), (1, 5_000));
+    came.sort();
+    came.dedup();
+    assert_eq!(came.len(), 5_000);
 }
 
 /// A proof that one member heard is judged by another, off the `DisputeEnter` it entered on: there is

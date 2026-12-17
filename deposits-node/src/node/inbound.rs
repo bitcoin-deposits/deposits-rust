@@ -3043,7 +3043,7 @@ pub(crate) fn contagion_proof_on_its_fault_ledger(
 /// The proof a member's `DisputeEnter` entered on (DEP-02 TLV 345). Anyone can bury a proof on the
 /// relays under false ones; what a member signed on its own fork is not buried so, and tells whoever
 /// missed the proof what it is (DEP-06 §Enter). None if it is about another ledger.
-fn carried_proof(
+pub(crate) fn carried_proof(
     inbound: &crate::nostr::InboundLedgerUpdate,
 ) -> Option<deposits_core::fraud::FraudBroadcast> {
     use deposits_core::tlv::TlvDecode;

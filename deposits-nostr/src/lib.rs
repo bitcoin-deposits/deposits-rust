@@ -555,6 +555,8 @@ pub struct NostrTransport {
     /// have published any number.
     fraud_again_rx: std::sync::Mutex<mpsc::Receiver<FraudProofEvent>>,
     fraud_again_tx: mpsc::Sender<FraudProofEvent>,
+    /// When everything that had come was last taken in.
+    caught_up: std::sync::atomic::AtomicU64,
     /// The ledgers whose proofs are being read again, or wait for their turn.
     fraud_again: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     fraud_again_turn: std::sync::Arc<tokio::sync::Semaphore>,
@@ -1900,6 +1902,7 @@ impl NostrTransport {
             fraud_new_next: true.into(),
             fraud_again_rx: std::sync::Mutex::new(fraud_again_rx),
             fraud_again_tx,
+            caught_up: Timestamp::now().as_u64().into(),
             fraud_again: Default::default(),
             fraud_again_turn: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             peer_keys: RwLock::new(HashMap::new()),
@@ -4889,35 +4892,56 @@ impl NostrTransport {
         FraudProofPages::new(self.fetch_client().clone(), filter)
     }
 
+    fn note_caught_up(&self) {
+        let now = Timestamp::now().as_u64();
+        self.caught_up.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Events were dropped before we took them in. Whatever fraud proofs were among them are read
+    /// on the relays, from a minute before we had last caught up (another's clock may be behind).
+    fn reread_lost_fraud_proofs(&self) {
+        let since = self.caught_up.load(std::sync::atomic::Ordering::Relaxed);
+        if self.fraud_queue.lost(since.saturating_sub(60)) {
+            self.reread_dropped_fraud_proofs();
+        }
+    }
+
     /// Read the proofs that found no room in the queue, about whatever ledger, as
-    /// [`Self::receive_fraud_proofs_again`] does, until none was missed meanwhile. Does not wait.
+    /// [`Self::receive_fraud_proofs_again`] does, until none was missed meanwhile. All of them,
+    /// however many came since: `FRAUD_PROOF_PAGES` at a time, others having their turn between.
+    /// Does not wait.
     fn reread_dropped_fraud_proofs(&self) {
         let (tx, turn) = (self.fraud_again_tx.clone(), self.fraud_again_turn.clone());
         let (queue, client) = (self.fraud_queue.clone(), self.fetch_client().clone());
         tokio::spawn(async move {
             while let Some(since) = queue.take_missed() {
                 tracing::warn!("more fraud proofs came than are judged: reading them on the relays");
-                let one_at_a_time = turn.acquire().await;
-                let filter = Filter::new().since(Timestamp::from(since));
-                let mut pages = FraudProofPages::new(client.clone(), filter);
-                let e = loop {
-                    match pages.next().await {
-                        Ok(Some(page)) => {
-                            for fp in page {
-                                if tx.send(fp).await.is_err() {
-                                    return;
+                let since = Filter::new().since(Timestamp::from(since));
+                let mut pages = FraudProofPages::new(client.clone(), since.clone());
+                loop {
+                    let one_at_a_time = turn.acquire().await;
+                    let e = loop {
+                        match pages.next().await {
+                            Ok(Some(page)) => {
+                                for fp in page {
+                                    if tx.send(fp).await.is_err() {
+                                        return;
+                                    }
                                 }
                             }
+                            Ok(None) => break None,
+                            Err(e) => break Some(e),
                         }
-                        Ok(None) => break None,
-                        Err(e) => break Some(e),
+                    };
+                    drop(one_at_a_time);
+                    if let Some(e) = e {
+                        tracing::warn!("missed fraud proofs not read to the end: {e}");
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    } else if let Some(until) = pages.0.more {
+                        pages = FraudProofPages::new(client.clone(), since.clone().until(until));
+                    } else {
+                        break;
                     }
-                };
-                drop(one_at_a_time);
-                if let Some(e) = e {
-                    tracing::warn!("missed fraud proofs not read to the end: {e}");
-                    queue.still_missed(since);
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 }
             }
         });
@@ -5612,8 +5636,12 @@ impl NostrTransport {
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
                             crate::metrics::record_broadcast_lag("daemon_drain", n);
                             tracing::warn!("Daemon notification receiver lagged by {} events", n);
+                            self.reread_lost_fraud_proofs();
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            self.note_caught_up();
+                            break;
+                        }
                     }
                 }
             }
@@ -5623,6 +5651,7 @@ impl NostrTransport {
                     "Daemon notification receiver lagged by {} events, re-syncing",
                     n
                 );
+                self.reread_lost_fraud_proofs();
                 // After lag, drain what we can (with budget)
                 loop {
                     if drain_start.elapsed() >= drain_budget {
@@ -5647,6 +5676,7 @@ impl NostrTransport {
             }
             Err(_) => {
                 // Timeout - no notification received, that's ok
+                self.note_caught_up();
             }
         }
 
@@ -6702,6 +6732,10 @@ struct EventPages {
     stalls: u32,
     pages: u32,
     done: bool,
+    /// Started again: pages of what was read before are to be expected.
+    again: bool,
+    /// Where `max_pages` ended the reading: there may be more from here back.
+    more: Option<Timestamp>,
     /// What a page is given to come in.
     timeout: std::time::Duration,
     /// Go on after a page that did not come in time, for whatever there is.
@@ -6733,6 +6767,8 @@ impl EventPages {
             stalls: 0,
             pages: 0,
             done: false,
+            again: false,
+            more: None,
             timeout: READ_TIMEOUT,
             patient: false,
             connected: None,
@@ -6753,6 +6789,7 @@ impl EventPages {
         (self.until, self.connected) = (None, None);
         (self.stalls, self.pages) = (0, 0);
         (self.done, self.in_time) = (false, true);
+        (self.again, self.more) = (true, None);
     }
 
     /// The next page's new events, perhaps none; `None` after the last. After an error the same
@@ -6789,6 +6826,16 @@ impl EventPages {
         let mut page: Vec<Event> = events.into_iter().collect();
         page.retain(|e| self.seen.insert(e.id));
         self.pages += 1;
+        // Pages of what we have are no sign of the end, or a reading cut far back and started
+        // again would end before it came there. A relay that ignores `until` still stalls.
+        let back = |o| self.until.is_none_or(|u| o <= u.as_u64());
+        if self.again && oldest.is_some_and(back) {
+            self.stalls = 0;
+        }
+        if self.pages >= self.max_pages {
+            let past = u64::from(page.is_empty());
+            self.more = oldest.map(|o| Timestamp::from(o.saturating_sub(past)));
+        }
         match plan_paged_fetch(
             page.len(),
             oldest,
