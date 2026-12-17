@@ -241,11 +241,13 @@ fn valid_steps(
         below: usize,
         /// The state after `u`, until the last branch on it takes it over.
         ledger: Option<Box<Ledger>>,
-        todo: std::vec::IntoIter<&'a U>,
+        todo: std::vec::IntoIter<(usize, &'a U)>,
         acquires: bool,
         /// The best branch on `u`: whether it carries an acquire and its length; its first step
         /// and its last.
         best: Option<((bool, usize), usize, usize)>,
+        /// Its place among the updates given that stand beside it: the first wins a tie.
+        place: usize,
     }
     let mut by_prev: std::collections::HashMap<[u8; 32], Vec<(&U, [u8; 32])>> =
         std::collections::HashMap::new();
@@ -260,11 +262,16 @@ fn valid_steps(
         reserves_id,
         genesis_block,
     ));
+    // How many updates stand on each, refused or not.  The branch with the most goes last and takes
+    // the state over, so of n updates at most log2(n) states are kept at a time: a member can
+    // enter a dispute at every update of a long ledger, and each would have kept one.
+    let on = standing_on(updates, &by_prev);
     // What may come next, of each chain hash one: the copies of an update that differ in parity
     // bytes share theirs, and the one the state takes is the update (`parity_copies`).
-    let next = |ledger: &Ledger, u: Option<&U>, hash: &[u8; 32]| -> std::vec::IntoIter<&U> {
-        let mut took: Vec<(&U, [u8; 32])> = Vec::new();
-        for (c, h) in by_prev.get(hash).into_iter().flatten() {
+    let next = |ledger: &Ledger, u: Option<&U>, hash: &[u8; 32]| -> std::vec::IntoIter<(usize, &U)> {
+        let mut took: Vec<(usize, &U)> = Vec::new();
+        let mut seen: std::collections::HashSet<[u8; 32]> = Default::default();
+        for (place, (c, h)) in by_prev.get(hash).into_iter().flatten().enumerate() {
             let may = || match u {
                 None => {
                     c.operator_id == operator_id
@@ -278,11 +285,14 @@ fn valid_steps(
                             .is_ok_and(|op| ledger.dispute_state_allows(&op))
                 }
             };
-            if !took.iter().any(|(_, t)| t == h) && may() {
-                took.push((*c, *h));
+            if !seen.contains(h) && may() {
+                seen.insert(*h);
+                took.push((place, *c));
             }
         }
-        let took: Vec<&U> = took.into_iter().map(|(u, _)| u).collect();
+        if took.len() > 1 {
+            took.sort_by_key(|(_, c)| on.get(&c.chain_hash()).copied().unwrap_or(0));
+        }
         took.into_iter()
     };
     let genesis = Box::new(Ledger::new(
@@ -299,11 +309,12 @@ fn valid_steps(
         ledger: Some(genesis),
         acquires: false,
         best: None,
+        place: 0,
     }];
     let mut at = 0;
     loop {
         let step = &mut steps[at];
-        if let Some(u) = step.todo.next() {
+        if let Some((place, u)) = step.todo.next() {
             let ledger = if step.todo.len() == 0 {
                 step.ledger.take()
             } else {
@@ -329,6 +340,7 @@ fn valid_steps(
                 ledger: Some(ledger),
                 acquires: matches!(op, LedgerOperation::DisputeAcquire { .. }),
                 best: None,
+                place,
             });
             at = steps.len() - 1;
             continue;
@@ -338,10 +350,12 @@ fn valid_steps(
         }
         let ((acquires, length), _, end) = step.best.unwrap_or(((false, 0), at, at));
         let reach = (acquires || step.acquires, length + 1);
-        let (child, below) = (at, step.below);
+        let (child, below, place) = (at, step.below, step.place);
         // the state at the end of the branch that loses is not kept
         match steps[below].best {
-            Some((r, _, _)) if reach <= r => steps[end].ledger = None,
+            Some((r, rival, _)) if reach < r || reach == r && steps[rival].place < place => {
+                steps[end].ledger = None
+            }
             lost => {
                 if let Some((_, _, end)) = lost {
                     steps[end].ledger = None;
@@ -359,6 +373,31 @@ fn valid_steps(
     }
     let end = steps[at].ledger.take();
     (chain, end)
+}
+
+/// How many of `updates` stand on each chain hash, itself included.
+fn standing_on(
+    updates: &[crate::SignedLedgerUpdate],
+    by_prev: &std::collections::HashMap<[u8; 32], Vec<(&crate::SignedLedgerUpdate, [u8; 32])>>,
+) -> std::collections::HashMap<[u8; 32], usize> {
+    let mut on: std::collections::HashMap<[u8; 32], usize> = Default::default();
+    // only a ledger that forks has anything to weigh
+    if by_prev.values().all(|next| next.len() < 2) {
+        return on;
+    }
+    // the last written first: an update's hash covers the one below it, and its sequence is one more
+    let mut order: Vec<(u64, [u8; 32], [u8; 32])> = updates
+        .iter()
+        .map(|u| (u.sequence_number, u.chain_hash(), u.previous_hash))
+        .collect();
+    order.sort_unstable();
+    order.dedup();
+    for (_, hash, below) in order.into_iter().rev() {
+        let n = on.get(&hash).copied().unwrap_or(0) + 1;
+        on.insert(hash, n);
+        *on.entry(below).or_default() += n;
+    }
+    on
 }
 
 /// Fold `u` onto `ledger` (its history is not kept); an error leaves it spoiled.
