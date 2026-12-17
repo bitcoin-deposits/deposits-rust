@@ -205,15 +205,15 @@ pub(crate) fn lottery_inputs_line(
             .iter()
             .map(|p| format!(
                 "{}:{}:{}",
-                deposits_core::head(&p.pubkey.to_string(), 12),
-                deposits_core::head(&hex::encode(p.commitment_hash), 12),
+                deposits_core::short(&p.pubkey.to_string(), 12),
+                deposits_core::short(&hex::encode(p.commitment_hash), 12),
                 p.target_reserves
             ))
             .collect::<Vec<_>>()
             .join(" "),
         voters
             .iter()
-            .map(|v| deposits_core::head(&v.to_string(), 12).to_string())
+            .map(|v| deposits_core::short(&v.to_string(), 12).to_string())
             .collect::<Vec<_>>()
             .join(" "),
         threshold
@@ -346,12 +346,12 @@ pub(crate) fn fork_for_entry(
         return match kind {
             OwnForkKind::Tombstoned => ForkChoice::Refuse(format!(
                 "our fork {} at this base is over (yielded or lost)",
-                deposits_core::head(&exact, 32)
+                deposits_core::short(&exact, 32)
             )),
             OwnForkKind::ExpiryUnarmed | OwnForkKind::ExpiryAnswered if punitive => ForkChoice::Refuse(format!(
                 "our fork {} at this base is an un-armed expiry dispute; a punitive \
                  DisputeEnter cannot be appended to it",
-                deposits_core::head(&exact, 32)
+                deposits_core::short(&exact, 32)
             )),
             _ => ForkChoice::Use(exact.to_string()),
         };
@@ -381,7 +381,7 @@ pub(crate) fn own_fork_kinds(
     ledger_id: &str,
     me: &bitcoin::secp256k1::PublicKey,
 ) -> Vec<(String, OwnForkKind)> {
-    let pk16 = deposits_core::head(&hex::encode(me.serialize()), 16).to_string();
+    let pk16 = deposits_core::short(&hex::encode(me.serialize()), 16).to_string();
     let base = ledgers.get(ledger_id).cloned();
     let base_expiry = base
         .as_ref()
@@ -1079,22 +1079,22 @@ impl Node {
         // finishing its arm is `auto_rearm_disputes`'s job. Re-running the arm
         // here every minute redid the expiry evidence and the collateral scan
         // for nothing on each expired ledger (signet soak, 2026-10-24).
-        let our_pk16 = deposits_core::head(&hex::encode(self.node_id.serialize()), 16).to_string();
+        let our_pk16 = deposits_core::short(&hex::encode(self.node_id.serialize()), 16).to_string();
         let disputed: std::collections::HashSet<String> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .keys()
                 .filter(|k| k.len() > 64 && k.ends_with(&our_pk16))
                 .filter(|k| {
-                    let start = crate::handler::custody_start(&ledgers, deposits_core::head(&k, 64));
+                    let start = crate::handler::custody_start(&ledgers, deposits_core::short(&k, 64));
                     !super::dispute_era::left_behind(k, start)
                 })
-                .map(|k| deposits_core::head(&k, 64).to_string())
+                .map(|k| deposits_core::short(&k, 64).to_string())
                 .collect()
         };
 
         for (ledger_id, tip_seq, operator) in candidates {
-            let ledger_prefix = deposits_core::head(&ledger_id, 16);
+            let ledger_prefix = deposits_core::short(&ledger_id, 16);
             if disputed.contains(&ledger_id) {
                 tracing::debug!(
                     "Auto-dispute: ledger {} is past quorum_expiry and already disputed by us",
@@ -1228,7 +1228,7 @@ impl Node {
         let height = self.wallet.get_block_height().unwrap_or(0);
         let history = fork.read().unwrap().history.clone();
         let tip = history.last().ok_or_else(|| Error::Protocol("an empty fork".into()))?;
-        let ledger_id = deposits_core::head(&fork_key, 64);
+        let ledger_id = deposits_core::short(&fork_key, 64);
         self.yield_self_check_or_hold(ledger_id, &history, &self.node_id, tip, &reason, height)?;
         let block_hash = self.wallet.get_block_hash().unwrap_or([0u8; 32]);
         let update = {
@@ -1261,7 +1261,7 @@ impl Node {
     /// (`fork_for_dispute`).
     pub(crate) fn drop_expiry_disputes_of_unseated_custodians(&self, ledger_id: &str) {
         use deposits_core::types::DisputeState;
-        let our_pk16 = deposits_core::head(&hex::encode(self.node_id.serialize()), 16).to_string();
+        let our_pk16 = deposits_core::short(&hex::encode(self.node_id.serialize()), 16).to_string();
         let mistaken: Vec<String> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
@@ -1306,7 +1306,7 @@ impl Node {
     pub(crate) async fn auto_rearm_disputes(&self) {
         use deposits_core::types::DisputeState;
         self.enter_again_where_outrun().await;
-        let our_pk16 = deposits_core::head(&hex::encode(self.node_id.serialize()), 16).to_string();
+        let our_pk16 = deposits_core::short(&hex::encode(self.node_id.serialize()), 16).to_string();
         let incomplete: Vec<(String, u64)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
@@ -1314,7 +1314,7 @@ impl Node {
                 .filter(|(key, _)| key.len() > 64 && key.ends_with(&our_pk16))
                 .filter_map(|(key, arc)| {
                     let seq = super::fork_publish::fork_key_last_valid_seq(key)?;
-                    let start = crate::handler::custody_start(&ledgers, deposits_core::head(&key, 64));
+                    let start = crate::handler::custody_start(&ledgers, deposits_core::short(&key, 64));
                     if super::dispute_era::left_behind(key, start)
                         || super::dispute_era::superseded(&ledgers, key, &self.node_id)
                     {
@@ -1335,7 +1335,7 @@ impl Node {
                         ),
                         _ => false,
                     };
-                    incomplete.then(|| (deposits_core::head(&key, 64).to_string(), seq))
+                    incomplete.then(|| (deposits_core::short(&key, 64).to_string(), seq))
                 })
                 .collect()
         };
@@ -1373,7 +1373,7 @@ impl Node {
             {
                 Ok(_) => {
                     backoff.lock().unwrap().remove(&ledger_id);
-                    tracing::debug!("Re-arm pass on {}... done", deposits_core::head(&ledger_id, 16));
+                    tracing::debug!("Re-arm pass on {}... done", deposits_core::short(&ledger_id, 16));
                 }
                 Err(e) => {
                     let mut b = backoff.lock().unwrap();
@@ -1392,7 +1392,7 @@ impl Node {
                     );
                     tracing::warn!(
                         "Re-arm pass on {}...: {} (next try in {}s)",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         e,
                         wait.as_secs()
                     );
@@ -1408,12 +1408,12 @@ impl Node {
         use deposits_core::types::DisputeState;
         let entered: std::collections::BTreeMap<String, (u64, bool)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
-            let pk16 = deposits_core::head(&hex::encode(self.node_id.serialize()), 16).to_string();
+            let pk16 = deposits_core::short(&hex::encode(self.node_id.serialize()), 16).to_string();
             ledgers
                 .iter()
                 .filter(|(k, _)| k.len() > 64 && k.ends_with(&pk16))
                 .filter(|(k, _)| {
-                    let start = crate::handler::custody_start(&ledgers, deposits_core::head(&k, 64));
+                    let start = crate::handler::custody_start(&ledgers, deposits_core::short(&k, 64));
                     !super::dispute_era::left_behind(k, start)
                         && !super::dispute_era::superseded(&ledgers, k, &self.node_id)
                 })
@@ -1427,13 +1427,13 @@ impl Node {
                     .then_some(())?;
                     let expiry = crate::handler::fork_enters_on_expiry(&l.history);
                     let lvs = super::fork_publish::fork_key_last_valid_seq(k)?;
-                    Some((deposits_core::head(&k, 64).to_string(), (lvs, expiry)))
+                    Some((deposits_core::short(&k, 64).to_string(), (lvs, expiry)))
                 })
                 .collect()
         };
         for (ledger_id, (lvs, expiry)) in entered {
             if let Err(e) = Box::pin(self.enter_again(&ledger_id, lvs, expiry)).await {
-                tracing::warn!("Dispute on {}: entering again: {}", deposits_core::head(&ledger_id, 16), e);
+                tracing::warn!("Dispute on {}: entering again: {}", deposits_core::short(&ledger_id, 16), e);
             }
         }
     }
@@ -1447,7 +1447,7 @@ impl Node {
             tracing::info!(
                 "Dispute on {}: publishing the operator's update {}, which the relays lack and our \
                  entry rests on",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 u.sequence_number
             );
             let _ = self.nostr.broadcast_ledger_update_at(u, None).await;
@@ -1482,7 +1482,7 @@ impl Node {
             tracing::info!(
                 "Dispute on {}: it forks from {}, past our entry at {}; waiting for the chain up to \
                  there",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 seq,
                 lvs
             );
@@ -1490,7 +1490,7 @@ impl Node {
         }
         tracing::warn!(
             "Dispute on {}: it forks from {}, past our entry at {}; entering again there",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             seq,
             lvs
         );
@@ -1563,7 +1563,7 @@ impl Node {
         if self.operates_ledger(ledger_id) {
             return Err(Error::Protocol(format!(
                 "refusing to dispute ledger {}: we operate it (DEP-06 §Enter)",
-                deposits_core::head(&ledger_id, 16)
+                deposits_core::short(&ledger_id, 16)
             )));
         }
 
@@ -1572,7 +1572,7 @@ impl Node {
         if anchor.is_some() && self.awaits_custodian_begin(ledger_id) {
             return Err(Error::Protocol(format!(
                 "not disputing {}: its custodian has begun no quorum to lapse",
-                deposits_core::head(&ledger_id, 16)
+                deposits_core::short(&ledger_id, 16)
             )));
         }
 
@@ -1587,7 +1587,7 @@ impl Node {
             tracing::warn!(
                 "Dispute on {}: last_valid_seq {} is past the first non-conforming update \
                  (seq {}); forking at {}",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 requested,
                 last_valid_seq + 1,
                 last_valid_seq
@@ -1612,7 +1612,7 @@ impl Node {
             if logged_once(ledger_id) {
                 tracing::info!(
                     "Dispute on {}: its vault is spent on the confirmed chain; not entering or arming",
-                    deposits_core::head(&ledger_id, 16)
+                    deposits_core::short(&ledger_id, 16)
                 );
             }
             return Ok(false);
@@ -1631,7 +1631,7 @@ impl Node {
             if let Some(why) = self.expiry_wait(ledger_id).await {
                 tracing::info!(
                     "Dispute on {}: neither entering nor arming yet: {why}",
-                    deposits_core::head(&ledger_id, 16)
+                    deposits_core::short(&ledger_id, 16)
                 );
                 return Ok(false);
             }
@@ -1681,7 +1681,7 @@ impl Node {
                 {
                     tracing::info!(
                         "Dispute on {}: no grounds we can cite yet; not joining until we have a proof",
-                        deposits_core::head(&ledger_id, 16)
+                        deposits_core::short(&ledger_id, 16)
                     );
                     return Ok(false);
                 }
@@ -1924,7 +1924,7 @@ impl Node {
                                 self.sign_last_update_held(&mut fork_ledger, &fork_key)?;
                                 tracing::info!(
                                     "Added quorum member to fork: {}...",
-                                    deposits_core::head(&hex::encode(member.serialize()), 16)
+                                    deposits_core::short(&hex::encode(member.serialize()), 16)
                                 );
                                 added_new_operations = true;
                                 true
@@ -2002,7 +2002,7 @@ impl Node {
             if own.is_none() {
                 tracing::debug!(
                     "no carried proof on our DisputeEnter for {}",
-                    deposits_core::head(&ledger_id_hex, 16)
+                    deposits_core::short(&ledger_id_hex, 16)
                 );
             }
             if let Some(body) = own {
@@ -2032,7 +2032,7 @@ impl Node {
                             Err(e) if deposits_core::fraud::is_no_verdict(&e) => {
                                 return Err(Error::Protocol(format!(
                                     "not arming {} yet: our offer proof: {e}",
-                                    deposits_core::head(&ledger_id_hex, 16)
+                                    deposits_core::short(&ledger_id_hex, 16)
                                 )));
                             }
                             Ok(_) => {
@@ -2043,7 +2043,7 @@ impl Node {
                             }
                             Err(e) => tracing::info!(
                                 "our DisputeEnter's offer proof on {} not recorded: {}",
-                                deposits_core::head(&ledger_id_hex, 16),
+                                deposits_core::short(&ledger_id_hex, 16),
                                 e
                             ),
                         }
@@ -2381,7 +2381,7 @@ impl Node {
                 let decision = if redteam_no_arm() {
                     tracing::info!(
                         "DEPOSITS_REDTEAM_NO_ARM: not arming {}",
-                        deposits_core::head(&ledger_id, 16)
+                        deposits_core::short(&ledger_id, 16)
                     );
                     ArmDecision::Refuse("DEPOSITS_REDTEAM_NO_ARM".into())
                 } else {
@@ -2475,7 +2475,7 @@ impl Node {
         match not_armed {
             Some(why) => Err(Error::Protocol(format!(
                 "not arming dispute fork {} without replacement collateral: {}; will retry",
-                deposits_core::head(&fork_key, 32),
+                deposits_core::short(&fork_key, 32),
                 why
             ))),
             None => Ok(true),
@@ -2490,7 +2490,7 @@ impl Node {
     pub(crate) fn own_lottery_preimage(&self, ledger_id: &str) -> Option<Vec<u8>> {
         let preimage_file = self.data_dir.join(format!(
             "lottery_preimage_{}.hex",
-            deposits_core::head(&ledger_id, 16)
+            deposits_core::short(&ledger_id, 16)
         ));
         if preimage_file.exists() {
             if let Ok(hex_str) = std::fs::read_to_string(&preimage_file) {
@@ -2596,13 +2596,13 @@ impl Node {
         let preimage = match self.own_lottery_preimage(ledger_id) {
             Some(p) => p,
             None => {
-                tracing::debug!("No preimage available for ledger {}", deposits_core::head(&ledger_id, 16));
+                tracing::debug!("No preimage available for ledger {}", deposits_core::short(&ledger_id, 16));
                 return;
             }
         };
 
         if self.have_revealed_lottery(ledger_id).await {
-            tracing::debug!("Already revealed preimage for ledger {}", deposits_core::head(&ledger_id, 16));
+            tracing::debug!("Already revealed preimage for ledger {}", deposits_core::short(&ledger_id, 16));
             return;
         }
         self.publish_lottery_reveal(ledger_id, &preimage).await;
@@ -2615,7 +2615,7 @@ impl Node {
 
         tracing::info!(
             "Auto-revealing lottery preimage for ledger {}...",
-            deposits_core::head(&ledger_id, 16)
+            deposits_core::short(&ledger_id, 16)
         );
         tracing::info!(
             "  Preimage length: {} bytes (contribution: {})",
@@ -2638,7 +2638,7 @@ impl Node {
                 self.track_sent_event(&request_id);
                 tracing::info!(
                     "Lottery preimage revealed! Request ID: {}...",
-                    deposits_core::head(&request_id, 16)
+                    deposits_core::short(&request_id, 16)
                 );
                 let dispute = self.dispute_label(ledger_id);
                 self.revealed_ledgers.lock().unwrap().insert(dispute);
@@ -2702,7 +2702,7 @@ impl Node {
             claim_pass_order(armed_forks, &tried)
         };
         for fork_key in armed_forks {
-            let ledger_id = deposits_core::head(&fork_key, 64).to_string();
+            let ledger_id = deposits_core::short(&fork_key, 64).to_string();
             // Of THIS fork's dispute: a lottery completed before the ledger changed hands says
             // nothing of the one its custodian is disputed in.
             let ledger_prefix = self.fork_label(&fork_key);
@@ -2815,8 +2815,8 @@ impl Node {
         if let Some(won) = self.lost_to_another(ledger_id, &our_armed) {
             tracing::info!(
                 "Lottery for {}: {} acquired with claim {} (binding, round {}); we lost. Publishing DisputeYield.",
-                deposits_core::head(&ledger_id, 16),
-                deposits_core::head(&hex::encode(won.acquirer.serialize()), 16),
+                deposits_core::short(&ledger_id, 16),
+                deposits_core::short(&hex::encode(won.acquirer.serialize()), 16),
                 bitcoin::Txid::from_byte_array(won.claim),
                 won.round
             );
@@ -2838,7 +2838,7 @@ impl Node {
         if !super::dispute_tip::round1_pass_decides(&our_armed) {
             tracing::debug!(
                 "Lottery for {}: our arm (seq {}) is for round {:?}; the re-arm pass decides it",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 our_armed.sequence_number,
                 super::dispute_tip::arm_round(&our_armed)
             );
@@ -2883,7 +2883,7 @@ impl Node {
                     if let Some(found) = self.locate_lottery_output(&l, ctx.landed)? {
                         tracing::info!(
                             "Lottery for {}: the landed output pays a subset of the arms ({} of {})",
-                            deposits_core::head(&ledger_id, 16),
+                            deposits_core::short(&ledger_id, 16),
                             sub.participants.len(),
                             n
                         );
@@ -2897,7 +2897,7 @@ impl Node {
         if t_locate.elapsed().as_millis() >= 1000 {
             tracing::warn!(
                 "lottery {}: locate_lottery_output took {} ms",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 t_locate.elapsed().as_millis()
             );
         }
@@ -2913,7 +2913,7 @@ impl Node {
             tracing::info!(
                 "Lottery for {}: no unspent output pays our participant set yet; not claiming or yielding \
                  (derived: participants [{}] voters [{}] threshold {} spk {})",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 ctx.participants
                     .iter()
                     .map(|(pk, p)| format!("{}:{}", short(&pk.x_only_public_key().0.serialize()), short(&p.commitment_hash)))
@@ -2933,7 +2933,7 @@ impl Node {
         if !ctx.participants.iter().any(|(pk, _)| *pk == our_pubkey) {
             tracing::info!(
                 "Lottery for {}: we armed but are not in the landed lottery ({}); yielding",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 lottery_outpoint.txid
             );
             let reason = LedgerOperation::DisputeYield {
@@ -2964,7 +2964,7 @@ impl Node {
                     (Some(idx), pre, w)
                 }
                 LotteryClaimPath::Wait(why) => {
-                    tracing::info!("Lottery for {}: {}", deposits_core::head(&ledger_id, 16), why);
+                    tracing::info!("Lottery for {}: {}", deposits_core::short(&ledger_id, 16), why);
                     return Ok(false);
                 }
             };
@@ -2978,19 +2978,19 @@ impl Node {
                 tracing::info!(
                     "We lost the lottery for ledger {}; awaiting the winner's binding claim to \
                      name (yield-evidence-v9)",
-                    deposits_core::head(&ledger_id, 16)
+                    deposits_core::short(&ledger_id, 16)
                 );
                 return Ok(false);
             }
             tracing::info!(
                 "We lost the lottery for ledger {}. Publishing DisputeYield.",
-                deposits_core::head(&ledger_id, 16)
+                deposits_core::short(&ledger_id, 16)
             );
             self.publish_custody_yield(ledger_id, &our_armed, LedgerOperation::dispute_yield())
                 .await?;
             return Ok(true);
         }
-        tracing::info!("We won the lottery for ledger {}!", deposits_core::head(&ledger_id, 16));
+        tracing::info!("We won the lottery for ledger {}!", deposits_core::short(&ledger_id, 16));
         self.claim_lottery(
             ledger_id,
             (lottery_outpoint, lottery_value),
@@ -3055,7 +3055,7 @@ impl Node {
             super::dispute_tip::acquire_slot(fork.as_deref(), our_armed).map_err(|why| {
                 Error::Protocol(format!(
                     "{}: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     why
                 ))
             })?
@@ -3146,7 +3146,7 @@ impl Node {
             if let Err(why) = claim_collateral_check(op, funding.as_ref().map(|t| t.as_ref())) {
                 tracing::error!(
                     "REFUSING to claim the lottery of {}: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     why
                 );
                 return Err(Error::Protocol(format!("claim refused: {}", why)));
@@ -3331,7 +3331,7 @@ impl Node {
                     return Err(Error::Protocol(format!(
                         "seq {} of {} already holds another update of ours; not signing an acquire there",
                         sequence,
-                        deposits_core::head(&ledger_id, 16)
+                        deposits_core::short(&ledger_id, 16)
                     )));
                 }
                 return Ok(Plan::Rebroadcast(stored));
@@ -3381,12 +3381,12 @@ impl Node {
                     Ok(true) => fresh = true,
                     Ok(false) => tracing::debug!(
                         "DisputeAcquire already present on fork {}",
-                        deposits_core::head(&fork_key, 16),
+                        deposits_core::short(&fork_key, 16),
                     ),
                     Err(e) => {
                         return Err(Error::Protocol(format!(
                             "DisputeAcquire not persisted to fork {}: {}; not publishing it",
-                            deposits_core::head(&fork_key, 16),
+                            deposits_core::short(&fork_key, 16),
                             e
                         )))
                     }
@@ -3427,7 +3427,7 @@ impl Node {
         if let (Some(fork_key), true) = (&own_fork, fresh) {
             tracing::info!(
                 "DisputeAcquire applied + persisted to local fork {} (custody rotated to us, dispute cleared)",
-                deposits_core::head(&fork_key, 16),
+                deposits_core::short(&fork_key, 16),
             );
             // DEP-06 §Residue: what the confiscation left unpaid is credited once this ledger has
             // a quorum again (`residue.rs`), driven from what is recorded.
@@ -3548,7 +3548,7 @@ impl Node {
                 let why = format!(
                     "DisputeYield on {} not signed: our own judge reads it {:?} (DEP-06 \"What a \
                      yield must say\"){}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     v,
                     if v == ReentryVerdict::Pending { "; waiting" } else { "" }
                 );
@@ -3641,7 +3641,7 @@ impl Node {
             if !matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::DisputeYield { .. })) {
                 return Err(Error::Protocol(format!(
                     "{}: our fork acquired this arm's round at seq {}; not yielding",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     u.sequence_number
                 )));
             }
@@ -3670,7 +3670,7 @@ impl Node {
                 }
                 tracing::info!(
                     "DisputeYield for {} already published at seq {}; recorded those bytes",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     y.sequence_number
                 );
                 return Ok(());
@@ -3717,7 +3717,7 @@ impl Node {
                     return Err(Error::Protocol(format!(
                         "seq {} of {} already holds another update of ours; not signing a yield there",
                         seq,
-                        deposits_core::head(&ledger_id, 16)
+                        deposits_core::short(&ledger_id, 16)
                     )));
                 }
                 return Ok(Plan::Rebroadcast(stored));
@@ -3899,7 +3899,7 @@ impl Node {
                 Ok(()) => return Some(broadcast.proof.proof_type.clone()),
                 Err(e) => tracing::debug!(
                     "Ignoring unverifiable fraud broadcast for {}...: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     e
                 ),
             }
@@ -4075,7 +4075,7 @@ impl Node {
         let seq = deposits_core::fraud::find_equivocation(&updates, &operator)?;
         tracing::info!(
             "Ledger {}: Equivocation by its operator at seq {}",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             seq
         );
         Some(FraudProofType::Equivocation)
@@ -4117,7 +4117,7 @@ impl Node {
         )?;
         tracing::info!(
             "Ledger {}: NonConformingCosignature at seq {} (governing QuorumBegin {}): {}",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             seq,
             governing_qb,
             reason
@@ -4168,7 +4168,7 @@ impl Node {
         )?;
         tracing::info!(
             "Ledger {}: NonConformingUpdate by its operator at seq {}: {}",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             seq,
             reason
         );
@@ -4292,7 +4292,7 @@ impl Node {
                                     {
                                         e.insert(sigs);
                                         tracing::info!("  Confiscation {}: received signature from {}... ({}/{})",
-                                            &prefix, deposits_core::head(&signer.to_string(), 16), pc.signatures.len(), required_sigs);
+                                            &prefix, deposits_core::short(&signer.to_string(), 16), pc.signatures.len(), required_sigs);
                                     }
                                 }
                             }
@@ -4540,7 +4540,7 @@ impl Node {
         let armed_ledger_ids: Vec<String> = self
             .our_armed_forks(true)
             .into_iter()
-            .map(|key| deposits_core::head(&key, 64).to_string())
+            .map(|key| deposits_core::short(&key, 64).to_string())
             .collect();
 
         for ledger_id in armed_ledger_ids {
@@ -4747,12 +4747,12 @@ impl Node {
                             set.snapshot,
                             set.participants
                                 .iter()
-                                .map(|a| deposits_core::head(&a.key.to_string(), 16).to_string())
+                                .map(|a| deposits_core::short(&a.key.to_string(), 16).to_string())
                                 .collect::<Vec<_>>()
                                 .join(" "),
                             set.excluded
                                 .iter()
-                                .map(|(a, why)| format!("{} ({})", deposits_core::head(&a.key.to_string(), 16), why))
+                                .map(|(a, why)| format!("{} ({})", deposits_core::short(&a.key.to_string(), 16), why))
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         );
@@ -5216,7 +5216,7 @@ impl Node {
 
             tracing::info!(
                 "  Sent confiscation_sign request {}..., will collect signatures on next cycle",
-                deposits_core::head(&request_id, 16)
+                deposits_core::short(&request_id, 16)
             );
 
             // Store pending state — signatures will be collected on subsequent periodic cycles
@@ -5263,7 +5263,7 @@ impl Node {
         let armed_ledger_ids: Vec<String> = self
             .our_armed_forks(true)
             .into_iter()
-            .map(|key| deposits_core::head(&key, 64).to_string())
+            .map(|key| deposits_core::short(&key, 64).to_string())
             .collect();
 
         for ledger_id in armed_ledger_ids {
@@ -5280,7 +5280,7 @@ impl Node {
                 Ok(true) => {
                     tracing::info!(
                         "Confiscation TX confirmed +3 for ledger {}. Auto-revealing preimage.",
-                        deposits_core::head(&ledger_id, 16)
+                        deposits_core::short(&ledger_id, 16)
                     );
                     self.auto_reveal_preimage(&ledger_id).await;
                 }
@@ -5290,7 +5290,7 @@ impl Node {
                 Err(e) => {
                     tracing::debug!(
                         "Could not check confiscation for {}: {}",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         e
                     );
                 }
@@ -5436,7 +5436,7 @@ impl Node {
 
             // Extract the base ledger_id (first 64 chars) for Nostr queries
             let ledger_id = if ledger_key.len() > 64 {
-                deposits_core::head(&ledger_key, 64).to_string()
+                deposits_core::short(&ledger_key, 64).to_string()
             } else {
                 ledger_key.clone()
             };
@@ -5446,7 +5446,7 @@ impl Node {
                 Ok(true) => {
                     tracing::info!(
                         "We won lottery for {}; taking custody",
-                        deposits_core::head(&ledger_id, 16)
+                        deposits_core::short(&ledger_id, 16)
                     );
 
                     // Promote our resolved fork to BE the base ledger so the
@@ -5475,14 +5475,14 @@ impl Node {
                             self.respawn_actor_for(&ledger_id);
                             tracing::info!(
                                 "Now operating base ledger {} as new custodian",
-                                deposits_core::head(&ledger_id, 16)
+                                deposits_core::short(&ledger_id, 16)
                             );
                         }
                         Ok(false) => {}
                         Err(e) => {
                             tracing::warn!(
                                 "Failed to promote fork for {}: {}",
-                                deposits_core::head(&ledger_id, 16),
+                                deposits_core::short(&ledger_id, 16),
                                 e
                             );
                             continue; // retried next pass
@@ -5507,7 +5507,7 @@ impl Node {
                     let _ = std::fs::write(&rotated_marker, "not_winner");
                 }
                 Err(e) => {
-                    tracing::debug!("Could not check win status for {}: {}", deposits_core::head(&ledger_id, 16), e);
+                    tracing::debug!("Could not check win status for {}: {}", deposits_core::short(&ledger_id, 16), e);
                 }
             }
         }
@@ -7020,7 +7020,7 @@ impl Node {
                 tracing::debug!(
                     "pledge_exclusion: {} held as the pledge of our live fork {} (its last op of ours: {})",
                     p,
-                    deposits_core::head(&k, 88),
+                    deposits_core::short(&k, 88),
                     mine.last().map(|u| ledger_op_name(&u.message)).unwrap_or("none")
                 );
             }
@@ -7028,7 +7028,7 @@ impl Node {
                 tracing::debug!(
                     "pledge_exclusion: {} held as custody of our fork {} (a binding acquire)",
                     c,
-                    deposits_core::head(&k, 88)
+                    deposits_core::short(&k, 88)
                 );
             }
             // Another dispute's holdings: our own earlier pledge is not kept when it is here.
@@ -7059,7 +7059,7 @@ impl Node {
         if fork_key.len() <= 64 {
             return Vec::new();
         }
-        let ledger = deposits_core::head(&fork_key, 64);
+        let ledger = deposits_core::short(&fork_key, 64);
         let found = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let Some(fork) = ledgers.get(fork_key).cloned() else {
@@ -7244,7 +7244,7 @@ impl Node {
                     "Re-arm round {} of {} skipped for the reserve: {} free coin(s) cover {} sats, \
                      and a re-arm leaves the last {} for new disputes (DEPOSITS_REARM_PLEDGE_RESERVE)",
                     round,
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     free,
                     required_sats,
                     rearm_pledge_reserve()
@@ -7292,7 +7292,7 @@ impl Node {
         self.write_ahead_fork(fork_key).map_err(|e| e.to_string())?;
         tracing::info!(
             "re-arm {}: lottery round {} unclaimed; armed round {}",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             round - 1,
             round
         );

@@ -19,7 +19,7 @@ impl Node {
     ) -> (bool, Option<String>, Option<String>) {
         tracing::info!(
             "Processing withdraw request for ledger {}...",
-            deposits_core::head(&request.ledger_id, 16)
+            deposits_core::short(&request.ledger_id, 16)
         );
 
         // Caller submits the descriptor; identity is its hash.
@@ -148,7 +148,7 @@ impl Node {
 
         tracing::debug!(
             "Processing transfer_lock request for ledger {}...",
-            deposits_core::head(&request.ledger_id, 16)
+            deposits_core::short(&request.ledger_id, 16)
         );
 
         // Extract parameters. `transfer_nonce` is the 32-byte channel-identifier
@@ -599,7 +599,7 @@ impl Node {
 
         tracing::debug!(
             "Processing transfer_complete request for ledger {}...",
-            deposits_core::head(&request.ledger_id, 16)
+            deposits_core::short(&request.ledger_id, 16)
         );
 
         // Extract parameters

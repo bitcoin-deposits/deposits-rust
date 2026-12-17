@@ -966,7 +966,7 @@ pub async fn run(rest: &[String]) -> Result<(), String> {
     if st.disbursement_txid.is_some() {
         println!(
             "[3/7] funding — already disbursed ({}), skipping",
-            deposits_protocol::head(&st.disbursement_txid.as_deref().unwrap_or(""), 16)
+            deposits_protocol::short(&st.disbursement_txid.as_deref().unwrap_or(""), 16)
         );
     } else {
         let required_sats = args.per_ledger_sats * args.nodes as u64
@@ -1080,7 +1080,7 @@ pub async fn run(rest: &[String]) -> Result<(), String> {
                 .ok_or_else(|| {
                     format!("{}: no Ledger ID in `ledger open` output:\n{}", name, out)
                 })?;
-            println!("  {} ledger {}…", name, deposits_protocol::head(&lid, 16));
+            println!("  {} ledger {}…", name, deposits_protocol::short(&lid, 16));
             st.ledgers.insert(name.clone(), lid);
             st.save(&args.data_dir);
         }
@@ -1269,7 +1269,7 @@ pub async fn run(rest: &[String]) -> Result<(), String> {
                             "  note: node{} still behind on {}… — the begin's cosign \
                              retry will pull it current",
                             m,
-                            deposits_protocol::head(&lid, 16)
+                            deposits_protocol::short(&lid, 16)
                         );
                         break;
                     }

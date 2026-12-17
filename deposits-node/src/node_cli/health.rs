@@ -48,7 +48,7 @@ async fn health_ping(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 
     println!(
         "Pinging quorum via daemon on ledger {}...\n",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     let rounds = 3;
@@ -71,7 +71,7 @@ async fn health_ping(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     .unwrap_or(0.0);
                 println!(
                     "{}... {:.0}ms (cosign: {:.0}ms)",
-                    deposits_core::head(&member, 12),
+                    deposits_core::short(&member, 12),
                     rtt.as_secs_f64() * 1000.0,
                     cosign_ms
                 );
@@ -127,7 +127,7 @@ pub async fn health_chains(args: &[String]) -> Result<(), Box<dyn std::error::Er
             deposits_core::ledger::LedgerRole::Partner => "quorum",
             deposits_core::ledger::LedgerRole::Auditor => "auditor",
         };
-        let short_lid = deposits_core::head(&lid, 16);
+        let short_lid = deposits_core::short(&lid, 16);
 
         println!("=== {} [{}] ===", short_lid, role);
         println!("  Sequence:   {}", ledger.state.sequence);
@@ -218,8 +218,8 @@ pub async fn health_chains(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 let op_short = hex::encode(jq.operator_id.serialize());
                 println!(
                     "    {}... ledger:{}... expires:{}",
-                    deposits_core::head(&op_short, 12),
-                    deposits_core::head(&jq.ledger_id, 16),
+                    deposits_core::short(&op_short, 12),
+                    deposits_core::short(&jq.ledger_id, 16),
                     jq.membership_expires
                 );
             }

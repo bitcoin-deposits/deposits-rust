@@ -588,7 +588,7 @@ impl Node {
             tracing::debug!(
                 "Signed update seq={} for ledger {}",
                 update.sequence_number,
-                deposits_core::head(&ledger_id, 16)
+                deposits_core::short(&ledger_id, 16)
             );
         }
 
@@ -789,7 +789,7 @@ impl Node {
             });
         tracing::debug!(
             "ensure_actor_for: spawned actor for ledger {}",
-            deposits_core::head(&ledger_id, 16)
+            deposits_core::short(&ledger_id, 16)
         );
     }
 
@@ -912,7 +912,7 @@ impl Node {
             if let Err(e) = self.handler.persist_ledger_to_disk(ledger_id) {
                 tracing::warn!(
                     "Failed to persist dirty ledger {}: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     e
                 );
             }
@@ -947,7 +947,7 @@ impl Node {
 
         // Broadcast to Nostr
         let event_id = self.nostr.broadcast_ledger_update(&update).await?;
-        tracing::debug!("Broadcast update seq={} to Nostr: {}", seq, deposits_core::head(&event_id, 16));
+        tracing::debug!("Broadcast update seq={} to Nostr: {}", seq, deposits_core::short(&event_id, 16));
 
         Ok(event_id)
     }
@@ -984,7 +984,7 @@ impl Node {
                     tracing::debug!(
                         "Broadcast update seq={} to Nostr: {}",
                         update.sequence_number,
-                        deposits_core::head(&event_id, 16)
+                        deposits_core::short(&event_id, 16)
                     );
                     count += 1;
                 }

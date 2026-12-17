@@ -68,8 +68,8 @@ async fn sign_once_guard(
             "we already signed seq {} of {} (content {}…, journaled in {}/signed); \
              not signing another there",
             draft.sequence_number,
-            deposits_core::head(&ledger_id, 16),
-            deposits_core::head(&hex::encode(prior.content_hash), 16),
+            deposits_core::short(&ledger_id, 16),
+            deposits_core::short(&hex::encode(prior.content_hash), 16),
             config.data_dir.display()
         )
         .into());
@@ -119,7 +119,7 @@ pub(crate) async fn not_signed_on_relay(
                 "we already signed seq {} (content {}…) on this parent or at this sequence; \
                  not signing another",
                 u.sequence_number,
-                deposits_core::head(&hex::encode(u.content_hash), 16)
+                deposits_core::short(&hex::encode(u.content_hash), 16)
             ));
         }
     }
@@ -558,8 +558,8 @@ pub async fn recovery_reconstruct_taproot(
             "  {}:{} spent by {} → reconstructing as taproot {}:{}",
             entry.outpoint_txid,
             entry.outpoint_vout,
-            deposits_core::head(&spending_txid, 16),
-            deposits_core::head(&spending_txid, 16),
+            deposits_core::short(&spending_txid, 16),
+            deposits_core::short(&spending_txid, 16),
             out_idx
         );
         println!("    address:   {}", address);
@@ -569,7 +569,7 @@ pub async fn recovery_reconstruct_taproot(
             "    expiry:    {} (derived from confirm block {})",
             quorum_expiry, confirm_block
         );
-        println!("    ledger:    {}...", deposits_core::head(&ledger_hash_hex, 16));
+        println!("    ledger:    {}...", deposits_core::short(&ledger_hash_hex, 16));
 
         new_taproot_entries.push(new_entry);
     }
@@ -710,7 +710,7 @@ pub async fn recovery_adopt_vault(args: &[String]) -> Result<(), Box<dyn std::er
     if quorum_members.is_empty() {
         return Err(format!(
             "ledger {} has no staged quorum members — nothing to adopt",
-            deposits_core::head(&ledger_id, 16)
+            deposits_core::short(&ledger_id, 16)
         )
         .into());
     }
@@ -810,7 +810,7 @@ pub async fn recovery_adopt_vault(args: &[String]) -> Result<(), Box<dyn std::er
 
     println!(
         "Adopting taproot vault for ledger {}",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
     println!("  funding output: {}:{}", funding_txid, funding_vout);
     println!(
@@ -898,7 +898,7 @@ pub async fn recovery_start(args: &[String]) -> Result<(), Box<dyn std::error::E
 
     println!(
         "Starting recovery for ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
     println!("  Reason: {}", reason);
     println!();
@@ -956,16 +956,16 @@ pub async fn recovery_start(args: &[String]) -> Result<(), Box<dyn std::error::E
 
     transport.disconnect().await;
 
-    println!("  Dispute published: {}", deposits_core::head(&dispute_id, 16));
+    println!("  Dispute published: {}", deposits_core::short(&dispute_id, 16));
     println!();
     println!("Next steps:");
     println!(
         "  1. Other quorum members run: deposits-node recovery agree {}",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
     println!(
         "  2. Once enough agree, run: deposits-node recovery complete {}",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     Ok(())
@@ -1008,9 +1008,9 @@ pub async fn recovery_agree(args: &[String]) -> Result<(), Box<dyn std::error::E
 
     println!(
         "Checking for disputes on ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
-    println!("  Our key: {}...", deposits_core::head(&our_pubkey.to_string(), 16));
+    println!("  Our key: {}...", deposits_core::short(&our_pubkey.to_string(), 16));
     println!();
 
     // Fetch disputes for this ledger
@@ -1033,12 +1033,12 @@ pub async fn recovery_agree(args: &[String]) -> Result<(), Box<dyn std::error::E
     println!("Found dispute:");
     println!(
         "  From: {}...",
-        deposits_core::head(&dispute.disputer_pubkey, 16)
+        deposits_core::short(&dispute.disputer_pubkey, 16)
     );
     println!("  Reason: {}", dispute.reason);
     println!("  Details: {}", dispute.details);
     println!("  Last valid seq: {}", dispute.last_valid_sequence);
-    println!("  Event: {}...", deposits_core::head(&dispute.event_id, 16));
+    println!("  Event: {}...", deposits_core::short(&dispute.event_id, 16));
     println!();
 
     // Independently validate the ledger
@@ -1082,12 +1082,12 @@ pub async fn recovery_agree(args: &[String]) -> Result<(), Box<dyn std::error::E
 
     transport.disconnect().await;
 
-    println!("  Agreement published: {}", deposits_core::head(&agreement_id, 16));
+    println!("  Agreement published: {}", deposits_core::short(&agreement_id, 16));
     println!();
     println!("Next step:");
     println!(
         "  Once enough quorum members agree, run: deposits-node recovery complete {}",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     Ok(())
@@ -1270,7 +1270,7 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
     let relay_url = config.relays.first().ok_or("No relay configured")?.clone();
 
     println!("Preparing as custody acquisition candidate...");
-    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     println!("  Relay: {}", relay_url);
     println!();
 
@@ -1288,7 +1288,7 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
 
     println!(
         "Our pubkey (candidate): {}...",
-        deposits_core::head(&our_pubkey.to_string(), 16)
+        deposits_core::short(&our_pubkey.to_string(), 16)
     );
 
     println!("Fetching ledger from Nostr...");
@@ -1315,7 +1315,7 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
 
     println!(
         "  Original operator: {}...",
-        deposits_core::head(&original_operator.to_string(), 16)
+        deposits_core::short(&original_operator.to_string(), 16)
     );
 
     let current_block_height = crate::chain_backend::from_env(&config.electrum_url)
@@ -1387,14 +1387,14 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
 
     println!();
     println!("DisputeEnter published successfully!");
-    println!("  Disputer: {}...", deposits_core::head(&our_pubkey.to_string(), 16));
+    println!("  Disputer: {}...", deposits_core::short(&our_pubkey.to_string(), 16));
     println!(
         "  Sequence: {} (forked from {})",
         sequence, last_valid_sequence
     );
     println!(
         "  Hash: {}...",
-        deposits_core::head(&hex::encode(signed_update.content_hash), 16)
+        deposits_core::short(&hex::encode(signed_update.content_hash), 16)
     );
     println!("  Reason: {}", violation_details);
     println!();
@@ -1475,7 +1475,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
     let relay_url = config.relays.first().ok_or("No relay configured")?.clone();
 
     println!("Publishing DisputeYield (closing candidate branch)...");
-    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     println!("  Relay: {}", relay_url);
     println!();
 
@@ -1491,7 +1491,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
     let keypair = Keypair::from_secret_key(&secp, &secret_key);
     let our_pubkey = keypair.public_key();
 
-    println!("Our pubkey: {}...", deposits_core::head(&our_pubkey.to_string(), 16));
+    println!("Our pubkey: {}...", deposits_core::short(&our_pubkey.to_string(), 16));
 
     println!("Fetching our DisputeArmed branch...");
     let client = get_or_create_client(&relay_url).await?;
@@ -1614,7 +1614,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
     println!("  Sequence: {}", sequence);
     println!(
         "  Hash: {}...",
-        deposits_core::head(&hex::encode(signed_update.content_hash), 16)
+        deposits_core::short(&hex::encode(signed_update.content_hash), 16)
     );
     println!();
     println!("Your candidate branch is now closed.");
@@ -1675,7 +1675,7 @@ pub async fn recovery_dispute(args: &[String]) -> Result<(), Box<dyn std::error:
 
     println!(
         "Opening custody dispute for ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
     println!("  Reason: {}", reason);
     println!("  Our pubkey: {}", our_pubkey);
@@ -1721,7 +1721,7 @@ pub async fn recovery_dispute(args: &[String]) -> Result<(), Box<dyn std::error:
     let custody =
         deposits_core::custody::Custody::of(&all_updates).ok_or("No LedgerOpen found (seq 0)")?;
 
-    println!("  Operator: {}...", deposits_core::head(&custody.operator().to_string(), 16));
+    println!("  Operator: {}...", deposits_core::short(&custody.operator().to_string(), 16));
 
     let mut updates: Vec<&SignedLedgerUpdate> =
         all_updates.iter().filter(|u| custody.on_chain(u)).collect();
@@ -1882,22 +1882,22 @@ pub async fn recovery_dispute(args: &[String]) -> Result<(), Box<dyn std::error:
 
     println!();
     println!("DisputeEnter published successfully!");
-    println!("  Dispute opener: {}...", deposits_core::head(&our_pubkey.to_string(), 16));
+    println!("  Dispute opener: {}...", deposits_core::short(&our_pubkey.to_string(), 16));
     println!(
         "  Sequence: {} (forked from {})",
         sequence, last_valid_sequence_u64
     );
     println!(
         "  Hash: {}...",
-        deposits_core::head(&hex::encode(signed_update.content_hash), 16)
+        deposits_core::short(&hex::encode(signed_update.content_hash), 16)
     );
     println!();
     println!("Ledger is now in DISPUTED state. Quorum has been disbanded.");
     println!();
     println!("Next steps:");
-    println!("  1. Rebuild quorum: recovery rebuild {}", deposits_core::head(&ledger_id, 16));
+    println!("  1. Rebuild quorum: recovery rebuild {}", deposits_core::short(&ledger_id, 16));
     println!("  2. Collect attestations from new quorum members");
-    println!("  3. Pre-commit: recovery arm {}", deposits_core::head(&ledger_id, 16));
+    println!("  3. Pre-commit: recovery arm {}", deposits_core::short(&ledger_id, 16));
 
     Ok(())
 }
@@ -1974,10 +1974,10 @@ pub async fn recovery_rebuild_quorum_add(
     let our_pubkey = keypair.public_key();
 
     println!("Adding quorum member to dispute branch...");
-    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     println!(
         "  Member: {}...",
-        deposits_core::head(&member_pubkey_str, 16)
+        deposits_core::short(&member_pubkey_str, 16)
     );
 
     println!("Fetching ledger from Nostr...");
@@ -2126,7 +2126,7 @@ pub async fn recovery_rebuild_quorum_add(
     println!("  Sequence: {}", sequence);
     println!(
         "  Member: {}...",
-        deposits_core::head(&member_pubkey_str, 16)
+        deposits_core::short(&member_pubkey_str, 16)
     );
 
     Ok(())
@@ -2150,7 +2150,7 @@ pub async fn recovery_rebuild_status(
 
     println!(
         "Checking dispute branch status for ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     let client = get_or_create_client(&relay_url).await?;
@@ -2219,7 +2219,7 @@ pub async fn recovery_rebuild_status(
     println!();
     println!("Quorum members: {}", quorum_members.len());
     for member in &quorum_members {
-        println!("  - {}...", deposits_core::head(&member.to_string(), 16));
+        println!("  - {}...", deposits_core::short(&member.to_string(), 16));
     }
     println!();
 
@@ -2320,7 +2320,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
     println!(
         "Arming (pre-committing) for ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     println!("Fetching ledger from Nostr...");
@@ -2408,7 +2408,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
             let preimage_file = format!(
                 "{}/lottery_preimage_{}.hex",
                 config.data_dir.display(),
-                deposits_core::head(&ledger_id, 16)
+                deposits_core::short(&ledger_id, 16)
             );
             std::fs::write(&preimage_file, hex::encode(&preimage))
                 .map_err(|e| format!("Failed to store preimage: {}", e))?;
@@ -2581,7 +2581,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
     println!("  Sequence: {}", sequence);
     println!(
         "  Hash: {}...",
-        deposits_core::head(&hex::encode(signed_update.content_hash), 16)
+        deposits_core::short(&hex::encode(signed_update.content_hash), 16)
     );
     println!();
     println!("Ledger is now in ARMED state. Quorum is locked.");
@@ -2593,7 +2593,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
     );
     println!(
         "  2. After entropy block: recovery claim {}",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     Ok(())
@@ -2638,7 +2638,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
 
     println!(
         "Claiming custody for ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     println!("Fetching ledger from Nostr...");
@@ -2718,7 +2718,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
         let marker = if *pk == our_pubkey { " (you)" } else { "" };
         println!(
             "    - {}... armed at block {}{}",
-            deposits_core::head(&pk.to_string(), 16),
+            deposits_core::short(&pk.to_string(), 16),
             block,
             marker
         );
@@ -2779,7 +2779,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
 
     println!();
     println!("Entropy selection result:");
-    println!("  Winner: {}...", deposits_core::head(&winner.to_string(), 16));
+    println!("  Winner: {}...", deposits_core::short(&winner.to_string(), 16));
     println!();
 
     if we_won {
@@ -2848,7 +2848,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
         println!("  Sequence: {}", sequence);
         println!(
             "  Hash: {}...",
-            deposits_core::head(&hex::encode(signed_update.content_hash), 16)
+            deposits_core::short(&hex::encode(signed_update.content_hash), 16)
         );
     } else if ruleset_named.as_ref().is_some_and(|(_, v)| {
         deposits_core::types::ruleset_yield_evidence(v)
@@ -2924,7 +2924,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
         println!("  Sequence: {}", sequence);
         println!(
             "  Hash: {}...",
-            deposits_core::head(&hex::encode(signed_update.content_hash), 16)
+            deposits_core::short(&hex::encode(signed_update.content_hash), 16)
         );
         println!();
         println!("Your branch is now TOMBSTONED.");
@@ -2979,7 +2979,7 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
 
     println!(
         "Continuing ledger: {}... (adding {} operations)",
-        deposits_core::head(&ledger_id, 16),
+        deposits_core::short(&ledger_id, 16),
         count
     );
 
@@ -3235,7 +3235,7 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
 
     println!(
         "Building confiscation transaction for ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     // Fetch all updates from Nostr
@@ -3382,7 +3382,7 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
     println!("  Found {} lottery participants", participants.len());
     println!(
         "  Reserves address: {}...",
-        deposits_core::head(&reserves_address_str, 20)
+        deposits_core::short(&reserves_address_str, 20)
     );
 
     // Build recovery voters (quorum minus original operator)
@@ -3729,7 +3729,7 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
             .await
             .map_err(|e| format!("Failed to send sign request: {:?}", e))?;
 
-        println!("  Request ID: {}...", deposits_core::head(&request_id, 16));
+        println!("  Request ID: {}...", deposits_core::short(&request_id, 16));
 
         let max_attempts = 20;
         let poll_interval = std::time::Duration::from_secs(3);
@@ -3783,7 +3783,7 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
                                         signatures.insert(signer, sig_arr);
                                         println!(
                                             "    Received signature from {}...",
-                                            deposits_core::head(&signer.to_string(), 16)
+                                            deposits_core::short(&signer.to_string(), 16)
                                         );
                                     }
                                 }
@@ -3882,7 +3882,7 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
     let confiscation_state_path = format!(
         "{}/confiscation_state_{}.json",
         config.data_dir.display(),
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
     let confiscation_state = serde_json::json!({
         "ledger_id": ledger_id,
@@ -3907,11 +3907,11 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
     println!("  1. Wait for confirmation");
     println!(
         "  2. All participants run: recovery reveal {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
     println!(
         "  3. Winner runs: recovery lottery-claim {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     Ok(())
@@ -4005,7 +4005,7 @@ pub async fn recovery_forfeit_sweep(args: &[String]) -> Result<(), Box<dyn std::
 
     println!(
         "Forfeit sweep for ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     // ------------------------------------------------------------------
@@ -4037,7 +4037,7 @@ pub async fn recovery_forfeit_sweep(args: &[String]) -> Result<(), Box<dyn std::
     let confiscation_state_path = format!(
         "{}/confiscation_state_{}.json",
         config.data_dir.display(),
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
     let confiscation_txid: bitcoin::Txid = match confiscation_txid_arg {
         Some(s) => s
@@ -4279,7 +4279,7 @@ pub async fn recovery_forfeit_sweep(args: &[String]) -> Result<(), Box<dyn std::
             .into());
         }
 
-        let armer_prefix = deposits_core::head(&armer.pubkey.to_string(), 16).to_string();
+        let armer_prefix = deposits_core::short(&armer.pubkey.to_string(), 16).to_string();
         let unspent = backend
             .is_output_unspent(&confiscation_txid, vout)
             .map_err(|e| format!("Failed to query share vout {}: {}", vout, e))?;
@@ -4349,7 +4349,7 @@ pub async fn recovery_forfeit_sweep(args: &[String]) -> Result<(), Box<dyn std::
         println!(
             "Sweeping vout {} (armer {}..., {} sats, fee {}):",
             entry.vout,
-            deposits_core::head(&entry.armer_xonly.to_string(), 16),
+            deposits_core::short(&entry.armer_xonly.to_string(), 16),
             entry.value_sats,
             fee_sats
         );
@@ -4428,7 +4428,7 @@ pub async fn recovery_forfeit_sweep(args: &[String]) -> Result<(), Box<dyn std::
                 .await
                 .map_err(|e| format!("Failed to send sign request: {:?}", e))?;
 
-            println!("  Request ID: {}...", deposits_core::head(&request_id, 16));
+            println!("  Request ID: {}...", deposits_core::short(&request_id, 16));
 
             let max_attempts = 20;
             let poll_interval = std::time::Duration::from_secs(3);
@@ -4499,12 +4499,12 @@ pub async fn recovery_forfeit_sweep(args: &[String]) -> Result<(), Box<dyn std::
                                                 signatures.insert(signer_xonly, sig_arr);
                                                 println!(
                                                     "    Received signature from {}...",
-                                                    deposits_core::head(&signer_hex, 16)
+                                                    deposits_core::short(&signer_hex, 16)
                                                 );
                                             } else {
                                                 println!(
                                                     "    Ignoring INVALID signature from {}...",
-                                                    deposits_core::head(&signer_hex, 16)
+                                                    deposits_core::short(&signer_hex, 16)
                                                 );
                                             }
                                         }
@@ -4634,14 +4634,14 @@ pub async fn recovery_reveal(args: &[String]) -> Result<(), Box<dyn std::error::
 
     println!(
         "Revealing lottery preimage for ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     // Load preimage from file (stored during `recovery arm`).
     let preimage_file = format!(
         "{}/lottery_preimage_{}.hex",
         config.data_dir.display(),
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     let preimage_hex = std::fs::read_to_string(&preimage_file)
@@ -4668,12 +4668,12 @@ pub async fn recovery_reveal(args: &[String]) -> Result<(), Box<dyn std::error::
 
     println!();
     println!("Lottery preimage revealed!");
-    println!("  Event ID: {}...", deposits_core::head(&event_id, 16));
+    println!("  Event ID: {}...", deposits_core::short(&event_id, 16));
     println!();
     println!("Wait for all participants to reveal, then run:");
     println!(
         "  recovery lottery-claim {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     Ok(())
@@ -4736,7 +4736,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
 
     println!(
         "Checking lottery result for ledger: {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     // Fetch updates and reveals from Nostr
@@ -4816,7 +4816,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         let op_hex = hex::encode(&op_id.serialize()[..8]);
         let xonly_hex = hex::encode(&p.pubkey.serialize()[..8]);
         let target_short = if p.target_reserves.len() > 20 {
-            format!("{}...", deposits_core::head(&p.target_reserves, 20))
+            format!("{}...", deposits_core::short(&p.target_reserves, 20))
         } else {
             p.target_reserves.clone()
         };
@@ -4847,7 +4847,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
                     Err(_) => {
                         println!(
                             "    Skipping reveal with malformed member_pubkey: {}",
-                            deposits_core::head(&reveal.member_pubkey, 16)
+                            deposits_core::short(&reveal.member_pubkey, 16)
                         );
                         continue;
                     }
@@ -4857,14 +4857,14 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
                     Err(_) => {
                         println!(
                             "    Skipping reveal with non-pubkey member: {}...",
-                            deposits_core::head(&reveal.member_pubkey, 16)
+                            deposits_core::short(&reveal.member_pubkey, 16)
                         );
                         continue;
                     }
                 };
                 let x_only = pk.x_only_public_key().0;
                 let key = x_only.to_string();
-                println!("    Found reveal from: {}...", deposits_core::head(&key, 16));
+                println!("    Found reveal from: {}...", deposits_core::short(&key, 16));
                 // A member of two disputes of one ledger has revealed in both: the one its arm
                 // commits to is never replaced by another.
                 let opens = |p: &Vec<u8>| {
@@ -4880,7 +4880,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
             Err(_) => {
                 println!(
                     "    Skipping reveal with non-hex preimage from {}...",
-                    deposits_core::head(&reveal.member_pubkey, 16)
+                    deposits_core::short(&reveal.member_pubkey, 16)
                 );
             }
         }
@@ -4910,19 +4910,19 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
                 *bitcoin::hashes::hash160::Hash::hash(preimage).as_byte_array();
             let expected_hash = participant.commitment_hash;
             if computed_hash != expected_hash {
-                println!("  WARNING: Hash mismatch for {}...", deposits_core::head(&pubkey_str, 16));
+                println!("  WARNING: Hash mismatch for {}...", deposits_core::short(&pubkey_str, 16));
                 println!(
                     "    Preimage: {}...",
-                    deposits_core::head(&hex::encode(preimage), 32)
+                    deposits_core::short(&hex::encode(preimage), 32)
                 );
                 println!("    Computed HASH160:  {}", hex::encode(computed_hash));
                 println!("    Expected (commit): {}", hex::encode(expected_hash));
             } else {
-                println!("  Hash OK for {}...", deposits_core::head(&pubkey_str, 16));
+                println!("  Hash OK for {}...", deposits_core::short(&pubkey_str, 16));
             }
             ordered_preimages.push(preimage.clone());
         } else {
-            return Err(format!("Missing preimage from participant {}", deposits_core::head(&pubkey_str, 16)).into());
+            return Err(format!("Missing preimage from participant {}", deposits_core::short(&pubkey_str, 16)).into());
         }
     }
 
@@ -4944,10 +4944,10 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         );
     }
     println!();
-    println!("Winner: {}...", deposits_core::head(&winner_pubkey.to_string(), 16));
+    println!("Winner: {}...", deposits_core::short(&winner_pubkey.to_string(), 16));
     println!(
         "Target reserves: {}...",
-        deposits_core::head(&winner_participant.target_reserves, 20)
+        deposits_core::short(&winner_participant.target_reserves, 20)
     );
 
     if *winner_pubkey != our_pubkey {
@@ -5010,7 +5010,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
 
     println!(
         "  Original operator: {}...",
-        deposits_core::head(&original_operator.to_string(), 16)
+        deposits_core::short(&original_operator.to_string(), 16)
     );
     println!("  Quorum members: {}", quorum_members.len());
     println!("  Recovery voters: {}", recovery_voters.len());
@@ -5038,7 +5038,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
 
     println!(
         "  Lottery address: {}...",
-        deposits_core::head(&lottery_output.address.to_string(), 20)
+        deposits_core::short(&lottery_output.address.to_string(), 20)
     );
 
     // The lottery UTXO: output 0 of the confiscation that spent this ledger's vault, by
@@ -5346,17 +5346,17 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
     println!("  Sequence: {}", sequence);
     println!(
         "  Hash: {}...",
-        deposits_core::head(&hex::encode(signed_update.content_hash), 16)
+        deposits_core::short(&hex::encode(signed_update.content_hash), 16)
     );
-    println!("  Claim txid: {}...", deposits_core::head(&hex::encode(claim_txid_bytes), 16));
+    println!("  Claim txid: {}...", deposits_core::short(&hex::encode(claim_txid_bytes), 16));
     println!(
         "  New reserves: {}...",
-        deposits_core::head(&winner_participant.target_reserves, 20)
+        deposits_core::short(&winner_participant.target_reserves, 20)
     );
     println!();
     println!("Custody transfer complete. You are now the operator.");
     println!();
-    println!("Next: Run 'recovery rotate-to-quorum {}' to move funds to quorum-controlled Taproot address.", deposits_core::head(&ledger_id, 16));
+    println!("Next: Run 'recovery rotate-to-quorum {}' to move funds to quorum-controlled Taproot address.", deposits_core::short(&ledger_id, 16));
 
     Ok(())
 }
@@ -5411,7 +5411,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
     let our_pubkey = keypair.public_key();
 
     println!("Rotating lottery winnings to quorum-controlled Taproot...");
-    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
 
     // Fetch ledger updates from Nostr
     let client = get_or_create_client(&relay_url).await?;
@@ -5481,7 +5481,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
 
     println!(
         "  Current reserves: {}...",
-        deposits_core::head(&current_reserves_address, 20)
+        deposits_core::short(&current_reserves_address, 20)
     );
     println!("  Latest sequence: {}", our_latest.sequence_number);
 
@@ -5564,7 +5564,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
     let new_reserves_address = &taproot_output.address;
     println!(
         "  New Taproot address: {}...",
-        deposits_core::head(&new_reserves_address.to_string(), 20)
+        deposits_core::short(&new_reserves_address.to_string(), 20)
     );
 
     // Build rotation transaction
@@ -5949,7 +5949,7 @@ pub async fn recovery_publish_fraud_broadcast(
     println!("  proof:    {:?}", broadcast.proof.proof_type);
     println!(
         "  accused:  {}",
-        deposits_core::head(&broadcast.proof.accused, 16)
+        deposits_core::short(&broadcast.proof.accused, 16)
     );
     Ok(())
 }
@@ -6667,7 +6667,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
 
     println!(
         "Cooperative refund for ledger {}...",
-        deposits_core::head(&ledger_id, 16)
+        deposits_core::short(&ledger_id, 16)
     );
 
     // Fetch ledger updates (single 500-event window; manual recovery is
@@ -6823,7 +6823,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         let txid = bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array(rc.txid));
         let outpoint = OutPoint::new(txid, rc.vout);
         let compressed = bitcoin::CompressedPublicKey::from_slice(&pk.serialize())
-            .map_err(|e| format!("compressed pubkey for {}: {}", deposits_core::head(&pk.to_string(), 16), e))?;
+            .map_err(|e| format!("compressed pubkey for {}: {}", deposits_core::short(&pk.to_string(), 16), e))?;
         let script = bitcoin::Address::p2wpkh(&compressed, config.network).script_pubkey();
         input_specs.push(InputSpec {
             outpoint,
@@ -6973,7 +6973,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
             println!(
                 "    Input {} requested from {}...",
                 i,
-                deposits_core::head(&spec.owner.to_string(), 16)
+                deposits_core::short(&spec.owner.to_string(), 16)
             );
         }
     }

@@ -29,7 +29,7 @@ pub(crate) fn superseded(
     me: &bitcoin::secp256k1::PublicKey,
 ) -> bool {
     use deposits_core::types::DisputeState;
-    let pk16 = deposits_core::head(&hex::encode(me.serialize()), 16).to_string();
+    let pk16 = deposits_core::short(&hex::encode(me.serialize()), 16).to_string();
     let Some(lvs) = super::fork_publish::fork_key_last_valid_seq(key) else {
         return false;
     };
@@ -43,7 +43,7 @@ pub(crate) fn superseded(
     };
     ledgers.iter().any(|(k, l)| {
         k.len() > 64
-            && deposits_core::head(&k, 64) == deposits_core::head(&key, 64)
+            && deposits_core::short(&k, 64) == deposits_core::short(&key, 64)
             && k.ends_with(&pk16)
             && super::fork_publish::fork_key_last_valid_seq(k).is_some_and(|s| s > lvs)
             && matches!(
@@ -69,7 +69,7 @@ pub(crate) fn era_at(base: &[SignedLedgerUpdate], custody_start: u64, lvs: u64) 
 
 /// The prefix of `ledger_id` that names the dispute `era` in logs, files and per-dispute maps.
 pub(crate) fn label(ledger_id: &str, era: u64) -> String {
-    let prefix = deposits_core::head(&ledger_id, 16);
+    let prefix = deposits_core::short(&ledger_id, 16);
     match era {
         0 => prefix.to_string(),
         e => format!("{}_{}", prefix, e),
@@ -114,7 +114,7 @@ impl super::Node {
 
     /// The label of the dispute our fork `fork_key` is in.
     pub(crate) fn fork_label(&self, fork_key: &str) -> String {
-        let ledger_id = deposits_core::head(&fork_key, 64);
+        let ledger_id = deposits_core::short(&fork_key, 64);
         let lvs = super::fork_publish::fork_key_last_valid_seq(fork_key).unwrap_or(u64::MAX);
         let ledgers = self.handler.ledgers.lock().unwrap();
         let era = ledgers.get(ledger_id).map_or(0, |b| {
@@ -140,7 +140,7 @@ impl super::Node {
                     && l.state.dispute_state == deposits_core::types::DisputeState::Armed
             })
             .filter(|(key, _)| {
-                !current || !left_behind(key, crate::handler::custody_start(&ledgers, deposits_core::head(&key, 64)))
+                !current || !left_behind(key, crate::handler::custody_start(&ledgers, deposits_core::short(&key, 64)))
             })
             .filter(|(key, _)| !superseded(&ledgers, key, &self.node_id))
             .map(|(key, _)| key.clone())

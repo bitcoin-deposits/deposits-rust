@@ -379,8 +379,8 @@ async fn bootstrap_quorum(args: &[String]) -> Result<(), Box<dyn std::error::Err
         (lid, pk, active)
     };
 
-    println!("bootstrap quorum: ledger={}...", deposits_core::head(&ledger_id, 16));
-    println!("bootstrap quorum: own pubkey={}...", deposits_core::head(&our_pubkey_hex, 16));
+    println!("bootstrap quorum: ledger={}...", deposits_core::short(&ledger_id, 16));
+    println!("bootstrap quorum: own pubkey={}...", deposits_core::short(&our_pubkey_hex, 16));
 
     // Skip if quorum already formed. Authoritative signal is the
     // primary ledger's `quorum_state == Active` (set by the first
@@ -470,8 +470,8 @@ async fn bootstrap_quorum(args: &[String]) -> Result<(), Box<dyn std::error::Err
             println!(
                 "    {}. {}... (ledger {}...) rtt={}ms",
                 i + 1,
-                deposits_core::head(&pk, 16),
-                deposits_core::head(&lid, 16),
+                deposits_core::short(&pk, 16),
+                deposits_core::short(&lid, 16),
                 rtt_ms
             );
         }
@@ -485,7 +485,7 @@ async fn bootstrap_quorum(args: &[String]) -> Result<(), Box<dyn std::error::Err
         // state machine dedupes at apply() (ledger_state.rs).
         let mut add_ok = true;
         for (pk, member_ledger_id, _) in &selected {
-            println!("  quorum_add: {}...", deposits_core::head(&pk, 16));
+            println!("  quorum_add: {}...", deposits_core::short(&pk, 16));
             let params = serde_json::json!({
                 "member_pubkey": pk,
                 "member_ledger_id": member_ledger_id,

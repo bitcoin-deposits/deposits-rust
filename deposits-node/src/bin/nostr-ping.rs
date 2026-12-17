@@ -277,7 +277,7 @@ async fn run_responder(
                 println!(
                     "[{}] REQ {} -> RESP (recv:{:?} parse:{:?} build:{:?} send:{:?})",
                     response_count,
-                    deposits_core::head(&request_id, 16),
+                    deposits_core::short(&request_id, 16),
                     recv_time,
                     parse_time,
                     build_time,
@@ -368,7 +368,7 @@ async fn run_requester(
                         let lat_ms = lat.as_secs_f64() * 1000.0;
                         let mut stats = stats_clone.lock().unwrap();
                         stats.record(lat_ms);
-                        println!("  RESP {} - {:.2}ms", deposits_core::head(&response.request_id, 16), lat_ms);
+                        println!("  RESP {} - {:.2}ms", deposits_core::short(&response.request_id, 16), lat_ms);
                     }
                 }
                 Ok(Ok(_)) => {}
@@ -421,7 +421,7 @@ async fn run_requester(
             stats.sent += 1;
         }
 
-        print!("REQ {} ", deposits_core::head(&event_id, 8));
+        print!("REQ {} ", deposits_core::short(&event_id, 8));
         std::io::Write::flush(&mut std::io::stdout())?;
 
         if i < count - 1 {

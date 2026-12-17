@@ -622,7 +622,7 @@ impl Node {
             match self.credit_item(ledger_id, i, &conf).await {
                 Ok(()) => {
                     n += 1;
-                    tracing::info!("residue of {}: credited {msats} msat", deposits_core::head(&ledger_id, 8));
+                    tracing::info!("residue of {}: credited {msats} msat", deposits_core::short(&ledger_id, 8));
                 }
                 Err(e) => left.push(format!("{msats} msat: {e}")),
             }
@@ -716,7 +716,7 @@ impl Node {
         if !left.is_empty() {
             tracing::warn!(
                 "residue of {}...: waits: {}",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 left.join("; ")
             );
         }

@@ -828,8 +828,8 @@ impl LedgerConformanceValidator {
                     sequence: update.sequence_number,
                     reason: format!(
                         "prev_hash mismatch: update claims prev_hash {}..., but preceding entry has hash {}...",
-                        crate::head(&hex::encode(update.previous_hash), 16),
-                        crate::head(&hex::encode(expected_prev), 16)
+                        crate::short(&hex::encode(update.previous_hash), 16),
+                        crate::short(&hex::encode(expected_prev), 16)
                     ),
                 });
             }
@@ -841,8 +841,8 @@ impl LedgerConformanceValidator {
                     sequence: update.sequence_number,
                     reason: format!(
                         "hash mismatch: update claims hash {}..., but recomputed hash is {}... (message content may have been altered)",
-                        crate::head(&hex::encode(update.content_hash), 16),
-                        crate::head(&hex::encode(computed), 16)
+                        crate::short(&hex::encode(update.content_hash), 16),
+                        crate::short(&hex::encode(computed), 16)
                     ),
                 });
             }

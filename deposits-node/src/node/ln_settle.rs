@@ -206,11 +206,11 @@ impl Node {
         match self.commit_operation(ledger_id, op).await {
             Ok(_) => tracing::warn!(
                 "lock {}… released: never sent ({why})",
-                deposits_core::head(&hex::encode(payment_id), 16)
+                deposits_core::short(&hex::encode(payment_id), 16)
             ),
             Err(e) => tracing::error!(
                 "failed to release unsent lock {}…: {}",
-                deposits_core::head(&hex::encode(payment_id), 16),
+                deposits_core::short(&hex::encode(payment_id), 16),
                 e
             ),
         }
@@ -278,14 +278,14 @@ impl Node {
             Ok(_) => {
                 tracing::warn!(
                     "self-pay {}: the backend has no preimage for our own invoice yet; nothing committed",
-                    deposits_core::head(&payment_hex, 16)
+                    deposits_core::short(&payment_hex, 16)
                 );
                 return Ok(None);
             }
             Err(e) => {
                 tracing::warn!(
                     "self-pay {}: preimage lookup failed ({}); nothing committed",
-                    deposits_core::head(&payment_hex, 16),
+                    deposits_core::short(&payment_hex, 16),
                     e
                 );
                 return Ok(None);

@@ -116,7 +116,7 @@ impl Node {
         let reason = response.error.as_deref().unwrap_or("unknown error");
         let who = response
             .responder_pubkey
-            .map(|p| deposits_core::head(&p.to_hex(), 16).to_string())
+            .map(|p| deposits_core::short(&p.to_hex(), 16).to_string())
             .unwrap_or_else(|| "?".to_string());
         let draft = collector
             .cosign_data
@@ -127,7 +127,7 @@ impl Node {
             tracing::warn!(
                 "Cosign refused by {} for request {} (draft block_height {:?}, our tip {}): {}",
                 who,
-                deposits_core::head(&response.request_id, 16),
+                deposits_core::short(&response.request_id, 16),
                 draft,
                 ours,
                 reason
@@ -137,7 +137,7 @@ impl Node {
             tracing::info!(
                 "Cosign refused by {} for request {} (draft block_height {:?}): {}",
                 who,
-                deposits_core::head(&response.request_id, 16),
+                deposits_core::short(&response.request_id, 16),
                 draft,
                 reason
             );
@@ -216,7 +216,7 @@ impl Node {
         tracing::info!(
             "republished {} update(s) of {}... from seq {}: a member expected seq {}",
             sent,
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             n,
             n
         );
@@ -355,7 +355,7 @@ impl Node {
                                 collector.add(cosign_result);
                                 tracing::debug!(
                                     "Co-sign response received: sig + member_hash {}...",
-                                    deposits_core::head(&hash_hex, 8)
+                                    deposits_core::short(&hash_hex, 8)
                                 );
                                 return;
                             }
@@ -391,7 +391,7 @@ impl Node {
                     }
                     None => tracing::debug!(
                         "Ignoring error consent response for {}, not the member's word: {}",
-                        deposits_core::head(&response.request_id, 16),
+                        deposits_core::short(&response.request_id, 16),
                         error
                     ),
                 }
@@ -495,7 +495,7 @@ impl Node {
     ///
     /// # Returns
     /// A CoSignResult containing the co-signer's signature and the member's ledger hash
-    #[tracing::instrument(name = "request_cosign", skip(self, update), fields(ledger = deposits_core::head(&ledger_id, 16), seq = update.sequence_number))]
+    #[tracing::instrument(name = "request_cosign", skip(self, update), fields(ledger = deposits_core::short(&ledger_id, 16), seq = update.sequence_number))]
     #[tracing::instrument(
         name = "request_cosign",
         skip_all,
@@ -766,7 +766,7 @@ impl Node {
         let cosign_send_time = std::time::Instant::now();
         tracing::debug!(
             "Sent multicast co_sign request {} for seq={} (need {}/{} cosigs)",
-            deposits_core::head(&request_id, 16),
+            deposits_core::short(&request_id, 16),
             update.sequence_number,
             threshold,
             threshold, // will show quorum size once we have it
@@ -994,8 +994,8 @@ impl Node {
 
         tracing::info!(
             "Sent consent request {} to member ledger {}... (waiting for signature)",
-            deposits_core::head(&request_id, 16),
-            deposits_core::head(&member_ledger_id, 16),
+            deposits_core::short(&request_id, 16),
+            deposits_core::short(&member_ledger_id, 16),
         );
 
         // Not the cosign budget: granting consent includes the member's own
@@ -1092,7 +1092,7 @@ impl Node {
 
         tracing::info!(
             "Sent cosign_offer request {} for offer {}... (waiting for first responder)",
-            deposits_core::head(&request_id, 16),
+            deposits_core::short(&request_id, 16),
             &hex::encode(&offer.offer_id[..4]),
         );
 

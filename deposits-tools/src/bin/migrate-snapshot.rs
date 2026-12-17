@@ -250,7 +250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // address.
             let mut found: Option<(String, [u8; 32], u64)> = None;
             'outer: for ledger_id in &ledger_id_candidates {
-                let tag = deposits_core::head(&ledger_id, 16);
+                let tag = deposits_core::short(&ledger_id, 16);
                 let events = match rt.block_on(fetch_ledger_history(&args.relay, tag)) {
                     Ok(e) => e,
                     Err(_) => continue,
@@ -282,7 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!(
                 "    matched ledger {} at seq {}: ledger_hash={}",
-                deposits_core::head(&ledger_id_hex, 16),
+                deposits_core::short(&ledger_id_hex, 16),
                 seq,
                 hex::encode(ledger_hash)
             );

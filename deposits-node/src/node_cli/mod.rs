@@ -1201,7 +1201,7 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
                 if l.state.quorum_state != deposits_core::QuorumState::Active {
                     tracing::debug!(
                         "Skipping auto-advertise for non-active ledger {}",
-                        deposits_core::head(&ledger_id, 16)
+                        deposits_core::short(&ledger_id, 16)
                     );
                     continue;
                 }
@@ -1215,7 +1215,7 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
                 tracing::info!(
                     "No prior advertisement for ledger {} — publishing a first ad \
                      with default terms",
-                    deposits_core::head(&ledger_id, 16)
+                    deposits_core::short(&ledger_id, 16)
                 );
                 crate::nostr::LedgerAdvertisement::new(
                     l.ledger_id_hex(),
@@ -1227,7 +1227,7 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
             Err(e) => {
                 tracing::warn!(
                     "Failed to fetch advertisement for {}: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     e
                 );
                 continue;
@@ -1251,12 +1251,12 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
         if !is_active {
             tracing::info!(
                 "Retracting advertisement for non-active ledger {}",
-                deposits_core::head(&ledger_id, 16)
+                deposits_core::short(&ledger_id, 16)
             );
             if let Err(e) = node.nostr.delete_ledger_advertisement(&ledger_id).await {
                 tracing::warn!(
                     "Failed to retract advertisement for {}: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     e
                 );
             }
@@ -1330,12 +1330,12 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
         match node.nostr.publish_ledger_advertisement(&ad).await {
             Ok(_) => {
                 published += 1;
-                tracing::debug!("Republished advertisement for {}", deposits_core::head(&ledger_id, 16));
+                tracing::debug!("Republished advertisement for {}", deposits_core::short(&ledger_id, 16));
             }
             Err(e) => {
                 tracing::warn!(
                     "Failed to republish advertisement for {}: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     e
                 );
             }
@@ -1358,7 +1358,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let id_short = if reserves_id.len() > 20 {
                         format!(
                             "{}..{}",
-                            deposits_core::head(&reserves_id, 8),
+                            deposits_core::short(&reserves_id, 8),
                             deposits_core::tail(&reserves_id, 6)
                         )
                     } else {
@@ -1376,7 +1376,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let addr_short = if reserves_id.len() > 20 {
                         format!(
                             "{}..{}",
-                            deposits_core::head(&reserves_id, 8),
+                            deposits_core::short(&reserves_id, 8),
                             deposits_core::tail(&reserves_id, 6)
                         )
                     } else {
@@ -1474,7 +1474,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                 } => {
                     let pk_bytes = operator_id.serialize();
                     let ledger_short = if ledger_id.len() > 16 {
-                        format!("{}...", deposits_core::head(&ledger_id, 16))
+                        format!("{}...", deposits_core::short(&ledger_id, 16))
                     } else {
                         ledger_id.clone()
                     };
@@ -1500,7 +1500,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let addr_short = if funding_address.len() > 20 {
                         format!(
                             "{}..{}",
-                            deposits_core::head(&funding_address, 8),
+                            deposits_core::short(&funding_address, 8),
                             deposits_core::tail(&funding_address, 6)
                         )
                     } else {
@@ -1529,7 +1529,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let addr_short = if destination_address.len() > 20 {
                         format!(
                             "{}..{}",
-                            deposits_core::head(&destination_address, 8),
+                            deposits_core::short(&destination_address, 8),
                             deposits_core::tail(&destination_address, 6)
                         )
                     } else {
@@ -1625,7 +1625,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let target_short = if target_reserves.len() > 16 {
                         format!(
                             "{}..{}",
-                            deposits_core::head(&target_reserves, 8),
+                            deposits_core::short(&target_reserves, 8),
                             deposits_core::tail(&target_reserves, 6)
                         )
                     } else {
@@ -1636,7 +1636,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                         format!(
                             "armed_block:{}  commit:{}..  target:{}",
                             armed_block,
-                            deposits_core::head(&hash_hex, 8),
+                            deposits_core::short(&hash_hex, 8),
                             target_short
                         ),
                     )
@@ -1657,8 +1657,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                             pk_bytes[1],
                             pk_bytes[2],
                             pk_bytes[3],
-                            deposits_core::head(&txid_hex, 8),
-                            deposits_core::head(&new_reserves_address, 10),
+                            deposits_core::short(&txid_hex, 8),
+                            deposits_core::short(&new_reserves_address, 10),
                             deposits_core::tail(&new_reserves_address, 6)
                         ),
                     )
@@ -1668,7 +1668,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     target_ledger_id, ..
                 } => (
                     "DeliveryEmbed",
-                    format!("target_ledger={}...", deposits_core::head(&hex::encode(target_ledger_id), 16)),
+                    format!("target_ledger={}...", deposits_core::short(&hex::encode(target_ledger_id), 16)),
                 ),
                 LedgerOperation::QuorumChallenge {
                     challenged_ledger_id,
@@ -1678,8 +1678,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     "QuorumChallenge",
                     format!(
                         "ledger={}... spend={}...",
-                        deposits_core::head(&hex::encode(challenged_ledger_id), 16),
-                        deposits_core::head(&hex::encode(challenged_txid), 16)
+                        deposits_core::short(&hex::encode(challenged_ledger_id), 16),
+                        deposits_core::short(&hex::encode(challenged_txid), 16)
                     ),
                 ),
                 LedgerOperation::LedgerClose => ("LedgerClose", String::new()),

@@ -140,7 +140,7 @@ pub async fn faucet(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let rpc = RpcConfig::from_env();
     let txid = run_bitcoin_cli(&rpc, &["sendtoaddress", &address, &btc])?;
-    println!("  Sent!    txid: {}...", deposits_core::head(&txid, 16));
+    println!("  Sent!    txid: {}...", deposits_core::short(&txid, 16));
 
     // Confirm the transfer by mining one block. Any address works;
     // using -generate lets bitcoind pick a wallet address for the

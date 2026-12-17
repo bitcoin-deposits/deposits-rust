@@ -322,7 +322,7 @@ impl Node {
 
     fn acquisition_path(&self, ledger_id: &str) -> std::path::PathBuf {
         self.data_dir
-            .join(format!("acquisition_{}.json", deposits_core::head(&ledger_id, 16)))
+            .join(format!("acquisition_{}.json", deposits_core::short(&ledger_id, 16)))
     }
 
     pub(crate) fn load_acquisition(&self, ledger_id: &str) -> Option<Plan> {
@@ -330,7 +330,7 @@ impl Node {
         match serde_json::from_str(&raw) {
             Ok(p) => Some(p),
             Err(e) => {
-                tracing::error!("acquisition of {}...: its plan: {}", deposits_core::head(&ledger_id, 16), e);
+                tracing::error!("acquisition of {}...: its plan: {}", deposits_core::short(&ledger_id, 16), e);
                 None
             }
         }
@@ -405,7 +405,7 @@ impl Node {
                     id: id.clone(),
                 };
                 if let Err(e) = node.drive_acquired(&id).await {
-                    tracing::warn!("acquisition of {}...: {}; retrying", deposits_core::head(&id, 16), e);
+                    tracing::warn!("acquisition of {}...: {}; retrying", deposits_core::short(&id, 16), e);
                 }
             });
         }
@@ -483,7 +483,7 @@ impl Node {
         if height > due {
             tracing::warn!(
                 "acquisition of {}...: OVERDUE, its rotation was due by block {} (now {})",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 due,
                 height
             );
@@ -517,7 +517,7 @@ impl Node {
             tracing::warn!(
                 "acquisition of {}...: the quorum of its vault lapsed at {} unrecorded; another \
                  is seated",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 plan.vault.quorum_expiry
             );
             let (from, replaces) = match vault {
@@ -885,8 +885,8 @@ impl Node {
                     let err = err.unwrap_or_default();
                     tracing::info!(
                         "acquisition of {}...: no consent from {} at its ledger {:.16}: {}",
-                        deposits_core::head(&req.ledger_id, 16),
-                        deposits_core::head(&pk.to_string(), 16),
+                        deposits_core::short(&req.ledger_id, 16),
+                        deposits_core::short(&pk.to_string(), 16),
                         req.params["member_ledger_id"].as_str().unwrap_or_default(),
                         err
                     );
@@ -909,7 +909,7 @@ impl Node {
         if out > 0 {
             tracing::info!(
                 "acquisition of {}...: the seats are filled; not waiting for {} consent(s) still out",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 out
             );
         }
@@ -1061,7 +1061,7 @@ impl Node {
             (true, _, _) => Ok(()),
             (_, _, e) => Err(Error::Protocol(format!(
                 "unstaging {}: {}",
-                deposits_core::head(&pk.to_string(), 16),
+                deposits_core::short(&pk.to_string(), 16),
                 e.unwrap_or_default()
             ))),
         }
@@ -1482,7 +1482,7 @@ impl Node {
                 // What is broadcast stands: a fee it cannot raise is no reason to stop sending it.
                 Err(e) => tracing::info!(
                     "acquisition of {}...: its spend waits at {} sats of fee: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     plan.fee,
                     e
                 ),
@@ -1496,13 +1496,13 @@ impl Node {
         match self.wallet.broadcast(&tx) {
             Ok(_) => tracing::info!(
                 "acquisition of {}...: {}:0 spent into its new vault {}:0 ({} sats, {} members)",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 plan.source,
                 tx.compute_txid(),
                 tx.output[0].value.to_sat(),
                 plan.vault.members.len()
             ),
-            Err(e) => tracing::debug!("acquisition of {}...: broadcast: {}", deposits_core::head(&ledger_id, 16), e),
+            Err(e) => tracing::debug!("acquisition of {}...: broadcast: {}", deposits_core::short(&ledger_id, 16), e),
         }
         Ok(())
     }
@@ -1589,7 +1589,7 @@ impl Node {
         self.acquisition_asked.lock().unwrap().remove(ledger_id);
         tracing::info!(
             "acquisition of {}...: its quorum began over {}:0 ({} sats)",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             txid,
             sats
         );

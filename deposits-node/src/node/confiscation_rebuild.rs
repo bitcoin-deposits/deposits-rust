@@ -781,7 +781,7 @@ fn describe_difference(rebuilt: &Transaction, spend: &Transaction) -> String {
                 format!(
                     "{}:{}",
                     o.value.to_sat(),
-                    deposits_core::head(&hex::encode(o.script_pubkey.as_bytes()), 12)
+                    deposits_core::short(&hex::encode(o.script_pubkey.as_bytes()), 12)
                 )
             })
             .collect()
@@ -817,7 +817,7 @@ impl crate::node::Node {
         {
             Ok(events) => events,
             Err(e) => {
-                tracing::warn!("arm manifests of {}: {}", deposits_core::head(&ledger_id, 8), e);
+                tracing::warn!("arm manifests of {}: {}", deposits_core::short(&ledger_id, 8), e);
                 return None;
             }
         };
@@ -874,8 +874,8 @@ impl crate::node::Node {
         match sent_now {
             Ok(_) => tracing::info!(
                 "published the arm manifest of {}'s {} (round {}): {} arms",
-                deposits_core::head(&ledger_id, 8),
-                deposits_core::head(&txid.to_string(), 16),
+                deposits_core::short(&ledger_id, 8),
+                deposits_core::short(&txid.to_string(), 16),
                 round,
                 arms.len()
             ),
@@ -883,7 +883,7 @@ impl crate::node::Node {
                 // Tried again at the next chance: without it an honest confiscation may not be
                 // the rebuild.
                 sent.lock().unwrap().remove(&txid);
-                tracing::warn!("arm manifest of {}: {:?}", deposits_core::head(&ledger_id, 8), e)
+                tracing::warn!("arm manifest of {}: {:?}", deposits_core::short(&ledger_id, 8), e)
             }
         }
     }
@@ -1403,8 +1403,8 @@ impl crate::node::Node {
             Ok(Ok(arms)) => self.publish_arm_manifest(ledger_id, spend, 1, &arms).await,
             Ok(Err(e)) => tracing::info!(
                 "arm manifest of {}'s {}: no rebuild ({})",
-                deposits_core::head(&ledger_id, 8),
-                deposits_core::head(&spend.compute_txid().to_string(), 16),
+                deposits_core::short(&ledger_id, 8),
+                deposits_core::short(&spend.compute_txid().to_string(), 16),
                 e
             ),
             Err(_) => {}
@@ -1449,15 +1449,15 @@ impl crate::node::Node {
                     Ok(i) => {
                         tracing::info!(
                             "{}'s spend {} rebuilds from its arm manifest ({} arms)",
-                            deposits_core::head(&id_log, 8),
-                            deposits_core::head(&tx.compute_txid().to_string(), 16),
+                            deposits_core::short(&id_log, 8),
+                            deposits_core::short(&tx.compute_txid().to_string(), 16),
                             manifests[i].manifest.len()
                         );
                         return (Judged::Yes, String::new());
                     }
                     Err(e) => {
                         unread |= e.contains(UNREAD);
-                        tracing::debug!("{}: {}", deposits_core::head(&id_log, 8), e)
+                        tracing::debug!("{}: {}", deposits_core::short(&id_log, 8), e)
                     }
                 }
             }
@@ -1522,8 +1522,8 @@ impl crate::node::Node {
         if verdict != Judged::Yes {
             tracing::info!(
                 "spend {} of {}'s vault: {} ({})",
-                deposits_core::head(&txid.to_string(), 16),
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&txid.to_string(), 16),
+                deposits_core::short(&ledger_id, 16),
                 match verdict {
                     Judged::No => "not its confiscation rebuilt from public state",
                     _ => "no verdict yet",

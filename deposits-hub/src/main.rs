@@ -725,7 +725,7 @@ async fn run_headless(
                                     drop(st);
                                     tracing::info!(
                                         "auto-approved {} as '{}'",
-                                        deposits_protocol::head(&from, 16),
+                                        deposits_protocol::short(&from, 16),
                                         label
                                     );
                                     control::send_accept_ack(&transport, &from, &label).await;
@@ -733,7 +733,7 @@ async fn run_headless(
                                 } else {
                                     let snapshot = st.clone();
                                     drop(st);
-                                    tracing::info!("register from {} — parked", deposits_protocol::head(&from, 16));
+                                    tracing::info!("register from {} — parked", deposits_protocol::short(&from, 16));
                                     control::send_waiting_ack(&transport, &from).await;
                                     control::publish_backup(&transport, &snapshot, &data_dir).await;
                                 }
@@ -742,30 +742,30 @@ async fn run_headless(
                         }
                     }
                     HubMessage::Heartbeat { ts, .. } => {
-                        tracing::debug!("heartbeat from {} (ts={})", deposits_protocol::head(&from, 16), ts);
+                        tracing::debug!("heartbeat from {} (ts={})", deposits_protocol::short(&from, 16), ts);
                     }
                     HubMessage::StatusResp { ready, node_stats, .. } => {
                         match node_stats {
                             Some(s) => {
                                 let addr_note = match s.next_address.as_deref() {
                                     Some(a) if a.len() > 12 => {
-                                        format!(" addr={}…{}", deposits_protocol::head(&a, 6), deposits_protocol::tail(&a, 4))
+                                        format!(" addr={}…{}", deposits_protocol::short(&a, 6), deposits_protocol::tail(&a, 4))
                                     }
                                     _ => String::new(),
                                 };
                                 tracing::info!(
                                     "status from {}: ready={} wallet={:.4}BTC ledgers={} active={} quorums={} tip={}{}",
-                                    deposits_protocol::head(&from, 16), ready,
+                                    deposits_protocol::short(&from, 16), ready,
                                     (s.wallet_balance_sats as f64) / 100_000_000.0,
                                     s.ledger_count, s.active_ledger_count, s.quorum_member_count, s.chain_tip,
                                     addr_note,
                                 );
                             }
-                            None => tracing::info!("status from {}: ready={}", deposits_protocol::head(&from, 16), ready),
+                            None => tracing::info!("status from {}: ready={}", deposits_protocol::short(&from, 16), ready),
                         }
                     }
                     HubMessage::RegisterAck { .. } | HubMessage::StatusReq => {
-                        tracing::debug!("unexpected inbound from {}", deposits_protocol::head(&from, 16));
+                        tracing::debug!("unexpected inbound from {}", deposits_protocol::short(&from, 16));
                     }
                 }
             }
@@ -921,7 +921,7 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
                         println!(
                             "    {:<10} {}  Q={}  {}  vault={} sats (reserves {} + collateral {})",
                             role,
-                            deposits_protocol::head(&lid, 16),
+                            deposits_protocol::short(&lid, 16),
                             q,
                             if act { "active" } else { "PreQuorum" },
                             reserves + collateral,
@@ -1201,7 +1201,7 @@ fn cmd_liquidity(args: &[String]) -> Result<(), String> {
                                 println!(
                                     "    {:<16} ledger {}  {} sats, -{}/{}s{}  ticks={}",
                                     a,
-                                    deposits_protocol::head(&lid, 16),
+                                    deposits_protocol::short(&lid, 16),
                                     tgt,
                                     dec,
                                     iv,
@@ -1436,7 +1436,7 @@ fn cmd_advertise(args: &[String]) -> Result<(), String> {
                             if a.get("advertised").and_then(|v| v.as_bool()).unwrap_or(false) {
                                 println!(
                                     "    {}  name={:?} fees(annual/dep/wd/inv bps)={}/{}/{}/{} deposit(min..max msats)={}..{}",
-                                    deposits_protocol::head(&lid, 16),
+                                    deposits_protocol::short(&lid, 16),
                                     a.get("operator_name").and_then(|v| v.as_str()).unwrap_or(""),
                                     a.get("annual_fee_bps").and_then(|v| v.as_u64()).unwrap_or(0),
                                     a.get("deposit_fee_bps").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -1446,7 +1446,7 @@ fn cmd_advertise(args: &[String]) -> Result<(), String> {
                                     a.get("max_deposit_msats").and_then(|v| v.as_u64()).unwrap_or(0),
                                 );
                             } else {
-                                println!("    {}  (not advertised)", deposits_protocol::head(&lid, 16));
+                                println!("    {}  (not advertised)", deposits_protocol::short(&lid, 16));
                             }
                         }
                     }
@@ -1503,7 +1503,7 @@ fn cmd_advertise(args: &[String]) -> Result<(), String> {
                         "advertisement {} on {} (ledger {})",
                         verb,
                         node,
-                        deposits_protocol::head(&ledger, 16)
+                        deposits_protocol::short(&ledger, 16)
                     );
                     Ok::<(), String>(())
                 }
@@ -1552,7 +1552,7 @@ fn cmd_advertise(args: &[String]) -> Result<(), String> {
                 println!(
                     "advertisement updated on {} (ledger {})",
                     node,
-                    deposits_protocol::head(&ledger, 16)
+                    deposits_protocol::short(&ledger, 16)
                 );
                 Ok::<(), String>(())
             }

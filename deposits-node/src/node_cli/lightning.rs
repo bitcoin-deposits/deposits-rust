@@ -153,10 +153,10 @@ async fn lightning_channels(_args: &[String]) -> Result<(), Box<dyn std::error::
             "pending"
         };
 
-        println!("  Channel: {}...", deposits_core::head(&channel.channel_id, 16));
+        println!("  Channel: {}...", deposits_core::short(&channel.channel_id, 16));
         println!(
             "    Counterparty: {}...",
-            deposits_core::head(&channel.counterparty_node_id, 16)
+            deposits_core::short(&channel.counterparty_node_id, 16)
         );
         println!("    Capacity:  {} sats", channel.capacity_sats);
         println!("    Outbound:  {} msat", channel.outbound_capacity_msat);
@@ -188,7 +188,7 @@ async fn lightning_payments(_args: &[String]) -> Result<(), Box<dyn std::error::
             PaymentStatus::Failed => "failed",
         };
 
-        println!("  Payment: {}...", deposits_core::head(&payment.id, 16));
+        println!("  Payment: {}...", deposits_core::short(&payment.id, 16));
         if let Some(amount) = payment.amount_msat {
             println!("    Amount: {} msat ({} sats)", amount, amount / 1000);
         }
@@ -209,7 +209,7 @@ async fn lightning_open_locks(args: &[String]) -> Result<(), Box<dyn std::error:
         if ledger.state.open_invoice_locks.is_empty() {
             continue;
         }
-        println!("Ledger {}...:", deposits_core::head(&lid, 16));
+        println!("Ledger {}...:", deposits_core::short(&lid, 16));
         for (payment_id, lock) in &ledger.state.open_invoice_locks {
             println!("  Payment: {}", hex::encode(payment_id));
             println!("    Deposit: {}", hex::encode(lock.deposit_id));
@@ -249,8 +249,8 @@ async fn lightning_open_locks(args: &[String]) -> Result<(), Box<dyn std::error:
                     };
                     println!(
                         "  {}... on {}...: {}",
-                        deposits_core::head(&hex_id, 16),
-                        deposits_core::head(&lid, 16),
+                        deposits_core::short(&hex_id, 16),
+                        deposits_core::short(&lid, 16),
                         status
                     );
                 }
@@ -349,7 +349,7 @@ async fn lightning_release_locks(args: &[String]) -> Result<(), Box<dyn std::err
         if succeeded {
             println!(
                 "  skip {}… — backend says SUCCEEDED (needs fulfill, not fail)",
-                deposits_core::head(&hex_id, 16)
+                deposits_core::short(&hex_id, 16)
             );
             skipped += 1;
             continue;
@@ -359,7 +359,7 @@ async fn lightning_release_locks(args: &[String]) -> Result<(), Box<dyn std::err
         if !failed && !force {
             println!(
                 "  skip {}… — {} in backend; use --force to release anyway",
-                deposits_core::head(&hex_id, 16),
+                deposits_core::short(&hex_id, 16),
                 if status.is_some() {
                     "PENDING"
                 } else {
@@ -376,14 +376,14 @@ async fn lightning_release_locks(args: &[String]) -> Result<(), Box<dyn std::err
             Ok(bal) => {
                 println!(
                     "  released {}… — {} sats unlocked (deposit balance now {} sats)",
-                    deposits_core::head(&hex_id, 16),
+                    deposits_core::short(&hex_id, 16),
                     amount / 1000,
                     bal / 1000
                 );
                 released += 1;
             }
             Err(e) => {
-                println!("  FAILED to release {}…: {}", deposits_core::head(&hex_id, 16), e);
+                println!("  FAILED to release {}…: {}", deposits_core::short(&hex_id, 16), e);
                 skipped += 1;
             }
         }
@@ -473,7 +473,7 @@ async fn lightning_lock(args: &[String]) -> Result<(), Box<dyn std::error::Error
     );
     println!(
         "  Payment ID: {}",
-        deposits_core::head(&positional[3], 16)
+        deposits_core::short(&positional[3], 16)
     );
 
     let new_locked = node
@@ -713,14 +713,14 @@ async fn lightning_send(args: &[String]) -> Result<(), Box<dyn std::error::Error
     println!("Sending Lightning payment from deposit...");
     println!("  Reserves: {}", reserves_id);
     println!("  Deposit ID: {}", hex::encode(deposit_id));
-    println!("  Invoice: {}...", deposits_core::head(&invoice, 40));
+    println!("  Invoice: {}...", deposits_core::short(&invoice, 40));
 
     // Step 1: Pay the invoice via LDK to get payment_id and check success
     println!("\nStep 1: Paying invoice via Lightning...");
     let payment_id_hex = cli.pay_invoice(invoice)?;
     println!(
         "  Payment initiated: {}...",
-        deposits_core::head(&payment_id_hex, 20)
+        deposits_core::short(&payment_id_hex, 20)
     );
 
     // Convert payment_id to bytes
@@ -766,7 +766,7 @@ async fn lightning_send(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     println!("  Payment succeeded!");
     println!("  Amount: {} msats", amount_msats);
-    println!("  Preimage: {}...", deposits_core::head(&preimage_hex, 16));
+    println!("  Preimage: {}...", deposits_core::short(&preimage_hex, 16));
 
     // Step 2: Create signatures and record ledger operations
     println!("\nStep 2: Recording on ledger...");

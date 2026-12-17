@@ -342,7 +342,7 @@ async fn reserves_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         println!(
                             "  Found seed: {} -> {}...",
                             label,
-                            deposits_core::head(&hex::encode(pk.serialize()), 16)
+                            deposits_core::short(&hex::encode(pk.serialize()), 16)
                         );
                         secret_keys.push(sk);
                     }
@@ -389,7 +389,7 @@ async fn reserves_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error
         // protocol_version. Look up the UTXO on-chain.
         eprintln!(
             "  (no per-ledger wallet on disk for {}; reconstructing from history + esplora)",
-            deposits_core::head(&ledger_id, 16)
+            deposits_core::short(&ledger_id, 16)
         );
         use deposits_core::messages::LedgerOperation;
         use deposits_core::tapscript_reserves::{TapscriptReservesBuilder, VoterSet};
@@ -642,7 +642,7 @@ async fn reserves_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error
                 "no known ruleset reconstructs the on-chain reserves \
                  address for ledger {} — this build is too old or the \
                  chain state has diverged",
-                deposits_core::head(&ledger_id, 16)
+                deposits_core::short(&ledger_id, 16)
             )
         })?;
         let resolved_ruleset =
@@ -837,12 +837,12 @@ async fn reserves_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error
             println!(
                 "  Signed slot {} ({}...)",
                 slot,
-                deposits_core::head(&hex::encode(xonly.serialize()), 16)
+                deposits_core::short(&hex::encode(xonly.serialize()), 16)
             );
         } else {
             eprintln!(
                 "  WARNING: Key {}... is not in the voter set",
-                deposits_core::head(&hex::encode(xonly.serialize()), 16)
+                deposits_core::short(&hex::encode(xonly.serialize()), 16)
             );
         }
     }
@@ -910,7 +910,7 @@ async fn reserves_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error
         return Ok(());
     }
 
-    println!("  Hex:    {}", deposits_core::head(&tx_hex, 80));
+    println!("  Hex:    {}", deposits_core::short(&tx_hex, 80));
     println!("          (full hex: {} chars)", tx_hex.len());
 
     // Broadcast

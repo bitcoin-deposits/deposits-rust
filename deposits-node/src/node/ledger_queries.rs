@@ -475,7 +475,7 @@ impl Node {
                      and the staged members have changed since; the old vault is spent, so \
                      a fresh rotation cannot be built. Restore the staged set the in-flight \
                      vault was built for, or recover through the quorum.",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     t.taproot_output.address,
                     t.outpoint.txid,
                     t.outpoint.vout
@@ -558,7 +558,7 @@ impl Node {
                          (need > 1000 sats to leave a fee buffer; \
                          use `deposits-node ledger address {}` and pre-fund it)",
                         bal,
-                        deposits_core::head(&ledger_id, 16)
+                        deposits_core::short(&ledger_id, 16)
                     )));
                 }
                 let chosen_amount = amount_sats.unwrap_or(bal);
@@ -582,7 +582,7 @@ impl Node {
                          check its --esplora and that electrs is fully synced, then retry. (A \
                          daemon left running from an earlier bootstrap keeps its original \
                          --esplora; restart it to pick up a corrected one.){}",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         confirmed,
                         chosen_amount,
                         match &sync_err {
@@ -594,7 +594,7 @@ impl Node {
                 tracing::info!(
                     "QuorumBegin: spending {} sats from ledger {} wallet into Q={} taproot vault",
                     chosen_amount,
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     quorum_members.len()
                 );
                 let (result, pending) = ledger_wallet.build_activation_tx(
@@ -633,7 +633,7 @@ impl Node {
                         "failed to persist pending taproot reserves before conf-wait for \
                          ledger {} ({}): a restart during the wait would rebuild instead of \
                          resume",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         e
                     );
                 }
@@ -967,7 +967,7 @@ impl Node {
                 if let Err(e) = self.sign_rotation_rungs(ledger_id, &qb).await {
                     tracing::warn!(
                         "auto_rotation: QuorumBegin recorded for {}...; its rungs await signatures: {}",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         e
                     );
                 }
@@ -1211,7 +1211,7 @@ impl Node {
                             tracing::warn!(
                                 "rotation of {}...: the governing ladder's unspent rung is {} \
                                  (the wallet recorded {}); spending the ladder's",
-                                deposits_core::head(&ledger_id, 16),
+                                deposits_core::short(&ledger_id, 16),
                                 o,
                                 existing.outpoint
                             );
@@ -1332,7 +1332,7 @@ impl Node {
         );
         tracing::info!(
             "auto_rotation: rotation of ledger {}... planned ({} -> {} sats); its QuorumBegin records the ladder next",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             vault_sats,
             new_amount,
         );
@@ -2123,14 +2123,14 @@ impl Node {
                     self.note_rotation_attempt(ledger_id, true);
                     tracing::info!(
                         "rotation of {}... completed: rung 0 {} signed and broadcast",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         txid
                     );
                 }
                 Ok(None) => {}
                 Err(crate::node::rung_recovery::RebuildError::Signing(e)) => tracing::info!(
                     "rotation of {}... still awaits its rung signatures: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     e
                 ),
                 Err(e) => {
@@ -2138,7 +2138,7 @@ impl Node {
                     tracing::warn!(
                         "rotation of {}... recorded but never executed, and it cannot be completed \
                          ({} attempt(s), backing off): {}",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         n,
                         e
                     );
@@ -2221,7 +2221,7 @@ impl Node {
                     tracing::info!(
                         "rotation {} for {}... taken from Kind 9107 ({} of {} rungs)",
                         rung0,
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         held.iter().filter(|t| t.is_some()).count(),
                         rungs.len()
                     );
@@ -2435,7 +2435,7 @@ impl Node {
                 if allowed_pubkeys.contains(&npub_lower) {
                     return Some(format!(
                         "allowlist_npub={}",
-                        deposits_core::head(&npub_lower, 16)
+                        deposits_core::short(&npub_lower, 16)
                     ));
                 }
             }
@@ -2768,7 +2768,7 @@ impl Node {
             .ok_or_else(|| {
                 Error::Protocol(format!(
                     "Ledger not found for ledger_id: {}",
-                    deposits_core::head(&offer.ledger_id, 16)
+                    deposits_core::short(&offer.ledger_id, 16)
                 ))
             })?;
         // Internal byte order, as every txid on a ledger: recorded as the caller wrote it (the
@@ -2856,7 +2856,7 @@ impl Node {
                 tracing::info!(
                     "Opened deposit for {} in ledger {}",
                     hex::encode(offer.deposit_id),
-                    deposits_core::head(&reserves_id, 16)
+                    deposits_core::short(&reserves_id, 16)
                 );
             }
             Err(e) => {
@@ -3177,7 +3177,7 @@ impl Node {
         }
         Err(format!(
             "Ledger not found: {}",
-            deposits_core::head(&identifier, 16)
+            deposits_core::short(&identifier, 16)
         ))
     }
 
@@ -3342,7 +3342,7 @@ impl Node {
             })?;
             tracing::info!(
                 "Created ledger wallet for {} at BIP-32 account {}",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 account,
             );
             lw

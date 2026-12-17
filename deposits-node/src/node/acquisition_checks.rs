@@ -205,7 +205,7 @@ impl Node {
             Ok(None) => {}
             Err(e) => return (false, None, Some(e)),
         }
-        let short = deposits_core::head(&request.ledger_id, 16);
+        let short = deposits_core::short(&request.ledger_id, 16);
         match self.sign_lapsed_vault_move(request) {
             Ok(result) => {
                 tracing::info!(

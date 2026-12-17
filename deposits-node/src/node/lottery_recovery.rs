@@ -329,7 +329,7 @@ impl Node {
         // Only the operations the lottery is built from (LedgerOpen,
         // QuorumBegin, DisputeArmed): a handful of events, not a deep
         // ledger's whole chain inside the claim task's 10 s periodic.
-        let pfx = deposits_core::head(&ledger_id, 16);
+        let pfx = deposits_core::short(&ledger_id, 16);
         let t0 = std::time::Instant::now();
         let slow = |phase: &str, t: std::time::Instant| {
             let ms = t.elapsed().as_millis();
@@ -507,7 +507,7 @@ impl Node {
         }
         tracing::debug!(
             "Lottery ops for {} incomplete by op-type tag ({} found); fetching the whole chain",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             updates.len()
         );
         self.fetch_all_ledger_updates_paginated(ledger_id).await
@@ -680,7 +680,7 @@ impl Node {
         sighash: [u8; 32],
     ) -> Result<Option<Vec<Option<[u8; 64]>>>, Error> {
         use deposits_signer_api::{SigPurpose, SignContext};
-        let ledger_prefix = deposits_core::head(&ledger_id, 16);
+        let ledger_prefix = deposits_core::short(&ledger_id, 16);
         let order = lottery.recovery_voter_order();
         let threshold = lottery.recovery_threshold;
         let finish = |sigs: &HashMap<XOnlyPublicKey, [u8; 64]>| {
@@ -728,7 +728,7 @@ impl Node {
                     tracing::info!(
                         "Lottery {}: subset attestation from {}... ({}/{})",
                         ledger_prefix,
-                        deposits_core::head(&signer.to_string(), 16),
+                        deposits_core::short(&signer.to_string(), 16),
                         p.signatures.len(),
                         threshold
                     );
@@ -864,7 +864,7 @@ impl Node {
         &self,
         request: &crate::nostr::LedgerRequest,
     ) -> (bool, Option<String>, Option<String>) {
-        let ledger_prefix = deposits_core::head(&request.ledger_id, 16);
+        let ledger_prefix = deposits_core::short(&request.ledger_id, 16);
         match self.check_lottery_subset_attest(request).await {
             Ok(sighash) => {
                 use deposits_signer_api::{SigPurpose, SignContext};

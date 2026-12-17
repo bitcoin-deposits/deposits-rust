@@ -270,7 +270,7 @@ async fn ledger_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 
     println!(
         "Fetching ledger {}... from {}...",
-        deposits_core::head(&ledger_prefix, 16),
+        deposits_core::short(&ledger_prefix, 16),
         relay_url
     );
 
@@ -311,7 +311,7 @@ async fn ledger_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 
     println!(
         "=== Ledger {} ({} updates) ===",
-        deposits_core::head(&ledger_id, 16),
+        deposits_core::short(&ledger_id, 16),
         updates.len()
     );
     println!();
@@ -327,7 +327,7 @@ async fn ledger_show(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             Err(_) => (format!("type=0x{:04X}", update.message_type), None),
         };
 
-        let hash_short = deposits_core::head(&hex::encode(update.content_hash), 8).to_string();
+        let hash_short = deposits_core::short(&hex::encode(update.content_hash), 8).to_string();
 
         // Show deposit_id if present, otherwise operator
         let (id_label, id_short) = if let Some(did) = deposit_id {
@@ -460,7 +460,7 @@ async fn ledger_validate(args: &[String]) -> Result<(), Box<dyn std::error::Erro
 
     println!(
         "Validating ledger {}... from {}...",
-        deposits_core::head(&ledger_prefix, 16),
+        deposits_core::short(&ledger_prefix, 16),
         relay_url
     );
 
@@ -537,7 +537,7 @@ async fn ledger_validate(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         println!(
             "Hash chain valid: {} updates, final hash {}",
             updates.len(),
-            deposits_core::head(&hex::encode(prev_hash), 16)
+            deposits_core::short(&hex::encode(prev_hash), 16)
         );
     } else {
         println!(
@@ -607,7 +607,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     println!(
         "Tracing custody chain for {}...",
-        deposits_core::head(&ledger_prefix, 16)
+        deposits_core::short(&ledger_prefix, 16)
     );
     println!();
 
@@ -698,11 +698,11 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     println!("seq {:>4} | block {:>6} | LEDGER OPENED", seq, block);
                     println!(
                         "         |              |   Operator: {}",
-                        deposits_core::head(&hex::encode(operator_id.serialize()), 16).to_string() + "..."
+                        deposits_core::short(&hex::encode(operator_id.serialize()), 16).to_string() + "..."
                     );
                     println!(
                         "         |              |   Reserves: {}...",
-                        deposits_core::head(&reserves_id, 20)
+                        deposits_core::short(&reserves_id, 20)
                     );
                     custody_events.push((
                         seq,
@@ -725,11 +725,11 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         println!("seq {:>4} | block {:>6} | QUORUM MEMBER ADDED", seq, block);
                         println!(
                             "         |              |   Member: {}...",
-                            deposits_core::head(&hex::encode(quorum_member.serialize()), 16)
+                            deposits_core::short(&hex::encode(quorum_member.serialize()), 16)
                         );
                         println!(
                             "         |              |   Member's ledger: {}...",
-                            deposits_core::head(&member_ledger_id, 16)
+                            deposits_core::short(&member_ledger_id, 16)
                         );
                         custody_events.push((
                             seq,
@@ -758,7 +758,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     );
                     println!(
                         "         |              |   New address: {}...",
-                        deposits_core::head(&reserves_id, 24)
+                        deposits_core::short(&reserves_id, 24)
                     );
                     println!("         |              |   Amount: {} sats", amount);
                     if !quorum_members.is_empty() {
@@ -771,7 +771,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     if !signer_valid {
                         println!(
                             "         |              |   ⚠ Signer {}... != expected operator",
-                            deposits_core::head(&hex::encode(signer.serialize()), 12)
+                            deposits_core::short(&hex::encode(signer.serialize()), 12)
                         );
                     }
                     custody_events.push((
@@ -810,7 +810,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     println!("         |              |   Reason: {}", reason);
                     println!(
                         "         |              |   Initiated by: {}...",
-                        deposits_core::head(&hex::encode(signer.serialize()), 16)
+                        deposits_core::short(&hex::encode(signer.serialize()), 16)
                     );
                     custody_events.push((
                         seq,
@@ -835,7 +835,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     );
                     println!(
                         "         |              |   Candidate: {}...",
-                        deposits_core::head(&hex::encode(signer.serialize()), 16)
+                        deposits_core::short(&hex::encode(signer.serialize()), 16)
                     );
                     println!(
                         "         |              |   Armed at block: {}",
@@ -843,7 +843,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     );
                     println!(
                         "         |              |   Target: {}...",
-                        deposits_core::head(&target_reserves, 20)
+                        deposits_core::short(&target_reserves, 20)
                     );
                     custody_events.push((
                         seq,
@@ -870,15 +870,15 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     );
                     println!(
                         "         |              |   New custodian: {}...",
-                        deposits_core::head(&hex::encode(new_custodian.serialize()), 16)
+                        deposits_core::short(&hex::encode(new_custodian.serialize()), 16)
                     );
                     println!(
                         "         |              |   Claim txid: {}...",
-                        deposits_core::head(&hex::encode(claim_txid), 16)
+                        deposits_core::short(&hex::encode(claim_txid), 16)
                     );
                     println!(
                         "         |              |   New reserves: {}...",
-                        deposits_core::head(&new_reserves_address, 24)
+                        deposits_core::short(&new_reserves_address, 24)
                     );
 
                     // Update current operator
@@ -899,7 +899,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     println!("seq {:>4} | block {:>6} | 🏳️ CUSTODY YIELDED", seq, block);
                     println!(
                         "         |              |   Candidate: {}...",
-                        deposits_core::head(&hex::encode(signer.serialize()), 16)
+                        deposits_core::short(&hex::encode(signer.serialize()), 16)
                     );
                 }
                 _ => {
@@ -917,7 +917,7 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
     if let Some(op) = current_operator {
         println!(
             "Current custodian: {}...",
-            deposits_core::head(&hex::encode(op.serialize()), 16)
+            deposits_core::short(&hex::encode(op.serialize()), 16)
         );
     }
 
@@ -926,8 +926,8 @@ async fn ledger_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error
         println!(
             "  {}. {}... (ledger: {}...)",
             i + 1,
-            deposits_core::head(&hex::encode(pk.serialize()), 16),
-            deposits_core::head(&lid, 12)
+            deposits_core::short(&hex::encode(pk.serialize()), 16),
+            deposits_core::short(&lid, 12)
         );
     }
 

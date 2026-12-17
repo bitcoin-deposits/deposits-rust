@@ -150,7 +150,7 @@ pub(crate) fn refusal_for(
                     &fork.history,
                     usize::MAX,
                     super::acquire_binding::replica_vault_at(
-                        deposits_core::head(&ledger_id, 64),
+                        deposits_core::short(&ledger_id, 64),
                         base,
                         fork.state.dispute_fork_sequence,
                     ),
@@ -213,12 +213,12 @@ pub(crate) fn pending_acquires(
         }
         let base_vault = || {
             (k.len() > 64)
-                .then(|| ledgers.get(deposits_core::head(&k, 64)))
+                .then(|| ledgers.get(deposits_core::short(&k, 64)))
                 .flatten()
                 .and_then(|b| {
                     b.read().ok().and_then(|b| {
                         super::acquire_binding::replica_vault_at(
-                            deposits_core::head(&k, 64),
+                            deposits_core::short(&k, 64),
                             &b,
                             l.state.dispute_fork_sequence,
                         )

@@ -29,7 +29,7 @@ use deposits_core::{SignedLedgerUpdate, SignedLedgerUpdateLog};
 fn format_pubkey(pubkey: &PublicKey) -> String {
     let s = pubkey.to_string();
     if s.len() > 16 {
-        format!("{}...", deposits_core::head(&s, 16))
+        format!("{}...", deposits_core::short(&s, 16))
     } else {
         s
     }

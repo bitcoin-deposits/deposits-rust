@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cut-text.py: rewrite every `&text[..16]` of a string into `head(&text, 16)`, which cannot panic.
+"""cut-text.py: rewrite every `&text[..16]` of a string into `short(&text, 16)`, which cannot panic.
 
 Run it from the root after a merge that brought new ones (`cargo clippy` names them, and the test
 deposits-test/tests/no_string_slices.rs fails on them). It prints those it leaves to a person."""
@@ -50,7 +50,7 @@ for path, at in spans.items():
         if base and m and crate in BARE:
             new = f"{base}.get(..{n}).unwrap_or_default()"
         elif base and m:
-            new = f"{helper}::head(&{base}, {n})"
+            new = f"{helper}::short(&{base}, {n})"
         elif base and t and t[1] == flat:
             new = f"{helper}::tail(&{base}, {t[2] or t[3]})"
         else:

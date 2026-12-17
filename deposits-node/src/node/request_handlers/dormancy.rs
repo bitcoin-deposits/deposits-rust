@@ -344,7 +344,7 @@ impl Node {
                 None => {
                     return err(format!(
                         "Ledger not found: {}",
-                        deposits_core::head(&ledger_id, 16)
+                        deposits_core::short(&ledger_id, 16)
                     ))
                 }
             }

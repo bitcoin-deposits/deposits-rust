@@ -495,7 +495,7 @@ pub async fn ledger_view(
     if v.verified().is_none() {
         eprintln!(
             "WARNING: ledger {}... {}",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             v.standing()
         );
         eprintln!(
@@ -562,7 +562,7 @@ impl WalletRequests for deposits_nostr::NostrTransport {
             return Err(deposits_nostr::Error::Nostr(format!(
                 "refusing to send {action}: ledger {}... is UNVERIFIED. Nothing the relays \
                  returned for it is proven to be its chain.",
-                deposits_core::head(&ledger_id, 16)
+                deposits_core::short(&ledger_id, 16)
             )));
         }
         self.send_ledger_request_ext(ledger_id, action, params, subkey_credential)

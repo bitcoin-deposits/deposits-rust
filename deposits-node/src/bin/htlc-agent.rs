@@ -209,11 +209,11 @@ impl Route {
                     LockKind::Ptlc { .. } => "cross_ledger_ptlc".into(),
                 },
                 status: status.clone(),
-                inbound_ledger: deposits_core::head(&inbound.ledger_id, 16).to_string(),
+                inbound_ledger: deposits_core::short(&inbound.ledger_id, 16).to_string(),
                 inbound_transfer_id: hex::encode(inbound.transfer_id),
                 amount_msats: inbound.amount_msats,
                 hash: hex::encode(inbound.hash),
-                outbound_ledger: Some(deposits_core::head(&outbound_ledger_id, 16).to_string()),
+                outbound_ledger: Some(deposits_core::short(&outbound_ledger_id, 16).to_string()),
                 outbound_transfer_id: outbound_transfer_id.map(hex::encode),
                 age_secs: inbound.detected_at.elapsed().as_secs(),
             },
@@ -225,7 +225,7 @@ impl Route {
             } => RouteSnapshot {
                 kind: "lightning".into(),
                 status: status.clone(),
-                inbound_ledger: deposits_core::head(&inbound.ledger_id, 16).to_string(),
+                inbound_ledger: deposits_core::short(&inbound.ledger_id, 16).to_string(),
                 inbound_transfer_id: hex::encode(inbound.transfer_id),
                 amount_msats: inbound.amount_msats,
                 hash: hex::encode(inbound.hash),
@@ -1660,7 +1660,7 @@ fn print_status(body: &str) {
         println!();
         println!("Ledger fees:");
         for (lid, f) in fees {
-            let short = deposits_core::head(&lid, 16);
+            let short = deposits_core::short(&lid, 16);
             println!(
                 "  {}...  in: {} + {}bps  out: {} + {}bps",
                 short,
@@ -1694,8 +1694,8 @@ fn print_deposits(body: &str) {
         println!(
             "  {:16}  ledger {}...  deposit {}...  {} msats",
             alias,
-            deposits_core::head(&lid, 16),
-            deposits_core::head(&did, 16),
+            deposits_core::short(&lid, 16),
+            deposits_core::short(&did, 16),
             bal
         );
     }
@@ -1801,8 +1801,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!(
             "  {} — ledger {}... deposit {}...",
             d.alias,
-            deposits_core::head(&d.ledger_id, 16),
-            deposits_core::head(&d.deposit_id_hex, 16)
+            deposits_core::short(&d.ledger_id, 16),
+            deposits_core::short(&d.deposit_id_hex, 16)
         );
     }
     eprintln!();
@@ -1970,8 +1970,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!(
                     "[INBOUND] {} msats on ledger {}... hash={}... timeout={}",
                     lock.amount_msats,
-                    deposits_core::head(&lock.ledger_id, 16),
-                    deposits_core::head(&hash_hex, 16),
+                    deposits_core::short(&lock.ledger_id, 16),
+                    deposits_core::short(&hash_hex, 16),
                     lock.timeout_height,
                 );
 
@@ -2035,7 +2035,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "  → Cross-ledger route: {} msats via {} on ledger {}...",
                         forward_amount,
                         out_dep.alias,
-                        deposits_core::head(&out_dep.ledger_id, 16),
+                        deposits_core::short(&out_dep.ledger_id, 16),
                     );
 
                     // Look up the pending route by route_key. Wallet POSTed
@@ -2152,7 +2152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!(
                                     "  [LOCKED] outbound transfer {}... on ledger {}...",
                                     hex::encode(&outbound_tid[..8]),
-                                    deposits_core::head(&out_dep.ledger_id, 16),
+                                    deposits_core::short(&out_dep.ledger_id, 16),
                                 );
                                 routes_c.routes.lock().unwrap().push(Route::CrossLedger {
                                     inbound: lock,
@@ -2191,7 +2191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!(
                     "[WITNESS] transfer {}... on ledger {}...",
                     hex::encode(&transfer_id[..8]),
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                 );
 
                 // Find the matching route and complete the inbound leg
@@ -2315,7 +2315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             UpdateEvent::RouteRequest { event_id, params } => {
-                eprintln!("[ROUTE-REQ] from event {}...", deposits_core::head(&event_id, 16));
+                eprintln!("[ROUTE-REQ] from event {}...", deposits_core::short(&event_id, 16));
 
                 let response = process_route_request(&params, &shared);
                 let transport_c = transport.clone();
@@ -2529,7 +2529,7 @@ fn process_route_request(params: &serde_json::Value, state: &SharedState) -> ser
     eprintln!(
         "  Route registered ({}): {} → agent deposit {}, fee={}, forward={}",
         lock_type,
-        deposits_core::head(&source_ledger, 8),
+        deposits_core::short(&source_ledger, 8),
         agent_in.deposit_id,
         total_fee,
         forward_amount

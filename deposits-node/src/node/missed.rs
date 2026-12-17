@@ -405,5 +405,5 @@ impl Node {
 }
 
 fn ledger_tag_of(id: &str) -> &str {
-    deposits_core::head(&id, 8)
+    deposits_core::short(&id, 8)
 }

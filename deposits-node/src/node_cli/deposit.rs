@@ -138,7 +138,7 @@ async fn deposit_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     };
 
     println!("Creating deposit offer...");
-    println!("  Ledger ID: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger ID: {}...", deposits_core::short(&ledger_id, 16));
     println!("  Descriptor: {}", descriptor);
     println!("  Max amount: {} sats", max_sats);
     println!("  Min amount: {} sats", min_sats);
@@ -203,7 +203,7 @@ async fn deposit_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
             deposits_core::DepositOfferStatus::FundingReceived {
                 txid, amount_sats, ..
             } => {
-                format!("Funding received: {} sats ({})", amount_sats, deposits_core::head(&txid, 16))
+                format!("Funding received: {} sats ({})", amount_sats, deposits_core::short(&txid, 16))
             }
             deposits_core::DepositOfferStatus::Completed { amount_sats, .. } => {
                 format!("Completed: {} sats", amount_sats)
@@ -224,7 +224,7 @@ async fn deposit_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         println!("    Deadline: block {}", offer.deadline_block);
         println!(
             "    Ledger: {}...",
-            deposits_core::head(&offer.ledger_id, 16)
+            deposits_core::short(&offer.ledger_id, 16)
         );
         println!("    Deposit ID: {}", hex::encode(offer.deposit_id));
         println!();
@@ -754,13 +754,13 @@ async fn deposit_complete(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let node = Node::new(config.clone()).await?;
     let ledger_id = match node.get_deposit_offer(&offer_id) {
         Some((offer, _)) => offer.ledger_id.clone(),
-        None => return Err(format!("Deposit offer not found: {}...", deposits_core::head(&offer_id_hex, 16)).into()),
+        None => return Err(format!("Deposit offer not found: {}...", deposits_core::short(&offer_id_hex, 16)).into()),
     };
     drop(node);
 
     println!("Completing deposit offer via daemon...");
-    println!("  Offer ID: {}", deposits_core::head(&offer_id_hex, 16));
-    println!("  Ledger:   {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Offer ID: {}", deposits_core::short(&offer_id_hex, 16));
+    println!("  Ledger:   {}...", deposits_core::short(&ledger_id, 16));
     println!("  Transaction: {}", txid);
     println!("  Amount: {} sats", amount_sats);
 
@@ -824,7 +824,7 @@ async fn deposit_verify_custodian(args: &[String]) -> Result<(), Box<dyn std::er
         .clone();
 
     println!("Querying quorum members for custodian attestations...");
-    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     println!();
 
     // Create a Nostr client to send requests
@@ -860,7 +860,7 @@ async fn deposit_verify_custodian(args: &[String]) -> Result<(), Box<dyn std::er
     client.send_event(request_event).await?;
     println!(
         "Sent custodian_query request: {}...",
-        deposits_core::head(&request_event_id, 16)
+        deposits_core::short(&request_event_id, 16)
     );
 
     // Wait for responses (poll for a few seconds)
@@ -920,10 +920,10 @@ async fn deposit_verify_custodian(args: &[String]) -> Result<(), Box<dyn std::er
 
     for (custodian, attesters) in sorted.iter() {
         let percentage = (attesters.len() * 100) / total_responses;
-        println!("  Custodian: {}...", deposits_core::head(&custodian, 16));
+        println!("  Custodian: {}...", deposits_core::short(&custodian, 16));
         println!("    Votes: {} ({}%)", attesters.len(), percentage);
         for attester in attesters.iter() {
-            println!("      - {}...", deposits_core::head(&attester, 16));
+            println!("      - {}...", deposits_core::short(&attester, 16));
         }
         println!();
     }
@@ -975,7 +975,7 @@ async fn deposit_collect_fees(args: &[String]) -> Result<(), Box<dyn std::error:
         }
         for (deposit_id, deposit) in &ledger.state.deposits {
             let fee_due = deposit.calculate_fees_due(current_block);
-            println!("  Deposit {}...:", deposits_core::head(&hex::encode(deposit_id), 16));
+            println!("  Deposit {}...:", deposits_core::short(&hex::encode(deposit_id), 16));
             println!("    Balance: {} msats", deposit.balance);
             println!(
                 "    Fee structure: {} bps, {} fixed, {} block period",

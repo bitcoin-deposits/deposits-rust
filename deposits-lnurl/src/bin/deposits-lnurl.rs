@@ -467,7 +467,7 @@ async fn lnurlp_metadata(
     let addr_domain = host.clone();
     let metadata = format!(
         "[[\"text/plain\",\"Pay to deposit {}\"],[\"text/identifier\",\"{}@{}\"]]",
-        deposits_core::head(&deposit_id, 16),
+        deposits_core::short(&deposit_id, 16),
         deposit_id,
         addr_domain,
     );
@@ -502,7 +502,7 @@ async fn discover_ledger_info(state: &AppState, ledger_id: &str) -> Option<Ledge
     let Some(operator) = view.operator() else {
         log::warn!(
             "ledger {}…: {}",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             view.standing()
         );
         return None;
@@ -762,10 +762,10 @@ async fn make_lnurl_invoice(
 
     log::info!(
         "Sent make_invoice: deposit={}-{}, amount={} sats, event={}... wrapped={}",
-        deposits_core::head(&ledger_id, 16),
-        deposits_core::head(&deposit_id, 16),
+        deposits_core::short(&ledger_id, 16),
+        deposits_core::short(&deposit_id, 16),
         amount_sats,
-        deposits_core::head(&event_id, 16),
+        deposits_core::short(&event_id, 16),
         wrapped,
     );
 
@@ -866,7 +866,7 @@ async fn make_lnurl_invoice(
         );
         log::info!(
             "Recorded pending zap for payment_hash={}…",
-            deposits_core::head(&payment_hash, 16)
+            deposits_core::short(&payment_hash, 16)
         );
     }
 
@@ -1023,7 +1023,7 @@ async fn publish_zap_receipt(state: &AppState, zap: PendingZap) {
         match secondary.send_event(event).await {
             Ok(_) => log::info!(
                 "Published zap receipt for recipient={}… to {} request relays",
-                deposits_core::head(&zap.recipient_pubkey, 16),
+                deposits_core::short(&zap.recipient_pubkey, 16),
                 zap.request_relays.len()
             ),
             Err(e) => log::warn!("Zap-receipt request-relay send failed: {}", e),
@@ -1032,7 +1032,7 @@ async fn publish_zap_receipt(state: &AppState, zap: PendingZap) {
     } else {
         log::info!(
             "Published zap receipt for recipient={}… (no request relays — gateway's only)",
-            deposits_core::head(&zap.recipient_pubkey, 16)
+            deposits_core::short(&zap.recipient_pubkey, 16)
         );
     }
 }
@@ -1079,7 +1079,7 @@ async fn handle_response_event(state: &AppState, event: &Event) {
     let Some(req_id) = request_id else {
         log::debug!(
             "Received kind-20102 response with no #e tag (event={}…) — ignoring",
-            deposits_core::head(&event.id.to_hex(), 16)
+            deposits_core::short(&event.id.to_hex(), 16)
         );
         return;
     };
@@ -1090,8 +1090,8 @@ async fn handle_response_event(state: &AppState, event: &Event) {
         // at all) from "response arrived but correlation id mismatched".
         log::warn!(
             "kind-20102 response for unknown request #e={}… (event={}…) — no pending match",
-            deposits_core::head(&req_id, 16),
-            deposits_core::head(&event.id.to_hex(), 16)
+            deposits_core::short(&req_id, 16),
+            deposits_core::short(&event.id.to_hex(), 16)
         );
         return;
     };
@@ -1106,8 +1106,8 @@ async fn handle_response_event(state: &AppState, event: &Event) {
             // Not the ledger's operator: leave the request waiting for the one that is.
             log::warn!(
                 "dropped a kind-20102 for #e={}… from {}: not this ledger's operator",
-                deposits_core::head(&req_id, 16),
-                deposits_core::head(&by.to_hex(), 16)
+                deposits_core::short(&req_id, 16),
+                deposits_core::short(&by.to_hex(), 16)
             );
             return;
         }
@@ -1234,8 +1234,8 @@ async fn handle_ledger_update_event(state: &AppState, event: &Event) {
     if !credited(&view, &ph) {
         log::warn!(
             "a kind-9100 tagged payment_hash={}… is no credit on the chain of {}… ({}); no receipt",
-            deposits_core::head(&ph, 16),
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ph, 16),
+            deposits_core::short(&ledger_id, 16),
             view.standing()
         );
         return;
@@ -1244,7 +1244,7 @@ async fn handle_ledger_update_event(state: &AppState, event: &Event) {
     let Some(zap) = zap else { return };
     log::info!(
         "InvoiceCredit observed for tracked zap (payment_hash={}…), publishing receipt",
-        deposits_core::head(&ph, 16)
+        deposits_core::short(&ph, 16)
     );
     publish_zap_receipt(state, zap).await;
 }

@@ -188,7 +188,7 @@ impl LdkBackend {
         tracing::info!(
             "Creating invoice via ldk-server-cli: {} msat (desc_hash={})",
             amount_msat,
-            deposits_core::head(&desc_hash_hex, 16)
+            deposits_core::short(&desc_hash_hex, 16)
         );
         let amount_str = format!("{}msat", amount_msat);
         let output = self.run_command(&[
@@ -339,7 +339,7 @@ impl LdkBackend {
                 // surface as None rather than propagating.
                 tracing::debug!(
                     "get-payment-details {}: {} (treating as unknown)",
-                    deposits_core::head(&payment_id_hex, 16),
+                    deposits_core::short(&payment_id_hex, 16),
                     e
                 );
                 return Ok(None);

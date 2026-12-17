@@ -646,7 +646,7 @@ fn reclaim_seeds() -> Result<(), Box<dyn std::error::Error>> {
 
         match sweep_from_seed(seed_hex, &treasury_address) {
             Ok(Some((amount, txid))) => {
-                println!("swept! txid: {}...", deposits_core::head(&txid, 16));
+                println!("swept! txid: {}...", deposits_core::short(&txid, 16));
                 total_reclaimed += amount;
                 successful_sweeps += 1;
             }
@@ -692,7 +692,7 @@ fn find_address(target_address: &str) -> Result<(), Box<dyn std::error::Error>> 
                 {
                     if address.to_string() == target_address {
                         println!("FOUND!");
-                        println!("  Seed: {} ({})", deposits_core::head(&seed_hex, 32), name);
+                        println!("  Seed: {} ({})", deposits_core::short(&seed_hex, 32), name);
                         println!("  Path: m/84'/1'/0'/{}/{} ({})", chain, index, chain_name);
                         println!("  Address: {}", address);
                         return Ok(());

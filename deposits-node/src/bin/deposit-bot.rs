@@ -947,7 +947,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let id = load_identity(&cfg, &seed)?;
-    let ledger_tag = deposits_core::head(&id.ledger_id, 16).to_string();
+    let ledger_tag = deposits_core::short(&id.ledger_id, 16).to_string();
     let same = id
         .peers
         .iter()
@@ -1262,7 +1262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "  → {} {} msat to {}…  (balance ~{} sats)",
                     rail,
                     amount_msats,
-                    deposits_core::head(&hex::encode(peer.deposit_id), 8),
+                    deposits_core::short(&hex::encode(peer.deposit_id), 8),
                     bot.balance.load(Ordering::Relaxed) / 1000,
                 );
             }
@@ -1279,7 +1279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "  ⧖ {} {} msat to {}… in flight (reconciling, funds moved) — backing off",
                         rail,
                         amount_msats,
-                        deposits_core::head(&hex::encode(peer.deposit_id), 8),
+                        deposits_core::short(&hex::encode(peer.deposit_id), 8),
                     );
                     tokio::time::sleep(Duration::from_secs(8)).await;
                     continue;

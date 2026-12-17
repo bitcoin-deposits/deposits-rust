@@ -65,7 +65,7 @@ impl Node {
             if ledger_id.len() != 64 {
                 tracing::warn!(
                     "Dispute fork {} holds the holes of its base ({}); not repaired",
-                    deposits_core::head(&ledger_id, 32),
+                    deposits_core::short(&ledger_id, 32),
                     describe_gaps(&gaps)
                 );
                 continue;
@@ -80,7 +80,7 @@ impl Node {
                 tracing::error!(
                     "Ledger {}: the relay has none of its missing updates ({}); replica \
                      left marked damaged, not judged, and needs a re-import",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     describe_gaps(&gaps)
                 );
                 continue;
@@ -89,20 +89,20 @@ impl Node {
                 Ok(left) if left.is_empty() => tracing::warn!(
                     "Ledger {}: repaired {} missing update(s) ({}) from the relay and \
                      rebuilt its state",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     fills.len(),
                     describe_gaps(&gaps)
                 ),
                 Ok(left) => tracing::error!(
                     "Ledger {}: repaired {} update(s) from the relay; still missing {} \
                      — replica left marked damaged, not judged, and needs a re-import",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     fills.len(),
                     describe_gaps(&left)
                 ),
                 Err(e) => tracing::error!(
                     "Ledger {}: repair failed ({}); replica left marked damaged",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     e
                 ),
             }
@@ -151,7 +151,7 @@ impl Node {
                 Err(e) => {
                     tracing::warn!(
                         "Ledger {}: fetching missing updates: {}",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         e
                     );
                     continue;

@@ -153,7 +153,7 @@ async fn quorum_begin(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     drop(node);
 
     println!("Activating quorum via daemon...");
-    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     if let Some(bps) = collateral_bps {
         println!(
             "  Collateral ratio: {:.4} ({}% of UTXO held as bond) — override",
@@ -258,7 +258,7 @@ async fn quorum_upgrade(args: &[String]) -> Result<(), Box<dyn std::error::Error
     drop(node);
 
     println!("Upgrading ledger consensus version via daemon...");
-    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     println!("  Target ruleset: {}", new_version);
 
     let mut params = serde_json::Map::new();
@@ -534,11 +534,11 @@ async fn quorum_add(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     drop(node);
 
     println!("Adding quorum member (requesting consent from member)...");
-    println!("  Ledger:   {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger:   {}...", deposits_core::short(&ledger_id, 16));
     println!("  Member:   {}", quorum_member);
     println!(
         "  Member's collateral ledger: {}...",
-        deposits_core::head(&member_ledger_id, 16)
+        deposits_core::short(&member_ledger_id, 16)
     );
 
     // Extract fee limit flags
@@ -580,7 +580,7 @@ async fn quorum_add(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Quorum member added!");
     if let Some(event_id) = result.get("event_id").and_then(|v| v.as_str()) {
-        println!("  Broadcast: {}...", deposits_core::head(&event_id, 16));
+        println!("  Broadcast: {}...", deposits_core::short(&event_id, 16));
     }
     println!("  Member: {}", quorum_member);
     println!("  Ledger: {}", ledger_id);
@@ -620,10 +620,10 @@ async fn quorum_remove(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let config = parse_config(&config_args)?;
 
     println!("Removing quorum member...");
-    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     println!(
         "  Member: {}...",
-        deposits_core::head(&member_pubkey, 16)
+        deposits_core::short(&member_pubkey, 16)
     );
 
     let params = serde_json::json!({
@@ -694,9 +694,9 @@ async fn quorum_join_cmd(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     let target_ledger_id = target_id.clone();
 
     println!("Recording quorum join via daemon...");
-    println!("  Our ledger:       {}...", deposits_core::head(&our_ledger_id, 16));
+    println!("  Our ledger:       {}...", deposits_core::short(&our_ledger_id, 16));
     println!("  Target operator:  {}", target_operator_str);
-    println!("  Target ledger:    {}...", deposits_core::head(&target_ledger_id, 16));
+    println!("  Target ledger:    {}...", deposits_core::short(&target_ledger_id, 16));
     println!("  Expires at block: {}", expires_block);
 
     let params = serde_json::json!({
@@ -709,7 +709,7 @@ async fn quorum_join_cmd(args: &[String]) -> Result<(), Box<dyn std::error::Erro
 
     println!("Quorum join recorded!");
     if let Some(event_id) = result.get("event_id").and_then(|v| v.as_str()) {
-        println!("  Broadcast: {}...", deposits_core::head(&event_id, 16));
+        println!("  Broadcast: {}...", deposits_core::short(&event_id, 16));
     }
     println!("  Target operator: {}", target_operator_str);
     println!("  Target ledger: {}", target_ledger_id);
@@ -732,9 +732,9 @@ async fn quorum_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 
     let pk_short = |pk: &PublicKey| {
         let s = pk.to_string();
-        format!("{}...", deposits_core::head(&s, 16))
+        format!("{}...", deposits_core::short(&s, 16))
     };
-    let lid_short = |id: &str| format!("{}...", deposits_core::head(&id, 16));
+    let lid_short = |id: &str| format!("{}...", deposits_core::short(&id, 16));
 
     // Our ledgers and their quorum members
     if !our_ledgers.is_empty() {
@@ -858,7 +858,7 @@ async fn quorum_refresh(args: &[String]) -> Result<(), Box<dyn std::error::Error
         let ledgers = node.handler.ledgers.lock().unwrap();
         let arc = ledgers
             .get(&ledger_id)
-            .ok_or_else(|| format!("Ledger {} not found", deposits_core::head(&ledger_id, 16)))?;
+            .ok_or_else(|| format!("Ledger {} not found", deposits_core::short(&ledger_id, 16)))?;
         let ledger = arc.read().unwrap();
         let active = ledger.state.quorum_members.clone();
         let pending = ledger.state.next_quorum_members.clone();
@@ -874,13 +874,13 @@ async fn quorum_refresh(args: &[String]) -> Result<(), Box<dyn std::error::Error
         println!(
             "Ledger {} has no active quorum members yet. \
              Use `quorum add` first; refresh only re-extends an existing quorum.",
-            deposits_core::head(&ledger_id, 16)
+            deposits_core::short(&ledger_id, 16)
         );
         return Ok(());
     }
 
     println!("Quorum refresh");
-    println!("  Ledger:                {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger:                {}...", deposits_core::short(&ledger_id, 16));
     println!("  Active members:        {}", active_members.len());
     println!("  Current block:         {}", current_block);
     println!("  New membership_until:  {}", new_membership_until);
@@ -902,7 +902,7 @@ async fn quorum_refresh(args: &[String]) -> Result<(), Box<dyn std::error::Error
             .and_then(|p| p.membership_until)
             .map(|until| until >= staleness_floor)
             .unwrap_or(false);
-        let prefix = deposits_core::head(&m.pubkey.to_string(), 16).to_string();
+        let prefix = deposits_core::short(&m.pubkey.to_string(), 16).to_string();
         if fresh {
             let until = pending_match.and_then(|p| p.membership_until).unwrap_or(0);
             println!("  ✓ {}... fresh (pending until {})", prefix, until);
@@ -926,7 +926,7 @@ async fn quorum_refresh(args: &[String]) -> Result<(), Box<dyn std::error::Error
     // failures and continue so one offline member doesn't block the rest.
     let mut newly_added = 0;
     for m in &stale_members {
-        let prefix = deposits_core::head(&m.pubkey.to_string(), 16).to_string();
+        let prefix = deposits_core::short(&m.pubkey.to_string(), 16).to_string();
         println!("→ requesting refresh from {}...", prefix);
 
         let mut params = serde_json::json!({
@@ -1086,14 +1086,14 @@ async fn quorum_form_with(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
     println!(
         "Forming quorum on ledger {}... with {} member(s):",
-        deposits_core::head(&our_ledger_id, 16),
+        deposits_core::short(&our_ledger_id, 16),
         members.len()
     );
     for (pk, lid) in &members {
         println!(
             "  - {}... (collateral ledger {}...)",
-            deposits_core::head(&pk, 16),
-            deposits_core::head(&lid, 16)
+            deposits_core::short(&pk, 16),
+            deposits_core::short(&lid, 16)
         );
     }
     println!();
@@ -1108,7 +1108,7 @@ async fn quorum_form_with(args: &[String]) -> Result<(), Box<dyn std::error::Err
             "member_pubkey": pk_str,
             "member_ledger_id": member_ledger_id,
         });
-        print!("  adding {}... ", deposits_core::head(&pk_str, 16));
+        print!("  adding {}... ", deposits_core::short(&pk_str, 16));
         match send_daemon_request(&config, &our_ledger_id, "quorum_add", params).await {
             Ok(_) => {
                 println!("✓");
@@ -1292,12 +1292,12 @@ async fn quorum_candidate_add(args: &[String]) -> Result<(), Box<dyn std::error:
     if added {
         println!(
             "Enqueued candidate: {}:{}",
-            deposits_core::head(&pubkey, 16),
-            deposits_core::head(&member_ledger_id, 16)
+            deposits_core::short(&pubkey, 16),
+            deposits_core::short(&member_ledger_id, 16)
         );
         println!("  Queue now has {} candidate(s)", queue.entries.len());
     } else {
-        println!("Candidate already in queue: {}", deposits_core::head(&pubkey, 16));
+        println!("Candidate already in queue: {}", deposits_core::short(&pubkey, 16));
     }
     Ok(())
 }
@@ -1318,7 +1318,7 @@ async fn quorum_candidate_list(args: &[String]) -> Result<(), Box<dyn std::error
             "  {}: pubkey={} ledger={} added_at={}",
             i,
             c.pubkey,
-            deposits_core::head(&c.member_ledger_id, 16),
+            deposits_core::short(&c.member_ledger_id, 16),
             c.added_at
         );
     }
@@ -1348,12 +1348,12 @@ async fn quorum_candidate_remove(args: &[String]) -> Result<(), Box<dyn std::err
     if queue.drain(&config.data_dir, &pubkey)? {
         println!(
             "Removed candidate {} from queue.",
-            deposits_core::head(&pubkey, 16)
+            deposits_core::short(&pubkey, 16)
         );
     } else {
         println!(
             "Candidate {} not in queue.",
-            deposits_core::head(&pubkey, 16)
+            deposits_core::short(&pubkey, 16)
         );
     }
     Ok(())

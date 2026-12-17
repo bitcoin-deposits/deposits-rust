@@ -839,7 +839,7 @@ impl App {
                 self.flash(format!(
                     "spawned signer '{}' (transport pk {}…)",
                     name,
-                    deposits_protocol::head(&pk, 16)
+                    deposits_protocol::short(&pk, 16)
                 ));
             }
             Err(e) => self.flash(format!("spawn failed: {}", e)),
@@ -884,7 +884,7 @@ impl App {
                     .get("ledger_id")
                     .and_then(|x| x.as_str())
                     .unwrap_or("<no ledger_id in result>");
-                self.flash(format!("✓ ledger opened: {}…", deposits_protocol::head(&lid, 16)));
+                self.flash(format!("✓ ledger opened: {}…", deposits_protocol::short(&lid, 16)));
             }
             Err(e) => {
                 self.flash(format!("ledger_open failed: {}", e));
@@ -1282,7 +1282,7 @@ impl App {
                         None => derived,
                     };
                     let short_name = if name.len() > 24 {
-                        format!("{}…", deposits_protocol::head(&name, 23))
+                        format!("{}…", deposits_protocol::short(&name, 23))
                     } else {
                         name.clone()
                     };
@@ -1293,7 +1293,7 @@ impl App {
                         short_name,
                         p.ledger_count,
                         p.annual_fee_bps.unwrap_or(0) as f64 / 100.0,
-                        deposits_protocol::head(&p.operator_pubkey, 16),
+                        deposits_protocol::short(&p.operator_pubkey, 16),
                     );
                     let style = if selected {
                         Style::default().fg(Color::Green)
@@ -1391,7 +1391,7 @@ impl App {
             lines.push(Line::from(Span::styled(
                 format!(
                     "    ✓ running — transport pk {}…  logs at {}",
-                    deposits_protocol::head(&h.transport_pubkey_hex, 16),
+                    deposits_protocol::short(&h.transport_pubkey_hex, 16),
                     h.workspace.root.display()
                 ),
                 Style::default().fg(Color::Green),
@@ -1493,7 +1493,7 @@ impl App {
         match registered_daemon {
             Some((pk, label)) => {
                 lines.push(Line::from(Span::styled(
-                    format!("daemon: {} ({}…)", label, deposits_protocol::head(&pk, 16)),
+                    format!("daemon: {} ({}…)", label, deposits_protocol::short(&pk, 16)),
                     Style::default().fg(Color::Green),
                 )));
                 lines.push(Line::from(""));
@@ -1595,7 +1595,7 @@ impl App {
             lines.extend(command_lines(
                 &format!(
                     "deposits-node quorum add <ledger> {} <their_ledger>",
-                    deposits_protocol::head(&pk, 16)
+                    deposits_protocol::short(&pk, 16)
                 ),
                 cw,
                 Style::default().fg(Color::Yellow),
@@ -2338,7 +2338,7 @@ fn unix_secs() -> u64 {
 
 fn short_pk(pk: &str) -> String {
     if pk.len() > 12 {
-        format!("{}…{}", deposits_protocol::head(&pk, 6), deposits_protocol::tail(&pk, 4))
+        format!("{}…{}", deposits_protocol::short(&pk, 6), deposits_protocol::tail(&pk, 4))
     } else {
         pk.to_string()
     }
@@ -2347,7 +2347,7 @@ fn short_pk(pk: &str) -> String {
 /// First 12 chars of a ledger id (matches the explorer's tag width).
 fn short_tag(id: &str) -> String {
     if id.len() > 12 {
-        format!("{}…", deposits_protocol::head(&id, 12))
+        format!("{}…", deposits_protocol::short(&id, 12))
     } else {
         id.to_string()
     }

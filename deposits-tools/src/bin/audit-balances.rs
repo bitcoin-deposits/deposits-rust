@@ -515,7 +515,7 @@ async fn reconstruct_lottery_addresses(
             // a script with computable winner.
             continue;
         }
-        let ledger_tag = deposits_core::head(&ledger_hex, 16);
+        let ledger_tag = deposits_core::short(&ledger_hex, 16);
         // Walk EVERY configured relay for this ledger's history and merge
         // (the per-ledger #d fetch covers more ops than the global #t scan,
         // so we re-query rather than reuse `events`). Plus the in-scope
@@ -568,7 +568,7 @@ async fn reconstruct_lottery_addresses(
             None => {
                 eprintln!(
                     "  skip ledger {}: no LedgerOpen in history",
-                    deposits_core::head(&ledger_tag, 8)
+                    deposits_core::short(&ledger_tag, 8)
                 );
                 continue;
             }
@@ -576,7 +576,7 @@ async fn reconstruct_lottery_addresses(
         if qb_members.is_empty() {
             eprintln!(
                 "  skip ledger {} round@{}: no QuorumBegin observed",
-                deposits_core::head(&ledger_tag, 8),
+                deposits_core::short(&ledger_tag, 8),
                 armed_block
             );
             continue;
@@ -609,7 +609,7 @@ async fn reconstruct_lottery_addresses(
             Err(e) => {
                 eprintln!(
                     "  skip ledger {} round@{}: lottery build failed: {:?}",
-                    deposits_core::head(&ledger_tag, 8),
+                    deposits_core::short(&ledger_tag, 8),
                     armed_block,
                     e
                 );
@@ -619,7 +619,7 @@ async fn reconstruct_lottery_addresses(
         let addr_str = lottery.address.to_string();
         let label = format!(
             "LotteryScript (ledger {} armed_block={})",
-            deposits_core::head(&ledger_tag, 8),
+            deposits_core::short(&ledger_tag, 8),
             armed_block
         );
         out.insert(addr_str, label);
@@ -641,7 +641,7 @@ async fn fetch_ledger_history(
         .await
         .map_err(|e| format!("connect to {}: {}", relay_url, e))?;
 
-    let sub_id = format!("ledger-{}", deposits_core::head(&ledger_tag, 8));
+    let sub_id = format!("ledger-{}", deposits_core::short(&ledger_tag, 8));
     let filter = serde_json::json!({
         "kinds": [9100],
         "#d": [ledger_tag],

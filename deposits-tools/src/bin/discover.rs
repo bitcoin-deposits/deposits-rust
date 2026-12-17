@@ -252,7 +252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             0
         };
 
-        println!("  {} ({}...)", op.name, deposits_core::head(&op.pubkey_hex, 16));
+        println!("  {} ({}...)", op.name, deposits_core::short(&op.pubkey_hex, 16));
         println!(
             "    Ledgers: {}  |  Deposits: {}  |  Collateral: {}%",
             op.ledgers.len(),
@@ -272,7 +272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 0
             };
 
-            println!("    {}...", deposits_core::head(&ledger.ledger_id, 16));
+            println!("    {}...", deposits_core::short(&ledger.ledger_id, 16));
             println!(
                 "      Reserves: {:>10} sats  |  Collateral: {} sats ({}%)  |  seq {}",
                 ledger.reserves_msats / 1000,
@@ -289,7 +289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pk_to_name
                             .get(pk)
                             .cloned()
-                            .unwrap_or_else(|| format!("{}...", deposits_core::head(&pk, 12)))
+                            .unwrap_or_else(|| format!("{}...", deposits_core::short(&pk, 12)))
                     })
                     .collect();
                 println!(

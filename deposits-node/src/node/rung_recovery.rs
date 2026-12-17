@@ -486,7 +486,7 @@ impl Node {
             tracing::info!(
                 "rotation of {}...: the QuorumBegin at seq {} was recorded and never executed; \
                  its {} rungs rebuilt from the ledger (rung 0 {}), gathering their signatures",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 qb.sequence_number,
                 plan.rungs.len(),
                 plan.rungs[0].compute_txid()
@@ -523,14 +523,14 @@ impl Node {
                 self.note_rotation_attempt(ledger_id, true);
                 tracing::info!(
                     "rotation of {}... completed: rung 0 {} signed and broadcast",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     txid
                 );
             }
             Ok(None) => {}
             Err(e) => tracing::info!(
                 "rotation of {}... answered, and not complete: {}",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 e
             ),
         }

@@ -326,9 +326,9 @@ fn valid_steps(
                 Err(why) => {
                     tracing::info!(
                         "ledger {}...: seq {} ({}) is refused, with what stands on it: {why}",
-                        crate::head(&id, 16),
+                        crate::short(&id, 16),
                         u.sequence_number,
-                        crate::head(&hex::encode(u.chain_hash()), 12),
+                        crate::short(&hex::encode(u.chain_hash()), 12),
                     );
                     continue;
                 }
@@ -566,7 +566,7 @@ fn conforming_until(
         {
             tracing::warn!(
                 "ledger {}...: seq {seq} breaks a rule ({v}); it and what follows are not read",
-                crate::head(&hex::encode(update.ledger_id), 16)
+                crate::short(&hex::encode(update.ledger_id), 16)
             );
             return Ok((ledger, Some((update.chain_hash(), seq, v.to_string()))));
         }

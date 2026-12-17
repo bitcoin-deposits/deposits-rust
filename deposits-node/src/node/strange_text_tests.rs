@@ -46,7 +46,7 @@ fn strange_events(kind: u16, lid: &str, to: &str) -> Vec<nostr_sdk::Event> {
     ];
     let mut out = Vec::new();
     for content in contents {
-        for (id, p) in [(lid.to_string(), CUT), (lid[..16].to_string(), CUT), (CUT.into(), to)] {
+        for (id, p) in [(lid.to_string(), CUT), (lid[..16].to_string(), CUT), (CUT.into(), to), (CUT.into(), CUT)] {
             let mut tags = vec![tag(&["l", &id]), tag(&["d", &id]), tag(&["p", p])];
             tags.extend(["e", "action", "t", "n", "i", "r", "status", "v", "va"].map(|n| tag(&[n, CUT])));
             out.push(
@@ -60,10 +60,17 @@ fn strange_events(kind: u16, lid: &str, to: &str) -> Vec<nostr_sdk::Event> {
     out
 }
 
+/// A signed update of no ledger, whose `d` tag has a character across its sixteenth byte: kept by a
+/// relay, it ended two nodes of a test net, and each again when it was started again.
+const OF_NO_LEDGER: &str = r#"{"pubkey":"a0f71f9dc050f35cdebb5ef20e79277ca6f0814ea2279895df60c08dae766e83",
+"created_at":1797504924,"kind":9100,"tags":[["d","aaaaaaaaaaaaaaa€bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],
+"content":"AAAA","id":"f32ea4caecd367d8d5fdc05836ce6b509ef5f2f3cc9820ec5f6e80824d2a279d",
+"sig":"eb5b07134af6c1dee2e02fa7c5b3cddb5fdc65dd58291d90d9721e4c062f6244b08cc37c7226727220fdc9cc5a87593d5867716da336bc7f693487fd327ea5d4"}"#;
+
 /// Runs an operator of one ledger as the program does, its main task on a thread and a runtime of its
-/// own, beside strange events of `kind`, `stored` before it starts or published while it runs.
-/// Whether it lived.
-async fn lives_beside(kind: Option<u16>, stored: bool) -> bool {
+/// own, beside the strange events `of` its ledger and key. They are published while it runs, and kept:
+/// it is started again on the same data. Whether it lived, each time.
+async fn lives_beside(of: impl FnOnce(&str, &str) -> Vec<nostr_sdk::Event>) -> [bool; 2] {
     let net = TestNet::new(100).await;
     let config = net.config(1);
     let events = {
@@ -71,33 +78,36 @@ async fn lives_beside(kind: Option<u16>, stored: bool) -> bool {
         let chain = Chain::open(&op.kp, "bcrt1qopen", 1_000_000_000, 1_000_000_000);
         op.hold(&chain);
         let to = hex::encode(op.pk().x_only_public_key().0.serialize());
-        kind.map_or(Vec::new(), |k| strange_events(k, &hex::encode(chain.id), &to))
+        of(&hex::encode(chain.id), &to)
     };
-    if stored {
-        give(&net.relay, events.clone());
-    }
-    let running = std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async move {
-            let node = Arc::new(Node::new(config).await.unwrap());
-            // Cut off here, it was running; else it ended by itself.
-            tokio::time::timeout(Duration::from_secs(25), node.run())
-                .await
-                .is_err()
-        })
-    });
-    tokio::time::sleep(Duration::from_secs(8)).await;
-    if !stored {
-        let c = nostr_sdk::Client::default();
-        c.add_relay(&net.relay).await.unwrap();
-        c.connect().await;
-        for e in events {
-            let _ = c.send_event(e).await;
+    let mut lived = [false; 2];
+    for (run, lived) in lived.iter_mut().enumerate() {
+        let config = config.clone();
+        let running = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let node = Arc::new(Node::new(config).await.unwrap());
+                // Cut off here, it was running; else it ended by itself.
+                tokio::time::timeout(Duration::from_secs(25), node.run())
+                    .await
+                    .is_err()
+            })
+        });
+        if run == 0 {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let c = nostr_sdk::Client::default();
+            c.add_relay(&net.relay).await.unwrap();
+            c.connect().await;
+            for e in &events {
+                let _ = c.send_event(e.clone()).await;
+            }
+            give(&net.relay, events.clone());
         }
+        *lived = tokio::task::spawn_blocking(move || running.join().unwrap_or(false))
+            .await
+            .unwrap();
     }
-    tokio::task::spawn_blocking(move || running.join().unwrap_or(false))
-        .await
-        .unwrap()
+    lived
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -107,16 +117,18 @@ async fn no_text_in_an_event_takes_a_node_down() {
         .with_env_filter("info")
         .with_test_writer()
         .try_init();
-    assert!(lives_beside(None, false).await, "alone");
-    let runs: Vec<_> = KINDS
-        .iter()
-        .flat_map(|k| [(*k, false), (*k, true)])
-        .map(|(k, stored)| (k, stored, tokio::spawn(lives_beside(Some(k), stored))))
-        .collect();
+    assert_eq!(lives_beside(|_, _| Vec::new()).await, [true; 2], "alone");
+    let of_no_ledger = || vec![serde_json::from_str(OF_NO_LEDGER).unwrap()];
+    let mut runs = vec![("of no ledger".to_string(), tokio::spawn(lives_beside(move |_, _| of_no_ledger())))];
+    runs.extend(KINDS.map(|k| {
+        let run = tokio::spawn(lives_beside(move |lid, to| strange_events(k, lid, to)));
+        (format!("kind {k}"), run)
+    }));
     let mut died = Vec::new();
-    for (k, stored, run) in runs {
-        if !run.await.unwrap() {
-            died.push(format!("kind {k}, stored before it starts: {stored}"));
+    for (what, run) in runs {
+        let lived = run.await.unwrap();
+        if lived != [true; 2] {
+            died.push(format!("{what}: lived {}, started again {}", lived[0], lived[1]));
         }
     }
     assert!(died.is_empty(), "ended by\n{}", died.join("\n"));

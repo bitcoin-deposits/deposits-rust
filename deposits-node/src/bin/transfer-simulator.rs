@@ -95,7 +95,7 @@ impl SimMetrics {
     fn record_error(&self, error: &str) {
         // Truncate to first 80 chars for grouping
         let key = if error.len() > 80 {
-            deposits_core::head(&error, 80)
+            deposits_core::short(&error, 80)
         } else {
             error
         };
@@ -490,7 +490,7 @@ impl Faucet {
             alias,
             sats,
             btc,
-            deposits_core::head(&address, 20)
+            deposits_core::short(&address, 20)
         );
         let output = std::process::Command::new(cmd).args(&send_args).output()?;
         if !output.status.success() {
@@ -809,8 +809,8 @@ async fn batch_open_deposits(
                         eprintln!(
                             "  {} → {} (ledger {}...)",
                             info.alias,
-                            deposits_core::head(&address, 20),
-                            deposits_core::head(&info.ledger_id, 8)
+                            deposits_core::short(&address, 20),
+                            deposits_core::short(&info.ledger_id, 8)
                         );
                         created.push(serde_json::json!({
                             "alias": info.alias,
@@ -878,7 +878,7 @@ async fn run_bootstrap(config: &Config) -> Result<(), Box<dyn std::error::Error>
     };
     let wallet = WalletRunner::new(config, node, &relay_map)?;
     for id in &ledger_ids {
-        eprintln!("  Ledger: {}...{}", deposits_core::head(&id, 8), deposits_core::tail(&id, 8));
+        eprintln!("  Ledger: {}...{}", deposits_core::short(&id, 8), deposits_core::tail(&id, 8));
     }
 
     // 2. Count existing deposits
@@ -1698,7 +1698,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (lid, indices) in &ledger_deposits {
         eprintln!(
             "  ledger {}... — {} deposits",
-            deposits_core::head(&lid, 16),
+            deposits_core::short(&lid, 16),
             indices.len()
         );
     }

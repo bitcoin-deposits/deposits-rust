@@ -49,6 +49,7 @@ use bitcoin::secp256k1::{PublicKey, SecretKey};
 use deposits_protocol::messages::DepositsMessage;
 use deposits_protocol::tlv::{TlvDecode, TlvEncode};
 use deposits_protocol::types::SignedLedgerUpdate;
+pub use deposits_protocol::short;
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -601,7 +602,7 @@ const UNDECODABLE: &str = "decoding it panicked";
 
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
 pub fn ledger_tag(ledger_id: &str) -> &str {
-    deposits_protocol::head(&ledger_id, LEDGER_TAG_LEN)
+    short(ledger_id, LEDGER_TAG_LEN)
 }
 
 /// Default relay URLs for the network
@@ -2633,7 +2634,7 @@ impl NostrTransport {
             "Broadcast ledger update: ledger={}, seq={}, hash={}",
             ledger_id,
             update.sequence_number,
-            deposits_protocol::head(&hex::encode(update.content_hash), 16)
+            deposits_protocol::short(&hex::encode(update.content_hash), 16)
         );
 
         Ok((event_id, used_created_at))
@@ -2679,8 +2680,8 @@ impl NostrTransport {
         tracing::warn!(
             "Broadcast fraud proof (kind:9101): {:?} against {}... on ledger {}...",
             broadcast.proof.proof_type,
-            deposits_protocol::head(&broadcast.proof.accused, 16),
-            deposits_protocol::head(&broadcast.proof.ledger_id, 16)
+            deposits_protocol::short(&broadcast.proof.accused, 16),
+            deposits_protocol::short(&broadcast.proof.ledger_id, 16)
         );
         Ok(event_id)
     }
@@ -2816,7 +2817,7 @@ impl NostrTransport {
             "Sent ledger request: ledger={}, action={}, event={}",
             ledger_id,
             action,
-            deposits_protocol::head(&event_id, 16)
+            deposits_protocol::short(&event_id, 16)
         );
         metrics::record_request_sent(action);
 
@@ -3426,10 +3427,10 @@ impl NostrTransport {
 
         tracing::debug!(
             "Sent ledger response: request={}, action={}, status={}, event={}",
-            deposits_protocol::head(&request_id, 16),
+            deposits_protocol::short(&request_id, 16),
             action,
             status,
-            deposits_protocol::head(&event_id, 16)
+            deposits_protocol::short(&event_id, 16)
         );
         metrics::record_response_sent(action, success);
 
@@ -3505,7 +3506,7 @@ impl NostrTransport {
             "Published ledger dispute: ledger={}, reason={}, event={}",
             ledger_id,
             reason,
-            deposits_protocol::head(&event_id, 16)
+            deposits_protocol::short(&event_id, 16)
         );
 
         Ok(event_id)
@@ -3591,7 +3592,7 @@ impl NostrTransport {
         {
             let subs = self.active_subscriptions.read().unwrap();
             for lid in ledger_ids {
-                let prefix = deposits_protocol::head(&lid, 16);
+                let prefix = deposits_protocol::short(&lid, 16);
                 let req_key = format!("requests:{}", prefix);
                 let dis_key = format!("disputes:{}", lid);
                 let upd_key = format!("updates:{}", prefix);
@@ -3667,13 +3668,13 @@ impl NostrTransport {
         {
             let mut subs = self.active_subscriptions.write().unwrap();
             for lid in &new_request_ledgers {
-                subs.insert(format!("requests:{}", deposits_protocol::head(&lid, 16)));
+                subs.insert(format!("requests:{}", deposits_protocol::short(&lid, 16)));
             }
             for lid in &new_dispute_ledgers {
                 subs.insert(format!("disputes:{}", lid));
             }
             for lid in &new_update_ledgers {
-                subs.insert(format!("updates:{}", deposits_protocol::head(&lid, 16)));
+                subs.insert(format!("updates:{}", deposits_protocol::short(&lid, 16)));
             }
         }
 
@@ -3752,9 +3753,9 @@ impl NostrTransport {
 
         tracing::info!(
             "Published recovery agreement: ledger={}, dispute={}, event={}",
-            deposits_protocol::head(&ledger_id, 16),
-            deposits_protocol::head(&dispute_event_id, 16),
-            deposits_protocol::head(&event_id, 16)
+            deposits_protocol::short(&ledger_id, 16),
+            deposits_protocol::short(&dispute_event_id, 16),
+            deposits_protocol::short(&event_id, 16)
         );
 
         Ok(event_id)
@@ -3863,9 +3864,9 @@ impl NostrTransport {
 
         tracing::info!(
             "Published custody-lottery reveal: ledger={}, member={}, event={}, preimage_len={}",
-            deposits_protocol::head(&ledger_id, 16),
-            deposits_protocol::head(&member_pubkey_hex, 16),
-            deposits_protocol::head(&event_id, 16),
+            deposits_protocol::short(&ledger_id, 16),
+            deposits_protocol::short(&member_pubkey_hex, 16),
+            deposits_protocol::short(&event_id, 16),
             preimage.len()
         );
 
@@ -4187,8 +4188,8 @@ impl NostrTransport {
 
         tracing::info!(
             "Published ledger advertisement: ledger={}, event={}",
-            deposits_protocol::head(&ad.ledger_id, 16),
-            deposits_protocol::head(&event_id, 16)
+            deposits_protocol::short(&ad.ledger_id, 16),
+            deposits_protocol::short(&event_id, 16)
         );
 
         Ok(event_id)
@@ -4319,8 +4320,8 @@ impl NostrTransport {
         }
         tracing::info!(
             "Retracted ledger advertisement: ledger={}, deletion={}, e-tags={}",
-            deposits_protocol::head(&ledger_id, 16),
-            deposits_protocol::head(&event_id, 16),
+            deposits_protocol::short(&ledger_id, 16),
+            deposits_protocol::short(&event_id, 16),
             matched
         );
         Ok(event_id)
@@ -5488,13 +5489,13 @@ impl NostrTransport {
     /// dramatically reducing bandwidth (from ALL requests to just ~25% per ledger).
     pub async fn subscribe_to_requests(&self, ledger_id: &str) -> Result<(), Error> {
         // Per-ledger subscription to leverage relay-side filtering
-        let sub_key = format!("requests:{}", deposits_protocol::head(&ledger_id, 16));
+        let sub_key = format!("requests:{}", deposits_protocol::short(&ledger_id, 16));
         {
             let subs = self.active_subscriptions.read().unwrap();
             if subs.contains(&sub_key) {
                 tracing::debug!(
                     "Already subscribed to requests for ledger {}",
-                    deposits_protocol::head(&ledger_id, 16)
+                    deposits_protocol::short(&ledger_id, 16)
                 );
                 return Ok(());
             }
@@ -5518,7 +5519,7 @@ impl NostrTransport {
         tracing::debug!(
             "Subscribed to ledger requests (kind {}) for ledger: {}",
             KIND_LEDGER_REQUEST,
-            deposits_protocol::head(&ledger_id, 16)
+            deposits_protocol::short(&ledger_id, 16)
         );
         Ok(())
     }
@@ -5649,18 +5650,18 @@ impl NostrTransport {
         tracing::debug!(
             "Fetched {} response events, looking for request {}",
             events.len(),
-            deposits_protocol::head(&request_id, 16)
+            deposits_protocol::short(&request_id, 16)
         );
 
         for event in events.into_iter() {
             if let Ok(response) = self.process_ledger_response(&event) {
                 tracing::debug!(
                     "Found response for request {}, comparing with {}",
-                    deposits_protocol::head(&response.request_id, 16),
-                    deposits_protocol::head(&request_id, 16)
+                    deposits_protocol::short(&response.request_id, 16),
+                    deposits_protocol::short(&request_id, 16)
                 );
                 if response.request_id == request_id {
-                    tracing::info!("Matched response for request: {}", deposits_protocol::head(&request_id, 16));
+                    tracing::info!("Matched response for request: {}", deposits_protocol::short(&request_id, 16));
                     return Ok(Some(response));
                 }
             }
@@ -5779,7 +5780,7 @@ impl NostrTransport {
             if let Ok(response) = self.process_ledger_response(&event) {
                 tracing::debug!(
                     "  -> response for request: {}...",
-                    deposits_protocol::head(&response.request_id, 16)
+                    deposits_protocol::short(&response.request_id, 16)
                 );
                 responses.push(response);
             }
@@ -6038,7 +6039,7 @@ impl NostrTransport {
             let kind_num_for_span = event.kind.as_u16();
             let _span = tracing::debug_span!(
                 "handle_notification",
-                event_id = deposits_protocol::head(&event_id_short, 16),
+                event_id = deposits_protocol::short(&event_id_short, 16),
                 kind = kind_num_for_span,
             )
             .entered();
@@ -6051,7 +6052,7 @@ impl NostrTransport {
                         .unwrap()
                         .contains(&event_id_bytes)
                 {
-                    tracing::trace!(event_id = deposits_protocol::head(&event_id_short, 16), "dedup'd duplicate");
+                    tracing::trace!(event_id = deposits_protocol::short(&event_id_short, 16), "dedup'd duplicate");
                     return false;
                 }
             }
@@ -6098,7 +6099,10 @@ impl NostrTransport {
                 });
 
                 if !addressed_to_us {
-                    let ledger_id = Self::extract_ledger_id_from_event(&event, kind_num);
+                    let named = || Ok(Self::extract_ledger_id_from_event(&event, kind_num));
+                    let Ok(ledger_id) = decoding(&event, named) else {
+                        return false;
+                    };
                     if let Some(lid) = &ledger_id {
                         if !interested.contains(lid) {
                             if kind_num == KIND_LEDGER_REQUEST {
@@ -6130,7 +6134,7 @@ impl NostrTransport {
                     Err(e) => {
                         tracing::warn!(
                             "process_ledger_request failed for event {}: {}",
-                            deposits_protocol::head(&event.id.to_hex(), 16),
+                            deposits_protocol::short(&event.id.to_hex(), 16),
                             e
                         );
                     }
@@ -6154,8 +6158,8 @@ impl NostrTransport {
                     Err(Error::Protocol(e)) if e == UNDECODABLE => {}
                     Err(e) => tracing::warn!(
                         "Fraud proof event {} from {} dropped: {}",
-                        deposits_protocol::head(&event.id.to_hex(), 16),
-                        deposits_protocol::head(&event.pubkey.to_hex(), 16),
+                        deposits_protocol::short(&event.id.to_hex(), 16),
+                        deposits_protocol::short(&event.pubkey.to_hex(), 16),
                         e
                     ),
                 }
@@ -6249,9 +6253,9 @@ impl NostrTransport {
 
         tracing::trace!(
             "Received ledger update: ledger={}, seq={}, hash={}",
-            deposits_protocol::head(&ledger_id, 16),
+            deposits_protocol::short(&ledger_id, 16),
             update.sequence_number,
-            deposits_protocol::head(&hex::encode(update.content_hash), 16)
+            deposits_protocol::short(&hex::encode(update.content_hash), 16)
         );
 
         Ok(InboundLedgerUpdate {
@@ -6349,7 +6353,7 @@ impl NostrTransport {
                 let content = rumor["content"].as_str().unwrap_or("").to_string();
                 tracing::debug!(
                     "Gift-unwrapped request from {}...",
-                    deposits_protocol::head(&real_sender, 16)
+                    deposits_protocol::short(&real_sender, 16)
                 );
                 (rumor_tags, content, real_sender, true)
             }
@@ -6407,7 +6411,7 @@ impl NostrTransport {
             "Received ledger request: ledger={}, action={}, event={} wrapped={}",
             ledger_id,
             action,
-            deposits_protocol::head(&event.id.to_hex(), 16),
+            deposits_protocol::short(&event.id.to_hex(), 16),
             is_wrapped,
         );
 
@@ -6564,8 +6568,8 @@ impl NostrTransport {
                     .insert(request_id.clone(), responder.to_hex());
                 tracing::warn!(
                     "dropped a response to {}... from {}: not who we asked",
-                    deposits_protocol::head(&request_id, 16),
-                    deposits_protocol::head(&responder.to_hex(), 16)
+                    deposits_protocol::short(&request_id, 16),
+                    deposits_protocol::short(&responder.to_hex(), 16)
                 );
                 return Err(Error::Nostr("response from a stranger".to_string()));
             }
@@ -6573,9 +6577,9 @@ impl NostrTransport {
 
         tracing::trace!(
             "Received ledger response: request={}, status={}, event={}",
-            deposits_protocol::head(&request_id, 16),
+            deposits_protocol::short(&request_id, 16),
             status,
-            deposits_protocol::head(&event.id.to_hex(), 16)
+            deposits_protocol::short(&event.id.to_hex(), 16)
         );
         // Note: action not available in response, using "unknown"
         metrics::record_response_received("unknown", response.success);
@@ -6601,7 +6605,7 @@ impl NostrTransport {
             dispute.ledger_id,
             dispute.reason,
             dispute.disputer_pubkey.get(..16).unwrap_or("?"),
-            deposits_protocol::head(&event.id.to_hex(), 16)
+            deposits_protocol::short(&event.id.to_hex(), 16)
         );
 
         Ok(dispute)
@@ -6624,9 +6628,9 @@ impl NostrTransport {
         tracing::warn!(
             "Received fraud proof: type={:?}, accused={}, ledger={}, from={}",
             broadcast.proof.proof_type,
-            deposits_protocol::head(&broadcast.proof.accused, 16),
-            deposits_protocol::head(&broadcast.proof.ledger_id, 16),
-            deposits_protocol::head(&event.pubkey.to_hex(), 16)
+            deposits_protocol::short(&broadcast.proof.accused, 16),
+            deposits_protocol::short(&broadcast.proof.ledger_id, 16),
+            deposits_protocol::short(&event.pubkey.to_hex(), 16)
         );
 
         Ok(FraudProofEvent {

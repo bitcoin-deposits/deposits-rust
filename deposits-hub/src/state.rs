@@ -202,8 +202,8 @@ impl HubState {
             // stale state field.
             tracing::warn!(
                 "hub.json pubkey ({}) differs from secret-derived pubkey ({}); using secret",
-                deposits_protocol::head(&state.hub_pubkey, 16),
-                deposits_protocol::head(&pubkey_hex, 16),
+                deposits_protocol::short(&state.hub_pubkey, 16),
+                deposits_protocol::short(&pubkey_hex, 16),
             );
             state.hub_pubkey = pubkey_hex;
             state.save(dir)?;

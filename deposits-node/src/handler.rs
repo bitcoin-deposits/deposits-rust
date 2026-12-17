@@ -731,7 +731,7 @@ impl DepositsHandler {
             "{}_{:06}_{}",
             ledger_id,
             fork_seq,
-            deposits_core::head(&hex::encode(operator_pubkey.serialize()), 16)
+            deposits_core::short(&hex::encode(operator_pubkey.serialize()), 16)
         )
     }
 
@@ -777,7 +777,7 @@ impl DepositsHandler {
 
     pub fn find_our_fork(&self, ledger_id: &str) -> Option<String> {
         use deposits_core::types::DisputeState;
-        let ours = deposits_core::head(&hex::encode(self.our_node_id.serialize()), 16).to_string();
+        let ours = deposits_core::short(&hex::encode(self.our_node_id.serialize()), 16).to_string();
         let ledgers = self.ledgers.lock().unwrap();
         // A fork of a dispute the ledger has left behind never hides the one in the current dispute.
         let start = custody_start(&ledgers, ledger_id);
@@ -924,8 +924,8 @@ impl DepositsHandler {
         self.persist_ledger_to_disk(ledger_id)?;
         tracing::info!(
             "Promoted resolved dispute fork {} to operate base ledger {} as new custodian",
-            deposits_core::head(&fork_key, 32),
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&fork_key, 32),
+            deposits_core::short(&ledger_id, 16),
         );
         Ok(true)
     }
@@ -1368,14 +1368,14 @@ impl DepositsHandler {
                 match w.finish(last_state_line.as_deref()) {
                     Ok((before, after)) => tracing::info!(
                         "ledger log {}…: dropped {} superseded State rows, {} -> {} bytes",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         state_rows - 1,
                         before,
                         after
                     ),
                     Err(e) => tracing::warn!(
                         "ledger log {}…: State-row strip abandoned: {}",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         e
                     ),
                 }
@@ -1576,7 +1576,7 @@ impl DepositsHandler {
 
         tracing::info!(
             "[PROFILE] load {}…: read+parse {:?}, decode+replay {} ops {:?}",
-            deposits_core::head(&ledger_id, 16),
+            deposits_core::short(&ledger_id, 16),
             parsed_in,
             replayed,
             t_replay.elapsed()
@@ -1673,7 +1673,7 @@ impl DepositsHandler {
         if hex::encode(sha256::Hash::hash(&state_bytes).to_byte_array()) != digest {
             tracing::warn!(
                 "checkpoint for {}…: digest mismatch, ignored",
-                deposits_core::head(&ledger_id, 16)
+                deposits_core::short(&ledger_id, 16)
             );
             return;
         }
@@ -1688,7 +1688,7 @@ impl DepositsHandler {
         if !on_chain || state.sequence != seq {
             tracing::warn!(
                 "checkpoint for {}… at seq {} is not on this chain; ignored",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 seq
             );
             return;
@@ -1715,7 +1715,7 @@ impl DepositsHandler {
         save: Option<&deposits_core::ledger::VerifiedCheckpoint>,
     ) {
         use deposits_core::ledger::CheckpointOutcome as C;
-        let short = deposits_core::head(&ledger_id, 16);
+        let short = deposits_core::short(&ledger_id, 16);
         match outcome {
             C::NotDue => return,
             C::Taken => tracing::debug!("checkpoint {}…: verified", short),
@@ -1942,7 +1942,7 @@ impl DepositsHandler {
                 if disk_tip > mem_tip {
                     tracing::debug!(
                         "Reloaded ledger {}... from disk (seq {} -> {}, {} entries)",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         mem_tip,
                         disk_tip,
                         disk_len
@@ -1962,7 +1962,7 @@ impl DepositsHandler {
                 // New ledger — all updates are new
                 tracing::debug!(
                     "Discovered new ledger {}... ({} entries)",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     disk_len
                 );
                 for update in &disk_ledger.history {
@@ -2771,7 +2771,7 @@ impl DepositsHandler {
     /// On subsequent saves, only appends new Update lines to the JSONL file.
     /// State line is written every 100 appends (not every time) to reduce file bloat.
     /// Full compaction (rewrite) triggers every 1000 appends to cap file size.
-    #[tracing::instrument(name = "persist_ledger_to_disk", skip(self), fields(ledger = deposits_core::head(&ledger_id, 16)))]
+    #[tracing::instrument(name = "persist_ledger_to_disk", skip(self), fields(ledger = deposits_core::short(&ledger_id, 16)))]
     pub fn persist_ledger_to_disk(&self, ledger_id: &str) -> Result<(), String> {
         self.persist_ledger_durable(ledger_id, false)
     }
@@ -3850,7 +3850,7 @@ impl DepositsHandler {
             if new_updates.is_empty() {
                 tracing::info!(
                     "Ledger {} already up to date (seq {})",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     local_seq
                 );
                 return Ok((report, ledger_arc));
@@ -3862,7 +3862,7 @@ impl DepositsHandler {
 
             tracing::info!(
                 "Ledger {} exists with {} entries, applying {} new updates",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 local_seq,
                 sorted_updates.len()
             );
@@ -4206,7 +4206,7 @@ impl DepositsHandler {
         if next.peek().is_some() && next.all(|u| u.previous_hash != local_tip_hash) {
             tracing::error!(
                 "adopt_owned_updates {}…: relay diverges from our tip at seq {} — not adopting (manual reconciliation needed)",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 local_next_seq,
             );
             return 0;
@@ -4224,7 +4224,7 @@ impl DepositsHandler {
                         .unwrap_or(0);
                     tracing::info!(
                         "adopt_owned_updates {}…: adopted {} cosigned update(s) from relay, tip now seq {}",
-                        deposits_core::head(&ledger_id, 16),
+                        deposits_core::short(&ledger_id, 16),
                         applied,
                         tip,
                     );
@@ -4234,7 +4234,7 @@ impl DepositsHandler {
             Err(e) => {
                 tracing::warn!(
                     "adopt_owned_updates {}…: apply failed: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     e
                 );
                 0

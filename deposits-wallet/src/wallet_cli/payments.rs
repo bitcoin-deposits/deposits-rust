@@ -141,7 +141,7 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     println!("Withdrawal Request");
     println!("==================");
     println!("  Alias: {}", alias);
-    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     println!("  Amount: {} sats", amount_sats);
     println!("  Fee: {} sats", fee_sats);
     println!("  To: {}", destination);
@@ -164,7 +164,7 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         .request(ledger_id, "withdraw", request_params)
         .await?;
 
-    println!("  Request ID: {}...", deposits_core::head(&request_id, 16));
+    println!("  Request ID: {}...", deposits_core::short(&request_id, 16));
     println!();
 
     // Wait for response using real-time subscription
@@ -391,7 +391,7 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("  Fee:         {} msats", fee_msats);
     println!(
         "  Hash Lock:   {}...{}",
-        deposits_core::head(&hash_hex, 8),
+        deposits_core::short(&hash_hex, 8),
         deposits_core::tail(&hash_hex, 8)
     );
     println!("  Timeout:     block {}", timeout_height);
@@ -421,7 +421,7 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
         .request(ledger_id, "transfer_lock", request_params)
         .await?;
 
-    println!("  Request ID: {}...", deposits_core::head(&request_id, 16));
+    println!("  Request ID: {}...", deposits_core::short(&request_id, 16));
     println!();
 
     // Wait for response using real-time subscription (much faster than polling)
@@ -511,8 +511,8 @@ pub async fn transfer_complete(args: &[String]) -> Result<(), Box<dyn std::error
         }
         println!("Transfer Complete Request (HTLC)");
         println!("================================");
-        println!("  Transfer ID: {}...", deposits_core::head(&transfer_id_hex, 16));
-        println!("  Preimage:    {}...", deposits_core::head(&preimage_hex, 16));
+        println!("  Transfer ID: {}...", deposits_core::short(&transfer_id_hex, 16));
+        println!("  Preimage:    {}...", deposits_core::short(&preimage_hex, 16));
         println!();
         serde_json::json!({
             "transfer_id": transfer_id_hex,
@@ -535,8 +535,8 @@ pub async fn transfer_complete(args: &[String]) -> Result<(), Box<dyn std::error
         })?;
         println!("Transfer Complete Request (PTLC)");
         println!("================================");
-        println!("  Transfer ID: {}...", deposits_core::head(&transfer_id_hex, 16));
-        println!("  Scalar:      {}...", deposits_core::head(&scalar_hex, 16));
+        println!("  Transfer ID: {}...", deposits_core::short(&transfer_id_hex, 16));
+        println!("  Scalar:      {}...", deposits_core::short(&scalar_hex, 16));
         println!();
         serde_json::json!({
             "transfer_id": transfer_id_hex,
@@ -564,7 +564,7 @@ pub async fn transfer_complete(args: &[String]) -> Result<(), Box<dyn std::error
         .request(&ledger_id, "transfer_complete", request_params)
         .await?;
 
-    println!("  Request ID: {}...", deposits_core::head(&request_id, 16));
+    println!("  Request ID: {}...", deposits_core::short(&request_id, 16));
     println!();
 
     // Wait for response using real-time subscription (much faster than polling)
@@ -724,14 +724,14 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
                 format!(
                     "--ptlc requires advertised capabilities, but no Kind 39100 ad found for {} ledger {}",
                     which,
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                 )
             })?;
             if !ad.capabilities.supports_obligation("pointlock") {
                 return Err(format!(
                     "--ptlc requires the {} operator to advertise the `pointlock` capability; their Kind 39100 ad on ledger {} does not. Re-run without --ptlc to use HTLC, or pick a different operator.",
                     which,
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                 ).into());
             }
         }
@@ -749,8 +749,8 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
         .ok_or_else(|| {
             format!(
                 "No courier bridges {} and {}. Run 'discover' to check available couriers.",
-                deposits_core::head(&from_ledger, 8),
-                deposits_core::head(&to_ledger, 8)
+                deposits_core::short(&from_ledger, 8),
+                deposits_core::short(&to_ledger, 8)
             )
         })?;
 
@@ -769,7 +769,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let route_fee = fee_in + fee_out;
     let forward = amount_msats.saturating_sub(route_fee);
 
-    println!("  Courier: {}...", deposits_core::head(&courier.agent_pubkey, 16));
+    println!("  Courier: {}...", deposits_core::short(&courier.agent_pubkey, 16));
     println!(
         "  Route fee: {} msats (in={}, out={})",
         route_fee, fee_in, fee_out
@@ -1184,7 +1184,7 @@ pub async fn spread_deposits(args: &[String]) -> Result<(), Box<dyn std::error::
             println!(
                 "  {} ({}...): already have deposit, skipping",
                 name,
-                deposits_core::head(&ledger_id, 8)
+                deposits_core::short(&ledger_id, 8)
             );
             skipped += 1;
             continue;
@@ -1195,12 +1195,12 @@ pub async fn spread_deposits(args: &[String]) -> Result<(), Box<dyn std::error::
         } else {
             per_deposit
         };
-        let alias = format!("{}-{}", name.to_lowercase(), deposits_core::head(&ledger_id, 4));
+        let alias = format!("{}-{}", name.to_lowercase(), deposits_core::short(&ledger_id, 4));
 
         println!(
             "  {} ({}...): opening {} sats as '{}'...",
             name,
-            deposits_core::head(&ledger_id, 8),
+            deposits_core::short(&ledger_id, 8),
             deposit_amount,
             alias
         );
@@ -1561,7 +1561,7 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
 
     println!("Paying Lightning invoice...");
     println!("  Alias: {}", alias);
-    println!("  Invoice: {}...", deposits_core::head(&invoice, 40));
+    println!("  Invoice: {}...", deposits_core::short(&invoice, 40));
     println!("  Amount: {} msats", amount_msats);
     println!(
         "  Fee budget: {} msats (routing + operator margin)",
@@ -1710,7 +1710,7 @@ pub async fn show_history(args: &[String]) -> Result<(), Box<dyn std::error::Err
     // published under the ledger's tag, whatever author filter it was asked to apply.
     let view = super::ledger_view(&transport, &ledger_id).await;
     view.require("show a history of it")?;
-    println!("Ledger {}...: {}", deposits_core::head(&ledger_id, 16), view.standing());
+    println!("Ledger {}...: {}", deposits_core::short(&ledger_id, 16), view.standing());
     let updates: Vec<&deposits_core::SignedLedgerUpdate> = view
         .ops()
         .into_iter()
@@ -2025,7 +2025,7 @@ fn short(s: &str) -> String {
     if s.len() <= 12 {
         s.to_string()
     } else {
-        format!("{}…", deposits_core::head(&s, 12))
+        format!("{}…", deposits_core::short(&s, 12))
     }
 }
 
@@ -2155,7 +2155,7 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let ad = super::operator_ad(&transport, &ledger_id)
         .await?
-        .ok_or_else(|| format!("No advertisement for ledger {}", deposits_core::head(&ledger_id, 16)))?;
+        .ok_or_else(|| format!("No advertisement for ledger {}", deposits_core::short(&ledger_id, 16)))?;
 
     if ad.current_block == 0 {
         return Err("Operator did not advertise a chain tip; cannot pick timeout.".into());
@@ -2401,7 +2401,7 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
     // 2. issue_hold_invoice (DEP-04 §Bridge request envelopes).
     println!(
         "Requesting hold invoice from bridge {}…",
-        deposits_core::head(&bridge_pk, 16)
+        deposits_core::short(&bridge_pk, 16)
     );
     let req = serde_json::json!({
         "ledger_id": ledger_id,
@@ -2611,7 +2611,7 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     // 1. quote_invoice (DEP-04 §Bridge request envelopes).
     println!(
         "Quoting invoice with bridge {}…",
-        deposits_core::head(&bridge_pk, 16)
+        deposits_core::short(&bridge_pk, 16)
     );
     let req = serde_json::json!({
         "ledger_id": ledger_id,
@@ -2657,7 +2657,7 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     // window past the LN tip; pad a little so propagation can't undercut it.
     let ad = super::operator_ad(&transport, &ledger_id)
         .await?
-        .ok_or_else(|| format!("No advertisement for ledger {}", deposits_core::head(&ledger_id, 16)))?;
+        .ok_or_else(|| format!("No advertisement for ledger {}", deposits_core::short(&ledger_id, 16)))?;
     if ad.current_block == 0 {
         return Err("Operator did not advertise a chain tip; cannot pick timeout.".into());
     }

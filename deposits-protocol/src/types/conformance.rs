@@ -245,7 +245,7 @@ impl std::fmt::Display for ConformanceViolation {
                 f,
                 "{}: balance commitment for deposit {} declared ({}, {}) but replayed state is ({}, {})",
                 operation,
-                crate::head(&deposit_id, 16),
+                crate::short(&deposit_id, 16),
                 declared_balance,
                 declared_locked,
                 actual_balance,
@@ -258,7 +258,7 @@ impl std::fmt::Display for ConformanceViolation {
                 f,
                 "{}: missing required balance commitment for deposit {} (balance-commit-v4)",
                 operation,
-                crate::head(&deposit_id, 16),
+                crate::short(&deposit_id, 16),
             ),
         }
     }

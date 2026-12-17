@@ -2146,14 +2146,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!(
                         "[{}] ledger-wpkh {}… (account {}): {} input(s) total {} sats",
                         op.name,
-                        deposits_core::head(&ledger_id_str, 16),
+                        deposits_core::short(&ledger_id_str, 16),
                         account,
                         utxos.len(),
                         utxos.iter().map(|(_, a, _)| *a).sum::<u64>(),
                     );
                     wpkh_attempted += 1;
                     if let Err(e) = sweep_wpkh_inputs(
-                        &format!("{} ledger-wpkh {}…", op.name, deposits_core::head(&ledger_id_str, 16)),
+                        &format!("{} ledger-wpkh {}…", op.name, deposits_core::short(&ledger_id_str, 16)),
                         utxos,
                         &destination_script,
                         &args.esplora,
@@ -2168,7 +2168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!(
                         "[{}] ledger-wpkh {}… scan failed: {}",
                         op.name,
-                        deposits_core::head(&ledger_id_str, 16),
+                        deposits_core::short(&ledger_id_str, 16),
                         e
                     );
                     wpkh_errors += 1;

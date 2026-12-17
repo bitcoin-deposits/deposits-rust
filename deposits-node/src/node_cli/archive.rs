@@ -459,7 +459,7 @@ async fn sync_pass(transport: &NostrTransport, archive_dir: &PathBuf, backfill: 
         if dropped > 0 {
             tracing::warn!(
                 "archive: ledger {}… dropped {} update(s) from main chain: {}",
-                deposits_core::head(&ledger_id, 16),
+                deposits_core::short(&ledger_id, 16),
                 dropped,
                 main_result.stopped_reason.as_deref().unwrap_or("?"),
             );
@@ -476,7 +476,7 @@ async fn sync_pass(transport: &NostrTransport, archive_dir: &PathBuf, backfill: 
                     if n > 0 {
                         tracing::info!(
                             "archive: ledger {}… archived {} new update(s) (chain len {})",
-                            deposits_core::head(&ledger_id, 16),
+                            deposits_core::short(&ledger_id, 16),
                             n,
                             main_result.accepted.len(),
                         );
@@ -484,7 +484,7 @@ async fn sync_pass(transport: &NostrTransport, archive_dir: &PathBuf, backfill: 
                 }
                 Err(e) => tracing::error!(
                     "archive: failed to persist ledger {}: {}",
-                    deposits_core::head(&ledger_id, 16),
+                    deposits_core::short(&ledger_id, 16),
                     e
                 ),
             }
@@ -519,7 +519,7 @@ async fn sync_pass(transport: &NostrTransport, archive_dir: &PathBuf, backfill: 
             if fdrop > 0 {
                 tracing::warn!(
                     "archive: fork {}… dropped {} update(s): {}",
-                    deposits_core::head(&fork_key, 24),
+                    deposits_core::short(&fork_key, 24),
                     fdrop,
                     fork_result.stopped_reason.as_deref().unwrap_or("?"),
                 );
@@ -534,7 +534,7 @@ async fn sync_pass(transport: &NostrTransport, archive_dir: &PathBuf, backfill: 
                         stats.forks_archived += 1;
                         tracing::info!(
                             "archive: fork {}… archived {} dispute update(s)",
-                            deposits_core::head(&fork_key, 24),
+                            deposits_core::short(&fork_key, 24),
                             n
                         );
                     }
@@ -557,7 +557,7 @@ async fn sync_pass(transport: &NostrTransport, archive_dir: &PathBuf, backfill: 
                     tracing::info!(
                         "archive: kept fraud proof {:?} on ledger {}…",
                         b.proof.proof_type,
-                        deposits_core::head(&b.proof.ledger_id, 16),
+                        deposits_core::short(&b.proof.ledger_id, 16),
                     );
                 }
             }
@@ -638,7 +638,7 @@ async fn backfill_relay(
         // What does the relay hold for this (base or fork) ledger right now?
         // Fork branches carry the base ledger's `#d` tag, so query by the base
         // ledger id (the 64-hex prefix of the key).
-        let base_id = deposits_core::head(&key, 64);
+        let base_id = deposits_core::short(&key, 64);
         let relay_updates = fetch_updates_paginated(transport, Some(base_id)).await;
         let relay_present: HashSet<[u8; 32]> =
             relay_updates.iter().map(|u| u.content_hash).collect();
@@ -653,7 +653,7 @@ async fn backfill_relay(
         }
         tracing::info!(
             "archive: backfilling {}… — relay holds {} of {} archived update(s), re-publishing {}",
-            deposits_core::head(&key, 24),
+            deposits_core::short(&key, 24),
             relay_present.len(),
             archived.len(),
             to_publish.len(),
@@ -668,7 +668,7 @@ async fn backfill_relay(
                 }
                 Err(e) => tracing::warn!(
                     "archive: backfill re-publish of {}… seq={} failed: {}",
-                    deposits_core::head(&key, 16),
+                    deposits_core::short(&key, 16),
                     update.sequence_number,
                     e
                 ),

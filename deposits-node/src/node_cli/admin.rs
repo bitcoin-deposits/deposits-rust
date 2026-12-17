@@ -269,7 +269,7 @@ async fn buffer_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         println!("  [{}] {} sats ({} locked)", idx, bal / 1000, locked / 1000);
         println!("       deposit_id: {}", did);
         println!("       pubkey:     {}", pk);
-        println!("       ledger:     {}...", deposits_core::head(&lid, 16));
+        println!("       ledger:     {}...", deposits_core::short(&lid, 16));
     }
 
     Ok(())

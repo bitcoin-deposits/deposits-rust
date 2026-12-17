@@ -1,5 +1,5 @@
 //! The workspace's lint against `&text[..n]` (Cargo.toml), run where the tests are: what a stranger
-//! wrote is cut with `head`, which cannot panic. `bin/cut-text.py` rewrites new ones.
+//! wrote is cut with `short`, which cannot panic. `bin/cut-text.py` rewrites new ones.
 
 use std::process::Command;
 

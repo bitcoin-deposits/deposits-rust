@@ -432,7 +432,7 @@ impl Node {
                             .await
                             .map_err(|e| e.to_string())?;
                     if !all {
-                        tracing::warn!("{}: more at seq {} than we read", deposits_core::head(&id, 16), seq + 1);
+                        tracing::warn!("{}: more at seq {} than we read", deposits_core::short(&id, 16), seq + 1);
                     }
                     Ok(updates.iter().any(|u| u.operator_id == operator))
                 })
@@ -446,7 +446,7 @@ impl Node {
                 Some(replica_behind_relay(seq, newest))
             }
             Ok(Ok(Err(e))) => {
-                tracing::warn!("is {} past its expiry? {}", deposits_core::head(&ledger_id, 16), e);
+                tracing::warn!("is {} past its expiry? {}", deposits_core::short(&ledger_id, 16), e);
                 None
             }
             Ok(Err(_)) => None,
@@ -649,7 +649,7 @@ impl Node {
                     {
                         return None;
                     }
-                    let base_id = deposits_core::head(&key, 64).to_string();
+                    let base_id = deposits_core::short(&key, 64).to_string();
                     let base = ledgers.get(&base_id);
                     // A fork of a ledger we operate is void (DEP-06 §Enter), never
                     // yielded: its DisputeYield would be another update under our
