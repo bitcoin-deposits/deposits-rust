@@ -807,6 +807,8 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         "  Fee: {} msats, timeouts: left +{} / right +{} blocks",
         resp.fee_msats, resp.timeout_left_blocks, resp.timeout_right_blocks
     );
+    super::fee_allowed("the maker", resp.fee_msats, amount_msats)?;
+    super::lock_allowed("the maker", resp.timeout_right_blocks.into())?;
     let maker_dest_hex = resp
         .maker_dest_deposit_id
         .as_deref()

@@ -805,9 +805,11 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
         .iter()
         .find(|l| l.ledger_id == to_ledger)
         .unwrap();
-    let fee_in = src_entry.fee_in_fixed_msats + amount_msats * src_entry.fee_in_rate_bps / 10000;
-    let fee_out = dst_entry.fee_out_fixed_msats + amount_msats * dst_entry.fee_out_rate_bps / 10000;
-    let route_fee = fee_in + fee_out;
+    let fee = |fixed: u64, bps: u64| fixed.saturating_add(amount_msats.saturating_mul(bps) / 10000);
+    let fee_in = fee(src_entry.fee_in_fixed_msats, src_entry.fee_in_rate_bps);
+    let fee_out = fee(dst_entry.fee_out_fixed_msats, dst_entry.fee_out_rate_bps);
+    let route_fee = fee_in.saturating_add(fee_out);
+    super::fee_allowed("the courier", route_fee, amount_msats)?;
     let forward = amount_msats.saturating_sub(route_fee);
 
     println!("  Courier: {}...", &courier.agent_pubkey[..16]);
@@ -1560,7 +1562,8 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     };
     let fee_msats = match quoted_total {
         Some(total) => {
-            let buffered = total + total / 5;
+            let buffered = total.saturating_add(total / 5);
+            super::fee_allowed("the operator's estimate of the Lightning route", buffered, amount_msats)?;
             println!(
                 "  Quote: ~{} msats routing+margin (+20% buffer = {})",
                 total, buffered
@@ -2698,7 +2701,9 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .ok_or("Missing bridge_deposit_id")?
         .to_string();
     let service_fee = result["service_fee_msats"].as_u64().unwrap_or(0);
-    let min_lock_window = result["min_lock_window_blocks"].as_u64().unwrap_or(18) as u32;
+    super::fee_allowed("the bridge", service_fee, invoice_msats)?;
+    let min_lock_window = result["min_lock_window_blocks"].as_u64().unwrap_or(18);
+    let min_lock_window = super::lock_allowed("the bridge", min_lock_window)?;
 
     let dest_id: [u8; 16] = {
         let bytes = hex::decode(&bridge_deposit_hex)?;

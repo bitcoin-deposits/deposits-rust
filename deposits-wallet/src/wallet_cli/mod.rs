@@ -142,6 +142,8 @@ pub fn print_usage(program: &str) {
     eprintln!(
         "  --esplora <url>     Esplora server to take the block height from (or WALLET_ESPLORA)"
     );
+    eprintln!("  --max-fee <sats>    The most to pay a courier, a bridge, a swap's maker or for a");
+    eprintln!("                      Lightning route (default: 5% of the payment, at least 10)");
     eprintln!("  --seed <hex>        Wallet seed (32 bytes hex)");
     eprintln!("  --alias <name>      Local alias for the deposit (for open command)");
     eprintln!("  --nsec-file <path>  Override Nostr identity. The file must contain an");
@@ -219,6 +221,7 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
     };
     let mut explicit_relay = false;
     let mut esplora = std::env::var("WALLET_ESPLORA").ok();
+    let mut max_fee = None;
     let mut nostr_nsec: Option<SecretKey> = None;
     let mut subkey_account: Option<String> = None;
     let mut subkey_attestation: Option<String> = None;
@@ -226,6 +229,10 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--max-fee" if i + 1 < args.len() => {
+                max_fee = Some(args[i + 1].parse().map_err(|_| "--max-fee takes a number of sats")?);
+                i += 1;
+            }
             "--seed" if i + 1 < args.len() => {
                 let seed_hex = &args[i + 1];
                 let seed_bytes = hex::decode(seed_hex)?;
@@ -330,6 +337,9 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
     }
 
     let _ = DATA_DIR.set(data_dir.clone());
+    if let Some(sats) = max_fee {
+        let _ = MAX_FEE.set(sats);
+    }
     if let Some(url) = esplora.filter(|u| !u.is_empty()) {
         let _ = ESPLORA.set(url);
     }
@@ -475,6 +485,44 @@ pub fn save_deposit_key_index(
 pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// See [`explorer_tip`].
 static ESPLORA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// `--max-fee`, in sats. See [`fee_within`].
+static MAX_FEE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// What somebody else asks for carrying `amount_msats` (a courier, a bridge, a swap's maker, an
+/// operator's estimate of a Lightning route), or why it is not paid. Each names its own fee, and some
+/// are found by an advertisement anyone can publish: past 5% (or 10 sats, for a small payment) the user
+/// has to allow it with `--max-fee`.
+pub fn fee_within(whose: &str, fee_msats: u64, amount_msats: u64, max_sats: Option<u64>) -> Result<(), String> {
+    let most = match max_sats {
+        Some(sats) => sats.saturating_mul(1000),
+        None => (amount_msats / 20).max(10_000),
+    };
+    if fee_msats <= most {
+        return Ok(());
+    }
+    let sats = fee_msats.div_ceil(1000);
+    Err(format!(
+        "nothing sent: {whose} asks {sats} sats for {} sats, and the most allowed is {}. \
+         --max-fee {sats} allows it.",
+        amount_msats / 1000,
+        most / 1000
+    ))
+}
+
+/// [`fee_within`], going by the `--max-fee` this run was given.
+pub fn fee_allowed(whose: &str, fee_msats: u64, amount_msats: u64) -> Result<(), String> {
+    fee_within(whose, fee_msats, amount_msats, MAX_FEE.get().copied())
+}
+
+/// The longest another party may have our money locked for a payment: a week of blocks.
+pub const MAX_LOCK_BLOCKS: u32 = 1008;
+
+/// Whether to lock for `blocks`, as `whose` asks, else why not.
+pub fn lock_allowed(whose: &str, blocks: u64) -> Result<u32, String> {
+    (u32::try_from(blocks).ok().filter(|b| *b <= MAX_LOCK_BLOCKS)).ok_or_else(|| {
+        format!("nothing sent: {whose} wants the money locked for {blocks} blocks; {MAX_LOCK_BLOCKS} is the most.")
+    })
+}
 
 /// Whether `ledger_id` was read over `transport` and could not be verified: what an operator
 /// said of it is then kept and shown as unverified.
@@ -814,4 +862,24 @@ pub fn offer_vouched(
 /// `QuorumAddMember` read off a relay proves nothing: anyone can sign one.
 pub fn verify_quorum_membership(view: &view::LedgerView, cosigner_pubkey: &PublicKey) -> bool {
     view.is_member(cosigner_pubkey)
+}
+
+#[cfg(test)]
+mod fee_tests {
+    use super::{fee_within, lock_allowed};
+
+    #[test]
+    fn no_one_names_a_fee_the_user_did_not_allow() {
+        // what a stranger's bridge asked of the web wallet: 981,000 sats to pay 1,000
+        let why = fee_within("the bridge", 980_000_000, 1_000_000, None).unwrap_err();
+        assert!(why.contains("--max-fee 980000") && why.contains("nothing sent"), "{why}");
+        assert!(fee_within("x", 50_000_000, 1_000_000_000, None).is_ok());
+        assert!(fee_within("x", 50_000_001, 1_000_000_000, None).is_err());
+        assert!(fee_within("x", 10_000, 1_000, None).is_ok() && fee_within("x", 10_001, 1_000, None).is_err());
+        assert!(fee_within("x", 980_000_000, 1_000_000, Some(980_000)).is_ok());
+        assert!(fee_within("x", 1, 1_000_000_000, Some(0)).is_err());
+        assert!(fee_within("x", u64::MAX, u64::MAX, None).is_err());
+        assert_eq!(lock_allowed("x", 1008), Ok(1008));
+        assert!(lock_allowed("x", 1009).is_err() && lock_allowed("x", 1 << 32).is_err());
+    }
 }
