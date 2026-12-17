@@ -231,14 +231,15 @@ impl LedgerView {
         }
         // A minute of overlap: relays index by second and clocks differ.
         let since = self.newest.map(|t| t.saturating_sub(60));
-        self.fetch(transport, since).await;
-        // Something read lies past the chain's end: either a stranger's, or ours with a hole
+        let fresh = self.fetch(transport, since).await;
+        // Something just read lies past the chain's end: either a stranger's, or ours with a hole
         // before it (a kept file cut short, a relay that was behind). Read it all once more.
         let tip = self.verified().map(|l| l.state.sequence);
-        if since.is_some()
-            && (self.chain.others().iter()).any(|u| tip.is_none_or(|t| u.sequence_number > t))
-        {
+        let past = |u: &SignedLedgerUpdate| tip.is_none_or(|t| u.sequence_number > t);
+        let newly = |u: &SignedLedgerUpdate| self.kept.judged.is_none() || fresh.contains(&u.chain_hash());
+        if since.is_some() && self.chain.others().iter().any(|u| past(u) && newly(u)) {
             self.fetch(transport, None).await;
+            self.kept.unkept = true;
         }
         self.store_state();
         self.name_responders(transport).await;
@@ -475,7 +476,8 @@ impl LedgerView {
         }
     }
 
-    async fn fetch(&mut self, transport: &NostrTransport, since: Option<u64>) {
+    /// Read what was published since `since`, or everything. The hashes of what was new.
+    async fn fetch(&mut self, transport: &NostrTransport, since: Option<u64>) -> HashSet<[u8; 32]> {
         match transport
             .fetch_ledger_updates_since(&self.ledger_id, since)
             .await
@@ -486,10 +488,13 @@ impl LedgerView {
                 // after would never be asked for.
                 self.newest = self.newest.max(newest.map(|t| t.min(unix_now())));
                 self.store(&fresh);
-                if !fresh.is_empty() && self.chain.add(fresh) {
+                let (n, new) = (fresh.len(), fresh.iter().map(|u| u.chain_hash()).collect());
+                if n > 0 && self.chain.add(fresh) {
+                    tracing::debug!("{}: all judged again for {n} more", self.ledger_id);
                     self.kept.unkept = true;
                 }
                 self.unread = None;
+                return new;
             }
             Err(e) => {
                 if self.chain.ledger().is_err() && self.chain.others().is_empty() {
@@ -497,6 +502,7 @@ impl LedgerView {
                 }
             }
         }
+        HashSet::new()
     }
 
     /// `<data>/chains/<ledger>.log`: one update a line, appended as read; `.at`: the newest
@@ -532,6 +538,12 @@ impl LedgerView {
             }
             line.clear();
         }
+        tracing::debug!(
+            "{}: {} updates kept judged, {} beside them",
+            self.ledger_id,
+            known.len(),
+            rest.len()
+        );
         if let Some(s) = state {
             if self.kept.judged == Some((s.bytes, s.sha256)) {
                 let known = self.fresh(std::mem::take(&mut known));
