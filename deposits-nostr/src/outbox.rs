@@ -30,7 +30,6 @@ struct Waiting {
     /// How often it was sent.
     times: u32,
     due: Instant,
-    refused: bool,
 }
 
 #[derive(Default)]
@@ -40,6 +39,8 @@ struct Queue {
     places: HashMap<EventId, u64>,
     bytes: usize,
     next: u64,
+    /// When it was last said that the relay did not take something; none once it has everything.
+    said: Option<Instant>,
 }
 
 impl Queue {
@@ -47,6 +48,19 @@ impl Queue {
         let gone = self.waiting.remove(&self.places.remove(id)?)?;
         self.bytes -= gone.event.content.len();
         Some(gone)
+    }
+
+    /// At most once a minute for a relay.
+    fn complain(&mut self, relay: &str, of: &(String, u64), why: &str, now: Instant) {
+        if self.said.is_none_or(|at| now >= at + Duration::from_secs(60)) {
+            self.said = Some(now);
+            tracing::warn!(
+                "{relay} {why}: seq {} of ledger {}; {} update(s) wait for it",
+                of.1,
+                &of.0[..16.min(of.0.len())],
+                self.waiting.len()
+            );
+        }
     }
 }
 
@@ -62,41 +76,28 @@ impl Queues {
         }
         q.places.insert(event.id, q.next);
         q.bytes += event.content.len();
-        let waiting = Waiting { event: event.clone(), of, times: 1, due: now + WAITS.0, refused: false };
+        let waiting = Waiting { event: event.clone(), of, times: 1, due: now + WAITS.0 };
         q.waiting.insert(q.next, waiting);
         q.next += 1;
         while q.waiting.len() > MOST || q.bytes > MOST_BYTES {
             let Some((_, first)) = q.waiting.first_key_value() else { break };
-            let id = first.event.id;
-            tracing::warn!(
-                "{relay} confirms too little: no longer waiting for it to take seq {} of ledger {}",
-                first.of.1,
-                &first.of.0[..16.min(first.of.0.len())]
-            );
+            let (id, of) = (first.event.id, first.of.clone());
+            q.complain(relay, &of, "confirms too little, and is no longer sent some", now);
             q.remove(&id);
         }
     }
 
     /// `relay` took the event, or did not and said why.
-    fn answered(&mut self, relay: &str, id: &EventId, took: bool, why: &str) {
+    fn answered(&mut self, relay: &str, id: &EventId, took: bool, why: &str, now: Instant) {
         let Some(q) = self.0.get_mut(relay) else { return };
         if took {
-            if let Some(w) = q.remove(id).filter(|w| w.times > 1) {
-                tracing::info!(
-                    "{relay} has seq {} of ledger {} now, sent {} times",
-                    w.of.1,
-                    &w.of.0[..16.min(w.of.0.len())],
-                    w.times
-                );
+            q.remove(id);
+            if q.waiting.is_empty() && q.said.take().is_some() {
+                tracing::info!("{relay} has taken every update now");
             }
-        } else if let Some(w) = q.places.get(id).and_then(|at| q.waiting.get_mut(at)) {
-            if !std::mem::replace(&mut w.refused, true) {
-                tracing::warn!(
-                    "{relay} refused seq {} of ledger {}: {why}; it is sent again later",
-                    w.of.1,
-                    &w.of.0[..16.min(w.of.0.len())]
-                );
-            }
+        } else if let Some(w) = q.places.get(id).and_then(|at| q.waiting.get(at)) {
+            let of = w.of.clone();
+            q.complain(relay, &of, &format!("refused ({why}), it is sent again later"), now);
         }
     }
 
@@ -104,11 +105,16 @@ impl Queues {
     fn due(&mut self, now: Instant) -> Vec<(String, Event)> {
         let mut again = Vec::new();
         for (relay, q) in &mut self.0 {
+            let mut late = None;
             let due = q.waiting.values_mut().filter(|w| w.due <= now);
             for w in due.take(AT_ONCE) {
+                late.get_or_insert_with(|| w.of.clone());
                 w.due = now + (WAITS.0 * (1 << w.times.min(12))).min(WAITS.1);
                 w.times += 1;
                 again.push((relay.clone(), w.event.clone()));
+            }
+            if let Some(of) = late {
+                q.complain(relay, &of, "has not confirmed, it is sent again", now);
             }
         }
         again
@@ -180,7 +186,7 @@ async fn confirm(client: Client, queues: Arc<Mutex<Queues>>) {
                 Ok(RelayPoolNotification::Message {
                     relay_url,
                     message: RelayMessage::Ok { event_id, status, message },
-                }) => queues.lock().unwrap().answered(relay_url.as_str(), &event_id, status, &message),
+                }) => queues.lock().unwrap().answered(relay_url.as_str(), &event_id, status, &message, Instant::now()),
                 // (a confirmation missed has the event sent once more, and confirmed again)
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return,
@@ -213,9 +219,9 @@ mod tests {
         for (seq, e) in [&a, &b, &c].into_iter().enumerate() {
             q.sent("r", e, ("l".into(), seq as u64), now);
         }
-        q.answered("r", &a.id, true, "");
-        q.answered("r", &b.id, false, "blocked: for now");
-        q.answered("another", &c.id, true, "");
+        q.answered("r", &a.id, true, "", now);
+        q.answered("r", &b.id, false, "blocked: for now", now);
+        q.answered("another", &c.id, true, "", now);
         assert!(q.due(now).is_empty());
         let mut times = vec![];
         for s in 0..4000 {
@@ -227,7 +233,7 @@ mod tests {
             }
         }
         assert_eq!(times, [5, 15, 35, 75, 155, 315, 635, 1275, 2555]);
-        q.answered("r", &c.id, true, "duplicate: have it");
+        q.answered("r", &c.id, true, "duplicate: have it", now);
         q.forget("r", |w| w.of == ("l".into(), 1));
         assert!(q.due(now + WAITS.1 * 3).is_empty());
         assert_eq!(q.0["r"].bytes, 0);
