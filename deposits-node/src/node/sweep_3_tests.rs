@@ -564,3 +564,59 @@ async fn an_operator_signs_no_strangers_ad_for_its_ledger() {
     assert_ne!(signed.deposit_fee_bps, 9_999);
     assert_eq!(signed.description, None);
 }
+
+/// Nothing that comes while an accused has its window to answer ends the accusation: not a copy of
+/// the proof with anything spoiled that its hash leaves out, whether it came before or after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spoiled_copy_ends_no_accusation() {
+    let mut lost = Vec::new();
+    let mut tried = 0;
+    for n in 0.. {
+        let mut w = Receiver::new().await;
+        w.migrates();
+        w.goes_on();
+        let p = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+        let b = FraudBroadcast {
+            embedding: None,
+            causal_chain: vec![],
+            proof: p.clone(),
+        };
+        let copies = super::offer_evidence_tests::spoiled(&b);
+        let Some((field, copy)) = copies.get(n / 2) else {
+            break;
+        };
+        tried += 1;
+        let order = if n % 2 == 0 { [&b, copy] } else { [copy, &b] };
+        for b in order {
+            let fp = crate::nostr::FraudProofEvent {
+                broadcast: b.clone(),
+                event_id: String::new(),
+                sender: String::new(),
+            };
+            w.m.node.handle_fraud_proof(fp).await;
+        }
+        w.net.mine(200, &[&w.m]);
+        if !w.driven(&p).await {
+            lost.push(format!("{field}, {}", ["after", "before"][n % 2]));
+        }
+    }
+    assert!(tried >= 8, "{tried}");
+    assert!(lost.is_empty(), "{tried} tried, lost: {lost:#?}");
+}
+
+/// A member that was down, or whose chain did not answer, long past the window still judges the
+/// accusation it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accusation_is_held_until_it_is_judged() {
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.goes_on();
+    let p = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+    assert!(!w.receives(&p).await);
+    w.net.mine(500, &[&w.m]);
+    w.net.chain.blind.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!w.driven(&p).await, "the chain does not answer");
+    w.net.mine(1, &[&w.m]);
+    w.net.chain.blind.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(w.driven(&p).await);
+}
