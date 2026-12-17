@@ -386,6 +386,43 @@ pub(crate) async fn spawn_relay_taking(max: usize) -> String {
     spawn_relay_holding(Vec::new(), max).await
 }
 
+/// With ALTERED_COPIES=1 in the environment: what anyone can make of a cosigned update and publish
+/// about it, three copies before and one after. A `member_ledger_hash` is not covered by the
+/// operator's signature. The node's tests pass with them as without.
+fn altered_copies(e: &nostr_sdk::Event) -> Vec<nostr_sdk::Event> {
+    use base64::Engine;
+    use deposits_core::{TlvDecode, TlvEncode};
+    if std::env::var("ALTERED_COPIES").is_err() || e.kind.as_u16() != 9100 {
+        return vec![];
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let Some(u) = b64.decode(&e.content).ok().and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok()) else {
+        return vec![];
+    };
+    if u.cosignatures.is_empty() {
+        return vec![];
+    }
+    let mut moved = u.clone();
+    moved.cosignatures[0].member_ledger_hash = [0x99; 32];
+    let mut more = u.clone();
+    let mut junk = u.cosignatures[0].clone();
+    junk.cosigner_pubkey = Keypair::from_seckey_slice(&Secp256k1::new(), &[51; 32]).unwrap().public_key();
+    more.cosignatures.push(junk);
+    let mut fewer = u.clone();
+    fewer.cosignatures.remove(0);
+    let stranger = nostr_sdk::Keys::parse(&"5a".repeat(32)).unwrap();
+    [(&moved, -5i64), (&more, -5), (&fewer, -4), (&moved, 5)]
+        .into_iter()
+        .map(|(c, d)| {
+            nostr_sdk::EventBuilder::new(e.kind, b64.encode(c.tlv_encode()))
+                .tags(e.tags.iter().cloned())
+                .custom_created_at(nostr_sdk::Timestamp::from((e.created_at.as_u64() as i64 + d) as u64))
+                .sign_with_keys(&stranger)
+                .unwrap()
+        })
+        .collect()
+}
+
 async fn spawn_relay_holding(events: Vec<nostr_sdk::Event>, max: usize) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
@@ -418,8 +455,17 @@ async fn spawn_relay_holding(events: Vec<nostr_sdk::Event>, max: usize) -> Strin
                                 Ok(ClientMessage::Event(e)) => {
                                     // Requests are ephemeral; answers are kept, for an asker
                                     // that subscribes after they were sent (as the CLI polls).
+                                    let copies = altered_copies(&e);
+                                    for c in copies.iter().take(3) {
+                                        stored.lock().unwrap().push(c.clone());
+                                        let _ = live.send(c.clone());
+                                    }
                                     if e.kind.as_u16() != 20101 {
                                         stored.lock().unwrap().push((*e).clone());
+                                    }
+                                    for c in copies.iter().skip(3) {
+                                        stored.lock().unwrap().push(c.clone());
+                                        let _ = live.send(c.clone());
                                     }
                                     let ok = RelayMessage::ok(e.id, true, "");
                                     let _ = live.send(*e);
