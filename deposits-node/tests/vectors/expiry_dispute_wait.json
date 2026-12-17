@@ -1,0 +1,18 @@
+{
+  "rule": "DEP-05 'The wait before an expiry dispute': a member enters a quorum_expired dispute at the first height above quorum_expiry + wait. wait is the member's setting (144 unless set), but no more than bound: the longest wait after which the arm window of a dispute entered at once still closes before one signature opens the vault, offset - arm_window - 2. offset is that of the first tier, after quorum_expiry, that a single member signs (DEP-03 Spending Tiers); members counts the seated members (voters are one more, the operator); arm_window is the dispute's, the longest dispute_arm_blocks a seated member declared and 6 when none did. Shared by cl-deposits and deposits-rust.",
+  "cases": [
+    {"name": "the default", "members": 3, "declared_arm_blocks": [null, null, null], "setting": 144, "offset": 720, "bound": 712, "wait": 144},
+    {"name": "one member", "members": 1, "declared_arm_blocks": [null], "setting": 144, "offset": 720, "bound": 712, "wait": 144},
+    {"name": "two members", "members": 2, "declared_arm_blocks": [null, null], "setting": 144, "offset": 720, "bound": 712, "wait": 144},
+    {"name": "the old default is too long for three members", "members": 3, "declared_arm_blocks": [null, null, null], "setting": 720, "offset": 720, "bound": 712, "wait": 712},
+    {"name": "the bound itself", "members": 3, "declared_arm_blocks": [null, null, null], "setting": 712, "offset": 720, "bound": 712, "wait": 712},
+    {"name": "one past the bound", "members": 3, "declared_arm_blocks": [null, null, null], "setting": 713, "offset": 720, "bound": 712, "wait": 712},
+    {"name": "four members: two sign from 720, one from 4032", "members": 4, "declared_arm_blocks": [null, null, null, null], "setting": 720, "offset": 4032, "bound": 4024, "wait": 720},
+    {"name": "seven members, far too long", "members": 7, "declared_arm_blocks": [null, null, null, null, null, null, null], "setting": 5000, "offset": 4032, "bound": 4024, "wait": 4024},
+    {"name": "the longest arm window a member declared counts", "members": 3, "declared_arm_blocks": [10, 600, null], "setting": 144, "offset": 720, "bound": 118, "wait": 118},
+    {"name": "a declared window of none is none declared", "members": 3, "declared_arm_blocks": [0, null, null], "setting": 144, "offset": 720, "bound": 712, "wait": 144},
+    {"name": "an arm window as long as the majority period leaves no wait", "members": 3, "declared_arm_blocks": [720, null, null], "setting": 144, "offset": 720, "bound": 0, "wait": 0},
+    {"name": "a short setting stands", "members": 3, "declared_arm_blocks": [null, null, null], "setting": 3, "offset": 720, "bound": 712, "wait": 3},
+    {"name": "no wait", "members": 3, "declared_arm_blocks": [null, null, null], "setting": 0, "offset": 720, "bound": 712, "wait": 0}
+  ]
+}

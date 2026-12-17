@@ -55,6 +55,15 @@ pub(crate) struct FakeChain {
 }
 
 impl FakeChain {
+    /// Put `tx` in the mempool, whatever a mempool would say of it.
+    pub fn accept(&self, tx: Transaction) {
+        self.state.lock().unwrap().txs.insert(tx.compute_txid(), (tx, None));
+    }
+
+    pub fn output(&self, o: OutPoint) -> TxOut {
+        self.state.lock().unwrap().txs[&o.txid].0.output[o.vout as usize].clone()
+    }
+
     /// Mine `n` blocks; the first confirms everything waiting.
     pub fn mine(&self, n: u32) {
         let mut s = self.state.lock().unwrap();

@@ -159,6 +159,16 @@ pub trait ChainBackend: Send + Sync {
         scan_from_height: u32,
     ) -> Result<Option<Transaction>, Error>;
 
+    /// The unconfirmed transaction that spends `outpoint`, if any: for backends whose
+    /// [`Self::find_spending_tx`] reads the mempool, that.
+    fn unconfirmed_spend(
+        &self,
+        outpoint: &OutPoint,
+        script: &Script,
+    ) -> Result<Option<Transaction>, Error> {
+        self.find_spending_tx(outpoint, script, self.get_tip_height()?)
+    }
+
     /// Every transaction confirmed in blocks `from..=to` that spends one of
     /// `watched`, with the prevouts of all its inputs (the taproot sighash
     /// commits to them) and the block it is in. One pass over the range, so

@@ -30,6 +30,31 @@ pub(crate) fn ladder_rung_due(n: usize, h_c: u32, height: u32) -> usize {
     (((height - h_c) / 6) as usize).min(n - 1)
 }
 
+/// Blocks before the tier one signature opens at which a member builds and signs its spend there.
+pub(crate) const PREPARE_BLOCKS: u32 = 6;
+
+/// DEP-03 §"When one signature is enough": the rung a holder of `rungs`, assembled, starts at. 0,
+/// unless one signature spends the vault: then the highest whose fee is above rung 0's by at most a
+/// twentieth of what rung 0 pays out, since whoever sends a higher one replaces it. Vector
+/// `confiscation_first_rung.json`.
+pub(crate) fn ladder_first_rung(rungs: &[bitcoin::Transaction]) -> usize {
+    let Some(r0) = rungs.first() else { return 0 };
+    // [signatures (empty where absent) .., leaf, control block]
+    let signed = r0.input.first().map_or(0, |i| {
+        let n = i.witness.len().saturating_sub(2);
+        i.witness.iter().take(n).filter(|s| !s.is_empty()).count()
+    });
+    if signed != 1 {
+        return 0;
+    }
+    let pays = |t: &bitcoin::Transaction| t.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+    let p0 = pays(r0);
+    rungs
+        .iter()
+        .rposition(|r| p0.saturating_sub(pays(r)).saturating_mul(20) <= p0)
+        .unwrap_or(0)
+}
+
 /// A `confiscation_sign` answer's signatures, per rung and per input, each verified against
 /// `rung_sighashes`: the longest prefix of rungs it signed in full. A signer that predates the
 /// ladder answers rung 0 alone (`signature`, `sweep_signatures`). `None` if not even rung 0.
@@ -990,17 +1015,13 @@ impl Node {
             Err(_) => return,
         };
 
-        // Grace period (DEP-05 §Lifecycle): once `quorum_expiry` passes,
+        // The wait (DEP-05 §"The wait before an expiry dispute"): once `quorum_expiry` passes,
         // both re-establishment (operator-initiated) and confiscation
         // (cosigner-initiated) become available — but if cosigners
         // auto-dispute the instant expiry hits, the operator has zero
-        // wall-clock window to attempt self-rescue. Hold off auto-
-        // dispute until the Tier-1 boundary opens (`quorum_expiry +
-        // 720`), giving the operator the post-expiry majority-
-        // confiscation window to re-establish via `quorum repair`
-        // before partner cosigners race to confiscate. Override via
-        // `DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS` for test/dev.
-        let grace_blocks = super::expiry_watch::auto_dispute_grace_blocks();
+        // wall-clock window to attempt self-rescue. Hold off a day, and
+        // never so long that one signature opens the vault before our
+        // arm window has closed (`expiry_dispute_grace`, per quorum).
 
         // Snapshot: which ledgers are we a quorum member of that have
         // passed expiry by more than the grace period? Take a copy
@@ -1030,8 +1051,7 @@ impl Node {
                     Some(e) => e,
                     None => continue,
                 };
-                let auto_dispute_block = expiry.saturating_add(grace_blocks);
-                if current_height <= auto_dispute_block {
+                if current_height <= expiry {
                     continue;
                 }
                 // Operator of own ledger doesn't auto-dispute.
@@ -1045,6 +1065,10 @@ impl Node {
                     .iter()
                     .any(|m| m.pubkey == self.node_id);
                 if !in_quorum {
+                    continue;
+                }
+                let wait = self.expiry_dispute_grace(key, &l.state);
+                if current_height <= expiry.saturating_add(wait) {
                     continue;
                 }
                 let tip_seq = l.state.sequence;
@@ -4056,11 +4080,21 @@ impl Node {
     /// threshold of signatures, keep the ladder for rebroadcast, and broadcast the rung the
     /// schedule names.
     fn assemble_and_broadcast_confiscation(&self, pc: PendingConfiscation) {
+        let assembled = self.assemble_confiscation(&pc);
+        if assembled.is_empty() {
+            return;
+        }
+        tracing::info!("  Lottery address: {}", pc.lottery_address);
+        self.send_confiscation(assembled, &pc.ledger_prefix, pc.h_c);
+    }
+
+    /// Every rung of `pc` that has a threshold of signatures, complete; none, said, without rung 0.
+    fn assemble_confiscation(&self, pc: &PendingConfiscation) -> Vec<bitcoin::Transaction> {
         let control_block = match pc.taproot_output.control_block_for_tier(pc.tier_index) {
             Some(cb) => cb,
             None => {
                 tracing::error!("Failed to get control block for tier");
-                return;
+                return Vec::new();
             }
         };
         let mut assembled: Vec<bitcoin::Transaction> = Vec::new();
@@ -4094,15 +4128,19 @@ impl Node {
                 pc.signatures.len(),
                 pc.required_sigs
             );
-            return;
         }
+        assembled
+    }
+
+    /// Keep the assembled ladder and broadcast the rung the schedule names.
+    fn send_confiscation(&self, assembled: Vec<bitcoin::Transaction>, prefix: &str, h_c: u32) {
         let height = self.fresh_height();
         // The schedule counts from our first broadcast of this ladder.
         let h_c = match self
             .confiscation_ladders
             .lock()
             .unwrap()
-            .get(&pc.ledger_prefix)
+            .get(prefix)
         {
             Some((prior, h))
                 if prior.first().map(|t| t.compute_txid())
@@ -4110,15 +4148,102 @@ impl Node {
             {
                 *h
             }
-            _ => height.max(pc.h_c),
+            _ => height.max(h_c),
         };
-        let i = ladder_rung_due(assembled.len(), h_c, height);
-        self.broadcast_confiscation_rung(&assembled[i], &pc.ledger_prefix, i);
-        tracing::info!("  Lottery address: {}", pc.lottery_address);
+        let i = ladder_rung_due(assembled.len(), h_c, height).max(ladder_first_rung(&assembled));
+        self.broadcast_confiscation_rung(&assembled[i], prefix, i);
         self.confiscation_ladders
             .lock()
             .unwrap()
-            .insert(pc.ledger_prefix.clone(), (assembled, h_c));
+            .insert(prefix.to_string(), (assembled, h_c));
+    }
+
+    /// Whether the mempool spends the vault of `rungs` with something we must not outbid: anything
+    /// but a confiscation at our tier, which pays the operator the same change. The operator's late
+    /// rotation is one; a spend we cannot read counts as one.
+    fn another_kind_of_spend_waits(&self, rungs: &[bitcoin::Transaction]) -> bool {
+        let Some(ours) = rungs.first() else { return false };
+        let Some(vault) = ours.input.first().map(|i| i.previous_output) else {
+            return false;
+        };
+        let backend = self.wallet.chain_backend();
+        if matches!(backend.is_output_unspent(&vault.txid, vault.vout), Ok(Some(true))) {
+            return false;
+        }
+        let script = backend
+            .get_tx(&vault.txid)
+            .ok()
+            .flatten()
+            .and_then(|t| t.output.get(vault.vout as usize).cloned())
+            .map(|o| o.script_pubkey)
+            .unwrap_or_default();
+        match backend.unconfirmed_spend(&vault, &script) {
+            Ok(Some(t)) => {
+                let id = t.compute_txid();
+                let change = |t: &bitcoin::Transaction| {
+                    (t.output.len() > 2).then(|| t.output[1].script_pubkey.clone())
+                };
+                !rungs.iter().any(|r| r.compute_txid() == id)
+                    && !(t.lock_time == ours.lock_time
+                        && change(ours).is_some()
+                        && change(&t) == change(ours))
+            }
+            _ => true,
+        }
+    }
+
+    /// The height from which one member's signature spends `ledger_id`'s vault.
+    pub(crate) fn one_signature_opens(&self, ledger_id: &str) -> Option<u32> {
+        let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+        let l = arc.read().unwrap();
+        let expiry = l.state.quorum_expiry?;
+        let rules = deposits_core::ruleset::lookup(&l.state.active_ruleset_name)?;
+        (rules.tier_config_factory)(l.state.disputing_quorum().len() + 1, expiry)
+            .tiers
+            .iter()
+            .find(|t| t.threshold == 1 && !t.requires_tie_breaker)
+            .map(|t| t.timelock_blocks)
+    }
+
+    /// The spends we hold ready whose tier has opened go out (DEP-03 §"When one signature is
+    /// enough"). Called at every new tip ([`Self::watch_one_signature_tiers`]).
+    pub(crate) async fn send_prepared_confiscations(&self) {
+        let height = self.fresh_height();
+        let due: Vec<(String, String, Vec<bitcoin::Transaction>)> = self
+            .prepared_confiscations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.opens <= height)
+            .map(|(k, p)| (k.clone(), p.prefix.clone(), p.rungs.clone()))
+            .collect();
+        for (ledger_id, prefix, rungs) in due {
+            let armed = self.our_armed_forks(true).iter().any(|k| k.starts_with(&ledger_id));
+            if !armed || self.vault_spent_by_another_confs(&rungs, height.saturating_sub(PREPARE_BLOCKS)).is_some() {
+                self.prepared_confiscations.lock().unwrap().remove(&ledger_id);
+                continue;
+            }
+            if self.expiry_wait(&ledger_id).await.is_some() || self.another_kind_of_spend_waits(&rungs) {
+                tracing::info!("confiscation of {prefix}: ready, and held: its operator's rotation goes first");
+                continue;
+            }
+            self.prepared_confiscations.lock().unwrap().remove(&ledger_id);
+            self.send_confiscation(rungs, &prefix, 0);
+        }
+    }
+
+    /// Wait for the block at which a spend we hold ready can go out, and send it: the periodic
+    /// tasks, a minute apart, would leave the first word to whoever looks more often.
+    pub(crate) async fn watch_one_signature_tiers(self: std::sync::Arc<Self>) {
+        loop {
+            let opens = self.prepared_confiscations.lock().unwrap().values().map(|p| p.opens).min();
+            let near = opens.is_some_and(|o| o <= self.fresh_height() + 1);
+            let wait = if near { 500 } else { 10_000 };
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            if near {
+                self.send_prepared_confiscations().await;
+            }
+        }
     }
 
     fn broadcast_confiscation_rung(&self, tx: &bitcoin::Transaction, prefix: &str, rung: usize) {
@@ -4195,7 +4320,11 @@ impl Node {
                 }
                 continue;
             }
-            let i = ladder_rung_due(rungs.len(), h_c, height);
+            let first = ladder_first_rung(&rungs);
+            if first > 0 && self.another_kind_of_spend_waits(&rungs) {
+                continue;
+            }
+            let i = ladder_rung_due(rungs.len(), h_c, height).max(first);
             self.broadcast_confiscation_rung(&rungs[i], &prefix, i);
         }
     }
@@ -4232,7 +4361,14 @@ impl Node {
     }
 
     /// Non-blocking: initiate confiscation for armed ledgers that don't already have a pending request.
+    /// And [`PREPARE_BLOCKS`] before one signature is enough, build and sign the spend for that
+    /// tier, kept to go out with the block that opens it.
     pub(crate) async fn initiate_confiscations(&self) {
+        Box::pin(self.confiscations_pass(true)).await;
+        Box::pin(self.confiscations_pass(false)).await;
+    }
+
+    async fn confiscations_pass(&self, ahead: bool) {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use bitcoin::secp256k1::{Keypair, Message, PublicKey, XOnlyPublicKey};
         use bitcoin::sighash::{SighashCache, TapSighashType};
@@ -4270,6 +4406,13 @@ impl Node {
         for ledger_id in armed_ledger_ids {
             let label = self.dispute_label(&ledger_id);
             let ledger_prefix = label.as_str();
+            if ahead {
+                let h = self.fresh_height();
+                let near = |o: u32| h < o && o <= h + PREPARE_BLOCKS;
+                if !self.one_signature_opens(&ledger_id).is_some_and(near) {
+                    continue;
+                }
+            }
 
             // Skip if we've already revealed (cache or relay query) —
             // reveal happens after confiscation, so this implies the
@@ -4286,7 +4429,7 @@ impl Node {
             // ladder that bump_confiscations is pushing.
             {
                 let pending = self.pending_confiscations.lock().unwrap();
-                if pending.contains_key(ledger_prefix)
+                if (!ahead && pending.contains_key(ledger_prefix))
                     || self
                         .confiscation_ladders
                         .lock()
@@ -4727,7 +4870,10 @@ impl Node {
             // degraded = fewer recovery-quorum sigs required. Skip
             // requires_tie_breaker (operator-alone), which the
             // recovery quorum can't satisfy by definition.
-            let current_height = self.wallet.get_block_height().ok().unwrap_or(0);
+            let current_height = match self.one_signature_opens(&ledger_id) {
+                Some(opens) if ahead => opens,
+                _ => self.wallet.get_block_height().ok().unwrap_or(0),
+            };
             let (tier_index, tier) = {
                 let mut chosen: Option<(usize, &deposits_core::tapscript_reserves::ThresholdTier)> =
                     None;
@@ -4883,8 +5029,25 @@ impl Node {
                     created_at: std::time::Instant::now(),
                     h_c,
                 };
+                if ahead {
+                    let rungs = self.assemble_confiscation(&pc);
+                    if !rungs.is_empty() {
+                        tracing::info!("  Ready for height {}", tier.timelock_blocks);
+                        let ready = PreparedConfiscation {
+                            prefix: ledger_prefix.to_string(),
+                            opens: tier.timelock_blocks,
+                            rungs,
+                        };
+                        self.prepared_confiscations.lock().unwrap().insert(ledger_id.clone(), ready);
+                    }
+                    continue;
+                }
                 tracing::info!("  Broadcasting confiscation (enough sigs locally)...");
                 self.assemble_and_broadcast_confiscation(pc);
+                continue;
+            }
+
+            if ahead {
                 continue;
             }
 

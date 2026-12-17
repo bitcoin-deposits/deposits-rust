@@ -544,6 +544,20 @@ impl ChainBackend for BitcoindRpcBackend {
             .collect()
     }
 
+    fn unconfirmed_spend(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+        _script: &bitcoin::Script,
+    ) -> Result<Option<bitcoin::Transaction>, Error> {
+        let asked = serde_json::json!([[{"txid": outpoint.txid.to_string(), "vout": outpoint.vout}]]);
+        let found: Vec<serde_json::Value> = self.call("gettxspendingprevout", asked)?;
+        let by = found.first().and_then(|f| f.get("spendingtxid")?.as_str()?.parse().ok());
+        match by {
+            Some(txid) => self.get_tx(&txid),
+            None => Ok(None),
+        }
+    }
+
     fn find_spending_tx(
         &self,
         outpoint: &bitcoin::OutPoint,

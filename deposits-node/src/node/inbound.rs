@@ -1488,6 +1488,13 @@ impl Node {
             return;
         }
 
+        // DEP-05 §"The wait before an expiry dispute": one member's early entry does not shorten the
+        // operator's time. Ours follows from our own sweep.
+        if self.expiry_dispute_is_early(ledger_id) {
+            tracing::info!("Fork DisputeEnter for {ledger_prefix}: its operator still has time; not entering yet");
+            return;
+        }
+
         tracing::info!(
             "Fork DisputeEnter for {} verified (anchor height {} > quorum_expiry {}, fork at tip seq {}); auto-arming with our own anchor",
             ledger_prefix, anchor_block_height, quorum_expiry, tip_seq,
@@ -1581,6 +1588,12 @@ impl Node {
             && self.awaits_custodian_begin(&dispute.ledger_id)
         {
             tracing::info!("Ignoring the dispute notice: its custodian has begun no quorum to lapse");
+            return;
+        }
+        if super::expiry_watch::is_expiry_reason(&dispute.reason)
+            && self.expiry_dispute_is_early(&dispute.ledger_id)
+        {
+            tracing::info!("Dispute notice on a lapsed quorum: its operator still has time");
             return;
         }
         if self.ledger_grounds_arms(&dispute.ledger_id)
@@ -2435,6 +2448,15 @@ impl Node {
         };
         let last_valid_seq =
             fraud_proof_last_valid_seq(&broadcast.proof.evidence, ledger_id, replica_tip);
+
+        // Our own sweep enters on the expiry, once the wait is over.
+        if broadcast.proof.proof_type.is_respectful() && self.expiry_dispute_is_early(ledger_id) {
+            tracing::info!(
+                "QuorumExpired proof on {}: its operator still has time; not entering yet",
+                &ledger_id[..16.min(ledger_id.len())]
+            );
+            return;
+        }
 
         tracing::warn!(
             "INITIATING DISPUTE based on fraud proof: ledger={}, last_valid_seq={}, type={:?}",
