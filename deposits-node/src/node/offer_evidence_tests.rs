@@ -351,6 +351,9 @@ async fn false_proofs_crowd_no_true_one_out() {
     let of = w.m.node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
     assert!(matches!(of, Some(FraudProofType::UncreditedOnchainPayment)));
 
+    // it has cosigned this ledger all along
+    let ours = w.m.node.cosigned_replicas();
+    w.m.node.parked_fraud_proofs.lock().unwrap().note_members(ours, None);
     w.net.chain.blind.store(true, Ordering::Relaxed);
     for f in &crowd[..super::parked_proofs::PARK_CAP_PER_LEDGER] {
         assert!(!w.receives(f).await);

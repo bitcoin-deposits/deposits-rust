@@ -1065,11 +1065,13 @@ impl TlvDecode for LedgerOperation {
                 while loff < lids_bytes.len() {
                     let len = lids_bytes[loff] as usize;
                     loff += 1;
-                    if loff + len > lids_bytes.len() {
-                        break;
-                    }
-                    ledger_ids
-                        .push(String::from_utf8_lossy(&lids_bytes[loff..loff + len]).into_owned());
+                    let id = lids_bytes.get(loff..loff + len).ok_or_else(|| {
+                        TlvError::InvalidFieldValue {
+                            field_type: QUORUM_MEMBER_LEDGER_IDS,
+                            reason: "truncated ledger id list".into(),
+                        }
+                    })?;
+                    ledger_ids.push(crate::tlv::decode_string(id)?);
                     loff += len;
                 }
                 let quorum_members: Vec<QuorumMemberRef> = pubkeys
