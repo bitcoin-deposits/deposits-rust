@@ -1191,10 +1191,9 @@ fn answers_for(responders: &[PublicKey], by: &PublicKey) -> bool {
 /// Whether the ledger's verified chain holds an `InvoiceCredit` for `payment_hash` (hex): the
 /// only thing a zap receipt may be published for.
 fn credited(view: &deposits_wallet::wallet_cli::view::LedgerView, payment_hash: &str) -> bool {
-    use deposits_core::messages::LedgerOperation;
-    view.ops().iter().any(|(_, op)| {
-        matches!(op, LedgerOperation::InvoiceCredit { payment_hash: h, .. } if hex::encode(h) == payment_hash)
-    })
+    let hash = hex::decode(payment_hash).ok();
+    let hash = hash.and_then(|h| <[u8; 32]>::try_from(h).ok());
+    hash.is_some_and(|h| view.credited(&h))
 }
 
 #[cfg(test)]

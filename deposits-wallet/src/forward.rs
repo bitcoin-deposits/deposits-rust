@@ -11,6 +11,7 @@
 //! be taken back is on disk first, so we can be stopped at any moment and go on from there, and
 //! leg 1 is claimed until the chain shows it completed or refunded.
 
+use crate::wallet_cli::kept::Ended;
 use crate::wallet_cli::view::LedgerView;
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::rand::{rngs::OsRng, RngCore};
@@ -189,15 +190,7 @@ impl Views {
         if view.verified().is_none() {
             return Err(view.standing());
         }
-        Ok(view.ops().into_iter().rev().find_map(|(_, op)| match op {
-            LedgerOperation::TransferLock {
-                source_deposit_id,
-                completion_script,
-                transfer_id,
-                ..
-            } if source_deposit_id == *source && completion_script == script => Some(transfer_id),
-            _ => None,
-        }))
+        Ok(view.lock_behind(source, script))
     }
 }
 
@@ -221,26 +214,11 @@ fn outcome_in(view: &LedgerView, transfer_id: &[u8; 32]) -> LockOutcome {
     if ledger.state.pending_transfers.contains_key(transfer_id) {
         return LockOutcome::Pending;
     }
-    view.ops()
-        .into_iter()
-        .rev()
-        .find_map(|(_, op)| match op {
-            LedgerOperation::TransferComplete {
-                transfer_id: t,
-                script_witness,
-                ..
-            } if t == *transfer_id => Some(LockOutcome::Completed(
-                script_witness
-                    .stack
-                    .first()
-                    .and_then(|b| b.as_slice().try_into().ok()),
-            )),
-            LedgerOperation::TransferFail { transfer_id: t, .. } if t == *transfer_id => {
-                Some(LockOutcome::Failed)
-            }
-            _ => None,
-        })
-        .unwrap_or(LockOutcome::Absent)
+    match view.ended(transfer_id) {
+        Some(Ended::Completed(revealed)) => LockOutcome::Completed(revealed),
+        Some(Ended::Failed) => LockOutcome::Failed,
+        None => LockOutcome::Absent,
+    }
 }
 
 /// Replace `path` with `bytes` so that a crash or power cut leaves the old file or the new one,

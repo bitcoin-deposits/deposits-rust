@@ -381,7 +381,7 @@ async fn a_ledger_without_its_genesis_is_unverified() {
         "{}",
         view.standing()
     );
-    assert!(view.ops().is_empty() && view.operator().is_none());
+    assert!(view.last().is_none() && view.operator().is_none());
     assert!(!view.holds(&c.updates[3]));
     let refused = w
         .request(&id(&c), "transfer_lock", serde_json::json!({}))
@@ -953,6 +953,60 @@ fn read_in_pieces(what: &str, id: &str, updates: &[SignedLedgerUpdate], most: us
     (r.judged, pieces)
 }
 
+/// The same of a reader that keeps the newest few: it goes on from what it kept, now and then read
+/// back from JSON, and is made anew from everything when it asks. How often it asked, and how
+/// often it went on from what was kept.
+fn keep_few_in_pieces(what: &str, id: &str, updates: &[SignedLedgerUpdate], most: usize, newest: usize, rng: &mut impl bitcoin::secp256k1::rand::Rng) -> (usize, usize) {
+    use deposits_core::chain::Reader;
+    let hashes = |us: &[SignedLedgerUpdate]| us.iter().map(|u| u.chain_hash()).collect::<Vec<_>>();
+    let mut r = Reader::new(id).keep_newest(newest);
+    let (mut at, mut asked, mut resumed) = (0, 0, 0);
+    let mut settled: Vec<[u8; 32]> = vec![];
+    let mut steps = vec![];
+    while at < updates.len() {
+        let to = (at + rng.gen_range(1..=most)).min(updates.len());
+        let taken = r.take(updates[at..to].to_vec());
+        settled.extend(hashes(&taken.settled));
+        at = to;
+        if taken.whole {
+            asked += 1;
+            steps.push(("anew", at));
+            r = Reader::new(id).keep_newest(newest);
+            let taken = r.take(updates[..at].to_vec());
+            assert!(!taken.whole, "{what}: given everything it asks for everything");
+            settled = hashes(&taken.settled);
+            settled.extend(hashes(&r.settle_now()));
+        }
+        if rng.gen_bool(0.3) {
+            if let Some(kept) = r.kept() {
+                let kept = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+                r = Reader::resume(id, newest, kept, settled.clone()).unwrap();
+                settled.extend(hashes(&r.settle_now()));
+                resumed += 1;
+                steps.push(("resumed", at));
+            }
+        }
+        let whole = deposits_core::chain::ledger_of_authentic(&updates[..at], id);
+        let Ok(whole) = whole else {
+            assert!(r.ledger().is_err(), "{what}: after {at}");
+            continue;
+        };
+        let l = r.ledger().as_ref().unwrap();
+        let at = format!("{what}, the newest {newest}: after {at} of {}", updates.len());
+        let ours = [settled.clone(), hashes(&l.history)].concat();
+        let part = ours.iter().zip(hashes(&whole.history)).position(|(a, b)| *a != b);
+        let turn = |h: &[u8; 32]| updates.iter().position(|u| u.chain_hash() == *h);
+        let first = part.map(|p| (p, turn(&ours[p]), turn(&hashes(&whole.history)[p])));
+        assert_eq!((ours.len(), first), (whole.history.len(), None), "{at}: {} settled; {steps:?}", settled.len());
+        assert_eq!(l.state, whole.state, "{at}");
+        // (by what goes over the wire, parity bytes and all)
+        let wire = |us: &[SignedLedgerUpdate]| us.iter().map(deposits_core::chain::encoding_id).collect::<Vec<_>>();
+        assert_eq!(wire(&l.history), wire(&whole.history[settled.len()..]), "{at}");
+        assert!(whole.history.iter().all(|u| r.is_on_chain(&u.chain_hash())), "{at}");
+    }
+    (asked, resumed)
+}
+
 /// A copy of `u` with a parity byte flipped that still verifies.
 fn parity_copy_of(u: &SignedLedgerUpdate, which: usize) -> Option<SignedLedgerUpdate> {
     use bitcoin::secp256k1::PublicKey;
@@ -1032,10 +1086,19 @@ async fn a_reader_that_follows_is_one_that_reads_it_all() {
     }
 
     let (mut forks_won, mut walks, mut pieces) = (0, 0, 0);
-    for (name, us) in &sets {
+    let (mut asked, mut resumed) = (0, 0);
+    for (name, us) in sets.iter().filter(|(n, _)| std::env::var("SET").map_or(true, |s| *n == s)) {
         let mut us = us.clone();
         let some: Vec<_> = us.choose_multiple(&mut rng, 12).cloned().collect();
         us.extend(some.iter().enumerate().filter_map(|(i, u)| parity_copy_of(u, i)));
+        // as a relay gives them
+        for (i, u) in us.iter_mut().enumerate() {
+            use deposits_core::TlvEncode;
+            match SignedLedgerUpdate::decode_authentic(&u.tlv_encode()) {
+                Ok(sent) => *u = sent,
+                Err(e) => panic!("{name}: {i}: {e}"),
+            }
+        }
         for round in 0..5 {
             match round {
                 0 => {}
@@ -1046,6 +1109,11 @@ async fn a_reader_that_follows_is_one_that_reads_it_all() {
             let (w, p) = read_in_pieces(&format!("{name}, round {round}"), &id, &us, 1 + round % 3, &mut rng);
             walks += w;
             pieces += p;
+            for newest in [1, 4, 15] {
+                let (a, r) = keep_few_in_pieces(&format!("{name}, round {round}"), &id, &us, 1 + round % 3, newest, &mut rng);
+                asked += a;
+                resumed += r;
+            }
         }
         let whole = deposits_core::chain::ledger_of_authentic(&us, &id).unwrap();
         forks_won += (whole.history.last() != acquired.last()) as usize;
@@ -1053,6 +1121,8 @@ async fn a_reader_that_follows_is_one_that_reads_it_all() {
     println!("{walks} walks of {pieces} pieces; another branch won in {forks_won} of {} sets", sets.len());
     assert!(forks_won > 2, "the trees never changed who wins: they test nothing");
     assert!(walks < pieces, "every piece cost a walk");
+    println!("keeping few: asked for everything {asked} times, went on from what was kept {resumed} times");
+    assert!(asked > 0 && resumed > 100);
 }
 
 /// Once judged, forged branches cost a reader nothing more: nor does what a deposed operator goes

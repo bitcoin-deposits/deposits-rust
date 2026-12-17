@@ -152,6 +152,28 @@ pub fn first_unauthentic(updates: &[SignedLedgerUpdate]) -> Option<(usize, Strin
     })
 }
 
+/// Those of `encoded` that decode and are authentic, in their order; checked side by side.
+pub fn decode_authentic_all<B: AsRef<[u8]> + Sync>(encoded: &[B]) -> Vec<SignedLedgerUpdate> {
+    let of = |part: &[B]| -> Vec<SignedLedgerUpdate> {
+        part.iter()
+            .filter_map(|b| SignedLedgerUpdate::decode_authentic(b.as_ref()).ok())
+            .collect()
+    };
+    const ALONE: usize = 64;
+    if encoded.len() <= ALONE {
+        return of(encoded);
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    std::thread::scope(|s| {
+        let parts: Vec<_> = encoded
+            .chunks(encoded.len().div_ceil(threads))
+            .map(|part| s.spawn(move || of(part)))
+            .collect();
+        let checked = parts.into_iter().map(|p| p.join().expect("signature check panicked"));
+        checked.flatten().collect()
+    })
+}
+
 /// Whether `update` names a key that is one of `known` but for its parity byte. That byte (of
 /// `operator_id` and of each cosigner key) is in no hash and no signature covers it, so such an
 /// update has the content hash and chain hash of the one its signers made and verifies like it,

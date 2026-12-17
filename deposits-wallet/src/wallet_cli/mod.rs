@@ -3,6 +3,7 @@ pub mod batch;
 pub mod deposit;
 pub mod discover;
 pub mod escalate;
+pub mod kept;
 pub mod ledger;
 pub mod locks;
 pub mod payments;
