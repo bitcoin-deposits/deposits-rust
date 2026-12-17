@@ -145,6 +145,11 @@ async fn submit_transfer_complete(
 /// to lock, and the operator's view of the tip).
 const SWAP_TIMEOUT_SLACK: u32 = 12;
 
+/// The least a maker may offer to keep its own lock open. Past the slack there has to be time for our
+/// lock to land and for the secret to buy the maker's: one given late buys nothing ([`super::may_reveal`]),
+/// and one kept leaves our own money locked until its timeout.
+const SWAP_LEFT_LEAST: u32 = 4 * SWAP_TIMEOUT_SLACK;
+
 /// Poll `ledger_id` until its verified chain holds a pending lock matching (hash, dest, amount),
 /// returning its transfer_id. The caller reveals its preimage against this (or locks its own
 /// funds on the strength of it), so nothing less than a lock on the chain counts
@@ -813,6 +818,14 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let bill = Bill { payment: amount_msats, arrives: amount_msats, asked: &asked };
     bill.allowed(right_amount.saturating_add(right_operator_fee))?;
     super::lock_allowed("the maker", resp.timeout_right_blocks.into())?;
+    if resp.timeout_left_blocks < SWAP_LEFT_LEAST {
+        return Err(format!(
+            "nothing sent: the maker keeps its side locked for {} blocks only, and {SWAP_LEFT_LEAST} is the \
+             least that leaves time to collect it.",
+            resp.timeout_left_blocks
+        )
+        .into());
+    }
     let maker_dest_hex = resp
         .maker_dest_deposit_id
         .as_deref()
@@ -849,6 +862,10 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     )
     .await?;
     println!("      locked: {}...", &hex::encode(left_transfer_id)[..16]);
+    // What would keep the secret back at the end has to keep our money back now.
+    let left = super::ledger_view(&transport, &ad.source_ledger).await;
+    (super::may_reveal(&transport, &left, &left_transfer_id, Some(made)).await)
+        .map_err(|why| format!("nothing sent: {why}"))?;
 
     // ── 2/3: lock on our source ledger ──
     println!(

@@ -905,24 +905,33 @@ pub fn verify_quorum_membership(view: &view::LedgerView, cosigner_pubkey: &Publi
 
 #[cfg(test)]
 mod fee_tests {
-    use super::{ledger_fee, lock_allowed, Bill};
+    use super::{lock_allowed, Bill};
 
+    /// The table cl's wallet is held to as well.
     #[test]
     fn no_one_names_a_fee_the_user_did_not_allow() {
-        // what a stranger's bridge asked of the web wallet: 981,000 sats to pay 1,000
-        let bill = |payment, arrives| Bill { payment, arrives, asked: &[("the bridge", 980_000_000), ("the ledger", 1_962_002)] };
-        let why = bill(1_000_000, 1_000_000).within(982_962_002, None).unwrap_err();
-        assert!(why.contains("980000 for the bridge, 1963 for the ledger") && why.contains("--max-fee 981963"), "{why}");
-        assert!(bill(1_000_000, 1_000_000).within(982_962_002, Some(981_963)).is_ok());
-        assert!(bill(1_000_000, 1_000_000).within(982_962_002, Some(981_961)).is_err());
-        // 5% in all, however it is split
-        let all = |leaves| bill(1_000_000_000, 1_000_000_000).within(leaves, None).is_ok();
-        assert!(all(1_050_000_000) && !all(1_050_000_001));
-        // a courier takes its fee out of the payment: less arrives
-        assert!(bill(1_000_000_000, 950_000_000).within(1_000_000_000, None).is_ok());
-        assert!(bill(1_000_000_000, 950_000_000).within(1_000_000_000 + ledger_fee(1_000_000_000), None).is_err());
-        assert!(bill(1_000, 1_000).within(11_000, None).is_ok() && bill(1_000, 1_000).within(11_001, None).is_err());
-        assert!(bill(1_000, 0).within(u64::MAX, None).is_err() && bill(1_000, 1_000).within(1_001, Some(0)).is_err());
+        let table = include_str!("../../../deposits-node/tests/vectors/fee_limit.json");
+        let table: serde_json::Value = serde_json::from_str(table).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() > 15);
+        for case in cases {
+            let n = |k: &str| case[k].as_u64();
+            let bill = Bill {
+                payment: n("payment_msats").unwrap(),
+                arrives: n("arrives_msats").unwrap(),
+                asked: &[("the bridge", 1), ("the ledger", 1_001)],
+            };
+            let said = bill.within(n("leaves_msats").unwrap(), n("max_fee_sats"));
+            assert_eq!(said.is_ok(), case["allowed"].as_bool().unwrap(), "{case}");
+            if let Err(why) = said {
+                let (cost, most) = (n("cost_sats").unwrap(), n("most_sats").unwrap());
+                let pays = n("payment_msats").unwrap() / 1000;
+                let says = format!("nothing sent: to pay {pays} sats would cost {cost} sats (1 for the bridge, 2 for the ledger), and the most allowed is {most}. --max-fee {cost} allows it.");
+                assert_eq!(why, says);
+            }
+        }
+        let bill = Bill { payment: u64::MAX, arrives: 0, asked: &[] };
+        assert!(bill.within(u64::MAX, None).is_err() && bill.within(u64::MAX, Some(u64::MAX)).is_ok());
     }
 
     /// What is signed decides, whatever was quoted.
