@@ -40,6 +40,11 @@ fn theft(tx: &Transaction) -> Transaction {
     other
 }
 
+fn is_proof(f: &Filter) -> bool {
+    let kind = Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF);
+    f.kinds.as_ref().is_some_and(|k| k.contains(&kind))
+}
+
 fn of_sequences(f: &Filter) -> bool {
     f.generic_tags.contains_key(&deposits_nostr::TAG_SEQUENCE)
 }
@@ -221,6 +226,19 @@ async fn a_restart_while_it_reads_loses_neither_the_proof_nor_the_verdict() {
         let entered = lives(&s, &m, &accused, 4).await;
         assert_eq!(entered, usize::from(stolen), "stolen {stolen}");
     }
+}
+
+/// A missed proof gets 30 seconds. One that took longer was counted as handled, and lost till a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missed_proof_that_took_too_long_is_judged_again() {
+    let (s, tx, h) = spent(300, true).await;
+    refuse(&s.net.relay, Some(Box::new(|f| !is_proof(f))), true); // it never answers
+    let (m, accused, _) = member_of_a_signer(&s, &tx, h).await;
+    while m.node.nostr.try_recv_fraud_proof().is_some() {} // missed, not received
+    assert!(!m.node.read_missed_proofs().await, "not read through");
+    refuse(&s.net.relay, None, false);
+    while m.node.nostr.try_recv_fraud_proof().is_some() {}
+    assert_eq!(lives(&s, &m, &accused, 4).await, 1);
 }
 
 /// Whoever waits for a judge's reading may give up (the main loop gives a proof 5 seconds): what was read

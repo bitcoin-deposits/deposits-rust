@@ -595,3 +595,29 @@ async fn a_dropped_connection_that_comes_back_misses_nobody() {
         assert!(s.excused(j, &tx, h).await);
     }
 }
+
+/// A proof without a verdict waits in memory: the mark on disk, from which a restart reads on, waits too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mark_stays_while_a_proof_waits_for_a_verdict() {
+    let net = TestNet::new(100).await;
+    let m = net.node(10).await;
+    let c = ledger(&net, &[m.kp, vkp(11), vkp(12)], 3);
+    m.hold(&c);
+    let mark = || std::fs::read_to_string(m.node.data_dir.join("read_through")).ok();
+    let (lid, broadcast) = (hex::encode(c.id), proof(&c, c.updates.len() - 1, 1));
+    let hash = broadcast.proof.proof_hash();
+    let waits = deposits_nostr::FraudProofEvent {
+        broadcast,
+        event_id: String::new(),
+        sender: String::new(),
+    };
+    let now = std::time::Instant::now();
+    let parked = || m.node.parked_fraud_proofs.lock().unwrap();
+    parked().park(&lid, hash, vec![(lid.clone(), 10_000)], waits, now, &|_| Some(1));
+    assert!(m.node.read_missed_proofs().await);
+    assert_eq!(mark(), None, "one waits");
+    parked().take_ready(now, &|_| Some(10_000), false);
+    assert_eq!(parked().len(), 0);
+    assert!(m.node.read_missed_proofs().await);
+    assert!(mark().is_some(), "none waits");
+}
