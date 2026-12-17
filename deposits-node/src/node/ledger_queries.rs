@@ -2099,7 +2099,9 @@ impl Node {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .iter()
-                .filter(|(k, arc)| k.len() == 64 && arc.read().unwrap().operator_key() == self.node_id)
+                .filter(|(k, arc)| {
+                    k.len() == 64 && arc.read().unwrap().operator_key() == self.node_id
+                })
                 .map(|(k, _)| k.clone())
                 .collect()
         };
@@ -2236,10 +2238,7 @@ impl Node {
     /// the rung was held and sent again every pass.
     pub(crate) fn tx_confs(&self, txid: bitcoin::Txid) -> u32 {
         let backend = self.wallet.chain_backend();
-        match (
-            backend.get_tx_block_height(&txid),
-            backend.get_tip_height(),
-        ) {
+        match (backend.get_tx_block_height(&txid), backend.get_tip_height()) {
             (Ok(Some(at)), Ok(tip)) if at <= tip => tip - at + 1,
             _ => 0,
         }

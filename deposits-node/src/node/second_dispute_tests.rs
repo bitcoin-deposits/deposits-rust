@@ -58,7 +58,12 @@ impl Fixture {
 
     /// The updates and the chain `v` records.
     pub(crate) fn of(v: Value) -> Self {
-        let all = v["updates"].as_array().unwrap().iter().map(update).collect();
+        let all = v["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(update)
+            .collect();
         let txs = v["txs"]
             .as_array()
             .unwrap()
@@ -95,7 +100,12 @@ impl Fixture {
     }
 
     fn impostor(&self) -> Vec<SignedLedgerUpdate> {
-        self.v["impostor"].as_array().into_iter().flatten().map(update).collect()
+        self.v["impostor"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(update)
+            .collect()
     }
 
     /// The updates below `tip` by its hash links, oldest first.
@@ -186,13 +196,21 @@ impl ChainBackend for VectorChain<'_> {
     fn get_block_height_if_in_best_chain(&self, b: &BlockHash) -> Result<Option<u32>, Error> {
         let b = hex::encode(AsRef::<[u8]>::as_ref(b));
         let mut named = self.f.v["payments"].as_array().into_iter().flatten();
-        Ok(named.find(|p| p["block"] == b).map(|p| p["height"].as_u64().unwrap() as u32))
+        Ok(named
+            .find(|p| p["block"] == b)
+            .map(|p| p["height"].as_u64().unwrap() as u32))
     }
     fn get_tx(&self, t: &Txid) -> Result<Option<Transaction>, Error> {
-        Ok(self.confirmed().find(|(_, x)| x.compute_txid() == *t).map(|x| x.1.clone()))
+        Ok(self
+            .confirmed()
+            .find(|(_, x)| x.compute_txid() == *t)
+            .map(|x| x.1.clone()))
     }
     fn get_tx_block_height(&self, t: &Txid) -> Result<Option<u32>, Error> {
-        Ok(self.confirmed().find(|(_, x)| x.compute_txid() == *t).map(|x| x.0))
+        Ok(self
+            .confirmed()
+            .find(|(_, x)| x.compute_txid() == *t)
+            .map(|x| x.0))
     }
     fn is_output_unspent(&self, t: &Txid, vout: u32) -> Result<Option<bool>, Error> {
         Ok(Some(self.spend(&OutPoint::new(*t, vout)).is_none()))
@@ -209,7 +227,9 @@ impl ChainBackend for VectorChain<'_> {
         Ok(self.spend(o).map(|x| x.1.clone()))
     }
     fn confirmed_spend(&self, o: &OutPoint, _: &Script, _: u32) -> Result<ConfirmedSpend, Error> {
-        Ok(self.spend(o).map_or(ConfirmedSpend::Unspent, |x| ConfirmedSpend::SpentAt(x.0)))
+        Ok(self
+            .spend(o)
+            .map_or(ConfirmedSpend::Unspent, |x| ConfirmedSpend::SpentAt(x.0)))
     }
     fn spent_within(
         &self,
@@ -218,7 +238,10 @@ impl ChainBackend for VectorChain<'_> {
         from: u32,
         to: u32,
     ) -> Result<Option<u32>, Error> {
-        Ok(self.spend(o).map(|x| x.0).filter(|h| (from..=to).contains(h)))
+        Ok(self
+            .spend(o)
+            .map(|x| x.0)
+            .filter(|h| (from..=to).contains(h)))
     }
     fn broadcast_tx(&self, _: &Transaction) -> Result<Txid, Error> {
         Err(Error::Wallet("no broadcast".into()))
@@ -238,7 +261,10 @@ fn each_confiscation_is_judged_against_the_operator_of_its_vault() {
             &hex::decode(e["confiscation"].as_str().unwrap()).unwrap(),
         )
         .unwrap();
-        assert_eq!(tx.compute_txid().to_string(), e["landed"]["txid"].as_str().unwrap());
+        assert_eq!(
+            tx.compute_txid().to_string(),
+            e["landed"]["txid"].as_str().unwrap()
+        );
         assert!(strings(&e["confiscation_txids"]).contains(&tx.compute_txid().to_string()));
         let landed = e["landed"]["height"].as_u64().unwrap() as u32;
         let mut short = tx.clone();
@@ -277,8 +303,10 @@ fn each_confiscation_is_judged_against_the_operator_of_its_vault() {
             &grounds,
         )
         .unwrap();
-        let mut got: Vec<String> =
-            set.iter().map(|(k, ..)| k.x_only_public_key().0.to_string()).collect();
+        let mut got: Vec<String> = set
+            .iter()
+            .map(|(k, ..)| k.x_only_public_key().0.to_string())
+            .collect();
         got.sort();
         let mut want = strings(&e["armers"]);
         want.sort();
@@ -292,12 +320,17 @@ fn each_confiscation_is_judged_against_the_operator_of_its_vault() {
 async fn a_cheating_custodians_confiscation_is_rebuilt() {
     let f = Fixture::cycle();
     let e = &f.v["dispute"];
-    let lid: [u8; 32] =
-        hex::decode(f.v["ledger_id"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let lid: [u8; 32] = hex::decode(f.v["ledger_id"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
     let tx: Transaction =
         bitcoin::consensus::deserialize(&hex::decode(e["confiscation"].as_str().unwrap()).unwrap())
             .unwrap();
-    assert_eq!(tx.compute_txid().to_string(), e["landed"]["txid"].as_str().unwrap());
+    assert_eq!(
+        tx.compute_txid().to_string(),
+        e["landed"]["txid"].as_str().unwrap()
+    );
     assert_eq!(tx.input[0].previous_output, f.vault("dispute"));
     let landed = e["landed"]["height"].as_u64().unwrap() as u32;
     let net = super::test_net::TestNet::new(landed).await;
@@ -309,16 +342,31 @@ async fn a_cheating_custodians_confiscation_is_rebuilt() {
     std::fs::create_dir_all(&logs).unwrap();
     let held = f.reload(&logs, id, &base);
     let held = std::sync::Arc::new(std::sync::RwLock::new(held));
-    judge.node.handler.ledgers.lock().unwrap().insert(id.into(), held);
+    judge
+        .node
+        .handler
+        .ledgers
+        .lock()
+        .unwrap()
+        .insert(id.into(), held);
     let mut short = tx.clone();
     short.output[0].value -= bitcoin::Amount::from_sat(1);
-    for (name, ups, tip) in
-        [("then", f.then("dispute"), landed), ("later", f.all.clone(), u32::MAX - 1)]
-    {
+    for (name, ups, tip) in [
+        ("then", f.then("dispute"), landed),
+        ("later", f.all.clone(), u32::MAX - 1),
+    ] {
         let scope = super::confiscation_rebuild::before_custody_left(&ups, &tx).into_owned();
         let grounds = judge.node.grounds_verdicts(&scope).await;
         let rebuild = |t: &Transaction| {
-            rebuild_arm_set(&f.at(tip), &lid, &ups, Network::Signet, t, Some(landed), &grounds)
+            rebuild_arm_set(
+                &f.at(tip),
+                &lid,
+                &ups,
+                Network::Signet,
+                t,
+                Some(landed),
+                &grounds,
+            )
         };
         let mut got: Vec<String> = rebuild(&tx)
             .unwrap_or_else(|why| panic!("{name}: {why}"))
@@ -338,8 +386,10 @@ fn the_second_disputes_arms_are_its_own() {
     let f = Fixture::load();
     for which in ["first", "second"] {
         let scoped = deposits_core::rotation_order::dispute_scope(&f.then(which));
-        let mut got: Vec<String> =
-            collect_armers(&scoped).iter().map(|a| a.xonly().to_string()).collect();
+        let mut got: Vec<String> = collect_armers(&scoped)
+            .iter()
+            .map(|a| a.xonly().to_string())
+            .collect();
         got.sort();
         let mut want = strings(&f.v[which]["armers"]);
         want.sort();
@@ -362,7 +412,14 @@ fn an_acquire_naming_anothers_claim_moves_nothing() {
             panic!("not an acquire")
         };
         let vault = vec![f.vault(which)];
-        acquired(look, &Acquisition { acquire, vault, claim_txid })
+        acquired(
+            look,
+            &Acquisition {
+                acquire,
+                vault,
+                claim_txid,
+            },
+        )
     };
     let winners = strings(&f.v["custodians"]);
     for (i, which) in ["first", "second"].into_iter().enumerate() {
@@ -394,7 +451,10 @@ fn a_second_disputes_fork_does_not_inherit_the_custodians_arm() {
             LedgerOperation::tlv_decode(&own[0].message),
             Ok(LedgerOperation::DisputeEnter { .. })
         ));
-        assert_eq!(own[0].sequence_number, f.v["second"]["fork_point"].as_u64().unwrap() + 1);
+        assert_eq!(
+            own[0].sequence_number,
+            f.v["second"]["fork_point"].as_u64().unwrap() + 1
+        );
         assert!(latest_dispute_armed(&before).is_some(), "the custodian's");
         assert!(latest_dispute_armed(own).is_none());
         assert_eq!(arm_count(own), 0);
@@ -519,7 +579,8 @@ fn an_acquire_binds_only_its_claims_own_claimant() {
             .iter()
             .map(|t| {
                 let tx: Transaction =
-                    bitcoin::consensus::encode::deserialize_hex(t["hex"].as_str().unwrap()).unwrap();
+                    bitcoin::consensus::encode::deserialize_hex(t["hex"].as_str().unwrap())
+                        .unwrap();
                 (tx.compute_txid(), (tx, t["confirmed"].as_bool().unwrap()))
             })
             .collect();
@@ -607,8 +668,12 @@ fn a_loser_naming_the_winners_claim_takes_no_replica() {
     let v = author_vector()["ledger"].clone();
     let key = |k: &str| v[k].as_str().unwrap().parse::<PublicKey>().unwrap();
     let (winner, thief) = (key("custodian"), key("thief"));
-    let false_updates: Vec<SignedLedgerUpdate> =
-        v["false_updates"].as_array().unwrap().iter().map(update).collect();
+    let false_updates: Vec<SignedLedgerUpdate> = v["false_updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(update)
+        .collect();
     let f = Fixture::of(v.clone());
     let chain = f.at(u32::MAX);
     let genesis = f.all[0].operator_id;
@@ -618,7 +683,11 @@ fn a_loser_naming_the_winners_claim_takes_no_replica() {
         ups.extend(false_updates.clone());
         // What it was: the branch with an acquire, the deeper.
         let before = best_chain_from_genesis(&ups, &Default::default(), Some(&genesis));
-        assert_eq!(before.last().unwrap().operator_id, thief, "the attack, {n} updates");
+        assert_eq!(
+            before.last().unwrap().operator_id,
+            thief,
+            "the attack, {n} updates"
+        );
 
         let unbound = unbound_acquires_on(&chain, &ups, &Default::default());
         assert_eq!(unbound, [false_updates[0].chain_hash()].into());
@@ -628,10 +697,16 @@ fn a_loser_naming_the_winners_claim_takes_no_replica() {
             .filter(|u| u.operator_id == winner)
             .max_by_key(|u| u.sequence_number)
             .unwrap();
-        assert_eq!(after.last().unwrap().chain_hash(), tip.chain_hash(), "{n} updates");
+        assert_eq!(
+            after.last().unwrap().chain_hash(),
+            tip.chain_hash(),
+            "{n} updates"
+        );
 
         // A replica of the winner's is not moved away from it; one the thief took comes back.
-        assert!(!acquire_moves_custody_away(&ups, &winner, None, true, binds));
+        assert!(!acquire_moves_custody_away(
+            &ups, &winner, None, true, binds
+        ));
         assert!(acquire_moves_custody_away(&ups, &thief, None, true, binds));
     }
     // While the chain cannot be read, a replica keeps the custodian it follows and takes no other.
@@ -663,8 +738,12 @@ fn the_winners_acquire_is_not_hidden_by_a_losers() {
     let v = author_vector()["ledger"].clone();
     let key = |k: &str| v[k].as_str().unwrap().parse::<PublicKey>().unwrap();
     let (winner, thief) = (key("custodian"), key("thief"));
-    let false_updates: Vec<SignedLedgerUpdate> =
-        v["false_updates"].as_array().unwrap().iter().map(update).collect();
+    let false_updates: Vec<SignedLedgerUpdate> = v["false_updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(update)
+        .collect();
     let f = Fixture::of(v.clone());
     // the third member, and its own fork
     let other = f

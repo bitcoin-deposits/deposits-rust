@@ -126,7 +126,10 @@ pub(crate) fn base_latest_quorum_begin_seq(
 /// Whether `history` holds every update after `last_valid_sequence` the ledger has (its window
 /// starts at or before the update after the fork point). When it does not, a `QuorumBegin` after
 /// the fork point may lie below the window, on disk only.
-pub(crate) fn history_covers_after(history: &[SignedLedgerUpdate], last_valid_sequence: u64) -> bool {
+pub(crate) fn history_covers_after(
+    history: &[SignedLedgerUpdate],
+    last_valid_sequence: u64,
+) -> bool {
     history
         .first()
         .is_none_or(|u| u.sequence_number <= last_valid_sequence.saturating_add(1))
@@ -202,7 +205,11 @@ pub(crate) fn judge_reestablishment(
             base_history.last().map_or(0, |u| u.sequence_number),
         )
     });
-    (reestablished, quorum_begin_rungs_after(base_history, lvs), below)
+    (
+        reestablished,
+        quorum_begin_rungs_after(base_history, lvs),
+        below,
+    )
 }
 
 /// One stand-down pass's rungs of the QuorumBegins after fork point `lvs`, for a base whose
@@ -391,7 +398,11 @@ impl Node {
     /// window alone, and never from the chain tip.
     /// The `content_hash` of a QuorumBegin of `ledger_id` after `lvs` whose rotation spend is
     /// confirmed (some rung in a block): the in-memory window first, then the persisted log.
-    pub(crate) async fn reestablishing_quorum_begin(&self, ledger_id: &str, lvs: u64) -> Option<[u8; 32]> {
+    pub(crate) async fn reestablishing_quorum_begin(
+        &self,
+        ledger_id: &str,
+        lvs: u64,
+    ) -> Option<[u8; 32]> {
         use bitcoin::hashes::Hash as _;
         let mut found = {
             let ledgers = self.handler.ledgers.lock().unwrap();
@@ -404,7 +415,12 @@ impl Node {
             let dir = self.handler.data_dir.clone();
             let id = ledger_id.to_string();
             let from_disk = tokio::task::spawn_blocking(move || {
-                crate::handler::DepositsHandler::read_persisted_quorum_begins_at(&dir, &id, lvs, u64::MAX)
+                crate::handler::DepositsHandler::read_persisted_quorum_begins_at(
+                    &dir,
+                    &id,
+                    lvs,
+                    u64::MAX,
+                )
             })
             .await
             .ok()
@@ -464,7 +480,8 @@ impl Node {
                     // yielded: its DisputeYield would be another update under our
                     // key past the fork point, conflicting with our own chain.
                     if base.is_some_and(|b| {
-                        !Arc::ptr_eq(b, arc) && b.read().unwrap().state.parent_pubkey == self.node_id
+                        !Arc::ptr_eq(b, arc)
+                            && b.read().unwrap().state.parent_pubkey == self.node_id
                     }) {
                         return None;
                     }
@@ -538,12 +555,18 @@ impl Node {
             let in_window = std::mem::take(rungs_after);
             // Off the async runtime: a stretch never seen is a sequential read of the log.
             let judged = tokio::task::spawn_blocking(move || {
-                let (entry, rungs) =
-                    rungs_seen(entry, lvs, window_start, window_end, in_window, |after, below| {
+                let (entry, rungs) = rungs_seen(
+                    entry,
+                    lvs,
+                    window_start,
+                    window_end,
+                    in_window,
+                    |after, below| {
                         crate::handler::DepositsHandler::read_persisted_quorum_begins_at(
                             &dir, &id, after, below,
                         )
-                    });
+                    },
+                );
                 (entry, rungs)
             })
             .await;
@@ -569,30 +592,34 @@ impl Node {
         // answer is this pass's and no earlier one's: a reorganisation un-answers it.
         let candidates: Vec<Live> = live
             .into_iter()
-            .filter(|(fork_key, _, reason, expiry, _, reestablished, on_spend, rungs_after, _)| {
-                let confirmed = if !*on_spend {
-                    Some(true)
-                } else if unread.contains(fork_key) {
-                    None
-                } else {
-                    rotation_spend_confirmed_now(rungs_after, |t| self.wallet.tx_block_height(t))
-                };
-                let spent = confirmed == Some(true);
-                if *on_spend {
-                    // For the fork choice (`Node::our_fork_kinds`): whether this fork's ground is
-                    // answered, as of this pass.
-                    note_reestablishment(
-                        &mut REESTABLISHMENT_CONFIRMED
-                            .get_or_init(Default::default)
-                            .lock()
-                            .unwrap(),
-                        fork_key,
-                        *reestablished,
-                        confirmed,
-                    );
-                }
-                (*reestablished || expiry_dispute_stands_down(reason, *expiry, height)) && spent
-            })
+            .filter(
+                |(fork_key, _, reason, expiry, _, reestablished, on_spend, rungs_after, _)| {
+                    let confirmed = if !*on_spend {
+                        Some(true)
+                    } else if unread.contains(fork_key) {
+                        None
+                    } else {
+                        rotation_spend_confirmed_now(rungs_after, |t| {
+                            self.wallet.tx_block_height(t)
+                        })
+                    };
+                    let spent = confirmed == Some(true);
+                    if *on_spend {
+                        // For the fork choice (`Node::our_fork_kinds`): whether this fork's ground is
+                        // answered, as of this pass.
+                        note_reestablishment(
+                            &mut REESTABLISHMENT_CONFIRMED
+                                .get_or_init(Default::default)
+                                .lock()
+                                .unwrap(),
+                            fork_key,
+                            *reestablished,
+                            confirmed,
+                        );
+                    }
+                    (*reestablished || expiry_dispute_stands_down(reason, *expiry, height)) && spent
+                },
+            )
             .collect();
 
         for (fork_key, ledger_id, _, expiry, state, _, _, _, _) in candidates {
@@ -845,8 +872,8 @@ mod tests {
     /// stood for good. The window here is the base's last three real rows.
     #[test]
     fn a_reestablishment_below_the_history_window_still_ends_the_dispute() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/signet-0aeebcc5");
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/signet-0aeebcc5");
         let base_id = "0aeebcc51f7dc6142f8e7a804e96fbe441ddb852401ad3f55837f7d13155669b";
         let enter = soak_row(
             std::fs::read_to_string(dir.join("fork-dispute-enter.json"))
@@ -856,8 +883,8 @@ mod tests {
         let lvs = dispute_enter_last_valid(std::slice::from_ref(&enter)).unwrap();
         assert_eq!(lvs, 359_090);
 
-        let log = std::fs::read_to_string(dir.join("ledgers").join(format!("{base_id}.jsonl")))
-            .unwrap();
+        let log =
+            std::fs::read_to_string(dir.join("ledgers").join(format!("{base_id}.jsonl"))).unwrap();
         let rows: Vec<SignedLedgerUpdate> = log.lines().map(soak_row).collect();
         let window: Vec<SignedLedgerUpdate> = rows
             .iter()
@@ -881,11 +908,15 @@ mod tests {
         // The watch's own judgement of this fork against that base.
         let (reestablished, in_window, below) =
             judge_reestablishment(std::slice::from_ref(&enter), true, Some(436_154), &window);
-        assert!(reestablished, "the re-establishment at 359228..436154 ends the dispute");
+        assert!(
+            reestablished,
+            "the re-establishment at 359228..436154 ends the dispute"
+        );
         assert!(in_window.is_empty());
         assert_eq!(below, Some((359_090, 492_259, 492_261)));
         // With the whole history in memory nothing is read from disk.
-        let (r, all, below) = judge_reestablishment(std::slice::from_ref(&enter), true, None, &rows);
+        let (r, all, below) =
+            judge_reestablishment(std::slice::from_ref(&enter), true, None, &rows);
         assert!(r);
         assert_eq!(all.len(), 4);
         assert_eq!(below, None);
@@ -903,14 +934,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            persisted.iter().map(|u| u.sequence_number).collect::<Vec<_>>(),
+            persisted
+                .iter()
+                .map(|u| u.sequence_number)
+                .collect::<Vec<_>>(),
             vec![359_228, 389_318, 420_023, 436_154]
         );
         let rungs = quorum_begin_rungs_after(&persisted, lvs);
         assert_eq!(rungs.len(), 4);
         // 359228's rung confirmed at 8212 (txid display order is the reverse of the bytes).
         let mut confirmed =
-            hex::decode("64fa8935f4dcc8c62e1c4be032547931ca67a719c440c86b35f7cbd65f9e419b").unwrap();
+            hex::decode("64fa8935f4dcc8c62e1c4be032547931ca67a719c440c86b35f7cbd65f9e419b")
+                .unwrap();
         confirmed.reverse();
         assert!(rungs[0].iter().any(|t| t[..] == confirmed[..]));
         // The same read over the whole history agrees with the in-memory reading.
@@ -972,8 +1007,9 @@ mod tests {
             };
             n += 1;
             let qb = c["latest_quorum_begin_sequence"].as_u64().unwrap();
-            let window: Vec<SignedLedgerUpdate> =
-                (from..from + 3).map(|s| update([0; 32], s, pk(1))).collect();
+            let window: Vec<SignedLedgerUpdate> = (from..from + 3)
+                .map(|s| update([0; 32], s, pk(1)))
+                .collect();
             assert!(qb < from, "{}", c["name"]);
             assert_eq!(latest_quorum_begin_seq(&window), None);
             let latest = base_latest_quorum_begin_seq(Some(qb), &window).unwrap();

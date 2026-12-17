@@ -49,16 +49,24 @@ fn journal_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("signed")
 }
 
-fn write_durable(dir: &Path, name: &str, update: &SignedLedgerUpdate, sync: bool) -> Result<PathBuf, String> {
+fn write_durable(
+    dir: &Path,
+    name: &str,
+    update: &SignedLedgerUpdate,
+    sync: bool,
+) -> Result<PathBuf, String> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
     let path = dir.join(name);
     let tmp = dir.join(format!("{name}.tmp"));
     let json = serde_json::to_vec(update).map_err(|e| e.to_string())?;
-    let mut f = std::fs::File::create(&tmp).map_err(|e| format!("create {}: {}", tmp.display(), e))?;
-    f.write_all(&json).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    let mut f =
+        std::fs::File::create(&tmp).map_err(|e| format!("create {}: {}", tmp.display(), e))?;
+    f.write_all(&json)
+        .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
     if sync {
-        f.sync_all().map_err(|e| format!("fsync {}: {}", tmp.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync {}: {}", tmp.display(), e))?;
     }
     drop(f);
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {}", path.display(), e))?;
@@ -88,11 +96,21 @@ pub(crate) fn scan_pending(data_dir: &Path) -> Vec<Pending> {
     };
     for e in rd.flatten() {
         let path = e.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        let Some(stem) = name.strip_suffix(".json") else { continue };
-        let Some((key, _seq)) = stem.rsplit_once('_') else { continue };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let Some((key, _seq)) = stem.rsplit_once('_') else {
+            continue;
+        };
         if let Some(update) = read_update(&path) {
-            out.push(Pending { key: key.to_string(), update, path });
+            out.push(Pending {
+                key: key.to_string(),
+                update,
+                path,
+            });
         }
     }
     out.sort_by(|a, b| (&a.key, a.update.sequence_number).cmp(&(&b.key, b.update.sequence_number)));
@@ -101,7 +119,10 @@ pub(crate) fn scan_pending(data_dir: &Path) -> Vec<Pending> {
 
 /// What startup does with a pending file: publish it (the ledger holds those exact bytes), or
 /// drop it (the ledger does not: never saved, so never published).
-pub(crate) fn pending_held(history: Option<&[SignedLedgerUpdate]>, update: &SignedLedgerUpdate) -> bool {
+pub(crate) fn pending_held(
+    history: Option<&[SignedLedgerUpdate]>,
+    update: &SignedLedgerUpdate,
+) -> bool {
     history.is_some_and(|h| {
         deposits_core::ledger::updates_at_seq(h, update.sequence_number)
             .iter()
@@ -114,12 +135,26 @@ pub(crate) fn pending_held(history: Option<&[SignedLedgerUpdate]>, update: &Sign
 
 /// The pending file for `key`'s `update` (step 2's first half), for callers with only a data
 /// dir in hand (the ledger actor).
-pub(crate) fn write_pending(data_dir: &Path, key: &str, update: &SignedLedgerUpdate, sync: bool) -> Result<PathBuf, String> {
-    write_durable(&pending_dir(data_dir), &format!("{}_{}.json", key, update.sequence_number), update, sync)
+pub(crate) fn write_pending(
+    data_dir: &Path,
+    key: &str,
+    update: &SignedLedgerUpdate,
+    sync: bool,
+) -> Result<PathBuf, String> {
+    write_durable(
+        &pending_dir(data_dir),
+        &format!("{}_{}.json", key, update.sequence_number),
+        update,
+        sync,
+    )
 }
 
 /// `Node::journal_signed` for a data dir.
-pub fn journal_put(data_dir: &Path, ledger_id: &str, update: &SignedLedgerUpdate) -> Result<(), String> {
+pub fn journal_put(
+    data_dir: &Path,
+    ledger_id: &str,
+    update: &SignedLedgerUpdate,
+) -> Result<(), String> {
     if let Some(prior) = journal_get(data_dir, ledger_id, update.sequence_number) {
         if prior != *update {
             return Err(format!(
@@ -130,8 +165,13 @@ pub fn journal_put(data_dir: &Path, ledger_id: &str, update: &SignedLedgerUpdate
         }
         return Ok(());
     }
-    write_durable(&journal_dir(data_dir), &format!("{}_{}.json", ledger_id, update.sequence_number), update, true)
-        .map(|_| ())
+    write_durable(
+        &journal_dir(data_dir),
+        &format!("{}_{}.json", ledger_id, update.sequence_number),
+        update,
+        true,
+    )
+    .map(|_| ())
 }
 
 /// `Node::journaled_at` for a data dir.
@@ -155,16 +195,27 @@ pub(crate) fn check_restampable(
     let seq = draft.sequence_number;
     let short = &key[..16.min(key.len())];
     if draft.operator_signature != [0u8; 64] {
-        return Err(format!("{short} seq {seq}: the draft is already operator-signed; not re-dating it"));
+        return Err(format!(
+            "{short} seq {seq}: the draft is already operator-signed; not re-dating it"
+        ));
     }
     if !deposits_core::ledger::updates_at_seq(history, seq).is_empty() {
-        return Err(format!("{short} seq {seq}: the ledger already records an update there; not re-dating"));
+        return Err(format!(
+            "{short} seq {seq}: the ledger already records an update there; not re-dating"
+        ));
     }
-    if pending_dir(data_dir).join(format!("{}_{}.json", key, seq)).exists() {
-        return Err(format!("{short} seq {seq}: a write-ahead pending file names that sequence; not re-dating"));
+    if pending_dir(data_dir)
+        .join(format!("{}_{}.json", key, seq))
+        .exists()
+    {
+        return Err(format!(
+            "{short} seq {seq}: a write-ahead pending file names that sequence; not re-dating"
+        ));
     }
     if journal_get(data_dir, key, seq).is_some() {
-        return Err(format!("{short} seq {seq}: the signed journal holds an update there; not re-dating"));
+        return Err(format!(
+            "{short} seq {seq}: the signed journal holds an update there; not re-dating"
+        ));
     }
     Ok(())
 }
@@ -172,17 +223,30 @@ pub(crate) fn check_restampable(
 impl Node {
     /// Step 2 of the module comment: `key`'s history already holds `update` (signed); make it
     /// durable before it is published. `Err` means do not publish.
-    pub(crate) fn write_ahead(&self, key: &str, update: &SignedLedgerUpdate, sync: bool) -> Result<PathBuf, Error> {
-        let path = write_pending(&self.handler.data_dir, key, update, sync)
-        .map_err(|e| Error::Protocol(format!("write-ahead of {} seq {}: {}", &key[..16.min(key.len())], update.sequence_number, e)))?;
-        self.handler.persist_ledger_durable(key, sync).map_err(|e| {
+    pub(crate) fn write_ahead(
+        &self,
+        key: &str,
+        update: &SignedLedgerUpdate,
+        sync: bool,
+    ) -> Result<PathBuf, Error> {
+        let path = write_pending(&self.handler.data_dir, key, update, sync).map_err(|e| {
             Error::Protocol(format!(
-                "write-ahead persist of {} seq {}: {}; not publishing it",
+                "write-ahead of {} seq {}: {}",
                 &key[..16.min(key.len())],
                 update.sequence_number,
                 e
             ))
         })?;
+        self.handler
+            .persist_ledger_durable(key, sync)
+            .map_err(|e| {
+                Error::Protocol(format!(
+                    "write-ahead persist of {} seq {}: {}; not publishing it",
+                    &key[..16.min(key.len())],
+                    update.sequence_number,
+                    e
+                ))
+            })?;
         Ok(path)
     }
 
@@ -204,7 +268,10 @@ impl Node {
 
     /// After a fork's tail went out in full: every pending file of `key`.
     pub(crate) fn published_all(&self, key: &str) {
-        for p in scan_pending(&self.handler.data_dir).into_iter().filter(|p| p.key == key) {
+        for p in scan_pending(&self.handler.data_dir)
+            .into_iter()
+            .filter(|p| p.key == key)
+        {
             let _ = std::fs::remove_file(&p.path);
         }
     }
@@ -250,7 +317,11 @@ impl Node {
                     sent += 1;
                 }
                 // Kept for the next pass; the later ones of this key wait behind it.
-                Err(e) => tracing::warn!("write-ahead: pending {} not published yet: {:?}", &p.key[..16.min(p.key.len())], e),
+                Err(e) => tracing::warn!(
+                    "write-ahead: pending {} not published yet: {:?}",
+                    &p.key[..16.min(p.key.len())],
+                    e
+                ),
             }
         }
         sent
@@ -258,7 +329,11 @@ impl Node {
 
     /// A fork-less signature (no ledger of ours holds it): kept for good, fsync'd, before it is
     /// published. Refuses to record a DIFFERENT update at a (ledger, seq) already journaled.
-    pub(crate) fn journal_signed(&self, ledger_id: &str, update: &SignedLedgerUpdate) -> Result<(), Error> {
+    pub(crate) fn journal_signed(
+        &self,
+        ledger_id: &str,
+        update: &SignedLedgerUpdate,
+    ) -> Result<(), Error> {
         journal_put(&self.handler.data_dir, ledger_id, update).map_err(Error::Protocol)
     }
 
@@ -286,13 +361,15 @@ mod tests {
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvEncode;
 
-    const KEY: &str = "04f435e315169389fe189a4236aaa56ad17f73370fcc96c880c7e4ac98f9f77b_000004_02a417593a974f4f";
+    const KEY: &str =
+        "04f435e315169389fe189a4236aaa56ad17f73370fcc96c880c7e4ac98f9f77b_000004_02a417593a974f4f";
 
     fn handler(dir: &Path) -> DepositsHandler {
         let wallet = std::sync::Arc::new(crate::wallet::Wallet::new_mock(dir.to_path_buf()));
-        let signer: std::sync::Arc<dyn deposits_signer_api::Signer> = std::sync::Arc::new(
-            deposits_signer_api::LocalSigner::new(bitcoin::secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap()),
-        );
+        let signer: std::sync::Arc<dyn deposits_signer_api::Signer> =
+            std::sync::Arc::new(deposits_signer_api::LocalSigner::new(
+                bitcoin::secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap(),
+            ));
         DepositsHandler::new(signer, wallet, dir.to_path_buf(), false).0
     }
 
@@ -321,27 +398,46 @@ mod tests {
     #[test]
     fn killed_between_the_save_and_the_publish_the_restart_publishes_the_saved_bytes() {
         let dir = tempfile::TempDir::new().unwrap();
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ref6_armed_fork.jsonl");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors/ref6_armed_fork.jsonl");
         let ledger = DepositsHandler::load_single_ledger_from_jsonl(KEY, &src).unwrap();
         let tip = ledger.history.last().unwrap().clone();
         let y = yield_on(&tip, tip.block_height + 3);
         {
             let h = handler(dir.path());
-            h.ledgers.lock().unwrap().insert(KEY.into(), std::sync::Arc::new(std::sync::RwLock::new(ledger)));
+            h.ledgers.lock().unwrap().insert(
+                KEY.into(),
+                std::sync::Arc::new(std::sync::RwLock::new(ledger)),
+            );
             h.persist_ledger_durable(KEY, true).unwrap();
             // Write-ahead (as withdraw_dispute): the pending file, then the record, fsync'd.
             write_pending(dir.path(), KEY, &y, true).unwrap();
             assert_eq!(
-                h.commit_self_authored_update(KEY, &LedgerOperation::dispute_yield(), y.clone(), y.block_height),
+                h.commit_self_authored_update(
+                    KEY,
+                    &LedgerOperation::dispute_yield(),
+                    y.clone(),
+                    y.block_height
+                ),
                 Ok(true)
             );
             // KILLED: no broadcast, nothing removed.
         }
         let published: Vec<SignedLedgerUpdate> = {
             let h = handler(dir.path());
-            let arc = h.ledgers.lock().unwrap().get(KEY).cloned().expect("the fork reloads");
+            let arc = h
+                .ledgers
+                .lock()
+                .unwrap()
+                .get(KEY)
+                .cloned()
+                .expect("the fork reloads");
             let history = arc.read().unwrap().history.clone();
-            assert_eq!(history.last(), Some(&y), "the saved yield is the tip after the restart");
+            assert_eq!(
+                history.last(),
+                Some(&y),
+                "the saved yield is the tip after the restart"
+            );
             assert!(
                 crate::node::yield_backfill::armed_round1_tip(&history, &tip.operator_id).is_none(),
                 "not an armed tip: nothing will sign at that seq again"
@@ -357,9 +453,16 @@ mod tests {
             }
             out
         };
-        assert_eq!(published, vec![y.clone()], "published once, the saved bytes, not a re-signing");
+        assert_eq!(
+            published,
+            vec![y.clone()],
+            "published once, the saved bytes, not a re-signing"
+        );
         assert!(scan_pending(dir.path()).is_empty(), "nothing left pending");
-        assert!(scan_pending(dir.path()).is_empty(), "a second start publishes nothing more");
+        assert!(
+            scan_pending(dir.path()).is_empty(),
+            "a second start publishes nothing more"
+        );
     }
 
     /// A pending file whose update the ledger does not hold was never saved, so never left this
@@ -368,7 +471,8 @@ mod tests {
     #[test]
     fn never_saved_is_dropped_and_the_journal_refuses_a_second_signature() {
         let dir = tempfile::TempDir::new().unwrap();
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ref6_armed_fork.jsonl");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors/ref6_armed_fork.jsonl");
         let ledger = DepositsHandler::load_single_ledger_from_jsonl(KEY, &src).unwrap();
         let tip = ledger.history.last().unwrap().clone();
         let (a, b) = (yield_on(&tip, 200), yield_on(&tip, 201));
@@ -377,8 +481,10 @@ mod tests {
         let lid = &KEY[..64];
         journal_put(dir.path(), lid, &a).unwrap();
         journal_put(dir.path(), lid, &a).unwrap();
-        assert!(journal_put(dir.path(), lid, &b).is_err(), "a different update at a journaled seq");
+        assert!(
+            journal_put(dir.path(), lid, &b).is_err(),
+            "a different update at a journaled seq"
+        );
         assert_eq!(journal_get(dir.path(), lid, a.sequence_number), Some(a));
     }
 }
-

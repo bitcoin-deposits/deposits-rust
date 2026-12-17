@@ -877,9 +877,7 @@ impl crate::node::Node {
                     return false;
                 }
                 match judge_own_acquire(tx, &a.vault, &claim) {
-                    (AcquireVerdict::Unconfirmed, _) => {
-                        followed.contains(&a.acquire.content_hash)
-                    }
+                    (AcquireVerdict::Unconfirmed, _) => followed.contains(&a.acquire.content_hash),
                     (v, round) => {
                         remember(&a.vault, &claim, v, round);
                         v == AcquireVerdict::Binds
@@ -1094,7 +1092,11 @@ mod tests {
                 },
                 min_round: min_round(&ops),
             };
-            assert_eq!(a.min_round as u64, c["min_round"].as_u64().unwrap(), "{name}: min_round");
+            assert_eq!(
+                a.min_round as u64,
+                c["min_round"].as_u64().unwrap(),
+                "{name}: min_round"
+            );
             let txs = view(c);
             let vaults: Vec<OutPoint> = c["vaults"]
                 .as_array()
@@ -1107,9 +1109,16 @@ mod tests {
                     )
                 })
                 .collect();
-            let (verdict, round) =
-                judge_acquire_round(|t| txs.get(t).cloned(), &vaults, &Txid::from_byte_array(claim));
-            assert_eq!(verdict.reason(), c["binding"].as_str().unwrap(), "{name}: binding");
+            let (verdict, round) = judge_acquire_round(
+                |t| txs.get(t).cloned(),
+                &vaults,
+                &Txid::from_byte_array(claim),
+            );
+            assert_eq!(
+                verdict.reason(),
+                c["binding"].as_str().unwrap(),
+                "{name}: binding"
+            );
             assert_eq!(round as u64, c["round"].as_u64().unwrap(), "{name}: round");
             let moves = verdict == AcquireVerdict::Binds && round >= a.min_round;
             assert_eq!(
@@ -1135,11 +1144,15 @@ mod tests {
                 .map(|o| match o["op"].as_str().unwrap() {
                     "enter" => crate::node::dispute::ForkEvent::Enter,
                     "arm" => crate::node::dispute::ForkEvent::Arm {
-                        pledge: Some(OutPoint::from_str(&format!("{}:0", "d4".repeat(32))).unwrap()),
+                        pledge: Some(
+                            OutPoint::from_str(&format!("{}:0", "d4".repeat(32))).unwrap(),
+                        ),
                         round: 1,
                     },
                     "arm_round_2" => crate::node::dispute::ForkEvent::Arm {
-                        pledge: Some(OutPoint::from_str(&format!("{}:0", "d5".repeat(32))).unwrap()),
+                        pledge: Some(
+                            OutPoint::from_str(&format!("{}:0", "d5".repeat(32))).unwrap(),
+                        ),
                         round: 2,
                     },
                     "yield" => crate::node::dispute::ForkEvent::Yield,
@@ -1182,13 +1195,26 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn ye_reasons(
         r: &serde_json::Value,
-    ) -> (Option<[u8; 32]>, Option<[u8; 32]>, Option<[u8; 32]>, Option<[u8; 32]>) {
-        let txid = |k: &str| r[k].as_str().map(|t| Txid::from_str(t).unwrap().to_byte_array());
+    ) -> (
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+    ) {
+        let txid = |k: &str| {
+            r[k].as_str()
+                .map(|t| Txid::from_str(t).unwrap().to_byte_array())
+        };
         let hash = |k: &str| {
             r[k].as_str()
                 .map(|h| hex::decode(h).unwrap().try_into().unwrap())
         };
-        (txid("lost_to"), hash("reestablished"), txid("excluded_by"), hash("superseded_by"))
+        (
+            txid("lost_to"),
+            hash("reestablished"),
+            txid("excluded_by"),
+            hash("superseded_by"),
+        )
     }
 
     /// DEP-06 "What a yield must say" (`yield-evidence-v9`), against the vector shared with
@@ -1206,7 +1232,12 @@ mod tests {
                 excluded_by,
                 superseded_by,
             };
-            assert_eq!(hex::encode(op.tlv_encode()), w["hex"].as_str().unwrap(), "{}", w["name"]);
+            assert_eq!(
+                hex::encode(op.tlv_encode()),
+                w["hex"].as_str().unwrap(),
+                "{}",
+                w["name"]
+            );
             assert_eq!(
                 LedgerOperation::tlv_decode(&hex::decode(w["hex"].as_str().unwrap()).unwrap())
                     .unwrap(),
@@ -1277,7 +1308,10 @@ mod tests {
                     .collect()
             };
             let x32 = |s: &serde_json::Value| -> [u8; 32] {
-                hex::decode(s.as_str().unwrap()).unwrap().try_into().unwrap()
+                hex::decode(s.as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
             };
             let y = &c["yielder"];
             let targets: Vec<ScriptBuf> = y["targets"]
@@ -1309,12 +1343,18 @@ mod tests {
                     by: x32(&e["by"]),
                     ledger: x32(&e["ledger"]),
                     seq: e["seq"].as_u64().unwrap(),
-                    punitive: !crate::node::expiry_watch::is_expiry_reason(e["reason"].as_str().unwrap()),
+                    punitive: !crate::node::expiry_watch::is_expiry_reason(
+                        e["reason"].as_str().unwrap(),
+                    ),
                     on_ledger: e["on_ledger"].as_bool().unwrap(),
                 })
                 .collect();
-            let participants: Vec<[u8; 32]> =
-                c["participants"].as_array().unwrap().iter().map(x32).collect();
+            let participants: Vec<[u8; 32]> = c["participants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(x32)
+                .collect();
             let ctx = YieldContext {
                 ruleset: c["ruleset"].as_str().unwrap(),
                 yield_height: c["yield_height"].as_u64().unwrap() as u32,
@@ -1331,16 +1371,19 @@ mod tests {
                 fork_enter_seq: c["fork_enter_seq"].as_u64().unwrap(),
                 enters: &enters,
             };
-            let (verdict, why) =
-                judge_yield(
-                    |t| txs.get(t).cloned(),
-                    &ctx,
-                    lost_to,
-                    reestablished,
-                    excluded_by,
-                    superseded_by,
-                );
-            assert_eq!(verdict.name(), c["verdict"].as_str().unwrap(), "{name}: verdict");
+            let (verdict, why) = judge_yield(
+                |t| txs.get(t).cloned(),
+                &ctx,
+                lost_to,
+                reestablished,
+                excluded_by,
+                superseded_by,
+            );
+            assert_eq!(
+                verdict.name(),
+                c["verdict"].as_str().unwrap(),
+                "{name}: verdict"
+            );
             assert_eq!(why, c["why"].as_str().unwrap(), "{name}: why");
         }
     }

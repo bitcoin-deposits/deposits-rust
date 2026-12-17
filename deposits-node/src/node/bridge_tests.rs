@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const RES: u64 = 200_000_000;
-const START: u64 = 50_000_000;
+pub(super) const START: u64 = 50_000_000;
 const X: u64 = 4_000_000;
 
 /// A bridge process: its own runtime, so that killing it stops everything it had running.
@@ -82,7 +82,7 @@ struct World {
     _tmp: tempfile::TempDir,
 }
 
-async fn until(what: &str, secs: u64, f: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, secs: u64, f: impl Fn() -> bool) {
     let end = std::time::Instant::now() + Duration::from_secs(secs);
     while !f() {
         assert!(std::time::Instant::now() < end, "never: {what}");
@@ -91,7 +91,7 @@ async fn until(what: &str, secs: u64, f: impl Fn() -> bool) {
 }
 
 /// `c` with a deposit of `owner`'s that holds `START`, as its quorum cosigned it.
-fn funded(c: &mut Chain, by: &Keypair, owner: &Keypair, all: &[&Keypair]) -> [u8; 16] {
+pub(super) fn funded(c: &mut Chain, by: &Keypair, owner: &Keypair, all: &[&Keypair]) -> [u8; 16] {
     let descriptor = format!("pk({})", owner.public_key());
     let deposit_id = deposits_core::compute_deposit_id(&descriptor);
     let after = |balance_after| {
@@ -139,7 +139,7 @@ impl World {
         let seed = [0x42u8; 32];
         std::fs::write(dir.join("seed.hex"), hex::encode(seed)).unwrap();
         let network = bitcoin::Network::Regtest;
-        let sk = bridge::derive_secret_key_at_index(&seed, network, 0).unwrap();
+        let sk = crate::agent::derive_secret_key_at_index(&seed, network, 0).unwrap();
         let bridge_kp = Keypair::from_secret_key(&Secp256k1::new(), &sk);
         let wallet = kp(99);
 
@@ -183,7 +183,7 @@ impl World {
         }
         op.start().await;
         lnd.lock().unwrap().height = 100;
-        let nostr = bridge::derive_secret_key(&seed, network).unwrap();
+        let nostr = crate::agent::derive_secret_key(&seed, network).unwrap();
         World {
             net,
             op,

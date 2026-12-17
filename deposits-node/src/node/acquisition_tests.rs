@@ -19,7 +19,13 @@ const RES: u64 = 20_000_000_000;
 const COL: u64 = 30_000_000_000;
 
 /// `kp`'s consent to a seat in `c`'s next quorum under `by`.
-pub(super) fn add(c: &Chain, by: &Keypair, kp: &Keypair, lid: &str, until: Option<u32>) -> LedgerOperation {
+pub(super) fn add(
+    c: &Chain,
+    by: &Keypair,
+    kp: &Keypair,
+    lid: &str,
+    until: Option<u32>,
+) -> LedgerOperation {
     use bitcoin::secp256k1::{Message, Secp256k1};
     use deposits_core::types::{
         quorum_member_response_digest, QuorumMemberResponse, QUORUM_MEMBER_RESPONSE_VERSION,
@@ -690,7 +696,10 @@ async fn a_coin_of_ours_pays_what_the_claim_cannot_spare() {
     let (vault, reserves, collateral, _) = w.vault_of(&qb);
     // the least vault for it: what it owes and the slack are 80% of it, the floor 20%
     assert_eq!(reserves + collateral, 25_000_002_000);
-    assert!(reserves >= RES + super::promise_policy::REPEAT_CREDIT_SLACK_MSAT && collateral * 5 >= reserves + collateral);
+    assert!(
+        reserves >= RES + super::promise_policy::REPEAT_CREDIT_SLACK_MSAT
+            && collateral * 5 >= reserves + collateral
+    );
     assert_eq!(
         w.net.chain.spender(coin).map(|t| t.compute_txid()),
         Some(vault.txid)
@@ -1057,14 +1066,13 @@ async fn rotates_again(w: &World) -> LedgerOperation {
 
 /// One ordinary rotation of the winner's, into the same members' next vault.
 async fn rotated(w: &World) -> Result<(), String> {
-    let seated: Vec<_> = w
-        .w
-        .ledger(&w.id)
-        .state
-        .quorum_members
-        .iter()
-        .map(|m| (m.pubkey, m.ledger_id.clone()))
-        .collect();
+    let seated: Vec<_> =
+        w.w.ledger(&w.id)
+            .state
+            .quorum_members
+            .iter()
+            .map(|m| (m.pubkey, m.ledger_id.clone()))
+            .collect();
     let node = w.w.node.clone();
     node.ask_consents(&w.id, &seated, w.net.chain.tip())
         .await
@@ -1141,7 +1149,10 @@ async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
         w.publish(&w.w, c.updates.last().unwrap()).await;
         // The second once everyone holds the first: what they compare it with.
         for _ in 0..500 {
-            if w.ms.iter().all(|m| m.ledger(&w.id).state.sequence > fork_point) {
+            if w.ms
+                .iter()
+                .all(|m| m.ledger(&w.id).state.sequence > fork_point)
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1165,7 +1176,13 @@ async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
         let mut fork = seen.unwrap_or_else(|| {
             panic!(
                 "no dispute of {fork_point}: {:?}",
-                m.node.handler.ledgers.lock().unwrap().keys().collect::<Vec<_>>()
+                m.node
+                    .handler
+                    .ledgers
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>()
             )
         });
         // Whole: a node holds the newest updates only.
@@ -1256,7 +1273,10 @@ async fn a_loser_gets_no_signature_for_a_vault_of_its_own() {
         own.push(&m.kp, join, 1999, &[]);
         m.hold(&own);
     }
-    for (claim, why) in [(w.claim, "others-claim"), (like_a_claim, "not-this-lottery")] {
+    for (claim, why) in [
+        (w.claim, "others-claim"),
+        (like_a_claim, "not-this-lottery"),
+    ] {
         let mut c = w.chain.clone();
         let theirs = c.updates.split_off(lvs);
         // Its own dispute, in the winner's words.
@@ -1292,9 +1312,7 @@ async fn a_loser_gets_no_signature_for_a_vault_of_its_own() {
             ledger_hash: hex::encode(c.tip()),
             protocol_version: deposits_core::ruleset::CURRENT.into(),
         };
-        let out = spec
-            .output(&thief.pk(), bitcoin::Network::Regtest)
-            .unwrap();
+        let out = spec.output(&thief.pk(), bitcoin::Network::Regtest).unwrap();
         let mut tx = spend_of(
             claim,
             bitcoin::Witness::new(),
@@ -1754,10 +1772,8 @@ fn offer_proof_of(
         600,
         &[0xdd; 32],
     );
-    let sig = bitcoin::secp256k1::Secp256k1::new().sign_schnorr_no_aux_rand(
-        &bitcoin::secp256k1::Message::from_digest(digest),
-        cosigner,
-    );
+    let sig = bitcoin::secp256k1::Secp256k1::new()
+        .sign_schnorr_no_aux_rand(&bitcoin::secp256k1::Message::from_digest(digest), cosigner);
     FraudProof {
         proof_type: FraudProofType::UncreditedOnchainPayment,
         accused: accused.public_key().to_string(),
@@ -1894,9 +1910,7 @@ async fn a_completed_history_is_one_chain() {
         };
         theirs.push(&kp(1), op, 900, &[]);
     }
-    theirs
-        .updates
-        .extend_from_slice(&w.chain.updates[enter..]);
+    theirs.updates.extend_from_slice(&w.chain.updates[enter..]);
     let m = &w.ms[0];
     let dir = &m.node.handler.data_dir;
     let _ = std::fs::remove_file(dir.join("ledgers").join(format!("{}.jsonl", w.id)));
@@ -2003,14 +2017,20 @@ async fn a_former_member_enters_no_expiry_dispute_against_a_winner_yet_to_begin(
         // nor when told to: by a peer's entry, or by a QuorumExpired proof, which anyone can make
         let (tip, h) = (l.state.sequence, w.net.chain.tip());
         let anchor = Some((w.net.chain.hash_now(h), h));
-        let told = m.node.auto_arm_for_dispute_with_anchor(&w.id, tip, anchor).await;
+        let told = m
+            .node
+            .auto_arm_for_dispute_with_anchor(&w.id, tip, anchor)
+            .await;
         assert!(told.is_err() && forks_of(m, &w.id).is_empty());
     }
     let m = &w.ms[0];
     let key = entered_on_the_inherited_expiry(&w, m);
     // at the node's next start, before it answers anyone or sends a live fork out
     m.node.queue_live_forks_for_publication();
-    assert!(forks_of(m, &w.id).is_empty(), "the mistaken fork is dropped");
+    assert!(
+        forks_of(m, &w.id).is_empty(),
+        "the mistaken fork is dropped"
+    );
     assert!(m.node.pending_fork_publications.lock().unwrap().is_empty());
     let dir = m.node.data_dir.join("wallet").join("ledgers");
     assert!(dir.join(format!("{key}.jsonl.void")).exists());
@@ -2116,9 +2136,15 @@ async fn a_consent_request_at_a_ledger_we_do_not_operate_is_answered_when_it_nam
     );
     req.addressee = Some(m.pk().x_only_public_key().0.to_string());
     let (ok, _, e) = m.node.process_consent_request(&req).await;
-    assert!(!ok && e.as_deref().is_some_and(|e| e.contains("do not operate")), "{e:?}");
+    assert!(
+        !ok && e.as_deref().is_some_and(|e| e.contains("do not operate")),
+        "{e:?}"
+    );
     // and a stranger's made-up names cost one worker between them, not one each
-    assert_eq!(m.node.worker_key(&"01".repeat(32)), m.node.worker_key(&"02".repeat(32)));
+    assert_eq!(
+        m.node.worker_key(&"01".repeat(32)),
+        m.node.worker_key(&"02".repeat(32))
+    );
     assert_eq!(m.node.worker_key(&w.id), w.id);
     // one we follow and do not hold (we cosign it) waits behind nobody's
     let followed = "03".repeat(32);
@@ -2139,7 +2165,15 @@ async fn what_a_fork_publishes_is_on_disk_first() {
     let m = &w.ms[0];
     // a ledger of the member's own, with a quorum: the arm copies its members onto the fork
     let quorum: Vec<_> = (100..103).map(|s| (kp(s), "cd".repeat(32))).collect();
-    m.hold(&with_vault(&w.net, &m.kp, "bcrt1qmine", &quorum, 9000, 0, 0));
+    m.hold(&with_vault(
+        &w.net,
+        &m.kp,
+        "bcrt1qmine",
+        &quorum,
+        9000,
+        0,
+        0,
+    ));
     let tip = m.ledger(&w.id).state.sequence;
     let _ = m
         .node
@@ -2232,9 +2266,8 @@ async fn only_the_member_answers_a_consent_request() {
     let w = World::new(3, 2_000_000_000, 49_000_000).await;
     let (n, m) = (&w.w.node, &w.ms[0]);
     let at = "ab".repeat(32);
-    let key = |k: &Keypair| {
-        nostr_sdk::Keys::parse(&hex::encode(k.secret_key().secret_bytes())).unwrap()
-    };
+    let key =
+        |k: &Keypair| nostr_sdk::Keys::parse(&hex::encode(k.secret_key().secret_bytes())).unwrap();
     let (member, delegate) = (key(&m.kp), key(&kp(77)));
     let word = |by: &nostr_sdk::Keys| {
         use nostr_sdk::{EventBuilder, Kind, Tag, Timestamp};
@@ -2291,8 +2324,12 @@ async fn only_the_member_answers_a_consent_request() {
         n.handle_ledger_response(r).await;
         assert!(rx.try_recv().is_err(), "a stranger's answer ended the wait");
     }
-    n.handle_ledger_response(answer(&delegate, None, Some(consent(&m.kp)))).await;
-    assert!(rx.try_recv().unwrap().is_ok(), "the member's consent was not taken");
+    n.handle_ledger_response(answer(&delegate, None, Some(consent(&m.kp))))
+        .await;
+    assert!(
+        rx.try_recv().unwrap().is_ok(),
+        "the member's consent was not taken"
+    );
     for r in [
         answer(&member, None, None),
         answer(&delegate, Some(word(&member)), None),
@@ -2338,7 +2375,13 @@ async fn a_consent_that_comes_after_the_seats_are_filled_is_not_recorded() {
 #[test]
 fn only_silence_or_the_wrong_ledger_sends_the_ask_elsewhere() {
     use super::acquire_rotation::asked_the_wrong_ledger as elsewhere;
-    assert!(elsewhere("Member consent failed: Protocol error: Consent request timed out after 60s"));
-    assert!(elsewhere("Member consent failed: we do not operate ledger abab: ask at a ledger we operate"));
-    assert!(!elsewhere("Member consent failed: Refusing consent: our log of 181ac61d... holds seq 19 short"));
+    assert!(elsewhere(
+        "Member consent failed: Protocol error: Consent request timed out after 60s"
+    ));
+    assert!(elsewhere(
+        "Member consent failed: we do not operate ledger abab: ask at a ledger we operate"
+    ));
+    assert!(!elsewhere(
+        "Member consent failed: Refusing consent: our log of 181ac61d... holds seq 19 short"
+    ));
 }

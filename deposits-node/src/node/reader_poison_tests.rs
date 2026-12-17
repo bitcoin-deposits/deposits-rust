@@ -132,7 +132,11 @@ async fn behind(net: &TestNet) -> (TestNode, Chain, Vec<SignedLedgerUpdate>) {
         c.push(&kp(OP), open(seed), 100, &[&pair[0], &pair[1]]);
     }
     let mut us: Vec<SignedLedgerUpdate> = c.updates[held..].iter().flat_map(copies).collect();
-    assert!(us.len() >= 8, "an operator's and a cosigner's copy of each: {}", us.len());
+    assert!(
+        us.len() >= 8,
+        "an operator's and a cosigner's copy of each: {}",
+        us.len()
+    );
     us.extend(c.updates[held..].iter().cloned());
     (m, c, us)
 }
@@ -163,7 +167,10 @@ async fn a_cosign_catch_up_gets_past_the_copies() {
     let lid = id(&c);
     publish_old(&net, &us).await;
     m.node.start().await.unwrap();
-    let _ = m.node.cosign_catch_up_from_relay(&lid, c.updates.len() as u64).await;
+    let _ = m
+        .node
+        .cosign_catch_up_from_relay(&lid, c.updates.len() as u64)
+        .await;
     assert!(
         until(10, || tip(&m, &lid).as_ref() == c.updates.last()).await,
         "at {} of {}",

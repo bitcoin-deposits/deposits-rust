@@ -113,7 +113,10 @@ async fn rotates_after(swept: bool) {
     let w = world(swept).await;
     rotates_again(&w).await;
     for t in w.everyone() {
-        assert_eq!(t.ledger(&w.id).state.deposits[&entry(95).deposit_id].balance, 1_000_000);
+        assert_eq!(
+            t.ledger(&w.id).state.deposits[&entry(95).deposit_id].balance,
+            1_000_000
+        );
     }
 }
 
@@ -177,7 +180,12 @@ async fn a_winner_credits_and_splices_a_migration_of_its_own() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let credited = own(&w, "dormancy_credit", serde_json::json!({ "source": source })).await;
+    let credited = own(
+        &w,
+        "dormancy_credit",
+        serde_json::json!({ "source": source }),
+    )
+    .await;
     credited.unwrap();
     let state = w.w.ledger(&w.id).state;
     assert_eq!(state.deposits[&e.deposit_id].balance, e.amount);

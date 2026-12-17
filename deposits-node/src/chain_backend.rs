@@ -830,8 +830,14 @@ mod missing_output_tests {
     fn a_never_existing_outpoint_is_not_spent() {
         assert_eq!(missing_output_verdict(None, 1000), ConfirmedSpend::Unknown);
         // confirmed inside the scanned range, no spend in it, not in the UTXO set: no such output
-        assert_eq!(missing_output_verdict(Some(1000), 1000), ConfirmedSpend::Unknown);
-        assert_eq!(missing_output_verdict(Some(1500), 1000), ConfirmedSpend::Unknown);
+        assert_eq!(
+            missing_output_verdict(Some(1000), 1000),
+            ConfirmedSpend::Unknown
+        );
+        assert_eq!(
+            missing_output_verdict(Some(1500), 1000),
+            ConfirmedSpend::Unknown
+        );
         // confirmed before the range and gone: spent before it
         assert_eq!(
             missing_output_verdict(Some(999), 1000),

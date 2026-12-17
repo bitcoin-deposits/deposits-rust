@@ -1580,7 +1580,9 @@ impl Node {
         if super::expiry_watch::is_expiry_reason(&dispute.reason)
             && self.awaits_custodian_begin(&dispute.ledger_id)
         {
-            tracing::info!("Ignoring the dispute notice: its custodian has begun no quorum to lapse");
+            tracing::info!(
+                "Ignoring the dispute notice: its custodian has begun no quorum to lapse"
+            );
             return;
         }
         if self.ledger_grounds_arms(&dispute.ledger_id)
@@ -1910,15 +1912,14 @@ impl Node {
                 UncreditedOnchain { .. } | UncreditedMigration { .. } | UncreditedLightning { .. }
             )
         };
-        let rests_on = match &broadcast.proof.evidence {
-            e if uncredited(e) => Some(&broadcast.proof.ledger_id),
-            deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. }
-                if uncredited(&original_proof.evidence) =>
-            {
-                Some(&original_proof.ledger_id)
-            }
-            _ => None,
-        };
+        let rests_on =
+            match &broadcast.proof.evidence {
+                e if uncredited(e) => Some(&broadcast.proof.ledger_id),
+                deposits_core::fraud::FraudEvidence::DisputeDereliction {
+                    original_proof, ..
+                } if uncredited(&original_proof.evidence) => Some(&original_proof.ledger_id),
+                _ => None,
+            };
         if let Some(lid) = rests_on {
             let held = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
@@ -2887,10 +2888,7 @@ fn authentic_for(
     update: &deposits_core::SignedLedgerUpdate,
 ) -> Result<(), String> {
     if update.ledger_id_hex() != ledger_id {
-        return Err(format!(
-            "seq {}: another ledger's",
-            update.sequence_number
-        ));
+        return Err(format!("seq {}: another ledger's", update.sequence_number));
     }
     update.verify_authentic()
 }

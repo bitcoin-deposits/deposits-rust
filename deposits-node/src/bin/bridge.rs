@@ -42,6 +42,11 @@ use bitcoin::secp256k1::rand::RngCore;
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
 use deposits_core::types::PendingTransfer;
 use deposits_core::{compute_deposit_id, LedgerOperation};
+use deposits_node::agent::{
+    derive_secret_key, expand_tilde, fetch_advertisements, load_deposits, load_or_generate_seed,
+    open_state, sign_lock, write_state, AgentDeposit, AgentRequest, AgentTransport, LedgerSide,
+    Ledgers, LockOutcome, NodeConfig, Opening,
+};
 use deposits_node::lightning_backend::{self, HoldInvoiceState, LightningBackend};
 use deposits_node::nostr::{
     NostrTransport, TAG_EVENT_REF, TAG_LEDGER_ID, TAG_LEDGER_REQ, TAG_PUBKEY, TAG_SEQUENCE,
@@ -132,25 +137,6 @@ mod hex16 {
 }
 
 // ─── Data Types ─────────────────────────────────────────────────────────────
-
-struct NodeConfig {
-    name: String,
-    seed: [u8; 32],
-    data_dir: PathBuf,
-}
-
-#[derive(Clone)]
-struct AgentDeposit {
-    alias: String,
-    ledger_id: String,
-    deposit_id: [u8; 16],
-    deposit_id_hex: String,
-    keypair: Keypair,
-    balance_msats: i64,
-    /// Operator's transfer fee (bridge pays this on outbound locks)
-    operator_fee_fixed_msats: u64,
-    operator_fee_rate_bps: u16,
-}
 
 /// Bridge service fees (the bridge's own margin, captured via the BOLT-11
 /// spread — DEP-10 §Lightning) plus the advertised typical hold window.
@@ -282,48 +268,6 @@ enum PayState {
     Failed(String),
 }
 
-/// Where one of our transfers stands on its ledger's verified chain.
-#[derive(Debug, Clone, PartialEq)]
-enum LockOutcome {
-    /// The chain cannot be read: nothing is known.
-    Unread,
-    /// Not on the chain as far as it was read.
-    Absent,
-    Pending,
-    /// Completed, with what its witness revealed.
-    Completed(Option<[u8; 32]>),
-    /// Refunded to its sender.
-    Failed,
-}
-
-/// The ledger side of a swap: what the verified chain says, and the two requests we send. The
-/// answer to a request decides nothing: whether it landed is the chain's to say.
-trait LedgerSide: Send + Sync + 'static {
-    fn outcome(
-        &self,
-        ledger_id: &str,
-        transfer_id: &[u8; 32],
-    ) -> impl Future<Output = LockOutcome> + Send;
-    /// A lock `source` ever made on the chain behind `sha256(hash)`. `Err`: it cannot be read.
-    fn own_lock(
-        &self,
-        ledger_id: &str,
-        source: &[u8; 16],
-        hash: &[u8; 32],
-    ) -> impl Future<Output = Result<Option<[u8; 32]>, String>> + Send;
-    fn send_lock(
-        &self,
-        ledger_id: &str,
-        request: serde_json::Value,
-    ) -> impl Future<Output = Result<(), String>> + Send;
-    fn send_complete(
-        &self,
-        ledger_id: &str,
-        transfer_id: &[u8; 32],
-        preimage: &[u8; 32],
-    ) -> impl Future<Output = Result<(), String>> + Send;
-}
-
 struct Config {
     relay: String,
     ledgers_relay: String,
@@ -388,22 +332,7 @@ impl SharedState {
             receives: self.receives.lock().unwrap().clone(),
             pays: self.pays.lock().unwrap().values().cloned().collect(),
         };
-        let json = match serde_json::to_string_pretty(&doc) {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("[STATE] serialize failed: {}", e);
-                return false;
-            }
-        };
-        if let Err(e) = deposits_node::write_durably(&self.state_file, json.as_bytes()) {
-            eprintln!(
-                "[STATE] persist to {} failed: {}",
-                self.state_file.display(),
-                e
-            );
-            return false;
-        }
-        true
+        write_state(&self.state_file, &doc)
     }
 
     /// Whether a ledger has anything for us to look for on it.
@@ -420,24 +349,6 @@ impl SharedState {
                 }
         })
     }
-}
-
-/// The state file, or why it cannot be read. A bridge that started without the swaps it is in
-/// the middle of would never settle or claim them, so a file that does not read is not passed over.
-fn load_persisted_state(path: &PathBuf) -> Result<PersistedState, String> {
-    if !path.exists() {
-        return Ok(PersistedState::default());
-    }
-    std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str::<PersistedState>(&s).map_err(|e| e.to_string()))
-        .map_err(|e| {
-            format!(
-                "cannot read {}: {e}. It holds the swaps in flight; repair it, or move it away \
-                 if there are none",
-                path.display()
-            )
-        })
 }
 
 // ─── Pure helpers (unit-tested below) ───────────────────────────────────────
@@ -500,425 +411,8 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-// ─── Transport (adapted from htlc-agent) ────────────────────────────────────
-
-struct AgentTransport {
-    client: Client,
-    keys: Keys,
-    pending_responses: Arc<Mutex<HashMap<String, oneshot::Sender<ResponseData>>>>,
-}
-
-#[derive(Debug, Clone)]
-struct ResponseData {
-    success: bool,
-    error: Option<String>,
-    result: Option<serde_json::Value>,
-}
-
-/// An issue_hold_invoice / quote_invoice request addressed to us.
-#[derive(Debug)]
-struct BridgeRequest {
-    event_id: String,
-    /// `#l` tag from the request — echoed on the response so wallets
-    /// with a per-ledger response filter (relay-side `#l`) see it.
-    ledger_id: String,
-    action: String,
-    params: serde_json::Value,
-}
-
-impl AgentTransport {
-    async fn new(
-        secret_key: SecretKey,
-        relay_urls: &[String],
-        ledger_ids: &[String],
-    ) -> Result<(Self, mpsc::Receiver<BridgeRequest>), Box<dyn std::error::Error>> {
-        let secret_bytes = secret_key.secret_bytes();
-        let nostr_secret = nostr_sdk::SecretKey::from_slice(&secret_bytes)
-            .map_err(|e| format!("Invalid key: {}", e))?;
-        let keys = Keys::new(nostr_secret);
-
-        let opts = Options::default().notification_channel_size(65536);
-        let client = Client::builder().signer(keys.clone()).opts(opts).build();
-
-        for url in relay_urls {
-            client
-                .add_relay(url.as_str())
-                .await
-                .map_err(|e| format!("Failed to add relay {}: {}", url, e))?;
-        }
-        client.connect_with_timeout(Duration::from_secs(10)).await;
-
-        // Wait for at least one relay
-        let start = Instant::now();
-        loop {
-            let relays = client.relays().await;
-            if relays
-                .values()
-                .any(|r| r.status() == RelayStatus::Connected)
-            {
-                break;
-            }
-            if start.elapsed() > Duration::from_secs(10) {
-                return Err("No relay connected after 10s".into());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        let mut filters = Vec::new();
-
-        // Subscribe to Kind 20102 responses for our ledgers
-        if !ledger_ids.is_empty() {
-            let response_filter = Filter::new()
-                .kind(Kind::Custom(KIND_LEDGER_RESPONSE))
-                .custom_tag(TAG_LEDGER_REQ, ledger_ids.iter().map(|s| s.as_str()));
-            filters.push(response_filter);
-        }
-
-        // Subscribe to Kind 20101 requests addressed to us (#p = our pubkey)
-        let bridge_pubkey_hex = keys.public_key().to_hex();
-        let request_filter = Filter::new()
-            .kind(Kind::Custom(KIND_LEDGER_REQUEST))
-            .custom_tag(TAG_PUBKEY, [bridge_pubkey_hex.as_str()]);
-        filters.push(request_filter);
-
-        client
-            .subscribe(filters, None)
-            .await
-            .map_err(|e| format!("Failed to subscribe: {}", e))?;
-
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<ResponseData>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
-        let (update_tx, update_rx) = mpsc::channel::<BridgeRequest>(1024);
-
-        // Background dispatcher
-        let pending_clone = pending.clone();
-        let mut notification_rx = client.notifications();
-        tokio::spawn(async move {
-            loop {
-                match notification_rx.recv().await {
-                    Ok(RelayPoolNotification::Event { event, .. }) => {
-                        let kind = event.kind.as_u16();
-                        if kind == KIND_LEDGER_RESPONSE {
-                            // Route response to waiting request
-                            let request_id = event.tags.iter().find_map(|tag| {
-                                if tag.kind() == TagKind::SingleLetter(TAG_EVENT_REF) {
-                                    tag.content().map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(req_id) = request_id {
-                                let response: ResponseData =
-                                    match serde_json::from_str::<serde_json::Value>(&event.content)
-                                    {
-                                        Ok(v) => ResponseData {
-                                            success: v
-                                                .get("success")
-                                                .and_then(|s| s.as_bool())
-                                                .unwrap_or(false),
-                                            error: v
-                                                .get("error")
-                                                .and_then(|s| s.as_str())
-                                                .map(|s| s.to_string()),
-                                            result: v.get("result").cloned(),
-                                        },
-                                        Err(_) => continue,
-                                    };
-                                let sender = pending_clone.lock().unwrap().remove(&req_id);
-                                if let Some(tx) = sender {
-                                    let _ = tx.send(response);
-                                }
-                            }
-                        } else if kind == KIND_LEDGER_REQUEST {
-                            let action = event.tags.iter().find_map(|tag| {
-                                if tag.kind() == TagKind::custom("action") {
-                                    tag.content().map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(action) = action {
-                                if action == "issue_hold_invoice" || action == "quote_invoice" {
-                                    let ledger_id = event
-                                        .tags
-                                        .iter()
-                                        .find_map(|tag| {
-                                            if tag.kind() == TagKind::SingleLetter(TAG_LEDGER_REQ) {
-                                                tag.content().map(|s| s.to_string())
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .unwrap_or_default();
-                                    if let Ok(params) =
-                                        serde_json::from_str::<serde_json::Value>(&event.content)
-                                    {
-                                        let _ = update_tx
-                                            .send(BridgeRequest {
-                                                event_id: event.id.to_hex(),
-                                                ledger_id,
-                                                action,
-                                                params,
-                                            })
-                                            .await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(RelayPoolNotification::Shutdown) => break,
-                    _ => {}
-                }
-            }
-        });
-
-        Ok((
-            Self {
-                client,
-                keys,
-                pending_responses: pending,
-            },
-            update_rx,
-        ))
-    }
-
-    async fn send_request(
-        &self,
-        ledger_id: &str,
-        action: &str,
-        params: serde_json::Value,
-    ) -> Result<(String, oneshot::Receiver<ResponseData>), Box<dyn std::error::Error + Send + Sync>>
-    {
-        let content = serde_json::to_string(&params)?;
-
-        let event = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
-            .tag(Tag::custom(
-                TagKind::SingleLetter(TAG_LEDGER_REQ),
-                [ledger_id],
-            ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]))
-            .sign_with_keys(&self.keys)
-            .map_err(|e| format!("Sign failed: {}", e))?;
-
-        let event_id = event.id.to_hex();
-
-        let (tx, rx) = oneshot::channel();
-        self.pending_responses
-            .lock()
-            .unwrap()
-            .insert(event_id.clone(), tx);
-
-        let urls: Vec<_> = self.client.relays().await.keys().cloned().collect();
-        self.client
-            .send_msg_to(urls, ClientMessage::event(event))
-            .await
-            .map_err(|e| format!("Send failed: {}", e))?;
-
-        Ok((event_id, rx))
-    }
-
-    /// Send a response to a request event (Kind 20102 with #e tag).
-    ///
-    /// Echoes the request's `#l` tag: wallets configure a per-ledger
-    /// response filter (`subscribe_to_response` with relay-side `#l`),
-    /// so an untagged response never reaches them.
-    async fn send_response(
-        &self,
-        request_event_id: &str,
-        ledger_id: &str,
-        response: serde_json::Value,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let content = serde_json::to_string(&response)?;
-        let mut builder = EventBuilder::new(Kind::Custom(KIND_LEDGER_RESPONSE), &content).tag(
-            Tag::custom(TagKind::SingleLetter(TAG_EVENT_REF), [request_event_id]),
-        );
-        if !ledger_id.is_empty() {
-            builder = builder.tag(Tag::custom(
-                TagKind::SingleLetter(TAG_LEDGER_REQ),
-                [ledger_id],
-            ));
-        }
-        let event = builder
-            .sign_with_keys(&self.keys)
-            .map_err(|e| format!("Sign failed: {}", e))?;
-
-        let urls: Vec<_> = self.client.relays().await.keys().cloned().collect();
-        self.client
-            .send_msg_to(urls, ClientMessage::event(event))
-            .await
-            .map_err(|e| format!("Send failed: {}", e))?;
-
-        Ok(())
-    }
-}
-
-// ─── The ledgers, as their verified chains say ──────────────────────────────
-
-/// Our requests go out through the agent transport; what became of them is read here.
-struct Ledgers {
-    agent: AgentTransport,
-    /// Reads the chains. It signs nothing of ours.
-    reader: NostrTransport,
-    views: HashMap<String, tokio::sync::Mutex<LedgerView>>,
-}
-
-impl Ledgers {
-    async fn read(
-        agent: AgentTransport,
-        relays: &[String],
-        ledger_ids: &[String],
-        data_dir: &std::path::Path,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let reader = NostrTransport::new(SecretKey::new(&mut OsRng), relays.to_vec())
-            .await
-            .map_err(|e| format!("reading transport: {e}"))?;
-        let mut views = HashMap::new();
-        for id in ledger_ids {
-            let view = LedgerView::read(&reader, id, Some(data_dir)).await;
-            eprintln!("  ledger {}...: {}", &id[..16], view.standing());
-            views.insert(id.clone(), tokio::sync::Mutex::new(view));
-        }
-        Ok(Self {
-            agent,
-            reader,
-            views,
-        })
-    }
-
-    async fn refresh(&self, ledger_id: &str) {
-        if let Some(v) = self.views.get(ledger_id) {
-            v.lock().await.refresh(&self.reader).await;
-        }
-    }
-
-    /// The transfers pending to `deposit` on the verified chain.
-    async fn pending_to(&self, ledger_id: &str, deposit: &[u8; 16]) -> Vec<PendingTransfer> {
-        let Some(v) = self.views.get(ledger_id) else {
-            return Vec::new();
-        };
-        v.lock().await.verified().map_or(Vec::new(), |l| {
-            l.state
-                .pending_transfers
-                .values()
-                .filter(|t| t.destination_deposit_id == *deposit)
-                .cloned()
-                .collect()
-        })
-    }
-
-    /// What the ledger charges `deposit` to send: (fixed msats, bps).
-    async fn transfer_fees(&self, ledger_id: &str, deposit: &[u8; 16]) -> Option<(u64, u16)> {
-        let view = self.views.get(ledger_id)?.lock().await;
-        let fees = &view.verified()?.state.deposits.get(deposit)?.transfer_fees;
-        Some((fees.fixed_msats, fees.rate_bps))
-    }
-
-    async fn ask(
-        &self,
-        ledger_id: &str,
-        action: &str,
-        params: serde_json::Value,
-    ) -> Result<(), String> {
-        let (_, rx) = self
-            .agent
-            .send_request(ledger_id, action, params)
-            .await
-            .map_err(|e| e.to_string())?;
-        let resp = tokio::time::timeout(Duration::from_secs(30), rx)
-            .await
-            .map_err(|_| format!("{action}: no answer"))?
-            .map_err(|_| "channel closed")?;
-        if resp.success {
-            Ok(())
-        } else {
-            Err(format!("{action}: {}", resp.error.unwrap_or_default()))
-        }
-    }
-}
-
-/// Where `transfer_id` stands on the chain `view` verified.
-fn outcome_in(view: &LedgerView, transfer_id: &[u8; 32]) -> LockOutcome {
-    let Some(ledger) = view.verified() else {
-        return LockOutcome::Unread;
-    };
-    if ledger.state.pending_transfers.contains_key(transfer_id) {
-        return LockOutcome::Pending;
-    }
-    view.ops()
-        .into_iter()
-        .rev()
-        .find_map(|(_, op)| match op {
-            LedgerOperation::TransferComplete {
-                transfer_id: t,
-                script_witness,
-                ..
-            } if t == *transfer_id => Some(LockOutcome::Completed(
-                script_witness
-                    .stack
-                    .first()
-                    .and_then(|b| b.as_slice().try_into().ok()),
-            )),
-            LedgerOperation::TransferFail { transfer_id: t, .. } if t == *transfer_id => {
-                Some(LockOutcome::Failed)
-            }
-            _ => None,
-        })
-        .unwrap_or(LockOutcome::Absent)
-}
-
-impl LedgerSide for Ledgers {
-    async fn outcome(&self, ledger_id: &str, transfer_id: &[u8; 32]) -> LockOutcome {
-        match self.views.get(ledger_id) {
-            Some(v) => outcome_in(&*v.lock().await, transfer_id),
-            None => LockOutcome::Unread,
-        }
-    }
-
-    async fn own_lock(
-        &self,
-        ledger_id: &str,
-        source: &[u8; 16],
-        hash: &[u8; 32],
-    ) -> Result<Option<[u8; 32]>, String> {
-        let Some(view) = self.views.get(ledger_id) else {
-            return Err("not one of our ledgers".into());
-        };
-        let view = view.lock().await;
-        if view.verified().is_none() {
-            return Err(view.standing());
-        }
-        Ok(view.ops().into_iter().rev().find_map(|(_, op)| match op {
-            LedgerOperation::TransferLock {
-                source_deposit_id,
-                completion_script,
-                transfer_id,
-                ..
-            } if source_deposit_id == *source
-                && extract_sha256_hash_from_script(&completion_script) == Some(*hash) =>
-            {
-                Some(transfer_id)
-            }
-            _ => None,
-        }))
-    }
-
-    async fn send_lock(&self, ledger_id: &str, request: serde_json::Value) -> Result<(), String> {
-        self.ask(ledger_id, "transfer_lock", request).await
-    }
-
-    async fn send_complete(
-        &self,
-        ledger_id: &str,
-        transfer_id: &[u8; 32],
-        preimage: &[u8; 32],
-    ) -> Result<(), String> {
-        let params = serde_json::json!({
-            "transfer_id": hex::encode(transfer_id),
-            "preimage": hex::encode(preimage),
-        });
-        self.ask(ledger_id, "transfer_complete", params).await
-    }
+fn sha256_script(hash: &[u8; 32]) -> String {
+    format!("sha256({})", hex::encode(hash))
 }
 
 /// `sha256(<64 hex>)` → the 32-byte hash. Anything else (pointlock, custom
@@ -926,197 +420,6 @@ impl LedgerSide for Ledgers {
 fn extract_sha256_hash_from_script(script: &str) -> Option<[u8; 32]> {
     let inner = script.strip_prefix("sha256(")?.strip_suffix(')')?;
     parse_hex32(inner)
-}
-
-// ─── Key Derivation (same as htlc-agent / transfer-simulator) ───────────────
-
-pub(crate) fn derive_secret_key(
-    seed: &[u8; 32],
-    network: bitcoin::Network,
-) -> Result<SecretKey, Box<dyn std::error::Error>> {
-    use bitcoin::bip32::{DerivationPath, Xpriv};
-    let xpriv = Xpriv::new_master(network, seed)?;
-    let secp = Secp256k1::new();
-    let path: DerivationPath = "m/44'/1237'/0'/0/0".parse()?;
-    let child = xpriv.derive_priv(&secp, &path)?;
-    Ok(child.private_key)
-}
-
-pub(crate) fn derive_secret_key_at_index(
-    seed: &[u8; 32],
-    network: bitcoin::Network,
-    index: u32,
-) -> Result<SecretKey, Box<dyn std::error::Error>> {
-    use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv};
-    let xpriv = Xpriv::new_master(network, seed)?;
-    let secp = Secp256k1::new();
-    let path: DerivationPath = "m/84'/0'/0'/0".parse()?;
-    let parent = xpriv.derive_priv(&secp, &path)?;
-    let child = parent.derive_priv(&secp, &[ChildNumber::from_normal_idx(index)?])?;
-    Ok(child.private_key)
-}
-
-// ─── Deposit Loading (same wallet-format as htlc-agent) ─────────────────────
-
-fn load_deposits(
-    node: &NodeConfig,
-    network: bitcoin::Network,
-) -> Result<Vec<AgentDeposit>, Box<dyn std::error::Error>> {
-    let secp = Secp256k1::new();
-    let deposits_file = node.data_dir.join("deposits.json");
-    if !deposits_file.exists() {
-        return Ok(Vec::new());
-    }
-
-    let data = std::fs::read_to_string(&deposits_file)?;
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&data)?;
-
-    let mut deposits = Vec::new();
-    for entry in &entries {
-        let alias = entry
-            .get("alias")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?")
-            .to_string();
-        let ledger_id = entry
-            .get("ledger_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        // Source of identity: prefer the explicit `descriptor` (new format),
-        // fall back to pk(<deposit_pubkey>) for legacy records.
-        let descriptor = match entry.get("descriptor").and_then(|v| v.as_str()) {
-            Some(d) if !d.is_empty() => d.to_string(),
-            _ => {
-                let pk = entry
-                    .get("deposit_pubkey")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if pk.is_empty() {
-                    continue;
-                }
-                format!("pk({})", pk)
-            }
-        };
-        let key_index = entry.get("key_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let balance_msats = entry
-            .get("balance_msats")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
-        if ledger_id.is_empty() {
-            continue;
-        }
-
-        let deposit_id = compute_deposit_id(&descriptor);
-
-        let secret_key = derive_secret_key_at_index(&node.seed, network, key_index)?;
-        let keypair = Keypair::from_secret_key(&secp, &secret_key);
-
-        deposits.push(AgentDeposit {
-            alias,
-            ledger_id,
-            deposit_id,
-            deposit_id_hex: hex::encode(deposit_id),
-            keypair,
-            balance_msats,
-            operator_fee_fixed_msats: 0,
-            operator_fee_rate_bps: 0,
-        });
-    }
-
-    eprintln!(
-        "  Loaded {} deposits from {}",
-        deposits.len(),
-        deposits_file.display()
-    );
-    Ok(deposits)
-}
-
-// ─── Operator Advertisement Fetching ────────────────────────────────────────
-
-struct OperatorAdInfo {
-    relay_url: String,
-    transfer_fee_fixed_msats: u64,
-    transfer_fee_rate_bps: u16,
-}
-
-async fn fetch_advertisements(
-    relay_url: &str,
-) -> Result<HashMap<String, OperatorAdInfo>, Box<dyn std::error::Error>> {
-    let keys = Keys::generate();
-    let client = Client::builder().signer(keys).build();
-
-    client
-        .add_relay(relay_url)
-        .await
-        .map_err(|e| format!("Failed to add relay: {}", e))?;
-    client.connect_with_timeout(Duration::from_secs(10)).await;
-
-    let filter = Filter::new().kind(Kind::Custom(KIND_LEDGER_ADVERTISE));
-
-    let events = client
-        .fetch_events(vec![filter], Some(Duration::from_secs(10)))
-        .await
-        .map_err(|e| format!("Relay fetch failed: {}", e))?;
-
-    let mut ledger_map: HashMap<String, OperatorAdInfo> = HashMap::new();
-
-    for event in events.iter() {
-        let ad: serde_json::Value = match serde_json::from_str(&event.content) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let ledger_id = event
-            .tags
-            .iter()
-            .find_map(|tag| {
-                if tag.kind() == TagKind::SingleLetter(TAG_LEDGER_ID) {
-                    tag.content().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                ad.get("ledger_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            });
-
-        let ledger_id = match ledger_id {
-            Some(id) if id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()) => id,
-            _ => continue,
-        };
-
-        let relay = ad
-            .get("relay_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let fee_fixed = ad
-            .get("transfer_fee_fixed_msats")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let fee_bps = ad
-            .get("transfer_fee_rate_bps")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u16;
-
-        if !relay.is_empty() {
-            ledger_map.insert(
-                ledger_id,
-                OperatorAdInfo {
-                    relay_url: relay,
-                    transfer_fee_fixed_msats: fee_fixed,
-                    transfer_fee_rate_bps: fee_bps,
-                },
-            );
-        }
-    }
-
-    let _ = client.disconnect().await;
-    Ok(ledger_map)
 }
 
 // ─── Bridge Advertisement (Kind 39104, DEP-04 §"Bridge Advertisements") ─────
@@ -1227,63 +530,27 @@ async fn publish_bridge_advertisement(
 /// request JSON so cosigners that implement the when-supplied BOLT-11 checks (DEP-10
 /// §"Bridge cosigner rules") can verify the timeout ordering; operators that
 /// don't recognize it ignore it.
-///
-/// The operation expires no later than the lock's own timeout: one held back by an operator and
-/// put on the ledger once the HTLC is gone would be completed at our cost.
 fn sign_receive_lock(
     source: &AgentDeposit,
     rcv: &PendingReceive,
     t_ledger: u32,
     tip: u32,
 ) -> Result<ReceiveState, String> {
-    let mut rng = OsRng;
-    let mut transfer_nonce = [0u8; 32];
-    rng.fill_bytes(&mut transfer_nonce);
-    let mut transfer_id = [0u8; 32];
-    rng.fill_bytes(&mut transfer_id);
-
-    let completion_script = format!("sha256({})", hex::encode(rcv.payment_hash));
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = deposits_core::types::op_expiry_for(tip, None).min(t_ledger);
-    let proto = LedgerOperation::TransferLock {
-        transfer_nonce,
-        source_deposit_id: source.deposit_id,
-        destination_deposit_id: rcv.wallet_deposit_id,
-        amount: rcv.amount_x_msats,
-        fee: rcv.transfer_fee_msats,
-        completion_script: completion_script.clone(),
-        timeout_height: t_ledger,
-        transfer_id,
-        nonce: op_nonce,
-        expiry: op_expiry,
-        witness: deposits_core::types::DescriptorWitness::new(),
-        commitment: None,
-    };
-    let signed = deposits_core::signing::sign_op(proto, &source.keypair.secret_key())
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        LedgerOperation::TransferLock { witness, .. } => witness.stack[0].clone(),
-        _ => unreachable!("sign_op preserves variant"),
-    };
-
-    Ok(ReceiveState::Locking {
-        transfer_id,
+    let mut lock = sign_lock(
+        source,
+        rcv.wallet_deposit_id,
+        rcv.amount_x_msats,
+        rcv.transfer_fee_msats,
+        sha256_script(&rcv.payment_hash),
         t_ledger,
-        op_expiry,
-        request: serde_json::json!({
-            "transfer_nonce": hex::encode(transfer_nonce),
-            "source_deposit_id": hex::encode(source.deposit_id),
-            "destination_deposit_id": hex::encode(rcv.wallet_deposit_id),
-            "amount": rcv.amount_x_msats,
-            "fee": rcv.transfer_fee_msats,
-            "completion_script": completion_script,
-            "timeout_height": t_ledger,
-            "transfer_id": hex::encode(transfer_id),
-            "op_nonce": op_nonce,
-            "op_expiry": op_expiry,
-            "signature": hex::encode(&signature_bytes),
-            "bridge_bolt11": rcv.bolt11,
-        }),
+        (tip, t_ledger),
+    )?;
+    lock.request["bridge_bolt11"] = rcv.bolt11.clone().into();
+    Ok(ReceiveState::Locking {
+        transfer_id: lock.transfer_id,
+        t_ledger,
+        op_expiry: lock.op_expiry,
+        request: lock.request,
     })
 }
 
@@ -1846,7 +1113,11 @@ async fn lock_for_held_htlc<L: LedgerSide>(
     // The chain has the last word on "nothing was ever locked": a state file put back from a
     // copy, or one from before the lock was written down first, does not know of it.
     match ledger
-        .own_lock(&rcv.ledger_id, &dep.deposit_id, &rcv.payment_hash)
+        .own_lock(
+            &rcv.ledger_id,
+            &dep.deposit_id,
+            &sha256_script(&rcv.payment_hash),
+        )
         .await
     {
         Err(why) => return eprintln!("[POLL] {tag}... ledger not readable ({why}) — not locking"),
@@ -2242,7 +1513,11 @@ async fn pay_and_claim<L: LedgerSide>(
             _ => {}
         }
         if let Err(e) = ledger
-            .send_complete(&job.ledger_id, &job.transfer_id, &preimage)
+            .send_complete(
+                &job.ledger_id,
+                &job.transfer_id,
+                Opening::Preimage(preimage),
+            )
             .await
         {
             eprintln!(
@@ -2547,37 +1822,6 @@ async fn run_api_server(port: u16, state: Arc<SharedState>) {
 
 // ─── CLI Parsing ────────────────────────────────────────────────────────────
 
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(path)
-}
-
-fn load_or_generate_seed(data_dir: &PathBuf) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(data_dir)?;
-    let seed_file = data_dir.join("seed.hex");
-    if seed_file.exists() {
-        let hex_str = std::fs::read_to_string(&seed_file)?.trim().to_string();
-        let bytes = hex::decode(&hex_str)?;
-        if bytes.len() != 32 {
-            return Err(format!("Seed must be 32 bytes, got {}", bytes.len()).into());
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&bytes);
-        eprintln!("  Loaded seed from {}", seed_file.display());
-        Ok(seed)
-    } else {
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        std::fs::write(&seed_file, hex::encode(seed))?;
-        eprintln!("  Generated new seed at {}", seed_file.display());
-        Ok(seed)
-    }
-}
-
 fn parse_args(args: &[String]) -> Result<Config, Box<dyn std::error::Error>> {
     let mut config = Config {
         relay: "ws://localhost:7801".to_string(),
@@ -2784,18 +2028,19 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
     eprintln!("Connected to {} relays", relay_urls.len());
 
-    // The state file, and nobody else on it: two bridges on one state would each lock for the
-    // same HTLC.
     let state_file = config.nodes[0].data_dir.join("bridge-state.json");
-    let lock_file = std::fs::File::create(state_file.with_extension("lock"))?;
-    if lock_file.try_lock().is_err() {
-        return Err(format!("another bridge runs on {}", state_file.display()).into());
-    }
-    let persisted = load_persisted_state(&state_file)?;
+    let (_ours, persisted) = open_state::<PersistedState>(&state_file)?;
+    let persisted = persisted.unwrap_or_default();
 
     // Transport, and the ledgers as their verified chains say
     let nostr_key = derive_secret_key(&config.nodes[0].seed, config.network)?;
-    let (agent, mut request_rx) = AgentTransport::new(nostr_key, &relay_urls, &ledger_ids).await?;
+    let (agent, mut request_rx) = AgentTransport::new(
+        nostr_key,
+        &relay_urls,
+        &ledger_ids,
+        &["issue_hold_invoice", "quote_invoice"],
+    )
+    .await?;
     let bridge_keys = agent.keys.clone();
     eprintln!("bridge pubkey: {}", bridge_keys.public_key().to_hex());
     let ledgers =
@@ -2931,7 +2176,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     eprintln!("Listening for bridge requests...\n");
 
     // Main event loop
-    while let Some(BridgeRequest {
+    while let Some(AgentRequest {
         event_id,
         ledger_id,
         action,
@@ -3126,6 +2371,7 @@ mod tests {
 
     // ─── A mock Lightning node and a mock ledger, and the two directions on them ─────
 
+    use deposits_node::agent::read_state;
     use deposits_node::lightning_backend::{
         Balances, ChannelInfo, NodeInfo, PaymentInfo, PaymentStatus,
     };
@@ -3291,7 +2537,7 @@ mod tests {
             &self,
             _: &str,
             _: &[u8; 16],
-            _: &[u8; 32],
+            _: &str,
         ) -> Result<Option<[u8; 32]>, String> {
             let m = self.0.lock().unwrap();
             if m.unread {
@@ -3312,12 +2558,15 @@ mod tests {
             &self,
             _: &str,
             tid: &[u8; 32],
-            preimage: &[u8; 32],
+            opening: Opening,
         ) -> Result<(), String> {
+            let Opening::Preimage(preimage) = opening else {
+                return Err("a bridge's locks are hash locks".into());
+            };
             let mut m = self.0.lock().unwrap();
-            m.completes.push((*tid, *preimage));
+            m.completes.push((*tid, preimage));
             if m.completes.len() > m.completes_lost {
-                m.at.insert(*tid, LockOutcome::Completed(Some(*preimage)));
+                m.at.insert(*tid, LockOutcome::Completed(Some(preimage)));
             }
             Ok(()) // whatever became of it: a forged answer says so too
         }
@@ -3739,7 +2988,9 @@ mod tests {
                 true
             );
             assert_eq!(state.pays.lock().unwrap()[&hash].state, busy);
-            let kept = load_persisted_state(&state.state_file).unwrap();
+            let kept = read_state::<PersistedState>(&state.state_file)
+                .unwrap()
+                .unwrap();
             assert!(kept.pays.iter().any(|q| q.state == busy), "and on disk");
         }
         // Nor is an invoice quoted that has expired, or that asks more than a lock can cover.
@@ -3758,9 +3009,9 @@ mod tests {
     fn a_state_file_that_does_not_read_stops_the_bridge() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bridge-state.json");
-        assert!(load_persisted_state(&path).unwrap().receives.is_empty());
+        assert!(read_state::<PersistedState>(&path).unwrap().is_none());
         std::fs::write(&path, "{\"seen_hashes\":[").unwrap();
-        assert!(load_persisted_state(&path).is_err());
+        assert!(read_state::<PersistedState>(&path).is_err());
     }
 
     struct Receive {
@@ -3848,7 +3099,10 @@ mod tests {
             );
         }
         // Killed here: what is on disk is the lock that may be out.
-        let on_disk = load_persisted_state(&r.state.state_file).unwrap().receives;
+        let on_disk = read_state::<PersistedState>(&r.state.state_file)
+            .unwrap()
+            .unwrap()
+            .receives;
         let ReceiveState::Locking { transfer_id, .. } = on_disk[0].state else {
             panic!("{:?}", on_disk[0].state)
         };
@@ -3941,7 +3195,10 @@ mod tests {
         r.step(203).await;
         // Killed here: the preimage is on disk, and the settle is made whatever the relays say.
         r.ledger().unread = true;
-        let on_disk = load_persisted_state(&r.state.state_file).unwrap().receives;
+        let on_disk = read_state::<PersistedState>(&r.state.state_file)
+            .unwrap()
+            .unwrap()
+            .receives;
         assert!(
             matches!(on_disk[0].state, ReceiveState::Locked { preimage: Some(p), .. } if p == preimage)
         );

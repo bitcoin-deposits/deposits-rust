@@ -334,7 +334,8 @@ impl ConsentWait {
     /// anyone can answer it; an answer nobody vouches for neither ends the wait nor speaks for
     /// the member.
     fn said(&self, response: &crate::nostr::LedgerResponse) -> bool {
-        let Ok(member) = nostr_sdk::PublicKey::from_hex(&self.member.x_only_public_key().0.to_string())
+        let Ok(member) =
+            nostr_sdk::PublicKey::from_hex(&self.member.x_only_public_key().0.to_string())
         else {
             return false;
         };
@@ -837,53 +838,23 @@ pub mod acquire_binding;
 pub mod acquire_rotation;
 pub(crate) mod acquisition_checks;
 pub(crate) mod acquisition_rules;
+#[cfg(test)]
+mod acquisition_tests;
 pub mod armers;
 pub mod auto_tasks;
+#[cfg(test)]
+mod batch_rules_tests;
+#[cfg(test)]
+mod bridge_tests;
 pub mod confiscation_rebuild;
 pub mod coordination;
 pub mod cosign_policy;
 pub mod cosign_restage;
 #[cfg(test)]
 mod cosign_restage_tests;
-#[cfg(test)]
-pub(crate) mod second_dispute_tests;
-#[cfg(test)]
-mod acquisition_tests;
-#[cfg(test)]
-mod named_dispute_tests;
-#[cfg(test)]
-mod offer_evidence_tests;
-#[cfg(test)]
-mod vault_spend_tests;
-#[cfg(test)]
-mod verified_inbound_tests;
-#[cfg(test)]
-mod batch_rules_tests;
-#[cfg(test)]
-mod sign_once_tests;
-#[cfg(test)]
-mod wallet_verify_tests;
-#[cfg(test)]
-mod rule_break_tests;
-#[cfg(test)]
-mod reader_poison_tests;
-#[cfg(test)]
-mod repeat_proof_tests;
-#[cfg(test)]
-mod reserve_rules_tests;
-#[cfg(test)]
-mod promise_policy_tests;
-#[cfg(test)]
-mod ln_settle_tests;
-#[cfg(test)]
-mod bridge_tests;
-#[cfg(test)]
-mod rung_finality_tests;
-#[cfg(test)]
-mod ln_credit_tests;
-#[cfg(test)]
-pub(crate) mod test_net;
 pub mod cosign_rounds;
+#[cfg(test)]
+mod courier_tests;
 pub mod dereliction;
 pub mod dispute;
 pub(crate) mod dispute_era;
@@ -897,19 +868,51 @@ pub mod init;
 pub mod ledger_actor;
 pub mod ledger_queries;
 pub mod ledger_repair;
+#[cfg(test)]
+mod ln_credit_tests;
+pub(crate) mod ln_settle;
+#[cfg(test)]
+mod ln_settle_tests;
 pub mod lottery_recovery;
 pub mod main_loop;
+#[cfg(test)]
+mod named_dispute_tests;
+#[cfg(test)]
+mod offer_evidence_tests;
 pub mod operations;
-pub(crate) mod promise_policy;
-pub(crate) mod ln_settle;
 pub mod parked_proofs;
+pub(crate) mod promise_policy;
+#[cfg(test)]
+mod promise_policy_tests;
+#[cfg(test)]
+mod reader_poison_tests;
 pub mod rearm;
-pub mod residue;
+#[cfg(test)]
+mod repeat_proof_tests;
 pub mod replacement_collateral;
 pub(crate) mod request_auth;
 pub mod request_handlers;
+#[cfg(test)]
+mod reserve_rules_tests;
+pub mod residue;
+#[cfg(test)]
+mod rule_break_tests;
+#[cfg(test)]
+mod rung_finality_tests;
 pub mod rung_recovery;
 pub mod rung_signatures;
+#[cfg(test)]
+pub(crate) mod second_dispute_tests;
+#[cfg(test)]
+mod sign_once_tests;
+#[cfg(test)]
+pub(crate) mod test_net;
+#[cfg(test)]
+mod vault_spend_tests;
 pub mod vault_watch;
+#[cfg(test)]
+mod verified_inbound_tests;
+#[cfg(test)]
+mod wallet_verify_tests;
 pub mod write_ahead;
 pub mod yield_backfill;

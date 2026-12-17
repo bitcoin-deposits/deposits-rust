@@ -78,15 +78,22 @@ async fn sign_once_guard(
     let client = get_or_create_client(&relay_url).await?;
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(crate::nostr::TAG_LEDGER_ID, [crate::nostr::ledger_tag(ledger_id)])
+        .custom_tag(
+            crate::nostr::TAG_LEDGER_ID,
+            [crate::nostr::ledger_tag(ledger_id)],
+        )
         .limit(5000);
     let events = client
         .fetch_events(vec![filter], None)
         .await
         .map_err(|e| format!("Failed to fetch events: {}", e))?;
     for event in events.iter() {
-        let Ok(bytes) = BASE64.decode(&event.content) else { continue };
-        let Ok(u) = SignedLedgerUpdate::decode_authentic(&bytes) else { continue };
+        let Ok(bytes) = BASE64.decode(&event.content) else {
+            continue;
+        };
+        let Ok(u) = SignedLedgerUpdate::decode_authentic(&bytes) else {
+            continue;
+        };
         if u.operator_id == draft.operator_id
             && u.ledger_id == draft.ledger_id
             && (u.sequence_number == draft.sequence_number
@@ -1448,7 +1455,12 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
         block_hash: entropy_block_hash,
     };
     signed_update.content_hash = signed_update.compute_hash();
-    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
+    sign_once_guard(
+        &config,
+        &hex::encode(signed_update.ledger_id),
+        &signed_update,
+    )
+    .await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
@@ -1637,7 +1649,14 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
              refuses such a yield"
         );
     }
-    judge_own_yield(&config, &updates, &our_pubkey, &our_armed, &custody_release, current_block_height)?;
+    judge_own_yield(
+        &config,
+        &updates,
+        &our_pubkey,
+        &our_armed,
+        &custody_release,
+        current_block_height,
+    )?;
     let message_bytes = custody_release.tlv_encode();
 
     let sequence = our_armed.sequence_number + 1;
@@ -1943,7 +1962,12 @@ pub async fn recovery_dispute(args: &[String]) -> Result<(), Box<dyn std::error:
         .1,
     };
     signed_update.content_hash = signed_update.compute_hash();
-    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
+    sign_once_guard(
+        &config,
+        &hex::encode(signed_update.ledger_id),
+        &signed_update,
+    )
+    .await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
@@ -2166,7 +2190,12 @@ pub async fn recovery_rebuild_quorum_add(
         .1,
     };
     signed_update.content_hash = signed_update.compute_hash();
-    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
+    sign_once_guard(
+        &config,
+        &hex::encode(signed_update.ledger_id),
+        &signed_update,
+    )
+    .await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
@@ -2636,7 +2665,12 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
         .1,
     };
     signed_update.content_hash = signed_update.compute_hash();
-    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
+    sign_once_guard(
+        &config,
+        &hex::encode(signed_update.ledger_id),
+        &signed_update,
+    )
+    .await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
@@ -2909,7 +2943,12 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             block_hash: entropy_block_hash,
         };
         signed_update.content_hash = signed_update.compute_hash();
-        sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
+        sign_once_guard(
+            &config,
+            &hex::encode(signed_update.ledger_id),
+            &signed_update,
+        )
+        .await?;
         signed_update.operator_signature = *secp
             .sign_schnorr(
                 &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
@@ -2934,9 +2973,10 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             "  Hash: {}...",
             &hex::encode(signed_update.content_hash)[..16]
         );
-    } else if ruleset_named.as_ref().is_some_and(|(_, v)| {
-        deposits_core::types::ruleset_yield_evidence(v)
-    }) {
+    } else if ruleset_named
+        .as_ref()
+        .is_some_and(|(_, v)| deposits_core::types::ruleset_yield_evidence(v))
+    {
         // DEP-06 "What a yield must say" (yield-evidence-v9): a lost draw is no reason yet.
         println!("You did NOT win. Under yield-evidence-v9 a yield names the winning claim:");
         println!(
@@ -2956,8 +2996,15 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
                 .filter_map(|e| BASE64.decode(&e.content).ok())
                 .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
                 .collect();
-            judge_own_yield(&config, &updates, &our_pubkey, &our_latest, &operation, current_block_height)
-                .map_err(|e| format!("{e} (give the reason with `recovery release`)"))?;
+            judge_own_yield(
+                &config,
+                &updates,
+                &our_pubkey,
+                &our_latest,
+                &operation,
+                current_block_height,
+            )
+            .map_err(|e| format!("{e} (give the reason with `recovery release`)"))?;
         }
         let message_bytes = operation.tlv_encode();
 
@@ -2985,7 +3032,12 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             block_hash: entropy_block_hash,
         };
         signed_update.content_hash = signed_update.compute_hash();
-        sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
+        sign_once_guard(
+            &config,
+            &hex::encode(signed_update.ledger_id),
+            &signed_update,
+        )
+        .await?;
         signed_update.operator_signature = *secp
             .sign_schnorr(
                 &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
@@ -3197,7 +3249,12 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
             block_hash,
         };
         signed_update.content_hash = signed_update.compute_hash();
-        sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
+        sign_once_guard(
+            &config,
+            &hex::encode(signed_update.ledger_id),
+            &signed_update,
+        )
+        .await?;
         signed_update.operator_signature = *secp
             .sign_schnorr(
                 &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
@@ -3392,8 +3449,9 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
     }
 
     // DEP-03 eligibility cut: the participant set every party agrees on.
-    participants = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &dispute.updates)?
-        .lottery_participants();
+    participants =
+        crate::node::armers::cli_armer_set_updates(&config.electrum_url, &dispute.updates)?
+            .lottery_participants();
     if participants.is_empty() {
         return Err(format!(
             "Need at least 1 lottery participant, found {}",
@@ -3449,7 +3507,9 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
             ..
         }) = governing
         else {
-            return Err("the custodian has seated no quorum: there is no vault to confiscate".into());
+            return Err(
+                "the custodian has seated no quorum: there is no vault to confiscate".into(),
+            );
         };
         original_operator = Some(*custodian);
         quorum_members = members.iter().map(|m| m.pubkey).collect();
@@ -3472,9 +3532,9 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
     // Build recovery voters (quorum minus original operator)
     // DEP-06: the recovery voters of the vault's governing QuorumBegin (≤ the fork point).
     let (recovery_voters, recovery_threshold) =
-        deposits_core::rotation_order::lottery_recovery_voters(&dispute.updates).ok_or_else(|| {
-            "no QuorumBegin by the original operator at or before the fork point".to_string()
-        })?;
+        deposits_core::rotation_order::lottery_recovery_voters(&dispute.updates).ok_or_else(
+            || "no QuorumBegin by the original operator at or before the fork point".to_string(),
+        )?;
 
     // Phase 2 precondition: recovery-quorum reachability.
     //
@@ -4196,8 +4256,9 @@ pub async fn recovery_forfeit_sweep(args: &[String]) -> Result<(), Box<dyn std::
     }
 
     // DEP-03 eligibility cut: the participant set every party agrees on.
-    participants = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &dispute.updates)?
-        .lottery_participants();
+    participants =
+        crate::node::armers::cli_armer_set_updates(&config.electrum_url, &dispute.updates)?
+            .lottery_participants();
     if participants.is_empty() {
         return Err(format!(
             "Need at least 1 lottery participant, found {}",
@@ -4222,9 +4283,9 @@ pub async fn recovery_forfeit_sweep(args: &[String]) -> Result<(), Box<dyn std::
     // built the share outputs' sweep leaves.
     // DEP-06: the recovery voters of the vault's governing QuorumBegin (≤ the fork point).
     let (recovery_voters, recovery_threshold) =
-        deposits_core::rotation_order::lottery_recovery_voters(&dispute.updates).ok_or_else(|| {
-            "no QuorumBegin by the original operator at or before the fork point".to_string()
-        })?;
+        deposits_core::rotation_order::lottery_recovery_voters(&dispute.updates).ok_or_else(
+            || "no QuorumBegin by the original operator at or before the fork point".to_string(),
+        )?;
     if recovery_voters.len() < recovery_threshold {
         return Err("Not enough recovery voters for the sweep threshold".into());
     }
@@ -4885,11 +4946,12 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
     }
 
     // DEP-03 eligibility cut (sorted): the set the confiscation was built with.
-    participants = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &dispute.updates)?
-        .participants
-        .into_iter()
-        .map(|a| (a.key, a.participant))
-        .collect();
+    participants =
+        crate::node::armers::cli_armer_set_updates(&config.electrum_url, &dispute.updates)?
+            .participants
+            .into_iter()
+            .map(|a| (a.key, a.participant))
+            .collect();
     if participants.is_empty() {
         return Err("No DisputeArmed participants found".into());
     }
@@ -5406,7 +5468,12 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         .1,
     };
     signed_update.content_hash = signed_update.compute_hash();
-    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
+    sign_once_guard(
+        &config,
+        &hex::encode(signed_update.ledger_id),
+        &signed_update,
+    )
+    .await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
@@ -5805,7 +5872,12 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
         block_hash,
     };
     signed_update.content_hash = signed_update.compute_hash();
-    sign_once_guard(&config, &hex::encode(signed_update.ledger_id), &signed_update).await?;
+    sign_once_guard(
+        &config,
+        &hex::encode(signed_update.ledger_id),
+        &signed_update,
+    )
+    .await?;
     signed_update.operator_signature = *secp
         .sign_schnorr(
             &bitcoin::secp256k1::Message::from_digest(signed_update.operator_digest()),
@@ -6216,12 +6288,8 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
             }
         }
     }
-    let mut updates = crate::node::armers::cli_dispute(
-        &*node.wallet.chain_backend(),
-        updates,
-        None,
-    )
-    .updates;
+    let mut updates =
+        crate::node::armers::cli_dispute(&*node.wallet.chain_backend(), updates, None).updates;
     updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
 
     // The operator whose vault this is: the custodian once the ledger has changed hands.

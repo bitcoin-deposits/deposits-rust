@@ -151,7 +151,12 @@ impl Node {
 
         // Request consent from the member — they sign and record QuorumJoin
         let consent_result = match self
-            .request_consent(&quorum_member, &member_ledger_id, &ledger_id, proposed_terms)
+            .request_consent(
+                &quorum_member,
+                &member_ledger_id,
+                &ledger_id,
+                proposed_terms,
+            )
             .await
         {
             Ok(result) => result,

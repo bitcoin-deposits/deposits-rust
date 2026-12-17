@@ -289,13 +289,16 @@ impl Node {
                 )));
                 break;
             }
-            match self.request_cosign_typed(ledger_id, &update_clone).await.map_err(|e| {
-                if matches!(e, super::cosign_restage::CosignFailure::StaleRefused(_)) {
-                    (true, Error::Protocol(e.to_string()))
-                } else {
-                    (false, Error::Protocol(e.to_string()))
-                }
-            }) {
+            match self
+                .request_cosign_typed(ledger_id, &update_clone)
+                .await
+                .map_err(|e| {
+                    if matches!(e, super::cosign_restage::CosignFailure::StaleRefused(_)) {
+                        (true, Error::Protocol(e.to_string()))
+                    } else {
+                        (false, Error::Protocol(e.to_string()))
+                    }
+                }) {
                 Ok(entries) => {
                     let label = format!("success_attempt_{}", attempt);
                     metrics::record_cosign_attempt(&label, attempt_start.elapsed());

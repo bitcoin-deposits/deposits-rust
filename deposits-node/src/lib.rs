@@ -46,6 +46,7 @@
 extern crate self as deposits_node;
 
 pub mod admin_api;
+pub mod agent;
 pub mod bitcoind_backend;
 pub mod candidate_queue;
 pub mod chain_backend;

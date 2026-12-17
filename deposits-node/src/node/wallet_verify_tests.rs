@@ -238,12 +238,27 @@ async fn only_the_operator_answers_for_its_ledger() {
         .await
         .unwrap();
     let lid = id(&c);
-    let forged =
-        stranger.send_ledger_response(&asked, &lid, "balance_query", true, said(21_000_000), None, None);
+    let forged = stranger.send_ledger_response(
+        &asked,
+        &lid,
+        "balance_query",
+        true,
+        said(21_000_000),
+        None,
+        None,
+    );
     let took = heard(&w, &asked, 3000, forged).await;
-    assert!(took.is_err(), "took a stranger's answer: {:?}", took.map(|r| r.result));
-    let answer = operator.send_ledger_response(&asked, &lid, "balance_query", true, said(5), None, None);
-    assert_eq!(heard(&w, &asked, 20_000, answer).await.unwrap().result, said(5));
+    assert!(
+        took.is_err(),
+        "took a stranger's answer: {:?}",
+        took.map(|r| r.result)
+    );
+    let answer =
+        operator.send_ledger_response(&asked, &lid, "balance_query", true, said(5), None, None);
+    assert_eq!(
+        heard(&w, &asked, 20_000, answer).await.unwrap().result,
+        said(5)
+    );
 }
 
 /// An answer counts whenever it came: before the wallet began to wait for it, or while it waited
@@ -337,10 +352,20 @@ async fn a_delegate_answers_with_the_operators_word_and_without_it_the_wallet_sa
     let lid = id(&c);
 
     // No word: not taken, and the error says so.
-    let asked = w.request(&lid, "balance_query", serde_json::json!({})).await.unwrap();
-    let answer = delegate.send_ledger_response(&asked, &lid, "balance_query", true, said(1), None, None);
-    let e = heard(&w, &asked, 3000, answer).await.unwrap_err().to_string();
-    assert!(e.contains("does not vouch") && !e.to_lowercase().contains("timeout"), "{e}");
+    let asked = w
+        .request(&lid, "balance_query", serde_json::json!({}))
+        .await
+        .unwrap();
+    let answer =
+        delegate.send_ledger_response(&asked, &lid, "balance_query", true, said(1), None, None);
+    let e = heard(&w, &asked, 3000, answer)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("does not vouch") && !e.to_lowercase().contains("timeout"),
+        "{e}"
+    );
 
     // A stranger's word for it, the operator's word for another ledger, the operator's word for
     // another key: none of them is the operator's word for this key on this ledger.
@@ -353,17 +378,28 @@ async fn a_delegate_answers_with_the_operators_word_and_without_it_the_wallet_sa
         ("for another key", word(&kp(OP), &lid, &kp(78))),
     ] {
         delegate.set_responder_delegation(&lid, bad);
-        let asked = w.request(&lid, "balance_query", serde_json::json!({})).await.unwrap();
-        let answer = delegate.send_ledger_response(&asked, &lid, "balance_query", true, said(2), None, None);
+        let asked = w
+            .request(&lid, "balance_query", serde_json::json!({}))
+            .await
+            .unwrap();
+        let answer =
+            delegate.send_ledger_response(&asked, &lid, "balance_query", true, said(2), None, None);
         let took = heard(&w, &asked, 3000, answer).await;
         assert!(took.is_err(), "{name}: took {:?}", took.map(|r| r.result));
     }
 
     // The operator's word: taken.
     delegate.set_responder_delegation(&lid, word(&kp(OP), &lid, &kp(77)));
-    let asked = w.request(&lid, "balance_query", serde_json::json!({})).await.unwrap();
-    let answer = delegate.send_ledger_response(&asked, &lid, "balance_query", true, said(5), None, None);
-    assert_eq!(heard(&w, &asked, 20_000, answer).await.unwrap().result, said(5));
+    let asked = w
+        .request(&lid, "balance_query", serde_json::json!({}))
+        .await
+        .unwrap();
+    let answer =
+        delegate.send_ledger_response(&asked, &lid, "balance_query", true, said(5), None, None);
+    assert_eq!(
+        heard(&w, &asked, 20_000, answer).await.unwrap().result,
+        said(5)
+    );
 }
 
 /// A ledger whose chain the relay does not return from its genesis is unverified, and says so:

@@ -54,7 +54,9 @@ impl ScanMark {
         history: &[deposits_core::SignedLedgerUpdate],
     ) -> usize {
         let Some(mark) = mark else { return 0 };
-        let Some(front) = history.first() else { return 0 };
+        let Some(front) = history.first() else {
+            return 0;
+        };
         // A history is consecutive by sequence, so the mark's slot is one subtraction away; the
         // search from the tip is only for a history that is not (then the mark is usually near
         // the end).
@@ -62,7 +64,11 @@ impl ScanMark {
             .seq
             .checked_sub(front.sequence_number)
             .and_then(|d| usize::try_from(d).ok())
-            .filter(|&i| history.get(i).is_some_and(|u| u.sequence_number == mark.seq))
+            .filter(|&i| {
+                history
+                    .get(i)
+                    .is_some_and(|u| u.sequence_number == mark.seq)
+            })
             .or_else(|| history.iter().rposition(|u| u.sequence_number == mark.seq));
         match slot {
             Some(i) if history[i].chain_hash() == mark.chain_hash => i + 1,
@@ -197,20 +203,16 @@ pub(crate) fn foreign_acquire_claims(
     fetched: &[deposits_core::SignedLedgerUpdate],
     operator: &bitcoin::secp256k1::PublicKey,
     fallback: Option<super::acquire_binding::Vault>,
-    keep: impl Fn(
-        Option<&super::acquire_binding::Vault>,
-        &super::acquire_binding::NamedClaim,
-    ) -> bool,
+    keep: impl Fn(Option<&super::acquire_binding::Vault>, &super::acquire_binding::NamedClaim) -> bool,
 ) -> Vec<(
     Option<super::acquire_binding::Vault>,
     super::acquire_binding::NamedClaim,
 )> {
-    let mut out: Vec<_> =
-        super::acquire_binding::acquires_in(fetched, usize::MAX, fallback)
-            .into_iter()
-            .filter(|a| a.claim.custodian != *operator && keep(a.vault.as_ref(), &a.claim))
-            .map(|a| (a.vault, a.claim))
-            .collect();
+    let mut out: Vec<_> = super::acquire_binding::acquires_in(fetched, usize::MAX, fallback)
+        .into_iter()
+        .filter(|a| a.claim.custodian != *operator && keep(a.vault.as_ref(), &a.claim))
+        .map(|a| (a.vault, a.claim))
+        .collect();
     out.sort_unstable_by_key(|(v, c)| format!("{v:?} {c:?}"));
     out.dedup();
     out
@@ -518,7 +520,9 @@ impl Node {
             let mut updates: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
             for event in events.iter() {
                 if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-                    if let Ok(update) = deposits_core::SignedLedgerUpdate::decode_authentic(&tlv_bytes) {
+                    if let Ok(update) =
+                        deposits_core::SignedLedgerUpdate::decode_authentic(&tlv_bytes)
+                    {
                         if !crate::nostr::update_is_of(&update, ledger_id) {
                             continue;
                         }
@@ -761,7 +765,8 @@ impl Node {
                 }
                 newest_ts = newest_ts.max(Some(ts));
                 if let Ok(tlv) = BASE64.decode(&event.content) {
-                    if let Ok(u) = deposits_core::types::SignedLedgerUpdate::decode_authentic(&tlv) {
+                    if let Ok(u) = deposits_core::types::SignedLedgerUpdate::decode_authentic(&tlv)
+                    {
                         if crate::nostr::update_is_of(&u, ledger_id)
                             && seen.insert((u.operator_id.serialize(), u.content_hash))
                         {
@@ -1052,16 +1057,15 @@ impl Node {
                 let pending: Vec<(
                     super::acquire_binding::Vault,
                     super::acquire_binding::NamedClaim,
-                )> =
-                    foreign_acquire_claims(
-                        &all_fetched,
-                        &main_chain_operator,
-                        local_vault.clone(),
-                        |v, c| v.is_some_and(|v| crate::node::acquire_binding::pending(v, c)),
-                    )
-                    .into_iter()
-                    .filter_map(|(v, c)| Some((v?, c)))
-                    .collect();
+                )> = foreign_acquire_claims(
+                    &all_fetched,
+                    &main_chain_operator,
+                    local_vault.clone(),
+                    |v, c| v.is_some_and(|v| crate::node::acquire_binding::pending(v, c)),
+                )
+                .into_iter()
+                .filter_map(|(v, c)| Some((v?, c)))
+                .collect();
                 if !pending.is_empty() {
                     crate::node::acquire_binding::note_verdicts(
                         self.wallet.chain_backend().as_ref(),
@@ -1129,7 +1133,9 @@ impl Node {
             // before the row in it that its quorum did not cosign.
             let kept = self.handler.unvouched(ledger_id, u64::MAX);
             if let Some(why) = kept.as_ref().filter(|_| relay_transfers_custody_away) {
-                return Err(Error::Protocol(format!("Chain break: {why}; keeping our log")));
+                return Err(Error::Protocol(format!(
+                    "Chain break: {why}; keeping our log"
+                )));
             }
             if relay_transfers_custody_away {
                 tracing::warn!(
@@ -1182,10 +1188,12 @@ impl Node {
             // our current operator — so fall through to the genesis rebuild).
             if need_full_reimport {
                 // Fall through to the slow path below.
-            } else if let Some(why) = kept.filter(|_| {
-                new_updates[0].sequence_number == local_next_seq && !follows
-            }) {
-                return Err(Error::Protocol(format!("Chain break: {why}; keeping our log")));
+            } else if let Some(why) =
+                kept.filter(|_| new_updates[0].sequence_number == local_next_seq && !follows)
+            {
+                return Err(Error::Protocol(format!(
+                    "Chain break: {why}; keeping our log"
+                )));
             } else if new_updates[0].sequence_number == local_next_seq
                 && !follows
                 && ledger_open_of(&all_fetched, ledger_id).is_none()
@@ -1197,9 +1205,7 @@ impl Node {
                     local_next_seq,
                     all_fetched.len(),
                 )));
-            } else if new_updates[0].sequence_number == local_next_seq
-                && !follows
-            {
+            } else if new_updates[0].sequence_number == local_next_seq && !follows {
                 tracing::warn!(
                     "Chain break on ledger {}... at seq {} — purging and re-importing from genesis",
                     &ledger_id[..16.min(ledger_id.len())],
@@ -2610,10 +2616,9 @@ impl Node {
                                                 // Only resync every 5 minutes to avoid spamming.
                                                 // Only for a gap its operator's own signature shows: a routine
                                                 // refresh that finds nothing new is no reason to ask.
-                                                let should_resync = node
-                                                    .live_gaps()
-                                                    .contains(&stale_id)
-                                                    && node.resync_due(&stale_id);
+                                                let should_resync =
+                                                    node.live_gaps().contains(&stale_id)
+                                                        && node.resync_due(&stale_id);
                                                 if should_resync {
                                                     tracing::info!(
                                                     "Background gap-fill: relay had no new events for {}..., requesting resync",
@@ -3342,7 +3347,9 @@ mod pagination_tests {
         let operator = key(1);
         let mut fetched: Vec<_> = (97_000..97_050).map(|s| upd(s, operator)).collect();
         let id = |op| {
-            hex::encode(deposits_core::types::LedgerState::compute_ledger_id(op, "r", 100))
+            hex::encode(deposits_core::types::LedgerState::compute_ledger_id(
+                op, "r", 100,
+            ))
         };
         assert!(ledger_open_of(&fetched, &id(&operator)).is_none());
         assert!(ledger_open_of(&[], &id(&operator)).is_none());
@@ -3548,7 +3555,8 @@ mod joined_cache_tests {
     ) -> (Vec<String>, usize) {
         if cache.fresh(
             total,
-            ours.iter().map(|(id, h)| (id.clone(), super::ScanMark::tip(h))),
+            ours.iter()
+                .map(|(id, h)| (id.clone(), super::ScanMark::tip(h))),
         ) {
             return (cache.joined.clone().unwrap_or_default(), 0);
         }

@@ -28,7 +28,10 @@ pub(crate) fn relay_chain(
     let Some(custody) = deposits_core::custody::Custody::of(&updates) else {
         return Vec::new();
     };
-    let mut chain: Vec<_> = updates.into_iter().filter(|u| custody.on_chain(u)).collect();
+    let mut chain: Vec<_> = updates
+        .into_iter()
+        .filter(|u| custody.on_chain(u))
+        .collect();
     chain.sort_by_key(|u| u.sequence_number);
     chain
 }

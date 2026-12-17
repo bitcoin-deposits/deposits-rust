@@ -401,7 +401,8 @@ fn bounded_answers(
 ) -> Vec<(nostr_sdk::PublicKey, serde_json::Value)> {
     events.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
     events.dedup_by_key(|e| e.id);
-    let mut taken: std::collections::HashMap<Option<nostr_sdk::PublicKey>, usize> = Default::default();
+    let mut taken: std::collections::HashMap<Option<nostr_sdk::PublicKey>, usize> =
+        Default::default();
     let (mut of_members, mut of_others) = (Vec::new(), Vec::new());
     for e in events {
         let who = members.contains(&e.pubkey).then_some(e.pubkey);
@@ -1266,7 +1267,7 @@ fn default_version() -> u8 {
 /// Published by HTLC routing agents with per-ledger directional fees.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AgentAdvertisement {
-    /// Agent's Nostr pubkey (hex)
+    /// The courier's pubkey (hex): DEP-13's `courier_pubkey` ([`Self::read`]).
     pub agent_pubkey: String,
 
     /// Service type (e.g. "htlc_routing")
@@ -1285,6 +1286,20 @@ pub struct AgentAdvertisement {
     /// Timestamp when published
     #[serde(skip)]
     pub timestamp: u64,
+}
+
+impl AgentAdvertisement {
+    /// The advertisement in `content`, signed by `author` (x-only hex): its own, under DEP-13's
+    /// `courier_pubkey` or the `agent_pubkey` couriers wrote before. Anyone can publish one that
+    /// names someone else's key.
+    pub fn read(content: &str, author: &str) -> Option<Self> {
+        let mut ad: serde_json::Value = serde_json::from_str(content).ok()?;
+        if let Some(key) = ad.get("courier_pubkey").cloned() {
+            ad["agent_pubkey"] = key;
+        }
+        let ad: Self = serde_json::from_value(ad).ok()?;
+        (ad.agent_pubkey.len() >= 64 && ad.agent_pubkey.ends_with(author)).then_some(ad)
+    }
 }
 
 /// Per-ledger entry in an agent advertisement
@@ -4425,7 +4440,7 @@ impl NostrTransport {
 
         let mut ads = Vec::new();
         for event in events.iter() {
-            if let Ok(mut ad) = serde_json::from_str::<AgentAdvertisement>(&event.content) {
+            if let Some(mut ad) = AgentAdvertisement::read(&event.content, &event.pubkey.to_hex()) {
                 // Filter by network client-side
                 if ad.network != network {
                     continue;

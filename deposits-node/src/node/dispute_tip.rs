@@ -48,9 +48,8 @@ pub(crate) fn after_our_arm<'a>(
     };
     for u in &history[at + 1..] {
         match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::DisputeAcquire { .. }) | Ok(LedgerOperation::DisputeYield { .. }) => {
-                return AfterArm::Concluded(u)
-            }
+            Ok(LedgerOperation::DisputeAcquire { .. })
+            | Ok(LedgerOperation::DisputeYield { .. }) => return AfterArm::Concluded(u),
             Ok(LedgerOperation::DisputeArmed { .. }) => {
                 return AfterArm::NotOurs("a later arm follows ours on the fork")
             }
@@ -247,10 +246,22 @@ mod tests {
         h.commit_self_authored_update(C8B9, &acquire_op(ref7), a28.clone(), a28.block_height)
             .expect("ref7's own acquire after its own yield is recorded");
         // It moves custody only if its claim binds round 2 or later: the arm the yield followed.
-        let recorded = h.ledgers.lock().unwrap().get(C8B9).unwrap().read().unwrap().clone();
+        let recorded = h
+            .ledgers
+            .lock()
+            .unwrap()
+            .get(C8B9)
+            .unwrap()
+            .read()
+            .unwrap()
+            .clone();
         assert_eq!(recorded.state.operator_key, ref7);
         let refs = crate::node::acquire_binding::acquires_in(&recorded.history, usize::MAX, None);
-        assert_eq!(refs.last().unwrap().min_round, 2, "the real fork's round bound");
+        assert_eq!(
+            refs.last().unwrap().min_round,
+            2,
+            "the real fork's round bound"
+        );
 
         // The round-1 pass would not have decided for this arm, so it never yields it.
         assert!(!round1_pass_decides(&arm));
