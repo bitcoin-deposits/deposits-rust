@@ -27,6 +27,28 @@ const VAULT_SCAN_DEPTH: u32 = 30;
 /// Blocks one pass reads at most; a long gap is caught up over several passes.
 const VAULT_SCAN_CHUNK: u32 = 50;
 
+/// `updates`, each once, by how many bytes of the same author's come before each: the start of every
+/// disputant's chain first. What a judge rebuilds from is a chain from its `DisputeEnter` through an
+/// arm, and an answer that cannot hold everything then leaves out the end of the longest.
+pub(crate) fn heads_first(updates: &[&SignedLedgerUpdate]) -> Vec<Vec<u8>> {
+    use deposits_core::TlvEncode;
+    let mut all: Vec<(u64, [u8; 33], Vec<u8>)> = updates
+        .iter()
+        .map(|u| (u.sequence_number, u.operator_id.serialize(), u.tlv_encode()))
+        .collect();
+    all.sort();
+    all.dedup();
+    let mut before: HashMap<[u8; 33], usize> = HashMap::new();
+    let mut at: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (_, by, bytes) in all {
+        let b = before.entry(by).or_default();
+        at.push((*b, bytes));
+        *b += at.last().unwrap().1.len();
+    }
+    at.sort_by_key(|(b, _)| *b);
+    at.into_iter().map(|(_, u)| u).collect()
+}
+
 /// The vault outpoint of the newest `QuorumBegin` in `history`, with its
 /// sequence.
 pub(crate) fn current_vault(history: &[SignedLedgerUpdate]) -> Option<(OutPoint, u64)> {
@@ -1372,13 +1394,12 @@ impl crate::Node {
             return false;
         };
         let scoped = deposits_core::rotation_order::dispute_scope(&updates);
-        let mut answer: Vec<String> = scoped
-            .iter()
-            .filter(|u| !custody.on_chain(u))
-            .map(|u| base64::engine::general_purpose::STANDARD.encode(u.tlv_encode()))
+        let disputants: Vec<&SignedLedgerUpdate> =
+            scoped.iter().filter(|u| !custody.on_chain(u)).collect();
+        let answer: Vec<String> = heads_first(&disputants)
+            .into_iter()
+            .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
             .collect();
-        answer.sort();
-        answer.dedup();
         if answer.is_empty() {
             return false;
         }

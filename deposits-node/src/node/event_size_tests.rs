@@ -15,7 +15,7 @@ fn updates(n: usize) -> Vec<String> {
 /// What a reader finds of the answers to the spend: every update, sorted.
 async fn read(net: &TestNet, seed: u8) -> Vec<String> {
     let reader = net.node(seed).await;
-    let got = reader.node.nostr.fetch_challenge_answers(&hex::encode(LEDGER), &[]).await.unwrap();
+    let got = reader.node.nostr.fetch_challenge_answers(&hex::encode(LEDGER), &[], None).await.unwrap();
     let mut all: Vec<String> = got
         .iter()
         .flat_map(|(_, a)| a["updates"].as_array().cloned().unwrap_or_default())
@@ -70,6 +70,53 @@ async fn an_answer_a_relay_refuses_for_its_size_is_sent_in_pieces() {
             .await
             .unwrap_or_else(|e| panic!("takes {takes}: {e}"));
         assert!(read(&net, 4).await == sorted(all), "takes {takes}");
+    }
+}
+
+/// A disputant that signs thousands of updates does not push the others' out of an answer: the start
+/// of every chain goes first, and an answer never takes more events than a judge reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disputants_flood_cuts_only_its_own_end_of_an_answer() {
+    use super::test_net::{kp, Chain};
+    use deposits_core::{messages::LedgerOperation, TlvEncode};
+    let mut c = Chain::open(&kp(1), "bcrt1qflood", 0, 0);
+    let mut by = |k: u8, n: usize| -> Vec<deposits_core::SignedLedgerUpdate> {
+        let from = c.updates.len();
+        for _ in 0..n {
+            c.push(&kp(k), LedgerOperation::LedgerClose, 100, &[]);
+        }
+        c.updates[from..].to_vec()
+    };
+    let (flood, a, b) = (by(2, 40_000), by(3, 12), by(4, 12));
+    let all: Vec<_> = flood.iter().chain(&a).chain(&b).collect();
+    let answer: Vec<String> = super::vault_watch::heads_first(&all)
+        .into_iter()
+        .map(|u| BASE64.encode(u))
+        .collect();
+    assert_eq!(answer.len(), all.len());
+    let net = TestNet::new(100).await;
+    let us = net.node(3).await;
+    us.node
+        .nostr
+        .publish_spend_challenge_event(KIND_CHALLENGE_ANSWER, &hex::encode(LEDGER), &"20".repeat(32), &"e7".repeat(32), &answer)
+        .await
+        .unwrap();
+    let judge = net.node(4).await;
+    let me = us.node.node_id.x_only_public_key().0.serialize();
+    let got = judge
+        .node
+        .nostr
+        .fetch_challenge_answers(&hex::encode(LEDGER), &[me], Some(&"20".repeat(32)))
+        .await
+        .unwrap();
+    let got: std::collections::HashSet<String> = got
+        .iter()
+        .flat_map(|(_, a)| a["updates"].as_array().cloned().unwrap_or_default())
+        .map(|u| u.as_str().unwrap().to_string())
+        .collect();
+    assert!(got.len() < all.len(), "the flood does not fit");
+    for u in a.iter().chain(&b).chain(&flood[..12]) {
+        assert!(got.contains(&BASE64.encode(u.tlv_encode())), "seq {}", u.sequence_number);
     }
 }
 

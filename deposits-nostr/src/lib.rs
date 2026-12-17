@@ -406,6 +406,11 @@ pub const ANSWER_BYTES_PER_MEMBER: usize = 16 * 1024 * 1024;
 /// common relays take and the 70 KB that a reader on an older build still sees.
 pub const ANSWER_PIECE_BYTES: usize = 48 * 1024;
 
+/// The most events one answer takes: a judge reads a key's newest [`ANSWERS_PER_MEMBER`] for the
+/// spend, and our arm manifest is one of them. What is left out is the end of the list, so a caller
+/// puts what matters most first.
+pub const ANSWER_PARTS: usize = 60;
+
 /// `updates` in runs of at most [`ANSWER_PIECE_BYTES`], an update larger than that alone.
 fn answer_pieces(updates: &[String]) -> Vec<&[String]> {
     let (mut pieces, mut from, mut size) = (Vec::new(), 0, 0);
@@ -4343,7 +4348,8 @@ impl NostrTransport {
     ///
     /// An answer is sent in as many events as it takes to keep each within [`ANSWER_PIECE_BYTES`]
     /// of updates: readers put the answers of one spend together. Each waits for a relay to take
-    /// it; a piece every relay refuses is halved and tried again. `Err` if an update of it reached
+    /// it; a piece every relay refuses is halved and tried again. It stops at [`ANSWER_PARTS`], so
+    /// what matters most comes first in `updates_b64`. `Err` if an update of it reached
     /// none, so the caller does not count the challenge answered.
     pub async fn publish_spend_challenge_event(
         &self,
@@ -4365,8 +4371,17 @@ impl NostrTransport {
         }
         let mut pieces: Vec<&[String]> = answer_pieces(updates_b64);
         pieces.reverse();
-        let (mut first, mut lost) = (None, None);
+        let (mut first, mut lost, mut parts) = (None, None, 0);
         while let Some(piece) = pieces.pop() {
+            if parts == ANSWER_PARTS {
+                let left: usize = piece.len() + pieces.iter().map(|p| p.len()).sum::<usize>();
+                tracing::warn!(
+                    "our answer to the challenge of {}'s spend {} leaves out {left} updates: {parts} events hold no more",
+                    short(ledger_id, 16),
+                    short(txid_hex, 16)
+                );
+                break;
+            }
             let event = self
                 .spend_challenge_event(kind, ledger_id, txid_hex, anchor_hex, piece)
                 .await?;
@@ -4376,6 +4391,7 @@ impl NostrTransport {
             let (why, refused) = match sent {
                 Ok(Ok(out)) if !out.success.is_empty() => {
                     first.get_or_insert(id);
+                    parts += 1;
                     continue;
                 }
                 Ok(Ok(out)) => (format!("{:?}", out.failed), true),

@@ -528,7 +528,7 @@ async fn fuzz() {
         for l in [&lid, &own] {
             let n = &m.node.nostr;
             let keys = [kp(OP), kp(11), kp(99)].map(|k| k.x_only_public_key().0.serialize());
-            let answers = n.fetch_challenge_answers(l, &keys).await.unwrap_or_default();
+            let answers = n.fetch_challenge_answers(l, &keys, None).await.unwrap_or_default();
             let fetched = [
                 answers.len(),
                 n.fetch_rotation_txs(l).await.map_or(0, |v| v.len()),

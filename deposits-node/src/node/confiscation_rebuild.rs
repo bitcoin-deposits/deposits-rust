@@ -1501,6 +1501,43 @@ mod tests {
         assert_eq!(obligations_at_fork_point(&lid, &scoped), Ok(2000));
     }
 
+    /// A copy whose operator signature does not verify moves no reading, in any order.
+    #[test]
+    fn unauthentic_copy_vector() {
+        let text = include_str!("../../tests/vectors/unauthentic_copy.txt");
+        let of = |k: &str| -> Vec<Vec<u8>> {
+            text.lines().filter_map(|l| l.strip_prefix(k)).map(|h| hex::decode(h).unwrap()).collect()
+        };
+        let base = text.lines().find_map(|l| l.strip_prefix("base ")).unwrap();
+        let id: [u8; 32] = of("ledger ")[0].clone().try_into().unwrap();
+        let mut all = of("update ");
+        let copy = SignedLedgerUpdate::tlv_decode(&of("copy ")[0]).unwrap();
+        assert!(copy.verify_authentic().is_err());
+        let first = SignedLedgerUpdate::tlv_decode(&all[0]).unwrap();
+        all.extend(of("copy "));
+        for turn in [0, 1, all.len() / 2] {
+            for back in [false, true] {
+                let mut read = all.clone();
+                read.rotate_right(turn);
+                if back {
+                    read.reverse();
+                }
+                let read: Vec<_> =
+                    read.iter().filter_map(|b| SignedLedgerUpdate::decode_authentic(b).ok()).collect();
+                assert_eq!(read.len(), all.len() - 1);
+                let view = dispute_view(&id, &read).unwrap();
+                // the view goes on past the fork point where the chain does; the rebuild is cut there
+                let last = crate::node::armers::dispute_last_valid_sequence(&view).unwrap();
+                let ours = |u: &&SignedLedgerUpdate| {
+                    u.operator_id == first.operator_id && u.sequence_number <= last
+                };
+                let tip = view.iter().rfind(ours).unwrap();
+                let tip = format!("{} {}", tip.sequence_number, hex::encode(tip.chain_hash()));
+                assert_eq!(tip, base);
+            }
+        }
+    }
+
     /// What the accused signs beside its chain, whenever and wherever, changes no verdict.
     #[test]
     fn confiscation_sibling_vector() {
