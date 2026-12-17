@@ -18,10 +18,18 @@ use std::path::Path;
 /// File name within `data_dir`. Public so tests can reference the same path.
 pub const POLICY_FILENAME: &str = "operator_policy.json";
 
+/// What the calculus evaluates and this node does not advertise yet.
+pub const NOT_OFFERED: &str = "pointlock";
+
 /// The DEP-16 capability set this build of the node advertises in Kind 39100,
 /// projected to its wire shape ([`deposits_nostr::AdvertisedCapabilities`]).
 ///
-/// Source of truth: `CapabilitySet::everything()` (every primitive the calculus
+/// Without `pointlock` ([`NOT_OFFERED`]): it was advertised while `transfer_complete` took a
+/// preimage only, so a courier that held such a lock was given its secret and could not claim
+/// (found 2026-12-17). It takes the scalar now, and is advertised once a route over a cl-deposits
+/// and a deposits-rust ledger has been run.
+///
+/// Source of truth otherwise: `CapabilitySet::everything()` (every primitive the calculus
 /// in `third_party/rust-miniscript` implements) → string-projected via
 /// [`deposits_core::dep16::capability_set_to_wire_strings`]. As the calculus
 /// grows new primitives, this helper grows with it — no manual list-keeping.
@@ -32,8 +40,9 @@ pub const POLICY_FILENAME: &str = "operator_policy.json";
 /// `LedgerAdvertisement::new`. This helper is the default.
 pub fn default_advertised_capabilities() -> deposits_nostr::AdvertisedCapabilities {
     let set = deposits_core::dep16::CapabilitySet::everything();
-    let (obligations, state_preds, value_fns) =
+    let (mut obligations, state_preds, value_fns) =
         deposits_core::dep16::capability_set_to_wire_strings(&set);
+    obligations.retain(|o| o != NOT_OFFERED);
     deposits_nostr::AdvertisedCapabilities {
         obligations,
         state_preds,

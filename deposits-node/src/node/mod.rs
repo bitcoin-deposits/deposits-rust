@@ -900,6 +900,8 @@ mod huge_sequence_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod pending_ids_tests;
+#[cfg(test)]
 mod recovery_command_tests;
 #[cfg(test)]
 mod deposit_depth_tests;
