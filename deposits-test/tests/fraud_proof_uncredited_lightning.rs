@@ -166,6 +166,10 @@ fn fraud_proof_uncredited_lightning_triggers_confiscation() {
             preimage: hex::encode(preimage),
             proof_sequence,
             operator_signature: Some(hex::encode(operator_signature)),
+            anchor_txid: None,
+            anchor_vout: None,
+            anchor_block_hash: None,
+            anchor_path: Vec::new(),
         },
     };
     let proof_hash = proof.proof_hash();

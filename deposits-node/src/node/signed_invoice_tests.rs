@@ -53,6 +53,10 @@ fn proof(w: &World, signer: &Keypair, by: &Keypair, at: u64) -> FraudProof {
             preimage: hex::encode(PREIMAGE),
             proof_sequence: at,
             operator_signature: Some(hex::encode(signature)),
+            anchor_txid: None,
+            anchor_vout: None,
+            anchor_block_hash: None,
+            anchor_path: Vec::new(),
         },
     }
 }
@@ -233,4 +237,50 @@ async fn an_uncredited_invoice_convicts_a_window_after_its_payment_was_known() {
     let now = citing(&w);
     assert!(matches!(grounds(&w, &now).await, Verdict::Grounded));
     assert!(receives(&w, &now, at).await, "a theft goes unpunished");
+}
+
+/// Option A: who has no balance on the ledger has the hash in no update of it. A Bitcoin transaction
+/// holds it instead, for several proofs at once, whoever sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anchored_proof_convicts_without_the_operators_help() {
+    use deposits_core::fraud::{anchor_script, anchor_tree};
+    use std::sync::atomic::Ordering;
+    let mut w = World::new().await;
+    funded(&mut w);
+    let hash = proof(&w, &kp(1), &kp(11), 0).proof_hash();
+    let (root, paths) = anchor_tree(&[[1; 32], hash, [2; 32]]);
+    let out = w.net.chain.fund(anchor_script(&root).into(), 0);
+    let at = w.chain.updates.last().unwrap().sequence_number;
+    let terms = governing_service_response_blocks(&w.chain.updates, at);
+    let anchored = |w: &World| {
+        let at = w.chain.updates.last().unwrap().sequence_number;
+        let mut p = proof(w, &kp(1), &kp(11), at);
+        let FraudEvidence::UncreditedLightning {
+            anchor_txid,
+            anchor_vout,
+            anchor_block_hash,
+            anchor_path,
+            ..
+        } = &mut p.evidence
+        else {
+            unreachable!()
+        };
+        *anchor_txid = Some(hex::encode(out.txid.to_byte_array()));
+        *anchor_vout = Some(out.vout);
+        *anchor_block_hash = Some(super::test_net::FakeChain::hash_at(100));
+        *anchor_path = paths[1].iter().map(hex::encode).collect();
+        assert_eq!(p.proof_hash(), hash);
+        p
+    };
+    assert!(100 + terms <= 180, "the last update is a window after the anchor");
+    let now = anchored(&w);
+    let at = w.chain.updates.last().unwrap().sequence_number;
+    let bare = proof(&w, &kp(1), &kp(11), at);
+    assert!(matches!(grounds(&w, &bare).await, Verdict::Ungrounded));
+    w.net.chain.blind.store(true, Ordering::Relaxed);
+    assert!(!w.receives(&now).await);
+    assert_eq!(w.parked(), 1, "no verdict while the chain is silent");
+    w.net.chain.blind.store(false, Ordering::Relaxed);
+    assert!(matches!(grounds(&w, &now).await, Verdict::Grounded));
+    assert!(w.receives(&now).await, "a theft goes unpunished");
 }

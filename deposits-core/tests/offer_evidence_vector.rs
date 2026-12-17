@@ -76,7 +76,7 @@ fn offer_evidence_matches_cl() {
                 )
                 .map(|()| None)
             }
-            _ => verify_uncredited_lightning(&proof, &history).map(|()| None),
+            _ => verify_uncredited_lightning(&proof, &history, &chain).map(|()| None),
         };
         let (verdict, sats) = match &got {
             Ok(sats) => ("proven", *sats),
@@ -88,7 +88,25 @@ fn offer_evidence_matches_cl() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert_eq!(v["cases"].as_array().unwrap().len(), 117);
+    assert_eq!(v["cases"].as_array().unwrap().len(), 141);
+    // the anchor of several proofs
+    let anchors = v["anchors"].as_array().unwrap();
+    assert_eq!(anchors.len(), 6);
+    for a in anchors {
+        use deposits_core::fraud::{anchor_root, anchor_script, anchor_tree};
+        let bytes = |h: &Value| -> [u8; 32] {
+            hex::decode(h.as_str().unwrap()).unwrap().try_into().unwrap()
+        };
+        let all = |l: &Value| l.as_array().unwrap().iter().map(bytes).collect::<Vec<_>>();
+        let hashes = all(&a["hashes"]);
+        let (root, paths) = anchor_tree(&hashes);
+        assert_eq!(hex::encode(anchor_script(&root)), a["script"].as_str().unwrap());
+        let theirs: Vec<_> = a["paths"].as_array().unwrap().iter().map(all).collect();
+        assert_eq!(paths, theirs);
+        for (h, path) in hashes.iter().zip(&paths) {
+            assert_eq!(anchor_root(h, path), root);
+        }
+    }
 }
 
 /// DEP-06 §Recorded offers. `recorded_offers.json` is cl-deposits' file: the offers that convicted

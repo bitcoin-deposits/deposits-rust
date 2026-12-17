@@ -438,6 +438,24 @@ pub enum FraudEvidence {
         /// nothing: a member can cosign an invoice its operator never made.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operator_signature: Option<String>,
+        /// DEP-06 §Uncredited Lightning payments, *The anchor*: the Bitcoin output that commits to
+        /// the proof's hash, and so dates the payment. No part of the hash.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_txid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_vout: Option<u32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::types::serde_opt_32_hex"
+        )]
+        anchor_block_hash: Option<[u8; 32]>,
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "null_or_texts"
+        )]
+        anchor_path: Vec<String>,
     },
 
     /// Co-signer backdated their ledger hash.
@@ -1256,20 +1274,95 @@ pub fn verify_stale_cosignature(
 /// known, whatever terms a member declared: as many as a cosigner's tip may be from its own (DEP-02).
 const LEAST_LIGHTNING_TERMS: u32 = 6;
 
+/// The same where a Bitcoin anchor dates the payment: six blocks for the anchor to be as deep as any
+/// network asks of a payment (the evidence names no network, so the deepest), and six to credit it.
+const LEAST_ANCHOR_TERMS: u32 = 12;
+
+fn anchor_node(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    crate::signature_utils::tagged(b"deposits/anchor/node", &[a.min(b), a.max(b)])
+}
+
+/// The root that a proof's hash leads to by `path`, the siblings from its leaf up. Each pair is
+/// hashed in byte order, so a path says no sides. An empty path: the leaf alone.
+pub fn anchor_root(proof_hash: &[u8; 32], path: &[[u8; 32]]) -> [u8; 32] {
+    let leaf = crate::signature_utils::tagged(b"deposits/anchor/leaf", &[proof_hash]);
+    path.iter().fold(leaf, |node, sibling| anchor_node(&node, sibling))
+}
+
+/// `OP_RETURN`, one push of the tag and `root`.
+pub fn anchor_script(root: &[u8; 32]) -> Vec<u8> {
+    [&[0x6a, 0x24][..], b"DEP6", root].concat()
+}
+
+/// One anchor for several proof hashes: the root, and each one's path. An odd node goes up as it is.
+pub fn anchor_tree(hashes: &[[u8; 32]]) -> ([u8; 32], Vec<Vec<[u8; 32]>>) {
+    let mut paths = vec![Vec::new(); hashes.len()];
+    let mut level: Vec<([u8; 32], Vec<usize>)> = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (anchor_root(h, &[]), vec![i]))
+        .collect();
+    while level.len() > 1 {
+        level = level
+            .chunks(2)
+            .map(|pair| match pair {
+                [(a, under_a), (b, under_b)] => {
+                    under_a.iter().for_each(|&i| paths[i].push(*b));
+                    under_b.iter().for_each(|&i| paths[i].push(*a));
+                    (anchor_node(a, b), [&under_a[..], under_b].concat())
+                }
+                odd => odd[0].clone(),
+            })
+            .collect();
+    }
+    (level.first().map(|n| n.0).unwrap_or_default(), paths)
+}
+
 /// DEP-06 §Uncredited Lightning payments: the height by which the payment of the type-2 `proof` is
-/// shown to have been made: the lowest signed height of an update below `proof_update` that the
-/// accused signed on this ledger and that holds the proof's hash, which the preimage is part of
-/// ([`LedgerOperation::embedded_hash`]; neither operation can be in a batch). Nothing else dates a
-/// Lightning payment. cl-deposits' `payment-known-height`.
+/// shown to have been made, and the blocks its operator has from there: its ledger's `terms`, or the
+/// least there are. What shows it holds the proof's hash, which the preimage is part of:
 ///
-/// [`LedgerOperation::embedded_hash`]: crate::messages::LedgerOperation::embedded_hash
+/// - the evidence's anchor, an output of our own chain, whoever paid for it, at its block's height; or
+/// - with none, the lowest signed height of an update below `proof_update` that the accused signed on
+///   this ledger, the hash a transfer's nonce or a `DeliveryEmbed`'s request.
+///
+/// Nothing else dates a Lightning payment. cl-deposits' `payment-known-height`.
 fn payment_known_height(
     proof: &FraudProof,
     history: &[crate::types::SignedLedgerUpdate],
     proof_update: &crate::types::SignedLedgerUpdate,
-) -> Result<u32, String> {
+    terms: u32,
+    oracle: &dyn BlockOracle,
+) -> Result<(u32, u32), Unproven> {
     use crate::tlv::TlvDecode;
     let hash = proof.proof_hash();
+    if let FraudEvidence::UncreditedLightning {
+        anchor_txid: Some(txid),
+        anchor_vout,
+        anchor_block_hash,
+        anchor_path,
+        ..
+    } = &proof.evidence
+    {
+        let window = terms.max(LEAST_ANCHOR_TERMS);
+        let txid = parse_hex32(txid, "anchor_txid")?;
+        let (Some(vout), Some(block)) = (anchor_vout, anchor_block_hash) else {
+            return Err("an anchor names its output and its block".to_string().into());
+        };
+        if anchor_path.len() > 32 {
+            return Err("an anchor's path has at most 32 siblings".to_string().into());
+        }
+        let path = anchor_path
+            .iter()
+            .map(|s| parse_hex32(s, "anchor_path"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let latest = proof_update.block_height.saturating_sub(window);
+        let (height, script, _) = chain_payment(oracle, &txid, *vout, block, latest)?;
+        if script != anchor_script(&anchor_root(&hash, &path)) {
+            return Err("the anchor is not this proof's".to_string().into());
+        }
+        return Ok((height, window));
+    }
     history
         .iter()
         .filter(|u| {
@@ -1280,8 +1373,10 @@ fn payment_known_height(
         })
         .map(|u| u.block_height)
         .min()
+        .map(|height| (height, terms.max(LEAST_LIGHTNING_TERMS)))
         .ok_or_else(|| {
             "the proof's hash is in no earlier update of the accused's: nothing dates the payment"
+                .to_string()
                 .into()
         })
 }
@@ -1306,6 +1401,7 @@ fn payment_known_height(
 pub fn verify_uncredited_lightning(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
+    oracle: &dyn BlockOracle,
 ) -> Result<(), String> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
@@ -1321,6 +1417,7 @@ pub fn verify_uncredited_lightning(
         preimage,
         proof_sequence,
         operator_signature,
+        ..
     } = &proof.evidence
     else {
         return Err("verify_uncredited_lightning: wrong evidence type".into());
@@ -1379,17 +1476,6 @@ pub fn verify_uncredited_lightning(
     check_cosigner(accused_history, proof, &cosigner, proof_update, None)
         .map_err(|e| e.to_string())?;
 
-    // (2b) a window after the payment was known, as an on-chain payment's after its block; signed,
-    // as there.
-    let known = payment_known_height(proof, accused_history, proof_update)?;
-    let terms = governing_service_response_blocks(accused_history, *proof_sequence)
-        .max(LEAST_LIGHTNING_TERMS);
-    if i64::from(proof_update.block_height) - i64::from(known) < i64::from(terms) {
-        return Err(format!(
-            "the proof update is fewer than {terms} blocks (the ledger's terms) after the payment was known"
-        ));
-    }
-
     // (3) the credit that was promised, of the signed deposit for the signed amount or more, is in
     // no update at seq ≤ proof_sequence, nor in a Batch there. An InvoiceFulfill is no answer: it
     // debits who pays, and its payee is credited beside it or not at all.
@@ -1410,6 +1496,18 @@ pub fn verify_uncredited_lightning(
                 u.sequence_number
             ));
         }
+    }
+
+    // (4) a window after the payment was known, as an on-chain payment's after its block; signed,
+    // as there. Last: only this may ask the chain.
+    let terms = governing_service_response_blocks(accused_history, *proof_sequence);
+    let (known, window) =
+        payment_known_height(proof, accused_history, proof_update, terms, oracle)
+            .map_err(|e| e.to_string())?;
+    if i64::from(proof_update.block_height) - i64::from(known) < i64::from(window) {
+        return Err(format!(
+            "the proof update is fewer than {window} blocks (the ledger's terms) after the payment was known"
+        ));
     }
 
     Ok(())
@@ -5063,7 +5161,7 @@ pub fn verify_fraud_evidence(
                     &proof.ledger_id[..16.min(proof.ledger_id.len())]
                 )
             })?;
-            verify_uncredited_lightning(proof, &accused_history)?;
+            verify_uncredited_lightning(proof, &accused_history, block_oracle)?;
         }
         FraudProofType::DisputeDereliction => {
             let FraudEvidence::DisputeDereliction {

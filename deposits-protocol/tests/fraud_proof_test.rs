@@ -215,6 +215,10 @@ fn make_lightning_proof() -> FraudProof {
             preimage: "11".repeat(32),
             proof_sequence: 50,
             operator_signature: None,
+            anchor_txid: None,
+            anchor_vout: None,
+            anchor_block_hash: None,
+            anchor_path: Vec::new(),
         },
     }
 }
@@ -876,6 +880,10 @@ mod dispatch {
                 preimage: hex::encode(preimage),
                 proof_sequence: 50,
                 operator_signature: Some(operator_signature),
+                anchor_txid: None,
+                anchor_vout: None,
+                anchor_block_hash: None,
+                anchor_path: Vec::new(),
             },
         };
         let proof_hash = proof_template.proof_hash();
@@ -1446,6 +1454,10 @@ mod uncredited_lightning {
                 preimage: hex::encode(preimage),
                 proof_sequence,
                 operator_signature: Some(operator_signature),
+                anchor_txid: None,
+                anchor_vout: None,
+                anchor_block_hash: None,
+                anchor_path: Vec::new(),
             },
         }
     }
@@ -1471,7 +1483,7 @@ mod uncredited_lightning {
         let proof = proof_for(preimage, 50);
         // Accused's history has its hash and unrelated updates, none crediting this payment.
         let history = history(&proof, vec![fixture_update(50, dummy_op())]);
-        verify_uncredited_lightning(&proof, &history).unwrap();
+        verify_uncredited_lightning(&proof, &history, &super::PaidOracle(Default::default())).unwrap();
     }
 
     #[test]
@@ -1482,7 +1494,7 @@ mod uncredited_lightning {
             *payment_hash = "ff".repeat(32); // doesn't match hash(preimage)
         }
         let history = history(&proof, vec![fixture_update(50, dummy_op())]);
-        let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
+        let err = verify_uncredited_lightning(&proof, &history, &super::PaidOracle(Default::default())).unwrap_err();
         assert!(
             err.contains("preimage doesn't hash to payment_hash"),
             "wrong error: {}",
@@ -1513,7 +1525,7 @@ mod uncredited_lightning {
             fixture_update(30, credit_op),
             fixture_update(50, dummy_op()),
         ]);
-        let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
+        let err = verify_uncredited_lightning(&proof, &history, &super::PaidOracle(Default::default())).unwrap_err();
         assert!(err.contains("InvoiceCredit found"), "wrong error: {}", err);
     }
 
@@ -1522,7 +1534,7 @@ mod uncredited_lightning {
         let preimage = [0xBE; 32];
         let proof = proof_for(preimage, 50);
         let history = history(&proof, vec![fixture_update(49, dummy_op())]); // 50 missing
-        let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
+        let err = verify_uncredited_lightning(&proof, &history, &super::PaidOracle(Default::default())).unwrap_err();
         assert!(
             err.contains("not in accused history"),
             "wrong error: {}",
@@ -1554,7 +1566,7 @@ mod uncredited_lightning {
             fixture_update(50, dummy_op()),
             fixture_update(60, credit_op), // after proof_sequence
         ]);
-        verify_uncredited_lightning(&proof, &history).unwrap();
+        verify_uncredited_lightning(&proof, &history, &super::PaidOracle(Default::default())).unwrap();
     }
 
     #[test]
@@ -1566,7 +1578,7 @@ mod uncredited_lightning {
             violation: "x".to_string(),
         };
         let history = history(&proof, vec![fixture_update(50, dummy_op())]);
-        let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
+        let err = verify_uncredited_lightning(&proof, &history, &super::PaidOracle(Default::default())).unwrap_err();
         assert!(err.contains("wrong evidence type"), "wrong error: {}", err);
     }
 
@@ -1576,9 +1588,9 @@ mod uncredited_lightning {
     fn rejects_a_payment_nothing_dates_a_window_before() {
         let proof = proof_for([0xBE; 32], 50);
         let dated = history(&proof, vec![fixture_update(50, dummy_op())]);
-        verify_uncredited_lightning(&proof, &dated).unwrap();
+        verify_uncredited_lightning(&proof, &dated, &super::PaidOracle(Default::default())).unwrap();
         let refused = |h: &[SignedLedgerUpdate], why: &str| {
-            let err = verify_uncredited_lightning(&proof, h).unwrap_err();
+            let err = verify_uncredited_lightning(&proof, h, &super::PaidOracle(Default::default())).unwrap_err();
             assert!(err.contains(why), "{err}");
         };
         let mut late = dated.clone();
@@ -1611,7 +1623,7 @@ mod uncredited_lightning {
             {
                 *operator_signature = signature;
             }
-            let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
+            let err = verify_uncredited_lightning(&proof, &history, &super::PaidOracle(Default::default())).unwrap_err();
             assert!(err.contains(why), "{err}");
         }
     }
@@ -1638,7 +1650,7 @@ mod uncredited_lightning {
             *cosign_signature = other_sig;
         }
         let history = history(&proof, vec![fixture_update(50, dummy_op())]);
-        let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
+        let err = verify_uncredited_lightning(&proof, &history, &super::PaidOracle(Default::default())).unwrap_err();
         assert!(
             err.contains("invoice cosignature does not verify"),
             "wrong error: {}",
@@ -1656,7 +1668,7 @@ mod uncredited_lightning {
             *amount_msat = 9_999_999; // tampered
         }
         let history = history(&proof, vec![fixture_update(50, dummy_op())]);
-        let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
+        let err = verify_uncredited_lightning(&proof, &history, &super::PaidOracle(Default::default())).unwrap_err();
         assert!(
             err.contains("operator's signature on the invoice does not verify"),
             "wrong error: {}",

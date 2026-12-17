@@ -61,7 +61,7 @@ pub fn invoice_cosign_digest(
     )
 }
 
-fn tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let tag = sha256::Hash::hash(tag).to_byte_array();
     sha256::Hash::hash(&[&tag, &tag, parts.concat().as_slice()].concat()).to_byte_array()
 }
