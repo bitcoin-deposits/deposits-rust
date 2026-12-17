@@ -211,7 +211,7 @@ async fn spent_ledger_held_vector() {
         }
         let e = node
             .node
-            .verify_fraud_grounds(&broadcast)
+            .verify_fraud_grounds(&broadcast, u64::MAX)
             .await
             .unwrap_err();
         let unknown = e.contains("not available") || deposits_core::fraud::is_no_verdict(&e);
