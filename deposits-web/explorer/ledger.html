@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-VY98AcVOTy95IdlwjMAcDpj8uHR+eQ3oeZjwigsBKLI=' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-LuPmnAIv8BxmC7ivvdKaQ3kmR6IWf7dgUeQSJ79RaDg=' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Ledger · Deposits Explorer</title>
   <style>
@@ -1182,6 +1182,8 @@ async function main() {
   }
 
   renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip);
+  const auditBtn = document.getElementById('audit-run');
+  if (auditBtn) auditBtn.addEventListener('click', () => runAudit(ledgerId));
   const dl = document.getElementById('deposits-link');
   if (dl) {
     const frag = `ledger=${encodeURIComponent(ledgerId)}&relay=${encodeURIComponent(RELAY_URL)}`;
