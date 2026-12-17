@@ -19,3 +19,7 @@ test('every name an element gives is one the page has', () => {
   assert.ok(names.length > 60);
   for (const n of names) assert.ok(new RegExp(`window\\.${n} = `).test(page), n);
 });
+test('the image carries every file the page loads', () => {
+  const copied = readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
+  for (const [, file] of page.matchAll(/(?:from |import\(|register\()'\.\/([^'/]+)'/g)) assert.match(copied, new RegExp(`COPY.*(^| )${file.replaceAll('.', '\\.')} `), file);
+});

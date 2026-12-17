@@ -3,6 +3,10 @@
 // but the secret never hits the network.
 const TABS = ['wallet', 'deposits', 'discover', 'transfer', 'ledgers', 'settings'];
 
+// Take over the page that registered us at once, not from its next visit on.
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+
 self.addEventListener('fetch', event => {
   if (event.request.method === 'POST') {
     const url = new URL(event.request.url);
