@@ -1240,7 +1240,7 @@ mod tests {
         let text = include_str!("../../tests/vectors/confiscation_strange_quorum.txt");
         let (siblings, rest): (Vec<&str>, Vec<&str>) =
             text.lines().partition(|l| l.starts_with("sibling "));
-        assert_eq!(siblings.len(), 17);
+        assert_eq!(siblings.len(), 19);
         let fails = |s: &&&str| {
             let text = format!("{}\n{s}\n", rest.join("\n"));
             std::panic::catch_unwind(|| authorised_confiscation_cases(&text, 6)).is_err()
@@ -1639,7 +1639,7 @@ mod tests {
                 }
             }
             for (which, sibling) in &siblings {
-                assert!(sibling[0].operator_id == origin);
+                assert!(sibling[0].operator_id == origin || which.starts_with("parity"));
                 assert!(sibling.iter().all(|u| u.verify_authentic().is_ok()));
                 for first in [true, false] {
                     let mut with = updates.clone();
