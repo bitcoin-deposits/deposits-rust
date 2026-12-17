@@ -2858,6 +2858,9 @@ impl Node {
             }
         };
 
+        // what the fork's own chain credited below the window it starts with
+        let mut credits_dropped = original.credits_dropped.clone();
+        credits_dropped.retain(|_, seq| *seq <= last_valid_seq);
         let fork = Ledger {
             state: fork_state,
             protocol: Default::default(),
@@ -2865,6 +2868,7 @@ impl Node {
             history: truncated_history,
             created_at: Default::default(),
             pre_quorum_begin: None,
+            credits_dropped,
             verified_checkpoint: Default::default(),
         };
         drop(original);

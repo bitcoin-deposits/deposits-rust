@@ -855,6 +855,8 @@ mod acquisition_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod deposit_depth_tests;
+#[cfg(test)]
 mod recorded_spends;
 #[cfg(test)]
 mod offer_evidence_tests;
@@ -876,6 +878,12 @@ mod rule_break_tests;
 mod reader_poison_tests;
 #[cfg(test)]
 mod repeat_proof_tests;
+#[cfg(test)]
+mod credit_window_tests;
+#[cfg(test)]
+mod fault_search_tests;
+#[cfg(test)]
+mod ledger_stop_tests;
 #[cfg(test)]
 mod sweep_3_tests;
 #[cfg(test)]

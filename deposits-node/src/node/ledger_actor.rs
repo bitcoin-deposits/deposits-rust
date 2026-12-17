@@ -49,6 +49,8 @@ pub enum LedgerEvent {
         /// DEP-06 answer floor (keys, need): a rotating QuorumBegin also needs `need` valid
         /// cosignatures by `keys` (the spent tier's), or nothing is committed.
         tier_floor: Option<(Vec<bitcoin::secp256k1::XOnlyPublicKey>, usize)>,
+        /// The greatest height this may be signed at, however often it is re-staged.
+        not_after: Option<u32>,
         reply: oneshot::Sender<Result<CommitResult, String>>,
     },
 }
@@ -505,6 +507,7 @@ impl LedgerActor {
         block_height: u32,
         block_hash: [u8; 32],
         tier_floor: Option<(Vec<bitcoin::secp256k1::XOnlyPublicKey>, usize)>,
+        not_after: Option<u32>,
     ) -> Result<CommitResult, String> {
         use bitcoin::hashes::{sha256, Hash};
 
@@ -550,6 +553,14 @@ impl LedgerActor {
                     .collect();
                 (staged, quorum_active, members)
             };
+            if let Some(limit) = not_after.filter(|n| staged.update.block_height > *n) {
+                return Err(format!(
+                    "not yet: a payment to an offer of ours may still be owed its credit, due \
+                     before block {} (our tip is {})",
+                    limit + 1,
+                    staged.update.block_height
+                ));
+            }
 
             // Cosign — required when the quorum is active OR when
             // this is the very first QuorumBegin (which transitions
@@ -741,10 +752,11 @@ impl LedgerActor {
                     block_height,
                     block_hash,
                     tier_floor,
+                    not_after,
                     reply,
                 } => {
                     let res = self
-                        .handle_commit(operation, block_height, block_hash, tier_floor)
+                        .handle_commit(operation, block_height, block_hash, tier_floor, not_after)
                         .await;
                     let _ = reply.send(res);
                 }
