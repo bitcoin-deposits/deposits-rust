@@ -40,6 +40,16 @@ pub(crate) struct FakeChain {
     pub hidden: Mutex<std::collections::HashSet<Txid>>,
     /// Transactions it fails to look up: an error, where a hidden one is unknown.
     pub unread: Mutex<std::collections::HashSet<Txid>>,
+    /// Which of several equal worlds it is the chain of: its coins are its own.
+    pub world: std::sync::atomic::AtomicU32,
+    /// How many of its lookups in a hundred fail, as they happen to come.
+    pub flaky: std::sync::atomic::AtomicU32,
+    /// How many headers it holds of blocks it has not got: it is syncing.
+    pub ahead: std::sync::atomic::AtomicU32,
+    /// How old its newest block is, in seconds.
+    pub age: std::sync::atomic::AtomicU64,
+    /// The height whose block it cannot give (0: it gives them all).
+    pub missing: std::sync::atomic::AtomicU32,
     /// Whether it reads no block's transactions (a pruned block, a backend that is down).
     pub blind: std::sync::atomic::AtomicBool,
     /// Heights whose block was replaced by another (a reorganisation), and how many times.
@@ -64,6 +74,19 @@ impl FakeChain {
         self.state.lock().unwrap().txs[&o.txid].0.output[o.vout as usize].clone()
     }
 
+    /// Fails as often as `flaky` says.
+    fn answers(&self) -> Result<(), Error> {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static ASKED: AtomicU64 = AtomicU64::new(1);
+        let mut x = ASKED
+            .fetch_add(1, Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        if (x >> 33) % 100 < u64::from(self.flaky.load(Relaxed)) {
+            return Err(Error::Wallet("no answer".into()));
+        }
+        Ok(())
+    }
     /// Mine `n` blocks; the first confirms everything waiting.
     pub fn mine(&self, n: u32) {
         let mut s = self.state.lock().unwrap();
@@ -94,6 +117,9 @@ impl FakeChain {
             lock_time: bitcoin::absolute::LockTime::from_consensus(n),
             input: vec![bitcoin::TxIn {
                 previous_output: OutPoint::new(Txid::from_byte_array([0xee; 32]), n),
+                sequence: bitcoin::Sequence(
+                    u32::MAX - self.world.load(std::sync::atomic::Ordering::Relaxed),
+                ),
                 ..Default::default()
             }],
             output: vec![TxOut {
@@ -143,6 +169,12 @@ impl FakeChain {
             .find(|(t, _)| t.input.iter().any(|i| i.previous_output == o))
             .map(|(t, _)| t.clone())
     }
+    /// The chain as it would be had `new` confirmed where `old` did.
+    pub fn swap(&self, old: &Transaction, new: &Transaction) {
+        let mut s = self.state.lock().unwrap();
+        let (_, at) = s.txs.remove(&old.compute_txid()).unwrap();
+        s.txs.insert(new.compute_txid(), (new.clone(), at));
+    }
     pub fn hash_at(height: u32) -> [u8; 32] {
         sha256::Hash::hash(format!("block {height}").as_bytes()).to_byte_array()
     }
@@ -177,12 +209,27 @@ impl FakeChain {
 
 impl ChainBackend for FakeChain {
     fn get_tip_height(&self) -> Result<u32, Error> {
+        self.answers()?;
         Ok(self.tip())
     }
+    fn chain_state(&self) -> Result<Option<crate::chain_backend::ChainState>, Error> {
+        self.answers()?;
+        Ok(Some(crate::chain_backend::ChainState {
+            blocks: self.tip(),
+            headers: self.tip() + self.ahead.load(std::sync::atomic::Ordering::Relaxed),
+            first_sync: false,
+            tip_time: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|t| t.as_secs() - self.age.load(std::sync::atomic::Ordering::Relaxed)),
+        }))
+    }
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
+        self.answers()?;
         Ok(BlockHash::from_byte_array(self.hash_now(height)))
     }
     fn get_block_height_if_in_best_chain(&self, hash: &BlockHash) -> Result<Option<u32>, Error> {
+        self.answers()?;
         let h: [u8; 32] = hash.to_byte_array();
         Ok((0..=self.tip()).rev().find(|n| self.hash_now(*n) == h))
     }
@@ -219,6 +266,7 @@ impl ChainBackend for FakeChain {
         })
     }
     fn get_tx(&self, txid: &Txid) -> Result<Option<Transaction>, Error> {
+        self.answers()?;
         if self.unread.lock().unwrap().contains(txid) {
             return Err(Error::Wallet("no answer".into()));
         }
@@ -229,6 +277,7 @@ impl ChainBackend for FakeChain {
         Ok(s.txs.get(txid).map(|(t, _)| t.clone()))
     }
     fn get_tx_block_height(&self, txid: &Txid) -> Result<Option<u32>, Error> {
+        self.answers()?;
         if self.unread.lock().unwrap().contains(txid) {
             return Err(Error::Wallet("no answer".into()));
         }
@@ -247,6 +296,7 @@ impl ChainBackend for FakeChain {
         Ok(self.get_tx(txid)?.filter(|_| at == Some(height)))
     }
     fn is_output_unspent(&self, txid: &Txid, vout: u32) -> Result<Option<bool>, Error> {
+        self.answers()?;
         if self.get_tx(txid)?.is_none() {
             return Ok(None);
         }
@@ -292,6 +342,42 @@ impl ChainBackend for FakeChain {
         }
         out.sort_by_key(|(u, _)| u.outpoint);
         Ok(out)
+    }
+    fn scan_outpoint_spends(
+        &self,
+        from: u32,
+        to: u32,
+        watched: &std::collections::HashSet<OutPoint>,
+    ) -> Result<Vec<crate::chain_backend::ScannedSpend>, Error> {
+        self.answers()?;
+        let missing = self.missing.load(std::sync::atomic::Ordering::Relaxed);
+        if missing != 0 && (from..=to).contains(&missing) {
+            return Err(Error::Wallet(format!("block {missing} was not given")));
+        }
+        let s = self.state.lock().unwrap();
+        let mut found = Vec::new();
+        for (tx, h) in s.txs.values() {
+            let Some(height) = h.filter(|h| (from..=to).contains(h)) else {
+                continue;
+            };
+            for i in &tx.input {
+                let o = i.previous_output;
+                if watched.contains(&o) {
+                    let spent = |i: &bitcoin::TxIn| {
+                        let o = i.previous_output;
+                        s.txs[&o.txid].0.output[o.vout as usize].clone()
+                    };
+                    found.push(crate::chain_backend::ScannedSpend {
+                        outpoint: o,
+                        tx: tx.clone(),
+                        prevouts: tx.input.iter().map(spent).collect(),
+                        block_hash: BlockHash::from_byte_array(self.hash_now(height)),
+                        height,
+                    });
+                }
+            }
+        }
+        Ok(found)
     }
     fn find_spending_tx(
         &self,
@@ -495,6 +581,11 @@ impl TestNet {
             block_reads: Default::default(),
             script_scans: Default::default(),
             broadcasts: Default::default(),
+            world: Default::default(),
+            flaky: Default::default(),
+            ahead: Default::default(),
+            age: Default::default(),
+            missing: Default::default(),
             blind: Default::default(),
         });
         let chain_url = format!(
@@ -651,7 +742,7 @@ impl TestNode {
         let l = self.node.handler.ledgers.lock().unwrap()[id].clone();
         let mut l = l.write().unwrap();
         let cut = l.history.len() - 1;
-        l.history.drain(..cut);
+        l.drop_history(cut);
         assert_ne!(l.history[0].sequence_number, 0);
     }
 

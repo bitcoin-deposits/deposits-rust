@@ -169,6 +169,11 @@ pub trait ChainBackend: Send + Sync {
         self.find_spending_tx(outpoint, script, self.get_tip_height()?)
     }
 
+    /// How far the chain behind this backend is, where it says: `None` from one that does not.
+    fn chain_state(&self) -> Result<Option<ChainState>, Error> {
+        self.get_tip_height().map(|_| None)
+    }
+
     /// Every transaction confirmed in blocks `from..=to` that spends one of
     /// `watched`, with the prevouts of all its inputs (the taproot sighash
     /// commits to them) and the block it is in. One pass over the range, so
@@ -245,6 +250,16 @@ pub trait ChainBackend: Send + Sync {
     /// connectivity (always fine for esplora/electrum public hosts; for
     /// bitcoind RPC, depends on the node's peer count).
     fn broadcast_tx(&self, tx: &Transaction) -> Result<Txid, Error>;
+}
+
+/// What bitcoind says of how far its chain is (`getblockchaininfo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainState {
+    pub blocks: u32,
+    pub headers: u32,
+    pub first_sync: bool,
+    /// The newest block's time, unix seconds.
+    pub tip_time: Option<u64>,
 }
 
 /// A confirmed spend of a watched outpoint, as found by
@@ -356,6 +371,13 @@ impl deposits_core::fraud::BlockOracle for ChainOracle<'_> {
             .get_block_height_if_in_best_chain(&BlockHash::from_byte_array(*block_hash))
             .ok()
             .flatten()
+    }
+
+    fn confirms_read(&self, block_hash: &[u8; 32]) -> Result<Option<u32>, String> {
+        use bitcoin::hashes::Hash as _;
+        self.0
+            .get_block_height_if_in_best_chain(&BlockHash::from_byte_array(*block_hash))
+            .map_err(|e| e.to_string())
     }
 
     fn output_in_block(&self, txid: &[u8; 32], vout: u32, block_hash: &[u8; 32]) -> ChainOutput {

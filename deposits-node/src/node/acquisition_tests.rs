@@ -908,7 +908,7 @@ async fn members_cosign_only_the_claims_own_vault_whole() {
         };
         let cut = l.history.iter().rposition(at).unwrap();
         assert!(cut > 0);
-        l.history.drain(..cut);
+        l.drop_history(cut);
     }
     let reads = &w.ms[0].node.handler.whole_reads;
     let before = reads.load(std::sync::atomic::Ordering::Relaxed);
@@ -1536,7 +1536,7 @@ async fn a_replica_is_never_cut_to_the_beginning_a_relay_returns() {
     assert!(why.contains("not replacing"), "{why}");
     // Nor does the next save write the file anew from the window in memory.
     let arc = m.node.handler.ledgers.lock().unwrap()[&id].clone();
-    arc.write().unwrap().history.drain(..4);
+    arc.write().unwrap().drop_history(4);
     m.node.handler.persist_ledger_to_disk(&id).unwrap();
     let on_disk = m.node.handler.read_persisted_history_prefix(&id, 10_000);
     assert_eq!(on_disk.unwrap(), c.updates);
