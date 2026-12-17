@@ -12,6 +12,9 @@ impl Node {
             "Processing confiscation_sign request for ledger {}...",
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
+        if let Some(f) = self.chain_fault() {
+            return (false, None, Some(format!("not yet: {}", f.why)));
+        }
 
         // Extract sighash from request params
         let sighash_hex = match request.params.get("sighash").and_then(|v| v.as_str()) {

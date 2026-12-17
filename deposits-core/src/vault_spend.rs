@@ -677,7 +677,10 @@ pub fn verify_unauthorized_vault_spend_read(
     }
     let lapse = lapse_block_hash
         .as_ref()
-        .and_then(|b| chain.confirms(b))
+        .map(|b| chain.confirms_read(b))
+        .transpose()
+        .map_err(|e| format!("{NO_VERDICT}{e}"))?
+        .flatten()
         .ok_or("the lapse block is not in our chain")?;
     let w = spend_window(spent_history, *governing_quorumbegin_seq);
     if lapse < cu.block_height.max(spend_height) + w {

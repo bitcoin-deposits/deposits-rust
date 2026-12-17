@@ -2421,8 +2421,9 @@ impl Node {
                                         }
                                     }
                                     let _done = Done;
-                                    node.drive_vault_watch().await;
+                                    // First: the watch may wait long on a chain that does not answer.
                                     node.answer_spend_challenges().await;
+                                    node.drive_vault_watch().await;
                                     node.drive_migration_watch().await;
                                     node.drive_obligation_watch().await;
                                 });
@@ -3345,6 +3346,7 @@ impl Node {
             // Fraud proofs parked while our replica was behind, judged again
             // once the updates they rest on have arrived.
             self.rejudge_parked_fraud_proofs().await;
+            self.drive_accusations().await;
 
             // Check for outbound messages (non-blocking)
             while let Ok(outbound) = self.outbound_rx.lock().unwrap().try_recv() {

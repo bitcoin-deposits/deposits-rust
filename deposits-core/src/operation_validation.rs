@@ -1077,7 +1077,11 @@ pub fn validate_dispute_enter_quorum_expired<O: deposits_protocol::fraud::BlockO
     oracle: &O,
 ) -> ValidationResult {
     // 1. Oracle check
-    let observed = oracle.confirms(anchor_block_hash).ok_or_else(|| {
+    let observed = oracle.confirms_read(anchor_block_hash).map_err(|e| {
+        let no_verdict = deposits_protocol::fraud::NO_VERDICT;
+        format!("{no_verdict}{e}")
+    })?;
+    let observed = observed.ok_or_else(|| {
         format!(
             "anchor_block_hash {} not in canonical chain (oracle unknown / not best chain)",
             hex::encode(anchor_block_hash)

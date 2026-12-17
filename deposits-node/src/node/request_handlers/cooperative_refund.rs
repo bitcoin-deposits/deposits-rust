@@ -186,34 +186,15 @@ impl Node {
             return (false, None, Some("no QuorumBegin observed".into()));
         }
 
-        // Collect DisputeArmed participants + RC declarations.
-        let mut rc_by_outpoint: std::collections::HashMap<
-            (bitcoin::Txid, u32),
-            (bitcoin::secp256k1::PublicKey, u64),
-        > = std::collections::HashMap::new();
-        for u in updates
-            .iter()
-            .filter(|u| crate::node::armers::disputes(Some(&custody), u))
-        {
-            if let Ok(LedgerOperation::DisputeArmed {
-                replacement_collateral,
-                ..
-            }) = LedgerOperation::tlv_decode(&u.message)
-            {
-                if let Some(rc) = replacement_collateral {
-                    let txid = bitcoin::Txid::from_raw_hash(
-                        bitcoin::hashes::Hash::from_byte_array(rc.txid),
-                    );
-                    rc_by_outpoint.insert((txid, rc.vout), (u.operator_id, rc.amount));
-                }
-            }
-        }
-        // Participants: the DEP-03 eligibility cut (sorted).
-        let participants: Vec<LotteryParticipant> =
-            match self.lottery_armer_set(main_ledger_id.as_str()).await {
-                Ok(set) => set.lottery_participants(),
-                Err(e) => return (false, None, Some(format!("lottery participants: {}", e))),
-            };
+        // Participants: the DEP-03 eligibility cut (sorted), and the collateral it found each of
+        // them to hold on chain. Not every arm's declaration: a stranger's, naming a member's coin,
+        // took that member's place and it refused to sign for its own (found 2026-12-16).
+        let set = match self.lottery_armer_set(main_ledger_id.as_str()).await {
+            Ok(set) => set,
+            Err(e) => return (false, None, Some(format!("lottery participants: {}", e))),
+        };
+        let rc_by_outpoint = collateral_by_outpoint(&set);
+        let participants: Vec<LotteryParticipant> = set.lottery_participants();
         if participants.is_empty() {
             return (
                 false,
@@ -405,6 +386,22 @@ impl Node {
     }
 }
 
+/// The coins a cooperative refund spends: what each participant of the lottery pledged, as
+/// (whose, sats).
+fn collateral_by_outpoint(
+    set: &crate::node::armers::ArmerSet,
+) -> std::collections::HashMap<(bitcoin::Txid, u32), (bitcoin::secp256k1::PublicKey, u64)> {
+    use bitcoin::hashes::Hash;
+    set.participants
+        .iter()
+        .filter_map(|a| {
+            let rc = a.collateral.as_ref()?;
+            let txid = bitcoin::Txid::from_byte_array(rc.txid);
+            Some(((txid, rc.vout), (a.key, rc.amount)))
+        })
+        .collect()
+}
+
 /// Deterministic fee schedule shared by CLI builder and daemon
 /// verifier. Both sides MUST agree byte-for-byte or the cosign
 /// fails. Rough envelope: 200 sats fixed + 100 sats per P2WPKH
@@ -412,4 +409,48 @@ impl Node {
 /// safety margin for never-funded-quorum manual recovery.
 pub fn expected_cooperative_refund_fee(input_count: usize) -> u64 {
     200u64 + 100u64 * (input_count as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::armers::{Armer, ArmerSet};
+    use deposits_core::messages::ReplacementCollateral;
+    use deposits_core::tapscript_reserves::LotteryParticipant;
+
+    /// An arm the cut left out names a participant's coin: the coin is still the participant's, and
+    /// the sats are the ones it declared.
+    #[test]
+    fn an_excluded_arm_takes_no_participants_coin() {
+        let arm = |seed: u8, amount: u64| {
+            let sk = bitcoin::secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
+            let key = sk.public_key(&bitcoin::secp256k1::Secp256k1::new());
+            let xonly = key.x_only_public_key().0;
+            Armer {
+                key,
+                participant: LotteryParticipant::new(xonly, [seed; 20], "t".into()),
+                arm_height: 1,
+                arm_seq: 1,
+                digest: [0; 32],
+                collateral: Some(ReplacementCollateral {
+                    txid: [7; 32],
+                    vout: 0,
+                    amount,
+                }),
+            }
+        };
+        let (member, stranger) = (arm(1, 50_000), arm(2, 90_000));
+        let set = ArmerSet {
+            participants: vec![member.clone()],
+            excluded: vec![(stranger, "below the floor".into())],
+            ..Default::default()
+        };
+        let coins = collateral_by_outpoint(&set);
+        let coin = (
+            <bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array([7; 32]),
+            0,
+        );
+        assert_eq!(coins.len(), 1);
+        assert_eq!(coins[&coin], (member.key, 50_000));
+    }
 }

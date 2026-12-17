@@ -132,6 +132,11 @@ pub fn not_vouched(ledger_id: &str, seq: u64) -> String {
     )
 }
 
+/// Whether an error is [`not_vouched`]'s.
+pub fn is_not_vouched(e: &str) -> bool {
+    e.contains("we vouch for nothing on it")
+}
+
 /// The first of `updates` that is not authentic, with why. Signatures need no state, so a long
 /// history's are checked side by side.
 pub fn first_unauthentic(updates: &[SignedLedgerUpdate]) -> Option<(usize, String)> {
