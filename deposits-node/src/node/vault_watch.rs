@@ -956,7 +956,7 @@ impl crate::Node {
     /// [`Self::spend_answered`], and whether we could read the places answers go: the relay holds
     /// the spent ledger and its published answers (Kind 9112) could be fetched. DEP-06: a lapse is
     /// judged only where answers are read.
-    async fn spend_answered_read(
+    pub(crate) async fn spend_answered_read(
         &self,
         theft: &VaultTheft,
         anchor: &[u8; 32],

@@ -20,6 +20,11 @@ use super::test_net::FakeChain;
 /// no anchor: theft on its face. (the spend, its prevouts as a proof carries them, the QuorumBegin's
 /// sequence)
 fn theft(w: &World) -> (Transaction, Vec<String>, u64) {
+    spend(w, None)
+}
+
+/// [`theft`], or with `anchor` the same spend committed to a place on the ledger's chain.
+fn spend(w: &World, anchor: Option<[u8; 32]>) -> (Transaction, Vec<String>, u64) {
     let (seq, qb) = w
         .chain
         .updates
@@ -75,6 +80,12 @@ fn theft(w: &World) -> (Transaction, Vec<String>, u64) {
             ),
         }],
     };
+    if let Some(h) = anchor {
+        tx.output.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::new_op_return(h),
+        });
+    }
     let sighash = SighashCache::new(&tx)
         .taproot_script_spend_signature_hash(
             0,
@@ -230,4 +241,153 @@ async fn a_theft_is_seen_past_the_updates_kept_in_memory() {
         &Default::default(),
     );
     assert_eq!(thefts.len(), 1);
+}
+
+/// `w`'s ledger with its vault rotated, by a spend the recorded `QuorumBegin` answers, and an update
+/// after it; `w.m` holds the ledger with only that last one in memory. (the spend, its prevouts, the
+/// first `QuorumBegin`'s sequence, the answer)
+fn rotated_long_ago(
+    w: &mut World,
+) -> (Transaction, Vec<String>, u64, deposits_core::SignedLedgerUpdate) {
+    let anchor = w.chain.tip();
+    let (tx, prevouts, seq) = spend(w, Some(anchor));
+    let mut op = w
+        .chain
+        .ops()
+        .into_iter()
+        .find(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+        .unwrap();
+    if let LedgerOperation::QuorumBegin {
+        spending_txid,
+        new_outpoint_txid,
+        new_outpoint_vout,
+        ledger_hash,
+        ..
+    } = &mut op
+    {
+        *spending_txid = tx.compute_txid().to_byte_array();
+        *new_outpoint_txid = tx.compute_txid().to_byte_array();
+        *new_outpoint_vout = 0;
+        *ledger_hash = anchor;
+    }
+    let seats = [w.m.kp, kp(11), kp(12)];
+    let seats: Vec<&Keypair> = seats.iter().collect();
+    w.chain.push(&kp(1), op, 190, &seats);
+    let answer = w.chain.updates.last().unwrap().clone();
+    let join = LedgerOperation::QuorumJoin {
+        operator_id: kp(1).public_key(),
+        ledger_id: "y".into(),
+        membership_expires: 5000,
+    };
+    w.chain.push(&kp(1), join, 200, &seats);
+    w.m.hold(&w.chain);
+    w.m.keep_only_the_newest(&hex::encode(w.chain.id));
+    (tx, prevouts, seq, answer)
+}
+
+/// A challenged spend is an honest rotation whose `QuorumBegin` we hold in the log only, and the
+/// relay has lost it: it is answered all the same. (Read from memory, nothing answered it: the watch
+/// let its challenge lapse into proofs against the rotation's honest signers.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_past_the_updates_kept_in_memory_answers_its_spend() {
+    let mut w = World::new().await;
+    let (tx, _, seq, answer) = rotated_long_ago(&mut w);
+    let theft = super::vault_watch::VaultTheft {
+        ledger_id: hex::encode(w.chain.id),
+        governing_seq: seq,
+        spend: crate::chain_backend::ScannedSpend {
+            outpoint: tx.input[0].previous_output,
+            height: 200,
+            block_hash: bitcoin::BlockHash::from_byte_array([1; 32]),
+            prevouts: vec![],
+            tx,
+        },
+        signers: vec![],
+        tier: 0,
+    };
+    let relay = vec![w.chain.updates[0].clone()];
+    let judged = |r: Vec<_>| w.m.node.spend_answered_read(&theft, &answer.previous_hash, r);
+    assert_eq!(judged(relay.clone()).await, (true, true));
+    // and one that nothing of ours names is not
+    let other = w.m.node.spend_answered_read(&theft, &[7; 32], relay).await;
+    assert_eq!(other, (false, true));
+}
+
+/// The same for a proof that the challenge lapsed: we judge it answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lapse_proof_against_an_old_rotation_is_refused() {
+    let mut w = World::new().await;
+    let (tx, prevouts, seq, answer) = rotated_long_ago(&mut w);
+    // The relay holds the ledger, without the answer.
+    let first = w.chain.updates[0].clone();
+    let nostr = &w.m.node.nostr;
+    nostr.broadcast_ledger_update_at(&first, None).await.unwrap();
+    w.net.chain.confirm(tx.clone());
+    let at = w.net.chain.tip();
+    let challenger = kp(55);
+    let mut own = super::test_net::Chain::open(&challenger, "bcrt1qother", 0, 0);
+    let op = LedgerOperation::QuorumChallenge {
+        challenged_ledger_id: w.chain.id,
+        challenged_txid: tx.compute_txid().to_byte_array(),
+        challenged_anchor: answer.previous_hash,
+    };
+    own.push(&challenger, op, at, &[]);
+    w.net.mine(200, &[&w.m]);
+    let mut b = proof(&w, &tx, &prevouts, seq, at);
+    if let FraudEvidence::UnauthorizedVaultSpend {
+        challenge_update,
+        lapse_block_hash,
+        ..
+    } = &mut b.proof.evidence
+    {
+        use deposits_core::TlvEncode;
+        *challenge_update = Some(hex::encode(own.updates.last().unwrap().tlv_encode()));
+        *lapse_block_hash = Some(FakeChain::hash_at(at + 190));
+    }
+    let e = w.m.node.verify_fraud_grounds(&b).await.unwrap_err();
+    assert!(e.contains("the spend is answered"), "{e}");
+}
+
+/// We hold the `QuorumBegin` that answers a challenge in the log only: we publish it. (Looked for in
+/// memory, nobody who held the ledger that long answered for its honest signers.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_challenge_of_an_old_rotation_is_answered_from_the_log() {
+    use base64::Engine;
+    use deposits_core::TlvEncode;
+    let mut w = World::new().await;
+    let (tx, _, _, answer) = rotated_long_ago(&mut w);
+    let id = hex::encode(w.chain.id);
+    let other = w.net.node(70).await;
+    let (txid, anchor) = (
+        hex::encode(tx.compute_txid().to_byte_array()),
+        hex::encode(answer.previous_hash),
+    );
+    let kind = deposits_nostr::KIND_SPEND_CHALLENGE;
+    other
+        .node
+        .nostr
+        .publish_spend_challenge_event(kind, &id, &txid, &anchor, &[])
+        .await
+        .unwrap();
+    // a send does not wait for the relay to have it
+    let soon = std::time::Duration::from_millis(50);
+    let theirs = &other.node.nostr;
+    for _ in 0..100 {
+        if !theirs.fetch_spend_challenge_events(kind, &id).await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(soon).await;
+    }
+    w.m.node.answer_spend_challenges().await;
+    let mut answers = Vec::new();
+    for _ in 0..100 {
+        answers = theirs.fetch_challenge_answers(&id, &[]).await.unwrap();
+        if !answers.is_empty() {
+            break;
+        }
+        tokio::time::sleep(soon).await;
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(answer.tlv_encode());
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].1["updates"], serde_json::json!([b64]));
 }
