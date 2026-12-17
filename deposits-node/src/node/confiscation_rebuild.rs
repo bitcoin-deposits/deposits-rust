@@ -1290,6 +1290,15 @@ mod tests {
         authorised_confiscation_cases(text, 1);
     }
 
+    /// The second confiscation of regtest ledger c5d4449f: a member of its lottery entered again 15
+    /// blocks after it confirmed. cl-deposits counted that entry and lost the member's arm.
+    #[test]
+    fn confiscation_entered_after_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_entered_after.txt");
+        PROVEN.set(true);
+        authorised_confiscation_cases(text, 1);
+    }
+
     /// The governing `QuorumBegin` itself, with no spend to read: of every update, and by our replica.
     /// Only a second whole chain, entered on by as many, needs the spend or a replica.
     #[test]
@@ -1603,14 +1612,16 @@ mod tests {
         let h: u32 = kv["spend_height"].parse().unwrap();
         assert_eq!(cases.len(), expected_cases);
         let origin = Custody::of(&updates).unwrap().operator();
-        let grounds = vector_grounds(&updates, &updates);
+        // as a judge reads them (judge_with): no entry signed above the spend's block takes part
+        let counted = deposits_core::rotation_order::without_enters_above(&updates, Some(h));
+        let grounds = vector_grounds(&counted, &updates);
         for (name, excused, hex_tx) in cases {
             let tx: Transaction =
                 bitcoin::consensus::deserialize(&hex::decode(hex_tx).unwrap()).unwrap();
             let v = rebuild_matching(
                 &chain,
                 &lid,
-                &updates,
+                &counted,
                 bitcoin::Network::Signet,
                 &tx,
                 Some(h),
