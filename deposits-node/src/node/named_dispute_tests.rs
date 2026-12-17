@@ -533,7 +533,7 @@ async fn unjudgeable_entry(s: &Spread, by: &Keypair, past: u64) {
             source_qb_update: "00".into(),
             proof_update: String::new(),
             confirmed_at_block_hash: [1; 32],
-            source_chain: None,
+            source_chain: Vec::new(),
         },
     };
     let op = LedgerOperation::DisputeEnter {
