@@ -5463,6 +5463,39 @@ impl NostrTransport {
         }
     }
 
+    /// The chain hashes of the updates of `ledger_id` at `seqs` that the relays hold under our
+    /// operator key, as far as they give them.
+    pub async fn updates_we_published(
+        &self,
+        ledger_id: &str,
+        seqs: &[u64],
+    ) -> std::collections::HashSet<[u8; 32]> {
+        use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let mut held = std::collections::HashSet::new();
+        let Ok(us) = self.operator_author_pubkey() else {
+            return held;
+        };
+        for some in seqs.chunks(100) {
+            let filter = Filter::new()
+                .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+                .author(us)
+                .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
+                .custom_tag(TAG_SEQUENCE, some.iter().map(|s| s.to_string()));
+            let Ok(got) = read_whole(&self.history_client, &filter, 5_000, 64 << 20).await else {
+                break;
+            };
+            held.extend(
+                got.events
+                    .iter()
+                    .filter_map(|e| BASE64.decode(&e.content).ok())
+                    .filter_map(|b| deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&b).ok())
+                    .filter(|u| update_is_of(u, ledger_id))
+                    .map(|u| u.chain_hash()),
+            );
+        }
+        held
+    }
+
     /// The `DisputeEnter`s and `DisputeArmed`s of `ledger_id` the relays hold. `Err` when they did
     /// not finish giving those published under the keys of `members`, whose absence is held against
     /// them: an honest member's are under its own ([`Self::broadcast_ledger_update`]). Of each the

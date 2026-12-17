@@ -721,6 +721,10 @@ pub struct Node {
     /// retried every periodic (see `fork_publish`).
     pending_fork_publications: Mutex<std::collections::HashSet<String>>,
 
+    /// Of those, the ones a start queued: what the relay already holds of them under our key is not
+    /// sent again.
+    forks_to_look_for: Mutex<std::collections::HashSet<String>>,
+
     /// Punitive fraud proofs we verified and disputed, awaiting a
     /// dereliction scan of the faulted ledger's OTHER quorum members once
     /// their response window elapses (DEP-19 §6, see `node::dereliction`).

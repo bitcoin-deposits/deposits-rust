@@ -2291,6 +2291,9 @@ impl Node {
                         node.reconcile_published_yields().await;
                         // Write-ahead: what was saved and never published goes out, as saved.
                         node.publish_pending_updates().await;
+                        if let Err(e) = node.republish_under_our_operator_key().await {
+                            tracing::warn!("our old updates under our operator key: {e}; trying again");
+                        }
                         node.stand_down_reestablished_expiry_disputes().await;
                         node.expiry_stand_down_running
                             .store(false, std::sync::atomic::Ordering::Release);
