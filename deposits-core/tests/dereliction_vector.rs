@@ -83,3 +83,43 @@ fn every_case_matches_cl() {
         assert_eq!(got.is_ok(), want_ok, "{name}: {got:?}");
     }
 }
+
+/// `dereliction_open.json`, read beside it: what a stranger signs at sequence 0 does not open the
+/// ledger, so it takes no member's earlier dispute away as its answer.
+#[test]
+fn a_strangers_first_update_takes_no_answer_away() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/dereliction.json")).unwrap();
+    let more: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/dereliction_open.json")).unwrap();
+    let blocks = v["blocks"].as_object().unwrap().iter();
+    let oracle = Oracle(
+        blocks
+            .map(|(k, h)| {
+                let hash = hex::decode(k).unwrap().try_into().unwrap();
+                (hash, h.as_u64().unwrap() as u32)
+            })
+            .collect(),
+    );
+    let all = |u: &serde_json::Value| u.as_array().unwrap().iter().map(decode).collect::<Vec<_>>();
+    let c = &v["cases"][0];
+    let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
+    let FraudEvidence::DisputeDereliction { original_proof, .. } = &proof.evidence else {
+        panic!("not a dereliction");
+    };
+    for (beside, convicts) in [
+        (vec![], true),
+        (vec!["stranger_open"], true),
+        (vec!["early_act"], false),
+        (vec!["stranger_open", "early_act"], false),
+    ] {
+        let mut defrauded: Vec<_> = beside.iter().map(|k| decode(&more[*k])).collect();
+        defrauded.extend(all(&v["defrauded_updates"]));
+        let ledgers = Ledgers(HashMap::from([
+            (proof.ledger_id.clone(), all(&c["member_ledger"])),
+            (original_proof.ledger_id.clone(), defrauded),
+        ]));
+        let got = verify_fraud_evidence(&proof, &ledgers, &oracle, &Dep16Authorizer::new());
+        assert_eq!(got.is_ok(), convicts, "{beside:?}: {got:?}");
+    }
+}
