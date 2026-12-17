@@ -205,7 +205,20 @@ fn unhonoured_obligation_matches_cl() {
             "late-on-a-forged-fork" => forks["forged"].clone(),
             "late-unsigned-on-a-fork" => forks["unsigned"].clone(),
             "late-other-amount-on-a-fork" => forks["other-amount"].clone(),
+            "late-backdated-on-a-fork" => forks["6"].clone(),
+            "late-beneath-an-uncounted-arm" => forks["uncounted"].clone(),
+            "late-on-a-gapped-fork" => forks["gapped"].clone(),
+            "late-on-a-second-fork" => forks["second"].clone(),
+            "late-on-both-forks" => forks["both"].clone(),
             _ => Vec::new(),
+        };
+        let records = |kind: &str, history: &[SignedLedgerUpdate]| {
+            let claim = kv.get("claim").map_or("", String::as_str);
+            let witness = claim.split(' ').map(|h| hex::decode(h).unwrap());
+            let witness = bitcoin::Witness::from_slice(&witness.collect::<Vec<_>>());
+            let counted = deposits_core::tapscript_reserves::claim_members(&witness);
+            let at = acquire().sequence_number;
+            deposits_core::fraud::recorded_payments(history, at, &fork(kind), &counted)
         };
         let proven = |kind: &str| match kind {
             "migration" => String::new(),
@@ -223,7 +236,7 @@ fn unhonoured_obligation_matches_cl() {
         match w[0] {
             "update" => history.push(dec(w[1])),
             "output" => output.push(common::Output::parse(&w)),
-            "payment" | "late" => {
+            "payment" | "late" | "claim" => {
                 kv.insert(w[0].into(), line[w[0].len() + 1..].to_string());
             }
             // another participant's fork of the dispute, by whose it is
@@ -283,7 +296,7 @@ fn unhonoured_obligation_matches_cl() {
                     mig.then_some(&nu),
                     mig.then_some(&qu),
                     (!mig).then_some(paid.as_str()),
-                    &fork(w[1]),
+                    &records(w[1], &h),
                 );
                 let got = p.map_or("none".to_string(), |p| match p.evidence {
                     FraudEvidence::UnhonouredObligation { proof_update, .. } => {
@@ -323,7 +336,13 @@ fn unhonoured_obligation_matches_cl() {
                     w[1]
                 );
                 assert!(!proof.requires_embedding());
-                let v = verify_unhonoured_obligation(&proof, &history, &fork(w[1]), &chain, &common::Sources(Vec::new()));
+                let v = verify_unhonoured_obligation(
+                    &proof,
+                    &history,
+                    &|_| Ok(records(w[1], &history)),
+                    &chain,
+                    &common::Sources(Vec::new()),
+                );
                 assert_eq!(v.is_ok(), w[4] == "1", "{} verdict at {seq}: {v:?}", w[1]);
                 hashes.insert((w[1].to_string(), w[2].to_string()), w[6].to_string());
                 n += 1;
@@ -352,7 +371,7 @@ fn unhonoured_obligation_matches_cl() {
             }
         }
     }
-    assert_eq!(n, 50);
+    assert_eq!(n, 60);
 }
 
 /// A proof 11's history is the chain ending at its proof_update (DEP-06): rebuilt by

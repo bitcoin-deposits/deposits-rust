@@ -1900,9 +1900,11 @@ impl Node {
                 {
                     pool.extend(self.fetch_all_ledger_updates_paginated(&lid).await);
                 }
-                match deposits_core::fraud::chain_through(&pool, &tip) {
+                let through = deposits_core::fraud::chain_through(&pool, &tip);
+                // Whatever the chain is: of two forks a member signed, we may hold only one.
+                fork_pool = pool;
+                match through {
                     Some(chain) => {
-                        fork_pool = pool;
                         overrides.insert(lid, chain);
                     }
                     None => tracing::warn!(
@@ -1976,6 +1978,7 @@ impl Node {
         // the protocol-layer verifier so unit tests exercise the same path.
         struct DaemonLedgers<'a> {
             answers_through: u64,
+            node: &'a Node,
             fork_pool: &'a [deposits_core::types::SignedLedgerUpdate],
             sources: &'a [Vec<deposits_core::types::SignedLedgerUpdate>],
             handler: &'a Arc<crate::handler::DepositsHandler>,
@@ -1987,6 +1990,12 @@ impl Node {
         impl<'a> deposits_core::fraud::LedgerProvider for DaemonLedgers<'a> {
             fn answers_through(&self) -> u64 {
                 self.answers_through
+            }
+            fn claimed_members(
+                &self,
+                acquire: &deposits_core::types::SignedLedgerUpdate,
+            ) -> Result<Vec<(bitcoin::XOnlyPublicKey, [u8; 20])>, String> {
+                self.node.claimed_members(acquire)
             }
             fn source_chains(
                 &self,
@@ -2057,6 +2066,7 @@ impl Node {
         // the confiscation driver.
         let provider = DaemonLedgers {
             answers_through: grounds_at.unwrap_or(u64::MAX),
+            node: self,
             fork_pool: &fork_pool,
             sources: &sources,
             handler: &self.handler,

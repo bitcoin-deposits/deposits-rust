@@ -947,15 +947,28 @@ impl crate::Node {
                     }
                 }
             }
-            let forks = self.held_forks(&id);
-            for json in
-                deposits_core::fraud::recorded_payments(&history, acquire.sequence_number, &forks)
-            {
+            let mut forks = self.held_forks(&id);
+            let mut records = match self.payment_records(&history, &acquire, &forks) {
+                Ok((r, _)) => r,
+                Err(why) => {
+                    tracing::info!("obligation watch on {}: not yet: {why}", &id[..8]);
+                    Vec::new()
+                }
+            };
+            // A record of another's may stand on one of two forks it signed, and the relays have both.
+            if !records.is_empty() {
+                forks.extend(self.fetch_all_ledger_updates_paginated(&id).await);
+                match self.payment_records(&history, &acquire, &forks) {
+                    Ok((all, _)) => records.retain(|j| all.contains(j)),
+                    Err(_) => records.clear(),
+                }
+            }
+            for json in &records {
                 let key = format!(
                     "obligation:{id}:{}",
-                    hex::encode(bitcoin::hashes::sha256::Hash::hash(&json).to_byte_array())
+                    hex::encode(bitcoin::hashes::sha256::Hash::hash(json).to_byte_array())
                 );
-                owed.push((key, None, String::from_utf8(json).ok()));
+                owed.push((key, None, String::from_utf8(json.clone()).ok()));
             }
             // A payment's cosigner is looked up in the quorums since the chain's start.
             let history = if owed.iter().any(|(_, _, p)| p.is_some()) {
@@ -974,7 +987,7 @@ impl crate::Node {
                     mig.as_ref().map(|(n, _)| n),
                     mig.as_ref().map(|(_, q)| q),
                     payment.as_deref(),
-                    &forks,
+                    &records,
                 );
                 let Some(proof) = proof else {
                     continue;
@@ -982,7 +995,7 @@ impl crate::Node {
                 if let Err(e) = verify_unhonoured_obligation(
                     &proof,
                     &history,
-                    &forks,
+                    &|_| Ok(records.clone()),
                     &*self.wallet,
                     &super::request_handlers::dormancy::MigrationView(Vec::new()),
                 ) {
