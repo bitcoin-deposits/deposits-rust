@@ -4,6 +4,10 @@
 //! A deep ledger is hundreds of thousands of updates, each fetched and its signatures checked. The
 //! walk runs under its caller's time limit, and one that ran out of time lost every page and began
 //! again, so a ledger too deep for the limit was never read at all.
+//!
+//! Kept pages are part of a fetch and go nowhere but into the next walk of the same ledger, which
+//! still reads on to where one in a single run ends. [`Walk::finish`] alone hands updates over, and
+//! a walk that was cut short never gets to it.
 
 use deposits_core::SignedLedgerUpdate;
 use nostr_sdk::EventId;

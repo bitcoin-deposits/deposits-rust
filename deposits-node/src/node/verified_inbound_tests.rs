@@ -1012,28 +1012,47 @@ async fn write_update_acceptance_vector() {
 }
 
 /// A catch-up goes on from the pages an earlier one left when its time ran out, and ends where one
-/// in a single run does.
+/// in a single run does. The pages alone are never a replica, not even where they hold the
+/// `LedgerOpen` (an operator's heal sends its oldest updates out again, newest on the relay): what is
+/// installed is the chain the whole walk read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_catch_up_goes_on_from_one_cut_short() {
-    let net = TestNet::new(100).await;
-    let (m, c) = member(&net, 12, 12).await;
-    let us = &c.updates;
-    publish_old(&net, &us.iter().rev().cloned().collect::<Vec<_>>()).await;
-    let filter = nostr_sdk::Filter::new()
-        .kind(nostr_sdk::Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
-        .limit(4);
-    let p = publisher(&net).await;
-    let wait = Some(Duration::from_secs(10));
-    let newest = p.client().fetch_events(vec![filter], wait).await.unwrap();
-    assert_eq!(newest.len(), 4);
-    {
-        let mut walk = m.node.relay_walks.begin(&id(&c));
-        let ids = newest.iter().map(|e| e.id).collect();
-        walk.add(ids, us[us.len() - 4..].to_vec()).await;
-        walk.next(newest.iter().map(|e| e.created_at.as_u64()).min().unwrap());
+    for healed in [false, true] {
+        let net = TestNet::new(100).await;
+        let (m, c) = member(&net, 12, 12).await;
+        let mut newest_first = c.updates.clone();
+        if healed {
+            m.node.handler.ledgers.lock().unwrap().remove(&id(&c));
+            m.node.handler.forget_persisted(&id(&c));
+        } else {
+            newest_first.reverse();
+        }
+        publish_old(&net, &newest_first).await;
+        let filter = nostr_sdk::Filter::new()
+            .kind(nostr_sdk::Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
+            .limit(4);
+        let p = publisher(&net).await;
+        let wait = Some(Duration::from_secs(10));
+        let read = p.client().fetch_events(vec![filter], wait).await.unwrap();
+        assert_eq!(read.len(), 4);
+        {
+            let mut walk = m.node.relay_walks.begin(&id(&c));
+            let ids = read.iter().map(|e| e.id).collect();
+            walk.add(ids, newest_first[..4].to_vec()).await;
+            walk.next(read.iter().map(|e| e.created_at.as_u64()).min().unwrap());
+        }
+        let held = || m.node.get_ledger(&id(&c)).map(|l| l.history);
+        let before = held();
+        let lid = id(&c);
+        let cut = m.node.reimport_joined_ledger(&lid);
+        assert!(tokio::time::timeout(Duration::ZERO, cut).await.is_err());
+        assert!(held() == before, "pages of a walk cut short were installed");
+        assert!(m.node.relay_walks.unfinished(&id(&c)));
+
+        m.node.reimport_joined_ledger(&id(&c)).await.unwrap();
+        assert!(!m.node.relay_walks.unfinished(&id(&c)));
+        holds(&m, &c).await;
     }
-    m.node.reimport_joined_ledger(&id(&c)).await.unwrap();
-    holds(&m, &c).await;
 }
 
 /// A member that is up to date, or short only of recent updates, reads the relay back to the time
