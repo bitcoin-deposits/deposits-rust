@@ -575,6 +575,17 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
     assert!(matches!(w.last(), LedgerOperation::InvoiceFail { .. }));
     balance = w.payer().0;
 
+    // 6a. The same nonce for another fee, as a wallet signs that changes its terms: the first was
+    //     taken, so this one is not, though its money has come back.
+    w.nonce -= 1;
+    w.fee = Some(50_000);
+    let sent = w.lnd.lock().unwrap().fee_limits.len();
+    let (ok, _, why) = w.pay(refused).await;
+    w.fee = None;
+    let why = why.unwrap();
+    assert!(!ok && why.to_lowercase().contains("nonce"), "{why}");
+    assert_eq!((w.payer(), w.lnd.lock().unwrap().fee_limits.len()), ((balance, 0, 0), sent));
+
     // 7. The backend answers with an error, yet lists the payment in flight: no refund.
     let transit = [11u8; 32];
     w.set(transit, |p| {

@@ -8,9 +8,20 @@
 //! Nor does the wallet. A second lock behind one payment hash is a second payment: one preimage opens
 //! both. Whoever tries again ([`earlier`]) sends the request that was signed the first time, which a
 //! ledger takes once; another is signed only when the chain shows that the first has come to nothing.
+//! While the ledger has not taken it, the terms can change all the same ([`Earlier::replaces`]): the new
+//! request has the nonce and the expiry of the first, and no ledger that keeps the rules takes two
+//! operations of a deposit with one nonce before the first has expired (DEP-17 §nonce and expiry). An
+//! update that breaks this convicts the operator and the members that signed it.
+//!
+//! That list can be lost, and the chain a relay serves can end before our lock. So the nonce comes from the
+//! payment itself ([`nonce_for`]): whoever signs for it again from the same key uses the same one. And
+//! nothing new is signed on a chain that ends before the one its operator has ([`current_view`]).
 
 use super::locks::AgreedLock;
 use super::view::LedgerView;
+use bitcoin::secp256k1::rand::{rngs::OsRng, RngCore};
+use bitcoin::secp256k1::{Parity, Secp256k1, SecretKey};
+use bitcoin::Network;
 use deposits_core::messages::LedgerOperation as Op;
 use deposits_nostr::{LedgerResponse, NostrTransport};
 use serde::{Deserialize, Serialize};
@@ -201,7 +212,15 @@ impl Sent {
         let (action, params) = self.request.clone().ok_or("the request was not kept")?;
         let id = transport.request(&self.ledger, &action, params).await;
         let id = id.map_err(|e| e.to_string())?;
-        (transport.wait_for_response(&id, timeout_ms).await).map_err(|e| format!("no answer: {e}"))
+        let mut answer = (transport.wait_for_response(&id, timeout_ms).await).map_err(|e| format!("no answer: {e}"))?;
+        // "nonce replayed", "NonceReplay", as the node has it.
+        if let Some(why) = answer.error.as_mut().filter(|w| w.to_ascii_lowercase().contains("nonce")) {
+            why.push_str(
+                ". The ledger has taken a request of ours for this payment already, and took nothing now. \
+                 The relay asked may be behind: look at `deposits-wallet balance`, and ask another relay",
+            );
+        }
+        Ok(answer)
     }
 
     /// The transfer it locks, if it is the lock of `msats` to `to`; another is not the same payment,
@@ -346,9 +365,191 @@ fn ended(leaves: &[&Op]) -> Option<bool> {
 /// What to add to a payment that did not go through as far as we know.
 pub const AGAIN: &str = "It is not known to have failed: `deposits-wallet sent` tells. Trying again sends this same request, not a second payment.";
 
-/// What `pays` was signed for before and is not settled, to send again: its request leaves by `action`.
-/// `None`: nothing, or it has come to nothing. Refused where it was paid, or where something else holds
-/// money for it. Take a [`Turn`] first.
+/// A payment signed before that is not settled.
+pub struct Earlier {
+    pub sent: Sent,
+    /// Its ledger holds the money for it: nothing can take its place any more.
+    pub taken: bool,
+}
+
+impl Earlier {
+    /// The nonce and the expiry for a request to take its place, from `deposit` on `ledger`; a transfer
+    /// keeps its id too, so that whichever of the two the ledger takes is the one we look for.
+    pub fn replaces(&self, ledger: &str, deposit: &[u8; 16]) -> Option<Instead> {
+        let here = self.sent.ledger == ledger && self.sent.deposit == hex::encode(deposit);
+        (here && !self.taken).then(|| Instead {
+            nonce: self.sent.nonce,
+            expiry: self.sent.expiry,
+            transfer_id: (self.sent.request.as_ref())
+                .and_then(|(_, p)| hex::decode(p["transfer_id"].as_str()?).ok()?.try_into().ok()),
+        })
+    }
+
+    /// The kept request's `field`, if it left by `action`.
+    pub fn asked(&self, action: &str, field: &str) -> Option<&serde_json::Value> {
+        let (a, p) = self.sent.request.as_ref()?;
+        (a == action).then(|| &p[field])
+    }
+}
+
+/// See [`Earlier::replaces`].
+pub struct Instead {
+    pub nonce: u64,
+    pub expiry: u32,
+    pub transfer_id: Option<[u8; 32]>,
+}
+
+/// The nonce of the `n`th request of a deposit's key that pays `pays` ([`Paying`]), the same in both wallets
+/// (vector `wallet_nonce.json`). The key is secret, so nobody else can tell it, or use it up before us.
+pub fn nonce_for(key: &SecretKey, network: Network, ledger: &[u8; 32], pays: &str, n: u32) -> u64 {
+    use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
+    let mut key = *key;
+    if key.x_only_public_key(&Secp256k1::new()).1 == Parity::Odd {
+        key = key.negate();
+    }
+    let mut mac = HmacEngine::<sha256::Hash>::new(&key.secret_bytes());
+    mac.input(b"deposits/wallet-nonce/v1");
+    mac.input(network.to_string().as_bytes());
+    mac.input(&[0]);
+    mac.input(ledger);
+    mac.input(&n.to_be_bytes());
+    mac.input(pays.as_bytes());
+    let mac = Hmac::<sha256::Hash>::from_engine(mac).to_byte_array();
+    u64::from_be_bytes(mac[..8].try_into().expect("8 bytes")) >> 1
+}
+
+/// What a request pays, as its nonce has it.
+pub enum Paying<'a> {
+    /// What opens behind this payment hash (hex), by whatever kind of lock.
+    Hash(&'a str),
+    /// A withdrawal of so many msats to an address.
+    Withdrawal(u64, &'a str),
+    /// An exit of so many msats to a script.
+    Exit(u64, &'a [u8]),
+}
+
+impl Paying<'_> {
+    /// Whether `view` has a withdrawal or an exit like this one from `deposit` that is not over. (Of what
+    /// has a hash [`earlier`] asks.)
+    fn open(&self, view: &LedgerView, deposit: &[u8; 16]) -> bool {
+        let ops = view.ops();
+        let leaves: Vec<&Op> = ops.iter().flat_map(|(_, op)| op.leaves()).collect();
+        match self {
+            Self::Hash(_) => false,
+            Self::Withdrawal(msats, to) => (leaves.iter().enumerate()).any(|(at, op)| {
+                matches!(op, Op::OnchainLock { deposit_id, amount, destination_address, .. }
+                    if deposit_id == deposit && amount == msats && destination_address == to)
+                    && ended(&leaves[at..]).is_none()
+            }),
+            Self::Exit(msats, to) => view.verified().is_some_and(|l| {
+                (l.state.pending_exits.values())
+                    .any(|e| e.deposit_id == *deposit && e.amount == *msats && e.exit_address == *to)
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for Paying<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hash(hash) => write!(f, "hash {}", hash.to_ascii_lowercase()),
+            Self::Withdrawal(msats, to) => write!(f, "withdraw {msats} {to}"),
+            Self::Exit(msats, to) => write!(f, "exit {msats} {}", hex::encode(to)),
+        }
+    }
+}
+
+/// The nonce to sign with for `paying`, which nothing signed before stands in the way of: the first of its
+/// nonces that neither the chain nor a kept request has. The chain has those of locks that were returned,
+/// and of withdrawals like this one. One whose chain is cut short gives a nonce used before, which the
+/// ledger refuses. A withdrawal or an exit like an open one is refused, unless `again` asks for it.
+pub async fn fresh_nonce(
+    transport: &NostrTransport,
+    network: Network,
+    ledger: &str,
+    deposit: &[u8; 16],
+    key: &SecretKey,
+    paying: Paying<'_>,
+    again: bool,
+) -> Result<u64, String> {
+    let id = hex::encode(deposit);
+    let view = current_view(transport, ledger, std::slice::from_ref(&id)).await?;
+    if !again && paying.open(&view, deposit) {
+        return Err("nothing sent: the ledger has the same one open already. --again makes another".into());
+    }
+    let mut used: std::collections::HashSet<u64> = (Sent::all().iter())
+        .filter(|s| s.ledger == ledger && s.deposit == id && s.settled(&view).is_none())
+        .map(|s| s.nonce)
+        .collect();
+    for (_, op) in view.ops() {
+        used.extend(op.leaves().iter().filter_map(signed).filter(|(d, ..)| d == deposit).map(|(_, n, _)| n));
+    }
+    let ledger: [u8; 32] = (hex::decode(ledger).ok().and_then(|b| b.try_into().ok())).ok_or("not a ledger id")?;
+    let pays = paying.to_string();
+    let nonce = (0..).map(|n| nonce_for(key, network, &ledger, &pays, n)).find(|n| !used.contains(n));
+    Ok(nonce.expect("a chain is shorter than that"))
+}
+
+/// The chain of `ledger`, no shorter than the one its operator has. A relay can serve a chain that ends
+/// where it likes, and a lock of ours may come after that: the operator says in its signed answer to our
+/// question how far it goes. One that gives no `sequence` yet is asked what `deposits` hold instead. Its
+/// answer convicts nobody. An operator that lies here, about a payment still within its expiry, has to
+/// commit two operations with one nonce to gain by it.
+pub async fn current_view(
+    transport: &NostrTransport,
+    ledger: &str,
+    deposits: &[String],
+) -> Result<LedgerView, String> {
+    use super::WalletRequests;
+    let short = &ledger[..16.min(ledger.len())];
+    let refuse = |why: String| {
+        format!("nothing sent: {why}, so what was paid from ledger {short}... before cannot be told")
+    };
+    for last in [false, false, true] {
+        let mut told = Vec::new();
+        for id in deposits {
+            // A question of its own, that no answer given before fits.
+            let mut ask = [0u8; 16];
+            OsRng.fill_bytes(&mut ask);
+            let params = serde_json::json!({ "deposit_id": id, "ask": hex::encode(ask) });
+            let ask = transport.request(ledger, "balance_query", params).await.map_err(|e| e.to_string())?;
+            let answer = transport.wait_for_response(&ask, 10_000).await;
+            let answer = answer.map_err(|_| refuse("its operator does not say how far its chain goes".into()))?;
+            told.push((id, answer.result.unwrap_or_default()));
+            if told[0].1["chain_hash"].is_string() {
+                break;
+            }
+        }
+        let view = super::ledger_view(transport, ledger).await;
+        let ledger = view.require("pay: whether this was paid from it before cannot be told");
+        let state = &ledger.map_err(|e| e.to_string())?.state;
+        let there = told.iter().all(|(id, answer)| match (answer["sequence"].as_u64(), answer["chain_hash"].as_str()) {
+            (Some(seq), Some(hash)) => view.reaches(seq, hash),
+            _ => {
+                let held = state.deposits.iter().find(|(d, _)| hex::encode(d) == **id);
+                let held = held.map_or((0, 0), |(_, d)| (d.balance, d.locked_balance));
+                let said = |k: &str| answer[k].as_u64().unwrap_or(0);
+                held == (said("balance_msats"), said("locked_msats"))
+            }
+        });
+        if there {
+            return Ok(view);
+        }
+        if last {
+            let seq = state.sequence;
+            return Err(refuse(format!(
+                "the relays' chain of it ends at update {seq}, and its operator has another end"
+            )));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    unreachable!("the last round returns")
+}
+
+/// What `pays` was signed for before and is not settled. `None`: nothing, or it has come to nothing.
+/// Refused where it was paid, or where something else holds money for it. Take a [`Turn`] first.
+/// `action`: how the request would leave; one that left by another is refused, unless the caller can
+/// replace it (`from`, the deposit paid from) and it can be replaced.
 ///
 /// For a payment hash the ledgers are read too: a wallet that was restored has no list of what it sent.
 /// `ledger` is the one it would be paid from.
@@ -358,7 +559,8 @@ pub async fn earlier(
     ledger: &str,
     pays: &str,
     action: &str,
-) -> Result<Option<Sent>, Failed> {
+    from: Option<&[u8; 16]>,
+) -> Result<Option<Earlier>, Failed> {
     let all = Sent::all();
     let is_hash = pays.len() == 64 && pays.bytes().all(|b| b.is_ascii_hexdigit());
     let same = |s: &&Sent| {
@@ -374,8 +576,10 @@ pub async fn earlier(
             Some(_) => continue,
             None => {}
         }
-        if sent.request.as_ref().is_some_and(|(a, _)| a == action) {
-            return Ok(Some(sent.clone()));
+        let earlier = Earlier { sent: sent.clone(), taken: sent.taken(&view) };
+        let replaced = from.is_some_and(|d| earlier.replaces(ledger, d).is_some());
+        if replaced || sent.request.as_ref().is_some_and(|(a, _)| a == action) {
+            return Ok(Some(earlier));
         }
         return Err(format!(
             "nothing sent: an earlier payment of this is not settled ({}); `deposits-wallet sent` tells \
@@ -401,8 +605,7 @@ pub async fn earlier(
         ours.retain(|at, _| at == ledger);
     }
     for (at, deposits) in ours {
-        let view = super::ledger_view(transport, &at).await;
-        view.require("pay: whether this was paid from it before cannot be told")?;
+        let view = current_view(transport, &at, &deposits).await?;
         if let Some(why) = held_for(&view, &deposits, pays) {
             return Err(format!("nothing sent: {why} (ledger {}...)", &at[..16.min(at.len())]).into());
         }
@@ -581,4 +784,28 @@ pub async fn sent(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("Nothing sent.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_wallets_sign_a_payment_with_one_nonce() {
+        let v = include_str!("../../../deposits-node/tests/vectors/wallet_nonce.json");
+        let v: serde_json::Value = serde_json::from_str(v).unwrap();
+        for c in v["cases"].as_array().unwrap() {
+            let text = |k: &str| c[k].as_str().unwrap();
+            let key = SecretKey::from_slice(&hex::decode(text("key")).unwrap()).unwrap();
+            let ledger = hex::decode(text("ledger_id")).unwrap().try_into().unwrap();
+            let n = c["n"].as_u64().unwrap() as u32;
+            let nonce = nonce_for(&key, text("network").parse().unwrap(), &ledger, text("pays"), n);
+            assert_eq!(nonce.to_string(), text("nonce"), "{}", text("name"));
+        }
+        let to = hex::decode("0014751e76e8199196d454941c45d1b3a323f1433bd6").unwrap();
+        assert_eq!(Paying::Exit(25_000_000, &to).to_string(), v["cases"][8]["pays"]);
+        let to = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        assert_eq!(Paying::Withdrawal(25_000_000, to).to_string(), v["cases"][7]["pays"]);
+        assert_eq!(Paying::Hash(&"C7".repeat(32)).to_string(), v["cases"][0]["pays"]);
+    }
 }

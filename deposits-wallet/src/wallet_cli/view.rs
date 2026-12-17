@@ -291,6 +291,13 @@ impl LedgerView {
         self.on_chain.contains(&update.chain_hash())
     }
 
+    /// Whether the verified chain has the update `hash` (its chain hash, hex) at `seq`.
+    pub fn reaches(&self, seq: u64, hash: &str) -> bool {
+        let Some(l) = self.verified() else { return false };
+        let at = l.history.iter().rev().find(|u| u.sequence_number <= seq);
+        at.is_some_and(|u| u.sequence_number == seq && hex::encode(u.chain_hash()).eq_ignore_ascii_case(hash))
+    }
+
     /// The verified chain's operations, oldest first; none when unverified.
     pub fn ops(&self) -> Vec<(&SignedLedgerUpdate, LedgerOperation)> {
         self.verified().map_or(Vec::new(), |l| {

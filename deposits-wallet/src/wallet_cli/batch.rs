@@ -256,12 +256,12 @@ async fn batch_transfer_lock(
     // Signed once: one preimage opens every lock behind its hash.
     let turn = super::sent::Turn::take().await;
     let earlier = match &turn {
-        Ok(_) => super::sent::earlier(transport, config, &info.ledger_id, hash_hex, "transfer_lock").await,
+        Ok(_) => super::sent::earlier(transport, config, &info.ledger_id, hash_hex, "transfer_lock", None).await,
         Err(e) => Err(e.to_string().into()),
     };
     match earlier {
         Ok(None) => {}
-        Ok(Some(sent)) => {
+        Ok(Some(super::sent::Earlier { sent, .. })) => {
             let id = match sent.locks(&dest_bytes, amount_sats * 1000) {
                 Ok(id) => hex::encode(id),
                 Err(e) => return serde_json::json!({"success": false, "error": e}),
@@ -286,7 +286,15 @@ async fn batch_transfer_lock(
     let mut transfer_id = [0u8; 32];
     rng.fill_bytes(&mut transfer_id);
 
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
+    let op_nonce = super::sent::fresh_nonce(
+        transport, config.network, &info.ledger_id, &info.deposit_id, &info.keypair.secret_key(),
+        super::sent::Paying::Hash(hash_hex), false,
+    )
+    .await;
+    let op_nonce = match op_nonce {
+        Ok(nonce) => nonce,
+        Err(e) => return serde_json::json!({"success": false, "error": e.to_string()}),
+    };
     let op_expiry = match super::clock(transport, &info.ledger_id, &info.deposit_id).await {
         Ok(clock) => clock.op_expiry,
         Err(e) => return serde_json::json!({"success": false, "error": e.to_string()}),

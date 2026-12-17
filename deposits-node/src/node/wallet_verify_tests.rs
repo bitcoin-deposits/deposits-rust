@@ -4,7 +4,7 @@
 //! the operator that chain names.
 
 use super::test_net::{Chain, TestNet};
-use super::verified_inbound_tests::{id, kp, ledger, publish_old, publisher, OP};
+use super::verified_inbound_tests::{id, kp, ledger, ledger_at, publish_old, publisher, OP};
 use bitcoin::secp256k1::Keypair;
 use deposits_core::messages::{BalanceCommitment, LedgerOperation};
 use deposits_core::types::{
@@ -99,7 +99,12 @@ fn lock_until(nonce: u8, timeout_height: u32) -> LedgerOperation {
 
 /// A ledger of a three-member quorum where a payer holds a balance and we hold a deposit.
 fn funded(net: &TestNet) -> Chain {
-    let mut c = ledger(net, &members(), 1);
+    funded_at(net, "bcrt1qopen")
+}
+
+/// The same as another ledger. (The wallet's kept chains are one directory for this whole binary.)
+fn funded_at(net: &TestNet, reserves: &str) -> Chain {
+    let mut c = ledger_at(net, reserves, &members(), 1);
     let m = members();
     let all: Vec<&Keypair> = m.iter().collect();
     c.push(&kp(OP), open(PAYER), 31, &all);
@@ -1559,11 +1564,199 @@ async fn what_became_of_a_payment() {
     assert!(matches!(sent(true).outcome(&unread), Open(_)));
 }
 
+/// What a test's own process is told ([`alone`]).
+const ALONE: &str = "DEPOSITS_TEST_ALONE";
+
+/// The test `name` of this file in a process of its own, with `ALONE` set to `word`.
+fn alone(name: &str, word: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    c.args([&format!("node::wallet_verify_tests::{name}"), "--exact", "--nocapture", "--test-threads=1"]);
+    c.env(ALONE, word).stdout(std::process::Stdio::null());
+    c
+}
+
+/// A wallet's process is killed (SIGKILL) after it signed a payment: before the request went out, or
+/// while it waits for the answer. Run again, it sends the request it had signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_killed_after_signing_signs_no_second_request() {
+    use deposits_wallet::wallet_cli::{derive_secret_key_at_index, payments};
+    use nostr_sdk::{Client, Filter, Keys, Kind, RelayPoolNotification as Heard};
+    if let Ok(args) = std::env::var(ALONE) {
+        let args: Vec<String> = serde_json::from_str(&args).unwrap();
+        payments::transfer_lock(&args).await.unwrap();
+        return;
+    }
+    let net = TestNet::new(100).await;
+    let (seed, regtest) = ("09".repeat(32), bitcoin::Network::Regtest);
+    let key = derive_secret_key_at_index(&[9; 32], regtest, 0).unwrap();
+    let ours = format!("pk({})", key.public_key(&bitcoin::secp256k1::Secp256k1::new()));
+    let from = deposits_core::types::compute_deposit_id(&ours);
+    let mut c = funded_at(&net, "bcrt1qkilled");
+    let mut op = open(1);
+    let LedgerOperation::DepositOpen { deposit_id, descriptor, .. } = &mut op else { unreachable!() };
+    (*deposit_id, *descriptor) = (from, ours.clone());
+    let m = members();
+    c.push(&kp(OP), op, 31, &[&m[0], &m[1]]);
+    publish_old(&net, &c.updates).await;
+    let lid = id(&c);
+
+    // The operator answers questions, and takes no lock until `takes`. `asked`: the locks it was sent.
+    let word = balance_word(&c, 0, 0);
+    let takes = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let by = crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()]).await.unwrap();
+    let client = Client::new(Keys::generate());
+    client.add_relay(&net.relay).await.unwrap();
+    client.connect().await;
+    let mut heard = client.notifications();
+    let requests = Filter::new().kind(Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST));
+    client.subscribe(vec![requests], None).await.unwrap();
+    let (takes2, asked2, lid2) = (takes.clone(), asked.clone(), lid.clone());
+    tokio::spawn(async move {
+        let mut done = std::collections::HashSet::new();
+        while let Ok(it) = heard.recv().await {
+            let Heard::Event { event, .. } = it else { continue };
+            if !done.insert(event.id) {
+                continue;
+            }
+            let action = event.tags.iter().find_map(|t| match t.as_slice() {
+                [k, v, ..] if k == "action" => Some(v.clone()),
+                _ => None,
+            });
+            let action = action.unwrap_or_default();
+            if action == "transfer_lock" {
+                asked2.lock().unwrap().push(serde_json::from_str(&event.content).unwrap());
+                if !takes2.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+            }
+            let said = Some(word.clone());
+            let _ = by.send_ledger_response(&event.id.to_hex(), &lid2, &action, true, said, None, None).await;
+        }
+        drop(client);
+    });
+
+    let (mut before_sending, mut after_sending) = (0, 0);
+    for round in 0..12u8 {
+        let dir = tempfile::tempdir().unwrap();
+        let record = serde_json::json!([{ "alias": "a", "ledger_id": lid, "descriptor": ours, "key_index": 0 }]);
+        std::fs::write(dir.path().join("deposits.json"), record.to_string()).unwrap();
+        let hash = hex::encode([round + 1; 32]);
+        let to = hex::encode(deposit(US));
+        let args = ["a", "5", "--to", &to, "--hash", &hash, "--timeout", "140", "--seed", &seed, "--network", "regtest",
+            "--data-dir", dir.path().to_str().unwrap(), "--relay", &net.relay];
+        let args = serde_json::to_string(&args).unwrap();
+        let run = || alone("a_wallet_killed_after_signing_signs_no_second_request", &args);
+        let file = dir.path().join("sent.jsonl");
+        let kept = || std::fs::read_to_string(&file).unwrap_or_default().matches("}\n").count();
+        let sent = || asked.lock().unwrap().iter().filter(|p| p.to_string().contains(&hash)).cloned().collect::<Vec<_>>();
+
+        takes.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut child = run().stderr(std::process::Stdio::null()).spawn().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while kept() == 0 {
+            assert!(std::time::Instant::now() < until && child.try_wait().unwrap().is_none(), "nothing was signed");
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(u64::from(round / 2).pow(4) * 400));
+        child.kill().unwrap(); // SIGKILL
+        assert!(!child.wait().unwrap().success());
+        pause(300).await;
+        match sent().len() {
+            0 => before_sending += 1,
+            _ => after_sending += 1,
+        }
+
+        takes.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(run().status().unwrap().success(), "round {round}");
+        pause(100).await;
+        let all = sent();
+        assert!(!all.is_empty() && all.iter().all(|p| p == &all[0]), "round {round}: another request: {all:#?}");
+        assert_eq!(kept(), 1, "round {round}: signed once");
+    }
+    eprintln!("killed before sending {before_sending}, after {after_sending}");
+    assert!(before_sending > 0 && after_sending > 0, "{before_sending} {after_sending}");
+}
+
+/// The process is killed (SIGKILL) while it writes its list, over and over: each payment it went on to
+/// send is there. And a last row that a crash of the machine cut short, at whatever byte, costs no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_killed_while_it_writes_its_list_loses_nothing_it_sent() {
+    use deposits_wallet::wallet_cli::sent::{Sent, KEPT_IN};
+    const NAME: &str = "a_wallet_killed_while_it_writes_its_list_loses_nothing_it_sent";
+    let keep = |n: u64| {
+        let mut op = lock(1);
+        let LedgerOperation::TransferLock { nonce, .. } = &mut op else { unreachable!() };
+        *nonce = n;
+        let params = serde_json::json!({ "operation": "ab".repeat(400) });
+        Sent::keep_request("x", &op, "x".into(), "y", "transfer_lock", params, None).unwrap();
+    };
+    let nonces = || Sent::all().iter().map(|s| s.nonce).collect::<Vec<_>>();
+    if let Ok(word) = std::env::var(ALONE) {
+        let (what, dir) = word.split_once(' ').unwrap();
+        let dir = std::path::PathBuf::from(dir);
+        KEPT_IN.set(dir.clone()).unwrap();
+        match what {
+            // What was kept is told to the parent, as a request would be sent.
+            "write" => {
+                use std::io::Write;
+                let mut told = std::fs::File::create(dir.join("told")).unwrap();
+                for n in nonces().len() as u64.. {
+                    keep(n);
+                    told.write_all(&n.to_be_bytes()).unwrap();
+                }
+            }
+            "read" => {
+                let told = std::fs::read(dir.join("told")).unwrap();
+                let told = told.chunks_exact(8).map(|b| u64::from_be_bytes(b.try_into().unwrap()));
+                let had = nonces();
+                assert!(told.into_iter().all(|n| had.contains(&n)));
+            }
+            _ => {
+                (0..3).for_each(keep);
+                let file = dir.join("sent.jsonl");
+                let whole = std::fs::read(&file).unwrap();
+                let text = String::from_utf8(whole.clone()).unwrap();
+                let last = text.trim_end().rfind('\n').unwrap();
+                for cut in last..whole.len() {
+                    std::fs::write(&file, &whole[..cut]).unwrap();
+                    assert_eq!(nonces()[..2], [0, 1], "cut at {cut}");
+                    keep(7);
+                    let now = nonces();
+                    assert!(now.starts_with(&[0, 1]) && now.ends_with(&[7]), "cut at {cut}: {now:?}");
+                }
+            }
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let word = |what: &str| format!("{what} {}", dir.path().to_str().unwrap());
+    for round in 0..15u64 {
+        let _ = std::fs::remove_file(dir.path().join("told"));
+        let mut child = alone(NAME, &word("write")).spawn().unwrap();
+        while std::fs::metadata(dir.path().join("told")).map_or(0, |m| m.len()) < 8 {
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(round * 731));
+        child.kill().unwrap(); // SIGKILL
+        child.wait().unwrap();
+        assert!(alone(NAME, &word("read")).status().unwrap().success(), "round {round}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    assert!(alone(NAME, &format!("cut {}", dir.path().to_str().unwrap())).status().unwrap().success());
+}
+
 /// The seed of one directory is opened in a second: no key the first one used is handed out again. The
 /// relay is asked, since the second directory cannot know.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_directory_of_a_seed_uses_no_key_again() {
     use deposits_wallet::wallet_cli::{derive_secret_key_at_index, keys, parse_config};
+    // A process of its own: the first directory a wallet is given is its process's.
+    if std::env::var(ALONE).is_err() {
+        assert!(alone("another_directory_of_a_seed_uses_no_key_again", "").status().unwrap().success());
+        return;
+    }
     let net = TestNet::new(100).await;
     let mut c = funded(&net);
     let m = members();
@@ -1615,10 +1808,12 @@ async fn one_payment_hash_is_signed_for_once() {
         subkey_attestation: None,
     };
     let m = members();
-    let mut c = funded(&net);
+    let mut c = funded_at(&net, "bcrt1qonce");
     publish_old(&net, &c.updates).await;
     let (lid, hash) = (id(&c), hash());
-    let earlier = || sent::earlier(&w, &config, &lid, &hash, "transfer_lock");
+    let says = std::sync::Arc::new(std::sync::Mutex::new(Some(balance_word(&c, 1_000_000, 0))));
+    answers_balance(&net, &lid, says.clone()).await;
+    let earlier = || sent::earlier(&w, &config, &lid, &hash, "transfer_lock", None);
     let params = serde_json::json!({ "transfer_id": hex::encode([1u8; 32]), "amount": AMOUNT,
         "destination_deposit_id": hex::encode(deposit(US)) });
 
@@ -1633,12 +1828,19 @@ async fn one_payment_hash_is_signed_for_once() {
     assert!(other.await.unwrap());
 
     // Nobody answered: not on the ledger, and it may be yet.
-    let again = earlier().await.unwrap().expect("signed before");
+    let before = earlier().await.unwrap().expect("signed before");
+    // From the same deposit another can take its place, with its nonce and its expiry.
+    let instead = before.replaces(&lid, &deposit(PAYER)).unwrap();
+    assert_eq!((instead.nonce, instead.expiry, instead.transfer_id), (1, 100, Some([1; 32])));
+    assert!(before.replaces(&lid, &deposit(US)).is_none() && before.replaces("other", &deposit(PAYER)).is_none());
+    let pay = sent::earlier(&w, &config, &lid, &hash, "pay_invoice", Some(&deposit(PAYER))).await.unwrap();
+    assert!(pay.unwrap().asked("pay_invoice", "fee_msats").is_none());
+    let again = before.sent;
     assert_eq!((again.nonce, &again.request), (1, &Some(("transfer_lock".into(), params))));
     assert_eq!(again.locks(&deposit(US), AMOUNT), Ok([1; 32]));
     assert!(again.locks(&deposit(US), AMOUNT + 1).is_err() && again.locks(&deposit(PAYER), AMOUNT).is_err());
     // Nor by another way of paying the same invoice.
-    let why = sent::earlier(&w, &config, &lid, &hash, "pay_invoice").await.unwrap_err().to_string();
+    let why = sent::earlier(&w, &config, &lid, &hash, "pay_invoice", None).await.err().unwrap().to_string();
     assert!(why.contains("not settled"), "{why}");
 
     // Held by the ledger: still the same one.
@@ -1647,14 +1849,16 @@ async fn one_payment_hash_is_signed_for_once() {
         c.updates.last().unwrap().clone()
     };
     publish_old(&net, &[push(&mut c, lock_until(1, 40), 32)]).await;
-    assert_eq!(earlier().await.unwrap().unwrap().nonce, 1);
+    let held = earlier().await.unwrap().unwrap();
+    assert!(held.sent.nonce == 1 && held.replaces(&lid, &deposit(PAYER)).is_none(), "nothing takes the place of one the ledger holds");
     // A wallet that was restored has no list. The ledger has.
+    *says.lock().unwrap() = Some(balance_word(&c, 1_000_000, AMOUNT));
     let file = dir.path().join("sent.jsonl");
     let kept = std::fs::read(&file).unwrap();
     std::fs::remove_file(&file).unwrap();
     let record = serde_json::json!([{ "ledger_id": lid, "descriptor": descriptor(PAYER) }]);
     std::fs::write(dir.path().join("deposits.json"), record.to_string()).unwrap();
-    let why = earlier().await.unwrap_err().to_string();
+    let why = earlier().await.err().unwrap().to_string();
     assert!(why.contains("holds money of ours") && why.contains("block 40"), "{why}");
     // Returned: it may be signed anew, with a list or without.
     let back = LedgerOperation::TransferFail {
@@ -1678,13 +1882,112 @@ async fn one_payment_hash_is_signed_for_once() {
         dest_commitment: after(AMOUNT, 0),
     };
     publish_old(&net, &[push(&mut c, complete, 33)]).await;
+    *says.lock().unwrap() = Some(balance_word(&c, 1_000_000 - AMOUNT, 0));
     for list in [false, true] {
         if list {
             std::fs::write(&file, &kept).unwrap();
         }
-        let why = earlier().await.unwrap_err().to_string();
+        let why = earlier().await.err().unwrap().to_string();
         assert!(why.contains("paid already"), "{why}");
     }
+}
+
+/// The operator of `lid`, who answers each balance question with what `says` holds; `None`: not at all.
+async fn answers_balance(net: &TestNet, lid: &str, says: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>) {
+    use nostr_sdk::{Client, Filter, Keys, Kind, RelayPoolNotification as Heard};
+    let by = crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()]).await.unwrap();
+    let client = Client::new(Keys::generate());
+    client.add_relay(&net.relay).await.unwrap();
+    client.connect().await;
+    let asked = Filter::new().kind(Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST));
+    let mut heard = client.notifications();
+    client.subscribe(vec![asked], None).await.unwrap();
+    let lid = lid.to_string();
+    tokio::spawn(async move {
+        let mut done = std::collections::HashSet::new();
+        while let Ok(it) = heard.recv().await {
+            let Heard::Event { event, .. } = it else { continue };
+            let Some(word) = says.lock().unwrap().clone() else { continue };
+            if done.insert(event.id) {
+                let id = event.id.to_hex();
+                let _ = by.send_ledger_response(&id, &lid, "balance_query", true, Some(word), None, None).await;
+            }
+        }
+        drop(client);
+    });
+}
+
+/// What an operator whose chain is `c` says of the payer's deposit.
+fn balance_word(c: &Chain, balance: u64, locked: u64) -> serde_json::Value {
+    let last = c.updates.last().unwrap();
+    serde_json::json!({ "balance_msats": balance, "locked_msats": locked,
+        "sequence": last.sequence_number, "chain_hash": hex::encode(last.chain_hash()) })
+}
+
+/// A wallet restored from its seed has no list of what it signed, and its relay can serve a chain that
+/// ends before its lock (run against a node on 2026-12-17: two locks behind one hash). The operator says
+/// how far its chain goes, and whatever anybody says, the second request has the nonce of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_without_its_list_is_not_fooled_by_a_chain_cut_short() {
+    use deposits_wallet::wallet_cli::sent::{current_view, fresh_nonce, nonce_for, Paying};
+    let net = TestNet::new(100).await;
+    let w = wallet(&net).await;
+    let before = funded_at(&net, "bcrt1qcut");
+    publish_old(&net, &before.updates).await;
+    let lid = id(&before);
+    let says = std::sync::Arc::new(std::sync::Mutex::new(Some(balance_word(&before, 1_000_000, 0))));
+    answers_balance(&net, &lid, says.clone()).await;
+
+    let key = kp(PAYER).secret_key();
+    let from = [hex::encode(deposit(PAYER))];
+    let the_hash = hash();
+    let regtest = bitcoin::Network::Regtest;
+    let payer = deposit(PAYER);
+    let nonce = || fresh_nonce(&w, regtest, &lid, &payer, &key, Paying::Hash(&the_hash), false);
+    let nth = |n| nonce_for(&key, regtest, &before.id, &format!("hash {the_hash}"), n);
+    assert_eq!(nonce().await, Ok(nth(0)));
+    assert_eq!(nonce().await, Ok(nth(0)), "signed again without a list: the same nonce");
+
+    // The lock is on the ledger, and the relay does not show it.
+    let m = members();
+    let mut c = before.clone();
+    let mut lock = lock_until(1, 40);
+    let LedgerOperation::TransferLock { nonce: n, .. } = &mut lock else { unreachable!() };
+    *n = nth(0);
+    let mut lock = deposits_core::signing::sign_op(lock, &key).unwrap();
+    let LedgerOperation::TransferLock { commitment, .. } = &mut lock else { unreachable!() };
+    *commitment = after(1_000_000, AMOUNT);
+    c.push(&kp(OP), lock, 32, &[&m[0], &m[1]]);
+    let word = balance_word(&c, 1_000_000, AMOUNT);
+    *says.lock().unwrap() = Some(word.clone());
+    let why = nonce().await.unwrap_err();
+    assert!(why.contains("its operator has another end"), "{why}");
+    // An operator that names no update yet: by what the deposit holds.
+    let mut old = word.clone();
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("sequence");
+    fields.remove("chain_hash");
+    *says.lock().unwrap() = Some(old.clone());
+    assert!(current_view(&w, &lid, &from).await.err().unwrap().contains("nothing sent"));
+    // One that says nothing.
+    *says.lock().unwrap() = None;
+    assert!(nonce().await.unwrap_err().contains("does not say how far"));
+
+    // The relay shows it all. While the lock stands `earlier` refuses; once it is returned the next
+    // nonce is free.
+    let back = LedgerOperation::TransferFail {
+        transfer_id: [1; 32],
+        block_hash: [0; 32],
+        reason: 1,
+        commitment: after(1_000_000, 0),
+    };
+    publish_old(&net, &[c.updates.last().unwrap().clone()]).await;
+    *says.lock().unwrap() = Some(old);
+    assert!(current_view(&w, &lid, &from).await.is_ok(), "an answer without the new fields is taken");
+    c.push(&kp(OP), back, 41, &[&m[0], &m[1]]);
+    *says.lock().unwrap() = Some(balance_word(&c, 1_000_000, 0));
+    publish_old(&net, &[c.updates.last().unwrap().clone()]).await;
+    assert_eq!(nonce().await, Ok(nth(1)));
 }
 
 /// Anyone can publish an advertisement under a ledger's tag. One that says the ledger can do what it

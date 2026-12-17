@@ -68,6 +68,11 @@ pub(super) async fn member(net: &TestNet, n: usize, lacks: usize) -> (TestNode, 
 }
 
 pub(super) fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
+    ledger_at(net, "bcrt1qopen", members, n)
+}
+
+/// The same with its reserves at `reserves`, which makes it another ledger.
+pub(super) fn ledger_at(net: &TestNet, reserves: &str, members: &[Keypair], n: usize) -> Chain {
     // in the order the wire keeps cosigners, so that what comes back off it compares equal
     let mut members = members.to_vec();
     members.sort_by_key(|k| k.public_key().serialize());
@@ -78,7 +83,7 @@ pub(super) fn ledger(net: &TestNet, members: &[Keypair], n: usize) -> Chain {
     let mut c = with_vault(
         net,
         &kp(OP),
-        "bcrt1qopen",
+        reserves,
         &quorum,
         1000,
         20_000_000,

@@ -45,6 +45,7 @@ fn sign_transfer_lock(
     operator_fee_msats: u64,
     completion_script: &str,
     timeout_height: u32,
+    op_nonce: u64,
     op_expiry: u32,
     bill: Option<&Bill<'_>>,
     pays: &str,
@@ -58,7 +59,6 @@ fn sign_transfer_lock(
     let mut transfer_id = [0u8; 32];
     OsRng.fill_bytes(&mut transfer_id);
 
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id,
@@ -890,6 +890,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         right_operator_fee,
         &completion_script,
         right_timeout,
+        deposits_core::signing::fresh_op_nonce(), // the hash is as new
         clock.op_expiry,
         Some(&bill),
         &pays,
@@ -1290,6 +1291,13 @@ async fn execute_maker_swap(
         if used.is_some() || super::sent::Sent::all().iter().any(|s| s.pays.as_deref() == Some(&hash)) {
             return Err("there was a lock behind this hash before; it wants a new one".into());
         }
+        let network = ad.network.parse::<bitcoin::Network>()?;
+        let nonce = super::sent::fresh_nonce(
+            transport, network, &ad.source_ledger, &maker_source_deposit_id, maker_source_sk,
+            super::sent::Paying::Hash(&hash), false,
+        )
+        .await
+        .map_err(|e| format!("lock left: {e}"))?;
         sign_transfer_lock(
             &ad.source_ledger,
             maker_source_sk,
@@ -1299,6 +1307,7 @@ async fn execute_maker_swap(
             left_operator_fee,
             &completion_script,
             left_timeout,
+            nonce,
             clock.op_expiry,
             None,
             &hash,

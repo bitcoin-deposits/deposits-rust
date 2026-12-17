@@ -116,9 +116,9 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let turn = super::sent::Turn::take().await?;
     let earlier = match again {
         true => None,
-        false => super::sent::earlier(&transport, &config, ledger_id, &pays, "withdraw").await?,
+        false => super::sent::earlier(&transport, &config, ledger_id, &pays, "withdraw", None).await?,
     };
-    let sent = if let Some(sent) = earlier {
+    let sent = if let Some(super::sent::Earlier { sent, .. }) = earlier {
         println!("The same withdrawal is under way ({what}): sending that request again. --again makes another.");
         sent
     } else {
@@ -129,7 +129,11 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         let mut rng = OsRng;
         let mut withdrawal_id = [0u8; 32];
         rng.fill_bytes(&mut withdrawal_id);
-        let op_nonce = deposits_core::signing::fresh_op_nonce();
+        let paying = super::sent::Paying::Withdrawal(amount_sats * 1000, &destination);
+        let op_nonce = super::sent::fresh_nonce(
+            &transport, config.network, ledger_id, &deposit_id, &secret_key, paying, again,
+        )
+        .await?;
         let op_expiry = super::clock(&transport, ledger_id, &deposit_id)
             .await?
             .op_expiry;
@@ -369,7 +373,6 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
     // operation preimage via `sign_op`. The operator binds the same preimage
     // when it stages the op, so the witness here authorizes the exact
     // operation that will land in the ledger.
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
     let transport = NostrTransportBuilder::new(nostr_key)
         .relay(&config.relays[0])
         .build()
@@ -380,13 +383,17 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
 
     // Signed once: one preimage opens every lock behind its hash.
     let turn = super::sent::Turn::take().await?;
-    let sent = if let Some(sent) =
-        super::sent::earlier(&transport, &config, ledger_id, &hash_hex, "transfer_lock").await?
+    let sent = if let Some(super::sent::Earlier { sent, .. }) =
+        super::sent::earlier(&transport, &config, ledger_id, &hash_hex, "transfer_lock", None).await?
     {
         sent.locks(&dest_id, amount_msats)?;
         println!("A lock behind this hash was signed before and is not settled: sending the same request again.");
         sent
     } else {
+        let op_nonce = super::sent::fresh_nonce(
+            &transport, config.network, ledger_id, &source_id, &secret_key, super::sent::Paying::Hash(&hash_hex), false,
+        )
+        .await?;
         let op_expiry = super::clock(&transport, ledger_id, &source_id)
             .await?
             .op_expiry;
@@ -1363,11 +1370,17 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     // Signed once: a second lock for the same hash would be a second payment.
     let hash_hex = hex::encode(payment_hash_bytes);
     let turn = super::sent::Turn::take().await?;
-    let sent = if let Some(sent) =
-        super::sent::earlier(&transport, &config, ledger_id, &hash_hex, "pay_invoice").await?
-    {
+    let earlier = super::sent::earlier(
+        &transport, &config, ledger_id, &hash_hex, "pay_invoice", Some(&deposit_id),
+    )
+    .await?;
+    let instead = earlier.as_ref().and_then(|e| e.replaces(ledger_id, &deposit_id));
+    let again = |sent: super::sent::Sent| {
         println!("This invoice was sent before and is not settled: sending the same request again.");
         sent
+    };
+    let sent = if let Some(e) = earlier.as_ref().filter(|_| instead.is_none()) {
+        again(e.sent.clone())
     } else {
         // Fee budget on TOP of the invoice amount: the LN routing reserve plus the
         // operator's service margin. The operator caps its routing at this and
@@ -1409,47 +1422,64 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             }
         };
 
-        let op_nonce = deposits_core::signing::fresh_op_nonce();
-        let op_expiry = super::clock(&transport, ledger_id, &deposit_id)
-            .await?
-            .op_expiry;
-        let proto = deposits_core::messages::LedgerOperation::InvoiceLock {
-            deposit_id,
-            amount: amount_msats,
-            payment_id: payment_hash_bytes,
-            sequence_number: 0, // operator picks; not bound by dep-17 preimage
-            nonce: op_nonce,
-            expiry: op_expiry,
-            // Not bound by the dep-17 preimage and set by the operator on the real
-            // op; this local copy only computes the witness sighash.
-            timeout_height: None,
-            fee: Some(fee_msats),
-            witness: deposits_core::types::DescriptorWitness::new(),
-            commitment: None,
-        };
-        let asked = [("the operator's Lightning route", fee_msats)];
-        let bill = super::Bill { payment: amount_msats, arrives: amount_msats, asked: &asked };
-        let signed = bill.sign(proto, &keypair.secret_key())?;
-        let witness = match &signed {
-            deposits_core::messages::LedgerOperation::InvoiceLock { witness, .. } => witness.clone(),
-            _ => unreachable!("sign_op preserved the variant"),
-        };
+        // Sent before for no less: the same again. For less: this one in its place.
+        let had = earlier.as_ref().and_then(|e| e.asked("pay_invoice", "fee_msats")?.as_u64());
+        if let Some(e) = earlier.as_ref().filter(|_| had.is_some_and(|had| had >= fee_msats)) {
+            again(e.sent.clone())
+        } else {
+            let clock = super::clock(&transport, ledger_id, &deposit_id).await?;
+            let (op_nonce, op_expiry) = match &instead {
+                Some(i) => {
+                    println!("  This takes the place of the request sent before: the ledger takes one of the two.");
+                    (i.nonce, i.expiry)
+                }
+                None => {
+                    let paying = super::sent::Paying::Hash(&hash_hex);
+                    let nonce = super::sent::fresh_nonce(
+                        &transport, config.network, ledger_id, &deposit_id, &keypair.secret_key(), paying, false,
+                    )
+                    .await?;
+                    (nonce, clock.op_expiry)
+                }
+            };
+            let proto = deposits_core::messages::LedgerOperation::InvoiceLock {
+                deposit_id,
+                amount: amount_msats,
+                payment_id: payment_hash_bytes,
+                sequence_number: 0, // operator picks; not bound by dep-17 preimage
+                nonce: op_nonce,
+                expiry: op_expiry,
+                // Not bound by the dep-17 preimage and set by the operator on the real
+                // op; this local copy only computes the witness sighash.
+                timeout_height: None,
+                fee: Some(fee_msats),
+                witness: deposits_core::types::DescriptorWitness::new(),
+                commitment: None,
+            };
+            let asked = [("the operator's Lightning route", fee_msats)];
+            let bill = super::Bill { payment: amount_msats, arrives: amount_msats, asked: &asked };
+            let signed = bill.sign(proto, &keypair.secret_key())?;
+            let witness = match &signed {
+                deposits_core::messages::LedgerOperation::InvoiceLock { witness, .. } => witness.clone(),
+                _ => unreachable!("sign_op preserved the variant"),
+            };
 
-        let request_params = serde_json::json!({
-            "descriptor": descriptor,
-            "invoice": invoice,
-            "payment_hash": hex::encode(payment_hash_bytes),
-            "amount_msats": amount_msats,
-            "fee_msats": fee_msats,
-            "nonce": op_nonce,
-            "expiry": op_expiry,
-            "witness": witness,
-        });
+            let request_params = serde_json::json!({
+                "descriptor": descriptor,
+                "invoice": invoice,
+                "payment_hash": hex::encode(payment_hash_bytes),
+                "amount_msats": amount_msats,
+                "fee_msats": fee_msats,
+                "nonce": op_nonce,
+                "expiry": op_expiry,
+                "witness": witness,
+            });
 
-        let what = format!("invoice of {amount_msats} msats, payment hash {hash_hex}");
-        super::sent::Sent::keep_request(
-            ledger_id, &signed, what, &hash_hex, "pay_invoice", request_params, None,
-        )?
+            let what = format!("invoice of {amount_msats} msats, payment hash {hash_hex}");
+            super::sent::Sent::keep_request(
+                ledger_id, &signed, what, &hash_hex, "pay_invoice", request_params, None,
+            )?
+        }
     };
     drop(turn);
     println!("Paying Lightning invoice...");
@@ -2500,11 +2530,17 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     // Signed once: one preimage opens every lock behind its hash, so a second one is a second payment.
     let turn = super::sent::Turn::take().await?;
-    let sent = if let Some(sent) =
-        super::sent::earlier(&transport, &config, &ledger_id, &hash_hex, "transfer_lock").await?
-    {
+    let earlier = super::sent::earlier(
+        &transport, &config, &ledger_id, &hash_hex, "transfer_lock", Some(&source_id),
+    )
+    .await?;
+    let instead = earlier.as_ref().and_then(|e| e.replaces(&ledger_id, &source_id));
+    let again = |sent: super::sent::Sent| {
         println!("A lock for this invoice was signed before and is not settled: going on with that one.");
         sent
+    };
+    let sent = if let Some(e) = earlier.as_ref().filter(|_| instead.is_none()) {
+        again(e.sent.clone())
     } else {
         // 1. quote_invoice (DEP-04 §Bridge request envelopes).
         println!(
@@ -2550,59 +2586,81 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         let bill = super::Bill { payment: invoice_msats, arrives: invoice_msats, asked: &asked };
         bill.allowed(amount_msats.saturating_add(fee_msats))?;
 
-        // Timeout: the bridge refuses locks closing sooner than its minimum
-        // window past the LN tip; pad a little so propagation can't undercut it.
-        let clock = super::clock(&transport, &ledger_id, &source_id).await?;
-        let timeout_height = (clock.tip.saturating_add(min_lock_window)).saturating_add(12);
-
-        // 2. TransferLock gated on the invoice's payment_hash.
-        let completion_script = format!("sha256({})", hash_hex);
-        let mut transfer_nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut transfer_nonce);
-        let mut transfer_id = [0u8; 32];
-        OsRng.fill_bytes(&mut transfer_id);
-
-        let op_nonce = deposits_core::signing::fresh_op_nonce();
-        let op_expiry = clock.op_expiry;
-        let proto = deposits_core::messages::LedgerOperation::TransferLock {
-            transfer_nonce,
-            source_deposit_id: source_id,
-            destination_deposit_id: dest_id,
-            amount: amount_msats,
-            fee: fee_msats,
-            completion_script: completion_script.clone(),
-            timeout_height,
-            transfer_id,
-            nonce: op_nonce,
-            expiry: op_expiry,
-            witness: deposits_core::types::DescriptorWitness::new(),
-            commitment: None,
-        };
-        let signed = bill.sign(proto, &src_sk)?;
-        let signature_bytes = match &signed {
-            deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-                witness.stack[0].clone()
-            }
-            _ => unreachable!("sign_op preserves variant"),
-        };
-
-        let lock_params = serde_json::json!({
-            "transfer_nonce": hex::encode(transfer_nonce),
-            "source_deposit_id": hex::encode(source_id),
-            "destination_deposit_id": bridge_deposit_hex,
-            "amount": amount_msats,
-            "fee": fee_msats,
-            "completion_script": completion_script,
-            "timeout_height": timeout_height,
-            "transfer_id": hex::encode(transfer_id),
-            "op_nonce": op_nonce,
-            "op_expiry": op_expiry,
-            "signature": hex::encode(&signature_bytes),
+        // Sent before to the same bridge, for no less: the same again. Else this one in its place.
+        let had = earlier.as_ref().and_then(|e| {
+            let to = e.asked("transfer_lock", "destination_deposit_id")?.as_str()?;
+            let msats = e.asked("transfer_lock", "amount")?.as_u64()?;
+            (to == bridge_deposit_hex && msats >= amount_msats).then(|| e.sent.clone())
         });
-        let what = format!("invoice of {invoice_msats} msats by bridge, payment hash {hash_hex}");
-        super::sent::Sent::keep_request(
-            &ledger_id, &signed, what, &hash_hex, "transfer_lock", lock_params, None,
-        )?
+        if let Some(sent) = had {
+            again(sent)
+        } else {
+            // Timeout: the bridge refuses locks closing sooner than its minimum
+            // window past the LN tip; pad a little so propagation can't undercut it.
+            let clock = super::clock(&transport, &ledger_id, &source_id).await?;
+            let timeout_height = (clock.tip.saturating_add(min_lock_window)).saturating_add(12);
+
+            // 2. TransferLock gated on the invoice's payment_hash.
+            let completion_script = format!("sha256({})", hash_hex);
+            let mut transfer_nonce = [0u8; 32];
+            OsRng.fill_bytes(&mut transfer_nonce);
+            let mut transfer_id = [0u8; 32];
+            OsRng.fill_bytes(&mut transfer_id);
+            let transfer_id = instead.as_ref().and_then(|i| i.transfer_id).unwrap_or(transfer_id);
+
+            let (op_nonce, op_expiry) = match &instead {
+                Some(i) => {
+                    println!("  This takes the place of the request sent before: the ledger takes one of the two.");
+                    (i.nonce, i.expiry)
+                }
+                None => {
+                    let paying = super::sent::Paying::Hash(&hash_hex);
+                    let nonce = super::sent::fresh_nonce(
+                        &transport, config.network, &ledger_id, &source_id, &src_sk, paying, false,
+                    );
+                    (nonce.await?, clock.op_expiry)
+                }
+            };
+            let proto = deposits_core::messages::LedgerOperation::TransferLock {
+                transfer_nonce,
+                source_deposit_id: source_id,
+                destination_deposit_id: dest_id,
+                amount: amount_msats,
+                fee: fee_msats,
+                completion_script: completion_script.clone(),
+                timeout_height,
+                transfer_id,
+                nonce: op_nonce,
+                expiry: op_expiry,
+                witness: deposits_core::types::DescriptorWitness::new(),
+                commitment: None,
+            };
+            let signed = bill.sign(proto, &src_sk)?;
+            let signature_bytes = match &signed {
+                deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
+                    witness.stack[0].clone()
+                }
+                _ => unreachable!("sign_op preserves variant"),
+            };
+
+            let lock_params = serde_json::json!({
+                "transfer_nonce": hex::encode(transfer_nonce),
+                "source_deposit_id": hex::encode(source_id),
+                "destination_deposit_id": bridge_deposit_hex,
+                "amount": amount_msats,
+                "fee": fee_msats,
+                "completion_script": completion_script,
+                "timeout_height": timeout_height,
+                "transfer_id": hex::encode(transfer_id),
+                "op_nonce": op_nonce,
+                "op_expiry": op_expiry,
+                "signature": hex::encode(&signature_bytes),
+            });
+            let what = format!("invoice of {invoice_msats} msats by bridge, payment hash {hash_hex}");
+            super::sent::Sent::keep_request(
+                &ledger_id, &signed, what, &hash_hex, "transfer_lock", lock_params, None,
+            )?
+        }
     };
     drop(turn);
 
@@ -2757,14 +2815,16 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let turn = super::sent::Turn::take().await?;
     let earlier = match again || cancel.is_some() {
         true => None,
-        false => super::sent::earlier(&transport, &config, ledger_id, &pays, "exit_request").await?,
+        false => super::sent::earlier(&transport, &config, ledger_id, &pays, "exit_request", None).await?,
     };
-    let (action, answer) = if let Some(sent) = earlier {
+    // One the ledger has taken is open or paid: `fresh_nonce` sees which.
+    let earlier = earlier.filter(|e| !e.taken);
+    let (action, answer) = if let Some(super::sent::Earlier { sent, .. }) = earlier {
         drop(turn);
         println!("The same exit is under way: sending that request again. --again makes another.");
         ("exit_request", sent.send(&transport, 10_000).await)
     } else {
-        let nonce = deposits_core::signing::fresh_op_nonce();
+        let mut nonce = deposits_core::signing::fresh_op_nonce();
         let expiry = super::clock(&transport, ledger_id, &deposit_id)
             .await?
             .op_expiry;
@@ -2791,6 +2851,11 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()?
                 .require_network(config.network)?
                 .script_pubkey();
+            let paying = super::sent::Paying::Exit(amount_sats * 1000, spk.as_bytes());
+            nonce = super::sent::fresh_nonce(
+                &transport, config.network, ledger_id, &deposit_id, &secret_key, paying, again,
+            )
+            .await?;
             (
                 "exit_request",
                 deposits_core::messages::LedgerOperation::ExitRequest {

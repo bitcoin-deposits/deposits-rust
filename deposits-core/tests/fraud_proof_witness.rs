@@ -330,6 +330,72 @@ fn a_nonce_replayed_lock_is_proof() {
     );
 }
 
+/// A wallet changes the terms of a request nobody answered by signing another with the first one's
+/// nonce and expiry. A ledger that takes both, whatever stands between them, convicts the operator and
+/// the members that signed the second.
+#[test]
+fn of_two_requests_with_one_nonce_a_ledger_takes_one() {
+    let judged = |chain: &[SignedLedgerUpdate], u: &SignedLedgerUpdate| {
+        verify_non_conforming_update(&proof_for(u), chain, &Dep16Authorizer::new()).is_ok()
+    };
+    let next = |chain: &[SignedLedgerUpdate], op: &LedgerOperation, height| {
+        let last = chain.last().unwrap();
+        signed_update(last.sequence_number + 1, last.chain_hash(), op, height)
+    };
+    let until = HEIGHT + 200;
+    let (first, second) = (signed_lock(1, until, 1), signed_lock(1, until, 2));
+    // Either order, and in one block.
+    for (one, other) in [(&first, &second), (&second, &first)] {
+        let mut chain = prefix();
+        chain.push(next(&chain, one, HEIGHT));
+        assert!(judged(&chain, &next(&chain, other, HEIGHT)));
+        assert!(judged(&chain, &next(&chain, other, until)));
+        // Returned: the nonce stays used while a signature with it could still be taken.
+        let LedgerOperation::TransferLock { transfer_id, .. } = one else { unreachable!() };
+        let back = LedgerOperation::TransferFail {
+            transfer_id: *transfer_id,
+            block_hash: [0; 32],
+            reason: 1,
+            commitment: None,
+        };
+        let back = next(&chain, &back, HEIGHT + 145);
+        assert!(!judged(&chain, &back));
+        chain.push(back);
+        assert!(judged(&chain, &next(&chain, other, until)));
+    }
+    // In a `Batch`, which can carry an `InvoiceLock`: the second one in it, and one that comes after it.
+    let pay = |fee, payment: u8| {
+        let op = LedgerOperation::InvoiceLock {
+            deposit_id: DEPOSIT,
+            amount: 1_000_000,
+            payment_id: [payment; 32],
+            sequence_number: 0,
+            nonce: 1,
+            expiry: until,
+            timeout_height: None,
+            fee: Some(fee),
+            witness: DescriptorWitness::new(),
+            commitment: None,
+        };
+        let sk = SecretKey::from_slice(&[DEPOSITOR; 32]).unwrap();
+        deposits_core::signing::sign_op(op, &sk).unwrap()
+    };
+    // The same invoice for another fee; and another one, so that only the nonce is in the way.
+    for second in [pay(2_000, 1), pay(1_000, 2)] {
+        let chain = prefix();
+        let one = next(&chain, &LedgerOperation::Batch(vec![pay(1_000, 1)]), HEIGHT);
+        assert!(!judged(&chain, &one), "a batch with one of the two is honest");
+        let both = LedgerOperation::Batch(vec![pay(1_000, 1), second.clone()]);
+        assert!(judged(&chain, &next(&chain, &both, HEIGHT)));
+        let after = [chain, vec![one]].concat();
+        assert!(judged(&after, &next(&after, &second, HEIGHT)));
+        assert!(judged(&after, &next(&after, &LedgerOperation::Batch(vec![second]), HEIGHT)));
+    }
+    // Neither, once both have expired.
+    let chain = prefix();
+    assert!([&first, &second].iter().all(|op| judged(&chain, &next(&chain, op, until + 1))));
+}
+
 /// DEP-17 §duplicate delivery: the operator's classification of a request against the ledger's
 /// accepted locks, by the DEP-17 sighash (`Ledger::nonce_check`).
 #[test]
