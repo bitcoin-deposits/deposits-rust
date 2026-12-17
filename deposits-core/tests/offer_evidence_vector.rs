@@ -84,7 +84,7 @@ fn offer_evidence_matches_cl() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert_eq!(v["cases"].as_array().unwrap().len(), 94);
+    assert_eq!(v["cases"].as_array().unwrap().len(), 96);
 }
 
 /// DEP-06 §Recorded offers. `recorded_offers.json` is cl-deposits' file: the offers that convicted

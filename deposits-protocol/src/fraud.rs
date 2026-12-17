@@ -1617,6 +1617,8 @@ pub fn verify_inactive_quorum_member_rooted(
         })
         .flatten()
         .unwrap_or(DEFAULT_DISPUTE_RESPONSE_BLOCKS);
+    // Whoever was shown it first left the accused its time to answer.
+    let required = required.saturating_add(answer_window(original_proof, &chain));
     let deadline = vis.block_height.saturating_add(required);
     if active.block_height < deadline {
         return Err(format!(
@@ -3925,6 +3927,40 @@ pub fn governing_service_response_blocks(
         .unwrap_or(DEFAULT_SERVICE_RESPONSE_BLOCKS)
 }
 
+/// Whether `proof` is of a migration its receiver did not credit.
+pub fn is_migration_proof(proof: &FraudProof) -> bool {
+    matches!(proof.evidence, FraudEvidence::UncreditedMigration { .. })
+}
+
+/// The blocks whoever judges `proof` leaves the accused, whose `history` this is, to answer it, from
+/// when it could first judge it (cl-deposits docs/RULINGS.md 16): for migration evidence the
+/// accused's own `service_response_blocks` at the accept, for any other none.
+pub fn answer_window(proof: &FraudProof, history: &[crate::types::SignedLedgerUpdate]) -> u32 {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    let FraudEvidence::UncreditedMigration {
+        source_notice_update,
+        ..
+    } = &proof.evidence
+    else {
+        return 0;
+    };
+    let dec = |b: &[u8]| crate::types::SignedLedgerUpdate::tlv_decode(b).ok();
+    let accept = hex::decode(source_notice_update)
+        .ok()
+        .and_then(|b| dec(&b))
+        .and_then(|n| LedgerOperation::tlv_decode(&n.message).ok())
+        .and_then(|op| match op {
+            LedgerOperation::DormancyNotice {
+                dormancy_accept, ..
+            } => dec(&dormancy_accept?),
+            _ => None,
+        });
+    accept.map_or(DEFAULT_SERVICE_RESPONSE_BLOCKS, |a| {
+        governing_service_response_blocks(history, a.sequence_number)
+    })
+}
+
 /// `history` resolves the migration with a `MigrationCredit` (DEP-20 §8.3) naming a source
 /// QuorumBegin of the same rotation (`txid`) and `migration_vout` (`vout`) at or before
 /// `upto_seq`; the fold credits exactly the migrated entries.
@@ -4756,7 +4792,7 @@ pub fn on_source_chain(
 /// the accused, as the verifier's own chain bears out ([`migration_fault`]); both are on the source
 /// ledger's verified chain, the ledger the accept names; and the accused signed `proof_update` (in
 /// its history) at least its own `service_response_blocks` after the payment, with no
-/// `MigrationCredit` of it by then.
+/// `MigrationCredit` of it, then or since ([`LedgerProvider::answers_through`]).
 pub fn verify_uncredited_migration(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
@@ -4802,6 +4838,10 @@ pub fn verify_uncredited_migration(
     if !ours(au) {
         return Err("the accept is not in the accused's history".into());
     }
+    // cl-deposits docs/RULINGS.md 15: any ledger could stand for its source.
+    if accept.source.is_none() {
+        return Err("the accept names no source ledger: it is evidence against nobody".into());
+    }
     if !ev.to_us {
         return Err("the source QuorumBegin migrates nothing to the accused".into());
     }
@@ -4820,7 +4860,7 @@ pub fn verify_uncredited_migration(
     if migration_credited(
         &ev.migrated,
         accused_history,
-        pu.sequence_number,
+        pu.sequence_number.max(ledgers.answers_through()),
         ev.txid,
         ev.vout,
     ) {
@@ -4996,6 +5036,13 @@ pub trait LedgerProvider {
         _carried: &[crate::types::SignedLedgerUpdate],
     ) -> Vec<Vec<crate::types::SignedLedgerUpdate>> {
         Vec::new()
+    }
+    /// The last sequence at which a `MigrationCredit` answers a migration proof (cl-deposits
+    /// docs/RULINGS.md 16): any, except that a `DisputeEnter` is judged on the chain it forked from.
+    /// What is signed after it answers nothing, or the accused and a majority could undo a dispute
+    /// that was right when it was entered.
+    fn answers_through(&self) -> u64 {
+        u64::MAX
     }
     /// The script of the vault `quorum_begin` declares under its signer's key (DEP-03; built in
     /// deposits-core, `vault_spend::quorum_begin_vault_script`).

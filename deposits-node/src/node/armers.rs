@@ -1054,7 +1054,7 @@ pub fn dispute_accused_keys(
     let grounded_rule = deposits_core::types::ruleset_grounds_arms(&grounds.ruleset);
     let mut out: Vec<XOnlyPublicKey> = Vec::new();
     for (k, _, class) in dispute_enter_grounds(updates) {
-        if let GroundsClass::Verify(b) = class {
+        if let GroundsClass::Verify(b, _) = class {
             let counts = !grounded_rule
                 || matches!(grounds.by_key.get(&k), Some((Verdict::Grounded, _)))
                     && !grounds.strangers.contains(&k);
@@ -1098,8 +1098,9 @@ pub enum Verdict {
 pub enum GroundsClass {
     Expiry,
     Ungrounded(String),
-    /// A carried proof that must verify as a received proof does.
-    Verify(Box<deposits_core::fraud::FraudBroadcast>),
+    /// A carried proof that must verify as a received proof does, on the chain its `DisputeEnter`
+    /// forked from: through `last_valid_sequence`.
+    Verify(Box<deposits_core::fraud::FraudBroadcast>, u64),
 }
 
 /// DEP-03 §Grounded arms from one DisputeEnter: its reason, expiry anchor, `fraud_proof_hash`,
@@ -1113,6 +1114,7 @@ pub fn grounds_class(
     enter_height: u32,
     governing_expiry: Option<u32>,
     fork_point_operator: Option<&PublicKey>,
+    last_valid_sequence: u64,
 ) -> GroundsClass {
     if deposits_core::types::dispute_is_expiry(
         reason,
@@ -1150,7 +1152,7 @@ pub fn grounds_class(
                 .accused
                 .eq_ignore_ascii_case(&hex::encode(op.serialize())) =>
         {
-            GroundsClass::Verify(Box::new(b))
+            GroundsClass::Verify(Box::new(b), last_valid_sequence)
         }
         _ => GroundsClass::Ungrounded(
             "its proof does not accuse the operator at its fork point".into(),
@@ -1291,6 +1293,7 @@ pub fn dispute_enter_grounds(
                     u.block_height,
                     governing_expiry_at(&scoped, last_valid_sequence),
                     fork_op.as_ref(),
+                    last_valid_sequence,
                 );
                 Some((k, reason, class))
             }
@@ -1366,7 +1369,7 @@ impl GroundsVerdicts {
                 let verdict = match class {
                     GroundsClass::Expiry => (Verdict::Grounded, "an expiry ground".to_string()),
                     GroundsClass::Ungrounded(why) => (Verdict::Ungrounded, why),
-                    GroundsClass::Verify(b) => verify(&b),
+                    GroundsClass::Verify(b, _) => verify(&b),
                 };
                 (k, reason, verdict)
             })
@@ -1410,7 +1413,7 @@ impl GroundsVerdicts {
                     .get(&k)
                     .map_or(Verdict::Unknown, |(verdict, _)| *verdict);
                 let keys = match class {
-                    GroundsClass::Verify(b) => b.proof.accused_keys(),
+                    GroundsClass::Verify(b, _) => b.proof.accused_keys(),
                     _ => Vec::new(),
                 };
                 (reason, verdict, keys)
@@ -1439,7 +1442,7 @@ impl GroundsVerdicts {
         let keys_of: HashMap<PublicKey, Vec<XOnlyPublicKey>> = dispute_enter_grounds(updates)
             .into_iter()
             .filter_map(|(k, _, class)| match class {
-                GroundsClass::Verify(b) => Some((k, b.proof.accused_keys())),
+                GroundsClass::Verify(b, _) => Some((k, b.proof.accused_keys())),
                 _ => None,
             })
             .collect();

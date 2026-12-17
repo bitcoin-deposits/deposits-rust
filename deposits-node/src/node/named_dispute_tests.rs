@@ -1417,7 +1417,7 @@ async fn convicts(
         causal_chain: vec![],
         proof,
     };
-    let verdict = judge.node.verify_fraud_grounds(&broadcast).await;
+    let verdict = judge.node.verify_fraud_grounds(&broadcast, u64::MAX).await;
     eprintln!("the lapsed challenge against an honest signer: {verdict:?}");
     verdict.is_ok()
 }
