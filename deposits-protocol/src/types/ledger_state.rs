@@ -375,6 +375,19 @@ thread_local! {
     static APPLY_CTX: std::cell::Cell<ApplyCtx> = std::cell::Cell::new(ApplyCtx::default());
 }
 
+/// What of the state before an operation the operation is judged by ([`LedgerState::before`]).
+#[derive(Clone, Debug, Default)]
+pub struct Before {
+    /// The deposit it debits, rotates or charges.
+    deposit: Option<Deposit>,
+    /// The lock it completes or fails.
+    transfer: Option<PendingTransfer>,
+    ruleset: String,
+    quorum_members: Vec<QuorumMember>,
+    /// The whole state, for a `Batch`: its operations are judged one by one from it.
+    batch: Option<Box<LedgerState>>,
+}
+
 /// Run `f` with `ctx` as the apply context (restored afterwards).
 pub fn with_apply_ctx<R>(ctx: ApplyCtx, f: impl FnOnce() -> R) -> R {
     let prev = APPLY_CTX.with(|c| c.replace(ctx));
@@ -2636,8 +2649,15 @@ impl LedgerState {
         authorizer: &impl crate::types::Authorizer,
         current_height: u32,
     ) -> crate::DepositsResult<(Self, Vec<ConformanceViolation>)> {
-        let next = self.apply(operation)?;
-        let violations = next.check_conformance(operation, Some(self), authorizer, current_height);
+        // The state machine reads the height too (an accept's reservation, an exit's expiry). Left
+        // at the caller's context it was 0 in the verifier of a NonConformingUpdate, which then
+        // convicted a credit made after an accept had lapsed (reserve_rules.json `over`).
+        let ctx = ApplyCtx {
+            height: current_height,
+            ..apply_ctx()
+        };
+        let next = with_apply_ctx(ctx, || self.apply(operation))?;
+        let violations = next.check_conformance(operation, &self.before(operation), authorizer, current_height);
         Ok((next, violations))
     }
 
@@ -3036,8 +3056,8 @@ impl LedgerState {
     /// apply unconditionally on the threshold-cosig invariant.
     ///
     /// Mechanically: apply the op speculatively, then run conformance
-    /// against the post-apply state with `Some(pre_state)` so
-    /// pre-state-dependent checks (e.g. `DepositKeyRotate` witness
+    /// against the post-apply state and [`Self::before`] so
+    /// the checks against the state before it (e.g. `DepositKeyRotate` witness
     /// against the OLD descriptor) work. Either step's failure surfaces
     /// as a violation: state-machine errors (invalid transitions) get
     /// wrapped into a `ConformanceViolation::StateMachineRejected`.
@@ -3066,24 +3086,108 @@ impl LedgerState {
             hash: [0u8; 32],
         };
         match with_apply_ctx(ctx, || self.apply(operation)) {
-            Ok(next) => next.check_conformance(operation, Some(self), authorizer, current_height),
+            Ok(next) => next.check_conformance(operation, &self.before(operation), authorizer, current_height),
             Err(e) => vec![ConformanceViolation::StateMachineRejected {
                 detail: format!("{:?}", e),
             }],
         }
     }
 
+    /// What of this state, the one before `op`, [`Self::check_conformance`] judges `op` by. Take it
+    /// before applying `op`: everything that judges an update does, so that they judge the same.
+    ///
+    /// A few entries and no copy of the ledger, but for a `Batch`. The finder used to keep the
+    /// state for a list of operation types only, the rest judged without it: a `FeeCollect` no
+    /// schedule allows, a `TransferComplete` with a witness that does not satisfy its lock, a
+    /// `TransferFail` without its commitment and a `QuorumUpgrade` to a ruleset of another family
+    /// were never found, though the verifier took a proof of each (2026-12-16). Every operation is
+    /// named here: a new one does not compile until it is decided what it needs.
+    pub fn before(&self, op: &crate::messages::LedgerOperation) -> Before {
+        use crate::messages::LedgerOperation as Op;
+        let mut before = Before {
+            ruleset: self.active_ruleset_name.clone(),
+            ..Default::default()
+        };
+        match op {
+            Op::DepositKeyRotate { deposit_id, .. }
+            | Op::InvoiceLock { deposit_id, .. }
+            | Op::OnchainLock { deposit_id, .. }
+            | Op::ExitRequest { deposit_id, .. }
+            | Op::ExitCancel { deposit_id, .. }
+            | Op::FeeCollect { deposit_id, .. }
+            | Op::TransferLock {
+                source_deposit_id: deposit_id,
+                ..
+            } => before.deposit = self.deposits.get(deposit_id).cloned(),
+            Op::TransferComplete { transfer_id, .. } | Op::TransferFail { transfer_id, .. } => {
+                before.transfer = self.pending_transfers.get(transfer_id).cloned()
+            }
+            Op::QuorumUpgrade { .. } => before.quorum_members = self.quorum_members.clone(),
+            Op::Batch(_) => before.batch = Some(Box::new(self.clone())),
+            // Judged by the state after them, and by what the state machine refuses.
+            Op::LedgerOpen { .. }
+            | Op::QuorumBegin { .. }
+            | Op::DormancyNotice { .. }
+            | Op::MigrationCredit { .. }
+            | Op::ObligationRecord { .. }
+            | Op::DormancyAccept { .. }
+            | Op::DepositOpen { .. }
+            | Op::DepositClose { .. }
+            | Op::FeeChange { .. }
+            | Op::InvoiceCredit { .. }
+            | Op::InvoiceFail { .. }
+            | Op::InvoiceFulfill { .. }
+            | Op::OnchainCredit { .. }
+            | Op::OnchainFail { .. }
+            | Op::OnchainFulfill { .. }
+            | Op::QuorumAddMember { .. }
+            | Op::QuorumRemoveMember { .. }
+            | Op::QuorumJoin { .. }
+            | Op::QuorumChallenge { .. }
+            | Op::DisputeEnter { .. }
+            | Op::DisputeArmed { .. }
+            | Op::DisputeAcquire { .. }
+            | Op::DisputeYield { .. }
+            | Op::DeliveryEmbed { .. }
+            | Op::LedgerClose => {}
+        }
+        before
+    }
+
+    /// DEP-16 §Descriptor validity: why no member cosigns `descriptor` onto this ledger, in an
+    /// `operation` of that name. What a cosigner is asked, and what an operator asks itself before it
+    /// promises a deposit a credit: a payment to a deposit that cannot be opened is never credited.
+    pub fn descriptor_refusals(
+        &self,
+        operation: &'static str,
+        descriptor: &str,
+        authorizer: &impl crate::types::Authorizer,
+    ) -> Vec<ConformanceViolation> {
+        let mut why = Vec::new();
+        if let Some(detail) = authorizer.validate_descriptor(descriptor) {
+            why.push(ConformanceViolation::UnparseableDescriptor { operation, detail });
+        }
+        let caps = self.quorum_members.iter().filter_map(|m| m.max_descriptor_bytes);
+        if let Some(max) = caps.min().filter(|max| descriptor.len() as u32 > *max) {
+            why.push(ConformanceViolation::DescriptorTooLarge {
+                actual: descriptor.len(),
+                max,
+            });
+        }
+        why
+    }
+
     /// Check the conformance of this state after an operation was applied.
     ///
-    /// `pre_state` is the state before apply() — needed for DepositKeyRotate
-    /// where the witness must satisfy the old descriptor. Pass `None` to skip
-    /// pre-state-dependent checks.
+    /// `before` is what of the state before apply() the operation is judged by
+    /// ([`Self::before`], taken before applying it): e.g. the descriptor a
+    /// DepositKeyRotate's witness must satisfy.
     ///
     /// Returns an empty vec if the state is conforming.
     pub fn check_conformance(
         &self,
         operation: &crate::messages::LedgerOperation,
-        pre_state: Option<&LedgerState>,
+        before: &Before,
         authorizer: &impl crate::types::Authorizer,
         current_height: u32,
     ) -> Vec<ConformanceViolation> {
@@ -3094,7 +3198,7 @@ impl LedgerState {
         // DEP-02 §Batch: every inner operation is judged exactly as if it stood alone, in
         // order, against the state the ones before it left. Under every ruleset.
         if let LedgerOperation::Batch(ops) = operation {
-            match pre_state {
+            match &before.batch {
                 Some(pre) => violations.extend(pre.check_batch(ops, authorizer, current_height)),
                 // No state to judge the inner operations from: never pass one unjudged.
                 None => violations.push(ConformanceViolation::StateMachineRejected {
@@ -3108,6 +3212,8 @@ impl LedgerState {
         // cap on credits; it is a floor on the vault's split, checked at QuorumBegin. A
         // MigrationCredit is not judged here: it draws on its accept's reservation and is
         // backed by the migration output it records (DEP-20 §8.3), and the receiver owes it.
+        // Nor is a TransferComplete (ruled 2026-12-16): it raises nothing, and judged here it
+        // only kept a ledger already over from paying the recipient of a lock it had cosigned.
         if matches!(operation, LedgerOperation::QuorumBegin { .. }) {
             let obligations = self.total_deposit_balance();
             if self.reserves_amount < obligations {
@@ -3118,9 +3224,7 @@ impl LedgerState {
             }
         }
         match operation {
-            LedgerOperation::InvoiceCredit { .. }
-            | LedgerOperation::OnchainCredit { .. }
-            | LedgerOperation::TransferComplete { .. } => {
+            LedgerOperation::InvoiceCredit { .. } | LedgerOperation::OnchainCredit { .. } => {
                 let obligations = self.total_deposit_balance();
                 if self.reserves_amount < obligations {
                     violations.push(ConformanceViolation::InsufficientReserves {
@@ -3197,9 +3301,8 @@ impl LedgerState {
         //
         // The check needs the deposit's pre-state because apply() has already
         // inserted into seen_nonces by the time conformance runs; comparing against
-        // post-state would always self-match. Without pre_state we skip the check
-        // (it's available on every apply_with_verifier* / apply_signed* path).
-        if let Some(pre) = pre_state {
+        // post-state would always self-match.
+        {
             let (op_name, deposit_id, op_nonce, op_expiry) = match operation {
                 LedgerOperation::InvoiceLock {
                     deposit_id,
@@ -3262,7 +3365,7 @@ impl LedgerState {
                     });
                 }
                 // (b) Replay check: a keyed range lookup, O(log n) in the deposit's set.
-                if let Some(prev_deposit) = pre.deposits.get(deposit_id) {
+                if let Some(prev_deposit) = &before.deposit {
                     let nonce_replayed = prev_deposit.seen_nonces.is_live(op_nonce, current_height);
                     if nonce_replayed {
                         violations.push(ConformanceViolation::NonceReplay {
@@ -3287,25 +3390,7 @@ impl LedgerState {
             _ => None,
         };
         if let Some((op_name, descriptor)) = entering {
-            if let Some(detail) = authorizer.validate_descriptor(descriptor) {
-                violations.push(ConformanceViolation::UnparseableDescriptor {
-                    operation: op_name,
-                    detail,
-                });
-            }
-            if let Some(max) = self
-                .quorum_members
-                .iter()
-                .filter_map(|m| m.max_descriptor_bytes)
-                .min()
-            {
-                if descriptor.len() as u32 > max {
-                    violations.push(ConformanceViolation::DescriptorTooLarge {
-                        actual: descriptor.len(),
-                        max,
-                    });
-                }
-            }
+            violations.extend(self.descriptor_refusals(op_name, descriptor, authorizer));
         }
 
         // FeeCollect: refuse if the operator is firing before the
@@ -3313,14 +3398,13 @@ impl LedgerState {
         // op carries its own observed block_height, so no extra
         // signature plumbing is needed.
         if let LedgerOperation::FeeCollect {
-            deposit_id,
             amount,
             block_height,
             ..
         } = operation
         {
-            if let Some(pre) = pre_state {
-                if let Some(deposit) = pre.deposits.get(deposit_id) {
+            {
+                if let Some(deposit) = &before.deposit {
                     let next_allowed = deposit
                         .last_fee_assessment
                         .saturating_add(deposit.fees.frequency_blocks);
@@ -3358,27 +3442,27 @@ impl LedgerState {
             new_protocol_version,
         } = operation
         {
-            if let Some(pre) = pre_state {
+            {
                 if !ruleset_known(new_protocol_version) {
                     violations.push(ConformanceViolation::UnknownRuleset {
                         name: new_protocol_version.clone(),
                     });
                 } else if reserves_family(new_protocol_version)
-                    != reserves_family(&pre.active_ruleset_name)
+                    != reserves_family(&before.ruleset)
                 {
                     violations.push(ConformanceViolation::RulesetFamilyMismatch {
-                        from: pre.active_ruleset_name.clone(),
+                        from: before.ruleset.clone(),
                         to: new_protocol_version.clone(),
                     });
                 } else {
                     // DEP-18: every current member declared the target.
-                    let declarations: Vec<Vec<String>> = pre
+                    let declarations: Vec<Vec<String>> = before
                         .quorum_members
                         .iter()
                         .map(|m| m.supported_rulesets.clone())
                         .collect();
                     if upgrade_verdict(
-                        &pre.active_ruleset_name,
+                        &before.ruleset,
                         new_protocol_version,
                         &declarations,
                     ) == RulesetVerdict::Unsupported
@@ -3451,19 +3535,19 @@ impl LedgerState {
                     }
                 }
             }
-            LedgerOperation::TransferComplete { transfer_id, .. } => {
+            LedgerOperation::TransferComplete { .. } => {
                 // Phase 5: TransferComplete's script_witness is authorized against the
                 // lock's completion_script — the release descriptor specified at
                 // TransferLock time. apply() has already removed the pending_transfer
                 // entry from `next.pending_transfers` and unwound the lock; we look up
-                // the entry in pre_state to find the completion_script.
+                // the entry in `before` to find the completion_script.
                 //
                 // Without this check, the script_witness on TransferComplete was data
                 // the protocol carried but never enforced — any caller could trigger
                 // a transfer completion regardless of what the lock's release script
                 // required.
-                if let Some(pre) = pre_state {
-                    if let Some(pending) = pre.pending_transfers.get(transfer_id) {
+                {
+                    if let Some(pending) = &before.transfer {
                         if !authorizer.authorize(&pending.completion_script, operation) {
                             violations.push(ConformanceViolation::InvalidWitness {
                                 operation: "TransferComplete",
@@ -3490,17 +3574,17 @@ impl LedgerState {
                     }
                 }
             }
-            LedgerOperation::DepositKeyRotate { deposit_id, .. } => {
+            LedgerOperation::DepositKeyRotate { .. } => {
                 // The witness must satisfy the OLD descriptor (proving authorization to
-                // rotate). apply() already updated the descriptor, so we use pre_state to get
+                // rotate). apply() already updated the descriptor, so we use `before` to get
                 // the old one.
                 //
                 // Phase 4: routed through the dep-16 Authorizer. The signing message is the
                 // dep-17 operation preimage sighash (built from nonce/expiry/op_type/args/
                 // deposit_id), not SHA256(new_descriptor) — replay protection now binds to
                 // the full op shape, not just the candidate descriptor bytes.
-                if let Some(pre) = pre_state {
-                    if let Some(old_deposit) = pre.deposits.get(deposit_id) {
+                {
+                    if let Some(old_deposit) = &before.deposit {
                         if !authorizer.authorize(&old_deposit.descriptor, operation) {
                             violations.push(ConformanceViolation::InvalidWitness {
                                 operation: "DepositKeyRotate",
@@ -3526,7 +3610,7 @@ impl LedgerState {
         //     balance-touching op MUST carry its commitment(s).
         //
         // TransferComplete/TransferFail resolve their deposit_id(s) from the
-        // pending-transfer entry in `pre_state` (apply() has already removed it
+        // pending-transfer entry in `before` (apply() has already removed it
         // from post-state).
         {
             use crate::messages::{BalanceCommitment, LedgerOperation as Op};
@@ -3596,21 +3680,19 @@ impl LedgerState {
                     ..
                 } => obligations.push((*source_deposit_id, commitment, "TransferLock")),
                 Op::TransferFail {
-                    transfer_id,
                     commitment,
                     ..
                 } => {
-                    if let Some(pt) = pre_state.and_then(|p| p.pending_transfers.get(transfer_id)) {
+                    if let Some(pt) = &before.transfer {
                         obligations.push((pt.source_deposit_id, commitment, "TransferFail"));
                     }
                 }
                 Op::TransferComplete {
-                    transfer_id,
                     commitment,
                     dest_commitment,
                     ..
                 } => {
-                    if let Some(pt) = pre_state.and_then(|p| p.pending_transfers.get(transfer_id)) {
+                    if let Some(pt) = &before.transfer {
                         obligations.push((pt.source_deposit_id, commitment, "TransferComplete"));
                         obligations.push((
                             pt.destination_deposit_id,
@@ -3680,7 +3762,8 @@ impl LedgerState {
         for op in ops {
             match with_apply_ctx(ctx, || pre.apply(op)) {
                 Ok(next) => {
-                    violations.extend(next.check_conformance(op, Some(&pre), authorizer, height));
+                    let before = pre.before(op);
+                    violations.extend(next.check_conformance(op, &before, authorizer, height));
                     pre = next;
                 }
                 Err(e) => {

@@ -859,6 +859,8 @@ mod acquisition_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod deposit_depth_tests;
+#[cfg(test)]
 mod recorded_spends;
 #[cfg(test)]
 mod offer_evidence_tests;
@@ -877,6 +879,8 @@ mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
 #[cfg(test)]
+mod whole_read_tests;
+#[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]
 mod event_size_tests;
@@ -884,6 +888,12 @@ mod event_size_tests;
 mod stranger_fuzz;
 #[cfg(test)]
 mod repeat_proof_tests;
+#[cfg(test)]
+mod credit_window_tests;
+#[cfg(test)]
+mod fault_search_tests;
+#[cfg(test)]
+mod ledger_stop_tests;
 #[cfg(test)]
 mod sweep_3_tests;
 #[cfg(test)]

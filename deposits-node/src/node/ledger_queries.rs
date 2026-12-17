@@ -1,3 +1,4 @@
+use super::operations::CREDITING;
 use super::*;
 
 /// What [`Node::credit_offer_output`] did with one payment to an offer's address.
@@ -1134,7 +1135,7 @@ impl Node {
             Some((stxid, svout)) => {
                 let prevout = self
                     .wallet
-                    .splice_prevout(stxid, svout)
+                    .splice_prevout(stxid, svout, self.deposit_depth())
                     .map_err(Error::Protocol)?;
                 let ours = bitcoin::CompressedPublicKey(operator_key);
                 // DEP-20 §8.3: a migration output sits at the vault's own script.
@@ -1680,6 +1681,45 @@ impl Node {
     // Deposit Offer Management (On-Chain Funding)
     // ========================================================================
 
+    /// The longest descriptor we promise a credit under where the quorum declares no shorter limit
+    /// (DEP-08): its `DepositOpen` must still reach the members, encrypted, in one relay event.
+    pub(crate) const MAX_PROMISED_DESCRIPTOR_BYTES: usize = 8192;
+
+    /// Why we promise no credit (an offer, an invoice) to the deposit of `descriptor`. The promise is
+    /// a debt from the moment a payment confirms, and the first credit needs the deposit: one whose
+    /// `DepositOpen` no member cosigns can never be paid, and a payment to it, of any size, convicted
+    /// the operator, or stopped its ledger at the block it was due. A deposit that is open is credited
+    /// whatever its descriptor.
+    pub(crate) fn promised_descriptor_refusal(
+        &self,
+        ledger_id: &str,
+        descriptor: &str,
+    ) -> Option<String> {
+        let ledger = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+        let Some(ledger) = ledger else {
+            return Some("ledger not held".into());
+        };
+        let state = &ledger.read().unwrap().state;
+        if state
+            .deposits
+            .contains_key(&compute_deposit_id(descriptor))
+        {
+            return None;
+        }
+        if descriptor.len() > Self::MAX_PROMISED_DESCRIPTOR_BYTES {
+            return Some(format!(
+                "a descriptor of {} bytes, the most is {}",
+                descriptor.len(),
+                Self::MAX_PROMISED_DESCRIPTOR_BYTES
+            ));
+        }
+        let cosigner = deposits_core::dep16::Dep16Authorizer::new();
+        state
+            .descriptor_refusals("DepositOpen", descriptor, &cosigner)
+            .first()
+            .map(|why| format!("{why:?}"))
+    }
+
     /// Create a deposit offer for on-chain funding
     ///
     /// This creates a signed commitment from the operator to credit a deposit
@@ -1697,6 +1737,9 @@ impl Node {
         blocks_valid: u32,
         fees: Option<FeeStructure>,
     ) -> Result<DepositOffer, Error> {
+        if let Some(why) = self.promised_descriptor_refusal(ledger_id, descriptor) {
+            return Err(Error::Protocol(format!("offer refused: {why}")));
+        }
         // Get current block height
         let current_block = self.wallet.get_block_height()?;
         let deadline_block = current_block + blocks_valid;
@@ -2562,7 +2605,12 @@ impl Node {
             let h = self
                 .wallet
                 .tx_block_height(txid)?
-                .ok_or_else(|| Error::Protocol("funding transaction is unconfirmed".to_string()))?;
+                .ok_or_else(|| {
+                    Error::Protocol(format!(
+                        "not yet: the payment has 0 of {} confirmations",
+                        self.deposit_depth()
+                    ))
+                })?;
             if h > offer.deadline_block {
                 return Err(Error::Protocol(format!(
                     "funding confirmed at {h}, after the offer's deadline {}",
@@ -2597,12 +2645,137 @@ impl Node {
             .clone()
     }
 
+    /// DEP-10 §Depth: the confirmations a payment needs on our network before we credit it, or
+    /// cosign its credit.
+    pub(crate) fn deposit_depth(&self) -> u32 {
+        self.acquisition_confs()
+    }
+
+    /// DEP-10 §Depth, member policy and never judged (whether an update conforms cannot hang on
+    /// how deep a chain was when someone looked): why `op`, which credits the ledger in `state` with
+    /// money from the chain, is not credited yet. An `OnchainCredit` that names a funding address
+    /// must name an output that pays it, worth what is credited or more, [`Self::deposit_depth`]
+    /// deep; one that names none is the operator's own word and is not looked at. A
+    /// `MigrationCredit` of an accept its operator made (DEP-20 §8.3) needs the migration output as
+    /// deep; one it took over with custody is owed whatever became of that output (DEP-06 §Residue),
+    /// and one past the accept's expiry credits nothing. Mirrors cl-deposits' `credit-depth-refusal`.
+    pub(crate) fn credit_depth_refusal(
+        &self,
+        state: &deposits_core::LedgerState,
+        op: &LedgerOperation,
+    ) -> Result<(), String> {
+        use bitcoin::hashes::Hash;
+        let deep = |txid: [u8; 32], vout: u32, spk: &[u8], msats: u64, what: &str| {
+            let (id, depth) = (
+                bitcoin::Txid::from_byte_array(txid),
+                self.deposit_depth(),
+            );
+            let out = self
+                .wallet
+                .get_transaction(id)
+                .map_err(|e| format!("not yet: {what} was not read: {e}"))?
+                .and_then(|t| t.output.get(vout as usize).cloned())
+                .ok_or_else(|| {
+                    format!("not yet: {what}, {id}:{vout}, is not in our chain view")
+                })?;
+            if out.script_pubkey.as_bytes() != spk {
+                return Err(format!(
+                    "refused: {id}:{vout} does not pay the address {what} names"
+                ));
+            }
+            let sats = out.value.to_sat();
+            if sats.saturating_mul(1000) < msats {
+                return Err(format!(
+                    "refused: {id}:{vout} is {sats} sats, less than {msats} msat"
+                ));
+            }
+            match self.tx_confs(id) {
+                n if n < depth => Err(format!("not yet: {what} has {n} of {depth} confirmations")),
+                _ => Ok(()),
+            }
+        };
+        match op {
+            LedgerOperation::Batch(ops) => ops
+                .iter()
+                .try_for_each(|op| self.credit_depth_refusal(state, op)),
+            LedgerOperation::OnchainCredit {
+                txid,
+                vout,
+                amount,
+                funding_address,
+                ..
+            } if !funding_address.is_empty() => {
+                let spk = funding_address
+                    .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                    .map_err(|e| format!("refused: funding address: {e}"))?
+                    .assume_checked()
+                    .script_pubkey();
+                deep(*txid, *vout, spk.as_bytes(), *amount, "the payment")
+            }
+            LedgerOperation::MigrationCredit {
+                source_notice_update,
+                source_qb_update,
+                ..
+            } if state.accept_taken_over().is_none() => {
+                let Some(accept) = &state.dormancy_accept else {
+                    return Ok(()); // the fold refuses it
+                };
+                let ev = deposits_core::types::migration_evidence(
+                    &state.ledger_id,
+                    source_notice_update,
+                    source_qb_update,
+                )?;
+                if !ev.to_us || ev.qb_update.block_height >= accept.expires {
+                    return Ok(());
+                }
+                let owed = ev
+                    .migrated
+                    .iter()
+                    .fold(ev.premium.unwrap_or(0), |n, m| n.saturating_add(m.amount));
+                deep(ev.txid, ev.vout, &accept.spk, owed / 1000 * 1000, "the migration")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// DEP-10 §Depth: a migration accepted is owed its credit within the terms the accept is made
+    /// under (DEP-20 §8.3 *Proof*), and is credited only once it is deep. Where the terms are
+    /// shorter than that takes, accepting one is promising to be late: it is neither accepted nor
+    /// cosigned.
+    pub(crate) fn check_migration_terms(
+        &self,
+        history: &[deposits_core::SignedLedgerUpdate],
+    ) -> Result<(), String> {
+        let terms = deposits_core::fraud::governing_service_response_blocks(history, u64::MAX);
+        let need = deposits_core::fraud::credit_terms(0, self.deposit_depth());
+        if terms < need {
+            return Err(format!(
+                "the ledger's service_response_blocks, {terms}, leave no time to credit a \
+                 migration {} confirmations deep ({need} needed)",
+                self.deposit_depth()
+            ));
+        }
+        Ok(())
+    }
+
     /// DEP-10 §Completion: credit one output that pays `offer`'s address, `sats` confirmed at
     /// `confirmed_at` (the caller read all three from the chain), once. What tells a payment
     /// already credited is the ledger (an `OnchainCredit` naming its txid and vout), never the
     /// offer's record, and the offer's state refuses nothing: one completed by an earlier payment,
     /// expired or cancelled still owes a payment that confirmed by its deadline.
     pub(crate) async fn credit_offer_output(
+        &self,
+        offer: &deposits_core::types::DepositOffer,
+        funding: bitcoin::OutPoint,
+        sats: u64,
+        confirmed_at: u32,
+    ) -> Result<OfferCredit, Error> {
+        CREDITING
+            .scope((), self.credit_offer_output_inner(offer, funding, sats, confirmed_at))
+            .await
+    }
+
+    async fn credit_offer_output_inner(
         &self,
         offer: &deposits_core::types::DepositOffer,
         funding: bitcoin::OutPoint,
@@ -2627,12 +2800,10 @@ impl Node {
         let credited = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers.get(&reserves_id).is_some_and(|l| {
-                deposits_core::fraud::onchain_credit_seq(
-                    &l.read().unwrap().history,
-                    &txid_bytes,
-                    funding.vout,
-                )
-                .is_some()
+                l.read()
+                    .unwrap()
+                    .onchain_credit_seq(&txid_bytes, funding.vout)
+                    .is_some()
             })
         };
         if credited {
@@ -2650,6 +2821,15 @@ impl Node {
                 sats, offer.min_amount_sats
             )));
         }
+        // Before anything is recorded, the deposit it would open included: what a reorganisation
+        // takes back now leaves nothing on the ledger.
+        let confs = (self.wallet.get_block_height()? + 1).saturating_sub(confirmed_at);
+        if confs < self.deposit_depth() {
+            return Err(Error::Protocol(format!(
+                "not yet: the payment has {confs} of {} confirmations",
+                self.deposit_depth()
+            )));
+        }
         // What was paid before we took custody is the residue's to credit (`drive_residue`), whole,
         // where the room below may hold less of it. Tried again here once the residue is settled.
         if self.older_than_custody(&reserves_id, confirmed_at) {
@@ -2661,8 +2841,11 @@ impl Node {
         let credited_amount = sats.min(offer.max_amount_sats);
         // What the room holds; 1 msat of the slack when it holds nothing (promise_policy).
         let full_msat = credited_amount * 1000;
-        let credit_msat = match self.offer_credit_room(offer).map_err(Error::Protocol)? {
-            Some(room) if full_msat > room => room.max(1),
+        let room = self
+            .offer_credit_room(offer, &funding, sats)
+            .map_err(Error::Protocol)?;
+        let credit_msat = match room {
+            Some(r) if full_msat > r.room => r.room.max(1),
             _ => full_msat,
         };
         if credit_msat < full_msat {
@@ -2717,6 +2900,9 @@ impl Node {
                 offer.funding_address.clone(),
             )
             .await?;
+        if let Some(r) = room {
+            super::promise_policy::note_slack(&offer.ledger_id, r.free.saturating_sub(credit_msat));
+        }
         tracing::info!(
             "Completed deposit offer {}: credited {} msats to {} for {}:{}",
             hex::encode(&offer.offer_id[..8]),
@@ -2807,7 +2993,7 @@ impl Node {
         }))
     }
 
-    /// The confirmed, unspent outputs at an offer's address that the ledger has not credited:
+    /// The unspent outputs, [`Self::deposit_depth`] deep, at an offer's address that the ledger has not credited:
     /// the display txid of each. An offer is watched in every state (a second payment to a
     /// completed offer, a payment that confirmed by the deadline of one since expired, are owed as
     /// the first is, DEP-10 §Completion) until [`OFFER_WATCH_PAST_DEADLINE`] blocks past its
@@ -2822,15 +3008,11 @@ impl Node {
             .map_err(|e| Error::Protocol(format!("Invalid funding address: {}", e)))?
             .assume_checked()
             .script_pubkey();
-        let history = {
-            let Some((key, _)) = self.get_ledger_by_ledger_id(&offer.ledger_id) else {
-                return Ok(Vec::new());
-            };
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .get(&key)
-                .map(|l| l.read().unwrap().history.clone())
-                .unwrap_or_default()
+        let Some(ledger) = self
+            .get_ledger_by_ledger_id(&offer.ledger_id)
+            .and_then(|(key, _)| self.handler.ledgers.lock().unwrap().get(&key).cloned())
+        else {
+            return Ok(Vec::new());
         };
         let mut txids = Vec::new();
         for (u, confirmations) in self
@@ -2839,8 +3021,11 @@ impl Node {
             .find_unspent_outputs_at(spk.as_script())?
         {
             let txid = bitcoin::hashes::Hash::to_byte_array(u.outpoint.txid);
-            if confirmations == 0
-                || deposits_core::fraud::onchain_credit_seq(&history, &txid, u.outpoint.vout)
+            if confirmations < self.deposit_depth()
+                || ledger
+                    .read()
+                    .unwrap()
+                    .onchain_credit_seq(&txid, u.outpoint.vout)
                     .is_some()
             {
                 continue;

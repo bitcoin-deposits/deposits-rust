@@ -399,11 +399,7 @@ pub fn record_response_sent(action: &str, success: bool) {
 /// Record a response sent via Nostr, tagged by ledger.
 pub fn record_response_sent_for_ledger(action: &str, ledger_id: &str, success: bool) {
     let status = if success { "success" } else { "error" };
-    let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
-    } else {
-        ledger_id
-    };
+    let short_id = crate::nostr::short(ledger_id, 8);
     counter!("nostr_responses_by_ledger_total",
         "action" => action.to_string(),
         "ledger_id" => short_id.to_string(),
@@ -426,11 +422,7 @@ pub fn record_response_received(action: &str, success: bool) {
 /// This is the definitive "transfer throughput" metric — one increment per
 /// completed transfer on this operator's ledger.
 pub fn record_transfer_completed(ledger_id: &str) {
-    let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
-    } else {
-        ledger_id
-    };
+    let short_id = crate::nostr::short(ledger_id, 8);
     counter!("deposits_transfers_completed_total", "ledger_id" => short_id.to_string())
         .increment(1);
 }
@@ -462,11 +454,7 @@ pub fn record_request_duration(action: &str, duration: Duration) {
 /// Record request processing time (node-side time to handle a request).
 pub fn record_request_processing(action: &str, ledger_id: &str, success: bool, duration: Duration) {
     let status = if success { "success" } else { "error" };
-    let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
-    } else {
-        ledger_id
-    };
+    let short_id = crate::nostr::short(ledger_id, 8);
     histogram!("nostr_request_processing_seconds",
         "action" => action.to_string(),
         "ledger_id" => short_id.to_string(),
@@ -509,11 +497,7 @@ pub fn record_ledger_operation(op_type: &str) {
 /// Set the history length (sequence number) for a ledger.
 pub fn set_ledger_history_length(ledger_id: &str, length: usize) {
     // Use first 16 chars of ledger_id as label to keep cardinality reasonable
-    let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
-    } else {
-        ledger_id
-    };
+    let short_id = crate::nostr::short(ledger_id, 8);
     gauge!("ledger_history_length", "ledger_id" => short_id.to_string()).set(length as f64);
 }
 
@@ -539,11 +523,7 @@ pub fn set_total_deposit_balance_sats(amount: u64) {
 /// Set the balance for a specific ledger in satoshis.
 pub fn set_ledger_deposit_balance_sats(ledger_id: &str, amount: u64) {
     // Use first 16 chars of ledger_id as label to keep cardinality reasonable
-    let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
-    } else {
-        ledger_id
-    };
+    let short_id = crate::nostr::short(ledger_id, 8);
     gauge!("deposit_ledger_balance_sats", "ledger_id" => short_id.to_string()).set(amount as f64);
 }
 
@@ -609,11 +589,7 @@ pub fn record_cosign_freshness_recovery(outcome: &str) {
 
 /// Set the validated tip (highest validated seq) for a ledger in the event store.
 pub fn set_event_store_validated_tip(ledger_id: &str, tip: u64) {
-    let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
-    } else {
-        ledger_id
-    };
+    let short_id = crate::nostr::short(ledger_id, 8);
     gauge!("event_store_validated_tip", "ledger_id" => short_id.to_string()).set(tip as f64);
 }
 

@@ -1120,19 +1120,26 @@ impl Node {
         });
         let floor = collateral_floor_bps(&state.next_quorum_members);
         let (owed, _) = self.acquisition_owed(ledger_id).await?;
-        let slack = super::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
-        let least = least_vault_sats(owed.saturating_add(slack), floor);
         let to = plan
             .vault
             .output(&self.node_id, network)
             .map_err(protocol)?
             .script_pubkey();
         let feerate = self.wallet.median_feerate(height).unwrap_or(2).max(2);
-        let (mut fee, need) = spend_fee(plan.sats, least, feerate, vbytes, plan.fee);
-        let coin = match need {
-            Some(n) => self.acquisition_coin(ledger_id, plan, n).await?,
-            None => None,
-        };
+        // The slack is wanted beside what is owed, not owed: with no coin of ours to pay for it, go
+        // without.
+        let (mut least, mut fee, mut need, mut coin) = (0, 0, None, None);
+        for slack in [super::promise_policy::repeat_credit_slack_msat(), 0] {
+            least = least_vault_sats(owed.saturating_add(slack), floor);
+            (fee, need) = spend_fee(plan.sats, least, feerate, vbytes, plan.fee);
+            coin = match need {
+                Some(n) => self.acquisition_coin(ledger_id, plan, n).await?,
+                None => None,
+            };
+            if need.is_none() || coin.is_some() {
+                break;
+            }
+        }
         let mut value = match (need, coin) {
             (None, _) => plan.sats - fee,
             (Some(_), Some(_)) => plan.sats.max(least),

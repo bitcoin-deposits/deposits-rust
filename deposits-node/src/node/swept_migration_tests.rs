@@ -9,7 +9,7 @@ use deposits_core::{TlvDecode, TlvEncode};
 
 /// A source's chain whose `DormancyNotice` carries `accept`, and whose `QuorumBegin`, its last
 /// update, migrates `entry` to `to`, at output 0 of `made`; both around `height`.
-pub(super) fn migrated(
+pub(in crate::node) fn migrated(
     accept: &SignedLedgerUpdate,
     to: bitcoin::secp256k1::PublicKey,
     manifest_hash: [u8; 32],

@@ -940,7 +940,7 @@ impl Node {
             LedgerOperation::QuorumBegin {
                 splice_in_outpoint: Some((stxid, svout)),
                 ..
-            } => match self.wallet.splice_prevout(*stxid, *svout) {
+            } => match self.wallet.splice_prevout(*stxid, *svout, 1) {
                 Ok(p) => Some(p),
                 Err(e) => return refuse(e),
             },

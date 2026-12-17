@@ -1000,6 +1000,28 @@ impl Node {
                         );
                     }
 
+                    // DEP-10 §Depth: money from the chain is credited once it is deep.
+                    if matches!(
+                        operation,
+                        LedgerOperation::OnchainCredit { .. }
+                            | LedgerOperation::MigrationCredit { .. }
+                            | LedgerOperation::Batch(_)
+                    ) {
+                        let state = {
+                            let ledgers = self.handler.ledgers.lock().unwrap();
+                            ledgers
+                                .get(&request.ledger_id)
+                                .map(|arc| arc.read().unwrap().state.clone())
+                        };
+                        let Some(state) = state else {
+                            return (false, None, Some("ledger not locally held".into()));
+                        };
+                        if let Err(msg) = self.credit_depth_refusal(&state, &operation) {
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
+                        }
+                    }
+
                     // For QuorumBegin, verify the referenced reserves outpoint
                     // exists on-chain, is unspent, has enough confirmations,
                     // and carries the declared value. Without this, a
@@ -1106,6 +1128,11 @@ impl Node {
                         ..
                     } = &operation
                     {
+                        let terms = self.complete_ledger_history(&request.ledger_id);
+                        if let Err(msg) = self.check_migration_terms(&terms) {
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
+                        }
                         // DEP-20 §8.3: the accept names our current vault script.
                         let vault_spk = {
                             let ledgers = self.handler.ledgers.lock().unwrap();
@@ -1232,7 +1259,9 @@ impl Node {
                             LedgerOperation::QuorumBegin {
                                 splice_in_outpoint: Some((stxid, svout)),
                                 ..
-                            } => match self.wallet.splice_prevout(*stxid, *svout) {
+                            } => match self
+                                .wallet
+                                .splice_prevout(*stxid, *svout, self.deposit_depth()) {
                                 Ok(p) => Some(p),
                                 Err(e) => {
                                     tracing::warn!("Refusing cosign: {}", e);

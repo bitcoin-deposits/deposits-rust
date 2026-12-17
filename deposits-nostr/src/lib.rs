@@ -393,6 +393,9 @@ pub fn delegation_names_at(
 pub const ANSWERS_PER_MEMBER: usize = 64;
 /// How many are read of everyone who is not a member, together.
 pub const ANSWERS_OF_OTHERS: usize = 32;
+/// And at most about this much of one member's. The longest on record, all the pieces of one spend's
+/// answer together, are 98 KB.
+pub const ANSWER_BYTES_PER_MEMBER: usize = 16 * 1024 * 1024;
 
 /// The most base64 of updates one challenge answer carries: its event stays within the 64 KB that
 /// common relays take and the 70 KB that a reader on an older build still sees.
@@ -477,6 +480,103 @@ pub fn read_limits() -> RelayLimits {
 pub fn client(keys: Keys) -> Client {
     let opts = Options::default().relay_limits(read_limits());
     Client::builder().signer(keys).opts(opts).build()
+}
+
+/// What [`read_whole`] read. `finished`: there is no more; else the bounds given were reached.
+pub struct WholeRead {
+    pub events: Vec<Event>,
+    pub finished: bool,
+}
+
+/// The stored events matching `base`, newest first, at most about `max_events` and `max_bytes` of
+/// them from each connected relay. `Err` when a relay did not finish, or none is connected: that is
+/// no answer. The pool's own `fetch_events` says `Ok` then, with whatever had come.
+///
+/// Anyone can publish events of megabytes under a ledger's tag, and a page of those never comes
+/// whole in the time it has: a read starts with a small page, which grows while pages come fast and
+/// shrinks when one is cut, so what is older is reached. (Not a large one first: a relay goes on
+/// sending a page we gave up on, and the next waits behind it.)
+pub async fn read_whole(
+    client: &Client,
+    base: &Filter,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<WholeRead, Error> {
+    const PAGE_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+    let cut = |why: &str| Error::Nostr(format!("relay read not finished: {why}"));
+    let mut out = WholeRead { events: Vec::new(), finished: true };
+    let mut seen = std::collections::HashSet::new();
+    let mut asked = false;
+    for relay in client.relays().await.into_values() {
+        if !relay.is_connected() {
+            continue;
+        }
+        asked = true;
+        let (mut here, mut bytes) = (std::collections::HashSet::new(), 0);
+        let mut until: Option<Timestamp> = None;
+        let (mut page, mut stuck) = (8usize, false);
+        loop {
+            if here.len() >= max_events || bytes >= max_bytes {
+                out.finished = false;
+                break;
+            }
+            let limit = page.min(max_events - here.len() + 1);
+            let mut f = base.clone().limit(limit);
+            if let Some(t) = until {
+                f = f.until(t);
+            }
+            let asked_at = std::time::Instant::now();
+            let Ok(got) = relay
+                .fetch_events(vec![f], PAGE_TIME, nostr_sdk::FilterOptions::ExitOnEOSE)
+                .await
+            else {
+                if stuck && relay.is_connected() {
+                    out.finished = false;
+                    break;
+                }
+                if limit <= 1 || !relay.is_connected() {
+                    return Err(cut("a page was cut"));
+                }
+                page = (limit / 4).max(1);
+                continue;
+            };
+            let Some(oldest) = got.iter().map(|e| e.created_at).min() else {
+                break;
+            };
+            let (n, mut fresh) = (got.len(), false);
+            for e in got {
+                if here.insert(e.id) {
+                    fresh = true;
+                    bytes += e.content.len();
+                    if seen.insert(e.id) {
+                        out.events.push(e);
+                    }
+                }
+            }
+            if fresh {
+                until = Some(oldest);
+                stuck = false;
+                if asked_at.elapsed() < PAGE_TIME / 8 {
+                    page = (page * 4).min(512);
+                }
+            } else if n < limit {
+                break;
+            } else if page < 4096 {
+                // One second fills the page: anyone can date as many events into it as they like,
+                // and what else is in it must not be passed over.
+                page *= 4;
+                stuck = true;
+            } else {
+                out.finished = false;
+                break;
+            }
+        }
+    }
+    if asked {
+        Ok(out)
+    } else {
+        Err(cut("no relay is connected"))
+    }
 }
 
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
@@ -4333,21 +4433,23 @@ impl NostrTransport {
                 .kind(Kind::Custom(KIND_CHALLENGE_ANSWER))
                 .custom_tag(TAG_LEDGER_REQ, [ledger_id])
         };
-        let mut filters: Vec<Filter> = members
-            .iter()
-            .map(|m| of().author(*m).limit(ANSWERS_PER_MEMBER))
-            .collect();
-        filters.push(of().limit(ANSWERS_OF_OTHERS));
         let mut events: Vec<Event> = Vec::new();
-        // A relay refuses a request of too many filters (strfry's default is 200, others' 10).
-        for chunk in filters.chunks(10) {
-            let got = self
-                .client
-                .fetch_events(chunk.to_vec(), Some(std::time::Duration::from_secs(10)))
-                .await
-                .map_err(|e| Error::Nostr(format!("Failed to fetch challenge answers: {}", e)))?;
-            events.extend(got.into_iter());
+        // Each member's by itself, and finished: asked together, and with everyone else's, 32
+        // large answers of a stranger's ran out the time before an honest signer's one came, and a
+        // judge that takes a cut read for "nobody answered" accuses it. What a member publishes
+        // past its bounds is its own loss: a thief's flood must not hold off the verdict either.
+        for m in &members {
+            let f = of().author(*m);
+            let got = read_whole(&self.client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
+            events.extend(got.events);
         }
+        // Nor may a stranger's: theirs are read as far as they come.
+        let others = self
+            .client
+            .fetch_events(vec![of().limit(ANSWERS_OF_OTHERS)], Some(std::time::Duration::from_secs(5)))
+            .await
+            .map_err(|e| Error::Nostr(format!("Failed to fetch challenge answers: {}", e)))?;
+        events.extend(others.into_iter());
         Ok(bounded_answers(events, &members, ledger_id))
     }
 
@@ -5184,7 +5286,7 @@ impl NostrTransport {
 
     /// Every update the relays hold for `ledger_id` at exactly `seq` (any signer: the operator's
     /// and every member's fork branch), filtered relay-side by `#d` and `#n`. `Err` when the
-    /// query itself failed, so a caller deciding whether WE ever signed something at this
+    /// relays did not finish, or none is connected, so a caller deciding whether WE ever signed something at this
     /// sequence can tell "the relays hold none" from "we could not ask".
     pub async fn fetch_ledger_updates_at_seq(
         &self,
@@ -5196,11 +5298,11 @@ impl NostrTransport {
             .kind(Kind::Custom(KIND_LEDGER_UPDATE))
             .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
             .custom_tag(TAG_SEQUENCE, [seq.to_string()]);
-        let events = self
-            .history_client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch updates at seq {}: {}", seq, e)))?;
+        let read = read_whole(&self.history_client, &filter, 5_000, 256 * 1024 * 1024).await?;
+        if !read.finished {
+            return Err(Error::Nostr(format!("more updates at seq {seq} than we read")));
+        }
+        let events = read.events;
         let mut updates = Vec::new();
         for event in events.iter() {
             if let Ok(bytes) = BASE64.decode(&event.content) {
@@ -6100,6 +6202,11 @@ impl NostrTransport {
                 }
             })
             .ok_or_else(|| Error::Nostr("Missing action tag in ledger request".to_string()))?;
+        // An id is hex, and its first characters are cut off for logs all over the handlers: inside
+        // a longer character that is a panic, and the request's handler gone.
+        if !ledger_id.is_ascii() {
+            return Err(Error::Nostr("the request's ledger id is not one".to_string()));
+        }
 
         // Extract DEP-04 subkey delegation tags, if present:
         //   ["v",  "<account xonly hex>"]

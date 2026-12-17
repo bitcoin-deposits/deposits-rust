@@ -248,3 +248,102 @@ async fn an_unsigned_offer_open_at_the_upgrade_is_credited() {
     node.auto_complete_deposits().await;
     assert_eq!(q.balance(), before + 3_000_000);
 }
+
+/// Signed offers (DEP-10 §Offers) and deposit depth (§Depth) together. The operator's signature leaves
+/// it before any member answers; the payment confirms on the offer's last block, and a member cosigns
+/// while it is five deep. The wait convicts nobody; an operator that lets the terms pass is convicted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_signed_before_its_payment_is_deep_is_owed_and_the_wait_convicts_nobody() {
+    let q = Quorum::new().await;
+    let node = &q.op.node;
+    for n in std::iter::once(&q.op).chain(&q.ms) {
+        let mut all = super::acquire_rotation::TEST_CONFS.lock().unwrap();
+        all.insert(n.node.data_dir.clone(), 6);
+    }
+    let all: Vec<_> = std::iter::once(&q.op).chain(&q.ms).collect();
+    let descriptor = format!("pk({})", kp(99).public_key());
+    let offer = node
+        .create_deposit_offer(&q.id, &descriptor, 4000, 1000, 10, None)
+        .unwrap();
+    node.request_offer_cosign(&"ab".repeat(32), &offer)
+        .await
+        .expect_err("nobody cosigns");
+    let address = offer.funding_address.parse::<Address<_>>().unwrap();
+    while q.net.chain.tip() < offer.deadline_block {
+        q.net.mine(1, &all);
+        node.auto_complete_deposits().await;
+    }
+    let paid = q
+        .net
+        .chain
+        .fund(address.assume_checked().script_pubkey(), 3000);
+    let at = q.net.chain.tip();
+    assert_eq!(at, offer.deadline_block);
+    let before = q.balance();
+    let id = &q.id;
+    let stranger = |seed: u8| {
+        let d = format!("pk({})", kp(seed).public_key());
+        async move { node.open_deposit(id, &d, None, None, false).await.unwrap() }
+    };
+    let judged = |history: &[deposits_core::SignedLedgerUpdate]| {
+        let mut proof = FraudProof {
+            proof_type: deposits_core::fraud::FraudProofType::UncreditedOnchainPayment,
+            accused: q.op.pk().to_string(),
+            ledger_id: q.id.clone(),
+            evidence: FraudEvidence::UncreditedOnchain {
+                offer_id: hex::encode(offer.offer_id),
+                deposit_id: hex::encode(offer.deposit_id),
+                descriptor: descriptor.clone(),
+                funding_address: offer.funding_address.clone(),
+                accused_operator_pubkey: q.op.pk().to_string(),
+                deadline_block: offer.deadline_block,
+                cosigner_pubkey: String::new(),
+                cosigner_ledger_hash: hex::encode([6; 32]),
+                cosign_signature: String::new(),
+                txid: hex::encode(paid.txid.to_byte_array()),
+                vout: paid.vout,
+                amount_sats: 3000,
+                confirmed_at_block_hash: super::test_net::FakeChain::hash_at(at),
+                required_confirmations: 6,
+                proof_sequence: history.last().unwrap().sequence_number,
+                min_sats: Some(offer.min_amount_sats),
+                max_sats: Some(offer.max_amount_sats),
+                operator_signature: Some(hex::encode(offer.operator_signature)),
+            },
+        };
+        // the member signs over the signature the operator gave the offer
+        sign_offer_evidence(&mut proof, &q.op.kp, &q.ms[0].kp, true);
+        deposits_core::fraud::verify_uncredited_onchain(&proof, history, &*q.ms[0].node.wallet)
+    };
+    node.auto_complete_deposits().await;
+    for _ in 0..4 {
+        q.net.mine(1, &all);
+        node.auto_complete_deposits().await;
+    }
+    stranger(60).await;
+    let early = q.op.ledger(&q.id).history;
+    let why = judged(&early).unwrap_err();
+    assert!(why.contains("only 4 blocks past"), "{why}");
+    assert_eq!(q.balance(), before, "credited five deep");
+
+    // the terms pass, and no pass of the watch among them
+    q.net.mine(80, &all);
+    stranger(61).await;
+    let history = q.op.ledger(&q.id).history;
+    assert_eq!(q.balance(), before + 3_000_000);
+    let why = judged(&history).unwrap_err();
+    assert!(why.contains("did credit"), "{why}");
+
+    // the same operator, had it signed on and left the payment out
+    let left_out = |height| {
+        let mut h = early.clone();
+        let mut next = h.last().unwrap().clone();
+        next.previous_hash = next.chain_hash();
+        next.sequence_number += 1;
+        next.block_height = height;
+        h.push(next);
+        judged(&h)
+    };
+    assert!(left_out(at + 71).is_err());
+    assert_eq!(left_out(at + 72), Ok(3000));
+}

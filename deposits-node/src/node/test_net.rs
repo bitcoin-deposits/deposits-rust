@@ -423,7 +423,16 @@ fn altered_copies(e: &nostr_sdk::Event) -> Vec<nostr_sdk::Event> {
         .collect()
 }
 
+/// One that holds `events` and sends `rate` bytes a second on each connection.
+pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -> String {
+    spawn_relay_at(events, usize::MAX, rate).await
+}
+
 async fn spawn_relay_holding(events: Vec<nostr_sdk::Event>, max: usize) -> String {
+    spawn_relay_at(events, max, u64::MAX).await
+}
+
+async fn spawn_relay_at(events: Vec<nostr_sdk::Event>, max: usize, rate: u64) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
@@ -489,6 +498,10 @@ async fn spawn_relay_holding(events: Vec<nostr_sdk::Event>, max: usize) -> Strin
                                     };
                                     for e in had {
                                         let m = RelayMessage::event(subscription_id.clone(), e);
+                                        let wait = m.as_json().len() as u64 * 1000 / rate;
+                                        if wait > 0 {
+                                            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                                        }
                                         if out.send(Ws::Text(m.as_json().into())).await.is_err() { return }
                                     }
                                     let eose = RelayMessage::eose(subscription_id.clone());
