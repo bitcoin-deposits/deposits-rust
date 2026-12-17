@@ -1,8 +1,11 @@
-//! DEP-10 offer cosign digest, pinned by the vector shared with cl-deposits
+//! DEP-10: what an operator and a member sign of an offer (`signed_offer.json`, cl-deposits'), and
+//! what a member signed before operators signed theirs: the digest, pinned by the vector shared with cl-deposits
 //! (inspect/vectors/offer_cosign.txt there). REGEN_VECTORS=1 rewrites it.
 
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
-use deposits_core::signature_utils::offer_cosign_signing_message;
+use deposits_core::signature_utils::{
+    offer_cosign_signing_message, offer_digest, schnorr_verifies, signed_offer_cosign_digest,
+};
 
 #[test]
 fn offer_cosign_vector_is_pinned() {
@@ -59,4 +62,40 @@ fn offer_cosign_vector_is_pinned() {
         text,
         "regenerate with REGEN_VECTORS=1"
     );
+}
+
+#[test]
+fn signed_offers_match_cl() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/signed_offer.json")).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for c in cases {
+        fn bytes<const N: usize>(v: &serde_json::Value) -> [u8; N] {
+            hex::decode(v.as_str().unwrap()).unwrap().try_into().unwrap()
+        }
+        let (name, number) = (&c["name"], |k: &str| c[k].as_u64().unwrap());
+        let key = |k: &str| c[k].as_str().unwrap().parse::<PublicKey>().unwrap();
+        let terms = offer_digest(
+            c["ledger_id"].as_str().unwrap(),
+            &bytes(&c["offer_id"]),
+            &bytes(&c["deposit_id"]),
+            c["funding_address"].as_str().unwrap(),
+            number("deadline_block") as u32,
+            number("min_sats"),
+            number("max_sats"),
+        );
+        assert_eq!(terms, bytes(&c["offer_digest"]), "{name}");
+        let sig: [u8; 64] = bytes(&c["operator_signature"]);
+        assert!(schnorr_verifies(&key("operator_id"), &terms, &sig), "{name}");
+        let digest = signed_offer_cosign_digest(
+            &terms,
+            &key("operator_id"),
+            &sig,
+            &bytes(&c["member_ledger_hash"]),
+        );
+        assert_eq!(digest, bytes(&c["cosign_digest"]), "{name}");
+        let cosig: [u8; 64] = bytes(&c["cosign_signature"]);
+        assert!(schnorr_verifies(&key("cosigner_pubkey"), &digest, &cosig), "{name}");
+    }
 }
