@@ -1503,9 +1503,9 @@ async fn a_replica_is_never_cut_to_the_beginning_a_relay_returns() {
 }
 
 /// Custody moved: the replica follows the winner, in memory and on disk, on top of what it held,
-/// though the relay has lost the ledger's middle; its longer log is kept.
+/// though it reached further; what its log held past the fork point is set aside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_longer_replica_follows_the_winner_and_its_log_is_kept() {
+async fn a_longer_replica_follows_the_winner_and_the_rest_is_set_aside() {
     let mut w = World::new(4, 2_000_000_000, 49_000_000).await;
     let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
     let lvs = w.chain.ops().iter().position(enters).unwrap();
@@ -1524,6 +1524,8 @@ async fn a_longer_replica_follows_the_winner_and_its_log_is_kept() {
     let _ = std::fs::remove_file(dir.join(format!("{}.jsonl", w.id)));
     m.node.handler.forget_persisted(&w.id);
     m.node.handler.persist_ledger_to_disk(&w.id).unwrap();
+    let replica = || m.node.handler.ledgers.lock().unwrap()[&w.id].clone();
+    let before = replica();
     for _ in 0..20 {
         let _ = m.node.reimport_joined_ledger(&w.id).await;
         if m.ledger(&w.id).state.operator_key == w.w.pk() {
@@ -1531,17 +1533,20 @@ async fn a_longer_replica_follows_the_winner_and_its_log_is_kept() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    // The ledger's actor holds this very replica: on another, what it applied showed nowhere, and
+    // the member refused every later cosign as stale (signet's A, G and K in a rehearsal).
+    assert!(std::sync::Arc::ptr_eq(&before, &replica()));
     let chain = |us: &[deposits_core::SignedLedgerUpdate]| -> Vec<[u8; 32]> {
         us.iter().map(|u| u.chain_hash()).collect()
     };
     let on_disk = m.node.handler.read_persisted_history_prefix(&w.id, 10_000);
     assert_eq!(chain(&m.ledger(&w.id).history), chain(&w.chain.updates));
     assert_eq!(chain(&on_disk.unwrap()), chain(&w.chain.updates));
-    let kept = format!("{}.jsonl.kept-{}-", w.id, deposed.updates.len() - 1);
-    assert!(std::fs::read_dir(dir).unwrap().any(|e| {
-        let name = e.unwrap().file_name();
-        name.to_string_lossy().starts_with(&kept)
-    }));
+    let cut = format!("{}.jsonl.cut-{lvs}-{}-", w.id, deposed.updates.len() - 1);
+    let mut names = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name());
+    assert!(names.any(|n| n.to_string_lossy().starts_with(&cut)));
 }
 
 /// What may replace a replica: one that goes on from it, one that custody moved to by an acquire

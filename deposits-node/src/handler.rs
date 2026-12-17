@@ -1135,44 +1135,6 @@ impl DepositsHandler {
     ///  - Subsequent lines: SignedLedgerUpdate (type: "Update")
     ///
     /// Parse a single JSONL file into a Ledger.
-    /// The sequence of the first `Update` row of the log at `path`.
-    fn head_update_seq(path: &std::path::Path) -> Option<u64> {
-        use std::io::BufRead;
-        let f = std::io::BufReader::new(fs::File::open(path).ok()?);
-        f.lines().map_while(Result::ok).find_map(|l| {
-            match serde_json::from_str(l.starts_with("{\"type\":\"Update\"").then_some(&l)?) {
-                Ok(LedgerLogRow::Update(u)) => Some(u.sequence_number),
-                _ => None,
-            }
-        })
-    }
-
-    /// The newest `Update` row of the log at `path`, looking further back until there is one.
-    fn tail_update(path: &std::path::Path) -> Option<SignedLedgerUpdate> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = fs::File::open(path).ok()?;
-        let len = f.metadata().ok()?.len();
-        let mut tail: u64 = 8 * 1024 * 1024;
-        loop {
-            let from = len.saturating_sub(tail);
-            f.seek(SeekFrom::Start(from)).ok()?;
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf).ok()?;
-            let newest = String::from_utf8_lossy(&buf)
-                .lines()
-                .filter(|l| l.starts_with("{\"type\":\"Update\""))
-                .filter_map(|l| match serde_json::from_str(l) {
-                    Ok(LedgerLogRow::Update(u)) => Some(u),
-                    _ => None,
-                })
-                .max_by_key(|u| u.sequence_number);
-            if newest.is_some() || from == 0 {
-                return newest;
-            }
-            tail *= 4;
-        }
-    }
-
     /// The highest `sequence_number` among the `Update` rows in the last few
     /// megabytes of a ledger log, without parsing the file. `None` when the tail
     /// holds no `Update` row (or the file cannot be read).
@@ -3315,7 +3277,7 @@ impl DepositsHandler {
         }
         drop(writer);
         if replaces {
-            if let Err(e) = Self::keep_if_shortened(&ledger_file, &ledger.history[start..]) {
+            if let Err(e) = Self::set_aside_cut(&ledger_file, &tmp_file) {
                 let _ = fs::remove_file(&tmp_file);
                 return Err(format!(
                     "{}: rewriting its log would lose updates, and the old log could not be set \
@@ -3346,43 +3308,97 @@ impl DepositsHandler {
         Ok(())
     }
 
-    /// Before `written` takes the place of the log at `path`: when the log runs past it, or starts
-    /// below it, the log is kept beside it as `<id>.jsonl.kept-<its last sequence>-<that update's
-    /// chain hash>`, whatever the reason for the rewrite. (A replica of 722 081 updates was once
-    /// rewritten as its first 12 423: signet, 2026-12-15.)
-    fn keep_if_shortened(
-        path: &std::path::Path,
-        written: &[SignedLedgerUpdate],
-    ) -> std::io::Result<()> {
-        let Some(last) = Self::tail_update(path) else {
-            return Ok(());
-        };
-        let head = Self::head_update_seq(path);
-        let shorter = written.last().is_none_or(|w| w.sequence_number < last.sequence_number)
-            || written.first().map(|w| w.sequence_number) > head;
-        if !shorter {
-            return Ok(());
+    /// Before the log at `new` takes the place of the one at `path`: the updates only the old one
+    /// holds are set aside, with their `CreatedAt` rows, as `<id>.jsonl.cut-<first>-<last>-<hash of
+    /// the file>`, whatever the reason for the rewrite. The old log is, at each sequence, the row
+    /// set aside, else the new log's. (A replica of 722 081 updates was once rewritten as its first
+    /// 12 423: signet, 2026-12-15.) Only those rows, not the whole old log: every member that
+    /// follows a winner rewrites one, 50 GB over signet's nodes at once.
+    fn set_aside_cut(path: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
+        use bitcoin::hashes::{sha256, Hash, HashEngine};
+        use std::io::{BufRead, Write};
+        const UPDATE: &str = "{\"type\":\"Update\"";
+        fn field<'l>(line: &'l str, key: &str) -> Option<&'l str> {
+            let rest = &line[line.find(key)? + key.len()..];
+            rest.split(['"', ',', '}']).next()
         }
-        let kept = path.with_extension(format!(
-            "jsonl.kept-{}-{}",
-            last.sequence_number,
-            hex::encode(&last.chain_hash()[..8])
-        ));
+        fn seq(line: &str) -> Option<u64> {
+            field(line, "\"sequence_number\":")?.parse().ok()
+        }
+        let lines = |p: &std::path::Path| -> std::io::Result<_> {
+            let f = std::io::BufReader::with_capacity(1 << 20, fs::File::open(p)?);
+            Ok(f.lines())
+        };
+        let tmp = path.with_extension("jsonl.cut.tmp");
+        let mut out = std::io::BufWriter::new(fs::File::create(&tmp)?);
+        let mut hash = sha256::Hash::engine();
+        let mut put = |line: &str| -> std::io::Result<()> {
+            hash.input(line.as_bytes());
+            hash.input(b"\n");
+            writeln!(out, "{line}")
+        };
+        // Both are in sequence order; a row of the old one out of order is set aside too.
+        let mut written = lines(new)?.filter(|l| !matches!(l, Ok(l) if !l.starts_with(UPDATE)));
+        let mut at = written.next().transpose()?;
+        let mut cut: Option<(u64, u64)> = None;
+        let mut hashes = std::collections::HashSet::new();
+        for line in lines(path)? {
+            let line = line?;
+            if !line.starts_with(UPDATE) {
+                continue;
+            }
+            // a torn last row is no update
+            let Some(s) = seq(&line) else { continue };
+            while at.as_deref().is_some_and(|l| seq(l) < Some(s)) {
+                at = written.next().transpose()?;
+            }
+            if at.as_deref() == Some(line.as_str()) {
+                continue;
+            }
+            let update = |l: &str| match serde_json::from_str(l) {
+                Ok(LedgerLogRow::Update(u)) => Some(u),
+                _ => None,
+            };
+            let Some(u) = update(&line) else { continue };
+            // The same update, written with its cosignatures in another order.
+            if at
+                .as_deref()
+                .and_then(update)
+                .is_some_and(|n| n.chain_hash() == u.chain_hash())
+            {
+                continue;
+            }
+            hashes.insert(hex::encode(u.content_hash));
+            cut = Some(cut.map_or((s, s), |(a, b)| (a.min(s), b.max(s))));
+            put(&line)?;
+        }
+        let Some((first, last)) = cut else {
+            drop(out);
+            return fs::remove_file(&tmp);
+        };
+        for line in lines(path)? {
+            let line = line?;
+            if line.starts_with("{\"type\":\"CreatedAt\"")
+                && field(&line, "\"content_hash\":\"").is_some_and(|h| hashes.contains(h))
+            {
+                put(&line)?;
+            }
+        }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        let id = hex::encode(&sha256::Hash::from_engine(hash).to_byte_array()[..8]);
+        let kept = path.with_extension(format!("jsonl.cut-{first}-{last}-{id}"));
         tracing::error!(
-            "{}: the log being written holds seqs {:?}..{:?}, the one on disk {:?}..{}: keeping the \
-             old one as {}",
+            "{}: the log being written lacks {} update(s) of the one on disk, seqs {}..{}: set aside \
+             as {}",
             path.display(),
-            written.first().map(|w| w.sequence_number),
-            written.last().map(|w| w.sequence_number),
-            head,
-            last.sequence_number,
+            hashes.len(),
+            first,
+            last,
             kept.display()
         );
-        // A link, not a copy: the rename then replaces only the name.
-        match fs::hard_link(path, &kept) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            r => r,
-        }
+        fs::rename(&tmp, &kept)?;
+        path.parent().map_or(Ok(()), sync_dir)
     }
 
     // Keep old signature for callers that pass owned data
@@ -4852,35 +4868,61 @@ mod tests {
         }
     }
 
-    /// A log that would be rewritten shorter, or without its beginning, is kept beside the new one.
+    /// A log rewritten without some of its updates (its end, its beginning, or a branch of it) loses
+    /// none: those set aside and the new log make the old one again, exactly.
     #[test]
-    fn a_log_rewritten_shorter_is_kept() {
+    fn what_a_rewritten_log_lacks_is_set_aside() {
         let sk = SecretKey::from_slice(&[2u8; 32]).unwrap();
         let op = PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &sk);
-        let ledger = |r: std::ops::Range<u64>| {
+        // `branch`: where the updates become others than the first log's
+        let ledger = |r: std::ops::Range<u64>, branch: u64| {
             let mut l = Ledger::new_as_partner(op, "tb1qtest".to_string(), 100);
-            l.history = r.map(|s| mk_update(op, s, 0)).collect();
+            l.history = r.map(|s| mk_update(op, s, u8::from(s >= branch))).collect();
+            for u in &l.history {
+                l.created_at.insert(u.content_hash, 7 + u.sequence_number);
+            }
             l
         };
-        let save = |dir: &PathBuf, l: &Ledger| {
-            DepositsHandler::save_ledger_to_disk_checked("ab", l, dir, None, false).unwrap()
+        let updates = |p: &std::path::Path| -> Vec<SignedLedgerUpdate> {
+            let rows = std::fs::read_to_string(p).unwrap();
+            rows.lines()
+                .filter_map(|l| match serde_json::from_str(l) {
+                    Ok(LedgerLogRow::Update(u)) => Some(u),
+                    _ => None,
+                })
+                .collect()
         };
-        for (second, keeps) in [(0..9, true), (3..10, true), (0..10, false), (0..12, false)] {
+        for (r, branch, lost) in [
+            (0..3, 99, 7),
+            (3..10, 99, 3),
+            (0..8, 6, 4),
+            (0..14, 6, 4),
+            (0..10, 99, 0),
+            (0..12, 99, 0),
+        ] {
             let temp_dir = TempDir::new().unwrap();
             let dir = temp_dir.path().to_path_buf();
-            save(&dir, &ledger(0..10));
-            let before = std::fs::read(dir.join("ledgers/ab.jsonl")).unwrap();
-            save(&dir, &ledger(second.clone()));
-            save(&dir, &ledger(second.clone()));
-            let kept: Vec<_> = std::fs::read_dir(dir.join("ledgers"))
+            let log = dir.join("ledgers/ab.jsonl");
+            let save = |l: &Ledger| {
+                DepositsHandler::save_ledger_to_disk_checked("ab", l, &dir, None, false).unwrap()
+            };
+            save(&ledger(0..10, 99));
+            let old = updates(&log);
+            save(&ledger(r.clone(), branch));
+            save(&ledger(r.clone(), branch));
+            let cut: Vec<_> = std::fs::read_dir(dir.join("ledgers"))
                 .unwrap()
                 .map(|e| e.unwrap().path())
-                .filter(|p| p.to_string_lossy().contains(".kept-9-"))
+                .filter(|p| *p != log)
                 .collect();
-            assert_eq!(kept.len(), usize::from(keeps), "{second:?}");
-            if keeps {
-                assert_eq!(std::fs::read(&kept[0]).unwrap(), before);
-            }
+            assert_eq!(cut.len(), usize::from(lost > 0), "{r:?} {branch}: {cut:?}");
+            let aside = cut.first().map(|p| updates(p)).unwrap_or_default();
+            assert_eq!(aside.len(), lost);
+            let mut again: std::collections::BTreeMap<u64, SignedLedgerUpdate> =
+                updates(&log).into_iter().map(|u| (u.sequence_number, u)).collect();
+            again.extend(aside.into_iter().map(|u| (u.sequence_number, u)));
+            again.retain(|s, _| *s < 10);
+            assert_eq!(again.into_values().collect::<Vec<_>>(), old);
         }
     }
 

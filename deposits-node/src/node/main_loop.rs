@@ -1252,7 +1252,7 @@ impl Node {
             if relay_transfers_custody_away {
                 let ours = whole();
                 held = Some(Held::of(&ours));
-                all_fetched.extend(ours);
+                prefer(ours, &mut all_fetched);
             }
             if relay_transfers_custody_away && ledger_open_of(&all_fetched, ledger_id).is_none() {
                 return Err(Error::Protocol(format!(
@@ -1338,7 +1338,7 @@ impl Node {
                 );
                 let ours = whole();
                 held = Some(Held::of(&ours));
-                all_fetched.extend(ours);
+                prefer(ours, &mut all_fetched);
                 followed = followed_by();
                 need_full_reimport = true;
             } else {
@@ -3330,6 +3330,17 @@ pub(crate) fn relay_fetch_backoff(base: std::time::Duration, failures: u32) -> s
     base.checked_mul(1u32 << failures.min(16))
         .unwrap_or(RELAY_FETCH_MAX_BACKOFF)
         .min(RELAY_FETCH_MAX_BACKOFF)
+}
+
+/// `ours` added to `fetched`, in the place of its copies of the same updates: a copy may list the
+/// cosignatures in another order, or carry a key's other parity byte.
+fn prefer(
+    ours: Vec<deposits_core::SignedLedgerUpdate>,
+    fetched: &mut Vec<deposits_core::SignedLedgerUpdate>,
+) {
+    let hashes: std::collections::HashSet<[u8; 32]> = ours.iter().map(|u| u.chain_hash()).collect();
+    fetched.retain(|u| !hashes.contains(&u.chain_hash()));
+    fetched.extend(ours);
 }
 
 /// What a replica holds, as far as a chain that would replace it is compared with it.

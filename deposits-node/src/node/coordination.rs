@@ -1081,114 +1081,37 @@ impl Node {
             &hex::encode(&offer.offer_id[..4]),
         );
 
-        // Poll for response - use 3 second timeout for fast operations
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-
-        loop {
+        // Our answer is filed under the request's id, whoever reads it off the relay. The queue
+        // the main loop drains lost it one time in seven when that loop got there first, and this
+        // wait threw away what it took of others' answers.
+        let answered = self.nostr.wait_for_valid_response(&request_id, 3000, |r| {
+            if !r.success {
+                let error = r.error.as_deref().unwrap_or("Unknown error");
+                tracing::warn!("Cosign_offer request failed: {}", error);
+            }
+            r.success && r.result.is_some()
+        });
+        tokio::pin!(answered);
+        // Meanwhile others' cosign_offer requests are served here: two operators asking each other
+        // at once must not both wait.
+        let our_x_only = hex::encode(&self.node_id.serialize()[1..]);
+        let result = loop {
             tokio::select! {
-                // Await the next notification from nostr-sdk's background task.
-                // By creating notification_rx ONCE (before sending the request) and
-                // awaiting recv() here, we properly receive events as they arrive,
-                // unlike poll_events() which creates a new empty receiver each call.
+                r = &mut answered => break r
+                    .ok()
+                    .and_then(|r| r.result)
+                    .ok_or_else(|| Error::Protocol("Co-signature required but failed: timeout after 3 seconds".to_string()))?,
                 notif = notification_rx.recv() => {
-                    // Inline extraction: intercept cosign_offer requests from the
-                    // notification stream directly, never putting them in request_rx.
-                    let our_x_only = hex::encode(&self.node_id.serialize()[1..]);
                     let mut inline_offer_requests: Vec<crate::nostr::LedgerRequest> = Vec::new();
-
+                    use tokio::sync::broadcast::error::RecvError;
                     match notif {
-                        Ok(notification) => {
-                            if let Some(req) = self.nostr.dispatch_or_extract_request(notification, "cosign_offer") {
-                                inline_offer_requests.push(req);
-                            }
-                            loop {
-                                match notification_rx.try_recv() {
-                                    Ok(n) => {
-                                        if let Some(req) = self.nostr.dispatch_or_extract_request(n, "cosign_offer") {
-                                            inline_offer_requests.push(req);
-                                        }
-                                    }
-                                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
-                                        tracing::warn!("Offer cosign mini loop notification receiver lagged by {} events", n);
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        Ok(n) => inline_offer_requests
+                            .extend(self.nostr.dispatch_or_extract_request(n, "cosign_offer")),
+                        Err(RecvError::Lagged(n)) => {
                             tracing::warn!("Offer cosign mini loop notification receiver lagged by {} events", n);
-                            loop {
-                                match notification_rx.try_recv() {
-                                    Ok(n) => {
-                                        if let Some(req) = self.nostr.dispatch_or_extract_request(n, "cosign_offer") {
-                                            inline_offer_requests.push(req);
-                                        }
-                                    }
-                                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
-                                    Err(_) => break,
-                                }
-                            }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        Err(RecvError::Closed) => {
                             return Err(Error::Protocol("Notification channel closed during offer cosign".to_string()));
-                        }
-                    }
-
-                    // Check for responses
-                    while let Some(response) = self.nostr.try_recv_response() {
-                        if response.request_id == request_id {
-                            if response.success {
-                                if let Some(result) = &response.result {
-                                    // Parse response fields
-                                    let sig_hex = result.get("signature_hex")
-                                        .and_then(|v| v.as_str())
-                                        .ok_or_else(|| Error::Protocol("Missing signature_hex".to_string()))?;
-
-                                    let cosigner_pubkey_str = result.get("cosigner_pubkey")
-                                        .and_then(|v| v.as_str())
-                                        .ok_or_else(|| Error::Protocol("Missing cosigner_pubkey".to_string()))?;
-
-                                    let member_hash_hex = result.get("member_ledger_hash_hex")
-                                        .and_then(|v| v.as_str())
-                                        .ok_or_else(|| Error::Protocol("Missing member_ledger_hash_hex".to_string()))?;
-
-                                    // Decode signature
-                                    let sig_bytes = hex::decode(sig_hex)
-                                        .map_err(|e| Error::Protocol(format!("Invalid signature hex: {}", e)))?;
-                                    if sig_bytes.len() != 64 {
-                                        return Err(Error::Protocol("Signature must be 64 bytes".to_string()));
-                                    }
-                                    let mut signature = [0u8; 64];
-                                    signature.copy_from_slice(&sig_bytes);
-
-                                    // Decode cosigner pubkey
-                                    let cosigner_pubkey = PublicKey::from_str(cosigner_pubkey_str)
-                                        .map_err(|e| Error::Protocol(format!("Invalid cosigner_pubkey: {}", e)))?;
-
-                                    // Decode member ledger hash
-                                    let hash_bytes = hex::decode(member_hash_hex)
-                                        .map_err(|e| Error::Protocol(format!("Invalid member_ledger_hash_hex: {}", e)))?;
-                                    if hash_bytes.len() != 32 {
-                                        return Err(Error::Protocol("member_ledger_hash must be 32 bytes".to_string()));
-                                    }
-                                    let mut member_ledger_hash = [0u8; 32];
-                                    member_ledger_hash.copy_from_slice(&hash_bytes);
-
-                                    tracing::info!("Received offer co-signature from {} (member_hash: {}...)",
-                                        &cosigner_pubkey_str[..16.min(cosigner_pubkey_str.len())],
-                                        &member_hash_hex[..8]);
-
-                                    return Ok(OfferCoSignResult {
-                                        signature,
-                                        cosigner_pubkey,
-                                        member_ledger_hash,
-                                    });
-                                }
-                            } else {
-                                let error = response.error.unwrap_or_else(|| "Unknown error".to_string());
-                                tracing::warn!("Cosign_offer request failed: {}", error);
-                                // Continue waiting for other responses
-                            }
                         }
                     }
 
@@ -1215,13 +1138,53 @@ impl Node {
                             }
                     }
                 }
-
-                // Timeout check
-                _ = tokio::time::sleep_until(deadline) => {
-                    return Err(Error::Protocol("Co-signature required but failed: timeout after 3 seconds".to_string()));
-                }
             }
+        };
+
+        // Parse response fields
+        let sig_hex = result.get("signature_hex")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::Protocol("Missing signature_hex".to_string()))?;
+
+        let cosigner_pubkey_str = result.get("cosigner_pubkey")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::Protocol("Missing cosigner_pubkey".to_string()))?;
+
+        let member_hash_hex = result.get("member_ledger_hash_hex")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::Protocol("Missing member_ledger_hash_hex".to_string()))?;
+
+        // Decode signature
+        let sig_bytes = hex::decode(sig_hex)
+            .map_err(|e| Error::Protocol(format!("Invalid signature hex: {}", e)))?;
+        if sig_bytes.len() != 64 {
+            return Err(Error::Protocol("Signature must be 64 bytes".to_string()));
         }
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&sig_bytes);
+
+        // Decode cosigner pubkey
+        let cosigner_pubkey = PublicKey::from_str(cosigner_pubkey_str)
+            .map_err(|e| Error::Protocol(format!("Invalid cosigner_pubkey: {}", e)))?;
+
+        // Decode member ledger hash
+        let hash_bytes = hex::decode(member_hash_hex)
+            .map_err(|e| Error::Protocol(format!("Invalid member_ledger_hash_hex: {}", e)))?;
+        if hash_bytes.len() != 32 {
+            return Err(Error::Protocol("member_ledger_hash must be 32 bytes".to_string()));
+        }
+        let mut member_ledger_hash = [0u8; 32];
+        member_ledger_hash.copy_from_slice(&hash_bytes);
+
+        tracing::info!("Received offer co-signature from {} (member_hash: {}...)",
+            &cosigner_pubkey_str[..16.min(cosigner_pubkey_str.len())],
+            &member_hash_hex[..8]);
+
+        Ok(OfferCoSignResult {
+            signature,
+            cosigner_pubkey,
+            member_ledger_hash,
+        })
     }
 
     /// Track a Nostr event sent by this daemon process so we can filter it
