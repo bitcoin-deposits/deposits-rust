@@ -69,7 +69,15 @@ impl Spread {
         // txid for the whole process, and two equal worlds would answer for each other.
         static WORLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut c = with_vault(&net, &op, &format!("bcrt1qspread{n}"), &quorum, 1000, RES, COL);
+        let mut c = with_vault(
+            &net,
+            &op,
+            &format!("bcrt1qspread{n}"),
+            &quorum,
+            1000,
+            RES,
+            COL,
+        );
         let signers: Vec<&Keypair> = quorum.iter().map(|(k, _)| k).collect();
         let (mut low, mut h) = (0, 300);
         for (seed, sats) in [(99u8, 2_000u64), (98, 6_000)] {
@@ -502,7 +510,7 @@ async fn an_uncosigned_sibling_takes_no_deposit_out() {
 }
 
 /// What a judge that reads the relays afresh makes of `tx`: by their manifests, and without one.
-async fn judged(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> (bool, bool) {
+pub(super) async fn judged(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> (bool, bool) {
     let n = &judge.node;
     let ups = n.fetch_settled_updates(&s.id).await;
     let manifests = n.arm_manifests(&s.id, 1, &ups).await;
@@ -541,23 +549,8 @@ async fn publish_manifest(s: &Spread, by: &Keypair, arms: serde_json::Value, n: 
     s.ms[0].node.nostr.client().send_event(event).await.unwrap();
 }
 
-/// After an honest confiscation confirmed, one of its members signs a lower entry dated before
-/// it, and it and a stranger each flood the relay with newer manifests: digestless ones of the
-/// same arms and ones naming no arm. A judge that starts now still reads an honest signer's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_late_entry_and_a_flood_of_manifests_convict_nobody() {
-    let s = Spread::new().await;
-    for i in 0..3 {
-        s.dispute(i, s.tip).await;
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    s.mine(1);
-    let (tx, h) = s.confiscate(0).await;
-    assert_eq!(tx.output[0].value.to_sat(), 8_000);
-    let judge = s.net.node(77).await;
-    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true));
-
-    let ups = judge.node.fetch_settled_updates(&s.id).await;
+/// The first member signs, after the fact, a lower entry dated before the confiscation.
+pub(super) async fn enter_lower_late(s: &Spread, ups: &[SignedLedgerUpdate]) {
     let mallory = &s.ms[0].kp;
     let mut late = Chain {
         updates: ups
@@ -607,6 +600,27 @@ async fn a_late_entry_and_a_flood_of_manifests_convict_nobody() {
         .serialize();
     u.content_hash = u.compute_hash();
     s.publish(&s.ms[0], late.updates.last().unwrap()).await;
+}
+
+/// After an honest confiscation confirmed, one of its members signs a lower entry dated before
+/// it, and it and a stranger each flood the relay with newer manifests: digestless ones of the
+/// same arms and ones naming no arm. A judge that starts now still reads an honest signer's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_entry_and_a_flood_of_manifests_convict_nobody() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    assert_eq!(tx.output[0].value.to_sat(), 8_000);
+    let judge = s.net.node(77).await;
+    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true));
+
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    enter_lower_late(&s, &ups).await;
+    let mallory = &s.ms[0].kp;
 
     let arms: Vec<(String, u64)> = ups
         .iter()
@@ -843,7 +857,11 @@ async fn strange_quorum_during(beside: u64, after: bool) {
     }
     // one that held none of it and reads only the relay
     let judge = s.net.node(77).await;
-    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true), "{beside} {after}");
+    assert_eq!(
+        judged(&s, &judge, &tx, h).await,
+        (true, true),
+        "{beside} {after}"
+    );
 }
 
 /// A proposal of ours with everything it was built from, as cl-deposits votes on it and builds it
@@ -911,11 +929,9 @@ async fn a_challenge_brings_an_old_manifest_back_by_digest() {
             a.as_object_mut().unwrap().remove("digest").unwrap();
         }
         let (t, a) = (hex::encode(txid), hex::encode(anchor));
-        let old = member
-            .node
-            .nostr
-            .publish_arm_manifest_event(&id, &t, &a, 1, &arms);
-        old.await.unwrap();
+        let nostr = &member.node.nostr;
+        let old = nostr.arm_manifest_event(&id, &t, &a, 1, &arms).await;
+        nostr.send_kept_event(old.unwrap()).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         if answered {
             let n = &member.node;

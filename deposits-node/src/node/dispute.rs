@@ -4422,8 +4422,9 @@ impl Node {
             // Paginated relay fetch — bloated forks would
             // otherwise hide DisputeArmed at the tail beyond a
             // single 500-event window.
-            let paginated_updates: Vec<SignedLedgerUpdate> =
-                self.fetch_settled_updates(ledger_id.as_str()).await;
+            let Ok(paginated_updates) = self.fetch_dispute_whole(ledger_id.as_str()).await else {
+                continue;
+            };
             let paginated_updates = self.with_held(&ledger_id, paginated_updates);
             if paginated_updates.is_empty() {
                 continue;
