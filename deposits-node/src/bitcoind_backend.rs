@@ -962,6 +962,52 @@ mod tests {
         }
     }
 
+    /// The mempool's spend of an output is read from `gettxspendingprevout` (its answer as bitcoind
+    /// 29.1 gives it), and without a walk. With SPENT=txid:vout and BITCOIND_RPC_URL,
+    /// BITCOIND_COOKIE_FILE set, from that node.
+    #[test]
+    fn an_unconfirmed_spend_is_read_from_the_mempool() {
+        if let Ok(spent) = std::env::var("SPENT") {
+            let b = BitcoindRpcBackend::from_env().unwrap();
+            let spend = b.unconfirmed_spend(&spent.parse().unwrap(), bitcoin::Script::new());
+            println!("SPEND {}", spend.unwrap().unwrap().compute_txid());
+        }
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![Default::default()],
+            output: vec![],
+        };
+        let (id, hex) = (tx.compute_txid(), bitcoin::consensus::encode::serialize_hex(&tx));
+        for spent in [true, false] {
+            let hex = hex.clone();
+            let url = stub_rpc_of(move |body| {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                let by = if spent { format!(r#","spendingtxid":"{id}""#) } else { String::new() };
+                let txid = <bitcoin::Txid as bitcoin::hashes::Hash>::all_zeros();
+                match v["method"].as_str().unwrap() {
+                    "gettxspendingprevout" => {
+                        assert_eq!(v["params"][0][0]["vout"], 3);
+                        format!(r#"{{"result":[{{"txid":"{txid}","vout":3{by}}}],"error":null,"id":"x"}}"#)
+                    }
+                    "getrawtransaction" => format!(r#"{{"result":"{hex}","error":null,"id":"x"}}"#),
+                    other => panic!("read {other}"),
+                }
+            });
+            let b = BitcoindRpcBackend {
+                url,
+                auth: AuthSource::UserPass {
+                    user: "u".into(),
+                    pass: "p".into(),
+                },
+                client: BitcoindRpcBackend::http_client(Duration::from_secs(5)).unwrap(),
+            };
+            let o = bitcoin::OutPoint::new(<bitcoin::Txid as bitcoin::hashes::Hash>::all_zeros(), 3);
+            let got = b.unconfirmed_spend(&o, bitcoin::Script::new()).unwrap();
+            assert_eq!(got.map(|t| t.compute_txid()), spent.then_some(id));
+        }
+    }
+
     /// Whether a vault is spent is answered without reading a block, the vault in one or in none.
     #[test]
     fn whether_an_output_is_spent_takes_no_walk() {
