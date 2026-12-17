@@ -226,7 +226,7 @@ async fn an_unsigned_offer_open_at_the_upgrade_is_credited() {
     let file = node.data_dir.join("wallet").join("deposit_offers.json");
     let mut stored: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    stored[0][0]["offer_id"] = serde_json::json!([7u8; 32]);
+    stored[0][0]["offer_id"] = serde_json::json!(vec![7u8; 32]);
     stored[0][0]["operator_signature"] = serde_json::json!(vec![9u8; 64]);
     std::fs::write(&file, stored.to_string()).unwrap();
     // as a start does
