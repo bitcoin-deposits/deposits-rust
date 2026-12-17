@@ -15,7 +15,7 @@ fn kp(seed: u8) -> Keypair {
     )
 }
 
-/// `op`'s ledger `name` with `n` updates, cosigned.
+/// `op`'s ledger `name` with `n` updates, before its first quorum.
 fn chain(op: &Keypair, name: &str, n: usize) -> Chain {
     let mut c = Chain::open(op, name, 0, 0);
     while c.updates.len() < n {
@@ -24,7 +24,7 @@ fn chain(op: &Keypair, name: &str, n: usize) -> Chain {
             quorum_member,
             operator_signature: [0; 64],
         };
-        c.push(op, o, 20, &[&kp(31), &kp(32)]);
+        c.push(op, o, 20, &[]); // no quorum is seated
     }
     c
 }
@@ -262,17 +262,26 @@ async fn the_buffer_is_the_operators_alone_and_bounded() {
     };
 
     let mut junk: Vec<_> = (5..300).map(|s| forged(&c, s)).collect();
-    // Copies of a real update, altered where the operator's signature does not reach.
+    // Copies of an update the operator signed with two cosignatures, altered where its signature
+    // does not reach.
+    let mut cosigned = first(&c, 5);
+    let op = LedgerOperation::QuorumRemoveMember {
+        quorum_member: kp(200).public_key(),
+        operator_signature: [0; 64],
+    };
+    cosigned.push(&kp(1), op, 20, &[&kp(31), &kp(32)]);
+    let cosigned = cosigned.updates.pop().unwrap();
+    assert!(cosigned.verify_authentic().is_ok());
     for i in 1..=40 {
-        let mut u = c.updates[5].clone();
+        let mut u = cosigned.clone();
         u.cosignatures[0].member_ledger_hash = [i; 32];
         u.content_hash = u.compute_hash();
         assert!(u.verify_operator_signature().is_ok());
         junk.push(u);
-        let mut u = c.updates[5].clone();
+        let mut u = cosigned.clone();
         u.content_hash = [i; 32];
         junk.push(u);
-        let mut u = c.updates[5].clone();
+        let mut u = cosigned.clone();
         u.cosignatures.push(CosignEntry {
             cosigner_pubkey: kp(33).public_key(),
             cosign_signature: [i; 64],
