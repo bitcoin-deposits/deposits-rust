@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-rg4kCfHYoHzmgEnzwjOnL5PgK7UaNfQbh726mMDWNTM=' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-L9za46pgIvvffuUE3DQgHSRMnm7nPuXVyMiorhaKY7M=' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Request to Pay · deposits</title>
   <style>
@@ -340,13 +340,20 @@ function watchPayment(deposit, paymentHash, amountMsats, chain = null, after = n
   const verifiable = chain && after !== null && !!paymentHash;
   const unverifiable = () => setUnverifiable(chain?.refused() || "the ledger's chain was not verified before it was made");
   if (verifiable) setWaiting(); else unverifiable();
+  // One check at a time, and one more for whatever came meanwhile: anyone can publish a great many.
+  let checking = false, more = false;
   const check = async () => {
-    if (!verifiable || watching !== me) return;
-    await chain.advance();
-    if (watching !== me) return;
-    if (chain.refused()) { stopWatch(); return unverifiable(); }
-    const seq = chain.paid(deposit, paymentHash.toLowerCase(), amountMsats, after);
-    if (seq !== null) setPaid(seq);
+    if (!verifiable || checking) { more = true; return; }
+    checking = true;
+    do {
+      more = false;
+      await chain.advance();
+      if (watching !== me) return;
+      if (chain.refused()) { stopWatch(); return unverifiable(); }
+      const seq = chain.paid(deposit, paymentHash.toLowerCase(), amountMsats, after);
+      if (seq !== null) return setPaid(seq);
+    } while (more);
+    checking = false;
   };
   const again = async () => { await check(); if (watching === me) setTimeout(again, 10_000); };
   again();
@@ -357,16 +364,17 @@ function watchPayment(deposit, paymentHash, amountMsats, chain = null, after = n
     try { ws = new WebSocket(RELAY_URL); } catch { return; }
     ws.onopen = () => {
       const since = Math.floor(Date.now() / 1000) - 60;
-      ws.send(JSON.stringify(['REQ', sub, { kinds: [9100], '#i': [deposit], '#t': ['30'], since, limit: 20 }]));
+      ws.send(JSON.stringify(['REQ', sub, { kinds: [9100], '#i': [deposit], since, limit: 20 }]));
     };
     ws.onmessage = (m) => {
       try {
         const d = JSON.parse(m.data);
         if (d[0] !== 'EVENT' || d[1] !== sub) return;
+        if (watching === me) check();  // a settled payment's credit comes in a batch
         const c = decodeCredit(d[2].content);
         if (!c) return;
         // An equal amount says nothing: without a payment hash there is nothing to look for.
-        if (paymentHash && c.ph === paymentHash.toLowerCase() && watching === me) { creditPublished(); check(); }
+        if (paymentHash && c.ph === paymentHash.toLowerCase() && watching === me) creditPublished();
       } catch {}
     };
     ws.onclose = () => { if (watching === me) setTimeout(connect, 3000); };
