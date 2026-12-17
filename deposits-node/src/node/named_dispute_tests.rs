@@ -1511,7 +1511,8 @@ async fn settled(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> Opti
 }
 
 /// Whether a lapsed challenge of `tx`, the confiscation confirmed at `h`, convicts `signer`: what
-/// any node makes of the proof that a lapse publishes against each of its signers.
+/// any node makes of the proof that a lapse publishes against each of its signers. One without an anchor
+/// needs no challenge.
 pub(super) async fn convicts(
     s: &Spread,
     judge: &TestNode,
@@ -1522,11 +1523,12 @@ pub(super) async fn convicts(
     use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
     use deposits_core::TlvEncode;
     let challenger = kp(181);
+    let anchor = deposits_core::tapscript_reserves::anchor_of(tx);
     let mut own = Chain::open(&challenger, "bcrt1qchallenger", 0, 0);
     let challenge = LedgerOperation::QuorumChallenge {
         challenged_ledger_id: s.chain.id,
         challenged_txid: tx.compute_txid().to_byte_array(),
-        challenged_anchor: deposits_core::tapscript_reserves::anchor_of(tx).unwrap(),
+        challenged_anchor: anchor.unwrap_or_default(),
     };
     own.push(&challenger, challenge, h, &[]);
     let qb = s.chain.updates.iter().rfind(|u| {
@@ -1558,8 +1560,8 @@ pub(super) async fn convicts(
             spend_tx_hex: bitcoin::consensus::encode::serialize_hex(tx),
             spend_block_hash: FakeChain::hash_at(h),
             prevouts: tx.input.iter().map(spent).collect(),
-            challenge_update: Some(hex::encode(own.updates[1].tlv_encode())),
-            lapse_block_hash: Some(FakeChain::hash_at(h + 79)),
+            challenge_update: anchor.map(|_| hex::encode(own.updates[1].tlv_encode())),
+            lapse_block_hash: anchor.map(|_| FakeChain::hash_at(h + 79)),
         },
     };
     let broadcast = FraudBroadcast {
