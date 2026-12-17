@@ -135,7 +135,8 @@ pub fn print_usage(program: &str) {
     eprintln!("                      Default: wss://relay.bitcoindeposits.net");
     eprintln!("  --whole-chain       Check every update of a ledger from its start, and keep them. The");
     eprintln!("                      wallet otherwise reads only those that decide who operates it and");
-    eprintln!("                      takes its payments as its quorum signed them. Slow the first time.");
+    eprintln!("                      takes its payments as its quorum signed them. On a long ledger every");
+    eprintln!("                      command can take many minutes and gigabytes of memory.");
     eprintln!(
         "  --network <net>     Network: bitcoin, testnet, signet, regtest (default: bitcoin)"
     );

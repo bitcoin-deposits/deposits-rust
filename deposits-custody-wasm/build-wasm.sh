@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Build the web wallet's custody module into deposits-web/wallet/vendor, in the builder image of
-# deposits-audit-wasm (clang, wasm-bindgen-cli). NO_DOCKER=1 uses the host's own tools instead:
-# clang, rustc's wasm32-unknown-unknown target and wasm-bindgen-cli 0.2.114.
+# deposits-audit-wasm (clang, wasm-bindgen-cli). NO_DOCKER=1 uses the host's own tools instead.
+#
+# The module in the repository was built with NO_DOCKER=1 by rustc 1.95.0 (59807616e) with its
+# wasm32-unknown-unknown target, clang 16.0.6 (CC_wasm32_unknown_unknown=clang-16) and
+# wasm-bindgen-cli 0.2.114, under the Cargo.lock of the commit it is in. Other versions give
+# other bytes; so does another place to build in, since paths end up in the module.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 IMAGE=deposits-wasm-builder
 OUT=deposits-web/wallet/vendor
-# the workspace's own versions of what it depends on
+# The workspace's own versions of what it depends on: without them cargo takes the kaitai runtime's
+# newest commit, where the package has another name, and stops.
 cp Cargo.lock deposits-custody-wasm/Cargo.lock
 BUILD="set -e
   cargo build --release --manifest-path deposits-custody-wasm/Cargo.toml --target wasm32-unknown-unknown

@@ -13,6 +13,10 @@ cd "$(dirname "$0")/.."
 IMAGE=deposits-wasm-builder
 OUT=deposits-web/explorer/wasm
 
+# The workspace's own versions: without them cargo takes the kaitai runtime's newest commit, where
+# the package has another name, and stops.
+cp Cargo.lock deposits-audit-wasm/Cargo.lock
+
 docker build -t "$IMAGE" deposits-audit-wasm/
 
 docker run --rm \
