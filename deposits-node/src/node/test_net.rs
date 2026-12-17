@@ -572,6 +572,16 @@ impl TestNode {
         self.node.ensure_actor_for(&id);
     }
 
+    /// `id` as a ledger longer than the in-memory history is held: its last update in memory, all
+    /// of it in the log.
+    pub fn keep_only_the_newest(&self, id: &str) {
+        let l = self.node.handler.ledgers.lock().unwrap()[id].clone();
+        let mut l = l.write().unwrap();
+        let cut = l.history.len() - 1;
+        l.history.drain(..cut);
+        assert_ne!(l.history[0].sequence_number, 0);
+    }
+
     pub fn ledger(&self, id: &str) -> Ledger {
         let l = self.node.handler.ledgers.lock().unwrap()[id].clone();
         let l = l.read().unwrap();

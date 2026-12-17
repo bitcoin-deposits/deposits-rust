@@ -397,6 +397,9 @@ pub struct DepositsHandler {
     /// Per ledger whose latest `QuorumBegin` has left the in-memory history: that update, read
     /// once from the disk log (a newer one would be in memory).
     pub latest_quorum_begins: Mutex<HashMap<String, Option<SignedLedgerUpdate>>>,
+    /// [`Self::quorum_begins_held`]'s memory: per ledger longer than the in-memory history, every
+    /// `QuorumBegin` below the sequence named, read from the disk log once.
+    old_quorum_begins: Mutex<HashMap<String, (u64, Vec<SignedLedgerUpdate>)>>,
     /// Rung-0 txids of recorded rotations a rung of which has the confirmations a QuorumBegin's
     /// spend is asked for (executed, for good).
     pub executed_rotations: Mutex<std::collections::HashSet<bitcoin::Txid>>,
@@ -663,6 +666,7 @@ impl DepositsHandler {
             pending_rotation_plans: Mutex::new(HashMap::new()),
             rung_signatures: Mutex::new(HashMap::new()),
             latest_quorum_begins: Mutex::new(HashMap::new()),
+            old_quorum_begins: Mutex::new(HashMap::new()),
             executed_rotations: Mutex::new(std::collections::HashSet::new()),
             rotation_backoff: Mutex::new(HashMap::new()),
             republished_for_refusal: Mutex::new(HashMap::new()),
@@ -2211,6 +2215,71 @@ impl DepositsHandler {
         }
     }
 
+    /// Our replica of `ledger_id`, whole ([`Self::complete_history`]); empty if we hold none. What a
+    /// judge reads: one that read memory alone found no LedgerOpen on a ledger longer than it, and
+    /// called honest confiscations of ledgers A and C thefts (signet rehearsal, 2026-12-17).
+    pub(crate) fn whole_replica(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
+        let Some(l) = self.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return Vec::new();
+        };
+        let held = l.read().unwrap().history.clone();
+        self.complete_history(ledger_id, held)
+    }
+
+    /// The first update of our replica of `ledger_id`, in memory or in the log (its first row).
+    pub(crate) fn ledger_open(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
+        let Some(l) = self.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return Vec::new();
+        };
+        let first = l.read().unwrap().history.first().cloned();
+        match first {
+            Some(u) if u.sequence_number > 0 => self
+                .read_persisted_history_prefix(ledger_id, 1)
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| vec![u]),
+            u => u.into_iter().collect(),
+        }
+    }
+
+    /// Every `QuorumBegin` of our replica of `ledger_id`, oldest first, also those older than the
+    /// in-memory history. The log is read when a ledger longer than that is first asked about, and
+    /// again only if updates left memory unseen.
+    pub(crate) fn quorum_begins_held(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
+        use deposits_core::vault_spend::{op_is, QUORUM_BEGIN};
+        let Some(l) = self.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return Vec::new();
+        };
+        let (first, next, recent) = {
+            let l = l.read().unwrap();
+            let qbs = l.history.iter().filter(|u| op_is(&u.message, QUORUM_BEGIN));
+            (
+                l.history.first().map_or(0, |u| u.sequence_number),
+                Self::next_seq_after(&l.history),
+                qbs.cloned().collect::<Vec<_>>(),
+            )
+        };
+        if first == 0 {
+            return recent;
+        }
+        let known = self.old_quorum_begins.lock().unwrap().get(ledger_id).cloned();
+        let (below, mut qbs) = match known.filter(|(below, _)| *below >= first) {
+            Some(k) => k,
+            None => {
+                let dir = &self.data_dir;
+                match Self::read_persisted_quorum_begins_at(dir, ledger_id, 0, first) {
+                    Some(old) => (first, old),
+                    None => return recent,
+                }
+            }
+        };
+        qbs.extend(recent.into_iter().filter(|u| u.sequence_number >= below));
+        self.old_quorum_begins
+            .lock()
+            .unwrap()
+            .insert(ledger_id.to_string(), (next, qbs.clone()));
+        qbs
+    }
+
     /// [`Self::complete_history`] of `held`, our in-memory updates below `seq`. When more than the
     /// in-memory window has followed `seq`, nothing below it is in memory and `held` is empty: the
     /// whole of it is on disk, not missing.
@@ -2927,6 +2996,7 @@ impl DepositsHandler {
         self.persisted_next_seq.lock().unwrap().remove(ledger_id);
         // The chain is being replaced: the QuorumBegin remembered for it may not be on the new one.
         self.latest_quorum_begins.lock().unwrap().remove(ledger_id);
+        self.old_quorum_begins.lock().unwrap().remove(ledger_id);
         crate::node::acquire_binding::forget_deep_vaults(ledger_id);
     }
 

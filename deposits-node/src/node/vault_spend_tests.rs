@@ -182,3 +182,52 @@ async fn a_vault_spend_is_judged_in_the_block_our_chain_holds_it_in() {
         .await
         .unwrap();
 }
+
+/// A ledger longer than the in-memory history: its QuorumBegin is in the log only. Its vault is
+/// watched all the same, a theft of it is found, and a proof of the theft holds. (Read from memory,
+/// the watch saw no vault and the proof had no QuorumBegin to stand on.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_is_seen_past_the_updates_kept_in_memory() {
+    let w = World::new().await;
+    let id = hex::encode(w.chain.id);
+    let (tx, prevouts, seq) = theft(&w);
+    w.m.keep_only_the_newest(&id);
+    let held = w.m.node.handler.quorum_begins_held(&id);
+    assert_eq!(held.iter().map(|u| u.sequence_number).collect::<Vec<_>>(), [seq]);
+    for k in [kp(1), kp(11), kp(12), w.m.kp] {
+        let x = k.x_only_public_key().0.serialize();
+        assert!(w.m.node.parties_held(&id).contains(&x));
+    }
+
+    w.net.chain.confirm(tx.clone());
+    let at = w.net.chain.tip();
+    w.m.node
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+        .await
+        .unwrap();
+
+    // the watch's own steps, as `drive_vault_watch` takes them
+    use super::vault_watch::{find_vault_thefts, spent_ledgers, watched_vaults};
+    let begins = w.m.node.all_quorum_begins().await.unwrap();
+    let spend = crate::chain_backend::ScannedSpend {
+        outpoint: tx.input[0].previous_output,
+        height: at,
+        block_hash: bitcoin::BlockHash::from_byte_array([1; 32]),
+        prevouts: vec![TxOut {
+            value: Amount::from_sat(50_000_000),
+            script_pubkey: ScriptBuf::from_hex(prevouts[0].split_once(':').unwrap().1).unwrap(),
+        }],
+        tx,
+    };
+    assert!(watched_vaults(&begins).contains(&spend.outpoint));
+    let spends = [spend];
+    assert_eq!(spent_ledgers(&begins, &spends), [id.clone()]);
+    let whole = w.m.node.whole_replica(&id).await;
+    let thefts = find_vault_thefts(
+        &[(id, whole)].into(),
+        &spends,
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(thefts.len(), 1);
+}
