@@ -1445,10 +1445,11 @@ pub fn verify_inactive_quorum_member_rooted(
 
     // The defrauded ledger's own chain: its operator's updates, one per sequence. One that acquired
     // the ledger (DEP-06 §Phase 4) signed only the end of it: up to its QuorumBegin the chain is
-    // what that one's hash links reach, whoever signed it.
+    // what that one's hash links reach, whoever signed it. Only the LedgerOpen that derives the
+    // ledger's id says who opened it: anybody signs an update at sequence 0.
     let acquired = defrauded_updates
         .iter()
-        .any(|u| u.ledger_id == d_id && u.sequence_number == 0 && u.operator_id != accused_op);
+        .any(|u| u.operator_id != accused_op && update_opens_ledger(u, &d_id));
     let mut by_seq: std::collections::BTreeMap<u64, SignedLedgerUpdate> = Default::default();
     if acquired {
         let by_hash: std::collections::HashMap<[u8; 32], &SignedLedgerUpdate> = defrauded_updates

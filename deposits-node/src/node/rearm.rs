@@ -489,9 +489,14 @@ impl Node {
         // range to the tip longer than that, so a dispute armed at 582 failed every pass and
         // every lottery_rearm_sign at tip 19166 (regtest rearm-rust 1119-013201).
         let settled = self.acquisition_confs().max(1);
+        // Nor can it precede the vault it spends: an arm's height is its signer's word, and anybody's
+        // arm at 0 kept a bitcoind scan short of the confiscation until the chunked search found it.
         let landed = super::lottery_recovery::confiscation_height(&*chain, &view.updates, settled)
-            .or_else(|| super::armers::first_arm_height(&view.updates))
-            .unwrap_or(0);
+            .unwrap_or_else(|| {
+                let arm = super::armers::first_arm_height(&view.updates).unwrap_or(0);
+                let made = chain.get_tx_block_height(&vault.txid).ok().flatten();
+                arm.max(made.unwrap_or(0))
+            });
         let confiscation = match round1_confiscation(&*chain, ledger_id, &vault, landed)? {
             Round1::NotYet(why) => return Ok(RoundState::NotYet(why)),
             Round1::Found(tx) => tx,

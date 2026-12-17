@@ -86,6 +86,7 @@ pub mod rotation_order;
 pub mod rotation_seat;
 pub mod ruleset;
 pub mod tapscript_reserves;
+pub mod standing;
 pub mod time_utils;
 pub mod validation;
 pub mod vault_spend;

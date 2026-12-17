@@ -285,21 +285,21 @@ pub async fn ledger_info(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     let full_ledger_id = if ledger_id.len() < 64 {
         // Search for matching ledger
         let ads = transport.fetch_ledger_advertisements(network_str).await?;
-        ads.into_iter()
-            .find(|a| a.ledger_id.starts_with(&ledger_id))
-            .map(|a| a.ledger_id)
+        super::the_one_ledger(ads.into_iter().map(|a| a.ledger_id), &ledger_id)?
             .ok_or_else(|| format!("No ledger found matching: {}", ledger_id))?
     } else {
         ledger_id
     };
 
-    let ad = transport
-        .fetch_ledger_advertisement(&full_ledger_id)
+    let ad = super::operator_ad(&transport, &full_ledger_id)
         .await?
         .ok_or_else(|| format!("Ledger not found: {}", full_ledger_id))?;
 
-    println!("Ledger Information");
-    println!("==================");
+    println!("Ledger Information (as advertised)");
+    println!("==================================");
+    if super::is_unverified(&transport, &full_ledger_id) {
+        println!("UNVERIFIED: the ledger's chain could not be read, and anybody may have advertised this.");
+    }
     println!();
     println!(
         "Operator: {}",
