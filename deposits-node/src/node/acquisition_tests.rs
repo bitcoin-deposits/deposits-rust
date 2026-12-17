@@ -582,6 +582,60 @@ async fn strangers_fill_only_what_the_old_quorum_leaves_short_of_three() {
     assert_eq!((members.len(), strange(&members)), (3, 1));
 }
 
+/// An operator signs, for ledgers that do not exist, `QuorumBegin`s of its real vault that call its
+/// depositors' reserves its own collateral: each id added the whole vault to its stake (found
+/// 2026-12-17). Only the ledger's own chain says what a vault holds, and it counts once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stake_is_what_the_ledgers_own_chain_declares() {
+    let w = World::new(2, 2_000_000_000, 49_000_000).await;
+    let k = kp(60);
+    let quorum: Vec<_> = (100..103).map(|s| (kp(s), "cd".repeat(32))).collect();
+    let (reserves, stake) = (4_000_000_000, 4_000_000_000);
+    let real = with_vault(&w.net, &k, "bcrt1qreal", &quorum, 9000, reserves, stake);
+    let advertise = |id: [u8; 32]| {
+        crate::nostr::LedgerAdvertisement::new(
+            hex::encode(id),
+            k.public_key().to_string(),
+            String::new(),
+            "regtest".into(),
+        )
+    };
+    let nostr = &w.w.node.nostr;
+    let begin = real.updates.iter().rev().find_map(|u| {
+        let op = LedgerOperation::tlv_decode(&u.message).ok()?;
+        matches!(op, LedgerOperation::QuorumBegin { .. }).then_some(op)
+    });
+    for seed in 1..4 {
+        let mut op = begin.clone().unwrap();
+        if let LedgerOperation::QuorumBegin {
+            amount,
+            collateral_amount,
+            ..
+        } = &mut op
+        {
+            (*amount, *collateral_amount) = (0, reserves + stake);
+        }
+        let mut made_up = Chain::open(&k, "bcrt1qno", 0, 0);
+        made_up.id = [seed; 32];
+        made_up.push(&k, op, 1000, &[]);
+        w.publish(&w.w, made_up.updates.last().unwrap()).await;
+        let ad = advertise(made_up.id);
+        nostr.publish_ledger_advertisement(&ad).await.unwrap();
+    }
+    let proven = deposits_core::chain::verified_ledger(&real.updates, &hex::encode(real.id));
+    let proven = proven.unwrap().history;
+    assert_eq!(proven.len(), real.updates.len());
+    let pk = k.public_key();
+    let counted = || w.w.node.operator_collateral(&pk, "");
+    assert_eq!(counted().await, 0, "no such ledgers");
+    for u in &real.updates {
+        w.publish(&w.w, u).await;
+    }
+    let ad = advertise(real.id);
+    nostr.publish_ledger_advertisement(&ad).await.unwrap();
+    assert_eq!(counted().await, stake, "what its own chain declares");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn strangers_without_collateral_on_chain_or_without_a_former_member_are_not_seated() {
     let mut w = World::new(2, 2_000_000_000, 49_000_000).await;
