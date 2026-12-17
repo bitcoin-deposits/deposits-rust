@@ -16,6 +16,7 @@ use super::armers::{
     collect_armers_until, confiscation_obligations, dispute_last_valid_sequence, required_sats,
     split_at,
 };
+use super::armers::UNREAD;
 use crate::chain_backend::ChainBackend;
 
 /// The relay's updates of `ledger_id` reduced to what the dispute is: the ledger's chain (every
@@ -412,8 +413,7 @@ fn rebuild_set_in(
         } else {
             chain
                 .get_tx(&input0.txid)
-                .ok()
-                .flatten()
+                .map_err(|e| format!("{UNREAD}the confirmed rung was not read: {e}"))?
                 .and_then(|t| t.output.get(vout as usize).map(|o| o.value.to_sat()))
                 .ok_or("the confirmed rung is not on our chain")?
         };
@@ -949,8 +949,9 @@ impl crate::node::Node {
             return Some(false);
         };
         let updates = self.judge_updates(ledger_id).await;
+        // nothing to judge it by is not a judgement
         if updates.is_empty() {
-            return Some(false);
+            return None;
         }
         let chain = self.wallet.chain_backend();
         let network = self.wallet.network();
@@ -1091,6 +1092,8 @@ impl crate::node::Node {
         let manifests = self.named_disputes(&updates, &manifests, height).await;
         let id_log = ledger_id.to_string();
         let verdict = tokio::task::spawn_blocking(move || {
+            // Where the chain did not answer, nothing is known of the pledge or output asked for.
+            let mut unread = false;
             // DEP-03 §Arm manifests: a published arm set first, then (a judge without one) the
             // subsets of the latest arms, whose match is a valid set too.
             if !manifests.is_empty() {
@@ -1104,7 +1107,10 @@ impl crate::node::Node {
                         );
                         return Ok(());
                     }
-                    Err(e) => tracing::debug!("{}: {}", &id_log[..8.min(id_log.len())], e),
+                    Err(e) => {
+                        unread |= e.contains(UNREAD);
+                        tracing::debug!("{}: {}", &id_log[..8.min(id_log.len())], e)
+                    }
                 }
             }
             let why =
@@ -1112,10 +1118,19 @@ impl crate::node::Node {
                     Ok(()) => return Ok(()),
                     Err(e) => e,
                 };
+            if unread || why.contains(UNREAD) {
+                return Err((true, why));
+            }
             // A ground we cannot judge decides it only if the spend is the confiscation one way or
             // the other: no entry keeps a spend no rule builds from being proven.
+            let tried = |r: Result<(), String>| match r {
+                Ok(()) => true,
+                Err(e) => e.contains(UNREAD),
+            };
             let turns = grounds.readings(&updates, None).iter().any(|g| {
-                rebuild_matching(&*chain, &lid, &updates, network, &tx, height, g).is_ok()
+                tried(rebuild_matching(
+                    &*chain, &lid, &updates, network, &tx, height, g,
+                ))
             }) || manifests.iter().any(|d| {
                 let named: Vec<_> = d.manifest.iter().map(|a| a.0).collect();
                 (d.grounds.readings(&d.updates, Some(&named)).into_iter()).any(|grounds| {
@@ -1123,7 +1138,8 @@ impl crate::node::Node {
                         grounds,
                         ..d.clone()
                     };
-                    rebuild_matching_manifest(&*chain, &lid, network, &tx, height, &[d]).is_ok()
+                    let r = rebuild_matching_manifest(&*chain, &lid, network, &tx, height, &[d]);
+                    tried(r.map(|_| ()))
                 })
             });
             Err((turns, why))
@@ -1136,7 +1152,7 @@ impl crate::node::Node {
             }
             Ok(Err((true, why))) => {
                 tracing::info!(
-                    "spend {} of {}'s vault: no verdict while a ground is not judged ({})",
+                    "spend {} of {}'s vault: no verdict yet ({})",
                     &txid.to_string()[..16],
                     &ledger_id[..16.min(ledger_id.len())],
                     why
@@ -1152,7 +1168,7 @@ impl crate::node::Node {
                 );
                 Some(false)
             }
-            Err(_) => Some(false),
+            Err(_) => None,
         }
     }
 }

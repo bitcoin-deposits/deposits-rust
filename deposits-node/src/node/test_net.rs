@@ -127,6 +127,12 @@ impl FakeChain {
             .find(|(t, _)| t.input.iter().any(|i| i.previous_output == o))
             .map(|(t, _)| t.clone())
     }
+    /// The chain as it would be had `new` confirmed where `old` did.
+    pub fn swap(&self, old: &Transaction, new: &Transaction) {
+        let mut s = self.state.lock().unwrap();
+        let (_, at) = s.txs.remove(&old.compute_txid()).unwrap();
+        s.txs.insert(new.compute_txid(), (new.clone(), at));
+    }
     pub fn hash_at(height: u32) -> [u8; 32] {
         sha256::Hash::hash(format!("block {height}").as_bytes()).to_byte_array()
     }
@@ -273,6 +279,37 @@ impl ChainBackend for FakeChain {
         }
         out.sort_by_key(|(u, _)| u.outpoint);
         Ok(out)
+    }
+    fn scan_outpoint_spends(
+        &self,
+        from: u32,
+        to: u32,
+        watched: &std::collections::HashSet<OutPoint>,
+    ) -> Result<Vec<crate::chain_backend::ScannedSpend>, Error> {
+        let s = self.state.lock().unwrap();
+        let mut found = Vec::new();
+        for (tx, h) in s.txs.values() {
+            let Some(height) = h.filter(|h| (from..=to).contains(h)) else {
+                continue;
+            };
+            for i in &tx.input {
+                let o = i.previous_output;
+                if watched.contains(&o) {
+                    let spent = |i: &bitcoin::TxIn| {
+                        let o = i.previous_output;
+                        s.txs[&o.txid].0.output[o.vout as usize].clone()
+                    };
+                    found.push(crate::chain_backend::ScannedSpend {
+                        outpoint: o,
+                        tx: tx.clone(),
+                        prevouts: tx.input.iter().map(spent).collect(),
+                        block_hash: BlockHash::from_byte_array(self.hash_now(height)),
+                        height,
+                    });
+                }
+            }
+        }
+        Ok(found)
     }
     fn find_spending_tx(
         &self,

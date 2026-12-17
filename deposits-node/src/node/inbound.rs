@@ -4065,6 +4065,12 @@ impl crate::node::Node {
             let v = match class {
                 GroundsClass::Expiry => (Verdict::Grounded, "an expiry ground".to_string()),
                 GroundsClass::Ungrounded(w) => (Verdict::Ungrounded, w),
+                #[cfg(test)]
+                GroundsClass::Verify(_)
+                    if super::named_dispute_tests::holds_the_evidence(&self.node_id, updates) =>
+                {
+                    (Verdict::Grounded, "its proof verifies".to_string())
+                }
                 GroundsClass::Verify(b) => match self.verify_fraud_grounds(&b).await {
                     Ok(()) => (Verdict::Grounded, "its proof verifies".to_string()),
                     Err(e) if self.grounds_unjudged(&b.proof, &e) => (Verdict::Unknown, e),

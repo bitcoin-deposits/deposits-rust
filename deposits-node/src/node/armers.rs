@@ -432,7 +432,7 @@ pub fn outpoint_at_snapshot(
     vout: u32,
     snapshot: u32,
 ) -> Result<Option<u64>, String> {
-    let e = |x: crate::error::Error| x.to_string();
+    let e = unread;
     let created = match chain.get_tx_block_height(&txid).map_err(e)? {
         Some(h) if h <= snapshot => h,
         _ => return Ok(None),
@@ -504,7 +504,7 @@ pub fn confiscation_obligations(
         match crate::chain_backend::ChainOracle(chain).output_confirmed(&t, v) {
             ChainOutput::Paid { script, .. } => Ok(Some(script) != vault),
             ChainOutput::Absent | ChainOutput::NoBlock(_) => Ok(true),
-            ChainOutput::Unread(e) => Err(format!("not yet: {}:{v}: {e}", hex::encode(t))),
+            ChainOutput::Unread(e) => Err(format!("{UNREAD}{}:{v}: {e}", hex::encode(t))),
         }
     };
     if let Some((t, v)) = accept
@@ -740,11 +740,19 @@ pub fn pledge_failure(
         return Ok(v.clone());
     }
     let verdict = pledge_failure_uncached(chain, txid, rc, snapshot)?;
-    let tip = chain.get_tip_height().map_err(|e| e.to_string())?;
+    let tip = chain.get_tip_height().map_err(unread)?;
     if tip >= snapshot.saturating_add(BURIED) {
         cache().lock().unwrap().insert(key, verdict.clone());
     }
     Ok(verdict)
+}
+
+/// How the failure of a cut, or of a rebuild, starts where the chain did not answer: nothing is known of
+/// the pledge or the output then, and whoever judges by it has no verdict.
+pub(crate) const UNREAD: &str = "not yet: ";
+
+fn unread(e: crate::error::Error) -> String {
+    format!("{UNREAD}the chain was not read: {e}")
 }
 
 fn pledge_failure_uncached(
@@ -753,7 +761,7 @@ fn pledge_failure_uncached(
     rc: &ReplacementCollateral,
     snapshot: u32,
 ) -> Result<Option<String>, String> {
-    let e = |x: crate::error::Error| x.to_string();
+    let e = unread;
     let created = match chain.get_tx_block_height(&txid).map_err(e)? {
         Some(h) => h,
         None => return Ok(Some("pledge is unconfirmed or unknown".into())),
@@ -1410,7 +1418,7 @@ impl GroundsVerdicts {
     /// the entries signed: at most 2 x 2^members, 256 for the largest quorum. In each, every entry
     /// that adds nothing to the outcome is good, so every arm that can count does. `named`: the arms
     /// of the manifest judged by, if one is; an entry that accuses one of them is bad in all. Nothing
-    /// when none is `Unknown`. Mirrors cl's `supposed-outcomes`.
+    /// when none is `Unknown`, a stranger's included. Mirrors cl's `supposed-outcomes`.
     pub fn readings(
         &self,
         updates: &[SignedLedgerUpdate],
@@ -1442,7 +1450,13 @@ impl GroundsVerdicts {
                 entries.push((Err(i), punitive(reason), keys.clone()));
             }
         }
-        if entries.is_empty() {
+        // A stranger's gives no shape and accuses nobody, but honest signers may have drawn among
+        // the arms of strangers: good in every outcome.
+        let strangers: Vec<PublicKey> = (self.by_key.iter())
+            .filter(|(k, (v, _))| *v == Verdict::Unknown && self.strangers.contains(k))
+            .map(|(k, _)| *k)
+            .collect();
+        if entries.is_empty() && strangers.is_empty() {
             return Vec::new();
         }
         let outsiders: Vec<XOnlyPublicKey> = match named {
@@ -1469,6 +1483,10 @@ impl GroundsVerdicts {
             for outcome in supposed_outcomes(&judged, if strict { &members } else { &[] }, &barred)
             {
                 let mut g = self.clone();
+                for k in &strangers {
+                    g.by_key
+                        .insert(*k, (Verdict::Grounded, "supposed".into()));
+                }
                 for ((at, ..), good) in entries.iter().zip(outcome) {
                     let v = if good {
                         Verdict::Grounded
