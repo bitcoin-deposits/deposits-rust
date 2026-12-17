@@ -280,13 +280,10 @@ async fn an_offer_signed_before_its_payment_is_deep_is_owed_and_the_wait_convict
     let at = q.net.chain.tip();
     assert_eq!(at, offer.deadline_block);
     let before = q.balance();
+    let id = &q.id;
     let stranger = |seed: u8| {
         let d = format!("pk({})", kp(seed).public_key());
-        async move {
-            node.open_deposit(&q.id, &d, None, None, false)
-                .await
-                .unwrap()
-        }
+        async move { node.open_deposit(id, &d, None, None, false).await.unwrap() }
     };
     let judged = |history: &[deposits_core::SignedLedgerUpdate]| {
         let mut proof = FraudProof {
@@ -326,7 +323,7 @@ async fn an_offer_signed_before_its_payment_is_deep_is_owed_and_the_wait_convict
     stranger(60).await;
     let early = q.op.ledger(&q.id).history;
     let why = judged(&early).unwrap_err();
-    assert!(why.contains("fewer than 72 blocks"), "{why}");
+    assert!(why.contains("only 4 blocks past"), "{why}");
     assert_eq!(q.balance(), before, "credited five deep");
 
     // the terms pass, and no pass of the watch among them
@@ -335,7 +332,7 @@ async fn an_offer_signed_before_its_payment_is_deep_is_owed_and_the_wait_convict
     let history = q.op.ledger(&q.id).history;
     assert_eq!(q.balance(), before + 3_000_000);
     let why = judged(&history).unwrap_err();
-    assert!(why.contains("credited"), "{why}");
+    assert!(why.contains("did credit"), "{why}");
 
     // the same operator, had it signed on and left the payment out
     let left_out = |height| {
