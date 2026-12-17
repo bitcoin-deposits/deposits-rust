@@ -220,3 +220,21 @@ async fn the_operators_second_update_is_disputed_at_its_sequence() {
         .to_string();
     assert_eq!(enters, vec![(me, tip + 1, tip)]);
 }
+
+/// `recovery confiscate` signs nothing and asks nobody to, in either form: what it built convicted whoever
+/// signed it, and where one signature is enough it needed nobody else (run on regtest, 2026-12-17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_confiscate_command_refuses_before_it_signs() {
+    let w = World::new("confiscate").await;
+    for form in [&[][..], &["--respectful"]] {
+        let mut args = w.args(11);
+        args.splice(0..0, ["confiscate".to_string()]);
+        args.extend(["--obligations-sats", "0"].map(String::from));
+        args.extend(form.iter().map(|s| s.to_string()));
+        let said = crate::node_cli::recovery::recovery_command(&args).await;
+        let said = said.unwrap_err().to_string();
+        assert!(said.contains("nothing was signed"), "{said}");
+        assert!(said.contains("deposits-node run"), "{said}");
+    }
+    assert_eq!(w.net.chain.broadcasts.load(std::sync::atomic::Ordering::Relaxed), 0);
+}

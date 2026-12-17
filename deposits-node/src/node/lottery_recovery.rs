@@ -516,6 +516,9 @@ impl Node {
         }
         // That walk ends after four pages with nothing of the ledger in them, as anyone can fill: nobody
         // could then claim the lottery, or arm a later round. This one asks the members by name.
+        // TAKE THIS FALLBACK OUT when `short-reads-node` lands: there the walk itself asks by name, and one
+        // of the two is enough. `flood_stall_tests.rs` stays, and so does `with_held` in the voter's
+        // `verify_disputants_replacement_collateral`, which that branch does not replace.
         match self.fetch_dispute_whole(ledger_id).await {
             Ok(dispute) => self.with_held(ledger_id, dispute),
             Err(_) => all,

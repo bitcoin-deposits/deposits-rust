@@ -312,10 +312,8 @@ RECOVERY SUBCOMMANDS:
     recovery claim <ledger_id>
                     After the entropy block, publish `DisputeAcquire`
                     (winner) or `DisputeYield` (loser)
-    recovery confiscate <ledger_id>
-                    Build + broadcast the confiscation transaction that
-                    spends the operator's reserves UTXO into the lottery
-                    output
+    recovery confiscate
+                    Withdrawn: a running node confiscates by itself
     recovery lottery-claim <ledger_id>
                     Spend the lottery output if we are the winner
     recovery rotate-to-quorum <ledger_id>
