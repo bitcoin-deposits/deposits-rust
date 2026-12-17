@@ -7,6 +7,10 @@
 //! (`deposits_core::chain`, the rules a node rebuilds a replica by). [`LedgerView::read`] builds
 //! that chain; an update that is not on it is, to the wallet, absent.
 //!
+//! After a custody change (a `DisputeAcquire`) whose the ledger is, only the bitcoin chain says: the
+//! wallet asks its explorer (`--explorer`), and without one, or while it does not answer, the view
+//! is unverified (`deposits_core::chain::custody_checked_ledger`, which says what it is believed on).
+//!
 //! When the chain cannot be built (the relay does not return the genesis, or returns less than
 //! the chain), the view is UNVERIFIED and says why. All that is then proven of an update is that
 //! the key it names signed it; whether that key is the ledger's operator is not. The wallet
@@ -21,6 +25,57 @@ use deposits_nostr::NostrTransport;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// The explorer this wallet asks (`--explorer`, `WALLET_EXPLORER`): an esplora API.
+pub static EXPLORER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// What the explorer at `url` answers. What it said of a transaction in a block is kept while the wallet runs.
+fn explorer(url: &str) -> Box<deposits_core::chain::Explorer<'static>> {
+    use bitcoin::{Transaction, Txid};
+    static KNOWN: std::sync::Mutex<Vec<(String, Txid, Transaction)>> = std::sync::Mutex::new(Vec::new());
+    let url = url.trim_end_matches('/').to_string();
+    Box::new(move |t: &Txid| {
+        let known = |k: &&(String, Txid, Transaction)| k.0 == url && k.1 == *t;
+        if let Some((_, _, tx)) = KNOWN.lock().unwrap().iter().find(known) {
+            return Ok(Some((tx.clone(), true)));
+        }
+        let (from, t) = (url.clone(), *t);
+        // a thread of its own: the blocking client may not run inside the async runtime
+        let got = std::thread::spawn(move || esplora_tx(&from, &t))
+            .join()
+            .map_err(|_| "the request failed".to_string())??;
+        if let Some((tx, true)) = &got {
+            KNOWN.lock().unwrap().push((url.clone(), t, tx.clone()));
+        }
+        Ok(got)
+    })
+}
+
+/// `t` from the esplora API at `url`, and whether it is in a block; `None` when it has no such one.
+fn esplora_tx(url: &str, t: &bitcoin::Txid) -> Result<Option<(bitcoin::Transaction, bool)>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let get = |path: &str| -> Result<Option<String>, String> {
+        let r = client.get(format!("{url}/tx/{t}/{path}")).send().map_err(|e| e.to_string())?;
+        match r.status().as_u16() {
+            200 => r.text().map(Some).map_err(|e| e.to_string()),
+            404 => Ok(None),
+            n => Err(format!("HTTP {n}")),
+        }
+    };
+    let Some(hex) = get("hex")? else {
+        return Ok(None);
+    };
+    let tx = hex::decode(hex.trim())
+        .ok()
+        .and_then(|b| bitcoin::consensus::deserialize(&b).ok())
+        .ok_or("no transaction in its answer")?;
+    let status: serde_json::Value = serde_json::from_str(&get("status")?.unwrap_or_default())
+        .map_err(|e| format!("no status in its answer: {e}"))?;
+    Ok(Some((tx, status["confirmed"] == true)))
+}
+
 pub struct LedgerView {
     pub ledger_id: String,
     /// The authentic updates read so far under the ledger's tag: candidates.
@@ -30,6 +85,8 @@ pub struct LedgerView {
     ledger: Result<Ledger, String>,
     on_chain: HashSet<[u8; 32]>,
     cache: Option<PathBuf>,
+    /// The explorer's URL.
+    explorer: Option<String>,
 }
 
 /// The x-only form nostr signs events with.
@@ -53,6 +110,16 @@ impl LedgerView {
         ledger_id: &str,
         data_dir: Option<&Path>,
     ) -> Self {
+        Self::read_by(transport, ledger_id, data_dir, EXPLORER.get().cloned()).await
+    }
+
+    /// [`Self::read`], asking the explorer at `explorer` about custody changes.
+    pub async fn read_by(
+        transport: &NostrTransport,
+        ledger_id: &str,
+        data_dir: Option<&Path>,
+        explorer: Option<String>,
+    ) -> Self {
         let mut view = LedgerView {
             ledger_id: ledger_id.to_string(),
             read: Vec::new(),
@@ -61,6 +128,7 @@ impl LedgerView {
             ledger: Err("nothing read".into()),
             on_chain: HashSet::new(),
             cache: data_dir.map(|d| d.join("chains").join(format!("{ledger_id}.log"))),
+            explorer,
         };
         view.load();
         view.refresh(transport).await;
@@ -77,6 +145,7 @@ impl LedgerView {
             ledger: Err("nothing read".into()),
             on_chain: HashSet::new(),
             cache: None,
+            explorer: EXPLORER.get().cloned(),
         };
         view.take(
             updates
@@ -106,7 +175,8 @@ impl LedgerView {
     }
 
     fn judge(&mut self) {
-        self.ledger = deposits_core::chain::ledger_of_authentic(&self.read, &self.ledger_id);
+        let explorer = self.explorer.as_deref().map(explorer);
+        self.ledger = deposits_core::chain::custody_checked_ledger(&self.read, &self.ledger_id, explorer.as_deref());
         self.on_chain = match &self.ledger {
             Ok(l) => l.history.iter().map(|u| u.chain_hash()).collect(),
             Err(_) => HashSet::new(),

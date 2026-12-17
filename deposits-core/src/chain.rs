@@ -209,7 +209,13 @@ pub fn valid_chain_from_genesis(
     reserves_id: &str,
     genesis_block: u32,
 ) -> Vec<crate::SignedLedgerUpdate> {
-    valid_steps(updates, &banned, operator_id, reserves_id, genesis_block, false).0
+    valid_steps(updates, &banned, operator_id, reserves_id, genesis_block, false).chain
+}
+
+/// What [`valid_steps`] found.
+struct Walked {
+    chain: Vec<crate::SignedLedgerUpdate>,
+    end: Option<Box<crate::ledger::Ledger>>,
 }
 
 /// Every branch is folded from genesis, each update judged once on the state below it: by whoever
@@ -227,10 +233,7 @@ fn valid_steps(
     reserves_id: &str,
     genesis_block: u32,
     rules: bool,
-) -> (
-    Vec<crate::SignedLedgerUpdate>,
-    Option<Box<crate::ledger::Ledger>>,
-) {
+) -> Walked {
     use crate::ledger::{Ledger, LedgerRole};
     use crate::messages::LedgerOperation;
     use crate::TlvDecode;
@@ -372,7 +375,7 @@ fn valid_steps(
         at = next;
     }
     let end = steps[at].ledger.take();
-    (chain, end)
+    Walked { chain, end }
 }
 
 /// How many of `updates` stand on each chain hash, itself included.
@@ -485,6 +488,136 @@ pub fn ledger_of_authentic(
     authentic: &[crate::SignedLedgerUpdate],
     ledger_id: &str,
 ) -> Result<crate::ledger::Ledger, String> {
+    walked(authentic, ledger_id)
+}
+
+/// What a wallet's explorer knows of a transaction: it and whether it is in a block. `Ok(None)`: it
+/// has no such transaction. `Err`: it did not answer.
+pub type Explorer<'a> = dyn Fn(&bitcoin::Txid) -> Result<Option<(bitcoin::Transaction, bool)>, String> + 'a;
+
+/// The most acquires of one ledger an explorer is asked about in one reading.
+const MAX_ACQUIRES_ASKED: usize = 16;
+
+/// PROPOSED (decision 22): [`ledger_of_authentic`] for a reader that is no node. Whose a ledger is
+/// after a `DisputeAcquire` is for the bitcoin chain to say, so without an `explorer`, or while it
+/// does not answer, a ledger whose standing chain has one is unverified. Only an acquire its signer
+/// could write stands there (a member of the quorum it disputes, armed): a stranger's blocks nobody.
+///
+/// With one, each acquire is judged as a node judges it ([`judge_own_acquire`]). One that cannot bind
+/// is dropped and the ledger read again without it. What the explorer says is believed only as far as
+/// it must be: a transaction has to hash to the id asked for, and where a verdict against an acquire
+/// rests on what that id does not cover (whether it is in a block, its witness), the ledger is
+/// unverified unless another acquire binds for the same vault, since only one can. So an explorer that
+/// lies can keep the wallet from using a ledger and cannot send it back to a deposed operator; with
+/// a member of the disputed quorum it can pass that member off as the custodian.
+///
+/// [`judge_own_acquire`]: crate::acquire_binding::judge_own_acquire
+pub fn custody_checked_ledger(
+    authentic: &[crate::SignedLedgerUpdate],
+    ledger_id: &str,
+    explorer: Option<&Explorer>,
+) -> Result<crate::ledger::Ledger, String> {
+    use crate::acquire_binding::{self as judge, AcquireVerdict, NamedClaim};
+    use crate::messages::LedgerOperation;
+    use crate::vault_spend::{op_is, quorum_begin_rungs, DISPUTE_ACQUIRE, QUORUM_BEGIN};
+    use crate::TlvDecode;
+    use bitcoin::{hashes::Hash, OutPoint, Txid};
+
+    let mut left = authentic.to_vec();
+    // vaults an acquire was dropped for without proof that it cannot bind
+    let mut doubted: Vec<(Vec<OutPoint>, String)> = Vec::new();
+    let mut asked = 0;
+    loop {
+        let ledger = walked(&left, ledger_id)?;
+        let mut bound: Vec<Vec<OutPoint>> = Vec::new();
+        let mut drop = None;
+        for (i, u) in ledger.history.iter().enumerate() {
+            if !op_is(&u.message, DISPUTE_ACQUIRE) {
+                continue;
+            }
+            let at = u.sequence_number;
+            let Some(explorer) = explorer else {
+                return Err(format!(
+                    "its custody changed at seq {at}, and only the bitcoin chain says whether that holds: set an explorer"
+                ));
+            };
+            let Ok(LedgerOperation::DisputeAcquire { claim_txid, new_custodian, .. }) =
+                LedgerOperation::tlv_decode(&u.message)
+            else {
+                return Err(format!("seq {at} does not decode"));
+            };
+            let before = &ledger.history[..i];
+            let vault: Vec<OutPoint> = before
+                .iter()
+                .rev()
+                .filter(|q| q.operator_id != u.operator_id && op_is(&q.message, QUORUM_BEGIN))
+                .find_map(|q| LedgerOperation::tlv_decode(&q.message).ok())
+                .map(|op| {
+                    let vout = match &op {
+                        LedgerOperation::QuorumBegin { new_outpoint_vout, .. } => *new_outpoint_vout,
+                        _ => 0,
+                    };
+                    let rungs = quorum_begin_rungs(&op);
+                    rungs.into_iter().map(|t| OutPoint::new(Txid::from_byte_array(t), vout)).collect()
+                })
+                .unwrap_or_default();
+            asked += 1;
+            if asked > MAX_ACQUIRES_ASKED {
+                return Err(format!("more than {MAX_ACQUIRES_ASKED} updates claim its custody"));
+            }
+            let claim = NamedClaim {
+                txid: claim_txid,
+                author: u.operator_id,
+                custodian: new_custodian,
+            };
+            let silent = std::cell::RefCell::new(None);
+            let look = |t: &Txid| match explorer(t) {
+                Ok(Some((tx, confirmed))) if tx.compute_txid() == *t => Some((tx, confirmed)),
+                Ok(Some(_)) => {
+                    *silent.borrow_mut() = Some("the explorer gave another transaction than asked for".to_string());
+                    None
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    *silent.borrow_mut() = Some(format!("the explorer did not answer: {e}"));
+                    None
+                }
+            };
+            let (verdict, round) = judge::judge_own_acquire(look, &vault, &claim);
+            // The same with everything taken to be in a block: what the transactions' ids alone say.
+            let in_blocks = |t: &Txid| look(t).map(|(tx, _)| (tx, true));
+            let txid = Txid::from_byte_array(claim_txid);
+            let (by_ids, _) = judge::judge_acquire_round(in_blocks, &vault, &txid);
+            if let Some(why) = silent.take() {
+                return Err(format!("its custody changed at seq {at}; {why}"));
+            }
+            let below: Vec<&crate::SignedLedgerUpdate> = before.iter().collect();
+            if verdict == AcquireVerdict::Binds && round >= judge::min_round_for(&below, u) {
+                bound.push(vault);
+                continue;
+            }
+            let proven = verdict == AcquireVerdict::Binds
+                || matches!(by_ids, AcquireVerdict::NotThisLottery | AcquireVerdict::NotAClaim);
+            if !proven {
+                doubted.push((vault, format!("the acquire at seq {at} is {} by the explorer", verdict.reason())));
+            }
+            drop = Some(u.clone());
+            break;
+        }
+        let Some(u) = drop else {
+            if let Some((_, why)) = doubted.iter().find(|(v, _)| !bound.contains(v)) {
+                return Err(why.clone());
+            }
+            return Ok(ledger);
+        };
+        left.retain(|x| *x != u);
+    }
+}
+
+fn walked(
+    authentic: &[crate::SignedLedgerUpdate],
+    ledger_id: &str,
+) -> Result<crate::ledger::Ledger, String> {
     let mut id = [0u8; 32];
     hex::decode_to_slice(ledger_id, &mut id).map_err(|_| "not a ledger id".to_string())?;
     let of_it: Vec<crate::SignedLedgerUpdate> = authentic
@@ -500,13 +633,15 @@ pub fn ledger_of_authentic(
             )
         })?;
     let none = Default::default();
-    match valid_steps(&of_it, &none, operator, &reserves, genesis_block, true) {
-        (chain, Some(mut ledger)) => {
-            ledger.history = chain;
-            Ok(*ledger)
+    let walked = valid_steps(&of_it, &none, operator, &reserves, genesis_block, true);
+    let ledger = match walked.end {
+        Some(mut ledger) => {
+            ledger.history = walked.chain;
+            *ledger
         }
-        (chain, None) => Ok(conforming_until(operator, &reserves, genesis_block, &chain)?.0),
-    }
+        None => conforming_until(operator, &reserves, genesis_block, &walked.chain)?.0,
+    };
+    Ok(ledger)
 }
 
 /// The first update of `history` (a chain from its `LedgerOpen`) that breaks a rule, as

@@ -182,6 +182,8 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
     //   WALLET_SEED      — 64-char hex seed
     //   WALLET_NETWORK   — bitcoin / testnet / signet / regtest
     //   WALLET_DATA_DIR  — absolute path
+    //   WALLET_EXPLORER  — an esplora API URL, which says whether a custody
+    //                      change holds (none: such a ledger is unverified)
     //   WALLET_RELAY     — a single relay URL; pass --relay multiple times
     //                      for more.
     let mut seed: Option<[u8; 32]> = if let Ok(hex) = std::env::var("WALLET_SEED") {
@@ -212,6 +214,7 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
         Ok(url) if !url.is_empty() => vec![url],
         _ => vec!["wss://relay.bitcoindeposits.net".to_string()],
     };
+    let mut explorer = std::env::var("WALLET_EXPLORER").ok();
     let mut explicit_relay = false;
     let mut nostr_nsec: Option<SecretKey> = None;
     let mut subkey_account: Option<String> = None;
@@ -261,6 +264,10 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
                 data_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--explorer" if i + 1 < args.len() => {
+                explorer = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--relay" if i + 1 < args.len() => {
                 if !explicit_relay {
                     // First explicit --relay drops the default. Subsequent
@@ -274,6 +281,10 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(url) = explorer.filter(|u| !u.is_empty()) {
+        let _ = view::EXPLORER.set(url);
     }
 
     // Default data directory

@@ -1785,6 +1785,11 @@ function handleRelayMessage(data, sock) {
 // (hashes, cosignatures, a later custody change): balances and history shown here are the
 // operator's word, and an update seen on a relay is marked unverified. A ledger whose
 // LedgerOpen the relays do not return is UNVERIFIED and is sent no request that moves value.
+//
+// Nor is one whose custody may have changed (PROPOSED, decision 22): after a confiscation the opener
+// no longer holds the money, and it goes on answering. This wallet cannot say who holds it now (that
+// takes the ledger's chain and bitcoin's), so it only looks for the change, and stops: see
+// `custodyClaimed`. A relay that hides the change from it is not noticed.
 
 function verifyNostrEvent(ev) {
   try {
@@ -1793,6 +1798,58 @@ function verifyNostrEvent(ev) {
   } catch { return false; }
 }
 
+// The sequence of a DisputeAcquire among `updates` (base64, as the relays gave them) that may have
+// taken `ledgerId` from `opener` (33-byte key, hex), or null. It counts when its author signed it
+// and the opener seated that author: a QuorumBegin the opener signed names it. So a stranger's blocks
+// nobody; a key the opener ever seated can make this wallet refuse the ledger, by a false one as
+// well as a true one. The quorum at that sequence is not asked for: a deposed operator can write
+// itself another. Vector: custody_explorer.json.
+function custodyClaimed(updates, opener, ledgerId, { sha256, verify, bytes, hex, parse }) {
+  const tag = sha256(new TextEncoder().encode('deposits/operator-update/v2'));
+  const read = (b64) => {
+    try {
+      const f = parse(Uint8Array.from(atob(b64), c => c.charCodeAt(0)));
+      const get = (t, n) => { const v = f.find(r => r.type === t)?.value; return v && (n === undefined || v.length === n) ? v : undefined; };
+      const le = (v, n) => { const o = new Uint8Array(n); if (v) for (let i = 0; i < v.length; i++) o[i] = v[v.length - 1 - i]; return o; };
+      const author = get(0, 33), ledger = get(2, 32), seq = get(4, 8), prev = get(6, 32), msg = get(8), sig = get(20, 64);
+      if (!author || !ledger || hex(ledger) !== ledgerId || !seq || !prev || !msg || !sig) return null;
+      const count = new Uint8Array(4);
+      new DataView(count.buffer).setUint32(0, msg.length, true);
+      // each cosignature: length (2), key (33), signature (64), member_ledger_hash (32); sorted by key
+      const raw = get(22) || new Uint8Array(0), sigs = [];
+      if (raw.length % 131) return null;
+      for (let i = 0; i < raw.length; i += 131) sigs.push(raw.slice(i + 35, i + 99));
+      const parts = [tag, tag, le(seq, 8), ledger, le(get(10, 4), 4), get(12, 32) || new Uint8Array(32), prev, count, msg,
+        Uint8Array.of(sigs.length & 255, sigs.length >> 8), ...sigs];
+      const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+      let at = 0;
+      for (const p of parts) { all.set(p, at); at += p.length; }
+      if (!verify(sig, sha256(all), author.slice(1))) return null;
+      const fields = parse(msg);
+      return { author: hex(author), seq: seq.reduce((n, b) => n * 256 + b, 0), op: fields.find(r => r.type === 0)?.value?.[0],
+        members: fields.find(r => r.type === 6)?.value || new Uint8Array(0) };
+    } catch { return null; }
+  };
+  const known = updates.map(read).filter(Boolean);
+  const seated = new Set();
+  for (const u of known) {
+    if (u.op !== 12 || u.author !== opener) continue;
+    for (let i = 0; i + 33 <= u.members.length; i += 33) seated.add(hex(u.members.slice(i, i + 33)).slice(2));
+  }
+  const taken = known.filter(u => u.op === 55 && u.author !== opener && seated.has(u.author.slice(2)));
+  return taken.length ? Math.min(...taken.map(u => u.seq)) : null;
+}
+
+// Why `ledgerId` is not known to be `opener`'s still, or null.
+async function custodyDoubt(ledgerId, opener) {
+  const events = await fetchEvents({ kinds: [9100], '#d': [ledgerTag(ledgerId)], '#t': ['12', '55'] }, 8000);
+  const seq = custodyClaimed(events.map(e => e.content), opener, ledgerId,
+    { sha256, verify: (sig, hash, key) => schnorr.verify(sig, hash, key), bytes: hexToBytes, hex: bytesToHex, parse: parseTlv });
+  if (seq !== null) return `its custody may have changed at seq ${seq}, and this wallet cannot check who holds it now`;
+  return events.complete ? null : 'the relays did not finish saying whether its custody changed';
+}
+
+window._ledgerDoubts = {};     // ledgerId -> why it is unverified though its opener is known
 window._ledgerOpeners = {};    // ledgerId -> the opener's 33-byte key (hex), once proven
 window._ledgerResponders = {}; // ledgerId -> { at, who }
 
@@ -1841,12 +1898,14 @@ function delegationNames(delegation, operatorX, ledgerId, delegateX, now) {
 
 // The x-only keys whose answer about `ledgerId` counts (its opener's, and the delegate named by
 // an advertisement the opener signed), with that advertisement; or null when unverified.
-async function ledgerResponders(ledgerId) {
+async function ledgerResponders(ledgerId, fresh = false) {
   const cached = window._ledgerResponders[ledgerId];
-  if (cached && Date.now() - cached.at < 60000) return cached.who;
+  if (!fresh && cached && Date.now() - cached.at < 60000) return cached.who;
   const opener = await ledgerOpener(ledgerId);
+  const doubt = opener ? await custodyDoubt(ledgerId, opener) : null;
+  window._ledgerDoubts[ledgerId] = doubt;
   let who = null;
-  if (opener) {
+  if (opener && !doubt) {
     const x = opener.slice(2);
     who = { opener, keys: [x], ad: null };
     try {
@@ -1978,9 +2037,11 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
   // pubkey stays inside the signer. Fall back to operator_pubkey
   // for advertisements from older daemons that don't carry a
   // delegate field.
-  const who = await ledgerResponders(ledgerId);
+  // A request that moves value asks the relays afresh whether the ledger changed hands.
+  const who = await ledgerResponders(ledgerId, !WALLET_QUESTIONS.includes(action));
   if (!who && !WALLET_QUESTIONS.includes(action)) {
-    throw new Error(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED: no LedgerOpen that derives its id is on the relays, so its operator is not known. ${action} not sent.`);
+    const why = window._ledgerDoubts[ledgerId] || 'no LedgerOpen that derives its id is on the relays, so its operator is not known';
+    throw new Error(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED: ${why}. ${action} not sent.`);
   }
   if (!who) log(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED: the answer to ${action} is whoever's that sends one`, 'error');
   // The operator's own advertisement; for an unverified ledger, whatever one was discovered.
@@ -2108,6 +2169,7 @@ async function fetchEvents(filter, timeoutMs = 10000) {
       done = true;
       fetchListeners.delete(subId);
       wsSend(['CLOSE', subId]);
+      events.complete = needed > 0 && eoseCount >= needed;   // every relay said that was all
       resolve(events);
     };
 

@@ -752,13 +752,59 @@ async fn a_deposed_operator_that_goes_on_is_nobodys_operator() {
         "cosigner_ledger_hash": hex::encode([6u8; 32]),
         "cosign_signature": hex::encode(sign(digest, &by)),
     });
+    // Only the bitcoin chain says whether the acquire holds, and this wallet has no explorer: the
+    // ledger is nobody's it could send to, its deposed operator's least of all.
     for view in [old, LedgerView::read(&w, &lid, None).await] {
-        assert_eq!(view.operator(), Some(winner), "{}", view.standing());
-        let e = offer_vouched(&view, Some(&offer), &deposit(US), 1000, 5000).unwrap_err();
-        let e = e.to_string();
-        assert!(e.contains("does not name this ledger's operator"), "{e}");
+        assert_eq!(view.operator(), None);
+        assert!(view.standing().contains("set an explorer"), "{}", view.standing());
+        assert!(offer_vouched(&view, Some(&offer), &deposit(US), 1000, 5000).is_err());
     }
+}
+
+/// The same through an explorer (an esplora API over HTTP): the winner answers for its ledger, the
+/// deposed operator for nothing; and while the explorer is down or has not seen the claim, nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explorer_settles_whose_the_ledger_is() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let net = TestNet::new(100).await;
+    let case = custody_explorer(&net).remove(1);
+    let (lid, winner) = (case.updates[0].ledger_id_hex(), case.with.unwrap());
+    publish_old(&net, &case.updates).await;
+    let (w, liar) = (wallet(&net).await, transport(&net, &kp(OP)).await);
+    let by = members().into_iter().find(|m| m.public_key() == winner).unwrap();
     let honest = transport(&net, &by).await;
+
+    // 0: down, 1: the claim is not in a block, 2: all is
+    let state = std::sync::Arc::new(AtomicU8::new(0));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/api/", listener.local_addr().unwrap());
+    let (txs, at) = (case.txs.unwrap(), state.clone());
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let line = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path: Vec<&str> = line.split(' ').nth(1).unwrap_or("").split('/').collect();
+            let tx = txs.iter().position(|(id, _, _)| path.get(3) == Some(&id.to_string().as_str()));
+            let (code, body) = match (at.load(Ordering::Relaxed), tx, path.get(4)) {
+                (0, _, _) => (500, String::new()),
+                (_, None, _) => (404, "Transaction not found".into()),
+                (_, Some(i), Some(&"hex")) => (200, bitcoin::consensus::encode::serialize_hex(&txs[i].1)),
+                (n, Some(i), _) => (200, format!("{{\"confirmed\":{}}}", n == 2 || i == 0)),
+            };
+            let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let mut view = LedgerView::read_by(&w, &lid, None, Some(url)).await;
+    assert!(view.operator().is_none() && view.standing().contains("did not answer"), "{}", view.standing());
+    state.store(1, Ordering::Relaxed);
+    view.refresh(&w).await;
+    assert!(view.operator().is_none() && view.standing().contains("unconfirmed"), "{}", view.standing());
+    state.store(2, Ordering::Relaxed);
+    view.refresh(&w).await;
+    assert_eq!(view.operator(), Some(winner), "{}", view.standing());
+
     let said = |by: &str| Some(serde_json::json!({ "from": by }));
     for action in ["balance_query", "make_offer"] {
         let asked = w.request(&lid, action, serde_json::json!({})).await.unwrap();
@@ -1350,4 +1396,237 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
         };
         assert_eq!(of(&rows), of(&c.updates));
     }
+}
+
+/// A case of `custody_explorer.json`: the updates, what the explorer answers (by the id asked), and
+/// whose the ledger is to a wallet with that explorer and to one with none.
+struct ExplorerCase {
+    name: &'static str,
+    updates: Vec<SignedLedgerUpdate>,
+    /// `None`: it does not answer.
+    txs: Option<Vec<(bitcoin::Txid, bitcoin::Transaction, bool)>>,
+    with: Option<bitcoin::secp256k1::PublicKey>,
+    without: Option<bitcoin::secp256k1::PublicKey>,
+}
+
+/// `custody_explorer.json` (PROPOSED, decision 22), shared with cl-deposits.
+fn custody_explorer(net: &TestNet) -> Vec<ExplorerCase> {
+    use bitcoin::{absolute::LockTime, transaction::Version, Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    let acquired = acquired_chain();
+    let ops = super::test_net::ops(&acquired);
+    let pos = |f: fn(&LedgerOperation) -> bool| ops.iter().position(f).unwrap();
+    let fork = pos(|o| matches!(o, LedgerOperation::DisputeEnter { .. }));
+    let won = pos(|o| matches!(o, LedgerOperation::DisputeAcquire { .. }));
+    let members = members();
+    let winner = members.iter().find(|m| m.public_key() == acquired[fork].operator_id).unwrap();
+    let rival = members.iter().find(|m| m.public_key() != winner.public_key()).unwrap();
+    let before = &acquired[..fork];
+    let spend = |from: OutPoint, sequence: u32, witness: Witness, sats: u64| Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn { previous_output: from, script_sig: ScriptBuf::new(), sequence: Sequence(sequence), witness }],
+        output: vec![TxOut { value: Amount::from_sat(sats), script_pubkey: ScriptBuf::new_op_return([7; 4]) }],
+    };
+    // a sole participant's claim leaf: its key, then OP_CHECKSIG
+    let claims = |k: &Keypair| {
+        let mut leaf = vec![0x20];
+        leaf.extend_from_slice(&k.x_only_public_key().0.serialize());
+        leaf.push(0xac);
+        Witness::from_slice(&[vec![1u8; 64], leaf, vec![0xc0; 33]])
+    };
+    let vault = {
+        let qb = before.iter().rev().find(|u| u.message[2] == 12).unwrap();
+        let op = <LedgerOperation as deposits_core::TlvDecode>::tlv_decode(&qb.message).unwrap();
+        let LedgerOperation::QuorumBegin { new_outpoint_vout, .. } = op else { unreachable!() };
+        let t = deposits_core::vault_spend::quorum_begin_rungs(&op)[0];
+        OutPoint::new(bitcoin::hashes::Hash::from_byte_array(t), new_outpoint_vout)
+    };
+    let out = |t: &Transaction| OutPoint::new(t.compute_txid(), 0);
+    let conf = spend(vault, 0xffff_fffd, Witness::new(), 90_000);
+    let claim = spend(out(&conf), 0xffff_fffd, claims(winner), 80_000);
+    let rearm = spend(out(&conf), 144, Witness::new(), 85_000);
+    let claim2 = spend(out(&rearm), 0xffff_fffd, claims(winner), 79_000);
+    // any confirmed transaction of the rival's
+    let other = spend(OutPoint::new(conf.compute_txid(), 1), 0xffff_fffd, claims(rival), 500);
+    let forged = spend(out(&conf), 0xffff_fffd, claims(rival), 78_000);
+    let mut reclaimed = claim.clone();
+    reclaimed.input[0].witness = claims(rival);
+    // `by`'s whole dispute off `on`: entered, armed, acquired by `claim`, and `more` updates after it
+    let dispute = |by: &Keypair, on: &[SignedLedgerUpdate], claim: &Transaction, more: u8| {
+        let mut c = funded(net);
+        c.id = acquired[0].ledger_id;
+        c.updates = on.to_vec();
+        let mut enter = ops[fork].clone();
+        if let LedgerOperation::DisputeEnter { last_valid_sequence, .. } = &mut enter {
+            *last_valid_sequence = on.len() as u64 - 1;
+        }
+        c.push(by, enter, 1100, &[]);
+        c.push(by, ops[won - 1].clone(), 1100, &[]);
+        let take = LedgerOperation::DisputeAcquire {
+            new_custodian: by.public_key(),
+            claim_txid: bitcoin::hashes::Hash::to_byte_array(claim.compute_txid()),
+            new_reserves_address: "bcrt1qwon".into(),
+            confiscation_txid: Some(bitcoin::hashes::Hash::to_byte_array(conf.compute_txid())),
+        };
+        c.push(by, take, 1100, &[]);
+        for seed in 0..more {
+            c.push(by, open(70 + seed), 1100, &[]);
+        }
+        c.updates.split_off(on.len())
+    };
+    let mut healthy = funded(net);
+    healthy.id = acquired[0].ledger_id;
+    healthy.updates = before.to_vec();
+    for seed in 50..54 {
+        healthy.push(&kp(OP), open(seed), 400, &[&members[0], &members[1]]);
+    }
+    let healthy = healthy.updates;
+    let with = |a: &[SignedLedgerUpdate], b: Vec<SignedLedgerUpdate>| [a.to_vec(), b].concat();
+    let t = |tx: &Transaction, confirmed: bool| (tx.compute_txid(), tx.clone(), confirmed);
+    let (op, won_by, rivals) = (kp(OP).public_key(), winner.public_key(), rival.public_key());
+    let moved = with(&healthy, dispute(winner, before, &claim, 0));
+    let chain = vec![t(&conf, true), t(&claim, true)];
+    let case = |name, updates: Vec<SignedLedgerUpdate>, txs, with, without| ExplorerCase { name, updates, txs, with, without };
+    vec![
+        case("no custody change: nothing is asked", healthy.clone(), None, Some(op), Some(op)),
+        case("the winner's claim is in a block", moved.clone(), Some(chain.clone()), Some(won_by), None),
+        case("the explorer does not answer", moved.clone(), None, None, None),
+        case("the claim is in no block yet", moved.clone(), Some(vec![t(&conf, true), t(&claim, false)]), None, None),
+        case("the explorer knows no such claim", moved.clone(), Some(vec![t(&conf, true)]), None, None),
+        case(
+            "a claim of the second round",
+            with(&healthy, dispute(winner, before, &claim2, 0)),
+            Some(vec![t(&conf, true), t(&rearm, true), t(&claim2, true)]),
+            Some(won_by),
+            None,
+        ),
+        case(
+            "the same, its re-arm said to be in no block: not proof against the winner",
+            with(&healthy, dispute(winner, before, &claim2, 0)),
+            Some(vec![t(&conf, true), t(&rearm, false), t(&claim2, true)]),
+            None,
+            None,
+        ),
+        case(
+            "the claim given with another witness: nor is that",
+            moved.clone(),
+            Some(vec![t(&conf, true), (claim.compute_txid(), reclaimed, true)]),
+            None,
+            None,
+        ),
+        case(
+            "another transaction given than the one asked for",
+            moved.clone(),
+            Some(vec![t(&conf, true), (claim.compute_txid(), forged.clone(), true)]),
+            None,
+            None,
+        ),
+        case(
+            "a member's acquire by a claim of something else, on a ledger its operator still runs",
+            with(&healthy, dispute(rival, before, &other, 6)),
+            Some(vec![t(&conf, true), t(&other, true)]),
+            Some(op),
+            None,
+        ),
+        case(
+            "a member's acquire by a claim nobody knows, on such a ledger",
+            with(&healthy, dispute(rival, before, &forged, 6)),
+            Some(chain.clone()),
+            None,
+            None,
+        ),
+        case(
+            "the same beside the winner's, and longer",
+            with(&moved, dispute(rival, before, &forged, 6)),
+            Some(chain.clone()),
+            Some(won_by),
+            None,
+        ),
+        case(
+            "a member's acquire by the winner's claim, beside it, and longer",
+            with(&moved, dispute(rival, before, &claim, 6)),
+            Some(chain.clone()),
+            Some(won_by),
+            None,
+        ),
+        case(
+            "a stranger's acquire on a ledger its operator still runs",
+            with(&healthy, dispute(&kp(120), before, &forged, 6)),
+            None,
+            Some(op),
+            Some(op),
+        ),
+        case(
+            "what is believed: a confiscation and a claim that are in no block, by a member and an explorer that says they are",
+            with(&healthy, dispute(rival, before, &forged, 0)),
+            Some(vec![t(&conf, true), t(&forged, true)]),
+            Some(rivals),
+            None,
+        ),
+    ]
+}
+
+const EXPLORER_VECTOR: &str = include_str!("../../tests/vectors/custody_explorer.json");
+
+#[test]
+fn custody_explorer_vector() {
+    use deposits_core::TlvDecode;
+    let v: serde_json::Value = serde_json::from_str(EXPLORER_VECTOR).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 15);
+    for c in cases {
+        let updates: Vec<SignedLedgerUpdate> = c["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+            .filter(|u| u.verify_authentic().is_ok())
+            .collect();
+        let explorer = |t: &bitcoin::Txid| {
+            let Some(txs) = c["explorer"].as_array() else {
+                return Err("down".to_string());
+            };
+            let of_it = |x: &&serde_json::Value| x["txid"] == t.to_string();
+            Ok(txs.iter().find(of_it).map(|x| {
+                let raw = hex::decode(x["tx"].as_str().unwrap()).unwrap();
+                (bitcoin::consensus::deserialize(&raw).unwrap(), x["confirmed"].as_bool().unwrap())
+            }))
+        };
+        let whose = |e: Option<&deposits_core::chain::Explorer>| {
+            deposits_core::chain::custody_checked_ledger(&updates, c["ledger_id"].as_str().unwrap(), e)
+                .map(|l| hex::encode(l.state.parent_pubkey.serialize()))
+        };
+        let got = whose(Some(&explorer));
+        assert_eq!(got.as_ref().ok().map(String::as_str), c["operator"].as_str(), "{}: {got:?}", c["name"]);
+        let got = whose(None);
+        assert_eq!(got.as_ref().ok().map(String::as_str), c["operator_without"].as_str(), "{}, no explorer: {got:?}", c["name"]);
+    }
+}
+
+/// Writes the vector: `WRITE_EXPLORER_VECTOR=<path>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn write_custody_explorer_vector() {
+    let net = TestNet::new(100).await;
+    let key = |k: Option<bitcoin::secp256k1::PublicKey>| k.map(|k| hex::encode(k.serialize()));
+    let cases: Vec<serde_json::Value> = custody_explorer(&net)
+        .into_iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": c.name,
+                "ledger_id": c.updates.last().unwrap().ledger_id_hex(),
+                "updates": c.updates.iter().map(|u| hex::encode(deposits_core::TlvEncode::tlv_encode(u))).collect::<Vec<_>>(),
+                "explorer": c.txs.map(|txs| txs.iter().map(|(id, tx, confirmed)| serde_json::json!({
+                    "txid": id.to_string(), "tx": bitcoin::consensus::encode::serialize_hex(tx), "confirmed": confirmed,
+                })).collect::<Vec<_>>()),
+                "operator": key(c.with),
+                "operator_without": key(c.without),
+            })
+        })
+        .collect();
+    let v = serde_json::json!({
+        "description": "DEP-04 Wallet trust path, PROPOSED (decision 22): whose a ledger is to a wallet that asks an explorer about each DisputeAcquire on the standing chain (operator), and to one with none (operator_without); null: unverified. explorer: what it answers, by the txid asked for; null: it does not answer.",
+        "cases": cases,
+    });
+    std::fs::write(std::env::var("WRITE_EXPLORER_VECTOR").unwrap(), serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
