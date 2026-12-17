@@ -1114,20 +1114,17 @@ impl crate::node::Node {
                 };
             // A ground we cannot judge decides it only if the spend is the confiscation one way or
             // the other: no entry keeps a spend no rule builds from being proven.
-            let turns = match grounds.readings() {
-                None => true,
-                Some(r) => r.iter().any(|g| {
-                    rebuild_matching(&*chain, &lid, &updates, network, &tx, height, g).is_ok()
-                }),
-            } || manifests.iter().any(|d| match d.grounds.readings() {
-                None => true,
-                Some(r) => r.into_iter().any(|grounds| {
+            let turns = grounds.readings(&updates, None).iter().any(|g| {
+                rebuild_matching(&*chain, &lid, &updates, network, &tx, height, g).is_ok()
+            }) || manifests.iter().any(|d| {
+                let named: Vec<_> = d.manifest.iter().map(|a| a.0).collect();
+                (d.grounds.readings(&d.updates, Some(&named)).into_iter()).any(|grounds| {
                     let d = NamedDispute {
                         grounds,
                         ..d.clone()
                     };
                     rebuild_matching_manifest(&*chain, &lid, network, &tx, height, &[d]).is_ok()
-                }),
+                })
             });
             Err((turns, why))
         })

@@ -691,4 +691,24 @@ async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
         .confiscation_verdict(&s.id, &theft, Some(h))
         .await;
     assert_eq!(verdict, Some(false), "a spend no reading builds");
+    // nor do nine entries of one member hide it
+    for past in 11..19 {
+        unjudgeable_entry(&s, &s.ms[2].kp, past).await;
+    }
+    let judge = s.net.node(78).await;
+    for (spend, want) in [(&tx, None), (&theft, Some(false))] {
+        let verdict = judge.node.confiscation_verdict(&s.id, spend, Some(h)).await;
+        assert_eq!(verdict, want, "under nine entries");
+    }
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    let grounds = judge.node.grounds_verdicts(&ups).await;
+    let readings = grounds.readings(&ups, None);
+    assert_eq!(readings.len(), 2);
+    let (chain, net) = (judge.node.wallet.chain_backend(), bitcoin::Network::Regtest);
+    let t = std::time::Instant::now();
+    for g in &readings {
+        use super::confiscation_rebuild::rebuild_matching;
+        assert!(rebuild_matching(&*chain, &s.chain.id, &ups, net, &theft, Some(h), g).is_err());
+    }
+    eprintln!("two readings of {} updates: {:?}", ups.len(), t.elapsed());
 }

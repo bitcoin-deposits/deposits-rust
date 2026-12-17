@@ -1287,8 +1287,38 @@ pub fn dispute_enter_grounds(
     out
 }
 
-/// At most this many entries nobody here can judge are tried both ways ([`GroundsVerdicts::readings`]).
-pub const MAX_READINGS: usize = 8;
+/// What `entries` (whether each is punitive, and whom it accuses), none of which can be judged, can
+/// come to: whether each is good, once for each outcome that differs, by shape and then by which of
+/// `members` stand accused. An entry that adds nothing to an outcome is good in it; one that accuses
+/// a key of `barred` is bad in all. Mirrors cl's `supposed-outcomes`; vector `unjudged_outcomes.txt`.
+fn supposed_outcomes(
+    entries: &[(bool, &[XOnlyPublicKey])],
+    members: &[XOnlyPublicKey],
+    barred: &[XOnlyPublicKey],
+) -> Vec<Vec<bool>> {
+    let open: Vec<Option<(bool, u64)>> = (entries.iter())
+        .map(|(p, keys)| {
+            let accused = (members.iter().enumerate())
+                .filter(|(_, m)| keys.contains(m))
+                .fold(0u64, |a, (i, _)| a | 1 << i);
+            (!keys.iter().any(|k| barred.contains(k))).then_some((*p, accused))
+        })
+        .collect();
+    let mut outcomes = std::collections::BTreeSet::from([(false, 0u64)]);
+    for (p, a) in open.iter().flatten() {
+        let more: Vec<_> = outcomes.iter().map(|(q, b)| (p | q, a | b)).collect();
+        outcomes.extend(more);
+    }
+    let good = |shape: bool, accused: u64| {
+        let fits =
+            move |e: &Option<(bool, u64)>| e.is_some_and(|(p, a)| p <= shape && a & !accused == 0);
+        open.iter().map(fits).collect()
+    };
+    outcomes
+        .into_iter()
+        .map(|(shape, accused)| good(shape, accused))
+        .collect()
+}
 
 /// The grounds verdict of every disputant, and the ruleset in force at the dispute's fork point.
 #[derive(Clone, Debug, Default)]
@@ -1375,39 +1405,85 @@ impl GroundsVerdicts {
         self
     }
 
-    /// These verdicts with the members' `Unknown` ones decided every way they can turn out; `None`
-    /// when they are too many to try ([`MAX_READINGS`]). Nothing when there are none.
-    pub fn readings(&self) -> Option<Vec<Self>> {
-        let mut keys: Vec<PublicKey> = (self.by_key.iter())
-            .filter(|(k, (v, _))| *v == Verdict::Unknown && !self.strangers.contains(k))
-            .map(|(k, _)| *k)
+    /// These verdicts with the members' `Unknown` ones decided, once for each outcome that differs:
+    /// the shape, and which members they accuse. Never one per way of judging them, which grows with
+    /// the entries signed: at most 2 x 2^members, 256 for the largest quorum. In each, every entry
+    /// that adds nothing to the outcome is good, so every arm that can count does. `named`: the arms
+    /// of the manifest judged by, if one is; an entry that accuses one of them is bad in all. Nothing
+    /// when none is `Unknown`. Mirrors cl's `supposed-outcomes`.
+    pub fn readings(
+        &self,
+        updates: &[SignedLedgerUpdate],
+        named: Option<&[PublicKey]>,
+    ) -> Vec<Self> {
+        let strict = deposits_core::types::ruleset_strict_lottery(&self.ruleset);
+        let keys_of: HashMap<PublicKey, Vec<XOnlyPublicKey>> = dispute_enter_grounds(updates)
+            .into_iter()
+            .filter_map(|(k, _, class)| match class {
+                GroundsClass::Verify(b) => Some((k, b.proof.accused_keys())),
+                _ => None,
+            })
             .collect();
-        keys.sort();
-        let beside: Vec<usize> = (0..self.others.len())
-            .filter(|i| self.others[*i].1 == Verdict::Unknown)
+        let members: Vec<XOnlyPublicKey> = (entrants(updates).unwrap_or_default().iter())
+            .map(|k| k.x_only_public_key().0)
             .collect();
-        let n = keys.len() + beside.len();
-        if n == 0 {
-            return Some(Vec::new());
-        }
-        if n > MAX_READINGS {
-            return None;
-        }
-        let reading = |mask: u32| {
-            let verdict = |bit: usize| match mask >> bit & 1 {
-                1 => Verdict::Grounded,
-                _ => Verdict::Ungrounded,
-            };
-            let mut g = self.clone();
-            for (bit, k) in keys.iter().enumerate() {
-                g.by_key.insert(*k, (verdict(bit), "supposed".into()));
+        // (which verdict, whether it is punitive, whom it accuses)
+        let punitive = |r: &str| r.replace('-', "_") != "quorum_expired";
+        let mut entries: Vec<(Result<PublicKey, usize>, bool, Vec<XOnlyPublicKey>)> = Vec::new();
+        for (k, (v, _)) in &self.by_key {
+            if *v == Verdict::Unknown && !self.strangers.contains(k) {
+                let reason = self.reasons.get(k).map_or("", |r| r.as_str());
+                let keys = keys_of.get(k).cloned().unwrap_or_default();
+                entries.push((Ok(*k), punitive(reason), keys));
             }
-            for (j, i) in beside.iter().enumerate() {
-                g.others[*i].1 = verdict(keys.len() + j);
+        }
+        for (i, (reason, v, keys)) in self.others.iter().enumerate() {
+            if *v == Verdict::Unknown {
+                entries.push((Err(i), punitive(reason), keys.clone()));
             }
-            g
+        }
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let outsiders: Vec<XOnlyPublicKey> = match named {
+            Some(n) => n.iter().map(|k| k.x_only_public_key().0).collect(),
+            None => (updates.iter())
+                .filter(|u| {
+                    let op = LedgerOperation::tlv_decode(&u.message);
+                    matches!(op, Ok(LedgerOperation::DisputeArmed { .. }))
+                })
+                .map(|u| u.operator_id.x_only_public_key().0)
+                .filter(|k| !members.contains(k))
+                .collect(),
         };
-        Some((0..1u32 << n).map(reading).collect())
+        let barred: Vec<Vec<XOnlyPublicKey>> = match (strict, named) {
+            (false, _) => vec![vec![]],
+            (true, Some(_)) => vec![outsiders],
+            (true, None) if outsiders.is_empty() => vec![vec![]],
+            (true, None) => vec![vec![], outsiders],
+        };
+        let mut out = Vec::new();
+        for barred in barred {
+            let judged: Vec<(bool, &[XOnlyPublicKey])> =
+                entries.iter().map(|(_, p, keys)| (*p, &keys[..])).collect();
+            for outcome in supposed_outcomes(&judged, if strict { &members } else { &[] }, &barred)
+            {
+                let mut g = self.clone();
+                for ((at, ..), good) in entries.iter().zip(outcome) {
+                    let v = if good {
+                        Verdict::Grounded
+                    } else {
+                        Verdict::Ungrounded
+                    };
+                    match at {
+                        Ok(k) => drop(g.by_key.insert(*k, (v, "supposed".into()))),
+                        Err(i) => g.others[*i].1 = v,
+                    }
+                }
+                out.push(g);
+            }
+        }
+        out
     }
 
     /// The armers with grounds (the cut's grounds step), and those without.
@@ -2124,6 +2200,38 @@ mod tests {
             digest: [0; 32],
             collateral: rc,
         }
+    }
+
+    /// The outcomes of entries nobody can judge, whatever their number; shared with cl-deposits.
+    #[test]
+    fn unjudged_outcomes_vector() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let key = |c: char| {
+            let k = [c as u8; 32];
+            let k = bitcoin::secp256k1::SecretKey::from_slice(&k).unwrap();
+            k.x_only_public_key(&secp).0
+        };
+        let keys = |w: &str| w.chars().filter(|c| *c != '-').map(key).collect::<Vec<_>>();
+        let mut cases = 0;
+        let text = include_str!("../../tests/vectors/unjudged_outcomes.txt");
+        for line in text.lines().filter(|l| l.starts_with("case ")) {
+            let w: Vec<&str> = line.split(' ').collect();
+            let entries: Vec<(bool, Vec<XOnlyPublicKey>)> = (w[4].split(','))
+                .map(|e| (e.starts_with('p'), keys(&e[1..])))
+                .collect();
+            let entries: Vec<_> = entries.iter().map(|(p, k)| (*p, &k[..])).collect();
+            let got = supposed_outcomes(&entries, &keys(w[2]), &keys(w[3]));
+            assert!(got.len() <= 256, "{}", w[1]);
+            let got: Vec<String> = (got.iter())
+                .map(|o| o.iter().map(|g| if *g { 'g' } else { 'u' }).collect())
+                .collect();
+            assert_eq!(got.len().to_string(), w[5], "{}", w[1]);
+            if w[6] != "-" {
+                assert_eq!(got.join(","), w[6], "{}", w[1]);
+            }
+            cases += 1;
+        }
+        assert_eq!(cases, 8);
     }
 
     /// Whose entry counts on a ledger that changed hands (DEP-03 "Only a member's entry counts"): not
