@@ -477,13 +477,15 @@ pub async fn read_whole(
         asked = true;
         let (mut here, mut bytes) = (std::collections::HashSet::new(), 0);
         let mut until: Option<Timestamp> = None;
-        let (mut page, mut stuck) = (8usize, false);
+        let (mut page, mut starved) = (8usize, 0);
+        // A page of this many was cut: never asked for again.
+        let mut too_many = usize::MAX;
         loop {
             if here.len() >= max_events || bytes >= max_bytes {
                 out.finished = false;
                 break;
             }
-            let limit = page.min(max_events - here.len() + 1);
+            let limit = page.min(max_events.max(1));
             let mut f = base.clone().limit(limit);
             if let Some(t) = until {
                 f = f.until(t);
@@ -493,18 +495,12 @@ pub async fn read_whole(
                 .fetch_events(vec![f], PAGE_TIME, nostr_sdk::FilterOptions::ExitOnEOSE)
                 .await
             else {
-                if let (true, true, Some(t)) = (stuck, relay.is_connected(), until) {
-                    out.finished = false;
-                    if t.as_u64() == 0 {
-                        break;
-                    }
-                    until = Some(t - 1u64);
-                    (page, stuck) = (8, false);
-                    continue;
-                }
-                if limit <= 1 || !relay.is_connected() {
+                // What we gave up on is still on its way, and the next page waits behind it.
+                starved += usize::from(limit <= 1);
+                if starved == 3 || !relay.is_connected() {
                     return Err(cut("a page was cut"));
                 }
+                too_many = too_many.min(limit.max(2));
                 page = (limit / 4).max(1);
                 continue;
             };
@@ -512,6 +508,10 @@ pub async fn read_whole(
                 break;
             };
             let (n, mut fresh) = (got.len(), false);
+            let took = asked_at.elapsed().as_secs_f64();
+            // As many as should come in half the time a page has, at the size of these.
+            let fit = ((n as f64 * PAGE_TIME.as_secs_f64() / 2.0 / took.max(0.001)) as usize).max(1);
+            let more = (n * 4).min(fit * 3 / 2).min(too_many - 1);
             for e in got {
                 if here.insert(e.id) {
                     fresh = true;
@@ -523,26 +523,25 @@ pub async fn read_whole(
             }
             if fresh {
                 until = Some(oldest);
-                stuck = false;
-                if asked_at.elapsed() < PAGE_TIME / 8 {
-                    page = (page * 4).min(512);
-                }
+                page = (limit * 4).min(512).min(fit).max(limit).min(too_many - 1);
             } else if n < limit && n < RELAY_CAP {
                 break;
-            } else if page < 4096 {
+            } else if limit < page {
+                out.finished = false; // our own bound
+                break;
+            } else if n == limit && more > n {
                 // One second fills the page: anyone can date as many events into it as they like,
-                // and what else is in it must not be passed over. (Fewer than we asked for is no
-                // sign of the end either: relays give 500 or so at most, whatever is asked.)
-                page *= 4;
-                stuck = true;
+                // and what else is in it must not be passed over.
+                page = more;
             } else {
-                // The relay gives no more of it: what is older is read, and the gap is said.
+                // The relay gives no more of it (500 or so at most, whatever is asked), or more
+                // would not come in time: what is older is read, and the gap is said.
                 out.finished = false;
                 if oldest.as_u64() == 0 {
                     break;
                 }
                 until = Some(oldest - 1u64);
-                (page, stuck) = (8, false);
+                page = fit.min(8).min(too_many - 1).max(1);
             }
         }
     }

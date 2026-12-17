@@ -2108,6 +2108,32 @@ impl Node {
             )?;
         }
 
+        // It stands on what we heard. The accused may have entered or armed while we were away: the
+        // relays are asked, to the end, before it is convicted of sitting the dispute out.
+        if let deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. } =
+            &broadcast.proof.evidence
+        {
+            use deposits_core::fraud::LedgerProvider;
+            let mut pool = provider.ledger_forks(&original_proof.ledger_id);
+            let acts = self.nostr.fetch_dispute_acts(&original_proof.ledger_id).await;
+            pool.extend(acts.map_err(|e| {
+                format!("DisputeDereliction: {}who acted: {e}", deposits_core::fraud::NO_VERDICT)
+            })?);
+            let provider = DaemonLedgers {
+                fork_pool: &pool,
+                sources: &sources,
+                handler: &self.handler,
+                overrides: &overrides,
+                answers_through: grounds_at.unwrap_or(u64::MAX),
+            };
+            deposits_core::fraud::verify_fraud_evidence(
+                &broadcast.proof,
+                &provider,
+                oracle,
+                &authorizer,
+            )?;
+        }
+
         // WinnerCollateralDeviation's evidence is the on-chain claim TX,
         // which the pure verifier can't fetch. The type is self-evident, so
         // no embedding check stands in for it: both the receive path and the

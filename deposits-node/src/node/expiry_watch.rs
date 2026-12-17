@@ -529,7 +529,8 @@ impl Node {
             }
         };
         match tokio::time::timeout(std::time::Duration::from_secs(4), &mut read).await {
-            Ok(Ok(Ok(behind))) => Some(behind),
+            // only what links: a higher sequence shown is the caller's to ask about, after this
+            Ok(Ok(Ok(follows))) => Some(follows),
             Ok(Ok(Err(e))) => {
                 tracing::warn!("is {} past its expiry? {}", &ledger_id[..16], e);
                 None

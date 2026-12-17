@@ -33,7 +33,7 @@ async fn large_answers_hide_no_members_answer() {
     }
     for i in 0..40 {
         // half of them in one second
-        held.push(dated(&thief, 9112, &l, 0, 4_000 + (i / 20) * i, answer(LARGE)));
+        held.push(dated(&thief, 9112, &l, i, 4_000 + (i / 20) * i, answer(LARGE)));
     }
     held.push(dated(&honest, 9112, &l, 0, 1_000, answer(10)));
     let mut net = TestNet::new(100).await;
@@ -109,6 +109,57 @@ async fn an_honest_signers_other_answers_do_not_bury_the_one_that_matters() {
     let seats = [honest.public_key().to_bytes()];
     let got = m.node.nostr.fetch_challenge_answers(&l, &seats, Some(&spend)).await.unwrap();
     assert!(got.iter().any(|(_, a)| a["txid"] == spend.as_str()), "{} answers", got.len());
+}
+
+/// A tag that is missing or wrong, and an answer in parts: the tag only helps to find an answer.
+/// Shared with cl-deposits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn challenge_answer_tags_vector() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvDecode;
+    let text = include_str!("../../tests/vectors/challenge_answer_tags.json");
+    let v: serde_json::Value = serde_json::from_str(text).unwrap();
+    let (l, spend) = (v["ledger"].as_str().unwrap(), v["spend"].as_str().unwrap());
+    let signer = Keys::parse(v["signer_secret"].as_str().unwrap()).unwrap();
+    let at = |i: &serde_json::Value| v["updates"][i.as_u64().unwrap() as usize].clone();
+    let hash = |i: &serde_json::Value| {
+        let bytes = STANDARD.decode(at(i).as_str().unwrap()).unwrap();
+        deposits_core::SignedLedgerUpdate::tlv_decode(&bytes).unwrap().chain_hash()
+    };
+    let say = |txid: &str, tag: Option<&str>, updates: Vec<serde_json::Value>, at: u64| {
+        let body = serde_json::json!({"challenged_ledger_id": l, "txid": txid, "updates": updates});
+        let mut e = EventBuilder::new(Kind::Custom(9112), body.to_string())
+            .tag(Tag::parse(["l", l]).unwrap())
+            .custom_created_at(at.into());
+        if let Some(t) = tag {
+            e = e.tag(Tag::parse(["x", t]).unwrap());
+        }
+        e.sign_with_keys(&signer).unwrap()
+    };
+    for c in v["cases"].as_array().unwrap() {
+        let mut held: Vec<Event> = (c["answers"].as_array().unwrap().iter())
+            .map(|a| {
+                let updates = a["updates"].as_array().unwrap().iter().map(at).collect();
+                say(a["txid"].as_str().unwrap(), a["tag"].as_str(), updates, a["at"].as_u64().unwrap())
+            })
+            .collect();
+        for i in 0..c["others"].as_u64().unwrap() {
+            let t = format!("{:064x}", i + 1);
+            held.push(say(&t, Some(&t), vec![], 5_000 + i));
+        }
+        let mut net = TestNet::new(100).await;
+        net.relay = super::test_net::spawn_relay_with(held).await;
+        let m = net.node(10).await;
+        let seats = [signer.public_key().to_bytes()];
+        let got = m.node.nostr.fetch_challenge_answers(l, &seats, Some(spend)).await.unwrap();
+        m.node.keep_challenge_answers(l, &got);
+        let mut found: Vec<_> =
+            m.node.handler.spend_answers_for(l).iter().map(|u| u.chain_hash()).collect();
+        let mut want: Vec<_> = c["found"].as_array().unwrap().iter().map(hash).collect();
+        found.sort();
+        want.sort();
+        assert_eq!(found, want, "{}", c["name"]);
+    }
 }
 
 /// A stranger can publish an honest signer's own old updates as answers. They are the stranger's:
@@ -201,6 +252,65 @@ async fn a_flood_makes_no_member_lapsed_or_idle() {
     assert!(m.node.nostr.fetch_dispute_acts(&id).await.is_err());
 }
 
+/// A judge that was away when the accused entered the dispute asks the relays before it convicts it of
+/// sitting it out; while they cannot say, it has no verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_is_convicted_of_idleness_on_what_one_judge_heard() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../deposits-core/tests/vectors/dereliction.json"
+    ))
+    .unwrap();
+    let updates = |x: &serde_json::Value| -> Vec<SignedLedgerUpdate> {
+        (x.as_array().unwrap().iter())
+            .map(|u| SignedLedgerUpdate::tlv_decode(&hex::decode(u.as_str().unwrap()).unwrap()))
+            .map(Result::unwrap)
+            .collect()
+    };
+    let name = "rebutted: the accused disputed within its window";
+    let case = v["cases"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap();
+    let proof: deposits_core::fraud::FraudProof =
+        serde_json::from_value(case["proof"].clone()).unwrap();
+    let all = updates(&v["defrauded_updates"]);
+    let chain = |mut updates: Vec<SignedLedgerUpdate>| {
+        let opener = updates.iter().find(|u| u.sequence_number == 0).unwrap().operator_id;
+        updates.retain(|u| u.operator_id == opener);
+        updates.sort_by_key(|u| u.sequence_number);
+        updates.dedup_by_key(|u| u.sequence_number);
+        Chain { id: updates[0].ledger_id, opener, reserves: String::new(), updates }
+    };
+    let stranger = Keys::generate();
+    let held = (all.iter().enumerate())
+        .map(|(i, u)| {
+            let l = hex::encode(u.ledger_id);
+            let op = deposits_core::messages::LedgerOperation::tlv_decode(&u.message).unwrap();
+            EventBuilder::new(Kind::Custom(9100), STANDARD.encode(u.tlv_encode()))
+                .tag(Tag::parse(["d", &l[..16]]).unwrap())
+                .tag(Tag::parse(["n", &u.sequence_number.to_string()]).unwrap())
+                .tag(Tag::parse(["t", &op.discriminant().to_string()]).unwrap())
+                .custom_created_at((1_000 + i as u64).into())
+                .sign_with_keys(&stranger)
+                .unwrap()
+        })
+        .collect();
+    let mut net = TestNet::new(1100).await;
+    net.relay = super::test_net::spawn_relay_with(held).await;
+    let m = net.node(10).await;
+    m.hold(&chain(all));
+    m.hold(&chain(updates(&case["member_ledger"])));
+    let broadcast = deposits_core::fraud::FraudBroadcast {
+        embedding: None,
+        causal_chain: vec![],
+        proof,
+    };
+    let no = m.node.verify_fraud_grounds(&broadcast, u64::MAX).await.unwrap_err();
+    assert!(no.contains("disputed") || no.contains("acted"), "{no}");
+    m.node.nostr.fetch_client().disconnect().await.unwrap();
+    let no = m.node.verify_fraud_grounds(&broadcast, u64::MAX).await.unwrap_err();
+    assert!(deposits_core::fraud::is_no_verdict(&no), "{no}");
+}
+
 /// What we signed at a sequence is found below what a stranger published there, by the node and by
 /// the recovery commands, and neither signs when it cannot tell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -257,4 +367,14 @@ async fn a_bounded_read_says_so() {
     assert!(all.finished && all.events.len() == 40);
     assert!(!read(10, 1 << 20).await.unwrap().finished);
     assert!(!read(5_000, 10).await.unwrap().finished);
+    // a bound, and a relay's cap, inside one crowded second
+    let held = (0..700).map(|i| dated(&who, 9100, &l, i, 5_000, "x".into())).collect();
+    net.relay = spawn_slow_relay(held, 50_000_000).await;
+    let m = net.node(11).await;
+    for n in [10, 300, 5_000] {
+        let got = crate::nostr::read_whole(m.node.nostr.fetch_client(), &f, n, 1 << 20);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(30), got).await;
+        let got = got.expect("it ends").unwrap();
+        assert!(!got.finished && got.events.len() >= n.min(500), "{} of {n}", got.events.len());
+    }
 }
