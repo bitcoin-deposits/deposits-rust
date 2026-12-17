@@ -14,6 +14,13 @@ const named = n => cases.find(c => c.name === n) ?? assert.fail(n);
 const now = Math.floor(Date.now() / 1000);
 const events = c => c.updates.map((u, i) => { const e = event(u, now - 1000); return event(u, now - 1000 + e.seq); });
 const read = (c, r, kept) => readCustody(c.ledger_id, r.fetchEvents, kept, wasm);
+// The reading without the height it was read at, which the vector does not name.
+const plain = got => {
+  if (!got) return got;
+  const { height, ...rest } = got;
+  assert.ok(Number.isInteger(height) && height > 0, 'a height');
+  return rest;
+};
 const TWO = 'two quorums, and the newest updates';
 
 test('custody_read.json', async () => {
@@ -28,7 +35,7 @@ test('the page reads each of them off a relay', async () => {
     const { read: got, why } = await read(c, relay(events(c), { cap: 5 }));
     if (c.expect.unread) { assert.equal(got, null, c.name); assert.ok(why, c.name); continue; }
     const { locks, ...want } = c.expect;
-    assert.deepEqual(got, want, c.name);
+    assert.deepEqual(plain(got), want, c.name);
   }
 });
 
@@ -36,9 +43,9 @@ test('an update a change of custody stands on is asked for by its sequence', asy
   const c = named('the same, asked for and shown');
   const all = events(c), hidden = all.find(e => e.seq === c.asked[0]);
   const { read: got } = await read(c, relay(all));
-  assert.deepEqual(got, c.expect);
+  assert.deepEqual(plain(got), c.expect);
   const without = named('the same, asked for and not shown');
-  assert.deepEqual((await read(without, relay(all.filter(e => e !== hidden)))).read, without.expect);
+  assert.deepEqual(plain((await read(without, relay(all.filter(e => e !== hidden)))).read), without.expect);
 });
 
 test('a flood under the tag changes nothing', async () => {
@@ -57,7 +64,7 @@ test('a flood under the tag changes nothing', async () => {
     const got = await r.fetchEvents(f);
     return f['#t'] ? got : Object.assign(got.filter(e => e !== begun), { whole: got.whole });
   };
-  assert.deepEqual((await read(c, { fetchEvents })).read, c.expect);
+  assert.deepEqual(plain((await read(c, { fetchEvents })).read), c.expect);
 });
 
 test('a relay that does not finish is no reading, and the next one goes on from there', async () => {
@@ -66,10 +73,10 @@ test('a relay that does not finish is no reading, and the next one goes on from 
   assert.equal(cut.read, null);
   assert.match(cut.why, /did not finish/);
   const then = await read(c, relay(all), cut);
-  assert.deepEqual(then.read, c.expect);
+  assert.deepEqual(plain(then.read), c.expect);
   // and a later one asks only for what is new
   const later = relay(all.filter(e => e.created_at > now - 1000 + 20));
-  assert.deepEqual((await read(c, later, then)).read, c.expect);
+  assert.deepEqual(plain((await read(c, later, then)).read), c.expect);
 });
 
 test('an event its sender did not sign is dropped', async () => {

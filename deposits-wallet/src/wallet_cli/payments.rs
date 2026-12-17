@@ -117,8 +117,9 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         .relay(&config.relays[0])
         .build()
         .await?;
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry: u32 = transport.current_op_expiry().await;
+    let op_expiry = super::clock(&transport, ledger_id, &deposit_id)
+        .await?
+        .op_expiry;
 
     let proto = deposits_core::messages::LedgerOperation::OnchainLock {
         deposit_id,
@@ -147,6 +148,12 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     println!("  To: {}", destination);
     println!();
 
+    super::sent::Sent::keep(
+        ledger_id,
+        &signed,
+        format!("withdrawal of {amount_sats} sats to {destination}"),
+        false,
+    )?;
     let request_params = serde_json::json!({
         "descriptor": descriptor,
         "address": destination,
@@ -187,11 +194,27 @@ pub async fn withdraw(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
                 Ok(())
             } else {
                 let error = response.error.as_deref().unwrap_or("Unknown error");
-                Err(format!("Withdrawal failed: {}", error).into())
+                Err(withdrawal_refused(error, &alias, amount_sats, &destination).into())
             }
         }
-        Err(e) => Err(format!("Timeout waiting for operator response: {}", e).into()),
+        Err(e) => Err(format!(
+            "Timeout waiting for operator response: {e}. {}",
+            super::sent::ASK
+        )
+        .into()),
     }
+}
+
+/// What to tell the user of a refused withdrawal. cl-deposits has no `withdraw`: money leaves such a
+/// ledger by `exit`.
+fn withdrawal_refused(error: &str, alias: &str, sats: u64, to: &str) -> String {
+    if error.contains("unknown action") {
+        return format!(
+            "This ledger's operator does not do withdrawals; nothing was taken. Use \
+             `deposits-wallet exit {alias} {sats} --to {to}`: the money leaves with the ledger's next rotation."
+        );
+    }
+    format!("Withdrawal failed: {error}")
 }
 
 /// Lock funds for a conditional transfer (HTLC-style)
@@ -351,8 +374,9 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
         .build()
         .await?;
 
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
+    let op_expiry = super::clock(&transport, ledger_id, &source_id)
+        .await?
+        .op_expiry;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: source_id,
@@ -395,6 +419,16 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
         &hash_hex[hash_hex.len() - 8..]
     );
     println!("  Timeout:     block {}", timeout_height);
+    super::sent::Sent::keep(
+        ledger_id,
+        &signed,
+        format!(
+            "transfer {} msats, id {}",
+            amount_msats,
+            hex::encode(transfer_id)
+        ),
+        false,
+    )?;
     println!("  Transfer ID: {}", hex::encode(transfer_id));
     println!();
 
@@ -435,7 +469,11 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 Err(format!("Transfer lock failed: {}", error).into())
             }
         }
-        Err(e) => Err(format!("Timeout waiting for operator response: {}", e).into()),
+        Err(e) => Err(format!(
+            "Timeout waiting for operator response: {e}. {}",
+            super::sent::ASK
+        )
+        .into()),
     }
 }
 
@@ -896,26 +934,9 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     // Step 3: Lock transfer to courier
     println!("Locking transfer to courier...");
 
-    // Get block height from a balance query
     transport.set_response_ledger_filter(vec![from_ledger.to_string(), to_ledger.to_string()]);
-    let from_deposit_id_hex_str = deposit_record_identity(from_dep)
-        .map(|(_, id)| id)
-        .ok_or("From-deposit record missing descriptor / deposit_pubkey")?;
-    let balance_req = serde_json::json!({
-        "deposit_id": from_deposit_id_hex_str,
-    });
-    let bal_req_id = transport
-        .request(from_ledger, "balance_query", balance_req)
-        .await?;
-    let bal_resp = transport.wait_for_response(&bal_req_id, 10000).await?;
-    let block_height = bal_resp
-        .result
-        .as_ref()
-        .and_then(|r| r["block_height"].as_u64())
-        .unwrap_or(0) as u32;
-    if block_height == 0 {
-        return Err("Could not determine block height".into());
-    }
+    let clock = super::clock(&transport, from_ledger, &from_deposit_id).await?;
+    let block_height = clock.tip;
     let timeout = block_height + 288;
 
     // Operator's per-transfer fee matches the default schedule stored on the
@@ -942,8 +963,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     rng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
+    let op_expiry = clock.op_expiry;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: from_deposit_id,
@@ -967,6 +987,12 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
         _ => unreachable!("sign_op preserves variant"),
     };
 
+    super::sent::Sent::keep(
+        from_ledger,
+        &signed,
+        format!("{amount_sats} sats to our deposit on {to_ledger}, by courier"),
+        false,
+    )?;
     let lock_params = serde_json::json!({
         "transfer_nonce": hex::encode(transfer_nonce),
         "source_deposit_id": hex::encode(from_deposit_id),
@@ -984,7 +1010,15 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let lock_req_id = transport
         .request(from_ledger, "transfer_lock", lock_params)
         .await?;
-    let lock_resp = transport.wait_for_response(&lock_req_id, 30000).await?;
+    let lock_resp = transport
+        .wait_for_response(&lock_req_id, 30000)
+        .await
+        .map_err(|e| {
+            format!(
+                "Timeout waiting for lock response: {e}. {}",
+                super::sent::ASK
+            )
+        })?;
     if !lock_resp.success {
         return Err(format!("Lock failed: {}", lock_resp.error.unwrap_or_default()).into());
     }
@@ -1013,10 +1047,19 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
         // very script (the hash, or the unblinded point), and a timeout that leaves the
         // completion time to land. A courier that locks 1 msat, or a lock about to lapse,
         // would otherwise take leg 1 with what we reveal here.
-        let want = format!("{}({})", if use_ptlc { "pointlock" } else { "sha256" }, leg2_marker);
-        let agreed =
-            super::locks::AgreedLock::forwarded(to_deposit_id, want, forward, block_height, timeout);
-        outbound_transfer_id = to_view.pending_lock(|t| agreed.accepts(t));
+        let want = format!(
+            "{}({})",
+            if use_ptlc { "pointlock" } else { "sha256" },
+            leg2_marker
+        );
+        let agreed = super::locks::AgreedLock::forwarded(
+            to_deposit_id,
+            want,
+            forward,
+            block_height,
+            timeout,
+        );
+        outbound_transfer_id = to_view.pending_lock(|t| agreed.accepts(t) && to_view.lasts(t));
         if outbound_transfer_id.is_some() {
             break;
         }
@@ -1526,8 +1569,9 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     };
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
+    let op_expiry = super::clock(&transport, ledger_id, &deposit_id)
+        .await?
+        .op_expiry;
     let proto = deposits_core::messages::LedgerOperation::InvoiceLock {
         deposit_id,
         amount: amount_msats,
@@ -1560,6 +1604,15 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         "witness": witness,
     });
 
+    super::sent::Sent::keep(
+        ledger_id,
+        &signed,
+        format!(
+            "invoice of {amount_msats} msats, payment hash {}",
+            hex::encode(payment_hash_bytes)
+        ),
+        false,
+    )?;
     println!("Paying Lightning invoice...");
     println!("  Alias: {}", alias);
     println!("  Invoice: {}...", &invoice[..40.min(invoice.len())]);
@@ -1616,9 +1669,9 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         }
         Err(e) => Err(format!(
             "Timeout waiting for payment confirmation ({}). \
-             The payment may still be in-flight — run `deposits-wallet sync` later \
-             to pick up the eventual fulfillment.",
-            e
+             {}",
+            e,
+            super::sent::ASK
         )
         .into()),
     }
@@ -2153,9 +2206,6 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     transport.set_response_ledger_filter(vec![ledger_id.clone()]);
 
-    let tip = super::tip_for(&transport, &ledger_id).await?;
-    let timeout_height = tip + timeout_blocks;
-
     // Synthesize preimage and hash.
     let mut preimage = [0u8; 32];
     OsRng.fill_bytes(&mut preimage);
@@ -2191,8 +2241,9 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     OsRng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
+    let super::clock::Clock { tip, op_expiry } =
+        super::clock(&transport, &ledger_id, &source_id).await?;
+    let timeout_height = tip.saturating_add(timeout_blocks);
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: source_id,
@@ -2249,6 +2300,12 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "signature": hex::encode(&signature_bytes),
     });
 
+    let kept = super::sent::Sent::keep(
+        &ledger_id,
+        &signed,
+        format!("{amount_sats} sats to {}", hex::encode(dest_id)),
+        true,
+    )?;
     println!("[1/2] Locking funds...");
     let lock_req_id = transport
         .request(&ledger_id, "transfer_lock", lock_params)
@@ -2256,7 +2313,13 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let lock_resp = transport
         .wait_for_response(&lock_req_id, 10_000)
         .await
-        .map_err(|e| format!("Timeout waiting for lock response: {}", e))?;
+        .map_err(|e| {
+            format!(
+                "NOT PAID: Timeout waiting for lock response: {e}. Nothing completes this payment \
+                 without us, so it may be sent again. {amount_sats} sats may be held until block \
+                 {timeout_height}; `deposits-wallet sent` tells."
+            )
+        })?;
     if !lock_resp.success {
         let err = lock_resp.error.as_deref().unwrap_or("unknown");
         return Err(format!("transfer_lock rejected: {}", err).into());
@@ -2270,13 +2333,21 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     println!("[2/2] Revealing preimage...");
+    if let Some(kept) = kept {
+        kept.told()?;
+    }
     let complete_req_id = transport
         .request(&ledger_id, "transfer_complete", complete_params)
         .await?;
     let complete_resp = transport
         .wait_for_response(&complete_req_id, 10_000)
         .await
-        .map_err(|e| format!("Timeout waiting for complete response: {}", e))?;
+        .map_err(|e| {
+            format!(
+                "Timeout waiting for complete response: {e}. {}",
+                super::sent::ASK
+            )
+        })?;
     if !complete_resp.success {
         let err = complete_resp.error.as_deref().unwrap_or("unknown");
         return Err(format!("transfer_complete rejected: {}", err).into());
@@ -2456,15 +2527,10 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut view = super::ledger_view(&transport, &ledger_id).await;
     view.require("reveal a preimage against a lock on it")?;
     view.watch(&transport, super::view::Watch::To(deposit_id)).await;
-    // The lock must outlast the reveal: the height is the operator's own advertisement's.
-    let min_timeout = match super::operator_ad(&transport, &ledger_id).await {
-        Ok(Some(ad)) if ad.current_block > 0 => ad.current_block + LEG2_MIN_BLOCKS_LEFT,
-        _ => return Err("the operator advertises no block height: cannot tell whether the bridge's lock would outlast the reveal".into()),
-    };
+    // The lock must outlast the reveal.
+    let agreed = super::locks::AgreedLock::hashlock(deposit_id, &hash_hex, amount_msats, 0);
     while tokio::time::Instant::now() < deadline {
-        let agreed =
-            super::locks::AgreedLock::hashlock(deposit_id, &hash_hex, amount_msats, min_timeout);
-        lock_tid = view.pending_lock(|t| agreed.accepts(t));
+        lock_tid = view.pending_lock(|t| agreed.accepts(t) && view.lasts(t));
         if lock_tid.is_some() {
             break;
         }
@@ -2650,7 +2716,8 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     // Timeout: the bridge refuses locks closing sooner than its minimum
     // window past the LN tip; pad a little so propagation can't undercut it.
-    let timeout_height = super::tip_for(&transport, &ledger_id).await? + min_lock_window + 12;
+    let clock = super::clock(&transport, &ledger_id, &source_id).await?;
+    let timeout_height = (clock.tip.saturating_add(min_lock_window)).saturating_add(12);
 
     // 2. TransferLock gated on the invoice's payment_hash.
     let completion_script = format!("sha256({})", hash_hex);
@@ -2660,8 +2727,7 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     OsRng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
+    let op_expiry = clock.op_expiry;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: source_id,
@@ -2685,6 +2751,12 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         _ => unreachable!("sign_op preserves variant"),
     };
 
+    super::sent::Sent::keep(
+        &ledger_id,
+        &signed,
+        format!("invoice of {invoice_msats} msats by bridge, payment hash {hash_hex}"),
+        false,
+    )?;
     let lock_params = serde_json::json!({
         "transfer_nonce": hex::encode(transfer_nonce),
         "source_deposit_id": hex::encode(source_id),
@@ -2709,7 +2781,12 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let lock_resp = transport
         .wait_for_response(&lock_req_id, 10_000)
         .await
-        .map_err(|e| format!("Timeout waiting for lock response: {}", e))?;
+        .map_err(|e| {
+            format!(
+                "Timeout waiting for lock response: {e}. {}",
+                super::sent::ASK
+            )
+        })?;
     if !lock_resp.success {
         let err = lock_resp.error.as_deref().unwrap_or("unknown");
         return Err(format!("transfer_lock rejected: {}", err).into());
@@ -2839,8 +2916,9 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .build()
         .await?;
     let nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let expiry = transport.current_op_expiry().await;
+    let expiry = super::clock(&transport, ledger_id, &deposit_id)
+        .await?
+        .op_expiry;
     let witness = deposits_core::types::DescriptorWitness::new();
     let (action, proto) = if let Some(id_hex) = &cancel {
         let bytes = hex::decode(id_hex)?;
@@ -2879,6 +2957,12 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let signed = deposits_core::signing::sign_op(proto, &secret_key)
         .ok_or("sign_op failed: unsignable variant")?;
+    super::sent::Sent::keep(
+        ledger_id,
+        &signed,
+        format!("exit of {} sats", amount_sats.unwrap_or(0)),
+        false,
+    )?;
     transport.set_response_ledger_filter(vec![ledger_id.to_string()]);
     let request_id = transport
         .request(
@@ -2902,6 +2986,10 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             r.error.as_deref().unwrap_or("unknown")
         )
         .into()),
-        Err(e) => Err(format!("Timeout waiting for operator response: {}", e).into()),
+        Err(e) => Err(format!(
+            "Timeout waiting for operator response: {e}. {}",
+            super::sent::ASK
+        )
+        .into()),
     }
 }

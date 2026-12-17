@@ -619,6 +619,37 @@ impl LedgerView {
         }
     }
 
+    /// The operations on `deposit`'s money since `since` (unix seconds) and what settled them, for a
+    /// view of custody alone: signed by the ledger's operator and quorum, but maybe not all of them.
+    /// Nothing follows from one that is missing. `None` when the relays do not say.
+    pub async fn payments_of(
+        &self,
+        transport: &NostrTransport,
+        deposit: [u8; 16],
+        since: u64,
+    ) -> Option<Vec<LedgerOperation>> {
+        let c = self.custody.as_ref()?;
+        let read = c.now.as_ref()?;
+        let since = Some(since.saturating_sub(60));
+        let vouched = |s: &SentUpdate| read.vouched(&s.update).is_ok();
+        let senders = known_senders(&c.read, &self.ledger_id);
+        let locks = UpdatesWhere {
+            ops: &[31, 36, 70, 90, 100],
+            deposit: Some(deposit),
+            since,
+            ..Default::default()
+        };
+        let settled = UpdatesWhere {
+            ops: &[32, 33, 37, 38, 71, 72, 90],
+            since,
+            ..Default::default()
+        };
+        let mut got = all_where(transport, &self.ledger_id, locks, &senders, vouched).await?;
+        got.extend(all_where(transport, &self.ledger_id, settled, &senders, vouched).await?);
+        let ops = got.iter().filter_map(|s| LedgerOperation::tlv_decode(&s.update.message).ok());
+        Some(ops.collect())
+    }
+
     /// The ledger, or why it is not verified.
     fn ledger(&self) -> Result<&Ledger, &String> {
         match (&self.custody, &self.unread) {
@@ -645,6 +676,23 @@ impl LedgerView {
         })
     }
 
+    /// The height of the newest update of its verified chain, 0 when unverified. Its quorum signs none
+    /// but near the tip, so the true tip is there or past it.
+    pub fn height(&self) -> u32 {
+        let Some(tip) = self.verified().and_then(|l| l.history.last()) else {
+            return 0;
+        };
+        // the locks read for a custody reading are its quorum's, and may be newer than the rest
+        let locks = self.custody.iter().flat_map(|c| &c.transfers);
+        locks.fold(tip.block_height, |h, s| h.max(s.update.block_height))
+    }
+
+    /// Whether lock `t`, of this chain, stays open long enough to act on. The chain shows the lock, so
+    /// its height is not behind the block the lock was made at: no one's word on the tip is needed.
+    pub fn lasts(&self, t: &deposits_core::types::PendingTransfer) -> bool {
+        t.timeout_height >= (self.height()).saturating_add(super::locks::LEG2_MIN_BLOCKS_LEFT)
+    }
+
     /// "verified through seq N", or why not.
     pub fn standing(&self) -> String {
         match self.ledger() {
@@ -655,6 +703,11 @@ impl LedgerView {
             Ok(l) => format!("verified through seq {}", l.state.sequence),
             Err(why) => format!("UNVERIFIED: {why}"),
         }
+    }
+
+    /// Whether only the updates that decide whose ledger it is were read.
+    pub fn of_custody(&self) -> bool {
+        self.custody.is_some()
     }
 
     /// Whether `update` is on the ledger's verified chain.

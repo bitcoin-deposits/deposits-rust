@@ -265,8 +265,10 @@ async fn batch_transfer_lock(
     rng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
+    let op_expiry = match super::clock(transport, &info.ledger_id, &info.deposit_id).await {
+        Ok(clock) => clock.op_expiry,
+        Err(e) => return serde_json::json!({"success": false, "error": e.to_string()}),
+    };
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id: info.deposit_id,
@@ -293,6 +295,10 @@ async fn batch_transfer_lock(
     };
     let _ = secp; // secp no longer needed for signing; left in scope for other call sites
 
+    let what = format!("{amount_sats} sats to {dest_hex}");
+    if let Err(e) = super::sent::Sent::keep(&info.ledger_id, &signed, what, false) {
+        return serde_json::json!({"success": false, "error": format!("nothing sent: {e}")});
+    }
     let request_params = serde_json::json!({
         "transfer_nonce": hex::encode(transfer_nonce),
         "source_deposit_id": hex::encode(info.deposit_id),

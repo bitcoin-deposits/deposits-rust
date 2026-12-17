@@ -172,7 +172,7 @@ impl Custody {
     }
 
     /// What it comes to, as JSON: `{wants: [sequence]}`, to be asked for (tag `n`) and taken before
-    /// this is asked again; `{unread: why}`; or `{operator, members, expiry, sequence}`.
+    /// this is asked again; `{unread: why}`; or `{operator, members, expiry, sequence, height}`.
     pub fn read(&mut self) -> String {
         let updates: Vec<SignedLedgerUpdate> = self.read.iter().map(|s| s.update.clone()).collect();
         let v = match custody_of(&updates, &self.ledger_id, &self.asked) {
@@ -183,6 +183,7 @@ impl Custody {
                     "members": members.collect::<BTreeSet<_>>(),
                     "expiry": read.state.quorum_expiry,
                     "sequence": read.state.sequence,
+                    "height": read.newest.last().or(read.rows.last()).map(|u| u.block_height),
                 })
             }
             Err(Unread::Wants(seqs)) => {

@@ -147,50 +147,23 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         println!("  Alias: {}", a);
     }
 
-    // Quorum freshness check — refuse to open on an operator whose
-    // quorum has already lapsed. Both inputs come from messages the
-    // wallet already trusts (Kind 9100 ledger updates and Kind 39101
-    // price oracle), so we don't lean on the operator's own
-    // self-reported `current_block` in the advertisement.
-    let chain_tip = transport
-        .fetch_price_and_tip()
-        .await
-        .ok()
-        .flatten()
-        .map(|(_, h)| h)
-        .unwrap_or(0);
-    // Off the ledger's verified chain: a `QuorumBegin` read off a relay is anyone's.
+    // Refuse to open on an operator whose quorum has lapsed (`clock` does), off the ledger's verified
+    // chain: a `QuorumBegin` read off a relay is anyone's.
     let view = super::ledger_view(&transport, &ledger_id).await;
     let quorum_expiry = view.require("open a deposit on it")?.state.quorum_expiry;
-    if let (Some(expiry), tip) = (quorum_expiry, chain_tip) {
-        if tip > 0 {
-            if tip >= expiry {
-                let stale_for = tip - expiry;
-                return Err(format!(
-                    "Refusing to open deposit: operator's quorum has expired.\n\
-                     \x20  current block: {}\n\
-                     \x20  quorum expired at block: {} ({} block(s) ago, ~{:.1} day(s))\n\
-                     A new QuorumBegin must land before this operator can cosign \
-                     new deposits. Pick a different operator from `discover`.",
-                    tip,
-                    expiry,
-                    stale_for,
-                    stale_for as f64 / 144.0,
-                )
-                .into());
-            }
-            let blocks_remaining = expiry - tip;
-            if blocks_remaining < 144 {
-                eprintln!(
-                    "  ⚠ quorum expires in {} block(s) (~{:.1} hour(s)). \
-                     Operator must rotate soon — if they don't, your deposit will \
-                     be hard to recover via the normal cosign path.",
-                    blocks_remaining,
-                    blocks_remaining as f64 * 10.0 / 60.0,
-                );
-            }
+    if let Some(expiry) = quorum_expiry {
+        let tip = super::clock(&transport, &ledger_id, &[0; 16]).await?.tip;
+        let blocks_remaining = expiry - tip;
+        if blocks_remaining < 144 {
+            eprintln!(
+                "  ⚠ quorum expires in {} block(s) (~{:.1} hour(s)). \
+                 Operator must rotate soon — if they don't, your deposit will \
+                 be hard to recover via the normal cosign path.",
+                blocks_remaining,
+                blocks_remaining as f64 * 10.0 / 60.0,
+            );
         }
-    } else if quorum_expiry.is_none() {
+    } else {
         // No QuorumBegin on the ledger — operator hasn't activated a
         // quorum yet. Refuse: there's no cosign path at all.
         return Err(format!(
@@ -737,7 +710,9 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 println!("Offer accepted!");
                 if !vouched {
                     println!();
-                    println!("WARNING: this ledger has no quorum, so no member cosigned this offer.");
+                    println!(
+                        "WARNING: this ledger has no quorum, so no member cosigned this offer."
+                    );
                     println!("         Its operator signed it, and nobody else answers for it.");
                 }
                 let result = parsed.as_ref();
@@ -763,9 +738,9 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                              has {n} confirmation{}.",
                             if n == 1 { "" } else { "s" }
                         ),
-                        None => println!(
-                            "After funding, the deposit will be automatically completed."
-                        ),
+                        None => {
+                            println!("After funding, the deposit will be automatically completed.")
+                        }
                     }
                 }
                 if let Some(ref id) = offer_id {

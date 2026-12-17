@@ -4794,8 +4794,7 @@ impl NostrTransport {
         // the ousted (now non-responsive) operator — so `deposit_open` was DM'd
         // to a dead operator and timed out. The new custodian re-advertises
         // after winning, so its ad is the most recent; prefer newest
-        // `created_at` (matches how `fetch_price_and_tip` disambiguates
-        // multi-publisher feeds).
+        // `created_at`.
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_ADVERTISE))
             .custom_tag(TAG_LEDGER_ID, [ledger_id]);
@@ -4815,60 +4814,6 @@ impl NostrTransport {
         }
 
         Ok(None)
-    }
-
-    /// Fetch the most recently published BTC/USD price-oracle event,
-    /// returning `(price_usd, block_height)`. The price feed
-    /// piggybacks the publishing operator's chain tip, so wallets can
-    /// learn the height without running a node. Block height of `0`
-    /// means the publishing operator didn't include one (older
-    /// publishers).
-    pub async fn fetch_price_and_tip(&self) -> Result<Option<(f64, u32)>, Error> {
-        let filter = Filter::new()
-            .kind(Kind::Custom(KIND_PRICE_ORACLE))
-            .custom_tag(TAG_LEDGER_ID, ["btcusd"])
-            .limit(10);
-
-        let events = self
-            .client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch price: {}", e)))?;
-
-        // Pick the most recent event by created_at — the relay may
-        // hold several from different operators.
-        let newest = events.iter().max_by_key(|e| e.created_at.as_u64());
-        let Some(event) = newest else {
-            return Ok(None);
-        };
-        let val: serde_json::Value = match serde_json::from_str(&event.content) {
-            Ok(v) => v,
-            Err(_) => return Ok(None),
-        };
-        let price = val.get("price").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let height = val
-            .get("block_height")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        if price <= 0.0 {
-            return Ok(None);
-        }
-        Ok(Some((price, height)))
-    }
-
-    /// The `op_expiry` a client should sign now: the chain tip learned from the
-    /// price-oracle feed plus the default margin (`op_expiry_for(tip, None)`; the
-    /// ledger's own window is not consulted here — the margin is already clamped
-    /// to the 144-block default). Falls back to the legacy `u32::MAX` (which
-    /// still folds) when no publisher has supplied a tip.
-    pub async fn current_op_expiry(&self) -> u32 {
-        match self.fetch_price_and_tip().await {
-            Ok(Some((_, tip))) if tip > 0 => deposits_protocol::types::op_expiry_for(tip, None),
-            _ => {
-                eprintln!("warning: no chain tip available; signing op_expiry = u32::MAX");
-                u32::MAX
-            }
-        }
     }
 
     /// Fetch disputes for a ledger

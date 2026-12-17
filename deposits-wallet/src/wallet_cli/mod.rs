@@ -1,5 +1,6 @@
 pub mod attest;
 pub mod batch;
+pub mod clock;
 pub mod deposit;
 pub mod discover;
 pub mod escalate;
@@ -7,6 +8,7 @@ pub mod ledger;
 pub mod locks;
 pub mod payments;
 pub mod regtest;
+pub mod sent;
 pub mod swap;
 pub mod view;
 
@@ -141,6 +143,9 @@ pub fn print_usage(program: &str) {
         "  --network <net>     Network: bitcoin, testnet, signet, regtest (default: bitcoin)"
     );
     eprintln!("  --data-dir <path>   Data directory (default: ~/.deposits-wallet)");
+    eprintln!(
+        "  --esplora <url>     Esplora server to take the block height from (or WALLET_ESPLORA)"
+    );
     eprintln!("  --seed <hex>        Wallet seed (32 bytes hex)");
     eprintln!("  --alias <name>      Local alias for the deposit (for open command)");
     eprintln!("  --nsec-file <path>  Override Nostr identity. The file must contain an");
@@ -217,6 +222,7 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
         _ => vec!["wss://relay.bitcoindeposits.net".to_string()],
     };
     let mut explicit_relay = false;
+    let mut esplora = std::env::var("WALLET_ESPLORA").ok();
     let mut nostr_nsec: Option<SecretKey> = None;
     let mut subkey_account: Option<String> = None;
     let mut subkey_attestation: Option<String> = None;
@@ -262,6 +268,10 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
                     "regtest" => bitcoin::Network::Regtest,
                     _ => return Err(format!("Unknown network: {}", args[i + 1]).into()),
                 };
+                i += 1;
+            }
+            "--esplora" if i + 1 < args.len() => {
+                esplora = Some(args[i + 1].clone());
                 i += 1;
             }
             "--data-dir" if i + 1 < args.len() => {
@@ -327,6 +337,9 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
     }
 
     let _ = DATA_DIR.set(data_dir.clone());
+    if let Some(url) = esplora.filter(|u| !u.is_empty()) {
+        let _ = ESPLORA.set(url);
+    }
     Ok(WalletConfig {
         seed,
         network,
@@ -467,6 +480,8 @@ pub fn save_deposit_key_index(
 
 /// Where the wallet keeps what it has read of each ledger's chain (`parse_config` sets it).
 pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// See [`explorer_tip`].
+static ESPLORA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Whether `--whole-chain` (or `WALLET_WHOLE_CHAIN=1`) asked to check every update of a ledger from
 /// its start, where the wallet otherwise reads the ones that decide whose it is.
@@ -481,28 +496,66 @@ pub fn is_unverified(transport: &deposits_nostr::NostrTransport, ledger_id: &str
     matches!(transport.responders(ledger_id), Some((_, false)))
 }
 
-/// The chain tip as far as `ledger_id` shows it, for the timeout of a lock we make: the height its
-/// operator advertises, or that of its newest verified update, whichever is higher. A custodian that
-/// won the ledger in a dispute may never have advertised it. It may lie behind the true tip, so it
-/// does not tell whether a lock we receive lasts long enough.
-pub async fn tip_for(
+/// The height `WALLET_ESPLORA` or `--esplora` (an Esplora server's base URL) gives, if one is set.
+pub async fn explorer_tip() -> Option<u32> {
+    let base = ESPLORA.get()?;
+    let url = format!("{}/blocks/tip/height", base.trim_end_matches('/'));
+    let ask = async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?;
+        (client.get(&url).send().await?.error_for_status()?.text()).await
+    };
+    let tip = match ask.await {
+        Ok(text) => text.trim().parse().ok(),
+        Err(_) => None,
+    };
+    if tip.is_none() {
+        eprintln!("WARNING: {url} gives no block height; going by the ledger instead.");
+    }
+    tip
+}
+
+/// Read `ledger_id` and tell what to sign for it now ([`clock::Clock`]). `deposit_id` is ours, for
+/// the question to an operator that advertises nothing (a custodian that won its ledger may not).
+pub async fn clock(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
-) -> Result<u32, Box<dyn std::error::Error>> {
+    deposit_id: &[u8; 16],
+) -> Result<clock::Clock, Box<dyn std::error::Error>> {
     let view = ledger_view(transport, ledger_id).await;
-    let ad = operator_ad(transport, ledger_id).await?;
-    let told = ad.map_or(0, |ad| ad.current_block);
-    let seen = (view.verified())
-        .and_then(|l| l.history.last())
-        .map_or(0, |u| u.block_height);
-    match told.max(seen) {
-        0 => Err(format!(
-            "no block height for ledger {}: it is not verified, and its operator advertises none",
-            &ledger_id[..16]
-        )
-        .into()),
-        tip => Ok(tip),
+    let ledger = view.require("sign anything for it")?;
+    let tip = match explorer_tip().await {
+        Some(tip) => tip,
+        None => operator_tip(transport, ledger_id, deposit_id).await,
+    };
+    Ok(clock::Clock::new(
+        view.height(),
+        tip,
+        ledger.state.quorum_expiry,
+        ledger.state.max_op_expiry_blocks,
+    )?)
+}
+
+/// The height the ledger's operator gives: what it advertises, else its answer to a balance query.
+/// 0 if it says nothing. Only the custodian the verified chain names is heard.
+async fn operator_tip(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    deposit_id: &[u8; 16],
+) -> u32 {
+    match operator_ad(transport, ledger_id).await {
+        Ok(Some(ad)) if ad.current_block > 0 => return ad.current_block,
+        _ => {}
     }
+    let params = serde_json::json!({ "deposit_id": hex::encode(deposit_id) });
+    let Ok(id) = transport.request(ledger_id, "balance_query", params).await else {
+        return 0;
+    };
+    (transport.wait_for_response(&id, 10_000).await.ok())
+        .and_then(|r| r.result?.get("block_height")?.as_u64())
+        .and_then(|h| h.try_into().ok())
+        .unwrap_or(0)
 }
 
 /// The ledger's advertisement: the newest its operator (as the verified chain names it) signed.
@@ -658,7 +711,11 @@ pub fn offer_vouched(
     let offer = offer.ok_or("the operator's answer carries no offer")?;
     let text = |k: &str| offer.get(k).and_then(|v| v.as_str()).unwrap_or_default();
     let number = |k: &str| offer.get(k).and_then(|v| v.as_u64());
-    let key = |k: &str| hex::decode(text(k)).ok().and_then(|b| PublicKey::from_slice(&b).ok());
+    let key = |k: &str| {
+        hex::decode(text(k))
+            .ok()
+            .and_then(|b| PublicKey::from_slice(&b).ok())
+    };
     fn fixed<const N: usize>(text: &str) -> Option<[u8; N]> {
         hex::decode(text).ok().and_then(|b| b.try_into().ok())
     }

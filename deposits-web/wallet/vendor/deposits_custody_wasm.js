@@ -70,7 +70,7 @@ export class Custody {
     }
     /**
      * What it comes to, as JSON: `{wants: [sequence]}`, to be asked for (tag `n`) and taken before
-     * this is asked again; `{unread: why}`; or `{operator, members, expiry, sequence}`.
+     * this is asked again; `{unread: why}`; or `{operator, members, expiry, sequence, height}`.
      * @returns {string}
      */
     read() {
