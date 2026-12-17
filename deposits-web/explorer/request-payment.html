@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-h1lze1MrnhJ7jULl0Xx4UWOCzIz5HC1+fZc1jh0NelE='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-U5kyd0PzxVe/6+gSegqo+sUlEtV61wRfVo/CXWn5QNI='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Request to Pay · deposits</title>
   <style>
@@ -104,7 +104,7 @@ import qrcode from './vendor/qrcode-generator.js';
 import { parseTlv, b64ToBytes, bytesToHex } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
-const qp = new URLSearchParams(location.hash.replace(/^#/, '') || location.search);
+const qp = new URLSearchParams(location.hash.replace(/^#/, '') + '&' + location.search.slice(1));
 
 const RELAY_URL = qp.get('relay')
   || document.querySelector('meta[name=relay]')?.content
