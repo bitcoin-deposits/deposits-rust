@@ -54,6 +54,12 @@ pub trait ChainBackend: Send + Sync {
     /// pruning).
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error>;
 
+    /// The time in the header of the block at `height` (unix seconds). `Ok(None)` when the backend
+    /// cannot say.
+    fn block_time(&self, _height: u32) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
+
     /// Height of a block hash IF the backend recognizes the hash AND it's
     /// in the best chain. `Ok(None)` for unknown hashes and for known
     /// hashes on a stale fork — both mean "this block isn't confirming

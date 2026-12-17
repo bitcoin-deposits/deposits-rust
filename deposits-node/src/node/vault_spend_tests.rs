@@ -438,3 +438,131 @@ async fn spent_ledger_held_vector() {
     }
     assert_eq!(cases, updates.len() + 1);
 }
+
+/// A member that sees the theft disputes the robbed ledger, though its vault is spent: the dispute
+/// is about that spend. An honest rotation's spend of the vault, or any other ground, opens none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_disputes_the_ledger_whose_vault_was_stolen() {
+    let w = World::new().await;
+    let (tx, _, _) = theft(&w);
+    w.net.mine(5, &[&w.m]);
+    w.net.chain.confirm(tx);
+    w.net.mine(3, &[&w.m]);
+    let id = hex::encode(w.chain.id);
+    let tip = w.chain.updates.len() as u64 - 1;
+    let node = &w.m.node;
+    let forks = || {
+        let l = node.handler.ledgers.lock().unwrap();
+        l.keys().filter(|k| k.len() > 64 && k.starts_with(&id)).count()
+    };
+    let on = |reason| node.auto_arm_for_dispute_on_proof(&id, tip, [7; 32], reason);
+    assert!(!on("equivocation").await.unwrap(), "it says it entered");
+    assert_eq!(forks(), 0, "a spent vault's dispute is over");
+    assert!(on("unauthorized_vault_spend").await.unwrap());
+    assert_eq!(forks(), 1, "nobody disputes the theft");
+}
+
+/// The vault is stolen while a dispute of ours on the ledger is open. A punitive one, and an expiry
+/// dispute that has armed, carry the theft. An expiry dispute that has not gives way to it at the
+/// same sequence, and its yield names the entry that superseded it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vault_stolen_during_a_dispute() {
+    for (open_on, arms) in [("equivocation", false), ("quorum_expired", true), ("quorum_expired", false)] {
+        let w = World::new().await;
+        let id = hex::encode(w.chain.id);
+        let tip = w.chain.updates.len() as u64 - 1;
+        let node = &w.m.node;
+        super::verified_inbound_tests::publish_old(&w.net, &w.chain.updates).await;
+        if arms {
+            w.net.chain.fund(w.m.script(), 200_000_000);
+        } else {
+            std::fs::write(node.data_dir.join(".pause_auto_dispute_actions"), "").unwrap();
+        }
+        let on = |reason| node.auto_arm_for_dispute_on_proof(&id, tip, [7; 32], reason);
+        let expiry = open_on == "quorum_expired";
+        if expiry {
+            let expiry = w.m.ledger(&id).state.quorum_expiry.unwrap();
+            w.net.mine(expiry + 10 - w.net.chain.tip(), &[&w.m]);
+            let (h, hash) = node.wallet.fetch_block_info().unwrap();
+            let entered = node.auto_arm_for_dispute_with_anchor(&id, tip, Some((hash, h)));
+            assert!(entered.await.unwrap());
+        } else {
+            assert!(on(open_on).await.unwrap());
+        }
+        let ours = || {
+            let l = node.handler.ledgers.lock().unwrap();
+            let mut f = l.iter().filter(|(k, _)| k.len() > 64 && k.starts_with(&id));
+            let fork = f.next().unwrap().1.read().unwrap().history.clone();
+            assert!(f.next().is_none(), "one fork");
+            fork.into_iter().filter(|u| u.sequence_number > tip).collect::<Vec<_>>()
+        };
+        let before = ours();
+        let has_armed = before.iter().any(|u| {
+            let op = deposits_core::TlvDecode::tlv_decode(&u.message);
+            matches!(op, Ok(LedgerOperation::DisputeArmed { .. }))
+        });
+        assert_eq!(has_armed, arms);
+        w.net.chain.confirm(theft(&w).0);
+        w.net.mine(3, &[&w.m]);
+        assert!(on("unauthorized_vault_spend").await.unwrap());
+        let after = ours();
+        if !expiry || arms {
+            assert_eq!(after, before, "the open dispute carries it: {open_on}");
+            continue;
+        }
+        let enter = |u: &deposits_core::SignedLedgerUpdate| {
+            match deposits_core::TlvDecode::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeEnter { reason, fraud_proof_hash, .. }) => {
+                    (reason, fraud_proof_hash)
+                }
+                op => panic!("{op:?}"),
+            }
+        };
+        assert_eq!(after[0].sequence_number, before[0].sequence_number);
+        assert_eq!(enter(&after[0]), ("unauthorized_vault_spend".into(), Some([7; 32])));
+        // as everyone else reads it, and as the node does after a restart
+        let seen = node.fetch_lottery_updates(&id).await;
+        let yielded = seen.iter().find_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
+            Ok(LedgerOperation::DisputeYield { superseded_by, .. }) => {
+                Some((superseded_by, u.previous_hash))
+            }
+            _ => None,
+        });
+        let last = before.last().unwrap().chain_hash();
+        assert_eq!(yielded, Some((Some(after[0].content_hash), last)));
+        let key = crate::handler::DepositsHandler::fork_tracking_key(&id, tip, &w.m.pk());
+        let kept = node.handler.read_persisted_history(&key).unwrap();
+        assert!(kept.contains(&after[0]) && !kept.contains(&before[0]));
+        // and the same proof again changes nothing
+        assert!(on("unauthorized_vault_spend").await.unwrap());
+        assert_eq!(ours(), after);
+    }
+}
+
+/// Where the punitive entry cannot be made, the expiry dispute stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expiry_dispute_is_put_back_when_nothing_supersedes_it() {
+    let w = World::new().await;
+    let id = hex::encode(w.chain.id);
+    let tip = w.chain.updates.len() as u64 - 1;
+    let node = &w.m.node;
+    std::fs::write(node.data_dir.join(".pause_auto_dispute_actions"), "").unwrap();
+    let expiry = w.m.ledger(&id).state.quorum_expiry.unwrap();
+    w.net.mine(expiry + 10 - w.net.chain.tip(), &[&w.m]);
+    let (h, hash) = node.wallet.fetch_block_info().unwrap();
+    node.auto_arm_for_dispute_with_anchor(&id, tip, Some((hash, h))).await.unwrap();
+    let key = crate::handler::DepositsHandler::fork_tracking_key(&id, tip, &w.m.pk());
+    let held = || {
+        let l = node.handler.ledgers.lock().unwrap()[&key].clone();
+        let l = l.read().unwrap();
+        (l.history.clone(), l.state.dispute_state)
+    };
+    let (before, disk) = (held(), node.handler.read_persisted_history(&key).unwrap());
+    // the ledger to fork is gone
+    let base = node.handler.ledgers.lock().unwrap().remove(&id).unwrap();
+    let r = node.auto_arm_for_dispute_on_proof(&id, tip, [7; 32], "equivocation").await;
+    node.handler.ledgers.lock().unwrap().insert(id.clone(), base);
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(held(), before);
+    assert_eq!(node.handler.read_persisted_history(&key).unwrap(), disk);
+}

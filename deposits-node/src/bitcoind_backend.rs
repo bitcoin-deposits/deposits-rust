@@ -350,6 +350,13 @@ impl ChainBackend for BitcoindRpcBackend {
             .map_err(|e| Error::Wallet(format!("bitcoind getblockhash parse: {}", e)))
     }
 
+    fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
+        let hash = self.get_block_hash(height)?;
+        let v: serde_json::Value =
+            self.call("getblockheader", serde_json::json!([hash.to_string()]))?;
+        Ok(v.get("time").and_then(|t| t.as_u64()))
+    }
+
     fn get_block_height_if_in_best_chain(
         &self,
         hash: &bitcoin::BlockHash,
