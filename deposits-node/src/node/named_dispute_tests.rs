@@ -512,3 +512,73 @@ async fn write_proposal(file: &str) {
     });
     std::fs::write(file, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
+
+/// `by`'s `DisputeEnter` beside member 0's, `past` its sequence, on a proof about a ledger nobody
+/// holds: no verdict on it, now or later.
+async fn unjudgeable_entry(s: &Spread, by: &Keypair, past: u64) {
+    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+    let ups = s.ms[0].node.fetch_settled_updates(&s.id).await;
+    let mut u = ups
+        .iter()
+        .filter(|u| u.operator_id == s.ms[0].pk())
+        .min_by_key(|u| u.sequence_number)
+        .unwrap()
+        .clone();
+    let proof = FraudProof {
+        proof_type: FraudProofType::UncreditedOnchainPayment,
+        accused: s.chain.opener.to_string(),
+        ledger_id: hex::encode([0x0b; 32]),
+        evidence: FraudEvidence::UncreditedMigration {
+            source_notice_update: String::new(),
+            source_qb_update: "00".into(),
+            proof_update: String::new(),
+            confirmed_at_block_hash: [1; 32],
+            source_chain: None,
+        },
+    };
+    let op = LedgerOperation::DisputeEnter {
+        last_valid_sequence: s.tip,
+        reason: "uncredited_onchain_payment".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: Some(proof.proof_hash()),
+        fraud_proof: Some(
+            serde_json::to_string(&FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof,
+            })
+            .unwrap(),
+        ),
+    };
+    u.operator_id = by.public_key();
+    u.sequence_number += past;
+    u.message = deposits_core::TlvEncode::tlv_encode(&op);
+    u.operator_signature = bitcoin::secp256k1::Secp256k1::new()
+        .sign_schnorr_no_aux_rand(
+            &bitcoin::secp256k1::Message::from_digest(u.operator_digest()),
+            by,
+        )
+        .serialize();
+    u.content_hash = u.compute_hash();
+    s.publish(&s.ms[0], &u).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+}
+
+/// One signed message, on a proof that can never be judged, stopped every confiscation of a ledger
+/// and left one that had confirmed with no judge to excuse it (found 2026-12-16): a stranger's
+/// before it, and a participant's signed after it and dated before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_nobody_can_judge_unmakes_no_confiscation() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    unjudgeable_entry(&s, &kp(180), 0).await;
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    assert!(judged(&s, &judge, &tx, h).await.0, "a stranger's entry");
+    unjudgeable_entry(&s, &s.ms[0].kp, 10).await;
+    assert!(judged(&s, &judge, &tx, h).await.0, "a participant's, later");
+}

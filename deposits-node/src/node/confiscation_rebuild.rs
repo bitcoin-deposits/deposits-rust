@@ -441,7 +441,7 @@ fn rebuild_set_in(
         super::armers::lottery_voters_every_enter_with(&view, grounds)
             .ok_or("no recovery voters")?;
     // DEP-03 §Grounded arms: under grounded-arms-v7 the shape counts grounded DisputeEnters only.
-    let respectful = match grounds.respectful() {
+    let respectful = match grounds.judging().respectful() {
         Some(r) => r?,
         None => {
             dispute_is_respectful(&view)
@@ -468,16 +468,26 @@ fn rebuild_set_in(
                 -1,
                 spend_height.unwrap_or(u32::MAX),
             )?;
+            let (named, _) = grounds.seated(named);
             let (kept, dropped) = grounds.filter(named)?;
             if kept.len() != m.len() {
                 return Err(format!(
-                    "{} named arm(s) are ungrounded",
+                    "{} named arm(s) are a stranger's or ungrounded",
                     m.len() - kept.len()
                 ));
             }
             (kept, dropped)
         }
-        None => grounds.filter(collect_armers_until(&view, spend_height))?,
+        None => {
+            let arms = collect_armers_until(&view, spend_height);
+            // Before the strict lottery an operator's own arm could be drawn: excused, as below.
+            let arms = if deposits_core::types::ruleset_strict_lottery(&grounds.ruleset) {
+                grounds.seated(arms).0
+            } else {
+                arms
+            };
+            grounds.filter(arms)?
+        }
     };
     // DEP-03 §The accused never win, under strict-lottery-v8 (the ruleset at the fork point, as
     // grounded arms): a lottery with a key the dispute's own grounds convict, or the operator
@@ -1122,7 +1132,38 @@ mod tests {
     use std::collections::HashMap;
 
     /// Pledges as the vector states them: created at a height, the declared value, unspent.
-    struct Pledges(HashMap<Txid, (u32, u32, u64)>);
+    struct Pledges(HashMap<Txid, (u32, u32, u64, ScriptBuf)>);
+
+    impl Pledges {
+        /// A vector's `pledge <txid> <vout> <sats> <height> [<script>]` lines, split. One without a
+        /// script is at the P2TR address of the armer in `updates` that names it.
+        fn of(lines: &[Vec<&str>], updates: &[SignedLedgerUpdate]) -> Self {
+            let armer = |txid: &[u8; 32]| {
+                updates.iter().find(|u| {
+                    matches!(
+                        LedgerOperation::tlv_decode(&u.message),
+                        Ok(LedgerOperation::DisputeArmed { replacement_collateral: Some(rc), .. })
+                            if rc.txid == *txid
+                    )
+                })
+            };
+            let secp = bitcoin::secp256k1::Secp256k1::new();
+            let pledge = |w: &Vec<&str>| {
+                let txid: [u8; 32] = hex::decode(w[1]).unwrap().try_into().unwrap();
+                let script = match (w.get(5), armer(&txid)) {
+                    (Some(s), _) => ScriptBuf::from_hex(s).unwrap(),
+                    (None, Some(u)) => {
+                        ScriptBuf::new_p2tr(&secp, u.operator_id.x_only_public_key().0, None)
+                    }
+                    (None, None) => ScriptBuf::new(),
+                };
+                let (vout, sats) = (w[2].parse().unwrap(), w[3].parse().unwrap());
+                let at = (w[4].parse().unwrap(), vout, sats, script);
+                (Txid::from_byte_array(txid), at)
+            };
+            Pledges(lines.iter().map(pledge).collect())
+        }
+    }
 
     impl ChainBackend for Pledges {
         fn get_tip_height(&self) -> Result<u32, Error> {
@@ -1135,14 +1176,18 @@ mod tests {
             Ok(None)
         }
         fn get_tx(&self, t: &Txid) -> Result<Option<Transaction>, Error> {
-            Ok(self.0.get(t).map(|(_, vout, sats)| Transaction {
+            Ok(self.0.get(t).map(|(_, vout, sats, script)| Transaction {
                 version: transaction::Version::TWO,
                 lock_time: absolute::LockTime::ZERO,
                 input: vec![],
                 output: (0..=*vout)
                     .map(|i| TxOut {
                         value: Amount::from_sat(if i == *vout { *sats } else { 0 }),
-                        script_pubkey: ScriptBuf::new(),
+                        script_pubkey: if i == *vout {
+                            script.clone()
+                        } else {
+                            ScriptBuf::new()
+                        },
                     })
                     .collect(),
             }))
@@ -1357,7 +1402,7 @@ mod tests {
         let text = include_str!("../../tests/vectors/confiscation_manifest.txt");
         let mut kv: HashMap<&str, &str> = HashMap::new();
         let mut updates = Vec::new();
-        let mut pledges = HashMap::new();
+        let mut pledges: Vec<Vec<&str>> = Vec::new();
         let mut cases = Vec::new();
         for line in text
             .lines()
@@ -1367,25 +1412,14 @@ mod tests {
             match w[0] {
                 "update" => updates
                     .push(SignedLedgerUpdate::tlv_decode(&hex::decode(w[1]).unwrap()).unwrap()),
-                "pledge" => {
-                    let txid =
-                        Txid::from_byte_array(hex::decode(w[1]).unwrap().try_into().unwrap());
-                    pledges.insert(
-                        txid,
-                        (
-                            w[4].parse().unwrap(),
-                            w[2].parse().unwrap(),
-                            w[3].parse().unwrap(),
-                        ),
-                    );
-                }
+                "pledge" => pledges.push(w.clone()),
                 "case" => cases.push((w[1], w[2] == "1", w[3], w[4])),
                 k => {
                     kv.insert(k, w[1]);
                 }
             }
         }
-        let chain = Pledges(pledges);
+        let chain = Pledges::of(&pledges, &updates);
         let lid: [u8; 32] = hex::decode(kv["ledger"]).unwrap().try_into().unwrap();
         let h: u32 = kv["spend_height"].parse().unwrap();
         assert_eq!(cases.len(), 4);
@@ -1493,7 +1527,7 @@ mod tests {
         use bitcoin::hashes::Hash;
         let mut kv: HashMap<&str, &str> = HashMap::new();
         let mut updates = Vec::new();
-        let mut pledges = HashMap::new();
+        let mut pledges: Vec<Vec<&str>> = Vec::new();
         let mut cases = Vec::new();
         // updates the accused signed beside its chain: every case again with each one added
         let mut siblings: Vec<(&str, Vec<SignedLedgerUpdate>)> = Vec::new();
@@ -1513,18 +1547,7 @@ mod tests {
             match w[0] {
                 "update" => updates
                     .push(SignedLedgerUpdate::tlv_decode(&hex::decode(w[1]).unwrap()).unwrap()),
-                "pledge" => {
-                    let txid =
-                        Txid::from_byte_array(hex::decode(w[1]).unwrap().try_into().unwrap());
-                    pledges.insert(
-                        txid,
-                        (
-                            w[4].parse().unwrap(),
-                            w[2].parse().unwrap(),
-                            w[3].parse().unwrap(),
-                        ),
-                    );
-                }
+                "pledge" => pledges.push(w.clone()),
                 "case" => cases.push((w[1], w[2] == "1", w[3])),
                 "arms" => {
                     manifests.insert(w[1], vector_manifest(w[2]));
@@ -1554,7 +1577,7 @@ mod tests {
                 }
             }
         }
-        let chain = Pledges(pledges);
+        let chain = Pledges::of(&pledges, &updates);
         let lid: [u8; 32] = hex::decode(kv["ledger"]).unwrap().try_into().unwrap();
         let h: u32 = kv["spend_height"].parse().unwrap();
         assert_eq!(cases.len(), expected_cases);
