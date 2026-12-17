@@ -104,20 +104,20 @@ impl Node {
         self.chain_proved_by(ledger_id, updates).await
     }
 
-    /// A receiver ledger's history, ascending: our replica if we hold one, else its chain as the
-    /// relays prove it ([`Self::relay_chain`]).
+    /// A receiver ledger's history, ascending: our replica if we hold one, whole (memory keeps the
+    /// newest updates only), else its chain as the relays prove it ([`Self::relay_chain`]).
     pub(crate) async fn receiver_history(
         &self,
         ledger_id: &str,
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
-        let local = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .get(ledger_id)
-                .map(|arc| arc.read().unwrap().history.clone())
-        };
-        match local {
-            Some(h) => h,
+        match self.replica_window(ledger_id) {
+            Some(h) => {
+                let (handler, id) = (self.handler.clone(), ledger_id.to_string());
+                let held = h.clone();
+                tokio::task::spawn_blocking(move || handler.complete_history(&id, h))
+                    .await
+                    .unwrap_or(held)
+            }
             None => self.relay_chain(ledger_id).await,
         }
     }
@@ -204,6 +204,13 @@ impl Node {
         }
     }
 
+    /// The updates of `ledger_id` we hold in memory: the newest only, on a busy ledger.
+    fn replica_window(&self, ledger_id: &str) -> Option<Vec<deposits_core::SignedLedgerUpdate>> {
+        let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+        let l = arc.read().unwrap();
+        Some(l.history.clone())
+    }
+
     /// DEP-20 §8.3 (L4), a source cosigner: the accept is in the receiver's canonical history, the
     /// carried QuorumBegin is the receiver's latest (its quorum is current), and that vault is
     /// funded and unspent on chain.
@@ -213,7 +220,13 @@ impl Node {
         qb: &deposits_core::SignedLedgerUpdate,
     ) -> Result<(), String> {
         use deposits_core::TlvDecode;
-        let hist = self.receiver_history(&hex::encode(accept.ledger_id)).await;
+        let receiver = hex::encode(accept.ledger_id);
+        // A request: the accept is recent, and the latest QuorumBegin, when it is older than what
+        // we hold in memory, is read from the disk once and remembered.
+        let hist = match self.replica_window(&receiver) {
+            Some(h) => h,
+            None => self.receiver_history(&receiver).await,
+        };
         if !hist.iter().any(|u| {
             u.sequence_number == accept.sequence_number && u.chain_hash() == accept.chain_hash()
         }) {
@@ -225,6 +238,9 @@ impl Node {
                 Ok(LedgerOperation::QuorumBegin { .. })
             )
         });
+        let latest = latest
+            .cloned()
+            .or_else(|| self.latest_quorum_begin(&receiver));
         if latest.map(|u| u.chain_hash()) != Some(qb.chain_hash()) {
             return Err("the carried QuorumBegin is not the receiver's current one".into());
         }

@@ -224,71 +224,13 @@ pub struct SplitChains {
 }
 
 /// Split a raw per-ledger relay dump into a canonical main chain plus fork
-/// branches — mirroring the `main_loop.rs` best-chain walk (`by_prev` keyed on
-/// `chain_hash()`, preferring a branch carrying `DisputeAcquire`, else the
-/// longest). Everything not on the chosen main chain is grouped into fork
+/// branches, by the walk the daemon imports with
+/// ([`deposits_core::chain::best_chain_from_genesis`]). Everything not on the chosen main chain is grouped into fork
 /// branches by their divergence point + authoring operator, keyed with
 /// [`DepositsHandler::fork_tracking_key`] exactly like the daemon.
 pub fn split_main_and_forks(ledger_id: &str, updates: &[SignedLedgerUpdate]) -> SplitChains {
-    // Index children by the parent link (previous_hash == parent.chain_hash()).
-    let mut by_prev: HashMap<[u8; 32], Vec<&SignedLedgerUpdate>> = HashMap::new();
-    for u in updates {
-        by_prev.entry(u.previous_hash).or_default().push(u);
-    }
-
-    let branch_is_acquire = |u: &SignedLedgerUpdate| {
-        LedgerOperation::tlv_decode(&u.message)
-            .map(|op| matches!(op, LedgerOperation::DisputeAcquire { .. }))
-            .unwrap_or(false)
-    };
-
-    // Walk from genesis (cursor [0;32]); at a fork prefer the DisputeAcquire
-    // branch, else the deepest. Identical selection to the daemon's importer.
-    let mut main: Vec<SignedLedgerUpdate> = Vec::new();
-    let mut on_main: HashSet<[u8; 32]> = HashSet::new();
-    let mut cursor = [0u8; 32];
-    while let Some(children) = by_prev.get(&cursor) {
-        let next = if let [single] = children.as_slice() {
-            *single
-        } else {
-            let mut best: Option<&SignedLedgerUpdate> = None;
-            let mut best_acquire = false;
-            let mut best_depth = 0usize;
-            for &child in children {
-                let mut has_acquire = branch_is_acquire(child);
-                let mut depth = 1usize;
-                let mut h = child.chain_hash();
-                while let Some(nc) = by_prev.get(&h) {
-                    if let Some(f) = nc.first() {
-                        if branch_is_acquire(f) {
-                            has_acquire = true;
-                        }
-                        h = f.chain_hash();
-                        depth += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let better = best.is_none()
-                    || (has_acquire && !best_acquire)
-                    || (has_acquire == best_acquire && depth > best_depth);
-                if better {
-                    best = Some(child);
-                    best_acquire = has_acquire;
-                    best_depth = depth;
-                }
-            }
-            // `children` is never empty (entries are created via push), so at a
-            // real fork `best` is always Some; break defensively otherwise.
-            match best {
-                Some(c) => c,
-                None => break,
-            }
-        };
-        on_main.insert(next.content_hash);
-        cursor = next.chain_hash();
-        main.push(next.clone());
-    }
+    let main = deposits_core::chain::best_chain_from_genesis(updates, &HashSet::new(), None);
+    let on_main: HashSet<[u8; 32]> = main.iter().map(|u| u.content_hash).collect();
 
     // Everything not on the main chain is a fork-branch update. Group each by
     // (fork sequence, authoring operator) using the same compound key the

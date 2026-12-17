@@ -642,6 +642,24 @@ pub fn rebuild_matching_manifest(
     ))
 }
 
+/// Whether `first`, the oldest update in memory, is its ledger's first, or `updates` hold the chain
+/// from there to it.
+fn reaches_the_start(updates: &[SignedLedgerUpdate], first: Option<&SignedLedgerUpdate>) -> bool {
+    let Some(mut at) = first else { return true };
+    if at.sequence_number == 0 {
+        return true;
+    }
+    let by_hash: std::collections::HashMap<[u8; 32], &SignedLedgerUpdate> =
+        updates.iter().map(|u| (u.chain_hash(), u)).collect();
+    while at.sequence_number > 0 {
+        match by_hash.get(&at.previous_hash) {
+            Some(p) if p.sequence_number + 1 == at.sequence_number => at = p,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The x-only keys of everyone a ledger's own chain has seated or been operated by, among
 /// `updates`: whose challenge answers are kept apart from everyone else's. A stranger's
 /// `QuorumBegin` under the ledger's id seats nobody.
@@ -945,6 +963,14 @@ impl crate::node::Node {
         .await
     }
 
+    /// [`crate::handler::DepositsHandler::whole_replica`], read off the async threads.
+    pub(crate) async fn whole_replica(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
+        let (handler, id) = (std::sync::Arc::clone(&self.handler), ledger_id.to_string());
+        tokio::task::spawn_blocking(move || handler.whole_replica(&id))
+            .await
+            .unwrap_or_default()
+    }
+
     /// Every update a judge reads of `ledger_id`: the relay's, our replica's, and those published
     /// as Challenge Answers.
     pub(crate) async fn judge_updates(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
@@ -952,13 +978,16 @@ impl crate::node::Node {
         // Our own replica of the base chain too: an answer carries only the dispute's updates, so
         // a judge whose relay lacks the ledger rebuilt from them alone, with no LedgerOpen, and
         // could never accept it (regtest confiscation-answer, 2026-11-04).
-        let replica: Vec<SignedLedgerUpdate> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .get(ledger_id)
-                .map(|l| l.read().unwrap().history.clone())
+        let mut replica = {
+            let l = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+            l.map(|l| l.read().unwrap().history.clone())
                 .unwrap_or_default()
         };
+        // Memory keeps the newest updates only. What is older is the relay's, if that links back to
+        // the LedgerOpen, else read from the log.
+        if !reaches_the_start(&updates, replica.first()) {
+            replica = self.whole_replica(ledger_id).await;
+        }
         // Dedup by chain hash through a set (was a pairwise scan: quadratic in the history).
         let mut seen: std::collections::HashSet<[u8; 32]> =
             updates.iter().map(|h| h.chain_hash()).collect();
@@ -1341,6 +1370,18 @@ mod tests {
     fn confiscation_vault_rung_vector() {
         authorised_confiscation_cases(
             include_str!("../../tests/vectors/confiscation_vault_rung.txt"),
+            2,
+        );
+    }
+
+    /// Two members dispute the expiry of the quorum at their fork point, and the operator's chain
+    /// goes on to a rotating QuorumBegin: the vault governing the fork point is theirs to
+    /// confiscate, the one the later QuorumBegin makes is not (vector cl-deposits generates,
+    /// tests/vectors/confiscation_later_vault.txt).
+    #[test]
+    fn confiscation_later_vault_vector() {
+        authorised_confiscation_cases(
+            include_str!("../../tests/vectors/confiscation_later_vault.txt"),
             2,
         );
     }

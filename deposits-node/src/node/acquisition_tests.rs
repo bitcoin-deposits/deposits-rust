@@ -777,7 +777,7 @@ async fn the_dormancy_terms_are_carried() {
     );
 }
 
-fn request(
+pub(super) fn request(
     action: &str,
     ledger_id: &str,
     params: serde_json::Value,
@@ -1353,6 +1353,321 @@ async fn a_loser_gets_no_signature_for_a_vault_of_its_own() {
     }
 }
 
+/// What ends a member's walk back over the relay: the winner's branch, whole. Not a loser's that
+/// names the winner's claim or a spend of its own, though anyone can sign and publish one, and not
+/// the two together while the winner's is in part on the page to come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_winners_branch_ends_a_walk() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let (thief, ms) = w.ms.split_first().unwrap();
+    let stray = w.net.chain.fund(thief.script(), 49_000_500);
+    let like_a_claim = claimed(&w.net, stray, &thief.kp, thief.script(), 49_000_000);
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    // a member that holds the deposed operator's chain and nothing of the dispute
+    let mut deposed = w.chain.clone();
+    let theirs = deposed.updates.split_off(lvs);
+    let acquire = ops(&theirs)
+        .iter()
+        .position(|o| matches!(o, LedgerOperation::DisputeAcquire { .. }))
+        .unwrap();
+    let winners = &theirs[..=acquire];
+    let m = &ms[0];
+    m.hold(&deposed);
+    assert_eq!(m.ledger(&w.id).state.operator_key, w.chain.opener);
+    let ends = |us: &[deposits_core::SignedLedgerUpdate]| {
+        m.node.walk_reached_winner(&w.id, &w.chain.opener, us)
+    };
+    let branch = |by: &TestNode, custodian, claim: OutPoint| {
+        let mut c = deposed.clone();
+        for op in ops(winners) {
+            let op = match op {
+                LedgerOperation::DisputeAcquire {
+                    new_reserves_address,
+                    confiscation_txid,
+                    ..
+                } => LedgerOperation::DisputeAcquire {
+                    new_custodian: custodian,
+                    claim_txid: *claim.txid.as_ref(),
+                    new_reserves_address,
+                    confiscation_txid,
+                },
+                op => op,
+            };
+            c.push(&by.kp, op, 1990, &[]);
+        }
+        c.updates.split_off(lvs)
+    };
+    let strangers = [
+        branch(thief, thief.pk(), w.claim),
+        branch(thief, w.w.pk(), w.claim),
+        branch(thief, thief.pk(), like_a_claim),
+    ];
+    for s in &strangers {
+        assert!(!ends(s));
+        // the winner's acquire with it, its own branch not whole yet
+        let both: Vec<_> = s.iter().chain(&winners[1..]).cloned().collect();
+        assert!(!ends(&both), "a stranger's branch stands in for the winner's");
+    }
+    assert!(!ends(&winners[1..]));
+    assert!(ends(winners));
+    let all: Vec<_> = strangers.iter().flatten().chain(winners).cloned().collect();
+    assert!(ends(&all), "nor do they keep the walk going");
+}
+
+/// A member that holds the update the dispute forks off with other cosignatures than the winner
+/// does (regtest 0588521b; signet's lost rotations) follows the winner all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_holding_another_variant_of_the_fork_point_follows_the_winner() {
+    let mut w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    let mut deposed = w.chain.clone();
+    let winners = deposed.updates.split_off(lvs);
+    let theirs = deposed.updates.pop().unwrap();
+    let signers: Vec<_> = w.ms.iter().take(3).map(|m| m.kp).collect();
+    let op = ops(std::slice::from_ref(&theirs)).remove(0);
+    let with: Vec<&Keypair> = signers.iter().collect();
+    deposed.push(&kp(1), op, theirs.block_height, &with);
+    let ours = deposed.updates.last().unwrap();
+    assert_eq!(ours.cosign_data(), theirs.cosign_data());
+    assert_ne!(ours.chain_hash(), theirs.chain_hash());
+    let m = w.ms.pop().unwrap();
+    m.hold(&deposed);
+    let ends = |us: &[deposits_core::SignedLedgerUpdate]| {
+        m.node.walk_reached_winner(&w.id, &w.chain.opener, us)
+    };
+    assert!(!ends(&winners), "the variant it stands on is on the next page");
+    let mut page = winners.clone();
+    page.push(theirs.clone());
+    assert!(ends(&page));
+    // another update of the operator's at that sequence is no variant of ours
+    let mut other = page.clone();
+    other.last_mut().unwrap().block_height += 1;
+    assert!(!ends(&other));
+    for u in w.chain.updates[..lvs].iter().chain(&winners) {
+        w.publish(&w.w, u).await;
+    }
+    for _ in 0..20 {
+        let _ = m.node.reimport_joined_ledger(&w.id).await;
+        if m.ledger(&w.id).state.operator_key == w.w.pk() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let l = m.ledger(&w.id);
+    assert_eq!(l.state.operator_key, w.w.pk());
+    // now as the winner's chain has it
+    assert_eq!(l.history[lvs - 1].chain_hash(), theirs.chain_hash());
+}
+
+/// A relay that returns the ledger's beginning (republished late) and its newest updates, and
+/// nothing between, is not taken for the ledger: a replica is never cut to that beginning, in memory
+/// or on disk (signet's F, ref6: 722 081 updates became 12 423).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_is_never_cut_to_the_beginning_a_relay_returns() {
+    let net = TestNet::new(1000).await;
+    let (op, mut m) = (kp(1), net.node(10).await);
+    let quorum: Vec<_> = [10, 11, 12].map(|s| (kp(s), "cd".repeat(32))).to_vec();
+    let mut c = with_vault(&net, &op, "bcrt1qcut", &quorum, 9000, RES, COL);
+    let signers: Vec<&Keypair> = quorum.iter().map(|(k, _)| k).collect();
+    let spare = |seed: u8| add(&c, &op, &kp(seed), &"ef".repeat(32), None);
+    let (first, other) = (spare(30), [spare(31), spare(32)]);
+    let mut broken = c.clone();
+    c.push(&op, first, 302, &signers);
+    for o in other {
+        broken.push(&op, o, 302, &signers);
+    }
+    let id = hex::encode(c.id);
+    m.hold(&c);
+    m.node.handler.persist_ledger_to_disk(&id).unwrap();
+    m.start().await;
+    // Its beginning, and its newest update, which stands on another than our last.
+    for u in c.updates[..3].iter().chain(broken.updates.last()) {
+        m.node
+            .nostr
+            .broadcast_ledger_update_at(u, None)
+            .await
+            .unwrap();
+    }
+    let mut refused = None;
+    for _ in 0..20 {
+        refused = m.node.reimport_joined_ledger(&id).await.err();
+        assert_eq!(m.ledger(&id).history, c.updates);
+        if refused.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let why = refused.expect("the relay shows the break").to_string();
+    assert!(why.contains("not replacing"), "{why}");
+    // Nor does the next save write the file anew from the window in memory.
+    let arc = m.node.handler.ledgers.lock().unwrap()[&id].clone();
+    arc.write().unwrap().history.drain(..4);
+    m.node.handler.persist_ledger_to_disk(&id).unwrap();
+    let on_disk = m.node.handler.read_persisted_history_prefix(&id, 10_000);
+    assert_eq!(on_disk.unwrap(), c.updates);
+}
+
+/// Custody moved: the replica follows the winner, in memory and on disk, on top of what it held,
+/// though it reached further; what its log held past the fork point is set aside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_longer_replica_follows_the_winner_and_the_rest_is_set_aside() {
+    let mut w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    let mut deposed = w.chain.clone();
+    deposed.updates.truncate(lvs);
+    let keys: Vec<Keypair> = w.ms.iter().map(|m| m.kp).chain([w.w.kp]).collect();
+    let signers: Vec<&Keypair> = keys.iter().collect();
+    for i in 0..9 {
+        let op = add(&deposed, &kp(1), &kp(40 + i), &"ef".repeat(32), None);
+        deposed.push(&kp(1), op, 302, &signers);
+    }
+    assert!(deposed.updates.len() > w.chain.updates.len());
+    let m = w.ms.pop().unwrap();
+    let dir = m.node.handler.data_dir.join("ledgers");
+    m.hold(&deposed);
+    let _ = std::fs::remove_file(dir.join(format!("{}.jsonl", w.id)));
+    m.node.handler.forget_persisted(&w.id);
+    m.node.handler.persist_ledger_to_disk(&w.id).unwrap();
+    let replica = || m.node.handler.ledgers.lock().unwrap()[&w.id].clone();
+    let before = replica();
+    for _ in 0..20 {
+        let _ = m.node.reimport_joined_ledger(&w.id).await;
+        if m.ledger(&w.id).state.operator_key == w.w.pk() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // The ledger's actor holds this very replica: on another, what it applied showed nowhere, and
+    // the member refused every later cosign as stale (signet's A, G and K in a rehearsal).
+    assert!(std::sync::Arc::ptr_eq(&before, &replica()));
+    let chain = |us: &[deposits_core::SignedLedgerUpdate]| -> Vec<[u8; 32]> {
+        us.iter().map(|u| u.chain_hash()).collect()
+    };
+    let on_disk = m.node.handler.read_persisted_history_prefix(&w.id, 10_000);
+    assert_eq!(chain(&m.ledger(&w.id).history), chain(&w.chain.updates));
+    assert_eq!(chain(&on_disk.unwrap()), chain(&w.chain.updates));
+    let cut = format!("{}.jsonl.cut-{lvs}-{}-", w.id, deposed.updates.len() - 1);
+    let mut names = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name());
+    assert!(names.any(|n| n.to_string_lossy().starts_with(&cut)));
+}
+
+/// A member's `DisputeEnter` on the winner's own chain, at its acquire and again at its
+/// `QuorumBegin`, stops nobody: the winner seats its quorum, the others cosign it, and one that held
+/// only the deposed operator's chain follows. (On regtest 0d3cffdf an old build's winner entered a
+/// dispute on its own fork, and never took the ledger it had won.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_dispute_on_the_winners_chain_stops_nobody_following_it() {
+    let mut w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let late = w.ms.pop().unwrap();
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    let mut deposed = w.chain.clone();
+    deposed.updates.truncate(lvs);
+    late.hold(&deposed);
+    let attack = |on: &[deposits_core::SignedLedgerUpdate], reason: &str, height: u32| {
+        let mut c = w.chain.clone();
+        c.updates = on.to_vec();
+        let op = LedgerOperation::DisputeEnter {
+            last_valid_sequence: on.last().unwrap().sequence_number,
+            reason: reason.into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        };
+        c.push(&w.ms[2].kp, op, height, &[]);
+        c.updates.pop().unwrap()
+    };
+    let won = w.chain.updates.len();
+    for (on, reason) in [
+        (won, "quorum_expired"),
+        (won, "fraud"),
+        (won - 1, "quorum_expired"),
+        (lvs + 1, "quorum_expired"),
+    ] {
+        let u = attack(&w.chain.updates[..on], reason, 1996);
+        w.publish(&w.ms[2], &u).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    w.settle(6).await.unwrap();
+    let chain = w.w.ledger(&w.id).history;
+    for reason in ["quorum_expired", "fraud"] {
+        w.publish(&w.ms[2], &attack(&chain, reason, 2010)).await;
+    }
+    let quorum = chain.last().unwrap();
+    for _ in 0..40 {
+        let _ = late.node.reimport_joined_ledger(&w.id).await;
+        if late.ledger(&w.id).history.iter().any(|u| u.chain_hash() == quorum.chain_hash()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    for m in w.ms[..2].iter().chain([&late, &w.w]) {
+        let l = m.ledger(&w.id);
+        assert_eq!(l.state.operator_key, w.w.pk());
+        assert_eq!(l.state.dispute_state, deposits_core::types::DisputeState::Normal);
+        assert_eq!(l.history.last().unwrap().chain_hash(), quorum.chain_hash());
+    }
+    // and what the winner does next is cosigned
+    let next = add(&w.chain, &w.w.kp, &kp(99), &"ef".repeat(32), None);
+    assert_eq!(cosign_refusal(&w, &next).await, None);
+}
+
+/// What may replace a replica: one that goes on from it, one that custody moved to by an acquire
+/// binding on the vault WE hold, or, custody not moved, one that reaches as far.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_bound_acquire_lets_a_shorter_chain_replace_a_replica() {
+    use super::main_loop::Held;
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    let mut long = w.chain.clone();
+    long.updates.truncate(lvs);
+    let fork_vault = super::acquire_binding::vault_at(&long.updates, u64::MAX).unwrap();
+    for i in 0..20 {
+        let op = LedgerOperation::QuorumRemoveMember {
+            quorum_member: kp(70 + i).public_key(),
+            operator_signature: [0u8; 64],
+        };
+        long.push(&kp(1), op, 302, &[]);
+    }
+    let held = Held::of(&long.updates);
+    let verdict = |chain: &[deposits_core::SignedLedgerUpdate], binds: bool| {
+        let on = |v: &super::acquire_binding::Vault, _: &_| {
+            assert_eq!(*v, fork_vault, "judged on our vault at the fork point");
+            binds
+        };
+        held.refuses(chain, held.first_new_acquire(chain), on)
+    };
+    let ours = &long.updates;
+    assert!(w.chain.updates.len() < ours.len());
+    assert!(verdict(ours, false).is_some(), "nothing new");
+    let mut further = long.clone();
+    let op = add(&further, &kp(1), &kp(99), &"ef".repeat(32), None);
+    further.push(&kp(1), op, 302, &[]);
+    assert_eq!(verdict(&further.updates, false), None);
+    // the beginning alone; nothing; the beginning and the end with a gap between
+    assert!(verdict(&ours[..3], false).is_some());
+    assert!(verdict(&[], false).is_some());
+    let mut gap = ours[..3].to_vec();
+    gap.extend_from_slice(&ours[ours.len() - 2..]);
+    assert!(verdict(&gap, false).is_some());
+    // the winner's shorter chain, and the same with an acquire that does not bind
+    assert_eq!(verdict(&w.chain.updates, true), None);
+    assert!(verdict(&w.chain.updates, false).is_some());
+    // a window of ours without its beginning compares the same
+    let tail = Held::of(&ours[5..]);
+    let chain = &ours[..3];
+    assert!(tail
+        .refuses(chain, tail.first_new_acquire(chain), |_, _| true)
+        .is_some());
+}
+
 /// The same, with the first spend never mined: it is outbid, and whichever confirms is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spend_still_unmined_when_its_quorum_lapses_is_outbid() {
@@ -1661,7 +1976,66 @@ async fn a_rotation_goes_into_the_declared_quorums_vault() {
         let windowed = m.node.process_rotation_sign_request(&req).await.2.unwrap();
         assert_eq!(windowed, whole);
         assert!(!whole.contains("empty replica"), "{whole}");
+        // And its log holds another cosignature variant of the QuorumBegin's parent than the one it
+        // names: the member took the QuorumBegin, so the chain is not judged again (signet B).
+        let mut log = d.updates.clone();
+        let parent = log
+            .iter_mut()
+            .find(|u| u.sequence_number + 1 == qb_seq)
+            .unwrap();
+        let named = parent.chain_hash();
+        parent.cosignatures.pop();
+        parent.content_hash = parent.compute_hash();
+        assert_ne!(parent.chain_hash(), named);
+        let dir = &m.node.handler.data_dir;
+        let _ = std::fs::remove_file(dir.join("ledgers").join(format!("{id}.jsonl")));
+        crate::handler::DepositsHandler::archive_append_updates_at(dir, &id, &log).unwrap();
+        let varied = m.node.process_rotation_sign_request(&req).await.2.unwrap();
+        assert_eq!(varied, whole);
     }
+}
+
+/// DEP-20 §8.3 (L4): a source member judges a migration into a ledger whose QuorumBegin has more
+/// updates after it than a node keeps in memory as it does any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
+    let net = TestNet::new(2000).await;
+    let op = kp(1);
+    let m = net.node(10).await;
+    let quorum: Vec<_> = [m.kp, kp(11), kp(12)]
+        .into_iter()
+        .map(|k| (k, "cd".repeat(32)))
+        .collect();
+    let mut c = with_vault(&net, &op, "bcrt1qopen", &quorum, 9000, RES, COL);
+    for (k, lid) in &quorum {
+        let a = add(&c, &op, k, lid, Some(9500));
+        c.push(&op, a, 1999, &[&quorum[0].0, &quorum[1].0]);
+    }
+    let id = hex::encode(c.id);
+    m.hold(&c);
+    let qb = c
+        .updates
+        .iter()
+        .rfind(|u| {
+            deposits_core::vault_spend::op_is(
+                &u.message,
+                deposits_core::vault_spend::QUORUM_BEGIN,
+            )
+        })
+        .unwrap()
+        .clone();
+    let accept = c.updates.last().unwrap().clone();
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    {
+        let l = m.node.handler.ledgers.lock().unwrap()[&id].clone();
+        let mut l = l.write().unwrap();
+        l.history.retain(|u| u.sequence_number > qb.sequence_number);
+        assert!(!l.history.is_empty());
+    }
+    m.node.handler.latest_quorum_begins.lock().unwrap().clear();
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    let whole = m.node.receiver_history(&id).await;
+    assert_eq!(whole.len(), c.updates.len());
 }
 
 fn c_vault(c: &Chain) -> Txid {
