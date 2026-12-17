@@ -2146,7 +2146,6 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Fetch the ledger advertisement for the source ledger to pick a safe timeout.
     let nostr_key = config.nostr_key()?;
     let transport = NostrTransportBuilder::new(nostr_key)
         .relay(&config.relays[0])
@@ -2154,14 +2153,8 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     transport.set_response_ledger_filter(vec![ledger_id.clone()]);
 
-    let ad = super::operator_ad(&transport, &ledger_id)
-        .await?
-        .ok_or_else(|| format!("No advertisement for ledger {}", &ledger_id[..16]))?;
-
-    if ad.current_block == 0 {
-        return Err("Operator did not advertise a chain tip; cannot pick timeout.".into());
-    }
-    let timeout_height = ad.current_block + timeout_blocks;
+    let tip = super::tip_for(&transport, &ledger_id).await?;
+    let timeout_height = tip + timeout_blocks;
 
     // Synthesize preimage and hash.
     let mut preimage = [0u8; 32];
@@ -2233,7 +2226,7 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     println!("  To:       {}", hex::encode(dest_id));
     println!("  Amount:   {} sats", amount_sats);
     println!("  Fee:      {} msats", fee_msats);
-    println!("  Tip:      block {}", ad.current_block);
+    println!("  Tip:      block {tip}");
     println!(
         "  Timeout:  block {} (+{} blocks)",
         timeout_height, timeout_blocks
@@ -2657,13 +2650,7 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     // Timeout: the bridge refuses locks closing sooner than its minimum
     // window past the LN tip; pad a little so propagation can't undercut it.
-    let ad = super::operator_ad(&transport, &ledger_id)
-        .await?
-        .ok_or_else(|| format!("No advertisement for ledger {}", &ledger_id[..16]))?;
-    if ad.current_block == 0 {
-        return Err("Operator did not advertise a chain tip; cannot pick timeout.".into());
-    }
-    let timeout_height = ad.current_block + min_lock_window + 12;
+    let timeout_height = super::tip_for(&transport, &ledger_id).await? + min_lock_window + 12;
 
     // 2. TransferLock gated on the invoice's payment_hash.
     let completion_script = format!("sha256({})", hash_hex);

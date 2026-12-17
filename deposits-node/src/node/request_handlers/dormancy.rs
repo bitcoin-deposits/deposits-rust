@@ -79,6 +79,20 @@ pub(crate) fn migration_on_chain(
     .map(|_| ())
 }
 
+/// cl-deposits docs/RULINGS.md 15: the source ledger `id` takes only an accept that names it as its
+/// source. Asked at the door and of the cosigners, not by the fold: a recorded notice replays whatever
+/// its accept says.
+fn check_accept_source(accept: &deposits_core::SignedLedgerUpdate, id: &str) -> Result<(), String> {
+    use deposits_core::TlvDecode;
+    match LedgerOperation::tlv_decode(&accept.message) {
+        Ok(LedgerOperation::DormancyAccept {
+            source_ledger_id: Some(s),
+            ..
+        }) if hex::encode(s) == id => Ok(()),
+        _ => Err("the accept does not name this ledger as its source".into()),
+    }
+}
+
 impl Node {
     /// `ledger_id`'s chain as `updates` (anyone's) prove it ([`proved_chain`]).
     pub(crate) async fn chain_proved_by(
@@ -218,8 +232,10 @@ impl Node {
         &self,
         accept: &deposits_core::SignedLedgerUpdate,
         qb: &deposits_core::SignedLedgerUpdate,
+        source: &str,
     ) -> Result<(), String> {
         use deposits_core::TlvDecode;
+        check_accept_source(accept, source)?;
         let receiver = hex::encode(accept.ledger_id);
         // A request: the accept is recent, and the latest QuorumBegin, when it is older than what
         // we hold in memory, is read from the disk once and remembered.
@@ -264,6 +280,49 @@ impl Node {
             Ok(_) => Err("the receiver's vault is not funded and unspent on chain".into()),
             Err(e) => Err(format!("the receiver's vault cannot be checked: {e}")),
         }
+    }
+
+    /// DEP-20 §8.3 receiver: resolve `ledger_id`'s accept with positive evidence, the notice
+    /// carrying it and the `QuorumBegin` that consumed it, off `source`'s chain
+    /// (`MigrationCredit`); the fold credits exactly what migrated.
+    pub(crate) async fn credit_migration(
+        &self,
+        ledger_id: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        use bitcoin::hashes::{sha256, Hash};
+        use deposits_core::{TlvDecode, TlvEncode};
+        let state = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(ledger_id).map(|l| l.read().unwrap().state.clone())
+        };
+        let state = state.ok_or("ledger gone")?;
+        let accept = state
+            .dormancy_accept
+            .as_ref()
+            .ok_or("no accept to resolve")?;
+        let hist = self.receiver_history(source).await;
+        let nu = hist.iter().rev().find(|u| {
+            matches!(LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == accept.manifest_hash)
+        });
+        let nu = nu.ok_or("the source has no notice for this accept")?;
+        let id: [u8; 32] = sha256::Hash::hash(&nu.message).to_byte_array();
+        let qu = hist.iter().find(|u| {
+            matches!(LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::QuorumBegin { consumed_notice: Some(c), .. }) if c == id)
+        });
+        let qu = qu.ok_or("the source has not yet consumed the notice")?;
+        let op = LedgerOperation::MigrationCredit {
+            source_notice_update: nu.tlv_encode(),
+            source_qb_update: qu.tlv_encode(),
+            confiscation_tx: None,
+        };
+        self.credit_depth_refusal(&state, &op)?;
+        self.commit_operation(ledger_id, op)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("dormancy_credit failed: {e}"))
     }
 
     pub(crate) async fn process_dormancy_request(
@@ -327,6 +386,14 @@ impl Node {
                 let Some(total) = p.get("total_msats").and_then(|v| v.as_u64()) else {
                     return err("total_msats required");
                 };
+                let Some(source_ledger_id) = p
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|b| b.try_into().ok())
+                else {
+                    return err("source required: a DormancyAccept names its source ledger");
+                };
                 if let Err(e) = self.check_migration_terms(&self.complete_ledger_history(&ledger_id)) {
                     return err(e);
                 }
@@ -367,11 +434,7 @@ impl Node {
                     manifest_hash: hash,
                     offer_event_id,
                     accepted_total: total,
-                    source_ledger_id: p
-                        .get("source")
-                        .and_then(|v| v.as_str())
-                        .and_then(|h| hex::decode(h).ok())
-                        .and_then(|b| b.try_into().ok()),
+                    source_ledger_id: Some(source_ledger_id),
                 };
                 self.handler
                     .pending_migration_manifests
@@ -448,6 +511,9 @@ impl Node {
                             let Ok(au) = deposits_core::SignedLedgerUpdate::tlv_decode(b) else {
                                 return err("accept does not decode");
                             };
+                            if let Err(e) = check_accept_source(&au, &ledger_id) {
+                                return err(e);
+                            }
                             let hist = self.receiver_history(&hex::encode(au.ledger_id)).await;
                             match hist.iter().rfind(|u| {
                                 u.sequence_number < au.sequence_number
@@ -484,44 +550,16 @@ impl Node {
             "dormancy_credit" => {
                 // Positive evidence: the source's notice carrying our accept and the QuorumBegin
                 // that consumed it (MigrationCredit); the fold credits exactly what migrated.
-                use deposits_core::TlvDecode;
-                let Some(accept) = state.dormancy_accept.clone() else {
-                    return err("no accept to resolve");
-                };
                 let Some(source) = p.get("source").and_then(|v| v.as_str()) else {
                     return err("source (the source ledger id) required");
                 };
-                let hist = self.receiver_history(source).await;
-                let nu = hist.iter().rev().find(|u| {
-                    matches!(LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == accept.manifest_hash)
-                });
-                let Some(nu) = nu.cloned() else {
-                    return err("the source has no notice for this accept");
-                };
-                let id: [u8; 32] = sha256::Hash::hash(&nu.message).to_byte_array();
-                let qu = hist.iter().find(|u| {
-                    matches!(LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::QuorumBegin { consumed_notice: Some(c), .. }) if c == id)
-                });
-                let Some(qu) = qu.cloned() else {
-                    return err("the source has not yet consumed the notice");
-                };
-                let op = LedgerOperation::MigrationCredit {
-                    source_notice_update: nu.tlv_encode(),
-                    source_qb_update: qu.tlv_encode(),
-                    confiscation_tx: None,
-                };
-                if let Err(e) = self.credit_depth_refusal(&state, &op) {
-                    return err(e);
-                }
-                match self.commit_operation(&ledger_id, op).await {
-                    Ok(_) => (
+                match self.credit_migration(&ledger_id, source).await {
+                    Ok(()) => (
                         true,
                         Some(serde_json::json!({"credited": true}).to_string()),
                         None,
                     ),
-                    Err(e) => err(format!("dormancy_credit failed: {e}")),
+                    Err(e) => err(e),
                 }
             }
             a => err(format!("unknown dormancy action {a}")),
@@ -532,6 +570,40 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use deposits_core::{SignedLedgerUpdate, TlvDecode};
+
+    /// The source takes an accept that names it, and no other.
+    #[test]
+    fn the_source_takes_only_an_accept_that_names_it() {
+        use deposits_core::{LedgerOperation, TlvEncode};
+        let mut u = SignedLedgerUpdate::tlv_decode(
+            &hex::decode(
+                include_str!("../../../../deposits-core/tests/vectors/migration_proof.txt")
+                    .lines()
+                    .find_map(|l| l.strip_prefix("notice "))
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for (source, id, ok) in [
+            (Some([7; 32]), [7; 32], true),
+            (Some([7; 32]), [8; 32], false),
+            (None, [7; 32], false),
+        ] {
+            u.message = LedgerOperation::DormancyAccept {
+                premium_deposit: None,
+                exit_address: Vec::new(),
+                expires_at_height: 1,
+                manifest_hash: [0; 32],
+                offer_event_id: [0; 32],
+                accepted_total: 0,
+                source_ledger_id: source,
+            }
+            .tlv_encode();
+            let got = super::check_accept_source(&u, &hex::encode(id));
+            assert_eq!(got.is_ok(), ok, "{source:?}");
+        }
+    }
 
     /// `stranger_custody.json`, cl-deposits' inspect/vectors/ file byte for byte: one key's claim to a
     /// ledger's custody, its acquire one our chain does not uphold, leaves the chain read what it was.

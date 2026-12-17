@@ -2290,6 +2290,39 @@ impl NostrTransport {
         Ok(())
     }
 
+    /// Send an event and wait until a relay has taken it: for a command that says it is published and
+    /// exits. [`Self::send_event_with_timeout`] only queues it, and a disconnect right after it lost
+    /// the event (found 2026-12-16: `recovery start` said "Dispute published", and none was).
+    async fn send_event_confirmed(&self, event: Event) -> Result<(), Error> {
+        let sent = tokio::time::timeout(Self::SEND_TIMEOUT, self.client.send_event(event))
+            .await
+            .map_err(|_| Error::Nostr("no relay answered in time".to_string()))?
+            .map_err(|e| Error::Nostr(e.to_string()))?;
+        if sent.success.is_empty() {
+            return Err(Error::Nostr(format!("no relay took it: {:?}", sent.failed)));
+        }
+        Ok(())
+    }
+
+    /// [`Self::broadcast_ledger_update`], and read it back: for a command that says it is published
+    /// and exits, as [`Self::send_event_confirmed`].
+    pub async fn publish_ledger_update_confirmed(
+        &self,
+        update: &SignedLedgerUpdate,
+    ) -> Result<String, Error> {
+        let id = self.broadcast_ledger_update(update).await?;
+        let event = EventId::from_hex(&id).map_err(|e| Error::Nostr(e.to_string()))?;
+        let held = self
+            .client
+            .fetch_events(vec![Filter::new().id(event)], Some(Self::SEND_TIMEOUT))
+            .await
+            .map_err(|e| Error::Nostr(format!("reading the update back: {e}")))?;
+        if held.is_empty() {
+            return Err(Error::Nostr("no relay holds the update just sent".to_string()));
+        }
+        Ok(id)
+    }
+
     /// Send a message to a peer via encrypted DM (NIP-04)
     pub async fn send_message(&self, peer: PublicKey, msg: DepositsMessage) -> Result<(), Error> {
         // Convert peer pubkey to nostr pubkey
@@ -3294,7 +3327,7 @@ impl NostrTransport {
 
         let event_id = event.id.to_hex();
 
-        self.send_event_with_timeout(event)
+        self.send_event_confirmed(event)
             .await
             .map_err(|e| Error::Nostr(format!("Failed to send dispute: {}", e)))?;
 
@@ -3543,7 +3576,7 @@ impl NostrTransport {
 
         let event_id = event.id.to_hex();
 
-        self.send_event_with_timeout(event)
+        self.send_event_confirmed(event)
             .await
             .map_err(|e| Error::Nostr(format!("Failed to send agreement: {}", e)))?;
 
@@ -4338,10 +4371,12 @@ impl NostrTransport {
     }
 
     /// Get the timestamp of an existing advertisement for a ledger
+    /// Of our own ad: a stranger's, dated far ahead, would date ours where relays refuse it.
     async fn get_advertisement_timestamp(&self, ledger_id: &str) -> Option<u64> {
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_ADVERTISE))
             .custom_tag(TAG_LEDGER_ID, [ledger_id])
+            .author(self.operator_author_pubkey().ok()?)
             .limit(1);
 
         let events = self
@@ -4350,8 +4385,9 @@ impl NostrTransport {
             .await
             .ok()?;
 
-        // Extract timestamp from first event
-        events.first().map(|event| event.created_at.as_u64())
+        let own = self.operator_author_pubkey().ok()?;
+        let ours = events.iter().filter(|e| e.pubkey == own);
+        ours.map(|event| event.created_at.as_u64()).max()
     }
 
     /// Fetch all ledger advertisements for a network
@@ -5092,6 +5128,21 @@ impl NostrTransport {
             .collect();
         updates.sort_by_key(|u| u.sequence_number);
         Ok((updates, newest))
+    }
+
+    /// The ad we published for a ledger of ours: what an operator reads its own terms from, and
+    /// what it signs again. Never [`Self::fetch_ledger_advertisement`], which is the newest by
+    /// anyone: an operator signed a stranger's copy of its ad, with the stranger's delegate key,
+    /// fees and reserves address in it (found 2026-12-16).
+    pub async fn fetch_own_ledger_advertisement(
+        &self,
+        ledger_id: &str,
+    ) -> Result<Option<LedgerAdvertisement>, Error> {
+        if let Some(ad) = self.ad_cache.read().unwrap().get(ledger_id) {
+            return Ok(Some(ad.clone()));
+        }
+        self.fetch_ledger_advertisement_by(ledger_id, self.operator_author_pubkey()?)
+            .await
     }
 
     /// The newest advertisement of `ledger_id` that `author` itself signed. Anyone may publish

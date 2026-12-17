@@ -160,36 +160,36 @@ async fn a_vault_spend_is_judged_in_the_block_our_chain_holds_it_in() {
 
     // signed, and never confirmed
     let unmined = proof(&w, &tx, &prevouts, seq, 100);
-    let e = node.verify_fraud_grounds(&unmined).await.unwrap_err();
+    let e = node.verify_fraud_grounds(&unmined, u64::MAX).await.unwrap_err();
     assert!(e.contains("not in the block the proof names"), "{e}");
 
     w.net.mine(5, &[&w.m]);
     w.net.chain.confirm(tx.clone());
     let at = w.net.chain.tip();
-    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at), u64::MAX)
         .await
         .unwrap();
     // confirmed, and a copy names another block of our chain
     let e = node
-        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at - 3))
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at - 3), u64::MAX)
         .await
         .unwrap_err();
     assert!(e.contains("not in the block the proof names"), "{e}");
     // ... or a block our chain does not hold
     let e = node
-        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at + 1000))
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at + 1000), u64::MAX)
         .await
         .unwrap_err();
     assert!(e.contains("spend block not in our chain"), "{e}");
 
     w.net.chain.blind.store(true, Ordering::Relaxed);
     let e = node
-        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at), u64::MAX)
         .await
         .unwrap_err();
     assert!(deposits_core::fraud::is_no_verdict(&e), "{e}");
     w.net.chain.blind.store(false, Ordering::Relaxed);
-    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+    node.verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at), u64::MAX)
         .await
         .unwrap();
 }
@@ -213,7 +213,7 @@ async fn a_theft_is_seen_past_the_updates_kept_in_memory() {
     w.net.chain.confirm(tx.clone());
     let at = w.net.chain.tip();
     w.m.node
-        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at), u64::MAX)
         .await
         .unwrap();
 
@@ -349,7 +349,7 @@ async fn a_lapse_proof_against_an_old_rotation_is_refused() {
         *challenge_update = Some(hex::encode(own.updates.last().unwrap().tlv_encode()));
         *lapse_block_hash = Some(FakeChain::hash_at(at + 190));
     }
-    let e = w.m.node.verify_fraud_grounds(&b).await.unwrap_err();
+    let e = w.m.node.verify_fraud_grounds(&b, u64::MAX).await.unwrap_err();
     assert!(e.contains("the spend is answered"), "{e}");
 }
 
@@ -425,7 +425,7 @@ async fn spent_ledger_held_vector() {
         }
         let e = node
             .node
-            .verify_fraud_grounds(&broadcast)
+            .verify_fraud_grounds(&broadcast, u64::MAX)
             .await
             .unwrap_err();
         let unknown = e.contains("not available") || deposits_core::fraud::is_no_verdict(&e);

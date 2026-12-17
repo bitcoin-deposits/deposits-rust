@@ -96,7 +96,10 @@ fn migration_proof_matches_cl() {
                 };
                 assert_eq!(hex::encode(proof.proof_hash()), w[5], "hash of {line}");
                 let oracle = common::Chain(&blocks, output.clone());
-                let verdict = verify_uncredited_migration(&proof, &history, &oracle, &sources(&kv));
+                // "through M": an entry that forked from the receiver's chain at M
+                let through = w.get(7).map_or(u64::MAX, |m| m.parse().unwrap());
+                let ledgers = common::Through(sources(&kv), through);
+                let verdict = verify_uncredited_migration(&proof, &history, &oracle, &ledgers);
                 assert_eq!(verdict.is_ok(), w[3] == "1", "{line}: {verdict:?}");
                 checked += 1;
             }
@@ -105,5 +108,68 @@ fn migration_proof_matches_cl() {
             }
         }
     }
-    assert_eq!(checked, 9);
+    assert_eq!(checked, 10);
+}
+
+/// A member's duty to enter on an uncredited migration runs from its accused's window later (DEP-19
+/// §6): `migration_dereliction.json`, written by cl-deposits' `inspect/gen-migration-proof.lisp`.
+#[test]
+fn a_members_duty_waits_for_the_accuseds_answer() {
+    use deposits_core::fraud::{verify_fraud_evidence, LedgerProvider, Unproven};
+    struct Held(common::Sources, HashMap<String, Vec<SignedLedgerUpdate>>);
+    impl LedgerProvider for Held {
+        fn ledger_history(&self, id: &str) -> Option<Vec<SignedLedgerUpdate>> {
+            self.1.get(id).cloned()
+        }
+        fn source_chains(
+            &self,
+            id: &[u8; 32],
+            carried: &[SignedLedgerUpdate],
+        ) -> Vec<Vec<SignedLedgerUpdate>> {
+            self.0.source_chains(id, carried)
+        }
+        fn vault_script(&self, qb: &SignedLedgerUpdate) -> Result<Vec<u8>, Unproven> {
+            self.0.vault_script(qb)
+        }
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/migration_dereliction.json")).unwrap();
+    let lines = |k: &str| -> Vec<String> { serde_json::from_value(v[k].clone()).unwrap() };
+    let updates = |v: &serde_json::Value| -> Vec<SignedLedgerUpdate> {
+        let hexes: Vec<String> = serde_json::from_value(v.clone()).unwrap();
+        let dec = |h: &String| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
+        hexes.iter().map(dec).collect()
+    };
+    let mut blocks: HashMap<[u8; 32], u32> = HashMap::new();
+    for l in lines("blocks") {
+        let w: Vec<&str> = l.split(' ').collect();
+        let hash = hex::decode(w[1]).unwrap().try_into().unwrap();
+        blocks.insert(hash, w[2].parse().unwrap());
+    }
+    let outputs = lines("outputs");
+    let outputs = outputs
+        .iter()
+        .map(|l| common::Output::parse(&l.split(' ').collect::<Vec<_>>()))
+        .collect();
+    let chain = common::Chain(&blocks, outputs);
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
+        assert_eq!(hex::encode(proof.proof_hash()), c["proof_hash"], "{name}");
+        let FraudEvidence::DisputeDereliction { original_proof, .. } = &proof.evidence else {
+            panic!("{name}: not a dereliction")
+        };
+        let held = Held(
+            common::Sources(vec![updates(&v["source"])]),
+            HashMap::from([
+                (proof.ledger_id.clone(), updates(&c["member_ledger"])),
+                (original_proof.ledger_id.clone(), updates(&v["defrauded_updates"])),
+            ]),
+        );
+        let authorizer = deposits_core::dep16::Dep16Authorizer::new();
+        let got = verify_fraud_evidence(&proof, &held, &chain, &authorizer);
+        assert_eq!(got.is_ok(), c["expect"] == "ok", "{name}: {got:?}");
+    }
 }

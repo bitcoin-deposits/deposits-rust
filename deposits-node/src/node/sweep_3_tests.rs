@@ -267,6 +267,16 @@ impl Receiver {
             .unwrap()
             .assume_checked()
             .script_pubkey();
+        // a member that asks for more than the usual time to answer
+        let mut asks = add(&chain, &kp(1), &kp(11), &seats[1].1, None);
+        if let LedgerOperation::QuorumAddMember {
+            service_response_blocks,
+            ..
+        } = &mut asks
+        {
+            *service_response_blocks = Some(76);
+        }
+        chain.push(&kp(1), asks, 90, &[&m.kp, &kp(11), &kp(12)]);
         let accept = LedgerOperation::DormancyAccept {
             premium_deposit: None,
             exit_address: spk.to_bytes(),
@@ -355,6 +365,17 @@ impl Receiver {
             sender: String::new(),
         };
         self.m.node.handle_fraud_proof(said).await;
+        self.disputes()
+    }
+
+    /// Whether the member disputes once its watch has passed over what it waits for.
+    async fn driven(&self, p: &FraudProof) -> bool {
+        assert!(!self.disputes(), "{:?}", p.proof_type);
+        self.m.node.drive_accusations().await;
+        self.disputes()
+    }
+
+    fn disputes(&self) -> bool {
         let id = hex::encode(self.chain.id);
         let ledgers = self.m.node.handler.ledgers.lock().unwrap();
         ledgers.keys().any(|k| k.starts_with(&id) && *k != id)
@@ -436,8 +457,53 @@ async fn a_receiver_that_credits_nothing_is_convicted_on_its_sources_chain() {
         } else {
             w.publish(&w.src).await;
         }
-        assert!(w.receives(&p).await, "carried: {carried}");
+        if carried {
+            // what governs the window is older than what memory holds of the ledger
+            w.m.keep_only_the_newest(&hex::encode(w.chain.id));
+        }
+        // its window to answer runs from here, the first time this member could judge it
+        assert!(!w.receives(&p).await, "its window is open");
+        let window = deposits_core::fraud::answer_window(&p, &w.chain.updates);
+        assert_eq!(window, 76, "its own terms, not the usual 72");
+        w.net.mine(window - 1, &[&w.m]);
+        assert!(!w.driven(&p).await, "nor a block before it closes");
+        // a member that restarts remembers when it was
+        *w.m.node.accusations.lock().unwrap() = None;
+        w.net.mine(1, &[&w.m]);
+        assert!(w.driven(&p).await, "carried: {carried}");
     }
+}
+
+/// A `MigrationCredit` recorded after the proof update, and after the proof was judged, answers it.
+/// A `DisputeEnter` is judged on the chain it forked from, which nothing signed later changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_credit_answers_the_proof() {
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.goes_on();
+    let p = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+    assert!(!w.receives(&p).await);
+    let forked_at = w.chain.updates.last().unwrap().sequence_number;
+    let (source_notice_update, source_qb_update) = pair(&w.src);
+    let credit = LedgerOperation::MigrationCredit {
+        source_notice_update,
+        source_qb_update,
+        confiscation_tx: None,
+    };
+    w.signs(credit, 181);
+    w.m.hold(&w.chain);
+    let b = FraudBroadcast {
+        embedding: None,
+        causal_chain: vec![],
+        proof: p.clone(),
+    };
+    let grounds = |lvs| w.m.node.verify_fraud_grounds(&b, lvs);
+    assert_eq!(grounds(forked_at).await, Ok(()));
+    let no = grounds(forked_at + 1).await.unwrap_err();
+    assert!(no.contains("credited"), "{no}");
+    w.net.mine(200, &[&w.m]);
+    assert!(!w.driven(&p).await, "credited before its window closed");
+    assert!(!w.receives(&p).await, "nor when it is told again");
 }
 
 /// The chain the relays give of a ledger its reader holds no replica of is its operator's, whatever
@@ -475,4 +541,41 @@ async fn a_strangers_custody_change_does_not_move_the_chain_read() {
     assert_eq!(all.len(), c.updates.len(), "the relays serve the stranger's too");
     let hashes = |c: &[SignedLedgerUpdate]| c.iter().map(|u| u.chain_hash()).collect::<Vec<_>>();
     assert_eq!(hashes(&w.m.node.receiver_history(&id).await), hashes(&w.src.updates));
+}
+
+/// An operator signs its own ad again at every start. It took the newest ad anyone had published for
+/// its ledger and signed that, with the stranger's delegate key (whose answers wallets then take as the
+/// operator's), reserves address and fees in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_signs_no_strangers_ad_for_its_ledger() {
+    let net = TestNet::new(1010).await;
+    let mut n = net.node(1).await;
+    let c = with_vault(&net, &n.kp, "bcrt1qad", &seats(), 9000, RES, COL);
+    n.hold(&c);
+    n.start().await;
+    let (id, stranger) = (hex::encode(c.id), kp(88));
+    let by_anyone = |k: Keypair| crate::nostr::NostrTransport::new(k.secret_key(), vec![net.relay.clone()]);
+    let theirs = by_anyone(stranger).await.unwrap();
+    let mut ad = crate::nostr::LedgerAdvertisement::new(
+        id.clone(),
+        n.pk().to_string(),
+        "bcrt1qstranger".into(),
+        "regtest".into(),
+    );
+    ad.delegate_pubkey = hex::encode(stranger.public_key().serialize());
+    ad.deposit_fee_bps = 9_999;
+    ad.description = Some("pay here".into());
+    theirs.publish_ledger_advertisement(&ad).await.unwrap();
+
+    assert!(crate::node_cli::republish_ledger_advertisements(&n.node).await >= 1);
+
+    let author = nostr_sdk::PublicKey::from_slice(&n.pk().x_only_public_key().0.serialize()).unwrap();
+    let reader = by_anyone(kp(89)).await.unwrap();
+    let signed = reader.fetch_ledger_advertisement_by(&id, author).await.unwrap().unwrap();
+    let ours = n.node.nostr.delegate_pubkey().expect("a delegate key");
+    assert_eq!(signed.delegate_pubkey, hex::encode(ours.serialize()));
+    assert_eq!(signed.operator_pubkey, n.pk().to_string());
+    assert_ne!(signed.reserves_address, "bcrt1qstranger");
+    assert_ne!(signed.deposit_fee_bps, 9_999);
+    assert_eq!(signed.description, None);
 }
