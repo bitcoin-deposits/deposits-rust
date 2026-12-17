@@ -176,12 +176,11 @@ impl Spread {
     }
 
     /// Member `by` confiscates and the others sign, until the vault is spent and the spend
-    /// confirmed.
+    /// confirmed. On a starved host a member signs half a minute after it is asked, and a proposal
+    /// made before the third arm was read is refused, and made again two minutes later.
     pub async fn confiscate(&self, by: usize) -> (Transaction, u32) {
-        for _ in 0..60 {
-            if self.net.chain.spender(self.vault).is_some() {
-                break;
-            }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while self.net.chain.spender(self.vault).is_none() && std::time::Instant::now() < until {
             self.ms[by].node.initiate_confiscations().await;
             self.ms[by].node.collect_confiscation_signatures().await;
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
