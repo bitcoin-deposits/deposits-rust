@@ -3444,11 +3444,16 @@ mod tests {
             self.ln.0.lock().unwrap().pays.len()
         }
 
-        /// The payee does `f` after a while.
+        /// The payee does `f` after a while, and not before the payment is out when it has yet to
+        /// go: on a loaded host it answered first, and the test waited for good.
         fn later(&self, ms: u64, f: impl FnOnce(&MockLn) + Send + 'static) {
             let ln = self.ln.clone();
+            let unpaid = matches!(self.now(), PayState::LockSeen { .. });
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
+                while unpaid && ln.0.lock().unwrap().pays.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 f(&ln);
             });
         }
