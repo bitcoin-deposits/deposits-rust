@@ -154,7 +154,7 @@ impl Quorum {
         }
     }
 
-    async fn ask(
+    pub(crate) async fn ask(
         &self,
         from: &SecretKey,
         action: &str,

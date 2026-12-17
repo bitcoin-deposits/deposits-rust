@@ -177,7 +177,7 @@ impl Node {
                 let from = st
                     .scanned
                     .map_or(o.created_at_block, |s| o.created_at_block.max(s + 1));
-                (from <= o.deadline_block).then_some(from)
+                (from <= o.deadline_block).then_some((from, o))
             });
         let credited = |p: &super::auto_tasks::OwedPayment| {
             let Ok(txid) = p.txid.parse::<bitcoin::Txid>() else {
@@ -193,13 +193,23 @@ impl Node {
                 .is_some()
             })
         };
-        let owed = st
-            .owed
-            .iter()
-            .filter(|p| offers.iter().any(|o| hex::encode(o.offer_id) == p.offer_id))
-            .filter(|p| !credited(p))
-            .map(|p| p.height);
-        let first = unread.chain(owed).min()?;
+        let owed = st.owed.iter().filter_map(|p| {
+            let o = offers
+                .iter()
+                .find(|o| hex::encode(o.offer_id) == p.offer_id)?;
+            (!credited(p)).then_some((p.height, o))
+        });
+        // Only what would convict us: an offer we did not sign is no evidence (DEP-10), and one from
+        // before operators signed theirs, paid and never creditable, would stop us for nothing.
+        let mut at: Vec<_> = unread.chain(owed).collect();
+        at.sort_by_key(|(h, _)| *h);
+        let (first, _) = at.into_iter().find(|(_, o)| {
+            deposits_core::signature_utils::schnorr_verifies(
+                &o.operator_id,
+                &o.digest(),
+                &o.operator_signature,
+            )
+        })?;
         // What was paid before we took custody is the residue's, whose own credits come first.
         if self.older_than_custody(ledger_id, first) {
             return None;
@@ -284,6 +294,20 @@ impl Node {
                 .unwrap_or([0; 32])
         };
         let operation = build(tip)?;
+        // The offers we signed outlive the quorum that would have opened their deposits: no member
+        // is seated that takes less than we promise credits under.
+        if let deposits_core::messages::LedgerOperation::QuorumAddMember {
+            max_descriptor_bytes: Some(max),
+            ..
+        } = &operation
+        {
+            if (*max as usize) < Self::MAX_PROMISED_DESCRIPTOR_BYTES {
+                return Err(Error::Protocol(format!(
+                    "a member that takes descriptors of {max} bytes at most: we promise credits under {}",
+                    Self::MAX_PROMISED_DESCRIPTOR_BYTES
+                )));
+            }
+        }
 
         let block_height = self.wallet.get_block_height().unwrap_or(0);
         let block_hash = self.wallet.get_block_hash().unwrap_or([0u8; 32]);

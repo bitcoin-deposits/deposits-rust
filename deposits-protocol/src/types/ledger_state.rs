@@ -3153,6 +3153,29 @@ impl LedgerState {
         before
     }
 
+    /// DEP-16 §Descriptor validity: why no member cosigns `descriptor` onto this ledger, in an
+    /// `operation` of that name. What a cosigner is asked, and what an operator asks itself before it
+    /// promises a deposit a credit: a payment to a deposit that cannot be opened is never credited.
+    pub fn descriptor_refusals(
+        &self,
+        operation: &'static str,
+        descriptor: &str,
+        authorizer: &impl crate::types::Authorizer,
+    ) -> Vec<ConformanceViolation> {
+        let mut why = Vec::new();
+        if let Some(detail) = authorizer.validate_descriptor(descriptor) {
+            why.push(ConformanceViolation::UnparseableDescriptor { operation, detail });
+        }
+        let caps = self.quorum_members.iter().filter_map(|m| m.max_descriptor_bytes);
+        if let Some(max) = caps.min().filter(|max| descriptor.len() as u32 > *max) {
+            why.push(ConformanceViolation::DescriptorTooLarge {
+                actual: descriptor.len(),
+                max,
+            });
+        }
+        why
+    }
+
     /// Check the conformance of this state after an operation was applied.
     ///
     /// `before` is what of the state before apply() the operation is judged by
@@ -3366,25 +3389,7 @@ impl LedgerState {
             _ => None,
         };
         if let Some((op_name, descriptor)) = entering {
-            if let Some(detail) = authorizer.validate_descriptor(descriptor) {
-                violations.push(ConformanceViolation::UnparseableDescriptor {
-                    operation: op_name,
-                    detail,
-                });
-            }
-            if let Some(max) = self
-                .quorum_members
-                .iter()
-                .filter_map(|m| m.max_descriptor_bytes)
-                .min()
-            {
-                if descriptor.len() as u32 > max {
-                    violations.push(ConformanceViolation::DescriptorTooLarge {
-                        actual: descriptor.len(),
-                        max,
-                    });
-                }
-            }
+            violations.extend(self.descriptor_refusals(op_name, descriptor, authorizer));
         }
 
         // FeeCollect: refuse if the operator is firing before the

@@ -876,6 +876,8 @@ mod repeat_proof_tests;
 #[cfg(test)]
 mod fault_search_tests;
 #[cfg(test)]
+mod ledger_stop_tests;
+#[cfg(test)]
 mod sweep_3_tests;
 #[cfg(test)]
 mod reserve_rules_tests;

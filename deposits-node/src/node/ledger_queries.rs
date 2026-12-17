@@ -1689,6 +1689,45 @@ impl Node {
     // Deposit Offer Management (On-Chain Funding)
     // ========================================================================
 
+    /// The longest descriptor we promise a credit under where the quorum declares no shorter limit
+    /// (DEP-08): its `DepositOpen` must still reach the members, encrypted, in one relay event.
+    pub(crate) const MAX_PROMISED_DESCRIPTOR_BYTES: usize = 8192;
+
+    /// Why we promise no credit (an offer, an invoice) to the deposit of `descriptor`. The promise is
+    /// a debt from the moment a payment confirms, and the first credit needs the deposit: one whose
+    /// `DepositOpen` no member cosigns can never be paid, and a payment to it, of any size, convicted
+    /// the operator, or stopped its ledger at the block it was due. A deposit that is open is credited
+    /// whatever its descriptor.
+    pub(crate) fn promised_descriptor_refusal(
+        &self,
+        ledger_id: &str,
+        descriptor: &str,
+    ) -> Option<String> {
+        let ledger = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+        let Some(ledger) = ledger else {
+            return Some("ledger not held".into());
+        };
+        let state = &ledger.read().unwrap().state;
+        if state
+            .deposits
+            .contains_key(&compute_deposit_id(descriptor))
+        {
+            return None;
+        }
+        if descriptor.len() > Self::MAX_PROMISED_DESCRIPTOR_BYTES {
+            return Some(format!(
+                "a descriptor of {} bytes, the most is {}",
+                descriptor.len(),
+                Self::MAX_PROMISED_DESCRIPTOR_BYTES
+            ));
+        }
+        let cosigner = deposits_core::dep16::Dep16Authorizer::new();
+        state
+            .descriptor_refusals("DepositOpen", descriptor, &cosigner)
+            .first()
+            .map(|why| format!("{why:?}"))
+    }
+
     /// Create a deposit offer for on-chain funding
     ///
     /// This creates a signed commitment from the operator to credit a deposit
@@ -1706,6 +1745,9 @@ impl Node {
         blocks_valid: u32,
         fees: Option<FeeStructure>,
     ) -> Result<DepositOffer, Error> {
+        if let Some(why) = self.promised_descriptor_refusal(ledger_id, descriptor) {
+            return Err(Error::Protocol(format!("offer refused: {why}")));
+        }
         // Get current block height
         let current_block = self.wallet.get_block_height()?;
         let deadline_block = current_block + blocks_valid;

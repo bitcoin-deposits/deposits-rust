@@ -444,7 +444,7 @@ pub(super) fn offered(
         None,
         Network::Regtest,
     );
-    let offer = deposits_core::types::DepositOffer {
+    let mut offer = deposits_core::types::DepositOffer {
         operator_id: m.pk(),
         ledger_id: hex::encode(ledger.id),
         deposit_id: deposits_core::compute_deposit_id(&descriptor),
@@ -459,6 +459,9 @@ pub(super) fn offered(
         fees: None,
         transfer_fees: None,
     };
+    offer.operator_signature = Secp256k1::new()
+        .sign_schnorr_no_aux_rand(&Message::from_digest(offer.digest()), &m.kp)
+        .serialize();
     m.node
         .deposit_offers
         .lock()
