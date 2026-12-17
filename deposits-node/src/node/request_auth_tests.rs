@@ -430,15 +430,7 @@ async fn a_member_cosigns_offers_and_invoices_for_the_operator_only() {
     }
     // The operator's daemon asks with its own Nostr key, which its operator key attests.
     let ours = offer(&q.op.pk(), 1000, &q.op.kp);
-    // It waits 3 s of the wall clock for an answer that takes one here: on a busy host, ask again.
-    let mut got = q.op.node.request_offer_cosign(&q.id, &ours).await;
-    for _ in 0..4 {
-        if got.is_ok() {
-            break;
-        }
-        got = q.op.node.request_offer_cosign(&q.id, &ours).await;
-    }
-    let got = got.unwrap();
+    let got = q.op.node.request_offer_cosign(&q.id, &ours).await.unwrap();
     assert!(q.ms.iter().any(|m| m.pk() == got.cosigner_pubkey));
     let digest = ours.cosign_digest(&got.member_ledger_hash);
     assert!(deposits_core::signature_utils::schnorr_verifies(
