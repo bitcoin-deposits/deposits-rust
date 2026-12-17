@@ -31,6 +31,19 @@ pub(crate) fn open_acquire(history: &[SignedLedgerUpdate]) -> Option<(Txid, u64)
     found
 }
 
+/// The `ledger_sequence` a request names, if any. Anybody's word: one no update can have is refused
+/// (DEP-02, `sequence_bounds.json`).
+pub(crate) fn asked_sequence(params: &serde_json::Value) -> Result<Option<u64>, String> {
+    match params.get("ledger_sequence") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|s| *s < u64::MAX)
+            .map(Some)
+            .ok_or_else(|| "ledger_sequence is no sequence".to_string()),
+    }
+}
+
 impl Node {
     /// A transaction of our chain view, or `None` while it cannot be had.
     fn known_tx(&self, txid: &Txid) -> Option<Transaction> {
@@ -152,14 +165,14 @@ impl Node {
         if self.is_operator_of_ledger(&request.ledger_id) {
             return (false, None, None);
         }
-        if let Some(want) = request
-            .params
-            .get("ledger_sequence")
-            .and_then(|v| v.as_u64())
-        {
-            let _ = self
-                .cosign_catch_up_from_relay(&request.ledger_id, want.saturating_add(1))
-                .await;
+        match asked_sequence(&request.params) {
+            Ok(Some(want)) => {
+                let _ = self
+                    .cosign_catch_up_from_relay(&request.ledger_id, want + 1)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(e) => return (false, None, Some(e)),
         }
         let short = &request.ledger_id[..16.min(request.ledger_id.len())];
         match self.sign_lapsed_vault_move(request) {
