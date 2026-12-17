@@ -3,7 +3,7 @@
 use super::missed::{walk_events, Walk};
 use super::named_dispute_tests::Spread;
 use super::repeat_proof_tests::{proof, signed};
-use super::test_net::{mute, spawn_relay_that, spawn_relay_with, stall, Chain, TestNet};
+use super::test_net::{give, mute, spawn_relay_that, spawn_relay_with, stall, Chain, TestNet};
 use super::verified_inbound_tests::{kp as vkp, ledger, publisher};
 use super::*;
 use deposits_core::messages::LedgerOperation;
@@ -97,6 +97,48 @@ async fn each_relay_is_walked_by_itself() {
         walked(&client(&[&a, &b]).await, 50).await,
         (Walk::Done, 1201)
     );
+}
+
+/// A member that publishes without end under its own key kept every read of the dispute unfinished, and
+/// nobody confiscated. Past a limit its arm counts for nothing, for builder and voters alike; its entry
+/// still does, and what the others confiscate a judge excuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let keys = Keys::new(s.ms[2].kp.secret_key().into());
+    let now = Timestamp::now().as_u64();
+    let junk = |n: u64| {
+        EventBuilder::new(Kind::Custom(9100), format!("{n}"))
+            .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+            .tag(Tag::parse(["t", "57"]).unwrap())
+            .custom_created_at(Timestamp::from(now + 10 + n / 600))
+            .sign_with_keys(&keys)
+            .unwrap()
+    };
+    give(&s.net.relay, (0..3_000).map(junk).collect());
+    s.mine(1);
+    let armed = |ups: &[deposits_core::SignedLedgerUpdate]| {
+        let mut who: Vec<_> = ups
+            .iter()
+            .filter(|u| deposits_core::vault_spend::op_is(&u.message, 57))
+            .map(|u| u.operator_id)
+            .collect();
+        who.sort();
+        who
+    };
+    let mut honest = vec![s.ms[0].pk(), s.ms[1].pk()];
+    honest.sort();
+    for m in &s.ms {
+        let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
+        assert_eq!(armed(&ups), honest, "one reading for all");
+    }
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    assert!(s.excused(&judge, &tx, h).await);
 }
 
 /// A member that restarts after the others armed holds none of their entries: it reads them before it

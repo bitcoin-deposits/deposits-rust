@@ -469,6 +469,12 @@ pub(crate) fn lose(url: &str, gone: impl Fn(&nostr_sdk::Event) -> bool) {
     store.lock().unwrap().retain(|e| !gone(e));
 }
 
+/// Have the relay at `url` hold `events` too, as if published while nobody listened.
+pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
+    let store = stores().lock().unwrap().get(url).unwrap().clone();
+    store.lock().unwrap().extend(events);
+}
+
 /// Relays, by url, that answer no request for now ([`mute`]).
 fn muted() -> &'static Mutex<std::collections::HashSet<String>> {
     static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
