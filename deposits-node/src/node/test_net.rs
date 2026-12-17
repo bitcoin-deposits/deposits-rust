@@ -64,6 +64,10 @@ pub(crate) struct FakeChain {
     pub block_times: Mutex<HashMap<u32, u64>>,
     /// How many transactions it was handed to broadcast: known already, taken or refused.
     pub broadcasts: std::sync::atomic::AtomicU32,
+    /// Which those were, in order.
+    pub handed: Mutex<Vec<Txid>>,
+    /// Whoever broadcasts next dies there: 1 before it is handed over, 2 right after.
+    pub dies: std::sync::atomic::AtomicU8,
 }
 
 impl FakeChain {
@@ -396,8 +400,17 @@ impl ChainBackend for FakeChain {
     /// As a mempool: every input exists and is unspent, or spent only by unconfirmed
     /// transactions of a lower fee, which this one replaces; the locktime has passed.
     fn broadcast_tx(&self, tx: &Transaction) -> Result<Txid, Error> {
+        match self.dies.swap(0, std::sync::atomic::Ordering::Relaxed) {
+            0 => {}
+            1 => panic!("died before its broadcast"),
+            _ => {
+                self.broadcast_tx(tx).unwrap();
+                panic!("died after its broadcast");
+            }
+        }
         self.broadcasts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.handed.lock().unwrap().push(tx.compute_txid());
         let no = |m: &str| Err(Error::Wallet(m.to_string()));
         let mut s = self.state.lock().unwrap();
         let id = tx.compute_txid();
@@ -704,6 +717,8 @@ impl TestNet {
             script_scans: Default::default(),
             block_times: Default::default(),
             broadcasts: Default::default(),
+            handed: Default::default(),
+            dies: Default::default(),
             world: Default::default(),
             flaky: Default::default(),
             ahead: Default::default(),
