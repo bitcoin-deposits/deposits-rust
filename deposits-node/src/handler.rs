@@ -2240,10 +2240,10 @@ impl DepositsHandler {
     ) -> Option<Vec<SignedLedgerUpdate>> {
         let mut by_hash: HashMap<[u8; 32], SignedLedgerUpdate> =
             Self::read_persisted_history_at(&self.data_dir, ledger_id)?
-                .into_iter()
-                .filter(|u| u.sequence_number < first)
-                .map(|u| (u.chain_hash(), u))
-                .collect();
+            .into_iter()
+            .filter(|u| u.sequence_number < first)
+            .map(|u| (u.chain_hash(), u))
+            .collect();
         let held = completed.partition_point(|u| u.sequence_number < first);
         let mut chain: Vec<SignedLedgerUpdate> = completed[held..].iter().rev().cloned().collect();
         while chain.last()?.sequence_number > 0 {
@@ -2759,9 +2759,7 @@ impl DepositsHandler {
     }
 
     fn flagged_path(data_dir: &std::path::Path, ledger_id: &str) -> PathBuf {
-        data_dir
-            .join("ledgers")
-            .join(format!("{ledger_id}.rulebreak"))
+        data_dir.join("ledgers").join(format!("{ledger_id}.rulebreak"))
     }
 
     /// What [`Self::note_non_conforming`] recorded before this start.
@@ -2785,11 +2783,7 @@ impl DepositsHandler {
     /// The lowest sequence this replica flagged while applying `ledger_id`'s chain, since it
     /// started: no scan, so it is cheap enough to ask on every cosign request.
     pub(crate) fn flagged_non_conforming(&self, ledger_id: &str) -> Option<u64> {
-        self.flagged_non_conforming
-            .lock()
-            .unwrap()
-            .get(ledger_id)
-            .copied()
+        self.flagged_non_conforming.lock().unwrap().get(ledger_id).copied()
     }
 
     /// The first sequence on `ledger_id`'s original operator chain known to be
@@ -4661,10 +4655,7 @@ mod tests {
         arc.write().unwrap().history.push(mk_update(us, 10, 0x53));
         arc.write().unwrap().state.sequence = 10;
         assert!(!handler.promote_dispute_fork_to_base(&id).unwrap());
-        assert_eq!(
-            arc.read().unwrap().history.last().unwrap().sequence_number,
-            10
-        );
+        assert_eq!(arc.read().unwrap().history.last().unwrap().sequence_number, 10);
     }
 
     /// Regression: the Nostr `created_at` recorded on first broadcast must
@@ -4917,11 +4908,15 @@ mod tests {
             "disk-sourced heal re-publishes the entire chain oldest-first"
         );
         assert!(
-            missing_from_disk.iter().any(|u| u.message == [GENESIS_TAG]),
+            missing_from_disk
+                .iter()
+                .any(|u| u.message == [GENESIS_TAG]),
             "disk-sourced heal INCLUDES genesis LedgerOpen (seq 0)"
         );
         assert!(
-            missing_from_disk.iter().any(|u| u.message == [QUORUM_TAG]),
+            missing_from_disk
+                .iter()
+                .any(|u| u.message == [QUORUM_TAG]),
             "disk-sourced heal INCLUDES early QuorumBegin (seq 4)"
         );
 
@@ -4929,11 +4924,15 @@ mod tests {
         // IN-MEMORY history can NEVER surface the old span: it isn't there.
         let missing_from_mem = missing_updates(&empty_relay, &in_mem, HEAL_BATCH_LIMIT);
         assert!(
-            !missing_from_mem.iter().any(|u| u.message == [GENESIS_TAG]),
+            !missing_from_mem
+                .iter()
+                .any(|u| u.message == [GENESIS_TAG]),
             "in-memory-sourced heal MISSES genesis — the bug this fix closes"
         );
         assert!(
-            !missing_from_mem.iter().any(|u| u.message == [QUORUM_TAG]),
+            !missing_from_mem
+                .iter()
+                .any(|u| u.message == [QUORUM_TAG]),
             "in-memory-sourced heal MISSES QuorumBegin — the bug this fix closes"
         );
     }
@@ -5787,7 +5786,10 @@ mod tests {
             .read_persisted_history_prefix(&ledger_id, 4)
             .expect("JSONL exists");
         assert_eq!(seqs(head.clone()), vec![0, 1, 2, 3]);
-        assert_eq!(head[0].message, [0x00], "starts at the genesis update");
+        assert_eq!(
+            head[0].message, [0x00],
+            "starts at the genesis update"
+        );
         let full = handler.read_persisted_history(&ledger_id).unwrap();
         assert_eq!(head, full[..4].to_vec(), "same updates as the full reader");
         assert_eq!(
@@ -5912,21 +5914,18 @@ mod tests {
         // ledger (left as it is: making it fire would change which ledgers we act as operator of).
         // The test is that the CACHE answers what the uncached predicate does, so this update
         // carries the type the predicate reads.
-        arc.write()
-            .unwrap()
-            .history
-            .push(super::sealed(SignedLedgerUpdate {
-                message_type: 55,
-                ..op_update(
-                    11,
-                    LedgerOperation::DisputeAcquire {
-                        new_custodian: us,
-                        claim_txid: [7; 32],
-                        new_reserves_address: "tb1qnew".into(),
-                        confiscation_txid: None,
-                    },
-                )
-            }));
+        arc.write().unwrap().history.push(super::sealed(SignedLedgerUpdate {
+            message_type: 55,
+            ..op_update(
+                11,
+                LedgerOperation::DisputeAcquire {
+                    new_custodian: us,
+                    claim_txid: [7; 32],
+                    new_reserves_address: "tb1qnew".into(),
+                    confiscation_txid: None,
+                },
+            )
+        }));
         handler.persist_ledger_to_disk(&ledger_id).unwrap();
         handler.compact_ledger(&ledger_id).unwrap();
 

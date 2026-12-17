@@ -151,16 +151,16 @@ impl Node {
     /// [`REPUBLISH_FOR_REFUSAL_MAX`] from N, at most once a minute per (ledger, N). Mirrors
     /// cl-deposits' REPUBLISH-MISSED.
     async fn republish_for_behind_member(&self, response: &crate::nostr::LedgerResponse) {
-        let Some(n) = response.error.as_deref().and_then(missing_seq_from_refusal) else {
+        let Some(n) = response
+            .error
+            .as_deref()
+            .and_then(missing_seq_from_refusal)
+        else {
             return;
         };
         let Some(ledger_id) = self
             .cosign_collector_for(&response.request_id)
-            .and_then(|c| {
-                c.cosign_data
-                    .as_ref()
-                    .and_then(|d| d.get(8..40).map(hex::encode))
-            })
+            .and_then(|c| c.cosign_data.as_ref().and_then(|d| d.get(8..40).map(hex::encode)))
         else {
             return;
         };
@@ -195,9 +195,7 @@ impl Node {
             };
             history
                 .into_iter()
-                .filter(|u| {
-                    u.sequence_number >= n && u.sequence_number < n + REPUBLISH_FOR_REFUSAL_MAX
-                })
+                .filter(|u| u.sequence_number >= n && u.sequence_number < n + REPUBLISH_FOR_REFUSAL_MAX)
                 .filter(|u| u.verify_authentic().is_ok())
                 .collect()
         };
@@ -655,8 +653,7 @@ impl Node {
                     // Our own acquisition's QuorumBegin (no quorum in force): however far past
                     // the inherited expiry, a majority of the members it seats attest its vault
                     // (operator policy; cl-deposits' :staged-floor).
-                    if l.state.custody_fork_sequence.is_some() && l.state.quorum_members.is_empty()
-                    {
+                    if l.state.custody_fork_sequence.is_some() && l.state.quorum_members.is_empty() {
                         l.state.next_quorum_members.len() / 2 + 1
                     } else if req.operator_alone {
                         0
@@ -1384,10 +1381,7 @@ mod refusal_tests {
             missing_seq_from_refusal("Stale: have seq 722066, need 722067"),
             Some(722066)
         );
-        assert_eq!(
-            missing_seq_from_refusal("block_height 5 is more than 6 below our tip 20"),
-            None
-        );
+        assert_eq!(missing_seq_from_refusal("block_height 5 is more than 6 below our tip 20"), None);
         assert_eq!(missing_seq_from_refusal("not a member"), None);
     }
 }

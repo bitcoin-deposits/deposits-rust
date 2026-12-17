@@ -396,7 +396,10 @@ impl Node {
         let gov_op = deposits_core::rotation_order::rotating_quorum_begin_seq(&history)
             .and_then(|g| history.iter().find(|u| u.sequence_number == g))
             .and_then(|u| LedgerOperation::tlv_decode(&u.message).ok());
-        let Some(gov @ LedgerOperation::QuorumBegin { .. }) = gov_op else {
+        let Some(
+            gov @ LedgerOperation::QuorumBegin { .. },
+        ) = gov_op
+        else {
             return Err(other("no vault to rotate before the QuorumBegin".into()));
         };
         let network = self.wallet.network();

@@ -246,29 +246,17 @@ fn recorded_rule_breaks() {
                         let joined = match (&whole, id.split_once('_'), l.history.first()) {
                             (Err(_), Some((parent, _)), Some(first)) => {
                                 let at = p.with_file_name(format!("{parent}.jsonl"));
-                                DepositsHandler::load_ledger_log(parent, &at, false).and_then(
-                                    |pl| {
-                                        let cut = pl
-                                            .history
-                                            .iter()
-                                            .position(|u| u.chain_hash() == first.previous_hash)?;
-                                        let mut all = pl.history[..=cut].to_vec();
-                                        all.extend(l.history.iter().cloned());
-                                        Some(deposits_core::chain::first_rule_break(&all).map(
-                                            |b| {
-                                                b.map(|(seq, rule)| {
-                                                    (
-                                                        seq,
-                                                        format!(
-                                                            "{rule} [fork joined at {}]",
-                                                            cut + 1
-                                                        ),
-                                                    )
-                                                })
-                                            },
-                                        ))
-                                    },
-                                )
+                                DepositsHandler::load_ledger_log(parent, &at, false).and_then(|pl| {
+                                    let cut = pl
+                                        .history
+                                        .iter()
+                                        .position(|u| u.chain_hash() == first.previous_hash)?;
+                                    let mut all = pl.history[..=cut].to_vec();
+                                    all.extend(l.history.iter().cloned());
+                                    Some(deposits_core::chain::first_rule_break(&all).map(|b| {
+                                        b.map(|(seq, rule)| (seq, format!("{rule} [fork joined at {}]", cut + 1)))
+                                    }))
+                                })
                             }
                             _ => None,
                         };
@@ -291,9 +279,7 @@ fn recorded_rule_breaks() {
         });
         let (files, updates, broken, mut lines) = out.into_inner().unwrap();
         lines.sort();
-        println!(
-            "{dir}: {files} logs, {updates} updates replayed, {broken} logs with a rule break"
-        );
+        println!("{dir}: {files} logs, {updates} updates replayed, {broken} logs with a rule break");
         for l in lines {
             println!("  {l}");
         }
@@ -336,9 +322,7 @@ fn recorded_parity() {
                             .chain(u.cosignatures.iter().map(|c| c.cosigner_pubkey));
                         for k in keys {
                             let b = k.serialize();
-                            seen.entry(b[1..].try_into().unwrap())
-                                .or_default()
-                                .insert(b[0]);
+                            seen.entry(b[1..].try_into().unwrap()).or_default().insert(b[0]);
                         }
                     }
                     let mut o = out.lock().unwrap();
@@ -435,8 +419,8 @@ fn recorded_dispute_views() {
             mine.dedup_by_key(|u| u.chain_hash());
             out.extend(mine);
         }
-        let fork =
-            Custody::of(&out).and_then(|c| out.iter().filter_map(|u| c.dispute_enter(u)).min());
+        let fork = Custody::of(&out)
+            .and_then(|c| out.iter().filter_map(|u| c.dispute_enter(u)).min());
         Some((out, fork))
     };
     for dir in std::env::var("RECORDED").unwrap().split(':') {
@@ -500,9 +484,7 @@ fn recorded_dispute_views() {
                 if let Some(c) = Custody::of(set) {
                     let mut at: BTreeMap<u64, HashSet<[u8; 32]>> = BTreeMap::new();
                     for u in set.iter().filter(|u| c.on_chain(u)) {
-                        at.entry(u.sequence_number)
-                            .or_default()
-                            .insert(u.chain_hash());
+                        at.entry(u.sequence_number).or_default().insert(u.chain_hash());
                     }
                     if at.values().any(|h| h.len() > 1) {
                         forked += 1;
@@ -552,11 +534,7 @@ fn recorded_dispute_views() {
                     differ.push(format!(
                         "{} ({}): was {:?} updates, fork point {:?}; now {:?}, {:?}",
                         &id[..16],
-                        if std::ptr::eq(set, &scoped) {
-                            "scope"
-                        } else {
-                            "every enter"
-                        },
+                        if std::ptr::eq(set, &scoped) { "scope" } else { "every enter" },
                         was.as_ref().map(|w| w.0.len()),
                         was.as_ref().and_then(|w| w.1),
                         now.as_ref().map(|n| n.0.len()),
@@ -576,10 +554,7 @@ fn recorded_dispute_views() {
         println!(
             "  {} disputes whose entries name different sequences{}",
             spread.len(),
-            spread
-                .iter()
-                .take(12)
-                .fold(String::new(), |a, s| a + "; " + s)
+            spread.iter().take(12).fold(String::new(), |a, s| a + "; " + s)
         );
     }
 }

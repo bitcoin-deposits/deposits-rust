@@ -60,10 +60,7 @@ fn a_strangers_sequence_0_does_not_say_whose_ledger_it_is() {
         (
             c.operator(),
             c.changed(),
-            x.iter()
-                .filter(|u| c.on_chain(u))
-                .cloned()
-                .collect::<Vec<_>>(),
+            x.iter().filter(|u| c.on_chain(u)).cloned().collect::<Vec<_>>(),
             dispute_view(&id32, x),
         )
     };
@@ -100,10 +97,7 @@ fn copies(u: &U) -> Vec<U> {
         keys.extend(u.cosignatures.iter().map(|c| c.cosigner_pubkey.serialize()));
         for (i, key) in keys.iter().enumerate() {
             if mask >> i & 1 == 1 {
-                let at = b
-                    .windows(33)
-                    .position(|w| w == key)
-                    .expect("key in encoding");
+                let at = b.windows(33).position(|w| w == key).expect("key in encoding");
                 b[at] ^= 1;
             }
         }
@@ -129,15 +123,8 @@ fn a_copy_with_a_parity_byte_flipped_hides_no_update() {
         let mut every = Vec::new();
         for u in &us {
             let all = copies(u);
-            assert!(
-                !all.is_empty(),
-                "{name}: seq {} has no copy",
-                u.sequence_number
-            );
-            cosigner_copies += all
-                .iter()
-                .filter(|c| c.operator_id == u.operator_id)
-                .count();
+            assert!(!all.is_empty(), "{name}: seq {} has no copy", u.sequence_number);
+            cosigner_copies += all.iter().filter(|c| c.operator_id == u.operator_id).count();
             for f in &all {
                 let mut first = vec![f.clone()];
                 first.extend(us.clone());
@@ -197,11 +184,7 @@ fn reader_poison_vector() {
                 .map(|u| hex::encode(u.tlv_encode()).into())
                 .collect();
             assert_eq!(&chain, c["chain"].as_array().unwrap(), "{name}, {order}");
-            assert_eq!(
-                l.state.sequence,
-                c["tip"].as_u64().unwrap(),
-                "{name}, {order}"
-            );
+            assert_eq!(l.state.sequence, c["tip"].as_u64().unwrap(), "{name}, {order}");
             assert_eq!(
                 hex::encode(l.state.parent_pubkey.serialize()),
                 c["operator"].as_str().unwrap(),
@@ -209,9 +192,7 @@ fn reader_poison_vector() {
             );
             let view = LedgerView::of(id, &set);
             assert_eq!(
-                view.operator()
-                    .map(|k| hex::encode(k.serialize()))
-                    .as_deref(),
+                view.operator().map(|k| hex::encode(k.serialize())).as_deref(),
                 c["operator"].as_str(),
                 "{name}, {order}: the wallet"
             );

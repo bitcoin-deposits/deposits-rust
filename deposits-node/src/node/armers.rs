@@ -1432,9 +1432,10 @@ pub fn cli_dispute(
         let tx = chain.get_tx(t).ok().flatten()?;
         Some((tx, matches!(chain.get_tx_block_height(t), Ok(Some(_)))))
     };
-    let updates =
-        deposits_core::custody::settled(&updates, |a| super::acquire_binding::acquired(tx, a))
-            .into_owned();
+    let updates = deposits_core::custody::settled(&updates, |a| {
+        super::acquire_binding::acquired(tx, a)
+    })
+    .into_owned();
     let updates = match spend {
         Some(s) => super::confiscation_rebuild::before_custody_left(&updates, s).into_owned(),
         None => updates,
@@ -1468,11 +1469,7 @@ pub fn cli_dispute_events<'a>(
         .filter_map(|e| BASE64.decode(&e.content).ok())
         .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
         .collect();
-    cli_dispute(
-        &*crate::chain_backend::from_env(electrum_url),
-        updates,
-        spend,
-    )
+    cli_dispute(&*crate::chain_backend::from_env(electrum_url), updates, spend)
 }
 
 /// For the CLI, from decoded updates.
@@ -2668,10 +2665,7 @@ mod rearm_round_agree_vector {
                     .collect()
             };
             let named_of = |m: &serde_json::Value| -> Vec<super::NamedArm> {
-                manifest_of(m)
-                    .into_iter()
-                    .map(|(k, q)| (k, q, None))
-                    .collect()
+                manifest_of(m).into_iter().map(|(k, q)| (k, q, None)).collect()
             };
             for m in e["manifests"].as_array().unwrap() {
                 let (round, opens, closes) = (

@@ -348,10 +348,10 @@ impl Node {
                 .filter_map(|m| m.max_transfer_timeout_blocks)
                 .min()
                 .unwrap_or(1008); // default ~1 week
-                                  // DEP-09 §Transfer Timeout Limits: within `max_transfer_timeout_blocks` of the
-                                  // TransferLock's own block_height, which is stamped at the chain tip — not of the
-                                  // ledger's previous update. A ledger idle since height 19683 refused every lock whose
-                                  // timeout was set from the tip (signet, 2026-12).
+            // DEP-09 §Transfer Timeout Limits: within `max_transfer_timeout_blocks` of the
+            // TransferLock's own block_height, which is stamped at the chain tip — not of the
+            // ledger's previous update. A ledger idle since height 19683 refused every lock whose
+            // timeout was set from the tip (signet, 2026-12).
             let current_block = transfer_bound_height(
                 self.wallet.get_block_height().ok(),
                 ledger.history.last().map(|u| u.block_height),
@@ -736,7 +736,9 @@ impl Node {
 /// The height a TransferLock's `timeout_height` is bounded from (DEP-09): the chain tip the lock
 /// will be stamped at; the ledger's last update only when the tip is unknown.
 pub(crate) fn transfer_bound_height(tip: Option<u32>, last_update: Option<u32>) -> u32 {
-    tip.filter(|h| *h > 0).or(last_update).unwrap_or(0)
+    tip.filter(|h| *h > 0)
+        .or(last_update)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

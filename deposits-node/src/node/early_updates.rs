@@ -85,9 +85,7 @@ impl Node {
     /// Hold an update its ledger's operator published ahead of our replica. False if it is no
     /// such thing (a stranger's, or a ledger we do not follow), and so no evidence of a gap.
     pub(crate) fn hold_early_update(&self, inbound: &InboundLedgerUpdate) -> bool {
-        if !self.is_quorum_member_of_ledger(&inbound.ledger_id)
-            || inbound.update.verify_authentic().is_err()
-        {
+        if !self.is_quorum_member_of_ledger(&inbound.ledger_id) || inbound.update.verify_authentic().is_err() {
             return false;
         }
         // A disputed ledger takes nothing more from its operator: there is nothing to wait for.

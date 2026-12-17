@@ -832,11 +832,7 @@ impl Node {
 
     /// Write-ahead for the operator's tip: durable (and fsync'd when `sync`), then broadcast.
     /// A failed persist returns `Err` and the update is never published.
-    pub(crate) async fn persist_then_broadcast_last(
-        &self,
-        ledger_id: &str,
-        sync: bool,
-    ) -> Result<String, Error> {
+    pub(crate) async fn persist_then_broadcast_last(&self, ledger_id: &str, sync: bool) -> Result<String, Error> {
         let update = {
             let arc = self
                 .handler

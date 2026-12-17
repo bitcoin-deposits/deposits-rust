@@ -1846,8 +1846,7 @@ mod tests {
         #[test]
         fn a_late_enter_naming_a_higher_fork_point_cannot_redirect_c() {
             // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
-            deposits_core::custody::SYNTHETIC_ORIGIN
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
             let (op, a, b, late) = (pubkey(0x51), pubkey(0x52), pubkey(0x53), pubkey(0x54));
             // unique vault txids: landed_spender's progress cache is process-wide
             let (v1, v2) = ([0xd1; 32], [0xd2; 32]);
@@ -1879,9 +1878,8 @@ mod tests {
                 spends: HashMap::from([(o1, (950, t1.clone(), c1)), (o2, (1_100, t2.clone(), c2))]),
             };
             // the search is chunked, a call at a time: poll as the node's passes do
-            let settle = |u: &[SignedLedgerUpdate]| {
-                (0..200).find_map(|_| dispute_confiscation(&chain, u, 1))
-            };
+            let settle =
+                |u: &[SignedLedgerUpdate]| (0..200).find_map(|_| dispute_confiscation(&chain, u, 1));
             // the dispute's vault is v1, confiscated at c1
             assert_eq!(settle(&updates), Some((c1, t1.compute_txid())));
             // a DisputeEnter signed after C naming fork point 10 (Q would be 9, vault v2)

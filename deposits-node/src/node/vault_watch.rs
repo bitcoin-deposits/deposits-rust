@@ -371,7 +371,11 @@ pub(crate) struct VaultWatchState {
 }
 
 /// The last `cap` of `have` of each `owner`, in order.
-fn keep_newest<T, K: std::hash::Hash + Eq>(have: &mut Vec<T>, cap: usize, owner: impl Fn(&T) -> K) {
+fn keep_newest<T, K: std::hash::Hash + Eq>(
+    have: &mut Vec<T>,
+    cap: usize,
+    owner: impl Fn(&T) -> K,
+) {
     let mut left: std::collections::HashMap<K, usize> = Default::default();
     for t in have.iter() {
         *left.entry(owner(t)).or_default() += 1;
@@ -752,10 +756,12 @@ impl crate::Node {
             };
             let receiver = match local {
                 Some(h) => h,
-                None => super::request_handlers::dormancy::relay_chain(
-                    self.fetch_ledger_updates_paginated_filtered(&rid, &[])
-                        .await,
-                ),
+                None => {
+                    super::request_handlers::dormancy::relay_chain(
+                        self.fetch_ledger_updates_paginated_filtered(&rid, &[])
+                            .await,
+                    )
+                }
             };
             match uncredited_migration_proof(&source, &receiver, confirmed_hash, confirmed) {
                 Some(proof) => {
@@ -875,9 +881,11 @@ impl crate::Node {
                 }
             }
             let forks = self.held_forks(&id);
-            for json in
-                deposits_core::fraud::recorded_payments(&history, acquire.sequence_number, &forks)
-            {
+            for json in deposits_core::fraud::recorded_payments(
+                &history,
+                acquire.sequence_number,
+                &forks,
+            ) {
                 let key = format!(
                     "obligation:{id}:{}",
                     hex::encode(bitcoin::hashes::sha256::Hash::hash(&json).to_byte_array())
@@ -906,9 +914,7 @@ impl crate::Node {
                 let Some(proof) = proof else {
                     continue;
                 };
-                if let Err(e) =
-                    verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet)
-                {
+                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet) {
                     tracing::warn!(
                         "unhonoured-obligation proof on {} does not verify: {}",
                         &id[..8],
@@ -1526,11 +1532,7 @@ mod tests {
             let mut qbs: Vec<(u64, Vec<OutPoint>)> = history
                 .iter()
                 .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-                    Ok(
-                        op @ LedgerOperation::QuorumBegin {
-                            new_outpoint_vout, ..
-                        },
-                    ) => Some((
+                    Ok(op @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. }) => Some((
                         u.sequence_number,
                         deposits_core::vault_spend::quorum_begin_rungs(&op)
                             .into_iter()
@@ -1581,14 +1583,10 @@ mod tests {
         }
         fn qb_vault(m: &[u8]) -> Option<Vec<OutPoint>> {
             match LedgerOperation::tlv_decode(m).ok()? {
-                op @ LedgerOperation::QuorumBegin {
-                    new_outpoint_vout, ..
-                } => Some(
+                op @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. } => Some(
                     deposits_core::vault_spend::quorum_begin_rungs(&op)
                         .into_iter()
-                        .map(|t| {
-                            OutPoint::new(bitcoin::Txid::from_byte_array(t), new_outpoint_vout)
-                        })
+                        .map(|t| OutPoint::new(bitcoin::Txid::from_byte_array(t), new_outpoint_vout))
                         .collect(),
                 ),
                 _ => None,
@@ -1636,40 +1634,21 @@ mod tests {
             out
         }
         fn enter_reason_full(history: &[SignedLedgerUpdate]) -> Option<String> {
-            history
-                .iter()
-                .rev()
-                .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-                    Ok(LedgerOperation::DisputeEnter { reason, .. }) => Some(reason),
-                    _ => None,
-                })
+            history.iter().rev().find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeEnter { reason, .. }) => Some(reason),
+                _ => None,
+            })
         }
 
         let full = mixed_history();
         let mut found_acquire = false;
         for n in 0..=full.len() {
             let h = &full[..n];
-            assert_eq!(
-                recent_vaults(h),
-                recent_vaults_full(h),
-                "recent_vaults at {n}"
-            );
-            assert_eq!(
-                current_vault(h),
-                current_vault_full(h),
-                "current_vault at {n}"
-            );
-            assert_eq!(
-                authorised_spend_txids(h),
-                authorised_full(h),
-                "authorised at {n}"
-            );
+            assert_eq!(recent_vaults(h), recent_vaults_full(h), "recent_vaults at {n}");
+            assert_eq!(current_vault(h), current_vault_full(h), "current_vault at {n}");
+            assert_eq!(authorised_spend_txids(h), authorised_full(h), "authorised at {n}");
             for seq in 0..9 {
-                assert_eq!(
-                    vault_at(h, seq),
-                    vault_at_full(h, seq),
-                    "vault_at {seq} at {n}"
-                );
+                assert_eq!(vault_at(h, seq), vault_at_full(h, seq), "vault_at {seq} at {n}");
             }
             let got: Vec<_> = acquires_in(h, usize::MAX, None)
                 .into_iter()
@@ -1677,11 +1656,7 @@ mod tests {
                 .collect();
             assert_eq!(got, acquires_full(h), "acquires_in at {n}");
             found_acquire |= !got.is_empty() && got.iter().all(|(v, _)| v.is_some());
-            assert_eq!(
-                dispute_enter_reason(h),
-                enter_reason_full(h),
-                "reason at {n}"
-            );
+            assert_eq!(dispute_enter_reason(h), enter_reason_full(h), "reason at {n}");
             assert_eq!(
                 dispute_enter_is_expiry(h, Some(5000)).is_some(),
                 enter_reason_full(h).is_some(),
@@ -1693,10 +1668,7 @@ mod tests {
         assert_eq!(recent_vaults(&full).len(), 3);
         assert_eq!(authorised_spend_txids(&full).len(), 5);
         assert!(found_acquire);
-        assert_eq!(
-            dispute_enter_reason(&full).as_deref(),
-            Some("quorum_expired")
-        );
+        assert_eq!(dispute_enter_reason(&full).as_deref(), Some("quorum_expired"));
         assert_eq!(dispute_enter_is_expiry(&full, Some(5000)), Some(true));
     }
 
@@ -1719,10 +1691,7 @@ mod tests {
         quiet.remove(1); // its vault is the rotating one, which nothing spends
         let mut all: HashMap<String, Vec<SignedLedgerUpdate>> = HashMap::new();
         all.insert(theft_id.clone(), history([9; 32]));
-        all.insert(
-            format!("{theft_id}_000001_0123456789abcdef"),
-            history([9; 32]),
-        );
+        all.insert(format!("{theft_id}_000001_0123456789abcdef"), history([9; 32]));
         all.insert("q".repeat(64), quiet);
         all.insert("e".repeat(64), Vec::new());
         let ledgers: HashMap<String, Arc<RwLock<deposits_core::Ledger>>> = all
@@ -1742,11 +1711,7 @@ mod tests {
         assert_eq!(watched_before.len(), 3);
 
         let subset = spent_histories(&ledgers, &spends);
-        assert_eq!(
-            subset.keys().collect::<Vec<_>>(),
-            vec![&theft_id],
-            "only the spent replica"
-        );
+        assert_eq!(subset.keys().collect::<Vec<_>>(), vec![&theft_id], "only the spent replica");
         let show = |t: Vec<VaultTheft>| {
             let mut v: Vec<String> = t.iter().map(|t| format!("{t:?}")).collect();
             v.sort();
@@ -1767,16 +1732,7 @@ mod tests {
             let after = show(find_vault_thefts(&subset, &spends, &known, &reported));
             assert_eq!(before, after);
         }
-        assert_eq!(
-            show(find_vault_thefts(
-                &subset,
-                &spends,
-                &HashSet::new(),
-                &HashSet::new()
-            ))
-            .len(),
-            1
-        );
+        assert_eq!(show(find_vault_thefts(&subset, &spends, &HashSet::new(), &HashSet::new())).len(), 1);
         assert!(spent_histories(&ledgers, &[]).is_empty());
     }
 

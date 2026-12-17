@@ -577,9 +577,7 @@ impl Node {
                 height,
             )?
             else {
-                return Ok(RoundState::Ended(
-                    "the round's output is spent by an unknown spend",
-                ));
+                return Ok(RoundState::Ended("the round's output is spent by an unknown spend"));
             };
             let Some(spend_height) = chain
                 .get_tx_block_height(&spend.compute_txid())
@@ -1931,11 +1929,7 @@ mod backoff_tests {
             _: u32,
         ) -> Result<Option<Transaction>, Error> {
             Ok(if *o == self.vault {
-                self.confiscation
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|(t, _)| t.clone())
+                self.confiscation.lock().unwrap().as_ref().map(|(t, _)| t.clone())
             } else {
                 None
             })
@@ -1994,14 +1988,8 @@ mod backoff_tests {
         // Round 2's window is open and we have not armed it: the pass arms.
         assert!(rearm_arm_decision(true, false, 0).is_none());
         // ... and not while its window is closed, or once armed.
-        assert!(matches!(
-            rearm_arm_decision(false, false, 0),
-            Some(RearmPass::Idle(_))
-        ));
-        assert!(matches!(
-            rearm_arm_decision(true, true, 1),
-            Some(RearmPass::Progress)
-        ));
+        assert!(matches!(rearm_arm_decision(false, false, 0), Some(RearmPass::Idle(_))));
+        assert!(matches!(rearm_arm_decision(true, true, 1), Some(RearmPass::Progress)));
     }
 
     /// regtest rearm-rust 1211-093634: a dispute that begins while a pass is walking a restarted

@@ -429,7 +429,10 @@ impl Node {
             return (
                 false,
                 None,
-                Some("no QuorumBegin by the operator at or before the fork point".to_string()),
+                Some(
+                    "no QuorumBegin by the operator at or before the fork point"
+                        .to_string(),
+                ),
             );
         };
 
@@ -1106,8 +1109,9 @@ impl Node {
         // Paginated relay fetch — bloated forks overflow a single
         // 500-event window. Without this, the DisputeArmed for
         // each disputant lives in the tail and is missed entirely.
-        let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id.as_str()).await;
+        let mut updates: Vec<SignedLedgerUpdate> = self
+            .fetch_settled_updates(ledger_id.as_str())
+            .await;
         if updates.is_empty() {
             return Err("failed to fetch ledger updates from relay".to_string());
         }
@@ -1255,8 +1259,9 @@ impl Node {
         // 4. Fetch the disputed ledger's full update history.
         // Paginated — a bloated fork would otherwise hide
         // DisputeArmed at the tail beyond the 500-event window.
-        let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id.as_str()).await;
+        let mut updates: Vec<SignedLedgerUpdate> = self
+            .fetch_settled_updates(ledger_id.as_str())
+            .await;
         if updates.is_empty() {
             return Err("fetch updates: relay returned no events".to_string());
         }
@@ -1424,7 +1429,11 @@ impl Node {
                 vault: (reserves_outpoint, reserves_amount),
                 swept: obligations.swept.clone(),
                 lottery_spk: lottery_output.script_pubkey(),
-                voters: qb_members.iter().filter(|pk| **pk != operator).count() + 1,
+                voters: qb_members
+                    .iter()
+                    .filter(|pk| **pk != operator)
+                    .count()
+                    + 1,
                 lock_time: proposed_tx.lock_time.to_consensus_u32(),
                 respectful: is_respectful,
                 obligations_sats,

@@ -311,7 +311,11 @@ async fn a_confiscation_one_block_deep_is_kept_and_sent_again_after_a_reorganisa
             held(),
             "{deep} confirmation(s) let go of the confiscation's rungs"
         );
-        assert_eq!(sent(), 1, "a rung {deep} block(s) deep was broadcast again");
+        assert_eq!(
+            sent(),
+            1,
+            "a rung {deep} block(s) deep was broadcast again"
+        );
     }
 
     // Reorganised: another block at that height, without the rung, and no mempool has it.
@@ -582,10 +586,7 @@ async fn a_confiscation_is_sent_again_when_anothers_is_reorganised_out() {
     net.chain.mine(1);
     let t = net.chain.confirm(theirs);
     n.node.bump_confiscations().await;
-    assert!(
-        held(),
-        "another's confiscation one block deep let go of ours"
-    );
+    assert!(held(), "another's confiscation one block deep let go of ours");
     assert_eq!(sent(), 0, "ours was sent against a vault spent in a block");
     assert!(!known());
 
@@ -654,10 +655,7 @@ async fn a_rotation_whose_vault_is_spent_since_is_looked_up_until_its_confirmati
     net.chain.mine(1);
     net.chain.confirm(spend(OutPoint::new(rung0, 0), 1_000));
     assert_eq!(
-        n.node
-            .wallet
-            .get_outpoint_value_and_confs(rung0, 0)
-            .unwrap(),
+        n.node.wallet.get_outpoint_value_and_confs(rung0, 0).unwrap(),
         None
     );
     let held = || {

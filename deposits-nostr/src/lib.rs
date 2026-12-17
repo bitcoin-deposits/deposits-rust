@@ -401,8 +401,7 @@ fn bounded_answers(
 ) -> Vec<(nostr_sdk::PublicKey, serde_json::Value)> {
     events.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
     events.dedup_by_key(|e| e.id);
-    let mut taken: std::collections::HashMap<Option<nostr_sdk::PublicKey>, usize> =
-        Default::default();
+    let mut taken: std::collections::HashMap<Option<nostr_sdk::PublicKey>, usize> = Default::default();
     let (mut of_members, mut of_others) = (Vec::new(), Vec::new());
     for e in events {
         let who = members.contains(&e.pubkey).then_some(e.pubkey);

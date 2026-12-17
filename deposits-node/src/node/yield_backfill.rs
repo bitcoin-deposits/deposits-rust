@@ -62,9 +62,9 @@ pub(crate) fn backfill_decision(
         }
     }
     match ours.as_slice() {
-        [] if published => {
-            Backfill::Hold("we published a yield here that no relay returns; not signing a second")
-        }
+        [] if published => Backfill::Hold(
+            "we published a yield here that no relay returns; not signing a second",
+        ),
         [] => Backfill::Sign,
         [one] => {
             let is_yield = matches!(
@@ -129,12 +129,7 @@ impl super::Node {
                     e
                 )
             });
-        backfill_decision(
-            tip,
-            &self.node_id,
-            relay.as_deref().map_err(|_| ()),
-            published,
-        )
+        backfill_decision(tip, &self.node_id, relay.as_deref().map_err(|_| ()), published)
     }
 
     /// Startup and every stand-down pass: for each fork of ours whose tip is our round-1 arm and
@@ -201,13 +196,7 @@ mod tests {
         Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[b; 32]).unwrap())
     }
 
-    fn signed(
-        kp: &Keypair,
-        seq: u64,
-        prev: [u8; 32],
-        op: &LedgerOperation,
-        header: u32,
-    ) -> SignedLedgerUpdate {
+    fn signed(kp: &Keypair, seq: u64, prev: [u8; 32], op: &LedgerOperation, header: u32) -> SignedLedgerUpdate {
         let mut u = SignedLedgerUpdate {
             message: op.tlv_encode(),
             message_type: 0x8001,
@@ -263,9 +252,7 @@ mod tests {
         let held = |y: &LedgerOperation, confirmed: bool| {
             let h = vec![a.clone(), signed(&me, 11, a.chain_hash(), y, 101)];
             let c = move |t: &bitcoin::Txid| confirmed && t.to_byte_array() == named;
-            fork_holds(&fork_events(&h, &me.public_key(), &c), false, &[])
-                .0
-                .len()
+            fork_holds(&fork_events(&h, &me.public_key(), &c), false, &[]).0.len()
         };
         let lost_to = LedgerOperation::DisputeYield {
             lost_to: Some(named),
@@ -279,23 +266,11 @@ mod tests {
             excluded_by: Some(named),
             superseded_by: None,
         };
-        assert_eq!(
-            held(&lost_to, false),
-            1,
-            "lost_to unconfirmed: the pledge is held"
-        );
+        assert_eq!(held(&lost_to, false), 1, "lost_to unconfirmed: the pledge is held");
         assert_eq!(held(&lost_to, true), 0, "lost_to confirmed: freed");
-        assert_eq!(
-            held(&excluded_by, false),
-            1,
-            "excluded_by unconfirmed: held"
-        );
+        assert_eq!(held(&excluded_by, false), 1, "excluded_by unconfirmed: held");
         assert_eq!(held(&excluded_by, true), 0, "excluded_by confirmed: freed");
-        assert_eq!(
-            held(&LedgerOperation::dispute_yield(), false),
-            0,
-            "a reasonless yield: freed"
-        );
+        assert_eq!(held(&LedgerOperation::dispute_yield(), false), 0, "a reasonless yield: freed");
     }
 
     /// ref6's disk: our arm at the tip, `lottery_completed`, our yield on the relay.
@@ -303,20 +278,8 @@ mod tests {
     fn ref6s_shape_adopts_the_published_bytes() {
         let me = key(1);
         let tip = signed(&me, 23, [0; 32], &arm(), 100);
-        let y = signed(
-            &me,
-            24,
-            tip.chain_hash(),
-            &LedgerOperation::dispute_yield(),
-            140,
-        );
-        let other = signed(
-            &key(2),
-            24,
-            tip.chain_hash(),
-            &LedgerOperation::dispute_yield(),
-            141,
-        );
+        let y = signed(&me, 24, tip.chain_hash(), &LedgerOperation::dispute_yield(), 140);
+        let other = signed(&key(2), 24, tip.chain_hash(), &LedgerOperation::dispute_yield(), 141);
         let relay = vec![other.clone(), y.clone(), y.clone()];
         assert_eq!(
             backfill_decision(&tip, &me.public_key(), Ok(&relay), true),
@@ -382,55 +345,25 @@ mod tests {
             let mut relay = Vec::new();
             let r = next();
             if r & 1 != 0 {
-                relay.push(signed(
-                    &me,
-                    seq + 1,
-                    tip.chain_hash(),
-                    &LedgerOperation::dispute_yield(),
-                    140,
-                ));
+                relay.push(signed(&me, seq + 1, tip.chain_hash(), &LedgerOperation::dispute_yield(), 140));
             }
             if r & 2 != 0 {
                 // The equivocation the old code could produce: our second yield, another header.
-                relay.push(signed(
-                    &me,
-                    seq + 1,
-                    tip.chain_hash(),
-                    &LedgerOperation::dispute_yield(),
-                    150,
-                ));
+                relay.push(signed(&me, seq + 1, tip.chain_hash(), &LedgerOperation::dispute_yield(), 150));
             }
             if r & 4 != 0 {
                 relay.push(signed(&me, seq + 1, tip.chain_hash(), &arm(), 160));
             }
             if r & 8 != 0 {
-                relay.push(signed(
-                    &them,
-                    seq + 1,
-                    tip.chain_hash(),
-                    &LedgerOperation::dispute_yield(),
-                    140,
-                ));
+                relay.push(signed(&them, seq + 1, tip.chain_hash(), &LedgerOperation::dispute_yield(), 140));
             }
             if r & 16 != 0 {
                 // Ours, at another sequence: irrelevant here.
-                relay.push(signed(
-                    &me,
-                    seq + 2,
-                    [9; 32],
-                    &LedgerOperation::dispute_yield(),
-                    170,
-                ));
+                relay.push(signed(&me, seq + 2, [9; 32], &LedgerOperation::dispute_yield(), 170));
             }
             if r & 32 != 0 {
                 // Tampered: claims to be ours, signature does not verify.
-                let mut t = signed(
-                    &me,
-                    seq + 1,
-                    tip.chain_hash(),
-                    &LedgerOperation::dispute_yield(),
-                    180,
-                );
+                let mut t = signed(&me, seq + 1, tip.chain_hash(), &LedgerOperation::dispute_yield(), 180);
                 t.operator_signature[0] ^= 1;
                 relay.push(t);
             }
@@ -455,30 +388,14 @@ mod tests {
             match &decision {
                 Backfill::Adopt(u) => {
                     adopted += 1;
-                    assert!(
-                        ours_before.contains(&u.content_hash),
-                        "adopted something not ours on the relay"
-                    );
-                    assert_eq!(
-                        ours_before.len(),
-                        1,
-                        "adopted where two of ours already disagree"
-                    );
+                    assert!(ours_before.contains(&u.content_hash), "adopted something not ours on the relay");
+                    assert_eq!(ours_before.len(), 1, "adopted where two of ours already disagree");
                     assert!(u.verify_operator_signature().is_ok());
                 }
                 Backfill::Sign => {
                     signed_fresh += 1;
-                    assert!(
-                        !failed && !published,
-                        "signed without knowing nothing of ours went out"
-                    );
-                    let fresh = signed(
-                        &me,
-                        seq + 1,
-                        tip.chain_hash(),
-                        &LedgerOperation::dispute_yield(),
-                        200 + (next() % 50) as u32,
-                    );
+                    assert!(!failed && !published, "signed without knowing nothing of ours went out");
+                    let fresh = signed(&me, seq + 1, tip.chain_hash(), &LedgerOperation::dispute_yield(), 200 + (next() % 50) as u32);
                     ours_after.insert(fresh.content_hash);
                 }
                 Backfill::Hold(_) => {}
@@ -493,10 +410,7 @@ mod tests {
             );
         }
         // Both arms of the decision actually ran.
-        assert!(
-            signed_fresh > 0 && adopted > 0,
-            "fresh {signed_fresh} adopted {adopted}"
-        );
+        assert!(signed_fresh > 0 && adopted > 0, "fresh {signed_fresh} adopted {adopted}");
     }
 
     /// ref6's own disk, a fork marked `lottery_completed` whose local tip is its round-1 arm
@@ -508,99 +422,51 @@ mod tests {
     fn ref6s_disk_concludes_when_the_published_yield_is_adopted() {
         use crate::handler::DepositsHandler;
         let key = "04f435e315169389fe189a4236aaa56ad17f73370fcc96c880c7e4ac98f9f77b_000004_02a417593a974f4f";
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/vectors/ref6_armed_fork.jsonl");
-        let ledger =
-            DepositsHandler::load_single_ledger_from_jsonl(key, &src).expect("fixture loads");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ref6_armed_fork.jsonl");
+        let ledger = DepositsHandler::load_single_ledger_from_jsonl(key, &src).expect("fixture loads");
         let ref6 = ledger.history.last().unwrap().operator_id;
-        assert_eq!(
-            &ref6.serialize()[..8],
-            &hex::decode("02a417593a974f4f").unwrap()[..]
-        );
-        assert_eq!(
-            ledger.state.dispute_state,
-            deposits_core::types::DisputeState::Armed
-        );
-        let tip = armed_round1_tip(&ledger.history, &ref6)
-            .expect("tip is ref6's round-1 arm")
-            .clone();
-        let held = |h: &[SignedLedgerUpdate]| {
-            super::super::dispute::fork_holds(
-                &super::super::dispute::fork_events(h, &ref6, &|_| false),
-                false,
-                &[],
-            )
-            .0
-        };
+        assert_eq!(&ref6.serialize()[..8], &hex::decode("02a417593a974f4f").unwrap()[..]);
+        assert_eq!(ledger.state.dispute_state, deposits_core::types::DisputeState::Armed);
+        let tip = armed_round1_tip(&ledger.history, &ref6).expect("tip is ref6's round-1 arm").clone();
+        let held = |h: &[SignedLedgerUpdate]| super::super::dispute::fork_holds(&super::super::dispute::fork_events(h, &ref6, &|_| false), false, &[]).0;
         assert_eq!(held(&ledger.history).len(), 1, "the arm holds its pledge");
 
         // The relay's yield, as published: ref6's, chained onto the arm, at arm+1.
-        let mut y = signed(
-            &key_of_bytes(),
-            tip.sequence_number + 1,
-            tip.chain_hash(),
-            &LedgerOperation::dispute_yield(),
-            tip.block_height + 3,
-        );
+        let mut y = signed(&key_of_bytes(), tip.sequence_number + 1, tip.chain_hash(), &LedgerOperation::dispute_yield(), tip.block_height + 3);
         y.operator_id = ref6;
         y.content_hash = y.compute_hash();
 
         let dir = tempfile::TempDir::new().unwrap();
         let wallet = std::sync::Arc::new(crate::wallet::Wallet::new_mock(dir.path().to_path_buf()));
-        let signer: std::sync::Arc<dyn deposits_signer_api::Signer> =
-            std::sync::Arc::new(deposits_signer_api::LocalSigner::new(
-                bitcoin::secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap(),
-            ));
-        let (handler, _rx) = DepositsHandler::new(signer, wallet, dir.path().to_path_buf(), false);
-        handler.ledgers.lock().unwrap().insert(
-            key.into(),
-            std::sync::Arc::new(std::sync::RwLock::new(ledger)),
+        let signer: std::sync::Arc<dyn deposits_signer_api::Signer> = std::sync::Arc::new(
+            deposits_signer_api::LocalSigner::new(bitcoin::secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap()),
         );
+        let (handler, _rx) = DepositsHandler::new(signer, wallet, dir.path().to_path_buf(), false);
+        handler.ledgers.lock().unwrap().insert(key.into(), std::sync::Arc::new(std::sync::RwLock::new(ledger)));
         assert_eq!(
-            handler.commit_self_authored_update(
-                key,
-                &LedgerOperation::dispute_yield(),
-                y.clone(),
-                y.block_height
-            ),
+            handler.commit_self_authored_update(key, &LedgerOperation::dispute_yield(), y.clone(), y.block_height),
             Ok(true)
         );
         // Idempotent: the same bytes again add nothing.
         assert_eq!(
-            handler.commit_self_authored_update(
-                key,
-                &LedgerOperation::dispute_yield(),
-                y.clone(),
-                y.block_height
-            ),
+            handler.commit_self_authored_update(key, &LedgerOperation::dispute_yield(), y.clone(), y.block_height),
             Ok(false)
         );
         let arc = handler.ledgers.lock().unwrap().get(key).cloned().unwrap();
         let l = arc.read().unwrap();
-        assert_eq!(
-            l.state.dispute_state,
-            deposits_core::types::DisputeState::Tombstoned
-        );
+        assert_eq!(l.state.dispute_state, deposits_core::types::DisputeState::Tombstoned);
         assert_eq!(l.history.last(), Some(&y), "the exact bytes, unchanged");
-        assert!(
-            held(&l.history).is_empty(),
-            "a concluded fork holds no pledge"
-        );
-        assert!(
-            armed_round1_tip(&l.history, &ref6).is_none(),
-            "not a candidate on the next pass"
-        );
+        assert!(held(&l.history).is_empty(), "a concluded fork holds no pledge");
+        assert!(armed_round1_tip(&l.history, &ref6).is_none(), "not a candidate on the next pass");
         // Persisted: what reloads is those bytes.
         let disk = dir.path().join("ledgers").join(format!("{key}.jsonl"));
         let back = DepositsHandler::load_single_ledger_from_jsonl(key, &disk).expect("persisted");
         assert_eq!(back.history.last(), Some(&y));
-        assert_eq!(
-            back.state.dispute_state,
-            deposits_core::types::DisputeState::Tombstoned
-        );
+        assert_eq!(back.state.dispute_state, deposits_core::types::DisputeState::Tombstoned);
     }
 
     fn key_of_bytes() -> Keypair {
         key(7)
     }
+
 }

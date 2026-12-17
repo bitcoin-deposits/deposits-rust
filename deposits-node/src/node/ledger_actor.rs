@@ -523,7 +523,10 @@ impl LedgerActor {
             // doesn't block readers.
             let (mut staged, quorum_active, members) = {
                 let ledger = self.ledger.read().unwrap();
-                super::acquire_rotation::between_custodians_allows(&ledger.state, &operation_in)?;
+                super::acquire_rotation::between_custodians_allows(
+                    &ledger.state,
+                    &operation_in,
+                )?;
                 // Fill DEP-02 balance commitments before staging so the
                 // operator declares the post-op (balance, locked_balance) it
                 // computes; cosigners recompute and compare (verify-when-present,
@@ -558,8 +561,8 @@ impl LedgerActor {
             if !(quorum_active || is_first_quorum_begin) {
                 break staged;
             }
-            let threshold =
-                (members.len() / 2 + 1).max(tier_floor.as_ref().map(|(_, n)| *n).unwrap_or(0));
+            let threshold = (members.len() / 2 + 1)
+                .max(tier_floor.as_ref().map(|(_, n)| *n).unwrap_or(0));
             let (tx, rx) = oneshot::channel();
             let send_res = self.outbox.send((
                 self.ledger_id.clone(),
@@ -573,10 +576,7 @@ impl LedgerActor {
             if let Err(e) = send_res {
                 return Err(format!("RequestCosig outbox send failed: {}", e));
             }
-            match rx
-                .await
-                .map_err(|_| "RequestCosig reply dropped".to_string())?
-            {
+            match rx.await.map_err(|_| "RequestCosig reply dropped".to_string())? {
                 Ok(entries) => {
                     let mut sorted = entries;
                     sorted.sort_by(|a, b| {
@@ -588,11 +588,9 @@ impl LedgerActor {
                     staged.update.content_hash = staged.update.compute_hash();
                     break staged;
                 }
-                Err(super::cosign_restage::CosignFailure::Stale {
-                    draft_height,
-                    current_height,
-                    reason,
-                }) if restages < super::cosign_restage::MAX_RESTAGES => {
+                Err(super::cosign_restage::CosignFailure::Stale { draft_height, current_height, reason })
+                    if restages < super::cosign_restage::MAX_RESTAGES =>
+                {
                     {
                         let ledger = self.ledger.read().unwrap();
                         super::write_ahead::check_restampable(
@@ -607,11 +605,7 @@ impl LedgerActor {
                         other => {
                             return Err(format!(
                                 "{} (our chain tip {:?} gives no later height to re-stage at)",
-                                super::cosign_restage::CosignFailure::Stale {
-                                    draft_height,
-                                    current_height,
-                                    reason
-                                },
+                                super::cosign_restage::CosignFailure::Stale { draft_height, current_height, reason },
                                 other.map(|(h, _)| h)
                             ))
                         }
@@ -687,11 +681,7 @@ impl LedgerActor {
             &update_for_return,
             sync,
         )
-        .and_then(|p| {
-            self.handler
-                .persist_ledger_durable(&self.ledger_id, sync)
-                .map(|_| p)
-        })
+        .and_then(|p| self.handler.persist_ledger_durable(&self.ledger_id, sync).map(|_| p))
         .map_err(|e| {
             format!(
                 "LedgerActor[{}…] seq {} not persisted ({}); not publishing it",

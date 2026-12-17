@@ -346,7 +346,7 @@ fn ledger_response_success_round_trip() {
         event_id: String::new(),
         timestamp: 0,
         responder_pubkey: None,
-        delegation: None,
+            delegation: None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     let parsed: LedgerResponse = serde_json::from_str(&json).unwrap();
@@ -366,7 +366,7 @@ fn ledger_response_error_round_trip() {
         event_id: String::new(),
         timestamp: 0,
         responder_pubkey: None,
-        delegation: None,
+            delegation: None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     let parsed: LedgerResponse = serde_json::from_str(&json).unwrap();

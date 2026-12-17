@@ -1137,16 +1137,15 @@ impl Node {
                         // QuorumBegin is judged as a fresh one whose new outpoint must already be
                         // on chain (signet soak, 2026-11-14: every reference rotation refused).
                         snap.and_then(|(history, state)| {
-                            let history =
-                                if deposits_core::rotation_order::rotating_quorum_begin_seq(
-                                    &history,
-                                )
-                                .is_some()
-                                {
-                                    history
-                                } else {
-                                    self.handler.complete_history(&request.ledger_id, history)
-                                };
+                            let history = if deposits_core::rotation_order::rotating_quorum_begin_seq(
+                                &history,
+                            )
+                            .is_some()
+                            {
+                                history
+                            } else {
+                                self.handler.complete_history(&request.ledger_id, history)
+                            };
                             deposits_core::rotation_order::rotating_quorum_begin_seq(&history)
                                 .map(|_| (history, state))
                         })
@@ -1236,7 +1235,10 @@ impl Node {
                             .map(|a| a.script_pubkey());
                         if let (Some(o), Some(spk)) = (governing_vault, reserves_spk) {
                             let backend = self.wallet.chain_backend();
-                            let from = backend.get_tip_height().unwrap_or(0).saturating_sub(1008);
+                            let from = backend
+                                .get_tip_height()
+                                .unwrap_or(0)
+                                .saturating_sub(1008);
                             let spend = backend.confirmed_spend(&o, &spk, from);
                             // A vault in no block was never created: the rotation recorded to
                             // create it never executed. Refused as before, but not as a

@@ -158,8 +158,9 @@ impl Node {
 
         // 3. Reconstruct the lottery output from DisputeArmed history.
         //    Paginated fetch — bloated forks need full pages.
-        let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(main_ledger_id.as_str()).await;
+        let mut updates: Vec<SignedLedgerUpdate> = self
+            .fetch_settled_updates(main_ledger_id.as_str())
+            .await;
         if updates.is_empty() {
             return (false, None, Some("relay returned no events".into()));
         }
@@ -231,7 +232,10 @@ impl Node {
             return (
                 false,
                 None,
-                Some("no QuorumBegin by the operator at or before the fork point".to_string()),
+                Some(
+                    "no QuorumBegin by the operator at or before the fork point"
+                        .to_string(),
+                ),
             );
         };
         let lottery_builder = LotteryScriptBuilder::new(
