@@ -1635,7 +1635,9 @@ async fn a_members_dispute_on_the_winners_chain_stops_nobody_following_it() {
     let quorum = chain.last().unwrap();
     for _ in 0..40 {
         let _ = late.node.reimport_joined_ledger(&w.id).await;
-        if late.ledger(&w.id).history.iter().any(|u| u.chain_hash() == quorum.chain_hash()) {
+        // (the others follow by themselves, and take a moment too)
+        let there = |m: &TestNode| m.ledger(&w.id).history.last().unwrap().chain_hash() == quorum.chain_hash();
+        if w.ms[..2].iter().chain([&late]).all(there) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

@@ -4,6 +4,7 @@ pub mod clock;
 pub mod deposit;
 pub mod discover;
 pub mod escalate;
+pub mod kept;
 pub mod ledger;
 pub mod locks;
 pub mod payments;
@@ -553,15 +554,6 @@ pub fn ledger_fee(msats: u64) -> u64 {
     (fee.fixed_msats).saturating_add(msats.saturating_mul(fee.rate_bps as u64) / 10_000)
 }
 
-/// The longest another party may have our money locked for a payment: a week of blocks.
-pub const MAX_LOCK_BLOCKS: u32 = 1008;
-
-/// Whether to lock for `blocks`, as `whose` asks, else why not.
-pub fn lock_allowed(whose: &str, blocks: u64) -> Result<u32, String> {
-    (u32::try_from(blocks).ok().filter(|b| *b <= MAX_LOCK_BLOCKS)).ok_or_else(|| {
-        format!("nothing sent: {whose} wants the money locked for {blocks} blocks; {MAX_LOCK_BLOCKS} is the most.")
-    })
-}
 
 /// Whether `ledger_id` was read over `transport` and could not be verified: what an operator
 /// said of it is then kept and shown as unverified.
@@ -905,7 +897,7 @@ pub fn verify_quorum_membership(view: &view::LedgerView, cosigner_pubkey: &Publi
 
 #[cfg(test)]
 mod fee_tests {
-    use super::{lock_allowed, Bill};
+    use super::Bill;
 
     /// The table cl's wallet is held to as well.
     #[test]
@@ -947,11 +939,5 @@ mod fee_tests {
         let bill = Bill { payment: 1_000_000, arrives: 1_000_000, asked: &[] };
         assert!(bill.sign(lock(1_040_000, 10_000), &key).is_ok());
         assert!(bill.sign(lock(1_040_000, 10_001), &key).is_err());
-    }
-
-    #[test]
-    fn no_one_has_our_money_locked_for_months() {
-        assert_eq!(lock_allowed("x", 1008), Ok(1008));
-        assert!(lock_allowed("x", 1009).is_err() && lock_allowed("x", 1 << 32).is_err());
     }
 }

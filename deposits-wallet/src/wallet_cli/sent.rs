@@ -143,7 +143,10 @@ impl Sent {
         if view.verified().is_none() {
             return open("the ledger's chain could not be read; ask again".into());
         }
-        let ops = view.ops();
+        // (Where the relay lacks updates this is the chain before the gap: what is missing may have it.)
+        let Ok(ops) = view.updates_where(|_| true) else {
+            return open("what was kept of the ledger's chain could not be read; ask again".into());
+        };
         let leaves = || ops.iter().flat_map(|(_, op)| op.leaves());
         let ours = leaves().find(|op| {
             signed(op).is_some_and(|(d, n, _)| n == self.nonce && hex::encode(d) == self.deposit)
