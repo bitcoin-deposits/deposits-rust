@@ -88,6 +88,7 @@ pub enum Error {
 /// no-ops so wallet-side consumers don't pay anything. The daemon
 /// registers a `metrics-exporter-prometheus` recorder and these get
 /// picked up automatically.
+mod fraud_queue;
 mod answers;
 
 mod metrics {
@@ -544,10 +545,11 @@ pub struct NostrTransport {
     dispute_tx: mpsc::UnboundedSender<LedgerDispute>,
 
     /// Pending inbound fraud proofs.
-    fraud_proof_rx: std::sync::Mutex<mpsc::UnboundedReceiver<FraudProofEvent>>,
+    fraud_queue: std::sync::Arc<fraud_queue::FraudQueue>,
+    /// Whose turn it is in [`Self::try_recv_fraud_proof`]: what just came, or what is read again.
+    fraud_new_next: std::sync::atomic::AtomicBool,
 
     /// Sender for fraud proofs
-    fraud_proof_tx: mpsc::UnboundedSender<FraudProofEvent>,
 
     /// Those read again ([`Self::receive_fraud_proofs_again`]): few at a time, for a stranger may
     /// have published any number.
@@ -1836,7 +1838,6 @@ impl NostrTransport {
         let (priority_request_tx, priority_request_rx) = mpsc::unbounded_channel();
         let (response_tx, response_rx) = mpsc::unbounded_channel();
         let (dispute_tx, dispute_rx) = mpsc::unbounded_channel();
-        let (fraud_proof_tx, fraud_proof_rx) = mpsc::unbounded_channel();
         let (fraud_again_tx, fraud_again_rx) = mpsc::channel(32);
 
         // Spawn background mirror task if we have a durable relay
@@ -1895,12 +1896,12 @@ impl NostrTransport {
             response_tx,
             dispute_rx: std::sync::Mutex::new(dispute_rx),
             dispute_tx,
-            fraud_proof_rx: std::sync::Mutex::new(fraud_proof_rx),
+            fraud_queue: Default::default(),
+            fraud_new_next: true.into(),
             fraud_again_rx: std::sync::Mutex::new(fraud_again_rx),
             fraud_again_tx,
             fraud_again: Default::default(),
             fraud_again_turn: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-            fraud_proof_tx,
             peer_keys: RwLock::new(HashMap::new()),
             active_subscriptions: RwLock::new(std::collections::HashSet::new()),
             response_ledger_filter: RwLock::new(Vec::new()),
@@ -4884,15 +4885,42 @@ impl NostrTransport {
     /// publish them, so a relay's newest few hundred may all be a stranger's; no more than a page
     /// is held at once, and at most `FRAUD_PROOF_PAGES` are read.
     pub fn fraud_proof_pages(&self, ledger_id: &str) -> FraudProofPages {
-        const FRAUD_PROOF_PAGES: u32 = 40;
-        let filter = Filter::new()
-            .kind(Kind::Custom(KIND_FRAUD_PROOF))
-            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
-        FraudProofPages(EventPages::new(
-            self.fetch_client().clone(),
-            filter,
-            FRAUD_PROOF_PAGES,
-        ))
+        let filter = Filter::new().custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
+        FraudProofPages::new(self.fetch_client().clone(), filter)
+    }
+
+    /// Read the proofs that found no room in the queue, about whatever ledger, as
+    /// [`Self::receive_fraud_proofs_again`] does, until none was missed meanwhile. Does not wait.
+    fn reread_dropped_fraud_proofs(&self) {
+        let (tx, turn) = (self.fraud_again_tx.clone(), self.fraud_again_turn.clone());
+        let (queue, client) = (self.fraud_queue.clone(), self.fetch_client().clone());
+        tokio::spawn(async move {
+            while let Some(since) = queue.take_missed() {
+                tracing::warn!("more fraud proofs came than are judged: reading them on the relays");
+                let one_at_a_time = turn.acquire().await;
+                let filter = Filter::new().since(Timestamp::from(since));
+                let mut pages = FraudProofPages::new(client.clone(), filter);
+                let e = loop {
+                    match pages.next().await {
+                        Ok(Some(page)) => {
+                            for fp in page {
+                                if tx.send(fp).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(None) => break None,
+                        Err(e) => break Some(e),
+                    }
+                };
+                drop(one_at_a_time);
+                if let Some(e) = e {
+                    tracing::warn!("missed fraud proofs not read to the end: {e}");
+                    queue.still_missed(since);
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+            }
+        });
     }
 
     /// Receive each of [`Self::fraud_proof_pages`] as if it had just come
@@ -5847,7 +5875,10 @@ impl NostrTransport {
             } else if kind_num == KIND_FRAUD_PROOF {
                 match self.process_fraud_proof(&event) {
                     Ok(fp) => {
-                        let _ = self.fraud_proof_tx.send(fp);
+                        let (size, at) = (event.content.len(), event.created_at.as_u64());
+                        if self.fraud_queue.push(fp, size, at) {
+                            self.reread_dropped_fraud_proofs();
+                        }
                     }
                     // Said, not swallowed: a proof another implementation encodes differently
                     // was dropped here without a word (cl's proof 11, regtest 2026-10-14).
@@ -6359,8 +6390,15 @@ impl NostrTransport {
     }
 
     pub fn try_recv_fraud_proof(&self) -> Option<FraudProofEvent> {
-        let new = self.fraud_proof_rx.lock().unwrap().try_recv().ok();
-        new.or_else(|| self.fraud_again_rx.lock().unwrap().try_recv().ok())
+        // In turn: whoever keeps the queue full would keep out what is read again.
+        let turn = std::sync::atomic::Ordering::Relaxed;
+        let new = || self.fraud_queue.pop();
+        let again = || self.fraud_again_rx.lock().unwrap().try_recv().ok();
+        if self.fraud_new_next.fetch_xor(true, turn) {
+            new().or_else(again)
+        } else {
+            again().or_else(new)
+        }
     }
 
     /// Disconnect from all relays
@@ -6715,6 +6753,12 @@ impl EventPages {
 pub struct FraudProofPages(EventPages);
 
 impl FraudProofPages {
+    fn new(client: Client, filter: Filter) -> Self {
+        const FRAUD_PROOF_PAGES: u32 = 40;
+        let filter = filter.kind(Kind::Custom(KIND_FRAUD_PROOF));
+        Self(EventPages::new(client, filter, FRAUD_PROOF_PAGES))
+    }
+
     /// The next page's proofs, newest first; `None` after the last page.
     pub async fn next(&mut self) -> Result<Option<Vec<FraudProofEvent>>, Error> {
         let Some(mut events) = self.0.next().await? else {

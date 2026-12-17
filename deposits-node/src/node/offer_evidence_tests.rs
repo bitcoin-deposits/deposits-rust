@@ -472,6 +472,70 @@ async fn the_proofs_of_a_ledger_we_come_to_cosign_are_read() {
     panic!("not found");
 }
 
+/// Proofs that come faster than they are judged take bounded room, and a true one among those that
+/// found none is read again and judged, though the crowd goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_true_proof_among_more_than_wait_is_found() {
+    let mut w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    w.net.mine(80, &[&w.m]);
+    w.m.start().await;
+    let stranger = w.net.node(77).await;
+    let publish = |proof: FraudProof| {
+        let b = FraudBroadcast {
+            proof,
+            embedding: None,
+            causal_chain: vec![],
+        };
+        let nostr = &stranger.node.nostr;
+        async move { nostr.broadcast_fraud_proof(&b).await.unwrap() }
+    };
+    // a false one: its ledger is nobody's
+    let mut strange = p.clone();
+    let mut crowd = 0u32;
+    let mut more = |n: u32| {
+        let made = (crowd..crowd + n).map(|i| {
+            strange.ledger_id = format!("{i:064x}");
+            strange.clone()
+        });
+        let made: Vec<FraudProof> = made.collect();
+        crowd += n;
+        made
+    };
+    for proof in more(300) {
+        publish(proof).await;
+    }
+    let mut truth = String::new();
+    for (i, proof) in more(100).into_iter().enumerate() {
+        if i == 50 {
+            truth = publish(p.clone()).await;
+        }
+        publish(proof).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // what waits: the queue, and one page's worth of what is read again
+    let mut waiting = Vec::new();
+    for _ in 0..128 + 32 {
+        waiting.extend(w.m.node.nostr.try_recv_fraud_proof());
+    }
+    assert!(waiting.len() >= 128, "{}", waiting.len());
+    for _ in 0..2000 {
+        // the crowd goes on faster than we judge
+        for proof in more(2) {
+            publish(proof).await;
+        }
+        if let Some(fp) = w.m.node.nostr.try_recv_fraud_proof() {
+            let found = fp.event_id == truth;
+            w.m.node.handle_fraud_proof(fp).await;
+            if found {
+                assert!(w.disputing());
+                return;
+            }
+        }
+    }
+    panic!("not found");
+}
+
 /// The winner of the ledger owes what its confiscation left unpaid: a payment its own chain shows,
 /// and nothing on a fork's record alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
