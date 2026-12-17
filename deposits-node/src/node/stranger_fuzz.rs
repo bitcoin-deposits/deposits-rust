@@ -186,7 +186,9 @@ fn mutate_tlv(r: &mut Rng, b: &[u8], depth: usize) -> Vec<u8> {
 }
 
 fn odd_string(r: &mut Rng) -> String {
-    match r.n(14) {
+    match r.n(16) {
+        14 => format!("0\u{e9}{}", "a".repeat(63)),
+        15 => format!("{}\u{e9}{}", "a".repeat(63), "a".repeat(1)),
         0 => String::new(),
         1 => "\u{20ac}".repeat(30),
         2 => format!("{}\u{e9}{}", "a".repeat(r.n(33)), "a".repeat(40)),
@@ -298,31 +300,68 @@ fn mutate_update(r: &mut Rng, b: &[u8]) -> Vec<u8> {
     u.tlv_encode()
 }
 
-/// What the parameters of requests are called in the handlers, and something of the right kind.
-fn params(r: &mut Rng, c: &Chain) -> serde_json::Value {
+/// Something a parameter called `k` could hold, from `c`.
+fn plausible(r: &mut Rng, k: &str, c: &Chain, ledgers: &[String]) -> serde_json::Value {
     use deposits_core::TlvEncode;
-    use serde_json::{json, Value};
-    const NAMES: &str = include_str!("stranger_fuzz_params.txt");
-    let names: Vec<&str> = NAMES.split_whitespace().collect();
+    use serde_json::json;
     let u = r.pick(&c.updates).clone();
+    let wire = |u: &deposits_core::SignedLedgerUpdate| hex::encode(u.tlv_encode());
+    let has = |s: &str| k.contains(s);
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::new(bitcoin::hashes::Hash::from_byte_array(u.content_hash), 0),
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let spent = || json!([{"value": 1_000, "amount_sats": 1_000, "script_pubkey": "51", "scriptpubkey": "51"}]);
+    match k {
+        "descriptor" => json!(format!("pk({})", hex::encode(kp(40 + r.n(4) as u8).public_key().serialize()))),
+        "operation" => json!(hex::encode(&u.message)),
+        "invoice" | "bolt11" => json!("lnbcrt1u1p"),
+        "address" => json!("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"),
+        _ if has("ledger_history") => json!([wire(&u)]),
+        _ if has("updates") => json!(c.updates.iter().map(wire).collect::<Vec<_>>()),
+        _ if has("prevouts") || has("inputs") => spent(),
+        _ if has("_tx") || has("rungs") => match r.n(2) {
+            0 => json!(bitcoin::consensus::encode::serialize_hex(&tx)),
+            _ => json!([bitcoin::consensus::encode::serialize_hex(&tx)]),
+        },
+        _ if has("signature") || has("witness") || has("_sig") => json!(hex::encode(u.operator_signature)),
+        _ if has("pubkey") || has("operator_id") || has("operator") || has("member") && !has("ledger") && !has("until") => {
+            json!(hex::encode(kp(*r.pick(&[OP, 10, 11, 12, 99])).public_key().serialize()))
+        }
+        _ if has("ledger") => json!(r.pick(ledgers)),
+        _ if has("sats") || has("msat") || has("amount") || has("fee") || has("bps") || has("blocks") || has("index")
+            || has("vout") || has("expir") || has("nonce") || has("seq") || has("until") || has("height") => json!(r.n(200)),
+        _ if has("arms") || has("manifest") || has("revealers") => json!([hex::encode(u.content_hash)]),
+        _ => json!(hex::encode(u.content_hash)),
+    }
+}
+
+/// Every parameter the handlers read, plausible, so that a request gets past "missing".
+fn params(r: &mut Rng, c: &Chain, ledgers: &[String]) -> serde_json::Value {
+    const NAMES: &str = include_str!("stranger_fuzz_params.txt");
     let mut m = serde_json::Map::new();
-    for _ in 0..1 + r.n(12) {
-        let k = names[r.n(names.len())];
-        let v: Value = match r.n(10) {
-            0 => json!(hex::encode(u.tlv_encode())),
-            1 => json!(vec![hex::encode(u.tlv_encode()); 1 + r.n(3)]),
-            2 => json!(hex::encode(c.id)),
-            3 => json!(hex::encode(u.operator_id.serialize())),
-            4 => json!(INTS[r.n(INTS.len())]),
-            5 => json!(hex::encode(&u.message)),
-            6 => json!({"txid": hex::encode(u.content_hash), "vout": r.n(4), "sats": 5}),
-            7 => json!(hex::encode(u.operator_signature)),
-            8 => json!(u),
-            _ => odd_value(r, 0),
-        };
+    let left_out = r.n(30);
+    for (i, k) in NAMES.split_whitespace().enumerate() {
+        if left_out != 0 && i % 30 == left_out && r.n(2) == 0 {
+            continue;
+        }
+        let v = plausible(r, k, c, ledgers);
         m.insert(k.into(), v);
     }
-    Value::Object(m)
+    for _ in 0..r.n(3) {
+        let k = m.keys().nth(r.n(m.len())).unwrap().clone();
+        let v = if r.n(2) == 0 { odd_value(r, 0) } else { mutate_json(r, &m[&k]) };
+        m.insert(k, v);
+    }
+    serde_json::Value::Object(m)
 }
 
 /// Recorded events and made-up requests, changed and sent to a live member. Prints each place
@@ -361,7 +400,8 @@ async fn fuzz() {
     let actions: Vec<&str> = source.lines().map(str::trim)
         .filter(|l| l.starts_with('"') && l.contains("\" =>"))
         .flat_map(|l| l.split(" =>").next().unwrap().split(" | "))
-        .map(|a| a.trim_matches('"')).filter(|a| a.len() > 3).collect();
+        .map(|a| a.trim_matches('"'))
+        .filter(|a| a.len() > 3 && a.chars().all(|c| c.is_ascii_lowercase() || c == '_')).collect();
     eprintln!("corpus {} actions {}", corpus.len(), actions.len());
     let end = std::time::Instant::now() + std::time::Duration::from_secs(env("FUZZ_SECS", 30));
     let (mut sent, mut round) = (0u64, 0u8);
@@ -372,19 +412,58 @@ async fn fuzz() {
         let net = TestNet::new(100).await;
         let (mut m, mut c) = member(&net, 3, 0).await;
         m.start().await;
+        // (what the node's loop hands on and the test node's pump does not)
+        let node = m.node.clone();
+        let judged: Arc<Mutex<[usize; 2]>> = Default::default();
+        let count = judged.clone();
+        let proofs = tokio::spawn(async move {
+            loop {
+                while let Some(fp) = node.nostr.try_recv_fraud_proof() {
+                    count.lock().unwrap()[0] += 1;
+                    let node = node.clone();
+                    let _ = tokio::spawn(async move { node.handle_fraud_proof(fp).await }).await;
+                }
+                while let Some(d) = node.nostr.try_recv_dispute() {
+                    count.lock().unwrap()[1] += 1;
+                    let node = node.clone();
+                    let _ = tokio::spawn(async move { node.handle_dispute(d).await }).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
         let client = stranger_client(&net).await;
         let (lid, me) = (id(&c), xonly(&m));
         let own = { let l = m.node.handler.ledgers.lock().unwrap(); l.keys().find(|k| **k != lid).cloned().unwrap_or_default() };
         let mut batch = Vec::new();
+        let mut of_kind: BTreeMap<u16, usize> = BTreeMap::new();
+        let (mut requests, mut sent_at) = (0, std::collections::HashMap::new());
         for _ in 0..1_536 {
             let on = if r.n(3) == 0 { &own } else { &lid };
             let (kind, content, mut tags): (u16, String, Vec<Vec<String>>) = match r.n(4) {
                 0 if !corpus.is_empty() => {
                     let e = r.pick(&corpus).clone();
                     let content = e["content"].as_str().unwrap_or_default();
-                    let content = match serde_json::from_str(content) {
+                    // another ledger's, made this one's: else a judge passes it by
+                    let of = e["tags"].as_array().into_iter().flatten()
+                        .filter_map(|t| t[1].as_str().filter(|v| v.len() == 64 && t[0] == "l")).next();
+                    let mut content = of.map_or(content.to_string(), |of| content.replace(of, on));
+                    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&content) {
+                        if v["challenged_ledger_id"].is_string() {
+                            v["challenged_ledger_id"] = on.clone().into();
+                        }
+                        if r.n(2) == 0 && v["updates"].is_array() {
+                            let some: Vec<String> = (0..1 + r.n(6)).map(|_| {
+                                let u = r.pick(&c.updates).tlv_encode();
+                                B64.encode(if r.n(2) == 0 { mutate_update(&mut r, &u) } else { u })
+                            }).collect();
+                            v["updates"] = some.into();
+                        }
+                        content = v.to_string();
+                    }
+                    let content = match serde_json::from_str(&content) {
+                        Ok(v) if r.n(8) == 0 => serde_json::Value::to_string(&v),
                         Ok(v) => mutate_json(&mut r, &v).to_string(),
-                        Err(_) => mutate_string(&mut r, content),
+                        Err(_) => mutate_string(&mut r, &content),
                     };
                     let tags = e["tags"].as_array().into_iter().flatten()
                         .map(|t| t.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>())
@@ -398,8 +477,7 @@ async fn fuzz() {
                     (9100, B64.encode(u), vec![vec!["d".into(), lid[..16].into()], vec!["n".into(), "1".into()]])
                 }
                 _ => {
-                    let p = params(&mut r, &c);
-                    let p = if r.n(2) == 0 { mutate_json(&mut r, &p) } else { p };
+                    let p = params(&mut r, &c, &[lid.clone(), own.clone()]);
                     (20101, p.to_string(), vec![vec!["l".into(), on.clone()], vec!["action".into(), r.pick(&actions).to_string()], vec!["p".into(), me.clone()]])
                 }
             };
@@ -408,24 +486,65 @@ async fn fuzz() {
                 let last = tags[i].len() - 1;
                 tags[i][last] = mutate_string(&mut r, &tags[i][last].clone());
             }
+            let action = tags.iter().find(|t| t[0] == "action").map(|t| t.last().unwrap().clone()).unwrap_or_default();
             let keys = Keys::new(nostr_sdk::SecretKey::from_slice(&[*r.pick(&[99, 99, OP, 11]); 32]).unwrap());
             let tags: Vec<Tag> = tags.iter().filter_map(|t| Tag::parse(t).ok()).collect();
             let Ok(e) = EventBuilder::new(Kind::Custom(kind), content).tags(tags).sign_with_keys(&keys) else { continue };
+            if kind == 20101 {
+                requests += 1;
+                sent_at.insert(e.id.to_hex(), (e.created_at.as_u64(), action));
+            }
+            *of_kind.entry(kind).or_default() += 1usize;
             batch.push(e);
             sent += 1;
             if batch.len() == 64 {
                 futures_util::future::join_all(batch.drain(..).map(|e| client.send_event(e))).await;
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
-        // how far the requests got, by what was answered
-        let answers = client
-            .fetch_events(
-                vec![nostr_sdk::Filter::new().kind(Kind::Custom(20102))],
-                Some(std::time::Duration::from_secs(5)),
-            )
-            .await
-            .unwrap();
+        // how far the requests got, by what was answered, once no more answers come
+        let (asked, mut had) = (std::time::Instant::now(), usize::MAX);
+        let answers = loop {
+            let answers = client
+                .fetch_events(
+                    vec![nostr_sdk::Filter::new().kind(Kind::Custom(20102))],
+                    Some(std::time::Duration::from_secs(5)),
+                )
+                .await
+                .unwrap();
+            if answers.len() == had || asked.elapsed().as_secs() > 60 {
+                break answers;
+            }
+            had = answers.len();
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        };
+        eprintln!("round {round}: {requests} requests, {} answers, the last within {:?}", answers.len(), asked.elapsed());
+        let mut slow: Vec<(u64, String)> = answers.iter().filter_map(|a| {
+            let tag = |k: &str| a.tags.iter().find(|t| t.as_slice().first().is_some_and(|x| x == k)).and_then(|t| t.content().map(String::from));
+            let (at, action) = sent_at.get(&tag("e")?)?;
+            Some((a.created_at.as_u64().saturating_sub(*at), action.clone()))
+        }).collect();
+        slow.sort_by(|a, b| b.cmp(a));
+        // what only a judge fetches
+        for l in [&lid, &own] {
+            let n = &m.node.nostr;
+            let keys = [kp(OP), kp(11), kp(99)].map(|k| k.x_only_public_key().0.serialize());
+            let answers = n.fetch_challenge_answers(l, &keys).await.unwrap_or_default();
+            let fetched = [
+                answers.len(),
+                n.fetch_rotation_txs(l).await.map_or(0, |v| v.len()),
+                n.fetch_disputes(l).await.map_or(0, |v| v.len()),
+                n.fetch_ledger_updates(l).await.map_or(0, |v| v.len()),
+                n.fetch_ledger_advertisement(l).await.map_or(0, |v| v.is_some() as usize),
+            ];
+            let node = m.node.clone();
+            let l = l.clone();
+            let _ = tokio::spawn(async move { node.keep_challenge_answers(&l, &answers) }).await;
+            eprintln!("round {round}: fetched answers, rotations, disputes, updates, ad: {fetched:?}");
+        }
+        eprintln!("round {round}: sent by kind {of_kind:?}; at the decoders (kind, read): {:?}; proofs and disputes judged {:?}",
+            m.node.nostr.events_decoded(), judged.lock().unwrap());
+        proofs.abort();
+        eprintln!("round {round}: slowest answers {:?}", &slow[..slow.len().min(5)]);
         for a in answers.iter() {
             let v: serde_json::Value = serde_json::from_str(&a.content).unwrap_or_default();
             let why: String = v["error"].as_str().unwrap_or("(granted)").chars()

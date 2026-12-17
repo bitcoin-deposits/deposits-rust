@@ -824,7 +824,7 @@ mod tests {
             dispute_enter_reason(&history).as_deref(),
             Some("quorum_expired")
         );
-        assert_eq!(dispute_enter_reason(crate::nostr::short(&history, 1)), None);
+        assert_eq!(dispute_enter_reason(&history[..1]), None);
     }
 
     /// A persisted `Update` row of the soak, as `SignedLedgerUpdate`.

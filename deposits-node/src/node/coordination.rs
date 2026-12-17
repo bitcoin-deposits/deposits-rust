@@ -1342,8 +1342,8 @@ mod piggyback_tests {
         assert!(!fresh_after(15, old, 30), "one short of the parent: stale");
 
         // A short history sends what there is; a genesis-only one sends the genesis.
-        assert_eq!(cosign_piggyback(crate::nostr::short(&actor_path, 3), 3, 20).len(), 3);
-        assert_eq!(cosign_piggyback(crate::nostr::short(&actor_path, 1), 1, 20).len(), 1);
+        assert_eq!(cosign_piggyback(&actor_path[..3], 3, 20).len(), 3);
+        assert_eq!(cosign_piggyback(&actor_path[..1], 1, 20).len(), 1);
         assert!(cosign_piggyback(&[], 0, 20).is_empty());
         // A trimmed history (front gone) still ends at the parent.
         assert_eq!(

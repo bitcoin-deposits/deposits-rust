@@ -1689,8 +1689,7 @@ impl Node {
                                 Ok(verdict) => return verdict,
                                 Err(why) => tracing::debug!(
                                     "checkpoint cannot judge the proof on {}… ({}); full history",
-                                    &broadcast.proof.ledger_id
-                                        [..16.min(broadcast.proof.ledger_id.len())],
+                                    crate::nostr::short(&broadcast.proof.ledger_id, 16),
                                     why
                                 ),
                             }

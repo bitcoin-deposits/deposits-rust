@@ -4171,7 +4171,7 @@ mod load_tests {
         assert_eq!(appended.history.last().unwrap().sequence_number, 8);
 
         // One State row: nothing to drop, the log is left as it is.
-        let one = write(dir.path(), "one", crate::nostr::short(&lines, 3));
+        let one = write(dir.path(), "one", &lines[..3]);
         let mtime = std::fs::metadata(&one).unwrap().len();
         DepositsHandler::load_ledger_log("one", &one, true).unwrap();
         assert_eq!(std::fs::metadata(&one).unwrap().len(), mtime);
@@ -4269,7 +4269,7 @@ mod load_tests {
         let seqs: Vec<u64> = l.history.iter().map(|u| u.sequence_number).collect();
         assert_eq!(seqs, (0..=17).collect::<Vec<u64>>());
         let winner = l.history[13].operator_id;
-        assert_eq!(hex::encode(crate::nostr::short(&winner.serialize(), 4)), "023d42a6");
+        assert_eq!(hex::encode(&winner.serialize()[..4]), "023d42a6");
         assert!(l.history[..13].iter().all(|u| u.operator_id != winner));
         assert!(l.history[13..].iter().all(|u| u.operator_id == winner));
         let ops: Vec<&str> = l.history[13..].iter().map(op_name).collect();
@@ -5964,7 +5964,7 @@ mod tests {
         assert_eq!(ScanMark::resume(at(1), trimmed), 0);
         assert_eq!(ScanMark::resume(at(3), trimmed), 1);
         // Rolled back below the mark.
-        assert_eq!(ScanMark::resume(at(4), crate::nostr::short(&h, 3)), 0);
+        assert_eq!(ScanMark::resume(at(4), &h[..3]), 0);
         // Replaced: same sequence, another update.
         let mut forked = h.clone();
         forked[2] = mk_update(pk, 7, 0xee);

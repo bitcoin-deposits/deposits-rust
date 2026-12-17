@@ -394,6 +394,26 @@ pub const ANSWERS_PER_MEMBER: usize = 64;
 /// How many are read of everyone who is not a member, together.
 pub const ANSWERS_OF_OTHERS: usize = 32;
 
+/// The most base64 of updates one challenge answer carries: its event stays within the 64 KB that
+/// common relays take and the 70 KB that a reader on an older build still sees.
+pub const ANSWER_PIECE_BYTES: usize = 48 * 1024;
+
+/// `updates` in runs of at most [`ANSWER_PIECE_BYTES`], an update larger than that alone.
+fn answer_pieces(updates: &[String]) -> Vec<&[String]> {
+    let (mut pieces, mut from, mut size) = (Vec::new(), 0, 0);
+    for (i, u) in updates.iter().enumerate() {
+        if i > from && size + u.len() > ANSWER_PIECE_BYTES {
+            pieces.push(&updates[from..i]);
+            (from, size) = (i, 0);
+        }
+        size += u.len();
+    }
+    if from < updates.len() {
+        pieces.push(&updates[from..]);
+    }
+    pieces
+}
+
 /// `events` (challenge answers) within the bounds of [`ANSWERS_PER_MEMBER`] and
 /// [`ANSWERS_OF_OTHERS`], whatever a relay returned: each event once, its signature checked, the
 /// newest of each member's, then of the rest.
@@ -437,6 +457,19 @@ pub fn update_is_of(
 ) -> bool {
     let id = hex::encode(update.ledger_id);
     ledger_id.starts_with(&id) || (ledger_id.len() < id.len() && id.starts_with(ledger_id))
+}
+
+/// The largest event read off a relay, as JSON, and the largest message that carries one. The
+/// library's own limit is 70 KiB, and what is over it is dropped without a word: challenge answers
+/// (DEP-06, Kind 9112) carry a run of the ledger's updates and have reached 98 KB, so a judge
+/// here took for unanswered what another implementation saw answered. Our relays take 4 MB.
+pub const MAX_READ_EVENT_BYTES: u32 = 8 * 1024 * 1024;
+
+pub fn read_limits() -> RelayLimits {
+    let mut limits = RelayLimits::default();
+    limits.messages.max_size = Some(MAX_READ_EVENT_BYTES + 1024);
+    limits.events.max_size = Some(MAX_READ_EVENT_BYTES);
+    limits
 }
 
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
@@ -603,6 +636,9 @@ pub struct NostrTransport {
     /// Populated by publish_ledger_advertisement(), read by fetch_ledger_advertisement()
     /// to avoid unnecessary relay round-trips when processing deposit requests.
     ad_cache: RwLock<HashMap<String, LedgerAdvertisement>>,
+
+    /// Events given to a decoder, by kind and by whether it read them ([`Self::events_decoded`]).
+    decoded: std::sync::Mutex<std::collections::BTreeMap<(u16, bool), u64>>,
 }
 
 /// An inbound ledger update from a broadcast
@@ -1697,7 +1733,9 @@ impl NostrTransport {
         let our_pubkey = PublicKey::from_secret_key(&secp, &secret_key);
 
         // Create main nostr client (fast relay only) with explicit connection options
-        let opts = Options::default().notification_channel_size(65536);
+        let opts = Options::default()
+            .notification_channel_size(65536)
+            .relay_limits(read_limits());
         let client = Client::builder().signer(keys.clone()).opts(opts).build();
 
         // Add fast relays only to main client
@@ -1715,7 +1753,7 @@ impl NostrTransport {
             None // single relay: publish to all (same thing)
         };
 
-        let relay_opts = RelayOptions::default();
+        let relay_opts = RelayOptions::default().limits(read_limits());
         let _ = skip_nostr_verify; // reserved for future use
         for relay in &relay_list {
             client
@@ -1773,7 +1811,7 @@ impl NostrTransport {
 
         // Create separate slow client for gap-fill (if slow relays configured)
         let slow_client = if !slow_relays.is_empty() {
-            let slow_opts = Options::default();
+            let slow_opts = Options::default().relay_limits(read_limits());
             let sc = Client::builder()
                 .signer(keys.clone())
                 .opts(slow_opts)
@@ -1791,7 +1829,10 @@ impl NostrTransport {
             None
         };
 
-        let history_client = Client::builder().signer(keys.clone()).build();
+        let history_client = Client::builder()
+            .signer(keys.clone())
+            .opts(Options::default().relay_limits(read_limits()))
+            .build();
         for relay in relay_list.iter().chain(slow_relays.iter()) {
             history_client
                 .add_relay(relay)
@@ -1882,6 +1923,7 @@ impl NostrTransport {
             seen_events_prev: std::sync::Mutex::new(std::collections::HashSet::new()),
             interested_ledgers: RwLock::new(std::collections::HashSet::new()),
             ad_cache: RwLock::new(HashMap::new()),
+            decoded: Default::default(),
         })
     }
 
@@ -2181,8 +2223,9 @@ impl NostrTransport {
     /// the advertised delegate key. Accepts 64-hex x-only or 66-hex
     /// compressed input.
     pub fn is_self_addressed(&self, addressee_hex: &str) -> bool {
+        // (an addressee is a stranger's string: 66 bytes of it need not be hex)
         let xonly = if addressee_hex.len() == 66 {
-            &addressee_hex[2..]
+            addressee_hex.get(2..).unwrap_or(addressee_hex)
         } else {
             addressee_hex
         };
@@ -2655,7 +2698,7 @@ impl NostrTransport {
         // Advertisements sometimes carry 33-byte compressed secp256k1 form
         // (0x02/0x03 prefix + x); strip the prefix so strfry accepts the tag.
         let p_tag_value: String = if agent_pubkey.len() == 66 {
-            agent_pubkey[2..].to_string()
+            agent_pubkey.get(2..).unwrap_or(agent_pubkey).to_string()
         } else {
             agent_pubkey.to_string()
         };
@@ -2835,7 +2878,7 @@ impl NostrTransport {
         // 64 hex). Accept compressed (33 bytes / 66 hex) too — strip the
         // prefix for the recipient key and #p tag.
         let xonly_hex: String = if verifier_pubkey_hex.len() == 66 {
-            verifier_pubkey_hex[2..].to_string()
+            verifier_pubkey_hex.get(2..).unwrap_or(verifier_pubkey_hex).to_string()
         } else {
             verifier_pubkey_hex.to_string()
         };
@@ -4100,6 +4143,11 @@ impl NostrTransport {
     /// DEP-06 §Spend challenge: publish a challenge (Kind 9111) or an answer (Kind 9112) of a
     /// spend of `ledger_id`'s vault, tagged with that ledger. Signed by the operator key, which
     /// is what a quorum member's answer is kept by ([`Self::fetch_challenge_answers`]).
+    ///
+    /// An answer is sent in as many events as it takes to keep each within [`ANSWER_PIECE_BYTES`]
+    /// of updates: readers put the answers of one spend together. Each waits for a relay to take
+    /// it; a piece every relay refuses is halved and tried again. `Err` if an update of it reached
+    /// none, so the caller does not count the challenge answered.
     pub async fn publish_spend_challenge_event(
         &self,
         kind: u16,
@@ -4108,6 +4156,76 @@ impl NostrTransport {
         anchor_hex: &str,
         updates_b64: &[String],
     ) -> Result<String, Error> {
+        if kind == KIND_SPEND_CHALLENGE {
+            let event = self
+                .spend_challenge_event(kind, ledger_id, txid_hex, anchor_hex, updates_b64)
+                .await?;
+            let event_id = event.id.to_hex();
+            self.send_event_with_timeout(event)
+                .await
+                .map_err(|e| Error::Nostr(format!("Failed to publish challenge event: {}", e)))?;
+            return Ok(event_id);
+        }
+        let mut pieces: Vec<&[String]> = answer_pieces(updates_b64);
+        pieces.reverse();
+        let (mut first, mut lost) = (None, None);
+        while let Some(piece) = pieces.pop() {
+            let event = self
+                .spend_challenge_event(kind, ledger_id, txid_hex, anchor_hex, piece)
+                .await?;
+            let (id, size) = (event.id.to_hex(), event.as_json().len());
+            let sent = tokio::time::timeout(Self::SEND_TIMEOUT, self.client.send_event(event)).await;
+            // Refused, and not merely unheard: smaller may do.
+            let (why, refused) = match sent {
+                Ok(Ok(out)) if !out.success.is_empty() => {
+                    first.get_or_insert(id);
+                    continue;
+                }
+                Ok(Ok(out)) => (format!("{:?}", out.failed), true),
+                Ok(Err(e)) => (
+                    e.to_string(),
+                    self.client
+                        .relays()
+                        .await
+                        .values()
+                        .any(|r| r.status() == nostr_sdk::RelayStatus::Connected),
+                ),
+                Err(_) => ("no relay answered in time".to_string(), false),
+            };
+            tracing::warn!(
+                "no relay took our answer to the challenge of {}'s spend {} ({} updates, {} bytes): {}",
+                short(ledger_id, 16),
+                short(txid_hex, 16),
+                piece.len(),
+                size,
+                why
+            );
+            if piece.len() > 1 && refused {
+                let (a, b) = piece.split_at(piece.len() / 2);
+                pieces.push(b);
+                pieces.push(a);
+            } else {
+                lost = Some(why);
+            }
+        }
+        match (first, lost) {
+            (Some(id), None) => Ok(id),
+            (_, why) => Err(Error::Nostr(format!(
+                "our answer to the challenge of {}'s spend was not delivered whole: {}",
+                short(ledger_id, 16),
+                why.unwrap_or_else(|| "it is empty".into())
+            ))),
+        }
+    }
+
+    async fn spend_challenge_event(
+        &self,
+        kind: u16,
+        ledger_id: &str,
+        txid_hex: &str,
+        anchor_hex: &str,
+        updates_b64: &[String],
+    ) -> Result<Event, Error> {
         let mut content = serde_json::json!({
             "challenged_ledger_id": ledger_id,
             "txid": txid_hex,
@@ -4127,12 +4245,7 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_ID),
                 [ledger_tag(ledger_id)],
             ));
-        let event = self.sign_as_operator(builder).await?;
-        let event_id = event.id.to_hex();
-        self.send_event_with_timeout(event)
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to publish challenge event: {}", e)))?;
-        Ok(event_id)
+        self.sign_as_operator(builder).await
     }
 
     /// DEP-03 §Arm manifests: a Challenge Answer (Kind 9112) carrying the arm set (`round`, `arms`
@@ -5747,15 +5860,19 @@ impl NostrTransport {
             drop(interested);
 
             if kind_num == KIND_LEDGER_UPDATE {
-                if let Ok(update) = self.process_ledger_update(&event) {
+                let update = self.process_ledger_update(&event);
+                self.note_decoded(kind_num, update.is_ok());
+                if let Ok(update) = update {
                     let _ = self.ledger_tx.send(update);
                 }
             } else if kind_num == KIND_LEDGER_REQUEST {
                 match self.process_ledger_request(&event) {
                     Ok(request) => {
+                        self.note_decoded(kind_num, true);
                         self.route_request(request);
                     }
                     Err(e) => {
+                        self.note_decoded(kind_num, false);
                         tracing::warn!(
                             "process_ledger_request failed for event {}: {}",
                             &event.id.to_hex()[..16],
@@ -5765,15 +5882,21 @@ impl NostrTransport {
                 }
             } else if kind_num == KIND_LEDGER_RESPONSE {
                 self.answers.file(&event);
-                if let Ok(response) = self.process_ledger_response(&event) {
+                let response = self.process_ledger_response(&event);
+                self.note_decoded(kind_num, response.is_ok());
+                if let Ok(response) = response {
                     let _ = self.response_tx.send(response);
                 }
             } else if kind_num == KIND_LEDGER_DISPUTE {
-                if let Ok(dispute) = self.process_ledger_dispute(&event) {
+                let dispute = self.process_ledger_dispute(&event);
+                self.note_decoded(kind_num, dispute.is_ok());
+                if let Ok(dispute) = dispute {
                     let _ = self.dispute_tx.send(dispute);
                 }
             } else if kind_num == KIND_FRAUD_PROOF {
-                match self.process_fraud_proof(&event) {
+                let proof = self.process_fraud_proof(&event);
+                self.note_decoded(kind_num, proof.is_ok());
+                match proof {
                     Ok(fp) => {
                         let _ = self.fraud_proof_tx.send(fp);
                     }
@@ -5808,6 +5931,16 @@ impl NostrTransport {
                 None
             }
         })
+    }
+
+    fn note_decoded(&self, kind: u16, read: bool) {
+        *self.decoded.lock().unwrap().entry((kind, read)).or_default() += 1;
+    }
+
+    /// How many events of each kind off the subscription reached their decoder, by whether it
+    /// could read them.
+    pub fn events_decoded(&self) -> std::collections::BTreeMap<(u16, bool), u64> {
+        self.decoded.lock().unwrap().clone()
     }
 
     /// Rotate the seen_events dedup set (two-generation cleanup).
