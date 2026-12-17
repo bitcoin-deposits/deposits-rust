@@ -3579,18 +3579,6 @@ impl LedgerState {
             _ => {}
         }
 
-        // DEP-09 §Transfer ID: one lock for an id (until v10 a matter of policy alone). A Batch's
-        // operations are judged one by one above.
-        if let Some(pre) = pre_state.filter(|p| ruleset_one_pending_id(&p.active_ruleset_name)) {
-            let leaf = !matches!(operation, LedgerOperation::Batch(_));
-            if let Some(detail) = leaf.then(|| pre.pending_id_refusal(operation, |_| None)).flatten() {
-                violations.push(ConformanceViolation::ProtocolRule {
-                    rule: "one-pending-id",
-                    detail,
-                });
-            }
-        }
-
         // Lock-class operations must not be zero-amount. The state
         // machine accepts `lock(0)` silently, so conformance is the
         // gate that catches semantically empty locks.
@@ -4121,6 +4109,23 @@ impl LedgerState {
                         }
                     }
                 }
+            }
+        }
+
+        // DEP-09 §Transfer ID: one lock for an id (until v10 a matter of policy alone). A Batch's
+        // operations are judged one by one above. Last: a wallet that signed in the form of another
+        // ruleset is told that first.
+        if let Some(pre) = pre_state.filter(|p| ruleset_one_pending_id(&p.active_ruleset_name)) {
+            let leaf = !matches!(operation, LedgerOperation::Batch(_));
+            let why = || {
+                super::pending_ids::lock_id_refusal(&pre.ledger_id, operation)
+                    .or_else(|| pre.pending_id_refusal(operation, |_| None))
+            };
+            if let Some(detail) = leaf.then(why).flatten() {
+                violations.push(ConformanceViolation::ProtocolRule {
+                    rule: "one-pending-id",
+                    detail,
+                });
             }
         }
 

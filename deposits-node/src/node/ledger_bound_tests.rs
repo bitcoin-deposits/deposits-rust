@@ -120,6 +120,15 @@ fn transfer(amount: u64, nonce: u64) -> LedgerOperation {
     }
 }
 
+/// `op` under the id a lock has in `form`: from v10 the hash of its terms (DEP-09 §Transfer ID).
+fn under_its_id(mut op: LedgerOperation, form: BoundLedger) -> LedgerOperation {
+    let id = form.and_then(|l| deposits_core::types::lock_id(&l, &op));
+    if let (Some(id), LedgerOperation::TransferLock { transfer_id, .. }) = (id, &mut op) {
+        *transfer_id = id;
+    }
+    op
+}
+
 fn lock_request(op: &LedgerOperation, form: BoundLedger) -> serde_json::Value {
     transfer_lock_params(&sign_op(op.clone(), &key(0x55), form).unwrap())
 }
@@ -161,7 +170,7 @@ async fn a_transfer_signed_for_one_ledger_pays_nothing_on_another() {
         let (b, ib) = operator(&net, 2, &format!("bcrt1qb{ruleset}"), ruleset).await;
         let form = a.ledger(&ia).state.bound_ledger();
         assert_eq!(form.is_some(), v10);
-        let op = transfer(40_000, 1);
+        let op = under_its_id(transfer(40_000, 1), form);
         let LedgerOperation::TransferLock { transfer_id, .. } = &op else {
             unreachable!()
         };
@@ -223,17 +232,20 @@ async fn a_wallet_signs_again_when_its_ledger_moves_to_the_other_form() {
     assert_eq!(resign_ruleset(&e.to_string()), Some(V10), "{e}");
     assert_eq!(a.ledger(&ia).next_sequence(), before);
 
-    // Signed twice, recorded once; then the wallet knows.
+    // Signed again in the new form, and refused still: `send_signed` keeps the id its caller chose, and
+    // its callers watch that one. OPEN before v10 is declared: every wallet takes the id from the terms.
     assert_eq!(form_for(&ia), None);
-    let (r, n) = alice_pays(&net, &ia, stale).await;
-    assert!(r.success && n == 2, "{n}: {:?}", r.error);
+    let (r, n) = alice_pays(&net, &ia, stale.clone()).await;
+    let e = r.error.unwrap_or_default();
+    assert!(n == 2 && e.contains("LockIdMismatch: transfer_id"), "{n}: {e}");
     assert_eq!(form_for(&ia), Some(id));
-    let (r, n) = alice_pays(&net, &ia, transfer(1_000, 3)).await;
+    assert_eq!(a.ledger(&ia).next_sequence(), before);
+    let (r, n) = alice_pays(&net, &ia, under_its_id(stale, Some(id))).await;
     assert!(r.success && n == 1, "{n}: {:?}", r.error);
-    // What was served before the move, asked again in the new form, is the same operation.
+    // What was served before the move has another id in the new form: a replay of its nonce.
     let before = a.ledger(&ia).next_sequence();
-    let (r, _) = alice_pays(&net, &ia, first).await;
-    assert!(r.success, "{:?}", r.error);
+    let (r, _) = alice_pays(&net, &ia, under_its_id(first, Some(id))).await;
+    assert!(!r.success, "locked twice");
     assert_eq!(a.ledger(&ia).next_sequence(), before, "not appended again");
 
     // A ledger can go back (a member that does not declare v10 is seated).

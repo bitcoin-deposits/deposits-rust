@@ -13,6 +13,7 @@ mod conformance;
 mod core;
 mod ledger_state;
 mod pending_ids;
+pub use pending_ids::{lock_id, lock_id_refusal};
 mod quorum_member_response;
 mod serde_helpers;
 mod updates;

@@ -47,6 +47,92 @@ fn pending_id_of(op: &O) -> Option<(&'static str, [u8; 32], Option<DepositId>)> 
     })
 }
 
+/// DEP-09 §Transfer ID, `confirmed-vault-v10`: the id a `TransferLock` or `OnchainLock` on
+/// `ledger_id` must carry, `None` for any other operation: the tagged hash of its ledger-bound
+/// preimage (DEP-17, version `0x02`) without the argument that carries the id. Vector:
+/// `lock_ids.json`; cl-deposits' `lock-id`.
+pub fn lock_id(ledger_id: &[u8; 32], op: &O) -> Option<[u8; 32]> {
+    fn bytes(b: &[u8]) -> Vec<u8> {
+        [&(b.len() as u32).to_be_bytes()[..], b].concat()
+    }
+    fn int(n: u64) -> Vec<u8> {
+        [&[0][..], &u128::from(n).to_be_bytes()].concat()
+    }
+    let blob = |b: &[u8]| [&[3][..], &bytes(b)].concat();
+    let symbol = |s: &str| [&[6][..], &bytes(s.as_bytes())].concat();
+    // the arguments in the order of their names
+    let (deposit, args, nonce, expiry) = match op {
+        O::TransferLock {
+            transfer_nonce,
+            source_deposit_id,
+            destination_deposit_id,
+            amount,
+            fee,
+            completion_script,
+            timeout_height,
+            nonce,
+            expiry,
+            ..
+        } => {
+            let args = vec![
+                ("amount", int(*amount)),
+                ("completion_script", blob(completion_script.as_bytes())),
+                ("destination_deposit_id", blob(destination_deposit_id)),
+                ("fee", int(*fee)),
+                ("kind", symbol("transfer")),
+                ("timeout_height", int(u64::from(*timeout_height))),
+                ("transfer_nonce", blob(transfer_nonce)),
+            ];
+            (source_deposit_id, args, nonce, expiry)
+        }
+        O::OnchainLock {
+            deposit_id,
+            amount,
+            fee_sats,
+            destination_address,
+            nonce,
+            expiry,
+            ..
+        } => {
+            let args = vec![
+                ("amount", int(*amount)),
+                ("destination", blob(destination_address.as_bytes())),
+                ("fee", int(*fee_sats)),
+                ("kind", symbol("onchain")),
+            ];
+            (deposit_id, args, nonce, expiry)
+        }
+        _ => return None,
+    };
+    let mut p = vec![2];
+    p.extend_from_slice(ledger_id);
+    p.extend_from_slice(deposit);
+    p.extend_from_slice(&[0; 16]);
+    p.extend(bytes(b"spend"));
+    p.extend((args.len() as u32).to_be_bytes());
+    for (name, value) in args {
+        p.extend(bytes(name.as_bytes()));
+        p.extend(value);
+    }
+    p.extend(nonce.to_be_bytes());
+    p.extend(expiry.to_be_bytes());
+    let tag = sha256::Hash::hash(b"dep17/lock-id").to_byte_array();
+    Some(sha256::Hash::hash(&[&tag[..], &tag, &p].concat()).to_byte_array())
+}
+
+/// Why the id of the lock `op` is not the hash of its terms.
+pub fn lock_id_refusal(ledger_id: &[u8; 32], op: &O) -> Option<String> {
+    let want = lock_id(ledger_id, op)?;
+    let (kind, id, _) = pending_id_of(op)?;
+    (id != want).then(|| {
+        format!(
+            "LockIdMismatch: {kind} {} is not the hash of the lock's terms, {}",
+            hex::encode(id),
+            hex::encode(want)
+        )
+    })
+}
+
 impl LedgerState {
     /// The deposit whose pending lock has `id`.
     fn pending_holder(&self, kind: &str, id: &[u8; 32]) -> Option<DepositId> {
@@ -214,10 +300,29 @@ mod tests {
                     continue; // its operations are judged one by one, each like these
                 }
                 let found = (pre.check_conformance(&op, Some(&pre), &authorizer, 1000).iter())
-                    .any(|v| v.to_string().contains("PendingIdTaken"));
-                let taken = (c["refusal"].as_str()).is_some_and(|r| r.starts_with("PendingIdTaken"));
+                    .map(|v| v.to_string())
+                    .any(|v| v.contains("PendingIdTaken") || v.contains("LockIdMismatch"));
+                // (the vector's ids are no hashes)
+                let taken = (c["refusal"].as_str()).is_some_and(|r| r.starts_with("PendingIdTaken"))
+                    || lock_id(&[0; 32], &op).is_some();
                 assert_eq!(found, judged && taken, "{} under {ruleset}", c["name"]);
             }
         }
+    }
+
+    #[test]
+    fn a_locks_id_is_the_hash_of_its_terms() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/lock_ids.json")).unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        for c in cases {
+            let op = O::tlv_decode(&bytes(&c["operation"])).unwrap();
+            let ledger: [u8; 32] = bytes(&c["ledger_id"]).try_into().unwrap();
+            let id = lock_id(&ledger, &op).map(hex::encode);
+            assert_eq!(id.as_deref(), c["lock_id"].as_str(), "{}", c["name"]);
+            let why = lock_id_refusal(&ledger, &op);
+            assert_eq!(why.as_deref(), c["refusal"].as_str(), "{}", c["name"]);
+        }
+        assert_eq!(cases.len(), 12);
     }
 }
