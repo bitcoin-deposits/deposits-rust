@@ -120,6 +120,8 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
             .unwrap()
     };
     give(&s.net.relay, (0..3_000).map(junk).collect());
+    // a page is what a relay gives, not what is asked for
+    cap(&s.net.relay, 500);
     s.mine(1);
     let armed = |ups: &[deposits_core::SignedLedgerUpdate]| {
         let mut who: Vec<_> = ups
@@ -136,6 +138,9 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
         let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
         assert_eq!(armed(&ups), honest, "one reading for all");
     }
+    // what a ruleset whose entries need no grounds asks for
+    let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
+    assert!(found.await.is_some());
     let (tx, h) = s.confiscate(0).await;
     let judge = s.net.node(77).await;
     assert!(s.excused(&judge, &tx, h).await);

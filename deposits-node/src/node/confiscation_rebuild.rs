@@ -23,6 +23,10 @@ use super::armers::{
 };
 use crate::chain_backend::ChainBackend;
 
+/// How far above our tip a `DisputeEnter` may be dated for us to wait for it: as far as a cosigner lets
+/// any update be dated (DEP-02). Beyond it an entry is not waited for, or one could hold us up for good.
+const AHEAD: u32 = 6;
+
 /// The relay's updates of `ledger_id` reduced to what the dispute is: the ledger's chain (every
 /// custodian's part of it, [`Custody`]) by its hash links from the `LedgerOpen` that derives the id, until it forks (an
 /// equivocation: every dispute forks before its fault), then each disputant's own updates past
@@ -891,6 +895,40 @@ impl crate::node::Node {
         out
     }
 
+    /// Why nobody builds or signs a confiscation yet, or `None`. The block a spend confirms in lies
+    /// above our tip, and a judge counts every entry dated up to it: while an entry dated within the
+    /// next [`AHEAD`] blocks would move the fork point, the shape or who is accused, the spend we would
+    /// build now is not the one a judge rebuilds. It ends: once the chain reaches that entry both
+    /// readings have it, and only so many can change anything.
+    pub(super) async fn entry_ahead(&self, updates: &[SignedLedgerUpdate]) -> Option<String> {
+        let tip = self.tip()?;
+        let ahead = |u: &SignedLedgerUpdate| {
+            u.block_height > tip
+                && u.block_height <= tip.saturating_add(AHEAD)
+                && deposits_core::vault_spend::op_is(&u.message, 54)
+        };
+        if !updates.iter().any(ahead) {
+            return None;
+        }
+        let mut read = Vec::new();
+        for closes in [tip, tip.saturating_add(AHEAD)] {
+            let first = dispute_readings(updates, None, Some(closes), None)
+                .ok()
+                .and_then(|r| r.into_iter().next());
+            read.push(match first {
+                None => None,
+                Some(r) => {
+                    let grounds = Box::pin(self.grounds_verdicts(&r.counted)).await;
+                    let accused = super::armers::dispute_accused_keys(&r.counted, &grounds);
+                    Some((r.fork, grounds.respectful().map(|s| s.ok()), accused))
+                }
+            });
+        }
+        (read[0] != read[1]).then(|| {
+            format!("not yet: an entry dated within {AHEAD} blocks above {tip} changes the dispute")
+        })
+    }
+
     /// The dispute we would confiscate now, from `updates` (every signer's): the arms our cut
     /// takes, the dispute they chain to, and its grounds. The cut is taken again there, since
     /// what a pledge must cover is read at its fork point, until it keeps every arm it names. With
@@ -911,11 +949,23 @@ impl crate::node::Node {
         String,
     > {
         let chain = self.wallet.chain_backend();
-        let mut now = dispute_in_force(updates, None, self.tip());
+        // Read as a judge would if the spend confirmed now: nothing dated above our tip counts.
+        let tip = self.tip();
+        if tip.is_none() {
+            return Err(format!(
+                "{}the chain's height was not read",
+                super::armers::UNREAD
+            ));
+        }
+        if let Some(why) = self.entry_ahead(updates).await {
+            return Err(why);
+        }
+        let mut now = dispute_in_force(updates, tip, tip);
         let mut grounds = Box::pin(self.grounds_verdicts(&now)).await;
         let mut manifest: Vec<NamedArm> = Vec::new();
         loop {
-            let cut = super::armers::eligible_armers_grounded(&*chain, &now, None, &grounds);
+            let cut =
+                super::armers::eligible_armers_grounded_at(&*chain, &now, None, tip, &grounds);
             let arms = match &cut {
                 Ok(set) => super::armers::manifest_of(&set.participants),
                 Err(e) if e.contains(super::armers::UNREAD) => return Err(e.clone()),
@@ -929,14 +979,14 @@ impl crate::node::Node {
             }
             manifest = arms;
             let Some(d) = self
-                .named_disputes(updates, std::slice::from_ref(&manifest), None)
+                .named_disputes(updates, std::slice::from_ref(&manifest), tip)
                 .await
                 .into_iter()
                 .next()
             else {
                 return Ok((now, grounds, Vec::new()));
             };
-            if let Some(why) = named_below_own_promise(updates, &d.reading, self.tip()) {
+            if let Some(why) = named_below_own_promise(updates, &d.reading, tip) {
                 return Err(why);
             }
             (now, grounds) = (d.updates, d.grounds);
@@ -981,7 +1031,7 @@ impl crate::node::Node {
     /// alone by our own signatures. [`outrun_until`] bounds it. Mirrors cl's `outrun-hold`.
     fn outrun_hold(&self, updates: &[SignedLedgerUpdate]) -> Option<String> {
         // over every entry, armed or not: a manifest names only those that armed
-        let reading = &dispute_readings(updates, None, None, self.tip())
+        let reading = &dispute_readings(updates, None, self.tip(), self.tip())
             .ok()?
             .into_iter()
             .next()?;
@@ -1051,15 +1101,25 @@ impl crate::node::Node {
         ),
         String,
     > {
-        manifest_scope(updates, manifest, None)
+        let tip = self.tip();
+        if tip.is_none() {
+            return Err(format!(
+                "{}the chain's height was not read",
+                super::armers::UNREAD
+            ));
+        }
+        if let Some(why) = self.entry_ahead(updates).await {
+            return Err(why);
+        }
+        manifest_scope(updates, manifest, tip)
             .map_err(|e| format!("the proposal's arm manifest names no dispute we hold: {e}"))?;
         let d = self
-            .named_disputes(updates, &[manifest.to_vec()], None)
+            .named_disputes(updates, &[manifest.to_vec()], tip)
             .await
             .into_iter()
             .next()
             .ok_or("the proposal's arm manifest names an arm we do not hold, or no dispute")?;
-        if let Some((seq, hash)) = supported_fork(updates, self.tip()) {
+        if let Some((seq, hash)) = supported_fork(updates, tip) {
             if d.reading.fork != (seq, hash) {
                 return Err(format!(
                     "the proposal forks from {}; an entry we hold names {seq}, on a chain its \
@@ -1071,11 +1131,12 @@ impl crate::node::Node {
         if let Some(why) = self.outrun_hold(updates) {
             return Err(why);
         }
-        if let Some(why) = named_below_own_promise(updates, &d.reading, self.tip()) {
+        if let Some(why) = named_below_own_promise(updates, &d.reading, tip) {
             return Err(why);
         }
         let chain = self.wallet.chain_backend();
-        let taken = super::armers::eligible_armers_grounded(&*chain, &d.updates, None, &d.grounds)?;
+        let taken =
+            super::armers::eligible_armers_grounded_at(&*chain, &d.updates, None, tip, &d.grounds)?;
         if taken.participants.len() != manifest.len() {
             return Err(format!(
                 "the proposal names {} arms; {} are participants",
@@ -1083,9 +1144,9 @@ impl crate::node::Node {
                 taken.participants.len()
             ));
         }
-        let ours = dispute_in_force(updates, None, self.tip());
+        let ours = dispute_in_force(updates, tip, tip);
         let grounds = Box::pin(self.grounds_verdicts(&ours)).await;
-        let ours = super::armers::eligible_armers_grounded(&*chain, &ours, None, &grounds)?;
+        let ours = super::armers::eligible_armers_grounded_at(&*chain, &ours, None, tip, &grounds)?;
         if let Some(a) = ours
             .participants
             .iter()

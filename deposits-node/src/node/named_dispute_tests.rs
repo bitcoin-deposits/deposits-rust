@@ -2027,3 +2027,211 @@ async fn the_cost_of_the_most_outcomes() {
         );
     }
 }
+
+/// Member `i` enters the lapsed quorum at `lvs` by hand and arms, both dated `at`.
+async fn arms_by_hand(s: &Spread, i: usize, lvs: u64, at: u32) {
+    let by = &s.ms[i].kp;
+    let (tip, hash) = s.ms[i].node.wallet.fetch_block_info().unwrap();
+    let coin = s.net.chain.fund(s.ms[i].script(), 70_000_000);
+    let target = bitcoin::Address::from_script(&s.ms[i].script(), bitcoin::Network::Regtest);
+    let mut c = Chain {
+        updates: s.chain.updates[..=lvs as usize].to_vec(),
+        ..s.chain.clone()
+    };
+    c.push(
+        by,
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: lvs,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: Some(hash),
+            anchor_block_height: Some(tip),
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        at,
+        &[],
+    );
+    c.push(
+        by,
+        LedgerOperation::DisputeArmed {
+            armed_block: at,
+            commitment_hash: [7; 20],
+            target_reserves: target.unwrap().to_string(),
+            replacement_collateral: Some(deposits_core::messages::ReplacementCollateral {
+                txid: coin.txid.to_byte_array(),
+                vout: coin.vout,
+                amount: 70_000_000,
+            }),
+            rearm_round: None,
+        },
+        at,
+        &[],
+    );
+    for u in &c.updates[lvs as usize + 1..] {
+        s.publish(&s.ms[i], u).await;
+    }
+    s.settle().await;
+}
+
+/// A judge counts nothing dated above the spend's block. Builders and voters did: one member whose arm
+/// was dated ahead of the chain was in the lottery, no judge could rebuild the spend, and its honest
+/// signers were convicted at the lapse (found 2026-12-17, live until then). As cl-deposits' gate
+/// "nothing dated above our tip is in what we build or sign".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_arm_dated_ahead_of_the_chain_is_in_no_lottery() {
+    for ahead in [0, 2000] {
+        let s = Spread::new().await;
+        for i in 0..2 {
+            s.dispute(i, s.tip).await;
+        }
+        s.mine(1);
+        arms_by_hand(&s, 2, s.tip, s.net.chain.tip() + ahead).await;
+        let n = &s.ms[0].node;
+        let ups = n.fetch_dispute_whole(&s.id).await.unwrap();
+        let arms = n.dispute_to_confiscate(&ups).await.unwrap().2;
+        assert_eq!(arms.len(), if ahead == 0 { 3 } else { 2 });
+        // what a build from before proposed
+        let all: Vec<_> = (ups.iter())
+            .filter(|u| deposits_core::vault_spend::op_is(&u.message, 57))
+            .map(|u| (u.operator_id, u.sequence_number, Some(u.operator_digest())))
+            .collect();
+        assert_eq!(all.len(), 3);
+        let vote = s.ms[1].node.dispute_proposed(&ups, &all).await;
+        assert_eq!(vote.is_ok(), ahead == 0, "{:?}", vote.err());
+        // one signature is enough: its builder answers for the spend alone
+        s.mine(760);
+        let (tx, h) = s.confiscate(0).await;
+        let judge = s.net.node(77).await;
+        assert!(s.excused(&judge, &tx, h).await, "{ahead} ahead");
+        assert!(!convicts(&s, &judge, &tx, h, &s.ms[0]).await);
+    }
+}
+
+/// The block a spend confirms in lies above the tip it is built at, and a judge counts the entries up to
+/// it: while one dated a few blocks ahead would change the dispute, nobody builds or signs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_dated_a_few_blocks_ahead_is_waited_for() {
+    for (ahead, lvs_up, waits) in [(3, true, true), (3, false, false), (7, true, false)] {
+        let s = Spread::new().await;
+        for i in 0..2 {
+            s.dispute(i, s.low).await;
+        }
+        let lvs = if lvs_up { s.tip } else { s.low };
+        arms_by_hand(&s, 2, lvs, s.net.chain.tip() + 1 + ahead).await;
+        let n = &s.ms[0].node;
+        let ups = n.fetch_dispute_whole(&s.id).await.unwrap();
+        let built = |r: Result<(_, _, Vec<_>), String>| r.map(|d| d.2.len());
+        let now = built(n.dispute_to_confiscate(&ups).await);
+        println!("{ahead} ahead, higher: {lvs_up}: {now:?}");
+        assert_eq!(now.as_ref().is_err_and(|e| e.contains("not yet")), waits);
+        s.mine(ahead);
+        let then = built(n.dispute_to_confiscate(&ups).await);
+        assert!(
+            !then.as_ref().is_err_and(|e| e.contains("not yet")),
+            "{then:?}"
+        );
+    }
+}
+
+/// Past `quorum_expiry + 720` one member's cosignature is enough to change the quorum, so the operator
+/// and one member date such a change there while the chain is short of it, and that member enters on it.
+/// Built one block before and confirmed at that height, the spend is still the one a judge rebuilds: the
+/// arms it names chain to the entries it was built from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quorum_change_dated_ahead_moves_no_spend() {
+    const LAST: u32 = 1000 + 720;
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let mut beside = s.chain.clone();
+    let out = LedgerOperation::QuorumRemoveMember {
+        quorum_member: s.ms[0].pk(),
+        operator_signature: [0; 64],
+    };
+    beside.push(&kp(1), out, LAST, &[&s.ms[2].kp]);
+    let change = beside.updates.last().unwrap().clone();
+    s.publish(&s.ms[2], &change).await;
+    let by = &s.ms[2].kp;
+    beside.push(
+        by,
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: s.tip + 1,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        s.net.chain.tip(),
+        &[],
+    );
+    let enter = beside.updates.last().unwrap().clone();
+    s.publish(&s.ms[2], &enter).await;
+    s.settle().await;
+    s.mine(LAST - 1 - s.net.chain.tip());
+    let n = &s.ms[0].node;
+    let ups = n.fetch_all_ledger_updates_paginated(&s.id).await;
+    for u in [&change, &enter] {
+        assert!(ups.iter().any(|x| x.chain_hash() == u.chain_hash()));
+    }
+    let fork = |closes| {
+        let r = deposits_core::fork_support::dispute_readings(&ups, None, Some(closes), None);
+        r.unwrap()[0].fork.0
+    };
+    assert_eq!((fork(LAST - 1), fork(LAST)), (s.tip, s.tip + 1));
+    let (tx, h) = s.confiscate(0).await;
+    assert_eq!(h, LAST);
+    let judge = s.net.node(77).await;
+    assert!(s.excused(&judge, &tx, h).await);
+    assert!(!convicts(&s, &judge, &tx, h, &s.ms[0]).await);
+}
+
+/// The operator signs one more update past the dispute's fork point, with nobody's cosignature. Every
+/// voter took that for the chain's tip, found the entries stale and the dispute without evidence, and
+/// nobody confiscated while more than one signature was needed (found 2026-12-17, live until then).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_the_operator_signs_alone_stops_no_confiscation() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let mut past = s.chain.clone();
+    let op = super::fork_support_tests::credit(97, 1)[0].clone();
+    let op = state(&past).fill_balance_commitments_at(op, s.net.chain.tip());
+    past.push(&kp(1), op, s.net.chain.tip(), &[]);
+    s.publish(&s.ms[0], past.updates.last().unwrap()).await;
+    s.settle().await;
+    // what a ruleset whose entries need no grounds asks for
+    let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
+    assert!(found.await.is_some());
+    let (tx, h) = s.confiscate(0).await;
+    assert_eq!(tx.lock_time.to_consensus_u32(), 0, "by its majority");
+    let judge = s.net.node(77).await;
+    assert!(s.excused(&judge, &tx, h).await);
+}
+
+/// The entries of this dispute are dated 1011: the same five tips as in cl-deposits'
+/// confiscation-vote-test.lisp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn entries_a_few_blocks_ahead_are_waited_for_in_both() {
+    for (tip, waits) in [
+        (1004, false),
+        (1005, true),
+        (1010, true),
+        (1011, false),
+        (1013, false),
+    ] {
+        let mut v: serde_json::Value = serde_json::from_str(PROPOSAL).unwrap();
+        v["height"] = tip.into();
+        let r = Recorded::read(&v.to_string()).await;
+        let m = r.member(0).await;
+        assert_eq!(
+            m.node.entry_ahead(&r.ups).await.is_some(),
+            waits,
+            "at {tip}"
+        );
+    }
+}
