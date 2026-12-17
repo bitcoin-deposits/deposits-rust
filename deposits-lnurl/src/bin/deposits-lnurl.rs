@@ -30,7 +30,7 @@
 use axum::{
     extract::{Host, Path, Query, State},
     http::StatusCode,
-    response::{Html, Json},
+    response::{Html, IntoResponse, Json, Redirect},
     routing::get,
     Router,
 };
@@ -48,6 +48,7 @@ struct AppState {
     keys: Keys,
     client: Client,
     domain: String,
+    web_dir: String,
     min_msats: u64,
     max_msats: u64,
     /// Pending make_invoice requests: request_event_id → oneshot sender
@@ -271,24 +272,73 @@ fn extract_ledger_from_host(host: &str, base_domain: &str) -> Option<String> {
     std::env::var("LNURL_DEFAULT_LEDGER").ok()
 }
 
+/// What a host name serves. The web wallet keeps its seed where any page of its origin can read it, so
+/// no other page is served there, and the wallet nowhere else.
+#[derive(Debug, PartialEq)]
+enum Site {
+    Wallet,
+    Explorer,
+    /// Development: the gateway's own name is localhost, and so is the one asked for.
+    Both,
+}
+
+fn site(host: &str, domain: &str) -> Site {
+    let name = |h: &str| h.split(':').next().unwrap_or(h).to_lowercase();
+    let local = |h: &str| h == "localhost" || h == "127.0.0.1";
+    let (host, domain) = (name(host), name(domain));
+    if host.starts_with("wallet.") {
+        Site::Wallet
+    } else if local(&host) && local(&domain) {
+        Site::Both
+    } else {
+        Site::Explorer
+    }
+}
+
+/// `/name.js` or `/vendor/name.js`, spelled plainly: a file the pages load, and no page.
+fn is_script(path: &str) -> bool {
+    let name = path.strip_prefix("/vendor/").or(path.strip_prefix("/"));
+    name.and_then(|n| n.strip_suffix(".js")).is_some_and(|n| {
+        n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    })
+}
+
+/// Before every route: the wallet's host has the wallet, and nothing else.
+async fn keep_the_wallet_apart(
+    State(state): State<Arc<AppState>>,
+    Host(host): Host,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    match site(&host, &state.domain) {
+        Site::Both => next.run(request).await,
+        Site::Wallet => match path {
+            "/" | "/wallet" | "/index.html" => Html(assets().wallet_index).into_response(),
+            _ if is_script(path) => next.run(request).await,
+            _ => StatusCode::NOT_FOUND.into_response(),
+        },
+        Site::Explorer => match path {
+            "/wallet" | "/index.html" => {
+                Redirect::temporary(&format!("//wallet.{}/", state.domain)).into_response()
+            }
+            _ => next.run(request).await,
+        },
+    }
+}
+
 /// GET /
 ///
 /// Hostname-aware index. Routes:
-///   - `wallet.<basedomain>` → web wallet (deposit / pay / withdraw UI)
+///   - `wallet.<basedomain>` → web wallet (`keep_the_wallet_apart`)
 ///   - `explorer.<basedomain>` → overview page (operators + ledgers)
 ///   - `<bech32_or_hex>.<basedomain>` → per-ledger detail page
-///   - anything else (including localhost dev URLs) → overview by
-///     default; user can navigate to `/wallet` or `/ledger` for the
-///     other surfaces with an explicit `#ledger=<id>` override.
+///   - anything else (including localhost dev URLs) → overview
 async fn root_index(State(state): State<Arc<AppState>>, Host(host): Host) -> Html<&'static str> {
     let host_no_port = host.split(':').next().unwrap_or(&host);
-    if host_no_port.starts_with("wallet.") {
-        return Html(assets().wallet_index);
-    }
-    if host_no_port.starts_with("explorer.") {
-        return Html(assets().explorer_overview);
-    }
-    if extract_ledger_from_host(&host, &state.domain).is_some() {
+    if !host_no_port.starts_with("explorer.")
+        && extract_ledger_from_host(&host, &state.domain).is_some()
+    {
         return Html(assets().explorer_ledger);
     }
     Html(assets().explorer_overview)
@@ -352,7 +402,7 @@ async fn explorer_live() -> Html<&'static str> {
 
 /// GET /wallet
 ///
-/// Always serves the web wallet regardless of Host. Symmetric with
+/// The web wallet, in development (elsewhere: `keep_the_wallet_apart`). Symmetric with
 /// `/explorer` and `/ledger` for dev URLs.
 async fn wallet_index() -> Html<&'static str> {
     Html(assets().wallet_index)
@@ -417,6 +467,27 @@ fn web_assets_service(
 ) -> tower_http::services::ServeDir<tower_http::services::ServeDir> {
     use tower_http::services::ServeDir;
     ServeDir::new(dir.join("wallet")).fallback(ServeDir::new(dir.join("explorer")))
+}
+
+/// What no route has: a file of the site asked for.
+async fn web_file(
+    State(state): State<Arc<AppState>>,
+    Host(host): Host,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use tower::ServiceExt;
+    use tower_http::services::ServeDir;
+    let dir = std::path::Path::new(&state.web_dir);
+    let path = request.uri().path();
+    let found = match site(&host, &state.domain) {
+        Site::Wallet => ServeDir::new(dir.join("wallet")).oneshot(request).await,
+        // The scripts both use are under wallet/; its service worker and its page are not for here.
+        Site::Explorer if path == "/sw.js" || !is_script(path) => {
+            ServeDir::new(dir.join("explorer")).oneshot(request).await
+        }
+        _ => web_assets_service(dir).oneshot(request).await,
+    };
+    found.into_response()
 }
 
 static ASSETS: std::sync::OnceLock<StaticAssets> = std::sync::OnceLock::new();
@@ -1131,6 +1202,47 @@ async fn handle_ledger_update_event(state: &AppState, event: &Event) {
 // Main
 // ============================================================================
 
+fn routes(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/.well-known/lnurlp/:deposit_id", get(lnurlp_metadata))
+        .route("/lnurl/callback/:deposit_id", get(lnurlp_callback))
+        // Same-origin "request to pay": page + its invoice-creation API.
+        .route("/request-payment", get(request_payment_page))
+        .route("/api/request-payment", get(request_payment_invoice))
+        // Explorer + wallet pages — Host-aware default plus explicit
+        // paths for dev. HTML is loaded from DEPOSITS_WEB_DIR at startup
+        // (see StaticAssets). See the handler docs for routing rules.
+        .route("/", get(root_index))
+        .route("/ledger", get(explorer_ledger))
+        .route("/explorer", get(explorer_overview))
+        // Top-nav section URLs. `nodes` and `ledgers` both serve the
+        // operators+ledgers overview for now (forward-compatible: when those
+        // views split, only these handlers change, not the nav).
+        .route("/nodes", get(explorer_overview))
+        .route("/ledgers", get(explorer_overview))
+        .route("/update", get(explorer_update))
+        .route("/deposit", get(explorer_deposit))
+        .route("/deposits", get(explorer_deposits))
+        .route("/live", get(explorer_live))
+        .route("/wallet", get(wallet_index))
+        // Everything else (sw.js, tlv-catalog.js, vendor/*, the explorer's
+        // shared.js) is a static file under deposits-web/. Serve the
+        // directory rather than hand-wiring a route per asset — adding a
+        // vendor file is now just dropping it in the tree.
+        .fallback(web_file)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            keep_the_wallet_apart,
+        ))
+        // Compress text responses (HTML + JS) per the client's
+        // Accept-Encoding (br/gzip). The UI is mostly large text assets
+        // (index.html ~280KB, jsqr.js ~320KB); uncompressed they saturate
+        // the HTTP/2 connection-level flow-control window so sibling
+        // requests stall waiting for first byte. Shrinks the payload ~4-5x.
+        .layer(tower_http::compression::CompressionLayer::new())
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     deposits_nostr::install_default_crypto_provider();
@@ -1178,6 +1290,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("deposits-lnurl starting");
     log::info!("  pubkey: {}", keys.public_key().to_bech32()?);
     log::info!("  domain: {}", domain);
+    if site(&domain, &domain) != Site::Both {
+        log::info!(
+            "  web wallet: at wallet.{domain} and nowhere else. That name has to lead here too, or \
+             there is no web wallet. Every other name has the explorer and the LNURL paths."
+        );
+    }
     log::info!("  relays: {:?}", relay_urls);
     log::info!("  limits: {}-{} sats", min_sats, max_sats);
     log::info!(
@@ -1211,6 +1329,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         keys,
         client,
         domain,
+        web_dir: asset_dir,
         min_msats: min_sats * 1000,
         max_msats: max_sats * 1000,
         pending: Mutex::new(HashMap::new()),
@@ -1224,43 +1343,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listen_for_responses(listener_state).await;
     });
 
-    // Build HTTP routes
-    let app = Router::new()
-        .route("/.well-known/lnurlp/:deposit_id", get(lnurlp_metadata))
-        .route("/lnurl/callback/:deposit_id", get(lnurlp_callback))
-        // Same-origin "request to pay": page + its invoice-creation API.
-        .route("/request-payment", get(request_payment_page))
-        .route("/api/request-payment", get(request_payment_invoice))
-        // Explorer + wallet pages — Host-aware default plus explicit
-        // paths for dev. HTML is loaded from DEPOSITS_WEB_DIR at startup
-        // (see StaticAssets). See the handler docs for routing rules.
-        .route("/", get(root_index))
-        .route("/ledger", get(explorer_ledger))
-        .route("/explorer", get(explorer_overview))
-        // Top-nav section URLs. `nodes` and `ledgers` both serve the
-        // operators+ledgers overview for now (forward-compatible: when those
-        // views split, only these handlers change, not the nav).
-        .route("/nodes", get(explorer_overview))
-        .route("/ledgers", get(explorer_overview))
-        .route("/update", get(explorer_update))
-        .route("/deposit", get(explorer_deposit))
-        .route("/deposits", get(explorer_deposits))
-        .route("/live", get(explorer_live))
-        .route("/wallet", get(wallet_index))
-        // Everything else (sw.js, tlv-catalog.js, vendor/*, the explorer's
-        // shared.js) is a static file under deposits-web/. Serve the
-        // directory rather than hand-wiring a route per asset — adding a
-        // vendor file is now just dropping it in the tree. Wallet assets
-        // live under `wallet/`; the explorer's `shared.js` lives under
-        // `explorer/`, so fall back there for paths not found in wallet/.
-        .fallback_service(web_assets_service(std::path::Path::new(&asset_dir)))
-        // Compress text responses (HTML + JS) per the client's
-        // Accept-Encoding (br/gzip). The UI is mostly large text assets
-        // (index.html ~280KB, jsqr.js ~320KB); uncompressed they saturate
-        // the HTTP/2 connection-level flow-control window so sibling
-        // requests stall waiting for first byte. Shrinks the payload ~4-5x.
-        .layer(tower_http::compression::CompressionLayer::new())
-        .with_state(state);
+    let app = routes(state);
 
     log::info!("Listening on {}", listen);
     let listener = tokio::net::TcpListener::bind(&listen).await?;
@@ -1311,6 +1394,113 @@ mod static_asset_tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "missing asset");
+    }
+}
+
+/// The wallet's seed is readable by every page of its origin: on 2026-12-17 one advertisement, shown by
+/// the explorer on the wallet's host, took it.
+#[cfg(test)]
+mod one_site_a_host_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use tower::ServiceExt;
+
+    const PAGES: [&str; 8] =
+        ["/ledger", "/explorer", "/nodes", "/ledgers", "/update", "/deposit", "/deposits", "/live"];
+
+    fn gateway(domain: &str) -> Router {
+        let web = concat!(env!("CARGO_MANIFEST_DIR"), "/../deposits-web");
+        ASSETS.get_or_init(|| StaticAssets::load(std::path::Path::new(web)));
+        let keys = Keys::generate();
+        routes(Arc::new(AppState {
+            client: Client::new(keys.clone()),
+            keys,
+            domain: domain.into(),
+            web_dir: web.into(),
+            min_msats: 1,
+            max_msats: 1,
+            pending: Default::default(),
+            ledger_info: Default::default(),
+            pending_zaps: Default::default(),
+        }))
+    }
+
+    /// What `host` answers to `path`: the wallet's page, another, somewhere else, or its status.
+    async fn at(app: &Router, host: &str, path: &str) -> String {
+        let ask = Request::builder().uri(path).header("host", host).body(Body::empty()).unwrap();
+        let r = app.clone().oneshot(ask).await.unwrap();
+        if let Some(to) = r.headers().get(header::LOCATION) {
+            return to.to_str().unwrap().into();
+        }
+        let status = r.status();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        match status {
+            StatusCode::OK if body.contains("<title>Deposits Wallet") => "wallet".into(),
+            StatusCode::OK if body.contains("<title>") => "other page".into(),
+            StatusCode::OK => "file".into(),
+            s => s.as_u16().to_string(),
+        }
+    }
+
+    const WALLET: [&str; 3] = ["/", "/wallet", "/index.html"];
+    /// Other spellings of a page's name, and what else lies in the directories.
+    const ODD: [&str; 12] = [
+        "/%69ndex.html", "//index.html", "/./index.html", "/vendor/../index.html", "/index.html/",
+        "/vendor/%2e%2e/index.html", "/ledger.html", "/explorer.html", "/explorer/ledger.html",
+        "/tests/browser/harness.html", "/package.json", "/nothing",
+    ];
+
+    #[tokio::test]
+    async fn the_wallets_host_has_the_wallet_and_nothing_else() {
+        let app = gateway("example.com");
+        for host in ["wallet.example.com", "WALLET.example.com:443", "wallet.localhost:3000"] {
+            for path in WALLET {
+                assert_eq!(at(&app, host, path).await, "wallet", "{host}{path}");
+            }
+            for path in ["/sw.js", "/tlv-catalog.js", "/vendor/dep17.js"] {
+                assert_eq!(at(&app, host, path).await, "file", "{host}{path}");
+            }
+            let lnurl = ["/shared.js", "/request-payment", "/api/request-payment", "/.well-known/lnurlp/x", "/lnurl/callback/x"];
+            for path in PAGES.iter().chain(&lnurl).chain(&ODD) {
+                assert_eq!(at(&app, host, path).await, "404", "{host}{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_other_host_has_the_wallet() {
+        let app = gateway("example.com");
+        let ledger = format!("{}.example.com", "ab".repeat(32));
+        // the last two: what a proxy that passes no Host on makes of every name
+        let hosts = ["example.com", "explorer.example.com", "www.example.com", &ledger, "203.0.113.7", "127.0.0.1:3000", "localhost:3000"];
+        for host in hosts {
+            for path in ["/wallet", "/index.html"] {
+                assert_eq!(at(&app, host, path).await, "//wallet.example.com/", "{host}{path}");
+            }
+            for path in PAGES.iter().chain(&["/", "/request-payment"]) {
+                assert_eq!(at(&app, host, path).await, "other page", "{host}{path}");
+            }
+            for path in ["/shared.js", "/tlv-catalog.js", "/vendor/noble-curves-secp256k1.js", "/vendor/qrcode-generator.js"] {
+                assert_eq!(at(&app, host, path).await, "file", "{host}{path}");
+            }
+            assert_eq!(at(&app, host, "/sw.js").await, "404", "{host}");
+            for path in ODD {
+                assert_ne!(at(&app, host, path).await, "wallet", "{host}{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn in_development_localhost_has_both() {
+        let app = gateway("localhost:3000");
+        for host in ["localhost:3000", "127.0.0.1:3000"] {
+            assert_eq!(at(&app, host, "/wallet").await, "wallet");
+            assert_eq!(at(&app, host, "/ledger").await, "other page");
+        }
+        assert_eq!(at(&app, "192.168.1.4:3000", "/wallet").await, "//wallet.localhost:3000/");
+        assert_eq!(at(&app, "wallet.localhost:3000", "/ledger").await, "404");
     }
 }
 

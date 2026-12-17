@@ -18,6 +18,7 @@ axum = "0.7"
 # dropping it in the directory. Compression (gzip/br) is a big win for the
 # UI: index.html is ~280KB and jsqr.js ~320KB uncompressed, which otherwise
 # saturate the HTTP/2 connection window and stall sibling requests.
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compression-br"] }
 
 # Pulled in for the rustls `install_default_crypto_provider()` helper —
@@ -46,8 +47,6 @@ env_logger = "0.10"
 sha2 = "0.10"
 
 [dev-dependencies]
-# oneshot() for driving the static-file service in tests without a socket.
-tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 
 [lints]
