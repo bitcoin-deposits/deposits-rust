@@ -2596,6 +2596,14 @@ impl<'a> OperatorIndex<'a> {
         OperatorIndex { by_hash, by_seq }
     }
 
+    /// The sequences it holds updates at, in order. Never every number up to the highest: anyone
+    /// signs an update at 2^64 - 2.
+    fn seqs(&self) -> Vec<u64> {
+        let mut seqs: Vec<u64> = self.by_seq.keys().copied().collect();
+        seqs.sort_unstable();
+        seqs
+    }
+
     fn at_seq(&self, seq: u64) -> impl Iterator<Item = &'a crate::types::SignedLedgerUpdate> + '_ {
         self.by_seq.get(&seq).into_iter().flatten().copied()
     }
@@ -2653,8 +2661,7 @@ impl<'a> OperatorIndex<'a> {
         let mut bound = self.bound_hashes(ledger_id);
         if let Some(cp) = root {
             let mut from_cp = std::collections::HashSet::from([cp.chain_tip_hash]);
-            let max = self.by_seq.keys().copied().max().unwrap_or(0);
-            for seq in cp.sequence.saturating_add(1)..=max {
+            for seq in self.seqs().into_iter().filter(|s| *s > cp.sequence) {
                 for u in self.at_seq(seq) {
                     if from_cp.contains(&u.previous_hash) {
                         from_cp.insert(u.chain_hash());
@@ -2742,8 +2749,7 @@ impl<'a> OperatorIndex<'a> {
 
     fn bound_hashes(&self, ledger_id: &[u8; 32]) -> std::collections::HashSet<[u8; 32]> {
         let mut bound = std::collections::HashSet::new();
-        let max = self.by_seq.keys().copied().max().unwrap_or(0);
-        for seq in 0..=max {
+        for seq in self.seqs() {
             for u in self.at_seq(seq) {
                 let binds = if seq == 0 {
                     u.previous_hash == [0u8; 32] && update_opens_ledger(u, ledger_id)
@@ -3130,6 +3136,54 @@ fn first_rule_break<'a>(
     None
 }
 
+/// How far `chain` (a ledger's updates from its `LedgerOpen`, each following the one before, whoever
+/// operated it) stands: the last sequence up to which every update from sequence `from` on conforms
+/// to the rules a [`NonConformingUpdate`](FraudEvidence::NonConformingUpdate) proof judges, and
+/// passes `accepts` against the state before it. Below `from` when the one there fails, or the
+/// chain does not replay that far.
+pub fn conforming_through(
+    chain: &[crate::types::SignedLedgerUpdate],
+    from: u64,
+    authorizer: &impl crate::types::Authorizer,
+    accepts: impl Fn(
+        &crate::types::LedgerState,
+        &crate::messages::LedgerOperation,
+        &crate::types::SignedLedgerUpdate,
+    ) -> Result<(), String>,
+) -> u64 {
+    use crate::tlv::TlvDecode;
+    let below = from.saturating_sub(1);
+    let Some(open) = chain.first() else {
+        return below;
+    };
+    let Ok(mut state) = replay_canonical(&[open]) else {
+        return below;
+    };
+    let mut good = if from == 0 { 0 } else { below };
+    for w in chain.windows(2) {
+        let (pred, u) = (&w[0], &w[1]);
+        if u.sequence_number < from {
+            if state.apply_update_in_place(u).is_err() {
+                return good;
+            }
+            continue;
+        }
+        let Ok(op) = crate::messages::LedgerOperation::tlv_decode(&u.message) else {
+            return good;
+        };
+        if accepts(&state, &op, u).is_err()
+            || !matches!(
+                judge_in_place(&mut state, Some(pred), u, authorizer),
+                Ok(Judged::Conforms)
+            )
+        {
+            return good;
+        }
+        good = u.sequence_number;
+    }
+    good
+}
+
 /// Find a sequence at which `operator` signed two different updates of the
 /// ledger `history` belongs to (the one its genesis opens), both bound to it
 /// by what they sign: an `Equivocation` proof's grounds. One index and one
@@ -3146,9 +3200,7 @@ pub fn find_equivocation(
         .find(|g| update_opens_ledger(g, &g.ledger_id))?;
     let ledger_id = genesis.ledger_id;
     let bound = index.bound_hashes(&ledger_id);
-    let mut seqs: Vec<u64> = index.by_seq.keys().copied().collect();
-    seqs.sort_unstable();
-    for seq in seqs {
+    for seq in index.seqs() {
         let mut distinct: Vec<&crate::types::SignedLedgerUpdate> = Vec::new();
         for u in index.at_seq(seq) {
             if u.operator_id == *operator

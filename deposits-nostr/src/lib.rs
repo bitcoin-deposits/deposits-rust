@@ -2937,7 +2937,7 @@ impl NostrTransport {
         action: &str,
         params: serde_json::Value,
     ) -> Result<String, Error> {
-        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, |_| ())
+        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, None, |_| ())
             .await
     }
 
@@ -2949,6 +2949,7 @@ impl NostrTransport {
         ledger_id: &str,
         action: &str,
         params: serde_json::Value,
+        subkey_credential: Option<(&str, &str)>,
         note: impl FnOnce(&str),
     ) -> Result<String, Error> {
         let content = serde_json::to_string(&params)
@@ -2963,7 +2964,7 @@ impl NostrTransport {
             agent_pubkey.to_string()
         };
 
-        let event = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
+        let mut builder = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
             .tag(Tag::custom(
                 TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::P)),
                 [p_tag_value.as_str()],
@@ -2972,7 +2973,16 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_REQ),
                 [ledger_id],
             ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]))
+            .tag(Tag::custom(TagKind::custom("action"), [action]));
+        if let Some((account_xonly, attestation_sig)) = subkey_credential {
+            builder = builder
+                .tag(Tag::custom(
+                    TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::V)),
+                    [account_xonly],
+                ))
+                .tag(Tag::custom(TagKind::custom("va"), [attestation_sig]));
+        }
+        let event = builder
             .sign_with_keys(&self.keys)
             .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
 
@@ -4446,14 +4456,14 @@ impl NostrTransport {
     /// DEP-03 §Arm manifests: a Challenge Answer (Kind 9112) carrying the arm set (`round`, `arms`
     /// [{armer, seq, digest}]) the spend `txid_hex` was built from, and no updates. Signed by the
     /// operator key, as every answer.
-    pub async fn publish_arm_manifest_event(
+    pub async fn arm_manifest_event(
         &self,
         ledger_id: &str,
         txid_hex: &str,
         anchor_hex: &str,
         round: u32,
         arms: &[serde_json::Value],
-    ) -> Result<String, Error> {
+    ) -> Result<Event, Error> {
         let content = serde_json::json!({
             "challenged_ledger_id": ledger_id,
             "txid": txid_hex,
@@ -4472,12 +4482,12 @@ impl NostrTransport {
                 [ledger_tag(ledger_id)],
             ))
             .tag(Tag::custom(TagKind::SingleLetter(TAG_SPEND), [txid_hex]));
-        let event = self.sign_as_operator(builder).await?;
-        let event_id = event.id.to_hex();
-        self.send_event_with_timeout(event)
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to publish arm manifest: {}", e)))?;
-        Ok(event_id)
+        self.sign_as_operator(builder).await
+    }
+
+    /// Send an event we built before, as it is.
+    pub async fn send_kept_event(&self, event: Event) -> Result<(), Error> {
+        self.send_event_with_timeout(event).await
     }
 
     /// DEP-06 §Spend challenge: the challenges (Kind 9111) published since `since` for spends of
@@ -6652,7 +6662,7 @@ impl NostrTransport {
         Ok(dispute)
     }
 
-    fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
+    pub fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
         let broadcast: deposits_protocol::fraud::FraudBroadcast =
             serde_json::from_str(&event.content)
                 .map_err(|e| Error::Serialization(format!("Failed to parse fraud proof: {}", e)))?;

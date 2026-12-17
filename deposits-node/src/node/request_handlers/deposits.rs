@@ -497,6 +497,11 @@ impl Node {
             Some(v) => v,
             None => return (false, None, Some("Missing max_sats parameter".to_string())),
         };
+        // In millisats it would wrap, in a release build, and pass the limit on one deposit, which is
+        // not looked at again when the payment is credited.
+        let Some(max_msats) = max_sats.checked_mul(1000) else {
+            return (false, None, Some("max_sats is too large".to_string()));
+        };
 
         let min_sats = match request.params.get("min_sats").and_then(|v| v.as_u64()) {
             Some(v) => v,
@@ -647,7 +652,7 @@ impl Node {
             &resolved_ledger_id,
             "offer",
             deposit_id,
-            max_sats.saturating_mul(1000),
+            max_msats,
             by_owner,
             Some(blocks_valid as u64),
         ) {
@@ -661,7 +666,7 @@ impl Node {
 
         // Check per-deposit balance limit
         if let Some(err) =
-            self.check_deposit_balance_limit(&resolved_ledger_id, &deposit_id, max_sats * 1000)
+            self.check_deposit_balance_limit(&resolved_ledger_id, &deposit_id, max_msats)
         {
             return (false, None, Some(err));
         }

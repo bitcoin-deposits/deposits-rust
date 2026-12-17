@@ -152,7 +152,7 @@ async fn challenge_answer_tags_vector() {
         let m = net.node(10).await;
         let seats = [signer.public_key().to_bytes()];
         let got = m.node.nostr.fetch_challenge_answers(l, &seats, Some(spend)).await.unwrap();
-        m.node.keep_challenge_answers(l, &got);
+        m.node.keep_challenge_answers(l, &got, &seats);
         let mut found: Vec<_> =
             m.node.handler.spend_answers_for(l).iter().map(|u| u.chain_hash()).collect();
         let mut want: Vec<_> = c["found"].as_array().unwrap().iter().map(hash).collect();
@@ -187,7 +187,7 @@ async fn a_stranger_cannot_push_out_an_answer_with_the_signers_own_updates() {
         says(honest, vec![b64(&c.updates[1])]),
         says(stranger, c.updates[2..].iter().map(b64).collect()),
     ];
-    m.node.keep_challenge_answers(&id, &answers);
+    m.node.keep_challenge_answers(&id, &answers, &m.node.parties_held(&id));
     let kept = m.node.handler.spend_answers_for(&id);
     assert!(kept.iter().any(|u| u.chain_hash() == c.updates[1].chain_hash()), "{}", kept.len());
 }
@@ -424,4 +424,56 @@ async fn our_own_updates_are_published_under_our_operator_key() {
     }
     assert_eq!(got(all.clone()).await, 3);
     assert_eq!(got(all.author(own)).await, 2, "ours, and not the other's");
+}
+
+/// DEP-06 "A read cut short found nothing out": whom a judge asks for by name, its replica or the relay
+/// telling it who sat on the ledger, and whether what anyone else publishes there leaves it an answer.
+/// Shared with cl-deposits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answer_parties_vector() {
+    use deposits_core::TlvDecode;
+    let text = include_str!("../../tests/vectors/answer_parties.json");
+    let v: serde_json::Value = serde_json::from_str(text).unwrap();
+    let (l, spend) = (v["ledger"].as_str().unwrap(), v["spend"].as_str().unwrap());
+    let updates: Vec<deposits_core::SignedLedgerUpdate> = (v["updates"].as_array().unwrap().iter())
+        .map(|u| hex::decode(u.as_str().unwrap()).unwrap())
+        .map(|b| deposits_core::SignedLedgerUpdate::tlv_decode(&b).unwrap())
+        .collect();
+    let member = Keys::parse(v["member_secret"].as_str().unwrap()).unwrap();
+    let stranger = Keys::generate();
+    for c in v["cases"].as_array().unwrap() {
+        let n = |k: &str| c[k].as_u64().unwrap() as usize;
+        let say = |by: &Keys, at: usize| {
+            let body = serde_json::json!({"challenged_ledger_id": l, "txid": spend, "updates": [], "at": at});
+            let e = EventBuilder::new(Kind::Custom(9112), body.to_string())
+                .tag(Tag::parse(["d", &l[..16]]).unwrap())
+                .tag(Tag::parse(["l", l]).unwrap())
+                .tag(Tag::parse(["x", spend]).unwrap())
+                .custom_created_at((at as u64).into());
+            e.sign_with_keys(by).unwrap()
+        };
+        let mut held = vec![say(&member, 1_000)];
+        held.extend((0..n("strangers")).map(|i| say(&stranger, 5_000 + i)));
+        let mut net = TestNet::new(1_010).await;
+        net.relay = super::test_net::spawn_relay_with(held).await;
+        let m = net.node(77).await;
+        if n("held") > 0 {
+            m.hold(&Chain {
+                id: updates[0].ledger_id,
+                opener: updates[0].operator_id,
+                reserves: String::new(),
+                updates: updates[..n("held")].to_vec(),
+            });
+        }
+        let parties = m.node.parties_known(l, &updates[..n("read")]);
+        let mut named: Vec<String> = parties.iter().map(hex::encode).collect();
+        named.sort();
+        let want: Vec<String> = serde_json::from_value(c["parties"].clone()).unwrap();
+        assert_eq!(named, want, "{}", c["name"]);
+        let got = m.node.nostr.fetch_challenge_answers(l, &parties, Some(spend)).await;
+        assert_eq!(got.is_ok(), c["finished"].as_bool().unwrap(), "{}", c["name"]);
+        if let Ok(got) = got {
+            assert!(got.iter().any(|(by, _)| *by == member.public_key()), "{}", c["name"]);
+        }
+    }
 }
