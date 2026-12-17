@@ -1717,6 +1717,26 @@ impl NostrTransport {
         slow_relays: Vec<String>,
         skip_nostr_verify: bool,
     ) -> Result<Self, Error> {
+        NostrTransportBuilder {
+            secret_key,
+            relays,
+            slow_relays,
+            skip_nostr_verify,
+            event_room: EVENT_ROOM,
+        }
+        .build()
+        .await
+    }
+
+    async fn build(
+        NostrTransportBuilder {
+            secret_key,
+            relays,
+            slow_relays,
+            skip_nostr_verify,
+            event_room,
+        }: NostrTransportBuilder,
+    ) -> Result<Self, Error> {
         // Convert secp256k1 key to nostr keys
         let secret_bytes = secret_key.secret_bytes();
         let nostr_secret = nostr_sdk::SecretKey::from_slice(&secret_bytes)
@@ -1728,7 +1748,7 @@ impl NostrTransport {
         let our_pubkey = PublicKey::from_secret_key(&secp, &secret_key);
 
         // Create main nostr client (fast relay only) with explicit connection options
-        let opts = Options::default().notification_channel_size(65536);
+        let opts = Options::default().notification_channel_size(event_room);
         let client = Client::builder().signer(keys.clone()).opts(opts).build();
 
         // Add fast relays only to main client
@@ -4942,81 +4962,75 @@ impl NostrTransport {
         }
     }
 
-    /// Read the proofs that found no room in the queue, about whatever ledger, as
-    /// [`Self::receive_fraud_proofs_again`] does, until none was missed meanwhile. All of them,
-    /// however many came since: `FRAUD_PROOF_PAGES` at a time, others having their turn between.
-    /// Does not wait.
+    /// Receive the proofs `filter` matches on the relays as if they had just come
+    /// ([`Self::try_recv_fraud_proof`]), newest first and no faster than they are judged: all of
+    /// them, however many there are, `FRAUD_PROOF_PAGES` at a time, others having their turn
+    /// between. A relay that does not answer is asked again a minute later, from there. False if
+    /// nobody receives them any more.
+    async fn receive_again(
+        client: Client,
+        filter: Filter,
+        tx: mpsc::Sender<FraudProofEvent>,
+        turn: std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> bool {
+        let mut pages = FraudProofPages::new(client.clone(), filter.clone());
+        while !tx.is_closed() {
+            let one_at_a_time = turn.acquire().await;
+            let e = loop {
+                match pages.next().await {
+                    Ok(Some(page)) => {
+                        for fp in page {
+                            if tx.send(fp).await.is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                    Ok(None) => break None,
+                    Err(e) => break Some(e),
+                }
+            };
+            drop(one_at_a_time);
+            if let Some(e) = e {
+                tracing::warn!("fraud proofs of {filter:?} not read to the end: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            } else if let Some(until) = pages.0.more {
+                pages = FraudProofPages::new(client.clone(), filter.clone().until(until));
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// [`Self::receive_again`] the proofs that found no room in the queue, about whatever ledger,
+    /// until none was missed meanwhile. Does not wait.
     fn reread_dropped_fraud_proofs(&self) {
         let (tx, turn) = (self.fraud_again_tx.clone(), self.fraud_again_turn.clone());
         let (queue, client) = (self.fraud_queue.clone(), self.fetch_client().clone());
         tokio::spawn(async move {
             while let Some(since) = queue.take_missed() {
                 tracing::warn!("more fraud proofs came than are judged: reading them on the relays");
-                let since = Filter::new().since(Timestamp::from(since));
-                let mut pages = FraudProofPages::new(client.clone(), since.clone());
-                loop {
-                    let one_at_a_time = turn.acquire().await;
-                    let e = loop {
-                        match pages.next().await {
-                            Ok(Some(page)) => {
-                                for fp in page {
-                                    if tx.send(fp).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            Ok(None) => break None,
-                            Err(e) => break Some(e),
-                        }
-                    };
-                    drop(one_at_a_time);
-                    if let Some(e) = e {
-                        tracing::warn!("missed fraud proofs not read to the end: {e}");
-                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                    } else if let Some(until) = pages.0.more {
-                        pages = FraudProofPages::new(client.clone(), since.clone().until(until));
-                    } else {
-                        break;
-                    }
+                let filter = Filter::new().since(Timestamp::from(since));
+                if !Self::receive_again(client.clone(), filter, tx.clone(), turn.clone()).await {
+                    return;
                 }
             }
         });
     }
 
-    /// Receive each of [`Self::fraud_proof_pages`] as if it had just come
-    /// ([`Self::try_recv_fraud_proof`]), one ledger after another and no faster than they are
-    /// judged; a relay that does not answer is asked again a minute later. Does not wait. False when
-    /// this ledger's are being read already: they may not hold what came since.
+    /// [`Self::receive_again`] the proofs about `ledger_id`. Does not wait. False when this
+    /// ledger's are being read already: they may not hold what came since.
     pub fn receive_fraud_proofs_again(&self, ledger_id: &str) -> bool {
         if !self.fraud_again.lock().unwrap().insert(ledger_id.to_string()) {
             return false;
         }
         let (tx, turn) = (self.fraud_again_tx.clone(), self.fraud_again_turn.clone());
         let (busy, id) = (self.fraud_again.clone(), ledger_id.to_string());
-        let mut pages = self.fraud_proof_pages(ledger_id);
+        let client = self.fetch_client().clone();
+        let filter = Filter::new().custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
         tokio::spawn(async move {
-            while !tx.is_closed() {
-                let one_at_a_time = turn.acquire().await;
-                let e = loop {
-                    match pages.next().await {
-                        Ok(Some(page)) => {
-                            for fp in page {
-                                if tx.send(fp).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            busy.lock().unwrap().remove(&id);
-                            return;
-                        }
-                        Err(e) => break e,
-                    }
-                };
-                drop(one_at_a_time);
-                tracing::warn!("fraud proofs of {id} not read to the end: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            }
+            Self::receive_again(client, filter, tx, turn).await;
+            busy.lock().unwrap().remove(&id);
         });
         true
     }
@@ -6519,7 +6533,6 @@ impl NostrTransport {
     }
 }
 
-/// Builder for NostrTransport with configuration options
 /// The update a Kind 9100 `event` carries, if it is authentic and of `ledger_id`.
 fn authentic_update_of(
     event: &Event,
@@ -6531,11 +6544,16 @@ fn authentic_update_of(
     (update.ledger_id_hex() == ledger_id).then_some(update)
 }
 
+/// [`NostrTransportBuilder::event_room`] unless it is set.
+const EVENT_ROOM: usize = 65536;
+
+/// Builder for NostrTransport with configuration options
 pub struct NostrTransportBuilder {
     secret_key: SecretKey,
     relays: Vec<String>,
     slow_relays: Vec<String>,
     skip_nostr_verify: bool,
+    event_room: usize,
 }
 
 impl NostrTransportBuilder {
@@ -6545,7 +6563,14 @@ impl NostrTransportBuilder {
             relays: Vec::new(),
             slow_relays: Vec::new(),
             skip_nostr_verify: false,
+            event_room: EVENT_ROOM,
         }
+    }
+
+    /// How many events wait for the owner's loop before the library drops the oldest.
+    pub fn event_room(mut self, events: usize) -> Self {
+        self.event_room = events;
+        self
     }
 
     pub fn relay(mut self, url: impl Into<String>) -> Self {
@@ -6569,13 +6594,7 @@ impl NostrTransportBuilder {
     }
 
     pub async fn build(self) -> Result<NostrTransport, Error> {
-        NostrTransport::new_with_slow(
-            self.secret_key,
-            self.relays,
-            self.slow_relays,
-            self.skip_nostr_verify,
-        )
-        .await
+        NostrTransport::build(self).await
     }
 }
 

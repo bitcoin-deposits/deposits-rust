@@ -596,15 +596,58 @@ async fn no_crowd_hides_a_proof_that_found_no_room() {
         asked = std::time::Instant::now();
         nostr.process_events_with_timeout(idle.as_millis() as u64).await.unwrap();
     }
-    let mut came = std::collections::HashSet::new();
+    all_come(&nostr, missed).await;
+}
+
+/// `nostr` receives every one of `missed`.
+async fn all_come(
+    nostr: &crate::nostr::NostrTransport,
+    mut missed: std::collections::HashSet<String>,
+) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(150);
-    while !missed.is_subset(&came) {
-        assert!(std::time::Instant::now() < until, "{} of {}", came.len(), missed.len() + 128);
+    let all = missed.len();
+    while !missed.is_empty() {
+        assert!(std::time::Instant::now() < until, "{} of {all} did not come", missed.len());
         nostr.process_events_with_timeout(1).await.unwrap();
         while let Some(fp) = nostr.try_recv_fraud_proof() {
-            came.insert(fp.event_id);
+            missed.remove(&fp.event_id);
         }
     }
+}
+
+/// Nor does a crowd at one ledger hide a proof about it, when the ledger's are read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_crowd_at_a_ledger_hides_a_proof_about_it() {
+    let w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    let events = proof_events(&p, 22_000, 1_800_000_000);
+    let all = events.iter().map(|e| e.id.to_hex()).collect();
+    let url = super::test_net::spawn_relay_with(events).await;
+    let nostr = crate::nostr::NostrTransport::new(kp(88).secret_key(), vec![url]).await.unwrap();
+    assert!(nostr.receive_fraud_proofs_again(&hex::encode([0; 32])));
+    all_come(&nostr, all).await;
+}
+
+/// When the owner's loop falls behind, the library drops the oldest of what came. The proofs among
+/// them are read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proofs_dropped_before_they_were_taken_in_are_read_again() {
+    let w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    let events = proof_events(&p, 3_000, nostr_sdk::Timestamp::now().as_u64() + 60);
+    let all: std::collections::HashSet<String> = events.iter().map(|e| e.id.to_hex()).collect();
+    let url = super::test_net::spawn_relay_with(events).await;
+    let nostr = crate::nostr::NostrTransportBuilder::new(kp(88).secret_key())
+        .relay(url)
+        .event_room(512)
+        .build()
+        .await
+        .unwrap();
+    nostr.start_listening().await.unwrap();
+    nostr.subscribe_global().await.unwrap();
+    // all have come, and the first 2,488 are gone, before one is taken in
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    all_come(&nostr, all).await;
 }
 
 /// A reading cut far back and started again goes on to the end, and returns nothing twice.
