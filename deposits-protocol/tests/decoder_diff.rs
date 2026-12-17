@@ -1,6 +1,8 @@
-//! What the decoders say of the lines of `DIFF_IN` (`op HEX` or `update HEX`), one line each, to
+//! What the decoders say of the lines of `DIFF_IN` (`op HEX`, `update HEX`, or `text HEX`, an
+//! update's base64 as bytes), one line each, to
 //! be compared with cl-deposits' (`inspect/decoder-diff.lisp`).
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use deposits_protocol::messages::LedgerOperation;
 use deposits_protocol::tlv::{TlvDecode, TlvEncode};
 use deposits_protocol::types::SignedLedgerUpdate;
@@ -15,6 +17,10 @@ fn decoder_diff() {
         let b = hex::decode(h).unwrap();
         let again = match what {
             "op" => LedgerOperation::tlv_decode(&b).map(|o| o.tlv_encode()).map_err(|e| e.to_string()),
+            "text" => BASE64
+                .decode(&b)
+                .map_err(|e| e.to_string())
+                .and_then(|b| SignedLedgerUpdate::tlv_decode(&b).map(|u| u.tlv_encode()).map_err(|e| e.to_string())),
             _ => SignedLedgerUpdate::tlv_decode(&b).map(|u| u.tlv_encode()).map_err(|e| e.to_string()),
         };
         out += &match again {

@@ -134,6 +134,14 @@ impl Node {
             );
             collector.note_stale_refusal(reason, ours);
         } else {
+            // (one that is only behind is sent what it lacks, and may sign the next attempt)
+            let member = (collector.settles && missing_seq_from_refusal(reason).is_none())
+                .then(|| collector.eligible.get())
+                .flatten()
+                .and_then(|e| e.iter().find(|m| super::is_the_word_of(m, &response.ledger_id, response)));
+            if let Some(member) = member {
+                collector.note_refusal(*member, reason);
+            }
             tracing::info!(
                 "Cosign refused by {} for request {} (draft block_height {:?}): {}",
                 who,
@@ -818,6 +826,9 @@ impl Node {
                     update.block_height,
                     reason
                 )));
+            }
+            if let Some(why) = collector.refusal() {
+                return Err(CosignFailure::Failed(why));
             }
             return Err(CosignFailure::Failed(format!(
                 "Cosign timeout: got {}/{} cosigs in {}ms",

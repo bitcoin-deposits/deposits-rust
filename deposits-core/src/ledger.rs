@@ -1436,6 +1436,12 @@ impl Ledger {
         use crate::tlv::TlvEncode;
         use bitcoin::hashes::{sha256, Hash};
 
+        // DEP-02 §Reading a record: judged, and signed, as its members will read it.
+        let operation = <LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(
+            &operation.tlv_encode(),
+        )
+        .map_err(|e| DepositsError::InvalidState(format!("no operation anyone could read: {e}")))?;
+
         if self.is_closed() {
             return Err(DepositsError::InvalidState(
                 "Cannot append to closed ledger".to_string(),

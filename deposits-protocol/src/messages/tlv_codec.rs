@@ -1072,16 +1072,17 @@ impl TlvDecode for LedgerOperation {
                 // events. Each entry is `u8 len || ledger_id_bytes`.
                 let lids_bytes = reader.read_raw_opt(QUORUM_MEMBER_LEDGER_IDS).unwrap_or(&[]);
                 let mut ledger_ids: Vec<String> = Vec::new();
-                let mut loff = 0;
-                while loff < lids_bytes.len() {
-                    let len = lids_bytes[loff] as usize;
-                    loff += 1;
-                    if loff + len > lids_bytes.len() {
-                        break;
-                    }
-                    ledger_ids
-                        .push(String::from_utf8_lossy(&lids_bytes[loff..loff + len]).into_owned());
-                    loff += len;
+                let mut rest = lids_bytes;
+                while let Some((&len, tail)) = rest.split_first() {
+                    // Cut short, or not text: refused, as cl-deposits does (DEP-02 §Reading an operation).
+                    let Some((id, after)) = tail.split_at_checked(len as usize) else {
+                        return Err(TlvError::InvalidFieldValue {
+                            field_type: QUORUM_MEMBER_LEDGER_IDS,
+                            reason: "truncated ledger id list".into(),
+                        });
+                    };
+                    ledger_ids.push(crate::tlv::decode_string(id)?);
+                    rest = after;
                 }
                 let quorum_members: Vec<QuorumMemberRef> = pubkeys
                     .into_iter()

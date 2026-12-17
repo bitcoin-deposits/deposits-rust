@@ -194,6 +194,9 @@ struct CosignCollector {
     /// else's is refused whole, so a signature from outside, valid or not, must never be taken:
     /// any key that answered a round would otherwise stop the ledger.
     eligible: std::sync::OnceLock<Vec<PublicKey>>,
+    /// Members that will not sign this update, and the last one's reason. Only what the member
+    /// itself vouches for counts: the request is public, and anyone can answer it.
+    refused: std::sync::Mutex<(std::collections::HashSet<PublicKey>, String)>,
 }
 
 impl CosignCollector {
@@ -206,6 +209,7 @@ impl CosignCollector {
             notify: tokio::sync::Notify::new(),
             stale_refusals: std::sync::Mutex::new((0, String::new())),
             eligible: std::sync::OnceLock::new(),
+            refused: Default::default(),
         }
     }
 
@@ -291,6 +295,28 @@ impl CosignCollector {
         }
     }
 
+    /// `member` refused, and not for lacking what came before. Wakes the round once those left
+    /// are too few to reach the threshold: it waited out its whole deadline for nothing, and
+    /// every request behind it with it.
+    fn note_refusal(&self, member: PublicKey, reason: &str) {
+        let refused = {
+            let mut r = self.refused.lock().unwrap();
+            r.0.insert(member);
+            r.1 = reason.to_string();
+            r.0.len()
+        };
+        if self.eligible.get().is_some_and(|e| e.len() < refused + self.threshold) {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Why the round cannot succeed, if too many have refused.
+    fn refusal(&self) -> Option<String> {
+        let r = self.refused.lock().unwrap();
+        (self.eligible.get()?.len() < r.0.len() + self.threshold)
+            .then(|| format!("refused by {} of its members: {}", r.0.len(), r.1))
+    }
+
     /// (count, last reason) of stale-height refusals.
     fn stale_refusals(&self) -> (usize, String) {
         self.stale_refusals.lock().unwrap().clone()
@@ -334,17 +360,28 @@ impl ConsentWait {
     /// anyone can answer it; an answer nobody vouches for neither ends the wait nor speaks for
     /// the member.
     fn said(&self, response: &crate::nostr::LedgerResponse) -> bool {
-        let Ok(member) = nostr_sdk::PublicKey::from_hex(&self.member.x_only_public_key().0.to_string())
-        else {
-            return false;
-        };
-        response.responder_pubkey.is_some_and(|by| {
-            by == member
-                || response.delegation.as_ref().is_some_and(|d| {
-                    deposits_nostr::delegation_names(d, &member, &self.asked_at, &by)
-                })
-        })
+        is_the_word_of(&self.member, &self.asked_at, response)
     }
+}
+
+/// Whether `response`, about the ledger `asked_at`, is signed by `member`'s key, or by one it
+/// carries that key's delegation for (DEP-04 §Delegated responders).
+fn is_the_word_of(
+    member: &PublicKey,
+    asked_at: &str,
+    response: &crate::nostr::LedgerResponse,
+) -> bool {
+    let Ok(member) = nostr_sdk::PublicKey::from_hex(&member.x_only_public_key().0.to_string())
+    else {
+        return false;
+    };
+    response.responder_pubkey.is_some_and(|by| {
+        by == member
+            || response
+                .delegation
+                .as_ref()
+                .is_some_and(|d| deposits_nostr::delegation_names(d, &member, asked_at, &by))
+    })
 }
 
 /// Result of a consent request from a quorum member

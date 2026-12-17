@@ -4369,7 +4369,7 @@ mod recent_verified_tests {
 /// member is behind stops waiting on it (cl's round settles once every signer has answered)
 /// instead of waiting out `cosign_response_seconds`.
 pub(crate) fn cosign_refusal_is_sent(error: Option<&str>) -> bool {
-    error.is_some_and(|e| e.starts_with(super::request_handlers::cosign::COSIGN_STALE_PREFIX))
+    error.is_some_and(|e| e != super::request_handlers::cosign::NOT_A_MEMBER)
 }
 
 /// Whether a cosign request `age_secs` old (now minus its `created_at`, so relay transit and

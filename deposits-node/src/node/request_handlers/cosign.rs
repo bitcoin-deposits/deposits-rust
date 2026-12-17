@@ -811,10 +811,7 @@ impl Node {
                         None => return (
                             false,
                             None,
-                            Some(
-                                "No ledger found with QuorumJoin to target - not a quorum member"
-                                    .to_string(),
-                            ),
+                            Some(NOT_A_MEMBER.to_string()),
                         ),
                     }
                 };
