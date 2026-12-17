@@ -921,6 +921,26 @@ pub fn eligible_armers_round(
     cut_armers(chain, updates, None, arms, Some(closes), grounds)
 }
 
+/// Whose entries count in the dispute `updates` hold (DEP-03 "Only a member's entry counts"): the keys
+/// the disputed vault's `QuorumBegin` seats, as it lists them; `None` where everybody's do, before
+/// `strict-lottery-v8`.
+fn entrants(updates: &[SignedLedgerUpdate]) -> Option<Vec<PublicKey>> {
+    let scoped = deposits_core::rotation_order::dispute_scope(updates);
+    let lvs = dispute_last_valid_sequence(&scoped)?;
+    if !deposits_core::types::ruleset_strict_lottery(&ruleset_at(&scoped, lvs)) {
+        return None;
+    }
+    let qb = Custody::of(&scoped).and_then(|c| c.quorum_begin_at(&scoped, lvs));
+    Some(
+        match qb.and_then(|u| LedgerOperation::tlv_decode(&u.message).ok()) {
+            Some(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
+                quorum_members.iter().map(|m| m.pubkey).collect()
+            }
+            _ => Vec::new(),
+        },
+    )
+}
+
 /// The ledger's own update at the dispute's fork point `lvs`: its signer is the operator the
 /// dispute accuses.
 pub fn fork_point_update(updates: &[SignedLedgerUpdate], lvs: u64) -> Option<&SignedLedgerUpdate> {
@@ -1023,8 +1043,9 @@ pub fn dispute_accused_keys(
     let mut out: Vec<XOnlyPublicKey> = Vec::new();
     for (k, _, class) in dispute_enter_grounds(updates) {
         if let GroundsClass::Verify(b) = class {
-            let counts =
-                !grounded_rule || matches!(grounds.by_key.get(&k), Some((Verdict::Grounded, _)));
+            let counts = !grounded_rule
+                || matches!(grounds.by_key.get(&k), Some((Verdict::Grounded, _)))
+                    && !grounds.strangers.contains(&k);
             if counts {
                 out.extend(b.proof.accused_keys());
             }
@@ -1274,6 +1295,9 @@ pub struct GroundsVerdicts {
     pub ruleset: String,
     pub by_key: HashMap<PublicKey, (Verdict, String)>,
     pub reasons: HashMap<PublicKey, String>,
+    /// Those of `by_key` whose entry does not count (DEP-03 "Only a member's entry counts"): it gives
+    /// neither the shape nor an accused.
+    pub strangers: std::collections::HashSet<PublicKey>,
     /// Of the dispute's entries a manifest does not name, when the updates judged are a manifest's:
     /// each one's reason, verdict and the keys its proof convicts. They still give the shape and
     /// the accused, so a manifest cannot leave out the proof against its own signers.
@@ -1320,14 +1344,21 @@ impl GroundsVerdicts {
             v.by_key.insert(k, verdict);
             v.reasons.insert(k, reason);
         }
+        if let Some(members) = entrants(updates) {
+            v.strangers = (v.by_key.keys().copied())
+                .filter(|k| !members.contains(k))
+                .collect();
+        }
         v
     }
 
     /// These verdicts, on the updates a manifest names, with the entries of the whole dispute
     /// (`counted`, judged in `all`) beside them.
     pub fn with_counted(mut self, counted: &[SignedLedgerUpdate], all: &GroundsVerdicts) -> Self {
+        let members = entrants(counted);
         self.others = dispute_enter_grounds(counted)
             .into_iter()
+            .filter(|(k, ..)| members.as_ref().is_none_or(|m| m.contains(k)))
             .map(|(k, reason, class)| {
                 let verdict = all
                     .by_key
@@ -1352,6 +1383,11 @@ impl GroundsVerdicts {
                     Verdict::Ungrounded,
                     "no DisputeEnter in the current dispute".into(),
                 ));
+                // Anybody can enter on a proof nobody can judge: it stops no cut.
+                let v = match v {
+                    Verdict::Unknown if self.strangers.contains(&a.key) => Verdict::Ungrounded,
+                    v => v,
+                };
                 (a, v, why)
             })
             .collect();
@@ -1366,6 +1402,7 @@ impl GroundsVerdicts {
         let entries: Vec<(String, Verdict)> = self
             .by_key
             .iter()
+            .filter(|(k, _)| !self.strangers.contains(k))
             .map(|(k, (v, _))| (self.reasons.get(k).cloned().unwrap_or_default(), *v))
             .chain(self.others.iter().map(|(r, v, _)| (r.clone(), *v)))
             .collect();
@@ -1454,10 +1491,9 @@ pub fn cli_dispute(
         let tx = chain.get_tx(t).ok().flatten()?;
         Some((tx, matches!(chain.get_tx_block_height(t), Ok(Some(_)))))
     };
-    let updates = deposits_core::custody::settled(&updates, |a| {
-        super::acquire_binding::acquired(tx, a)
-    })
-    .into_owned();
+    let updates =
+        deposits_core::custody::settled(&updates, |a| super::acquire_binding::acquired(tx, a))
+            .into_owned();
     let updates = match spend {
         Some(s) => super::confiscation_rebuild::before_custody_left(&updates, s, None).into_owned(),
         None => updates,
@@ -1491,7 +1527,11 @@ pub fn cli_dispute_events<'a>(
         .filter_map(|e| BASE64.decode(&e.content).ok())
         .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
         .collect();
-    cli_dispute(&*crate::chain_backend::from_env(electrum_url), updates, spend)
+    cli_dispute(
+        &*crate::chain_backend::from_env(electrum_url),
+        updates,
+        spend,
+    )
 }
 
 /// For the CLI, from decoded updates.
@@ -2047,6 +2087,69 @@ mod tests {
             arm_seq: 0,
             digest: [0; 32],
             collateral: rc,
+        }
+    }
+
+    /// Whose entry counts on a ledger that changed hands (DEP-03 "Only a member's entry counts"): not
+    /// that of a member staged after the `QuorumBegin` or left out of it, of the deposed operator or
+    /// the custodian, nor a copy of a seated member's under its key's other parity, which takes no
+    /// member's place.
+    #[test]
+    fn dispute_entrants_vector() {
+        use super::*;
+        let text = include_str!("../../tests/vectors/dispute_entrants.txt");
+        let val = |k: &str| {
+            let l = text.lines().find(|l| l.starts_with(&format!("{k} ")));
+            l.unwrap()[k.len() + 1..].to_string()
+        };
+        let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
+        let rows = |k: &str| -> Vec<Vec<String>> {
+            let of = text
+                .lines()
+                .map(|l| l.split(' ').map(String::from).collect());
+            of.filter(|w: &Vec<String>| w[0] == k).collect()
+        };
+        let held: Vec<SignedLedgerUpdate> = rows("update").iter().map(|w| dec(&w[1])).collect();
+        let entries: Vec<(String, Vec<SignedLedgerUpdate>)> = rows("entry")
+            .iter()
+            .map(|w| (w[1].clone(), vec![dec(&w[2])]))
+            .collect();
+        assert_eq!(entries.len(), 6);
+        let every = entries.iter().flat_map(|(_, u)| u.clone()).collect();
+        let mut cases = vec![("nothing".to_string(), vec![])];
+        cases.extend(entries);
+        cases.push(("all of them".into(), every));
+        for (name, late) in cases {
+            let after = [held.clone(), late.clone()].concat();
+            let back = after.iter().rev().cloned().collect();
+            for ups in [after, [late, held.clone()].concat(), back] {
+                let g = GroundsVerdicts::pure(&ups);
+                let mut counts: Vec<String> = (g.by_key.keys())
+                    .filter(|k| !g.strangers.contains(k))
+                    .map(|k| k.to_string())
+                    .collect();
+                counts.sort();
+                let scoped = deposits_core::rotation_order::dispute_scope(&ups);
+                let lvs = dispute_last_valid_sequence(&scoped).unwrap();
+                let mut accused = dispute_accused_keys(&ups, &g);
+                accused.push(
+                    fork_point_update(&scoped, lvs)
+                        .unwrap()
+                        .operator_id
+                        .x_only_public_key()
+                        .0,
+                );
+                let accused: Vec<String> = accused.iter().map(|k| k.to_string()).collect();
+                assert_eq!(
+                    (counts.join(","), g.respectful(), accused.join(",")),
+                    (
+                        val("counts"),
+                        Some(Ok(val("respectful") == "1")),
+                        val("accused")
+                    ),
+                    "with {name}"
+                );
+            }
         }
     }
 
@@ -2687,7 +2790,10 @@ mod rearm_round_agree_vector {
                     .collect()
             };
             let named_of = |m: &serde_json::Value| -> Vec<super::NamedArm> {
-                manifest_of(m).into_iter().map(|(k, q)| (k, q, None)).collect()
+                manifest_of(m)
+                    .into_iter()
+                    .map(|(k, q)| (k, q, None))
+                    .collect()
             };
             for m in e["manifests"].as_array().unwrap() {
                 let (round, opens, closes) = (
