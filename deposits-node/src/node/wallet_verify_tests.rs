@@ -1882,13 +1882,11 @@ async fn a_gap_on_the_relay_is_said_and_asked_for_alone() {
         assert!(log.contains(&line), "it was read");
         assert_eq!(again.goes_on(), goes_on);
     }
-    // What was pending as far as it was read is still to be claimed: a courier that has paid leg 2 has
-    // until leg 1's timeout. What it does not see is not known, and nothing is spent on it.
+    // A lock that was pending before the gap may have ended in it: nothing is paid against it.
     let views = Views::read(&w, &[id(&c)], dir.path()).await;
     assert_eq!(views.available(&id(&c), &deposit(PAYER)).await, None);
-    assert_eq!(views.pending_to(&id(&c), &deposit(US)).await.len(), 1);
-    assert_eq!(views.outcome(&id(&c), &transfer_id).await, LockOutcome::Pending);
-    assert_eq!(views.outcome(&id(&c), &[0x77; 32]).await, LockOutcome::Unread);
+    assert_eq!(views.pending_to(&id(&c), &deposit(US)).await.len(), 0);
+    assert_eq!(views.outcome(&id(&c), &transfer_id).await, LockOutcome::Unread);
 }
 
 /// Two programs on one directory (a swap maker, and a wallet command) write to the same log. A state
