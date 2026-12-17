@@ -66,7 +66,7 @@ fn flippable_pair(m: &TestNode, c: &Chain) -> [Keypair; 2] {
         .expect("a pair of members with a copy")
 }
 
-fn open(seed: u8) -> LedgerOperation {
+pub(super) fn open(seed: u8) -> LedgerOperation {
     let descriptor = format!("pk({})", hex::encode(kp(seed).public_key().serialize()));
     LedgerOperation::DepositOpen {
         deposit_id: deposits_core::compute_deposit_id(&descriptor),
@@ -87,7 +87,7 @@ fn open(seed: u8) -> LedgerOperation {
     }
 }
 
-fn tip(m: &TestNode, lid: &str) -> Option<SignedLedgerUpdate> {
+pub(super) fn tip(m: &TestNode, lid: &str) -> Option<SignedLedgerUpdate> {
     m.ledger(lid).history.last().cloned()
 }
 

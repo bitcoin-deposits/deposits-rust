@@ -870,6 +870,8 @@ mod rule_break_tests;
 #[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]
+mod stranger_fuzz;
+#[cfg(test)]
 mod repeat_proof_tests;
 #[cfg(test)]
 mod sweep_3_tests;

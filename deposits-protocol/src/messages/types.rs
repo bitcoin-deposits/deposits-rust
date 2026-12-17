@@ -1399,11 +1399,19 @@ pub(super) fn read_bool<R: Read>(r: &mut R) -> Result<bool, CodecError> {
     Ok(read_u8(r)? != 0)
 }
 
+/// `len` bytes, set aside as they come: a declared length is a stranger's word.
+fn read_len<R: Read>(r: &mut R, len: usize) -> Result<Vec<u8>, CodecError> {
+    let mut buf = Vec::new();
+    r.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() < len {
+        return Err(CodecError::TooShort);
+    }
+    Ok(buf)
+}
+
 pub(super) fn read_bytes<R: Read>(r: &mut R) -> Result<Vec<u8>, CodecError> {
     let len = read_u32(r)? as usize;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(buf)
+    read_len(r, len)
 }
 
 pub(super) fn read_string<R: Read>(r: &mut R) -> Result<String, CodecError> {
@@ -1463,7 +1471,9 @@ where
     F: Fn(&mut R) -> Result<T, CodecError>,
 {
     let len = read_u32(r)? as usize;
-    let mut result = Vec::with_capacity(len);
+    // Not `with_capacity(len)`: that is what the sender says follows. 2^32 updates, in a direct
+    // message anyone can send, were over a terabyte and aborted the process.
+    let mut result = Vec::new();
     for _ in 0..len {
         result.push(f(r)?);
     }
@@ -2420,8 +2430,11 @@ impl BinaryCodec for LedgerOperation {
                     let mut len_bytes = [0u8; 4];
                     r.read_exact(&mut len_bytes)?;
                     let inner_len = u32::from_be_bytes(len_bytes) as usize;
-                    let mut inner_buf = vec![0u8; inner_len];
-                    r.read_exact(&mut inner_buf)?;
+                    let inner_buf = read_len(r, inner_len)?;
+                    // A batch holds no batch; said before it is followed down (as the TLV codec).
+                    if inner_buf.first() == Some(&90) {
+                        return Err(CodecError::InvalidData("nested Batch is forbidden".into()));
+                    }
                     let mut inner_cursor = &inner_buf[..];
                     ops.push(Self::read_from(&mut inner_cursor)?);
                 }
