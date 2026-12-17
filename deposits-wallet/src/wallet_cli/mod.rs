@@ -523,6 +523,45 @@ pub async fn clock(
     )?)
 }
 
+/// Whether to reveal our secret for the lock `id` that `view` shows pending ([`clock::may_reveal`]).
+/// `made`: when we made the secret, `None` if it is not from this run. By the calendar: a monotonic
+/// clock stands still while a laptop sleeps, and the chain does not.
+pub async fn may_reveal(
+    transport: &deposits_nostr::NostrTransport,
+    view: &view::LedgerView,
+    id: &[u8; 32],
+    made: Option<std::time::SystemTime>,
+) -> Result<(), String> {
+    let lock = view.lock(id).ok_or(
+        "the secret is NOT revealed: the ledger's verified chain shows no such lock pending",
+    )?;
+    let ad = operator_ad(transport, &view.ledger_id).await.ok().flatten();
+    clock::may_reveal(
+        lock.timeout_height,
+        view.height(),
+        ad.map_or(0, |ad| ad.current_block),
+        explorer_tip().await,
+        made.and_then(|m| m.elapsed().ok()),
+    )
+}
+
+/// The same for a secret the user hands us. Completing a payment of our own only pays it, and needs no
+/// asking; `unchecked` is the user's word to go ahead.
+pub async fn may_reveal_by_hand(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    id: &[u8; 32],
+    unchecked: bool,
+) -> Result<(), String> {
+    let id_hex = hex::encode(id);
+    if unchecked || sent::Sent::all().iter().any(|s| s.what.contains(&id_hex)) {
+        return Ok(());
+    }
+    let view = ledger_view(transport, ledger_id).await;
+    (may_reveal(transport, &view, id, None).await)
+        .map_err(|why| format!("{why} --unchecked reveals it all the same."))
+}
+
 /// The height the ledger's operator gives: what it advertises, else its answer to a balance query.
 /// 0 if it says nothing. Only the custodian the verified chain names is heard.
 async fn operator_tip(

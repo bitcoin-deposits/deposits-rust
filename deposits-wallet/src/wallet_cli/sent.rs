@@ -20,6 +20,8 @@ pub struct Sent {
     /// No ledger takes it past this height.
     pub expiry: u32,
     pub what: String,
+    /// Until when a lock it makes holds the money.
+    pub held_until: Option<u32>,
     /// Whether nobody but us knows what completes it, and we have told no one. Such a payment is not
     /// made whatever becomes of its lock.
     pub secret: bool,
@@ -89,6 +91,10 @@ impl Sent {
                 .map_or(0, |d| d.as_secs()),
             expiry,
             what,
+            held_until: match op {
+                Op::TransferLock { timeout_height, .. } => Some(*timeout_height),
+                _ => None,
+            },
             secret,
         };
         sent.write()?;
@@ -155,7 +161,10 @@ impl Sent {
                 self.expiry
             );
             return match self.secret {
-                true => no(format!("{by}; then it is held for a while and returned")),
+                true => no(format!(
+                    "{by}. If it does, the money is held until block {} and returned",
+                    self.held_until.unwrap_or(0)
+                )),
                 false => open(format!("{by}: do not send it again before that")),
             };
         };
@@ -178,7 +187,7 @@ impl Sent {
                 }
                 match self.secret {
                     true => no(format!(
-                        "it is held, and returned after block {timeout_height}"
+                        "the money is held until block {timeout_height}, and returned after it"
                     )),
                     false => open(format!(
                         "it is held: paid, or returned after block {timeout_height}"

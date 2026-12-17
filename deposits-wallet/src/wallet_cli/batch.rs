@@ -295,7 +295,7 @@ async fn batch_transfer_lock(
     };
     let _ = secp; // secp no longer needed for signing; left in scope for other call sites
 
-    let what = format!("{amount_sats} sats to {dest_hex}");
+    let what = format!("{amount_sats} sats to {dest_hex}, id {}", hex::encode(transfer_id));
     if let Err(e) = super::sent::Sent::keep(&info.ledger_id, &signed, what, false) {
         return serde_json::json!({"success": false, "error": format!("nothing sent: {e}")});
     }
@@ -376,6 +376,14 @@ async fn batch_transfer_complete(
         None => return serde_json::json!({"success": false, "error": "Missing ledger"}),
     };
 
+    let mut transfer_id = [0u8; 32];
+    if hex::decode_to_slice(transfer_id_hex, &mut transfer_id).is_err() {
+        return serde_json::json!({"success": false, "error": "Invalid transfer_id"});
+    }
+    let unchecked = cmd.get("unchecked").and_then(|v| v.as_bool()) == Some(true);
+    if let Err(e) = super::may_reveal_by_hand(transport, ledger_id, &transfer_id, unchecked).await {
+        return serde_json::json!({"success": false, "error": e});
+    }
     let request_params = serde_json::json!({
         "transfer_id": transfer_id_hex,
         "preimage": preimage_hex,

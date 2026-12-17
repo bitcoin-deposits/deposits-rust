@@ -487,6 +487,7 @@ pub async fn transfer_complete(args: &[String]) -> Result<(), Box<dyn std::error
     let mut ledger_id: Option<String> = None;
     let mut config_args = Vec::new();
 
+    let mut unchecked = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -498,6 +499,7 @@ pub async fn transfer_complete(args: &[String]) -> Result<(), Box<dyn std::error
                 scalar_hex = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--unchecked" => unchecked = true,
             "--ledger" if i + 1 < args.len() => {
                 ledger_id = Some(args[i + 1].clone());
                 i += 1;
@@ -596,6 +598,7 @@ pub async fn transfer_complete(args: &[String]) -> Result<(), Box<dyn std::error
     // Set response filter for relay-side #l tag filtering (reduces fan-out)
     transport.set_response_ledger_filter(vec![ledger_id.clone()]);
 
+    super::may_reveal_by_hand(&transport, &ledger_id, &transfer_id, unchecked).await?;
     println!("Sending transfer complete request...");
 
     let request_id = transport
@@ -839,6 +842,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut point_p_hex: String = String::new(); // PTLC: P = G·s, compressed
     let mut scalar_s: Option<[u8; 32]> = None; // PTLC: kept for transfer_complete
     let mut point_pb_hex: String = String::new(); // PTLC: P + T, the Leg 1 lock point
+    let made = std::time::SystemTime::now();
     let route_req = if use_ptlc {
         // Generate a uniformly-random scalar in `[1, n-1]`. SecretKey::new rejects
         // zero and out-of-range bytes by resampling, so we get a valid scalar
@@ -1058,7 +1062,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
             block_height,
             timeout,
         );
-        outbound_transfer_id = to_view.pending_lock(|t| agreed.accepts(t) && to_view.lasts(t));
+        outbound_transfer_id = to_view.pending_lock(|t| agreed.accepts(t));
         if outbound_transfer_id.is_some() {
             break;
         }
@@ -1069,6 +1073,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     eprintln!();
 
     let outbound_tid = outbound_transfer_id.ok_or("Courier did not forward within 90 seconds")?;
+    super::may_reveal(&transport, &to_view, &outbound_tid, Some(made)).await?;
     println!(
         "  Courier forwarded! Outbound ID: {}...",
         hex::encode(&outbound_tid[..8])
@@ -2445,6 +2450,7 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut rng = OsRng;
     let mut preimage = [0u8; 32];
     rng.fill_bytes(&mut preimage);
+    let made = std::time::SystemTime::now();
     let hash: [u8; 32] = {
         use bitcoin::hashes::{sha256, Hash, HashEngine};
         let mut engine = sha256::Hash::engine();
@@ -2528,7 +2534,7 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
     // The lock must outlast the reveal.
     let agreed = super::locks::AgreedLock::hashlock(deposit_id, &hash_hex, amount_msats, 0);
     while tokio::time::Instant::now() < deadline {
-        lock_tid = view.pending_lock(|t| agreed.accepts(t) && view.lasts(t));
+        lock_tid = view.pending_lock(|t| agreed.accepts(t));
         if lock_tid.is_some() {
             break;
         }
@@ -2538,6 +2544,7 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
     }
     eprintln!();
     let lock_tid = lock_tid.ok_or("Bridge lock did not appear before timeout — preimage NOT revealed; payer will be refunded when the HTLC expires")?;
+    super::may_reveal(&transport, &view, &lock_tid, Some(made)).await?;
     println!(
         "  Bridge locked! transfer_id {}…",
         hex::encode(&lock_tid[..8])

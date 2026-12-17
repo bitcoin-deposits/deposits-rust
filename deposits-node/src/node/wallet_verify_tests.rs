@@ -1409,25 +1409,31 @@ fn an_expiry_far_off_is_a_payment_held_over_the_wallet() {
     assert!(expiry_window_refusal(&op, None, 100).is_none());
 }
 
-/// A lock that lapses in a few blocks is not revealed against, whatever height anyone names: the
-/// chain that shows the lock shows how late it is.
+/// The secret is kept from a lock the verified chain does not show, and from one whose time nobody but
+/// its operator vouches for ([`deposits_wallet::wallet_cli::clock::may_reveal`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lock_about_to_lapse_releases_no_preimage() {
-    let net = TestNet::new(100).await;
-    let c = funded(&net);
+async fn a_lock_without_time_left_releases_no_preimage() {
+    use deposits_wallet::wallet_cli::{may_reveal, may_reveal_by_hand};
     let m = members();
-    let mut late = c.clone();
-    late.push(&kp(OP), lock_until(1, 37), 32, &[&m[0], &m[1]]);
-    let mut early = c.clone();
-    early.push(&kp(OP), lock_until(1, 38), 32, &[&m[0], &m[1]]);
-    let t = |c: &Chain| {
-        let view = LedgerView::of(&id(c), &c.updates);
-        view.pending_lock(|t| view.lasts(t))
-    };
-    assert_eq!((t(&late), t(&early)), (None, Some([1; 32])));
-    publish_old(&net, &late.updates).await;
-    let w = wallet(&net).await;
-    assert!(watch_for_lock(&w, &id(&c), &hash(), deposit(US), AMOUNT, 0, 3).await.is_err());
+    for (timeout, in_time) in [(43, false), (44, true)] {
+        let net = TestNet::new(100).await;
+        let mut c = funded(&net);
+        c.push(&kp(OP), lock_until(1, timeout), 32, &[&m[0], &m[1]]);
+        publish_old(&net, &c.updates).await;
+        let w = wallet(&net).await;
+        let view = LedgerView::read(&w, &id(&c), None).await;
+        let now = Some(std::time::SystemTime::now());
+        match may_reveal(&w, &view, &[1; 32], now).await {
+            Ok(()) => assert!(in_time),
+            Err(why) => assert!(!in_time && why.contains("12 blocks are wanted"), "{why}"),
+        }
+        let why = may_reveal(&w, &view, &[1; 32], None).await.unwrap_err();
+        assert!(why.contains("--esplora"), "{why}");
+        let why = may_reveal(&w, &view, &[3; 32], now).await.unwrap_err();
+        assert!(why.contains("no such lock"), "{why}");
+        assert!(may_reveal_by_hand(&w, &id(&c), &[1; 32], false).await.is_err());
+        may_reveal_by_hand(&w, &id(&c), &[1; 32], true).await.unwrap();
+    }
 }
 
 /// A payment nobody answered for ends as one of paid or not paid, off the verified chain alone.
@@ -1444,6 +1450,7 @@ async fn what_became_of_a_payment() {
         at: 0,
         expiry: 100,
         what: String::new(),
+        held_until: Some(900),
         secret,
     };
     let says = |c: &Chain| {

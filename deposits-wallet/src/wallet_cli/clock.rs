@@ -47,6 +47,51 @@ impl Clock {
     }
 }
 
+/// How many blocks a reveal is given to land before the lock may be returned.
+pub const TO_LAND: u32 = super::locks::LEG2_MIN_BLOCKS_LEFT;
+/// How far behind its tip a member still signs an update (DEP-02 §Block height and hash).
+const MEMBERS_TOLERATE: u32 = 6;
+/// How old a secret may be where no explorer says what block it is.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Whether to give up our secret for a lock that stays open until `timeout`, else why not. A secret
+/// given for a lock that has lapsed, or is about to, buys nothing: its operator may return the lock.
+///
+/// `shown`: the height of the newest update of the chain that shows the lock. On a quiet ledger that is
+/// the lock's own, however long ago it was. `told`: the operator's word, 0 for none; it gains by our
+/// being late, so it only ever raises the height. What an explorer says is enough. Without one our own
+/// clock has to do: nobody could lock for a secret before we made it, `age` ago, and `None` is "not by
+/// us, or not known".
+pub fn may_reveal(
+    timeout: u32,
+    shown: u32,
+    told: u32,
+    explorer: Option<u32>,
+    age: Option<std::time::Duration>,
+) -> Result<(), String> {
+    let name_one = "Name an explorer with --esplora <url> and try again";
+    let known = shown.max(told).max(explorer.unwrap_or(0));
+    let need = match (explorer, age) {
+        (Some(_), _) => TO_LAND,
+        // a block every ten minutes since, beside what the members let pass
+        (None, Some(age)) if age <= FRESH => TO_LAND + MEMBERS_TOLERATE + (age.as_secs() / 600) as u32,
+        _ => {
+            return Err(format!(
+                "the secret is NOT revealed: the lock is open until block {timeout}, and nothing but its \
+                 operator's word says what block it is. {name_one}."
+            ))
+        }
+    };
+    if timeout >= known.saturating_add(need) {
+        return Ok(());
+    }
+    let or = if explorer.is_none() { format!(" {name_one}.") } else { String::new() };
+    Err(format!(
+        "the secret is NOT revealed: the lock is open until block {timeout} only, it is block {known} or \
+         later, and {need} blocks are wanted.{or}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +110,25 @@ mod tests {
         assert!(at(1000, u32::MAX).is_err());
         // a short window
         assert_eq!(Clock::new(1000, 0, None, Some(20)), clock(1000, 1020));
+    }
+
+    #[test]
+    fn a_secret_is_given_for_a_lock_with_time_left_alone() {
+        let min = |m: u64| Some(std::time::Duration::from_secs(m * 60));
+        let ok = |timeout, shown, told, explorer, age| may_reveal(timeout, shown, told, explorer, age).is_ok();
+        // an explorer settles it
+        assert!(ok(1006, 1000, 0, Some(1000), None) && !ok(1005, 1000, 0, Some(1000), None));
+        // on a quiet ledger: the newest update is the lock's, and days old
+        assert!(!ok(1144, 1000, 0, Some(1140), None));
+        // no explorer: for a secret just made, what the members let pass is added
+        assert!(ok(1012, 1000, 0, None, min(1)) && !ok(1011, 1000, 0, None, min(1)));
+        assert!(ok(1015, 1000, 0, None, min(35)) && !ok(1014, 1000, 0, None, min(35)));
+        // not for an old one, or one we did not make, however long the lock seems to last
+        assert!(!ok(9999, 1000, 1000, None, min(61)) && !ok(9999, 1000, 1000, None, None));
+        // the operator's word makes it later, never earlier
+        assert!(!ok(1012, 1000, 1001, None, min(1)) && ok(1012, 1000, 3, None, min(1)));
+        let why = may_reveal(9999, 1000, 0, None, None).unwrap_err();
+        assert!(why.contains("NOT revealed") && why.contains("--esplora"), "{why}");
     }
 
     #[test]

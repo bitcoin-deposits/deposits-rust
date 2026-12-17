@@ -168,7 +168,7 @@ pub async fn watch_for_lock(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
     let mut view = super::ledger_view(transport, ledger_id).await;
     loop {
-        let lock = view.pending_lock(|t| agreed.accepts(t) && view.lasts(t));
+        let lock = view.pending_lock(|t| agreed.accepts(t));
         if let Some(transfer_id) = lock {
             return Ok(transfer_id);
         }
@@ -739,6 +739,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     // Generate preimage + hash (taker keeps preimage).
     let mut preimage = [0u8; 32];
     OsRng.fill_bytes(&mut preimage);
+    let made = std::time::SystemTime::now();
     let hash = sha256::Hash::hash(&preimage);
 
     let req = SwapRequest {
@@ -876,6 +877,8 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         "[3/3] revealing preimage on source ledger ({}...)",
         &ad.source_ledger[..12]
     );
+    let left = super::ledger_view(&transport, &ad.source_ledger).await;
+    super::may_reveal(&transport, &left, &left_transfer_id, Some(made)).await?;
     submit_transfer_complete(&transport, &ad.source_ledger, left_transfer_id, preimage).await?;
 
     println!();

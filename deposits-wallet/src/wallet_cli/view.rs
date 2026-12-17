@@ -265,10 +265,17 @@ impl LedgerView {
             .map_or(0, |u| u.block_height)
     }
 
-    /// Whether lock `t`, of this chain, stays open long enough to act on. The chain shows the lock, so
-    /// its height is not behind the block the lock was made at: no one's word on the tip is needed.
-    pub fn lasts(&self, t: &deposits_core::types::PendingTransfer) -> bool {
-        t.timeout_height >= (self.height()).saturating_add(super::locks::LEG2_MIN_BLOCKS_LEFT)
+    /// The pending transfer `id`.
+    pub fn lock(&self, id: &[u8; 32]) -> Option<deposits_core::types::PendingTransfer> {
+        let found = std::cell::RefCell::new(None);
+        self.pending_lock(|t| {
+            let it = t.transfer_id == *id;
+            if it {
+                *found.borrow_mut() = Some(t.clone());
+            }
+            it
+        });
+        found.into_inner()
     }
 
     /// "verified through seq N", or why not.
