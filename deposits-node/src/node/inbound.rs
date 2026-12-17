@@ -2118,11 +2118,15 @@ impl Node {
         {
             use deposits_core::fraud::LedgerProvider;
             let mut pool = provider.ledger_forks(&original_proof.ledger_id);
-            let acts = self.nostr.fetch_dispute_acts(&original_proof.ledger_id).await;
+            let accused = (broadcast.proof.accused.parse::<PublicKey>())
+                .map_err(|e| format!("DisputeDereliction: the accused's key: {e}"))?;
+            let accused = [accused.x_only_public_key().0.serialize()];
+            let acts = self.nostr.fetch_dispute_acts(&original_proof.ledger_id, &accused).await;
             pool.extend(acts.map_err(|e| {
                 format!("DisputeDereliction: {}who acted: {e}", deposits_core::fraud::NO_VERDICT)
             })?);
             let provider = DaemonLedgers {
+                answers_through: grounds_at.unwrap_or(u64::MAX),
                 fork_pool: &pool,
                 sources: &sources,
                 handler: &self.handler,

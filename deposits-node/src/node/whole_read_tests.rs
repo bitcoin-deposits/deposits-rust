@@ -233,7 +233,13 @@ async fn a_flood_makes_no_member_lapsed_or_idle() {
         held.push(event(&stranger, 1 + i % 2, "54", 5_000 + i, "x".repeat(LARGE)));
     }
     held.push(event(&stranger, 1, "1", 1_000, STANDARD.encode(c.updates[1].tlv_encode())));
-    held.push(event(&stranger, 2, "54", 1_001, STANDARD.encode(c.updates[2].tlv_encode())));
+    // the member's own, under its key; and one that heaps its own on top
+    let key = |k: &bitcoin::secp256k1::Keypair| Keys::new(k.secret_key().into());
+    held.push(event(&key(&member), 2, "54", 1_001, STANDARD.encode(c.updates[2].tlv_encode())));
+    let idle = Keys::generate();
+    for i in 0..32 {
+        held.push(event(&idle, 2, "57", 6_000 + i, format!("{i}{}", "x".repeat(LARGE))));
+    }
     net.relay = spawn_slow_relay(held, RATE).await;
     let m = net.node(11).await;
     let mut behind = None;
@@ -244,11 +250,15 @@ async fn a_flood_makes_no_member_lapsed_or_idle() {
         }
     }
     assert_eq!(behind, Some(true), "the operator's next update");
-    let acts = m.node.nostr.fetch_dispute_acts(&id).await.unwrap();
+    let of = |k: nostr_sdk::PublicKey| [k.to_bytes()];
+    let nostr = &m.node.nostr;
+    let acts = nostr.fetch_dispute_acts(&id, &of(key(&member).public_key())).await.unwrap();
     assert!(acts.iter().any(|u| u.operator_id == member.public_key()), "the member acted");
+    // it holds off no verdict on itself
+    nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.unwrap();
     m.node.nostr.fetch_client().disconnect().await.unwrap();
     assert_eq!(m.node.behind_operator(&id, &me.public_key(), 0).await, None);
-    assert!(m.node.nostr.fetch_dispute_acts(&id).await.is_err());
+    assert!(nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.is_err());
 }
 
 /// A judge that was away when the accused entered the dispute asks the relays before it convicts it of
@@ -303,10 +313,10 @@ async fn nobody_is_convicted_of_idleness_on_what_one_judge_heard() {
         causal_chain: vec![],
         proof,
     };
-    let no = m.node.verify_fraud_grounds(&broadcast).await.unwrap_err();
+    let no = m.node.verify_fraud_grounds(&broadcast, u64::MAX).await.unwrap_err();
     assert!(no.contains("disputed") || no.contains("acted"), "{no}");
     m.node.nostr.fetch_client().disconnect().await.unwrap();
-    let no = m.node.verify_fraud_grounds(&broadcast).await.unwrap_err();
+    let no = m.node.verify_fraud_grounds(&broadcast, u64::MAX).await.unwrap_err();
     assert!(deposits_core::fraud::is_no_verdict(&no), "{no}");
 }
 

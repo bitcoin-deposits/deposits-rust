@@ -314,6 +314,9 @@ pub fn ledger_req_filters(
 
 /// `#x`: the txid of the spend a Challenge Answer (Kind 9112) answers, as its content writes it.
 pub const TAG_SPEND: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::X);
+/// `DisputeEnter` and `DisputeArmed`, by their `#t`.
+const DISPUTE_ACTS: [u8; 2] = [54, 57];
+
 /// `n` — sequence number within a ledger's hash chain.
 pub const TAG_SEQUENCE: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::N);
 /// `t` — operation type discriminant (numeric).
@@ -2606,9 +2609,18 @@ impl NostrTransport {
             builder = builder.custom_created_at(nostr_sdk::Timestamp::from(ts));
         }
 
-        let event = builder
-            .sign_with_keys(&self.keys)
-            .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
+        // Who entered a dispute is asked for by its own key, the operator's, or any stranger's
+        // flood could hide it ([`Self::fetch_dispute_acts`]). Our messaging key is not known to
+        // whoever asks.
+        let acts = deposits_protocol::messages::LedgerOperation::tlv_decode(&update.message)
+            .is_ok_and(|op| DISPUTE_ACTS.contains(&op.discriminant()));
+        let event = if acts {
+            self.sign_as_operator(builder).await?
+        } else {
+            builder
+                .sign_with_keys(&self.keys)
+                .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?
+        };
 
         let event_id = event.id.to_hex();
         let used_created_at = event.created_at.as_u64();
@@ -5435,24 +5447,37 @@ impl NostrTransport {
         }
     }
 
-    /// Every `DisputeEnter` and `DisputeArmed` the relays hold of `ledger_id`, whoever signed it.
-    /// `Err` when that could not be read to the end: who is missing from it may have acted.
+    /// The `DisputeEnter`s and `DisputeArmed`s of `ledger_id` the relays hold. `Err` when they did
+    /// not finish giving those published under the keys of `members`, whose absence is held against
+    /// them: an honest member's are under its own ([`Self::broadcast_ledger_update`]). Of each the
+    /// newest [`ANSWERS_PER_MEMBER`] or [`ANSWER_BYTES_PER_MEMBER`]: what it heaps on top hides only
+    /// its own. Everyone else's are read as far as they come, or any friend of the accused's could
+    /// hold the verdict off.
     pub async fn fetch_dispute_acts(
         &self,
         ledger_id: &str,
+        members: &[[u8; 32]],
     ) -> Result<Vec<deposits_protocol::types::SignedLedgerUpdate>, Error> {
         use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_UPDATE))
             .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
-            // DisputeEnter and DisputeArmed ([`LedgerOperation::discriminant`]).
-            .custom_tag(TAG_OP_TYPE, ["54", "57"]);
-        let read = read_whole(&self.history_client, &filter, 5_000, 64 << 20).await?;
-        if !read.finished {
-            return Err(Error::Nostr(format!("more dispute entries of {ledger_id} than we read")));
+            .custom_tag(TAG_OP_TYPE, DISPUTE_ACTS.map(|t| t.to_string()));
+        let mut events = Vec::new();
+        for m in members {
+            let m = nostr_sdk::PublicKey::from_slice(m).map_err(|e| Error::Nostr(e.to_string()))?;
+            let f = filter.clone().author(m);
+            let got =
+                read_whole(&self.history_client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER);
+            events.extend(got.await?.events);
         }
-        Ok(read
-            .events
+        let others = self
+            .history_client
+            .fetch_events(vec![filter.limit(500)], Some(std::time::Duration::from_secs(5)))
+            .await
+            .map_err(|e| Error::Nostr(e.to_string()))?;
+        events.extend(others);
+        Ok(events
             .iter()
             .filter_map(|e| BASE64.decode(&e.content).ok())
             .filter_map(|b| deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&b).ok())
