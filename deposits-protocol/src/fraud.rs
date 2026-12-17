@@ -156,56 +156,25 @@ impl FraudProofType {
         }
     }
 
-    /// Whether a broadcast of this proof type must carry an embedding and
-    /// causal chain (DEP-06), or is *self-evident*.
+    /// Whether a broadcast of this proof type must say where its hash was embedded (DEP-06
+    /// §Embedding). None must, and a verifier must not ask: every proof is judged by its own
+    /// evidence, whoever asks and however the proof reached it.
     ///
-    /// The rule: embedding exists for censorship and off-ledger fraud, where
-    /// there is no signed, on-ledger evidence of non-conformity and the
-    /// causal ordering of the evidence is what proves the fault. **A fraud
-    /// proof that is itself cryptographic evidence of non-conformity needs
-    /// no embedding and no causal chain**: its verdict does not depend on
-    /// when the proof became known, so ordering adds nothing. It is also
-    /// often unsatisfiable: a quorum member reporting its own operator after
-    /// the fraud cannot get a causal link (the accused chain now holds the
-    /// invalid update, and honest members never cosign past it), and a
-    /// direct embedding needs the fraudster to sign the reporter's hash.
+    /// Most types are cryptographic evidence of non-conformity themselves, and their verdict does
+    /// not depend on when they became known. Nor could a member reporting its own operator embed
+    /// one: the accused chain holds the fault, and honest members never cosign past it. An
+    /// `UncreditedOnchainPayment` dates itself: the payment's confirming block is on the chain,
+    /// and the proof update is signed at least `service_response_blocks` later.
     ///
-    /// Self-evident (embedding optional, ignored when present):
-    /// - `NonConformingUpdate`: the operator's own signed update.
-    /// - `Equivocation`: two operator-signed updates at one sequence.
-    /// - `NonConformingCosignature`: the accused's cosignature on a
-    ///   non-conforming update.
-    /// - `StaleCosignature`: two signed hashes from the member's own chain.
-    /// - `QuorumExpired`: a block anchor past the ledger's signed expiry.
-    /// - `WinnerCollateralDeviation`: the claim TX against the winner's
-    ///   signed `DisputeArmed`.
-    /// - `DisputeDereliction` (inactive quorum member): the proof is its own
-    ///   evidence — the response window is anchored by
-    ///   `original_fraud_block_hash`, a block the verifier confirms in its
-    ///   own chain, and the member's own signed, confirmed update proves it
-    ///   stayed active past the deadline. Nothing off-ledger, and the
-    ///   verdict does not depend on a separate embedding of *this* proof's
-    ///   hash (cl-deposits' `verify-dispute-dereliction` classifies it the
-    ///   same way; see `make_dispute_dereliction_proof`).
+    /// An `UncreditedLightningPayment` is dated by its hash in the accused's own ledger
+    /// ([`payment_known_height`]), which its verifier finds there. The broadcast's word for where
+    /// was never needed, and a `DisputeEnter`'s grounds carry none.
     ///
-    /// Embedding required (off-ledger and timing-dependent):
-    /// - `UncreditedLightningPayment`: the preimage says nothing about when
-    ///   the payment settled, so the proof must be shown to precede the
-    ///   operator's (non-)response.
-    ///
-    /// `UncreditedOnchainPayment` dates itself (DEP-06 §Embedding,
-    /// 2026-11-04): the payment's confirming block is on the chain, and the
-    /// proof update is signed by the accused and dated by its own
-    /// `block_height` at least `service_response_blocks` later, with no
-    /// credit at or before it. Requiring an embedding for it made us refuse
-    /// disputes cl-deposits entered on offer proofs.
-    ///
-    /// The match is exhaustive on purpose: a new proof type must be
-    /// classified here.
+    /// The match is exhaustive on purpose: a new proof type must be classified here.
     pub fn requires_embedding(&self) -> bool {
         match self {
-            Self::UncreditedLightningPayment => true,
-            Self::UncreditedOnchainPayment
+            Self::UncreditedLightningPayment
+            | Self::UncreditedOnchainPayment
             | Self::DisputeDereliction
             | Self::NonConformingUpdate
             | Self::Equivocation
@@ -4696,36 +4665,6 @@ pub struct ProofEmbedding {
     pub field: String,
 }
 
-impl ProofEmbedding {
-    /// Verify the claimed `proof_hash` is bound into the update at this
-    /// embedding's `(ledger_id, sequence)`. Returns true iff the update
-    /// is present in `history` at the claimed sequence and its operation
-    /// embeds the hash in a field supported by
-    /// [`LedgerOperation::embedded_hash`].
-    ///
-    /// `history` is the caller-provided update list for this embedding's
-    /// `ledger_id` — extracted by the caller so this remains a pure
-    /// function with no dependency on a ledger registry.
-    pub fn verify_in_history(
-        &self,
-        history: &[crate::types::SignedLedgerUpdate],
-        proof_hash: &[u8; 32],
-    ) -> bool {
-        use crate::messages::LedgerOperation;
-        use crate::tlv::TlvDecode;
-        history.iter().any(|u| {
-            if u.sequence_number != self.sequence {
-                return false;
-            }
-            LedgerOperation::tlv_decode(&u.message)
-                .ok()
-                .and_then(|op| op.embedded_hash().copied())
-                .map(|h| h == *proof_hash)
-                .unwrap_or(false)
-        })
-    }
-}
-
 /// A single link in the causal chain.
 ///
 /// Each link is a co-signed update on one ledger that includes
@@ -4773,99 +4712,19 @@ where
     }
 }
 
-/// Top-level fraud-broadcast verifier. Composes:
-///   1. Structural sanity (`verify_chain_structure`).
-///   2. Embedding presence in the claimed ledger history.
-///   3. Causal-link presence at the claimed (ledger, sequence,
-///      member_ledger_hash) on each link's ledger.
-///   4. Per-type evidence verification (the actual fraud claim).
-///
-/// Steps 1-3 run only for proof types that
-/// [`FraudProofType::requires_embedding`]. A self-evident proof is its own
-/// cryptographic evidence of non-conformity, so its embedding (absent, a
-/// placeholder, or real) and causal chain are ignored; step 4 always runs.
-///
-/// Returns `Ok(())` if every applicable layer passes — the broadcast
-/// represents real, attributable fraud. Returns the first failure
-/// otherwise.
+/// Judge a broadcast: its proof by its own evidence ([`verify_fraud_evidence`]). What the broadcast
+/// says of an embedding and a causal chain is ignored (DEP-06 §Embedding).
 pub fn verify_fraud_broadcast(
     broadcast: &FraudBroadcast,
     ledgers: &dyn LedgerProvider,
     block_oracle: &dyn BlockOracle,
     authorizer: &impl crate::types::Authorizer,
 ) -> Result<(), String> {
-    if broadcast.proof.requires_embedding() {
-        verify_embedding_and_causal_chain(broadcast, ledgers)?;
-    }
     verify_fraud_evidence(&broadcast.proof, ledgers, block_oracle, authorizer)
 }
 
-/// Steps 1-3 of [`verify_fraud_broadcast`]: the broadcast's embedding is
-/// present, sits at the claimed sequence of the claimed ledger, and every
-/// causal link is present on its ledger.
-fn verify_embedding_and_causal_chain(
-    broadcast: &FraudBroadcast,
-    ledgers: &dyn LedgerProvider,
-) -> Result<(), String> {
-    // (1) structural (also rejects a missing embedding)
-    broadcast.verify_chain_structure()?;
-    let embedding = broadcast.embedding.as_ref().ok_or_else(|| {
-        format!(
-            "{:?} requires an embedding (DEP-06)",
-            broadcast.proof.proof_type
-        )
-    })?;
-
-    let proof_hash = broadcast.proof.proof_hash();
-
-    // (2) embedding in claimed ledger
-    let embed_history = ledgers
-        .ledger_history(&embedding.ledger_id)
-        .ok_or_else(|| {
-            format!(
-                "embedding ledger {} not available to verifier",
-                &embedding.ledger_id[..16.min(embedding.ledger_id.len())]
-            )
-        })?;
-    if !embedding.verify_in_history(&embed_history, &proof_hash) {
-        return Err(format!(
-            "proof_hash {} not embedded at seq {} on ledger {}",
-            hex::encode(&proof_hash[..8]),
-            embedding.sequence,
-            &embedding.ledger_id[..16.min(embedding.ledger_id.len())]
-        ));
-    }
-
-    // (3) every causal-chain link is present in its ledger.
-    for link in &broadcast.causal_chain {
-        let history = ledgers.ledger_history(&link.ledger_id).ok_or_else(|| {
-            format!(
-                "link ledger {} not available to verifier",
-                &link.ledger_id[..16.min(link.ledger_id.len())]
-            )
-        })?;
-        let link_ok = history.iter().any(|u| {
-            u.sequence_number == link.sequence
-                && u.cosignatures
-                    .iter()
-                    .any(|c| {
-                        hex::encode(c.member_ledger_hash) == link.member_ledger_hash
-                            && u.cosignature_verifies(c)
-                    })
-        });
-        if !link_ok {
-            return Err(format!(
-                "causal link not found at seq {} on ledger {}",
-                link.sequence,
-                &link.ledger_id[..16.min(link.ledger_id.len())]
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Step 4 of [`verify_fraud_broadcast`]: the per-type evidence check, which
-/// runs for every proof type, self-evident or not.
+/// The per-type evidence check: to enter a dispute on a proof, as a `DisputeEnter`'s grounds, and in
+/// a confiscation alike.
 pub fn verify_fraud_evidence(
     proof: &FraudProof,
     ledgers: &dyn LedgerProvider,
@@ -5063,79 +4922,7 @@ impl FraudBroadcast {
     /// [`FraudProof::history_needs`], plus the embedding's update for a type
     /// that requires one.
     pub fn history_needs(&self) -> Vec<(String, u64)> {
-        let mut needs = self.proof.history_needs();
-        if self.proof.requires_embedding() {
-            if let Some(e) = &self.embedding {
-                needs.push((e.ledger_id.clone(), e.sequence));
-            }
-        }
-        needs
-    }
-
-    /// Verify the causal chain integrity.
-    ///
-    /// Checks that each link's `member_ledger_hash` could follow from the
-    /// previous link (or embedding). Does NOT verify signatures — that
-    /// requires fetching the actual updates from relays.
-    ///
-    /// A self-evident proof type ([`FraudProofType::is_self_evident`]) needs
-    /// no embedding or chain, so it passes whatever they hold. An
-    /// embedding-required type without an embedding fails.
-    pub fn verify_chain_structure(&self) -> Result<(), String> {
-        if !self.proof.requires_embedding() {
-            return Ok(());
-        }
-        let Some(embedding) = self.embedding.as_ref() else {
-            return Err(format!(
-                "{:?} requires an embedding (DEP-06)",
-                self.proof.proof_type
-            ));
-        };
-
-        // If direct embedding on the accused ledger, chain should be empty
-        if embedding.ledger_id == self.proof.ledger_id {
-            if !self.causal_chain.is_empty() {
-                return Err("Direct embedding should have empty causal chain".to_string());
-            }
-            return Ok(());
-        }
-
-        // Chain must connect embedding ledger to accused ledger
-        if self.causal_chain.is_empty() {
-            return Err("Indirect embedding requires at least one causal link".to_string());
-        }
-
-        // First link must reference the embedding ledger
-        let first = &self.causal_chain[0];
-        if first.source_ledger_id != embedding.ledger_id {
-            return Err(format!(
-                "First causal link source {} doesn't match embedding ledger {}",
-                first.source_ledger_id, embedding.ledger_id
-            ));
-        }
-
-        // Each subsequent link must chain from the previous
-        for i in 1..self.causal_chain.len() {
-            let prev = &self.causal_chain[i - 1];
-            let curr = &self.causal_chain[i];
-            if curr.source_ledger_id != prev.ledger_id {
-                return Err(format!(
-                    "Causal link {} source {} doesn't match previous link ledger {}",
-                    i, curr.source_ledger_id, prev.ledger_id
-                ));
-            }
-        }
-
-        // Last link must be on the accused operator's ledger
-        let last = &self.causal_chain.last().unwrap();
-        if last.ledger_id != self.proof.ledger_id {
-            return Err(format!(
-                "Last causal link ledger {} doesn't reach accused ledger {}",
-                last.ledger_id, self.proof.ledger_id
-            ));
-        }
-
-        Ok(())
+        self.proof.history_needs()
     }
 }
 
@@ -5408,122 +5195,6 @@ mod tests {
             *amount_sats = 200_000;
         }
         assert_ne!(p1.proof_hash(), p2.proof_hash());
-    }
-
-    #[test]
-    fn direct_embedding_empty_chain_valid() {
-        let proof = make_proof();
-        let broadcast = FraudBroadcast {
-            embedding: Some(ProofEmbedding {
-                ledger_id: proof.ledger_id.clone(), // same as accused
-                sequence: 50,
-                update_hash: "ff".repeat(32),
-                field: "transfer_nonce".to_string(),
-            }),
-            causal_chain: vec![],
-            proof,
-        };
-        assert!(broadcast.verify_chain_structure().is_ok());
-    }
-
-    #[test]
-    fn one_hop_chain_valid() {
-        let proof = make_proof();
-        let member_ledger = "11".repeat(32);
-        let broadcast = FraudBroadcast {
-            embedding: Some(ProofEmbedding {
-                ledger_id: member_ledger.clone(), // embedded on member's ledger
-                sequence: 10,
-                update_hash: "22".repeat(32),
-                field: "transfer_nonce".to_string(),
-            }),
-            causal_chain: vec![CausalLink {
-                ledger_id: proof.ledger_id.clone(), // operator's ledger
-                sequence: 55,
-                update_hash: "33".repeat(32),
-                member_ledger_hash: "44".repeat(32),
-                source_ledger_id: member_ledger.clone(), // from member's ledger
-            }],
-            proof,
-        };
-        assert!(broadcast.verify_chain_structure().is_ok());
-    }
-
-    #[test]
-    fn indirect_embedding_missing_chain_rejected() {
-        // An embedding-required type (DEP-06: a lightning payment; an offer proof dates itself).
-        let mut proof = make_proof();
-        proof.proof_type = FraudProofType::UncreditedLightningPayment;
-        let broadcast = FraudBroadcast {
-            embedding: Some(ProofEmbedding {
-                ledger_id: "11".repeat(32), // different from accused
-                sequence: 10,
-                update_hash: "22".repeat(32),
-                field: "transfer_nonce".to_string(),
-            }),
-            causal_chain: vec![],
-            proof,
-        };
-        assert!(broadcast.verify_chain_structure().is_err());
-    }
-
-    #[test]
-    fn chain_not_reaching_accused_rejected() {
-        // An embedding-required type (DEP-06: a lightning payment; an offer proof dates itself).
-        let mut proof = make_proof();
-        proof.proof_type = FraudProofType::UncreditedLightningPayment;
-        let broadcast = FraudBroadcast {
-            embedding: Some(ProofEmbedding {
-                ledger_id: "11".repeat(32),
-                sequence: 10,
-                update_hash: "22".repeat(32),
-                field: "transfer_nonce".to_string(),
-            }),
-            causal_chain: vec![CausalLink {
-                ledger_id: "99".repeat(32), // wrong — doesn't reach accused
-                sequence: 55,
-                update_hash: "33".repeat(32),
-                member_ledger_hash: "44".repeat(32),
-                source_ledger_id: "11".repeat(32),
-            }],
-            proof,
-        };
-        assert!(broadcast.verify_chain_structure().is_err());
-    }
-
-    #[test]
-    fn two_hop_chain_valid() {
-        let proof = make_proof();
-        let ledger_a = "11".repeat(32);
-        let ledger_b = "22".repeat(32);
-        let broadcast = FraudBroadcast {
-            embedding: Some(ProofEmbedding {
-                ledger_id: ledger_a.clone(),
-                sequence: 10,
-                update_hash: "ff".repeat(32),
-                field: "transfer_nonce".to_string(),
-            }),
-            causal_chain: vec![
-                // ledger_b co-signed update includes ledger_a's hash
-                CausalLink {
-                    ledger_id: ledger_b.clone(),
-                    sequence: 20,
-                    update_hash: "ee".repeat(32),
-                    member_ledger_hash: "dd".repeat(32),
-                    source_ledger_id: ledger_a.clone(),
-                },
-                // operator's ledger co-signed update includes ledger_b's hash
-                CausalLink {
-                    ledger_id: proof.ledger_id.clone(),
-                    sequence: 30,
-                    update_hash: "cc".repeat(32),
-                    member_ledger_hash: "bb".repeat(32),
-                    source_ledger_id: ledger_b.clone(),
-                },
-            ],
-            proof,
-        };
-        assert!(broadcast.verify_chain_structure().is_ok());
     }
 }
 

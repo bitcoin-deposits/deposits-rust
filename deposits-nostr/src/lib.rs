@@ -6264,11 +6264,6 @@ impl NostrTransport {
             serde_json::from_str(&event.content)
                 .map_err(|e| Error::Serialization(format!("Failed to parse fraud proof: {}", e)))?;
 
-        // Structural verification (chain links connect properly)
-        if let Err(e) = broadcast.verify_chain_structure() {
-            return Err(Error::Protocol(format!("Invalid fraud proof chain: {}", e)));
-        }
-
         tracing::warn!(
             "Received fraud proof: type={:?}, accused={}, ledger={}, from={}",
             broadcast.proof.proof_type,

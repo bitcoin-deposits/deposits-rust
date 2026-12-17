@@ -409,13 +409,9 @@ fn discriminants_are_unique() {
 
 #[test]
 fn embedding_classification() {
-    // DEP-06 §Embedding (2026-11-04): only a lightning payment's timing needs
-    // an embedding; an on-chain offer proof dates itself.
-    assert!(
-        FraudProofType::UncreditedLightningPayment.requires_embedding(),
-        "UncreditedLightningPayment must require an embedding"
-    );
+    // DEP-06 §Embedding: no broadcast has to say where its proof was embedded.
     for t in [
+        FraudProofType::UncreditedLightningPayment,
         FraudProofType::UncreditedOnchainPayment,
         FraudProofType::NonConformingUpdate,
         FraudProofType::Equivocation,
@@ -433,259 +429,27 @@ fn embedding_classification() {
     }
 }
 
+/// A broadcast that carries no embedding parses and is judged like one that does.
 #[test]
-fn uncredited_payment_without_embedding_rejected() {
+fn no_proof_is_refused_for_want_of_an_embedding() {
     let empty =
         |_: &str| -> Option<Vec<deposits_protocol::types::SignedLedgerUpdate>> { Some(vec![]) };
     let oracle = |_: &[u8; 32]| -> Option<u32> { None };
-    // Only a lightning payment needs an embedding (DEP-06 §Embedding).
-    let b = FraudBroadcast {
-        proof: make_lightning_proof(),
-        embedding: None,
-        causal_chain: vec![],
-    };
-    let err = b.verify_chain_structure().unwrap_err();
-    assert!(
-        err.contains("requires an embedding"),
-        "wrong error: {}",
-        err
-    );
-    let err = verify_fraud_broadcast(&b, &empty, &oracle, &AllowAll).unwrap_err();
-    assert!(
-        err.contains("requires an embedding"),
-        "wrong error: {}",
-        err
-    );
-
-    // An uncredited on-chain payment is self-evident (DEP-06 §Entering a
-    // dispute): its structure passes bare, and it is judged on its evidence.
-    let b = FraudBroadcast {
-        proof: make_onchain_proof(),
-        embedding: None,
-        causal_chain: vec![],
-    };
-    assert!(b.verify_chain_structure().is_ok());
-    let err = verify_fraud_broadcast(&b, &empty, &oracle, &AllowAll).unwrap_err();
-    assert!(
-        !err.contains("requires an embedding"),
-        "an offer proof must not be rejected for a missing embedding: {}",
-        err
-    );
-
-    // DisputeDereliction is self-evident: a missing embedding is never the
-    // reason it fails. It is rejected (if at all) on its own evidence.
-    let b = FraudBroadcast {
-        proof: make_inactive_proof(),
-        embedding: None,
-        causal_chain: vec![],
-    };
-    assert!(
-        b.verify_chain_structure().is_ok(),
-        "self-evident DisputeDereliction must pass structural checks without an embedding"
-    );
-    let err = verify_fraud_broadcast(&b, &empty, &oracle, &AllowAll).unwrap_err();
-    assert!(
-        !err.contains("requires an embedding"),
-        "DisputeDereliction must not be rejected for a missing embedding: {}",
-        err
-    );
-}
-
-#[test]
-fn uncredited_payment_embedding_required_on_the_wire() {
-    // An embedding-required broadcast (a lightning payment, DEP-06) without the key still parses (the
-    // field is optional on the wire) but fails verification.
-    let json = serde_json::json!({ "proof": make_lightning_proof() }).to_string();
-    let b: FraudBroadcast = serde_json::from_str(&json).unwrap();
-    assert!(b.embedding.is_none());
-    assert!(b.verify_chain_structure().is_err());
-}
-
-#[test]
-fn direct_embedding_valid() {
-    let proof = make_lightning_proof();
-    let b = FraudBroadcast {
-        embedding: Some(ProofEmbedding {
-            ledger_id: proof.ledger_id.clone(),
+    for proof in [make_lightning_proof(), make_onchain_proof(), make_inactive_proof()] {
+        let bare = serde_json::json!({ "proof": proof }).to_string();
+        let bare: FraudBroadcast = serde_json::from_str(&bare).unwrap();
+        let mut named = bare.clone();
+        named.embedding = Some(ProofEmbedding {
+            ledger_id: "11".repeat(32),
             sequence: 50,
             update_hash: "ff".repeat(32),
-            field: "transfer_nonce".to_string(),
-        }),
-        causal_chain: vec![],
-        proof,
-    };
-    assert!(b.verify_chain_structure().is_ok());
-}
-
-#[test]
-fn direct_embedding_with_chain_rejected() {
-    let proof = make_lightning_proof();
-    let b = FraudBroadcast {
-        embedding: Some(ProofEmbedding {
-            ledger_id: proof.ledger_id.clone(),
-            sequence: 50,
-            update_hash: "ff".repeat(32),
-            field: "transfer_nonce".to_string(),
-        }),
-        causal_chain: vec![CausalLink {
-            ledger_id: proof.ledger_id.clone(),
-            sequence: 55,
-            update_hash: "ee".repeat(32),
-            member_ledger_hash: "dd".repeat(32),
-            source_ledger_id: "11".repeat(32),
-        }],
-        proof,
-    };
-    assert!(b.verify_chain_structure().is_err());
-}
-
-#[test]
-fn indirect_missing_chain_rejected() {
-    let proof = make_lightning_proof();
-    let b = FraudBroadcast {
-        embedding: Some(ProofEmbedding {
-            ledger_id: "11".repeat(32), // different from accused
-            sequence: 10,
-            update_hash: "22".repeat(32),
-            field: "transfer_nonce".to_string(),
-        }),
-        causal_chain: vec![],
-        proof,
-    };
-    assert!(b.verify_chain_structure().is_err());
-}
-
-#[test]
-fn one_hop_valid() {
-    let proof = make_lightning_proof();
-    let member = "11".repeat(32);
-    let b = FraudBroadcast {
-        embedding: Some(ProofEmbedding {
-            ledger_id: member.clone(),
-            sequence: 10,
-            update_hash: "22".repeat(32),
-            field: "transfer_nonce".to_string(),
-        }),
-        causal_chain: vec![CausalLink {
-            ledger_id: proof.ledger_id.clone(),
-            sequence: 55,
-            update_hash: "33".repeat(32),
-            member_ledger_hash: "44".repeat(32),
-            source_ledger_id: member,
-        }],
-        proof,
-    };
-    assert!(b.verify_chain_structure().is_ok());
-}
-
-#[test]
-fn one_hop_wrong_source_rejected() {
-    let proof = make_lightning_proof();
-    let b = FraudBroadcast {
-        embedding: Some(ProofEmbedding {
-            ledger_id: "11".repeat(32),
-            sequence: 10,
-            update_hash: "22".repeat(32),
-            field: "transfer_nonce".to_string(),
-        }),
-        causal_chain: vec![CausalLink {
-            ledger_id: proof.ledger_id.clone(),
-            sequence: 55,
-            update_hash: "33".repeat(32),
-            member_ledger_hash: "44".repeat(32),
-            source_ledger_id: "99".repeat(32), // wrong — doesn't match embedding
-        }],
-        proof,
-    };
-    assert!(b.verify_chain_structure().is_err());
-}
-
-#[test]
-fn two_hop_valid() {
-    let proof = make_lightning_proof();
-    let a = "11".repeat(32);
-    let b_ledger = "22".repeat(32);
-    let b = FraudBroadcast {
-        embedding: Some(ProofEmbedding {
-            ledger_id: a.clone(),
-            sequence: 10,
-            update_hash: "ff".repeat(32),
-            field: "transfer_nonce".to_string(),
-        }),
-        causal_chain: vec![
-            CausalLink {
-                ledger_id: b_ledger.clone(),
-                sequence: 20,
-                update_hash: "ee".repeat(32),
-                member_ledger_hash: "dd".repeat(32),
-                source_ledger_id: a,
-            },
-            CausalLink {
-                ledger_id: proof.ledger_id.clone(),
-                sequence: 30,
-                update_hash: "cc".repeat(32),
-                member_ledger_hash: "bb".repeat(32),
-                source_ledger_id: b_ledger,
-            },
-        ],
-        proof,
-    };
-    assert!(b.verify_chain_structure().is_ok());
-}
-
-#[test]
-fn two_hop_broken_middle_rejected() {
-    let proof = make_lightning_proof();
-    let a = "11".repeat(32);
-    let b_ledger = "22".repeat(32);
-    let b = FraudBroadcast {
-        embedding: Some(ProofEmbedding {
-            ledger_id: a.clone(),
-            sequence: 10,
-            update_hash: "ff".repeat(32),
-            field: "transfer_nonce".to_string(),
-        }),
-        causal_chain: vec![
-            CausalLink {
-                ledger_id: b_ledger.clone(),
-                sequence: 20,
-                update_hash: "ee".repeat(32),
-                member_ledger_hash: "dd".repeat(32),
-                source_ledger_id: a,
-            },
-            CausalLink {
-                ledger_id: proof.ledger_id.clone(),
-                sequence: 30,
-                update_hash: "cc".repeat(32),
-                member_ledger_hash: "bb".repeat(32),
-                source_ledger_id: "99".repeat(32), // broken — doesn't match b_ledger
-            },
-        ],
-        proof,
-    };
-    assert!(b.verify_chain_structure().is_err());
-}
-
-#[test]
-fn chain_not_reaching_accused_rejected() {
-    let proof = make_lightning_proof();
-    let b = FraudBroadcast {
-        embedding: Some(ProofEmbedding {
-            ledger_id: "11".repeat(32),
-            sequence: 10,
-            update_hash: "22".repeat(32),
-            field: "transfer_nonce".to_string(),
-        }),
-        causal_chain: vec![CausalLink {
-            ledger_id: "99".repeat(32), // wrong destination
-            sequence: 55,
-            update_hash: "33".repeat(32),
-            member_ledger_hash: "44".repeat(32),
-            source_ledger_id: "11".repeat(32),
-        }],
-        proof,
-    };
-    assert!(b.verify_chain_structure().is_err());
+            field: "transfer_nonce".into(),
+        });
+        let judge = |b| verify_fraud_broadcast(b, &empty, &oracle, &AllowAll).unwrap_err();
+        assert!(bare.embedding.is_none());
+        assert!(!judge(&bare).contains("embedding"), "{}", judge(&bare));
+        assert_eq!(judge(&bare), judge(&named));
+    }
 }
 
 // =========================================================================
@@ -846,19 +610,12 @@ fn chain_hash_includes_operator_signature() {
 // Receiver-level dispatch (verify_fraud_broadcast)
 // =========================================================================
 //
-// `verify_fraud_broadcast` is the entry point the daemon calls. It composes:
-//
-//   1. structural sanity (`verify_chain_structure`)
-//   2. embedding present in claimed ledger
-//   3. causal-link presence per chain hop
-//   4. per-type evidence verifier
+// `verify_fraud_broadcast` is the entry point the daemon calls.
 //
 // The tests below construct the smallest valid setup per fraud type and
-// confirm the full pipeline accepts the genuine case + rejects each
+// confirm that it accepts the genuine case + rejects each
 // individual component being broken. The per-type verifiers themselves
-// are unit-tested separately in `mod stale_cosignature` etc. above —
-// these tests cover the *composition* of structural + embedding +
-// chain + evidence checks.
+// are unit-tested separately in `mod stale_cosignature` etc. above.
 
 mod dispatch {
     use deposits_protocol::fraud::*;
@@ -2230,28 +1987,11 @@ mod uncredited_onchain {
 }
 
 // =========================================================================
-// Embedding source verification
+// What dates a Lightning payment: `LedgerOperation::embedded_hash`
 // =========================================================================
-//
-// Two source types for the embedded hash:
-//   - TransferLock.nonce        (wallet-controlled embed via a transfer)
-//   - DeliveryEmbed.request_hash (operator-recorded embed of a request)
-//
-// Two paths the verifier walks to reach the embedding:
-//   - Same ledger as the accused (no chain hops; chain is empty)
-//   - A quorum member's ledger reached via the operator's `member_ledger_hash`
-//     cosign field (one or more chain hops)
-//
-// `LedgerOperation::embedded_hash` extracts the hash regardless of source,
-// and `ProofEmbedding::verify_in_history` finds the right update in a
-// ledger's history. The chain-walking piece is `verify_chain_structure`,
-// which is independent of source type.
 
 mod embedding {
-    use deposits_protocol::fraud::*;
     use deposits_protocol::messages::LedgerOperation;
-    use deposits_protocol::tlv::TlvEncode;
-    use deposits_protocol::types::SignedLedgerUpdate;
 
     fn dummy_pk() -> bitcoin::secp256k1::PublicKey {
         use std::str::FromStr;
@@ -2259,25 +1999,6 @@ mod embedding {
             "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
         )
         .unwrap()
-    }
-
-    /// Build a SignedLedgerUpdate carrying `op` at `seq` on `ledger_id`. Hash
-    /// chain fields aren't computed — the embedding lookup only cares about
-    /// `sequence_number` + decoded `message`.
-    fn fixture(seq: u64, ledger_id: [u8; 32], op: LedgerOperation) -> SignedLedgerUpdate {
-        SignedLedgerUpdate {
-            message: op.tlv_encode(),
-            message_type: op.message_type(),
-            operator_id: dummy_pk(),
-            ledger_id,
-            sequence_number: seq,
-            previous_hash: [0u8; 32],
-            content_hash: [0u8; 32],
-            block_height: 0,
-            block_hash: [0u8; 32],
-            operator_signature: [0u8; 64],
-            cosignatures: Vec::new(),
-        }
     }
 
     fn transfer_lock(nonce: [u8; 32]) -> LedgerOperation {
@@ -2323,162 +2044,6 @@ mod embedding {
     fn embedded_hash_returns_none_for_unsupported_ops() {
         assert!(LedgerOperation::dispute_yield().embedded_hash().is_none());
         assert!(LedgerOperation::LedgerClose.embedded_hash().is_none());
-    }
-
-    // ---- ProofEmbedding::verify_in_history covers the source × path matrix ----
-    //
-    // `verify_in_history` operates on a single ledger's history. The "path"
-    // distinction (same ledger vs. cross-ledger via cosign hash) is the
-    // caller's job: same-ledger lookups query the operator's history, cross-
-    // ledger lookups query the source ledger's history. This pair of tests
-    // exercises both source types over both call patterns.
-
-    fn proof_for(ledger_id: [u8; 32]) -> FraudProof {
-        FraudProof {
-            proof_type: FraudProofType::NonConformingUpdate,
-            accused: "02".to_string() + &"ab".repeat(32),
-            ledger_id: hex::encode(ledger_id),
-            evidence: FraudEvidence::NonConforming {
-                sequence: 99,
-                update_b64: "AAA=".to_string(),
-                violation: "test".to_string(),
-            },
-        }
-    }
-
-    #[test]
-    fn verify_in_history_same_ledger_transfer_lock() {
-        let accused_ledger = [0x11u8; 32];
-        let proof = proof_for(accused_ledger);
-        let ph = proof.proof_hash();
-
-        let history = vec![fixture(50, accused_ledger, transfer_lock(ph))];
-        let embedding = ProofEmbedding {
-            ledger_id: hex::encode(accused_ledger),
-            sequence: 50,
-            update_hash: hex::encode([0xAA; 32]),
-            field: "transfer_nonce".to_string(),
-        };
-        assert!(embedding.verify_in_history(&history, &ph));
-    }
-
-    #[test]
-    fn verify_in_history_same_ledger_delivery_embed() {
-        let accused_ledger = [0x22u8; 32];
-        let proof = proof_for(accused_ledger);
-        let ph = proof.proof_hash();
-
-        let history = vec![fixture(7, accused_ledger, delivery_embed(ph))];
-        let embedding = ProofEmbedding {
-            ledger_id: hex::encode(accused_ledger),
-            sequence: 7,
-            update_hash: hex::encode([0xAA; 32]),
-            field: "delivery_request_hash".to_string(),
-        };
-        assert!(embedding.verify_in_history(&history, &ph));
-    }
-
-    #[test]
-    fn verify_in_history_cross_ledger_transfer_lock() {
-        // Embedding lives on a member's ledger. Caller fetches the member's
-        // history (this pure helper doesn't know about the chain hop) and
-        // passes it in. The chain-walking is independently verified by
-        // `verify_chain_structure` on the FraudBroadcast.
-        let member_ledger = [0x33u8; 32];
-        let proof = proof_for([0x44u8; 32]); // accused != member
-        let ph = proof.proof_hash();
-
-        let history = vec![fixture(10, member_ledger, transfer_lock(ph))];
-        let embedding = ProofEmbedding {
-            ledger_id: hex::encode(member_ledger),
-            sequence: 10,
-            update_hash: hex::encode([0xAA; 32]),
-            field: "transfer_nonce".to_string(),
-        };
-        assert!(embedding.verify_in_history(&history, &ph));
-    }
-
-    #[test]
-    fn verify_in_history_cross_ledger_delivery_embed() {
-        let member_ledger = [0x55u8; 32];
-        let proof = proof_for([0x66u8; 32]);
-        let ph = proof.proof_hash();
-
-        let history = vec![fixture(3, member_ledger, delivery_embed(ph))];
-        let embedding = ProofEmbedding {
-            ledger_id: hex::encode(member_ledger),
-            sequence: 3,
-            update_hash: hex::encode([0xAA; 32]),
-            field: "delivery_request_hash".to_string(),
-        };
-        assert!(embedding.verify_in_history(&history, &ph));
-    }
-
-    // ---- Negative cases ----
-
-    #[test]
-    fn verify_in_history_rejects_wrong_hash() {
-        let accused_ledger = [0x77u8; 32];
-        let proof = proof_for(accused_ledger);
-        let ph = proof.proof_hash();
-        let wrong = [0xFFu8; 32];
-
-        let history = vec![fixture(1, accused_ledger, transfer_lock(ph))];
-        let embedding = ProofEmbedding {
-            ledger_id: hex::encode(accused_ledger),
-            sequence: 1,
-            update_hash: hex::encode([0xAA; 32]),
-            field: "transfer_nonce".to_string(),
-        };
-        assert!(!embedding.verify_in_history(&history, &wrong));
-    }
-
-    #[test]
-    fn verify_in_history_rejects_wrong_sequence() {
-        let accused_ledger = [0x88u8; 32];
-        let proof = proof_for(accused_ledger);
-        let ph = proof.proof_hash();
-
-        let history = vec![fixture(1, accused_ledger, delivery_embed(ph))];
-        let embedding = ProofEmbedding {
-            ledger_id: hex::encode(accused_ledger),
-            sequence: 99, // wrong
-            update_hash: hex::encode([0xAA; 32]),
-            field: "delivery_request_hash".to_string(),
-        };
-        assert!(!embedding.verify_in_history(&history, &ph));
-    }
-
-    #[test]
-    fn verify_in_history_rejects_unsupported_op() {
-        // Even if some random op happens to contain bytes equal to the
-        // proof_hash somewhere in its TLV, an op type not listed in
-        // `embedded_hash` cannot serve as an embedding source.
-        let ledger = [0x99u8; 32];
-        let proof = proof_for(ledger);
-        let ph = proof.proof_hash();
-
-        let history = vec![fixture(1, ledger, LedgerOperation::dispute_yield())];
-        let embedding = ProofEmbedding {
-            ledger_id: hex::encode(ledger),
-            sequence: 1,
-            update_hash: hex::encode([0xAA; 32]),
-            field: "any".to_string(),
-        };
-        assert!(!embedding.verify_in_history(&history, &ph));
-    }
-
-    #[test]
-    fn verify_in_history_rejects_empty_history() {
-        let ledger = [0xAAu8; 32];
-        let proof = proof_for(ledger);
-        let embedding = ProofEmbedding {
-            ledger_id: hex::encode(ledger),
-            sequence: 0,
-            update_hash: hex::encode([0xAA; 32]),
-            field: "any".to_string(),
-        };
-        assert!(!embedding.verify_in_history(&[], &proof.proof_hash()));
     }
 }
 

@@ -1617,8 +1617,7 @@ impl Node {
     /// own — anyone can publish a well-formed-looking `FraudBroadcast` carrying
     /// any `proof_type`. This gap-fills the referenced ledgers from the relay,
     /// then runs the protocol-layer `verify_fraud_broadcast` (per-type
-    /// evidence, plus structural + embedding + causal chain for
-    /// embedding-required types) plus the
+    /// evidence) plus the
     /// `WinnerCollateralDeviation` on-chain step. `Ok(())` means the fault is
     /// real. Shared by the inbound receive path (`handle_fraud_proof`) and the
     /// confiscation proof-type resolver so both ground on identical checks.
@@ -1629,7 +1628,7 @@ impl Node {
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
     ) -> Result<(), String> {
-        let r = self.verify_fraud_broadcast_inner(broadcast, false).await;
+        let r = self.verify_fraud_broadcast_inner(broadcast).await;
         if r.is_ok() {
             remember_broadcast(broadcast);
         }
@@ -1637,19 +1636,17 @@ impl Node {
     }
 
     /// DEP-03 §Grounded arms: a carried proof's evidence verifies (DEP-06 §Verification, the
-    /// per-type check). Its embedding is not asked for: the `DisputeEnter` that carries it is a
-    /// signed, dated update on a fork of the accused ledger, which is what an embedding gives.
+    /// per-type check): the judgement a member enters a dispute on, nothing less.
     pub(crate) async fn verify_fraud_grounds(
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
     ) -> Result<(), String> {
-        self.verify_fraud_broadcast_inner(broadcast, true).await
+        self.verify_fraud_broadcast_inner(broadcast).await
     }
 
     async fn verify_fraud_broadcast_inner(
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
-        evidence_only: bool,
     ) -> Result<(), String> {
         // A log we keep but do not vouch for proves nothing.
         let id = &broadcast.proof.ledger_id;
@@ -1701,22 +1698,11 @@ impl Node {
         }
         // 0. Gap-fill any referenced ledgers we don't already have.
         //    `verify_fraud_broadcast` queries the LedgerProvider for the
-        //    accused ledger, the embedding ledger AND every causal-chain
-        //    link's ledger (the latter two only for embedding-required
-        //    types); missing → reject. Cosigners only hold replicas of
+        //    accused ledger; missing → reject. Cosigners only hold replicas of
         //    ledgers they joined, so pre-fetch from the durable relay before
-        //    verifying. A self-evident proof may carry no embedding, so the
-        //    accused ledger is named explicitly.
+        //    verifying.
         let mut needed: std::collections::HashSet<String> =
             std::iter::once(broadcast.proof.ledger_id.clone()).collect();
-        if broadcast.proof.requires_embedding() {
-            if let Some(embedding) = &broadcast.embedding {
-                needed.insert(embedding.ledger_id.clone());
-            }
-            for link in &broadcast.causal_chain {
-                needed.insert(link.ledger_id.clone());
-            }
-        }
         // Evidence can name further ledgers whose history its verifier
         // replays: NonConformingCosignature's fault ledger, and the member
         // ledger of StaleCosign / DisputeDereliction.
@@ -1929,7 +1915,7 @@ impl Node {
             }
         }
 
-        // Structural + embedding + causal chain + per-type evidence — all in
+        // Per-type evidence, in
         // the protocol-layer verifier so unit tests exercise the same path.
         struct DaemonLedgers<'a> {
             fork_pool: &'a [deposits_core::types::SignedLedgerUpdate],
@@ -1989,7 +1975,7 @@ impl Node {
                     .then(|| cp.state.clone())
             }
         }
-        // Synchronous structural + embedding + causal + per-type evidence
+        // Synchronous per-type evidence
         // check. provider/oracle are created and used entirely within these
         // sync calls (no await follows), so no non-Send guard is held across
         // an await — keeps this helper usable from spawned (Send) tasks like
@@ -2006,21 +1992,7 @@ impl Node {
         // the replica's apply_and_check uses: a proof of a forged spend
         // verifies here whether or not we watched the update land.
         let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-        if evidence_only {
-            deposits_core::fraud::verify_fraud_evidence(
-                &broadcast.proof,
-                &provider,
-                oracle,
-                &authorizer,
-            )?;
-        } else {
-            deposits_core::fraud::verify_fraud_broadcast(
-                broadcast,
-                &provider,
-                oracle,
-                &authorizer,
-            )?;
-        }
+        deposits_core::fraud::verify_fraud_broadcast(broadcast, &provider, oracle, &authorizer)?;
 
         // WinnerCollateralDeviation's evidence is the on-chain claim TX,
         // which the pure verifier can't fetch. The type is self-evident, so
@@ -2085,8 +2057,7 @@ impl Node {
 
     /// Handle an incoming fraud proof broadcast.
     ///
-    /// Verifies the proof (its evidence, plus the embedding and causal chain
-    /// for embedding-required types), then checks if we're a quorum member.
+    /// Verifies the proof, then checks if we're a quorum member.
     /// If so, initiates a custody dispute.
     #[tracing::instrument(name = "handle_fraud_proof", skip(self, fp), fields(ledger = &fp.broadcast.proof.ledger_id[..16.min(fp.broadcast.proof.ledger_id.len())]))]
     pub(crate) async fn handle_fraud_proof(&self, fp: crate::nostr::FraudProofEvent) {
@@ -2144,7 +2115,7 @@ impl Node {
         }
 
         // A fraud notice is a SIGNAL, not authoritative: fully verify it
-        // (gap-fill + structural/embedding/causal/per-type evidence + the
+        // (gap-fill + per-type evidence + the
         // on-chain WinnerCollateralDeviation step) before acting on it.
         let proof_hash_hex = hex::encode(broadcast.proof.proof_hash());
         let recent_key = RecentVerified::key(broadcast);
@@ -2236,24 +2207,11 @@ impl Node {
         }
         self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
 
-        match &broadcast.embedding {
-            Some(embedding) if broadcast.proof.requires_embedding() => {
-                tracing::warn!(
-                    "Fraud proof VERIFIED: {} at seq {} on {}, evidence type {:?}",
-                    &proof_hash_hex[..16],
-                    embedding.sequence,
-                    &embedding.ledger_id[..16.min(embedding.ledger_id.len())],
-                    broadcast.proof.proof_type,
-                );
-            }
-            _ => {
-                tracing::warn!(
-                    "Fraud proof VERIFIED: {} (self-evident, no embedding), evidence type {:?}",
-                    &proof_hash_hex[..16],
-                    broadcast.proof.proof_type,
-                );
-            }
-        }
+        tracing::warn!(
+            "Fraud proof VERIFIED: {}, evidence type {:?}",
+            &proof_hash_hex[..16],
+            broadcast.proof.proof_type,
+        );
 
         // A verified proof disputes the ledger only while the accused still
         // operates it. After a confiscation and DisputeAcquire the ledger

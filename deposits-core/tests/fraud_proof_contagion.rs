@@ -419,8 +419,6 @@ fn a_cl_shaped_proof_against_the_accuseds_own_ledger_verifies() {
     let b: FraudBroadcast = serde_json::from_str(json).expect("cl's JSON parses");
     assert_eq!(b.proof.ledger_id, target);
     // What the kind:9101 receive path checks before handing it on.
-    b.verify_chain_structure()
-        .expect("self-evident: no embedding needed");
     verify_fraud_broadcast(
         &b,
         &provider(&prefix, &fault),
@@ -530,8 +528,6 @@ fn a_cl_shaped_operator_accused_proof_verifies() {
         b.proof.proof_hash(),
         operator_proof(&fault).proof.proof_hash()
     );
-    b.verify_chain_structure()
-        .expect("self-evident: no embedding needed");
     verify_fraud_broadcast(
         &b,
         &provider(&prefix, &fault),

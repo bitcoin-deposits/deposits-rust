@@ -314,7 +314,6 @@ fn ncu_broadcast_without_embedding_verifies() {
         embedding: None,
         causal_chain: vec![],
     };
-    b.verify_chain_structure().unwrap();
     verify_fraud_broadcast(&b, &accused_history, &no_blocks, &AllowAll).unwrap();
 }
 

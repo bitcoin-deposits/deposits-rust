@@ -5,16 +5,17 @@
 #   embedding: none (no embedding key) | placeholder (ledger_id = accused, sequence 0, field "inline",
 #              empty update_hash: present but never in any history) | valid (the proof hash is at
 #              the named sequence of the accused's history, empty causal chain)
-#   requires: 1 if the type needs an embedding (DEP-06 §Embedding), else 0
-#   entry: permitted | refused  (whether the rule lets a member enter; a member MAY still decline,
-#          e.g. cl-deposits, which has no lightning verifier, declines every type-2 proof)
+#   requires: 1 if a broadcast of the type must carry an embedding (DEP-06 §Embedding), else 0. No
+#          type does since 2026-12-16: an uncredited Lightning payment's hash must be embedded too,
+#          but its verifier finds it on the accused's ledger (offer_evidence.json)
+#   entry: permitted | refused  (whether the rule lets a member enter)
 # Format: case <proof_type> <embedding> <ruleset> <requires> <entry>
 case UncreditedOnchainPayment none balance-anchor-v6 0 permitted
 case UncreditedOnchainPayment placeholder balance-anchor-v6 0 permitted
 case UncreditedOnchainPayment valid balance-anchor-v6 0 permitted
-case UncreditedLightningPayment none balance-anchor-v6 1 refused
-case UncreditedLightningPayment placeholder balance-anchor-v6 1 refused
-case UncreditedLightningPayment valid balance-anchor-v6 1 permitted
+case UncreditedLightningPayment none balance-anchor-v6 0 permitted
+case UncreditedLightningPayment placeholder balance-anchor-v6 0 permitted
+case UncreditedLightningPayment valid balance-anchor-v6 0 permitted
 case StaleCosignature none balance-anchor-v6 0 permitted
 case StaleCosignature placeholder balance-anchor-v6 0 permitted
 case StaleCosignature valid balance-anchor-v6 0 permitted
@@ -45,9 +46,9 @@ case UnhonouredObligation valid balance-anchor-v6 0 permitted
 case UncreditedOnchainPayment none grounded-arms-v7 0 permitted
 case UncreditedOnchainPayment placeholder grounded-arms-v7 0 permitted
 case UncreditedOnchainPayment valid grounded-arms-v7 0 permitted
-case UncreditedLightningPayment none grounded-arms-v7 1 refused
-case UncreditedLightningPayment placeholder grounded-arms-v7 1 refused
-case UncreditedLightningPayment valid grounded-arms-v7 1 permitted
+case UncreditedLightningPayment none grounded-arms-v7 0 permitted
+case UncreditedLightningPayment placeholder grounded-arms-v7 0 permitted
+case UncreditedLightningPayment valid grounded-arms-v7 0 permitted
 case StaleCosignature none grounded-arms-v7 0 permitted
 case StaleCosignature placeholder grounded-arms-v7 0 permitted
 case StaleCosignature valid grounded-arms-v7 0 permitted
