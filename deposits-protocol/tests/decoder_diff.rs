@@ -25,12 +25,31 @@ fn decoder_diff() {
     std::fs::write(std::env::var("DIFF_OUT").unwrap(), out).unwrap();
 }
 
+fn base64(s: &str) -> Vec<u8> {
+    let (mut out, mut held, mut bits) = (Vec::with_capacity(s.len() * 3 / 4), 0u32, 0);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue, // padding, and JSON's backslashes
+        };
+        (held, bits) = (held << 6 | v as u32, bits + 6);
+        if bits >= 8 {
+            bits -= 8;
+            out.push((held >> bits) as u8);
+        }
+    }
+    out
+}
+
 /// Every update in the relay logs `RECORDED_LOGS` (`:` between them), decoded: how many do, which
 /// do not, and a digest of what they decode to, to compare two builds.
 #[test]
 #[ignore = "reads RECORDED_LOGS"]
 fn recorded_events_decode() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use bitcoin::hashes::{sha256, Hash};
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
     for log in std::env::var("RECORDED_LOGS").unwrap().split(':') {
@@ -58,7 +77,7 @@ fn recorded_events_decode() {
                                 continue;
                             }
                             let Some(c) = text.split("\"content\":\"").nth(1).and_then(|c| c.split('"').next()) else { continue };
-                            let Ok(b) = STANDARD.decode(c.replace('\\', "")) else { continue };
+                            let b = base64(c);
                             n += 1;
                             let what = match SignedLedgerUpdate::tlv_decode(&b) {
                                 Ok(u) => format!("{u:?} {:?}", LedgerOperation::tlv_decode(&u.message)),

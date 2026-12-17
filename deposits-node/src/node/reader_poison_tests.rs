@@ -4,7 +4,7 @@
 
 use super::test_net::{Chain, TestNet, TestNode};
 use super::verified_inbound_tests::{arrived, id, kp, member, publish_old, request, until, OP};
-use bitcoin::secp256k1::{Keypair, PublicKey};
+use bitcoin::secp256k1::{Keypair, Message, PublicKey, Secp256k1};
 use deposits_core::messages::LedgerOperation;
 use deposits_core::SignedLedgerUpdate;
 
@@ -395,4 +395,56 @@ async fn a_strangers_events_stop_nobody_following() {
         m.ledger(&lid).state.sequence,
         c.updates.len() - 1
     );
+}
+
+/// Anyone can put eight cosignatures of their own beside a genuine update's. The operator signed
+/// how many there are, so the copy is nobody's; seen first, live or in the relay's history, it
+/// neither keeps the genuine one out nor is kept beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_padded_with_cosignatures_displaces_nothing() {
+    let net = TestNet::new(100).await;
+    let (mut m, mut c) = member(&net, 3, 0).await;
+    let lid = id(&c);
+    let padded = |u: &SignedLedgerUpdate| {
+        let mut p = u.clone();
+        for k in 60..68 {
+            let msg = Message::from_digest(u.cosign_digest(&[k; 32]));
+            p.cosignatures.push(deposits_core::CosignEntry {
+                cosigner_pubkey: kp(k).public_key(),
+                cosign_signature: Secp256k1::new().sign_schnorr_no_aux_rand(&msg, &kp(k)).serialize(),
+                member_ledger_hash: [k; 32],
+            });
+        }
+        p.content_hash = p.compute_hash();
+        assert!(p.cosignatures.iter().all(|e| p.cosignature_verifies(e)));
+        assert!(p.verify_operator_signature().is_err() && p.verify_authentic().is_err());
+        p
+    };
+    let content = |u: &SignedLedgerUpdate| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(u.tlv_encode())
+    };
+    // in the relay's history, before the genuine one
+    c.push(&kp(OP), open(50), 100, &[&kp(11), &kp(12)]);
+    strangers_events(&net, &c, &[("padded", content(&padded(c.updates.last().unwrap())))]).await;
+    publish_old(&net, &c.updates).await;
+    m.start().await;
+    for _ in 0..10 {
+        let _ = m.node.reimport_joined_ledger(&lid).await;
+        if tip(&m, &lid).as_ref() == c.updates.last() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert_eq!(tip(&m, &lid).as_ref(), c.updates.last(), "caught up");
+    // live, before it
+    c.push(&kp(OP), open(51), 100, &[&kp(11), &kp(12)]);
+    strangers_events(&net, &c, &[("padded", content(&padded(c.updates.last().unwrap())))]).await;
+    let p = super::verified_inbound_tests::publisher(&net).await;
+    p.broadcast_ledger_update(c.updates.last().unwrap()).await.unwrap();
+    assert!(until(15, || tip(&m, &lid).as_ref() == c.updates.last()).await, "live");
+    assert!(!super::verified_inbound_tests::disputed(&m, &c), "and accuses nobody");
+    // and on disk
+    let log = std::fs::read_to_string(net.config(10).data_dir.join(format!("ledgers/{lid}.jsonl"))).unwrap();
+    assert!(!log.contains(&hex::encode(kp(60).public_key().serialize())), "kept on disk");
 }
