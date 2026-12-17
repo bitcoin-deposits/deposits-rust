@@ -451,6 +451,14 @@ struct PendingConfiscation {
     h_c: u32,
 }
 
+/// A confiscation built and signed before the tier that one signature opens.
+struct PreparedConfiscation {
+    prefix: String,
+    /// The first height at which it can be sent.
+    opens: u32,
+    rungs: Vec<bitcoin::Transaction>,
+}
+
 /// A deposits-node node
 pub struct Node {
     /// Our node ID (secp256k1 pubkey)
@@ -702,6 +710,9 @@ pub struct Node {
     kept_manifests: Mutex<Vec<manifests::KeptManifest>>,
     manifests_mended: Mutex<Option<std::time::Instant>>,
 
+    /// Ledger id -> the spend we hold ready for the height at which one signature is enough.
+    prepared_confiscations: Mutex<HashMap<String, PreparedConfiscation>>,
+
     /// Pending `lottery_subset_attest` requests for revealer-subset claims,
     /// keyed by ledger id (see `lottery_recovery`).
     pending_subset_claims: Mutex<HashMap<String, lottery_recovery::PendingSubsetClaim>>,
@@ -774,6 +785,9 @@ pub struct Node {
     /// Rate-limiter for background relay fetches of stale joined ledgers.
     /// Tracks when each ledger was last fetched from relay (30s cooldown per ledger).
     last_relay_fetch_times: Mutex<HashMap<String, std::time::Instant>>,
+
+    /// Blocks past a quorum's expiry before we dispute it ([`expiry_watch::auto_dispute_grace_blocks`]).
+    pub(crate) auto_dispute_grace_blocks: std::sync::atomic::AtomicU32,
     /// When we last asked each joined ledger's operator to publish again what we lack
     /// ([`Node::resync_due`]).
     last_resync_requests: Mutex<HashMap<String, std::time::Instant>>,
@@ -878,6 +892,8 @@ pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
 #[cfg(test)]
+mod expiry_wait_tests;
+#[cfg(test)]
 mod huge_sequence_tests;
 #[cfg(test)]
 mod named_dispute_tests;
@@ -899,6 +915,8 @@ mod verified_inbound_tests;
 mod batch_rules_tests;
 #[cfg(test)]
 mod sign_once_tests;
+#[cfg(test)]
+mod wallet_proof_tests;
 #[cfg(test)]
 mod wallet_verify_tests;
 #[cfg(test)]
@@ -925,6 +943,8 @@ mod promise_policy_tests;
 mod ln_settle_tests;
 #[cfg(test)]
 mod bridge_tests;
+#[cfg(test)]
+mod courier_tests;
 #[cfg(test)]
 mod rung_finality_tests;
 #[cfg(test)]

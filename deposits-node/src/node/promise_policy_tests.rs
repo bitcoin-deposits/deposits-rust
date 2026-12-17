@@ -381,7 +381,9 @@ async fn paid_on_a_full_ledger(late: bool) {
     const RES: u64 = 20_000_000_000;
     let net = TestNet::new(100).await;
     let mut m = net.node(10).await;
-    let mine = Chain::open(&m.kp, "bcrt1qmine", RES, 30_000_000_000);
+    // a ledger id of its own: what was last said of a ledger is kept by its id, for the whole process
+    let vault = format!("bcrt1qslack{late}");
+    let mine = Chain::open(&m.kp, &vault, RES, 30_000_000_000);
     m.hold(&mine);
     m.start().await;
     let id = hex::encode(mine.id);

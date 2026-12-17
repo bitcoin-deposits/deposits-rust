@@ -565,7 +565,12 @@ impl LedgerExport {
             operator_id,
             reserves_id,
             updates,
-            exported_at: crate::now_unix_timestamp(),
+            // For whoever reads an export file. A browser's module has no clock, and asking panics.
+            exported_at: if cfg!(target_arch = "wasm32") {
+                0
+            } else {
+                crate::now_unix_timestamp()
+            },
             block_height,
         }
     }

@@ -477,9 +477,8 @@ pub fn confiscation_obligations(
     set: &ArmerSet,
 ) -> Result<ConfiscationObligations, String> {
     use bitcoin::hashes::Hash;
-    let Some(custody) = Custody::of(updates) else {
-        return Ok(ConfiscationObligations::default());
-    };
+    // Nothing owed is a verdict: a ledger not read from its start gives none.
+    let custody = Custody::of(updates).ok_or("no LedgerOpen for this ledger")?;
     let lvs = dispute_last_valid_sequence(updates).unwrap_or(u64::MAX);
     let mut canonical: Vec<&SignedLedgerUpdate> = updates
         .iter()

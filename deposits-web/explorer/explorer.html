@@ -236,11 +236,11 @@
     </div>
     <div class="stat">
       <div class="stat-value" id="active-count">—</div>
-      <div class="stat-label">active quorums</div>
+      <div class="stat-label">say they are active</div>
     </div>
     <div class="stat">
       <div class="stat-value accent" id="reserves-total">—</div>
-      <div class="stat-label">total reserves</div>
+      <div class="stat-label">reserves advertised</div>
     </div>
   </div>
 
@@ -346,12 +346,13 @@ function escapeHtml(s) {
 }
 
 function quorumBadge(state) {
-  const cls = state === 'Active' ? 'active'
+  const cls = state === 'Active' ? 'pre'
     : state === 'PreQuorum' ? 'pre'
     : state === 'Expired' ? 'expired'
     : state === 'Unknown' ? 'pre'  // neutral/muted — no chain tip to decide
     : '';
-  return `<span class="badge ${cls}">${escapeHtml(state || 'unknown')}</span>`;
+  // Read off events that anyone can publish: what it says, not what it is.
+  return `<span class="badge ${cls}" title="as published, not verified">says ${escapeHtml(state || 'unknown')}</span>`;
 }
 
 // Decode `quorum_expiry` (TLV field 86, u32) from a Kind 9100
@@ -485,7 +486,7 @@ async function main() {
           </h2>
           <div class="operator-summary">
             <b>${op.ledgers.length}</b> ledger${op.ledgers.length === 1 ? '' : 's'}
-            · <b>${escapeHtml(fmt.msats(opReserves))}</b> reserves
+            · <b>${escapeHtml(fmt.msats(opReserves))}</b> advertised
           </div>
         </header>
         <div class="ledger-grid">
@@ -499,7 +500,7 @@ async function main() {
                 <span class="muted">${escapeHtml(ad.network || '')}</span>
               </div>
               <div class="row">
-                <span><b>${escapeHtml(fmt.msats(ad.reserves_amount_msats))}</b> reserves</span>
+                <span><b>${escapeHtml(fmt.msats(ad.reserves_amount_msats))}</b> advertised</span>
                 <span><b>${escapeHtml(fmt.msats(ad.collateral_amount_msats))}</b> collateral</span>
               </div>
               <div class="row">

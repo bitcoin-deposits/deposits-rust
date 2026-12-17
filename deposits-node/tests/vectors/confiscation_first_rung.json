@@ -1,0 +1,139 @@
+{
+  "rule": "DEP-03 'When one signature is enough': the rung a holder of an assembled confiscation ladder broadcasts first. 0 unless exactly one signature spends the vault (input 0's witness, empty slots not counted); then the highest rung whose extra fee over rung 0 is at most a twentieth of what rung 0 pays out: 20 x (sum(outputs of rung 0) - sum(outputs of rung i)) <= sum(outputs of rung 0). outputs_sats: the sum of each rung's outputs, rung 0 first. Later rungs follow the schedule when it names a higher one. Shared by cl-deposits and deposits-rust.",
+  "cases": [
+    {
+      "name": "one signature, a large vault: the highest rung",
+      "outputs_sats": [
+        49999434,
+        49998868,
+        49997736,
+        49995472
+      ],
+      "signatures": 1,
+      "first": 3
+    },
+    {
+      "name": "a majority's signatures: the schedule, from rung 0",
+      "outputs_sats": [
+        49999434,
+        49998868,
+        49997736,
+        49995472
+      ],
+      "signatures": 3,
+      "first": 0
+    },
+    {
+      "name": "two signatures",
+      "outputs_sats": [
+        49999434,
+        49998868,
+        49997736,
+        49995472
+      ],
+      "signatures": 2,
+      "first": 0
+    },
+    {
+      "name": "80,000 sats at 2 sat/vB: the highest, just",
+      "outputs_sats": [
+        79434,
+        78868,
+        77736,
+        75472
+      ],
+      "signatures": 1,
+      "first": 3
+    },
+    {
+      "name": "79,000 sats: one below",
+      "outputs_sats": [
+        78434,
+        77868,
+        76736,
+        74472
+      ],
+      "signatures": 1,
+      "first": 2
+    },
+    {
+      "name": "exactly a twentieth",
+      "outputs_sats": [
+        20000,
+        19000
+      ],
+      "signatures": 1,
+      "first": 1
+    },
+    {
+      "name": "a sat more than a twentieth",
+      "outputs_sats": [
+        20000,
+        18999
+      ],
+      "signatures": 1,
+      "first": 0
+    },
+    {
+      "name": "20,000 sats",
+      "outputs_sats": [
+        19434,
+        18868,
+        17736,
+        15472
+      ],
+      "signatures": 1,
+      "first": 1
+    },
+    {
+      "name": "10,000 sats: not even rung 1",
+      "outputs_sats": [
+        9434,
+        8868,
+        7736,
+        5472
+      ],
+      "signatures": 1,
+      "first": 0
+    },
+    {
+      "name": "10 sat/vB, 1,000,000 sats",
+      "outputs_sats": [
+        997170,
+        994340,
+        988680,
+        977360
+      ],
+      "signatures": 1,
+      "first": 3
+    },
+    {
+      "name": "10 sat/vB, 100,000 sats",
+      "outputs_sats": [
+        97170,
+        94340,
+        88680,
+        77360
+      ],
+      "signatures": 1,
+      "first": 1
+    },
+    {
+      "name": "a ladder cut short by its floor or the collateral",
+      "outputs_sats": [
+        49999434,
+        49998868
+      ],
+      "signatures": 1,
+      "first": 1
+    },
+    {
+      "name": "a ladder of one",
+      "outputs_sats": [
+        49999434
+      ],
+      "signatures": 1,
+      "first": 0
+    }
+  ]
+}
