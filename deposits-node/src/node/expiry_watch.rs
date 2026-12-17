@@ -459,15 +459,16 @@ impl Node {
         height < at.1.saturating_add(ADVANCING_BLOCKS)
     }
 
-    /// The operator's newest sequence for `ledger_id` among the newest
-    /// updates the relay holds, or `None` if the relay gave nothing.
+    /// The operator's newest sequence for `ledger_id` among the newest updates the relays hold (the
+    /// inner `None`: none of them is its). The outer `None`: the relays did not finish saying, which
+    /// is no sign that nothing is past our tip: read as one, a member whose relay had yet to connect
+    /// disputed on a replica that was behind (found 2026-12-17).
     pub(crate) async fn relay_tip_seq(
         &self,
         ledger_id: &str,
         operator: &bitcoin::secp256k1::PublicKey,
-    ) -> Option<u64> {
+    ) -> Option<Option<u64>> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-        use deposits_core::TlvDecode;
         use nostr_sdk::{Filter, Kind};
 
         let ledger_id_bytes: [u8; 32] = hex::decode(ledger_id).ok()?.try_into().ok()?;
@@ -476,20 +477,23 @@ impl Node {
             .custom_tag(
                 crate::nostr::TAG_LEDGER_ID,
                 [crate::nostr::ledger_tag(ledger_id)],
-            )
-            .limit(RELAY_TIP_FETCH_LIMIT);
-        let events = self
-            .nostr
-            .fetch_client()
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+            );
+        let client = self.nostr.fetch_client();
+        let read = crate::nostr::read_whole(client, &filter, RELAY_TIP_FETCH_LIMIT, 8 << 20);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read)
             .await
+            .ok()?
             .ok()?;
-        let updates: Vec<SignedLedgerUpdate> = events
+        if !read.finished && read.events.len() < RELAY_TIP_FETCH_LIMIT {
+            return None;
+        }
+        let updates: Vec<SignedLedgerUpdate> = read
+            .events
             .iter()
             .filter_map(|e| BASE64.decode(&e.content).ok())
             .filter_map(|tlv| SignedLedgerUpdate::decode_authentic(&tlv).ok())
             .collect();
-        operator_tip_seq(&updates, &ledger_id_bytes, operator)
+        Some(operator_tip_seq(&updates, &ledger_id_bytes, operator))
     }
 
     /// Whether the relays hold an update of `operator`'s that follows our tip of `ledger_id`, the

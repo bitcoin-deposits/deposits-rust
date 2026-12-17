@@ -134,6 +134,25 @@ async fn the_chain_decides_for_a_replica_that_is_behind() {
     assert_eq!(disputing(&s).await, 0, "its vault was spent");
 }
 
+/// A read that did not finish is no sign that our replica is current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relays_that_do_not_answer_show_no_replica_current() {
+    let s = Spread::new().await;
+    s.publish(&s.ms[0], &one(&s, &kp(1), s.tip + 5_000_000, false)).await;
+    let n = &s.ms[1].node;
+    for _ in 0..50 {
+        if n.relay_tip_seq(&s.id, &kp(1).public_key()).await == Some(Some(s.tip + 5_000_000)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let tip = n.relay_tip_seq(&s.id, &kp(1).public_key()).await;
+    assert_eq!(tip, Some(Some(s.tip + 5_000_000)));
+    assert_eq!(n.relay_tip_seq(&s.id, &kp(99).public_key()).await, Some(None));
+    n.nostr.fetch_client().disconnect().await.unwrap();
+    assert_eq!(n.relay_tip_seq(&s.id, &kp(1).public_key()).await, None);
+}
+
 #[test]
 fn expired_replica_vector() {
     let v: serde_json::Value =

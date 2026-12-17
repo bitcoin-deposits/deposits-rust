@@ -1098,10 +1098,10 @@ impl Node {
             // who rotated: ref3 held ledger C at 67859 while the relay carried
             // 101369 and C's quorum ran to 8888, and fired every minute. Queue
             // it for gap-fill instead; the replica lane catches it up.
-            let shown_current = !super::expiry_watch::replica_behind_relay(
-                tip_seq,
-                self.relay_tip_seq(&ledger_id, &operator).await,
-            );
+            let shown_current = self
+                .relay_tip_seq(&ledger_id, &operator)
+                .await
+                .is_some_and(|tip| !super::expiry_watch::replica_behind_relay(tip_seq, tip));
             let linked = self
                 .operator_follows(&ledger_id, &operator, tip_seq, tip_hash)
                 .await;
