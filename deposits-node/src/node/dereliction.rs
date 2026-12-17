@@ -233,9 +233,19 @@ impl crate::Node {
             if members.is_empty() {
                 continue;
             }
-            let updates = self
+            // Who acted, to the end: a member whose DisputeEnter we did not get to did not sit idle.
+            let acts = match self.nostr.fetch_dispute_acts(&faulted_ledger_id).await {
+                Ok(acts) => acts,
+                Err(e) => {
+                    tracing::warn!("who acted on {}: {}; asking again", faulted_ledger_id, e);
+                    continue;
+                }
+            };
+            let mut updates = self
                 .fetch_all_ledger_updates_paginated(&faulted_ledger_id)
                 .await;
+            let seen: HashSet<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
+            updates.extend(acts.into_iter().filter(|u| !seen.contains(&u.chain_hash())));
             // In this dispute: what a member did in one the ledger has left behind is no answer.
             let current: Vec<SignedLedgerUpdate> = updates
                 .iter()

@@ -337,6 +337,13 @@ pub(crate) struct OwedTheft {
     pub tier: usize,
 }
 
+/// Answering updates of one ledger we keep of what one key published: several disputes' worth.
+const UPDATES_PER_PUBLISHER: usize = 512;
+
+/// Challenges of one ledger's spends we keep to answer, the newest: a QuorumChallenge costs a
+/// stranger nothing, and one we cannot answer yet is tried again every pass.
+const MAX_OPEN_CHALLENGES: usize = 4096;
+
 impl OwedTheft {
     pub(crate) fn from_theft(t: &VaultTheft, tip: u32) -> Self {
         OwedTheft {
@@ -1063,7 +1070,8 @@ impl crate::Node {
             .nostr
             .fetch_challenge_answers(
                 &theft.ledger_id,
-                &super::confiscation_rebuild::ledger_parties(&history),
+                &self.parties_held(&theft.ledger_id),
+                Some(&hex::encode(theft.spend.tx.compute_txid().to_byte_array())),
             )
             .await
         {
@@ -1102,29 +1110,32 @@ impl crate::Node {
     /// The keys of everyone seated on or operating `ledger_id`, as our replica has it.
     pub(crate) fn parties_held(&self, ledger_id: &str) -> Vec<[u8; 32]> {
         let l = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
-        l.map(|l| super::confiscation_rebuild::ledger_parties(&l.read().unwrap().history))
-            .unwrap_or_default()
+        l.map(|l| {
+            // Memory keeps the newest updates only; who was seated before them may have answered.
+            let history = l.read().unwrap().history.clone();
+            super::confiscation_rebuild::ledger_parties(
+                &self.handler.complete_history(ledger_id, history),
+            )
+        })
+        .unwrap_or_default()
     }
 
-    /// Kind 9112 contents: keep the answering updates of `ledger_id`, the newest 64 of each key
-    /// seated on or operating it and 64 of everyone else's together. One bound for all let any
-    /// key push an honest member's out.
-    pub(crate) fn keep_challenge_answers<A>(
+    /// Kind 9112 contents, each with who published it: keep the answering updates of `ledger_id`,
+    /// the last heard [`UPDATES_PER_PUBLISHER`] of each key seated on or operating it and as many
+    /// of everyone else's together. By who published them, not who signed them: a stranger can
+    /// publish an honest signer's own old updates, and those pushed its answer out.
+    pub(crate) fn keep_challenge_answers(
         &self,
         ledger_id: &str,
-        answers: &[(A, serde_json::Value)],
+        answers: &[(nostr_sdk::PublicKey, serde_json::Value)],
     ) {
         use base64::Engine;
         let parties = self.parties_held(ledger_id);
         let mut map = self.handler.spend_answers.lock().unwrap();
         let have = map.entry(ledger_id.to_string()).or_default();
-        for (_, a) in answers {
-            for b in a
-                .get("updates")
-                .and_then(|u| u.as_array())
-                .into_iter()
-                .flatten()
-            {
+        for (by, a) in answers {
+            let by = by.to_bytes();
+            for b in a.get("updates").and_then(|u| u.as_array()).into_iter().flatten() {
                 let Some(u) = b
                     .as_str()
                     .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
@@ -1132,20 +1143,18 @@ impl crate::Node {
                 else {
                     continue;
                 };
-                if hex::encode(u.ledger_id) == ledger_id
-                    && !have.iter().any(|h| {
-                        h.content_hash == u.content_hash
-                            && h.operator_signature == u.operator_signature
-                    })
-                {
-                    have.push(u);
+                if hex::encode(u.ledger_id) == ledger_id {
+                    // Heard again, it is the last heard.
+                    have.retain(|(p, h)| {
+                        *p != by
+                            || h.content_hash != u.content_hash
+                            || h.operator_signature != u.operator_signature
+                    });
+                    have.push((by, u));
                 }
             }
         }
-        keep_newest(have, 64, |u| {
-            let x = u.operator_id.x_only_public_key().0.serialize();
-            parties.contains(&x).then_some(x)
-        });
+        keep_newest(have, UPDATES_PER_PUBLISHER, |(by, _)| parties.contains(by).then_some(*by));
     }
 
     /// DEP-06 §Spend challenge: record a `QuorumChallenge` of `theft`'s spend on a ledger we
@@ -1228,14 +1237,19 @@ impl crate::Node {
                 .collect()
         };
         for (id, history) in histories {
-            let Ok(challenges) = self
-                .nostr
-                .fetch_spend_challenge_events(deposits_nostr::KIND_SPEND_CHALLENGE, &id)
-                .await
-            else {
-                continue;
+            let (since, mut open) = match self.handler.challenges_read.lock().unwrap().get(&id) {
+                Some((at, open)) => (Some(*at), open.clone()),
+                None => (None, Vec::new()),
             };
-            for c in challenges {
+            let began = nostr_sdk::Timestamp::now().as_u64();
+            let (challenges, all) = match self.nostr.fetch_spend_challenges(&id, since).await {
+                Ok(read) => read,
+                Err(e) => {
+                    tracing::debug!("challenges of {}: {}", &id[..8], e);
+                    continue;
+                }
+            };
+            for c in &challenges {
                 let (Some(txid), Some(anchor)) = (
                     c.get("txid")
                         .and_then(|v| v.as_str())
@@ -1246,6 +1260,21 @@ impl crate::Node {
                 ) else {
                     continue;
                 };
+                if txid.len() == 32 && anchor.len() == 32 && !open.contains(&(txid.clone(), anchor.clone())) {
+                    open.push((txid, anchor));
+                }
+            }
+            let extra = open.len().saturating_sub(MAX_OPEN_CHALLENGES);
+            open.drain(..extra);
+            // The next pass asks for what came since, with an hour for other clocks. One we have
+            // no answer to yet (our rebuild may still lack an update) we keep, and try again.
+            if all {
+                let mut read = self.handler.challenges_read.lock().unwrap();
+                read.insert(id.clone(), (began.saturating_sub(3600), open.clone()));
+            } else {
+                tracing::warn!("more challenges of {} than we read", &id[..8]);
+            }
+            for (txid, anchor) in open {
                 let key = format!("{}:{}", id, hex::encode(&txid));
                 if self
                     .handler
