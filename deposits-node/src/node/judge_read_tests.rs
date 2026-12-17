@@ -332,3 +332,98 @@ async fn an_update_the_relay_lost_gives_no_verdict_without_a_replica() {
     assert_eq!(verdict(&s, &judge, &theft(&tx), h).await, Some(false));
     assert_eq!(verdict(&s, &judge, &tx, h).await, Some(true));
 }
+
+/// What a judge lacks of a ledger, from which of its updates it has: DEP-06 "A judge reads the ledger below
+/// the dispute to the end", by the rule itself. The file is shared with cl-deposits; JUDGE_LACKS=file writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn judge_lacks_vector() {
+    use super::judge_read::{fork_gaps, lacking};
+    use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
+    let found = |have: &[SignedLedgerUpdate]| {
+        let l = lacking(have);
+        let mut bases = l.bases.clone();
+        bases.sort_unstable();
+        bases.dedup();
+        let runs = l.seqs.iter().fold(Vec::<[u64; 2]>::new(), |mut r, s| {
+            match r.last_mut() {
+                Some(x) if x[1] + 1 == *s => x[1] = *s,
+                _ => r.push([*s, *s]),
+            }
+            r
+        });
+        let mut gaps: Vec<[u64; 2]> = (fork_gaps(have).iter()).map(|(s, _)| [s[0], s[s.len() - 1]]).collect();
+        gaps.sort_unstable();
+        serde_json::json!({"lacks": runs, "needed": l.needed, "last": l.last, "bases": bases, "gaps": gaps})
+    };
+    if let Ok(file) = std::env::var("JUDGE_LACKS") {
+        let s = Spread::new().await;
+        s.mine(1);
+        for i in 0..3 {
+            super::named_dispute_tests::arms_after(&s, i, s.tip, s.net.chain.tip(), i as u8).await;
+        }
+        let mut all = s.net.node(77).await.node.judge_updates(&s.id).await.0;
+        all.sort_by_key(|u| (u.sequence_number, u.operator_id));
+        let enter = |by: &bitcoin::secp256k1::Keypair, on: &SignedLedgerUpdate, lvs: u64| {
+            let mut c = s.chain.clone();
+            c.updates = vec![on.clone()];
+            c.updates[0].sequence_number = lvs;
+            let op = LedgerOperation::DisputeEnter {
+                last_valid_sequence: lvs,
+                reason: "quorum_expired".into(),
+                anchor_block_hash: None,
+                anchor_block_height: None,
+                fraud_proof_hash: None,
+                fraud_proof: None,
+            };
+            c.push(by, op, 1010, &[]);
+            c.updates.pop().unwrap()
+        };
+        let base = (all.iter().position(|u| u.sequence_number == s.tip + 2 && u.operator_id == s.ms[2].pk())).unwrap();
+        let of_fork = enter(&s.ms[1].kp, &all[base], s.tip + 2);
+        let far = enter(&super::acquisition_tests::kp(201), &all[base], 1_000_000_000);
+        let (n, tip) = (all.len(), s.tip);
+        all.extend([of_fork, far]);
+        let typed = |u: &SignedLedgerUpdate| [1, 12, 54, 55, 56, 57, 106].iter().any(|d| deposits_core::vault_spend::op_is(&u.message, *d));
+        let at = |seq: u64| (all.iter()).position(|u| u.sequence_number == seq && u.operator_id == s.chain.opener).unwrap();
+        let has: Vec<(&str, Vec<usize>)> = vec![
+            ("all of it", (0..n).collect()),
+            ("nothing", vec![]),
+            ("not its LedgerOpen", (0..n).filter(|i| *i != at(0)).collect()),
+            ("the dispute's own operations alone", (0..n).filter(|i| typed(&all[*i])).collect()),
+            ("not update 3 of its chain", (0..n).filter(|i| *i != at(3)).collect()),
+            ("not the update the dispute starts from", (0..n).filter(|i| *i != at(tip)).collect()),
+            ("and a member's entry on another's fork", (0..=n).collect()),
+            ("the same, without what that stands on", (0..=n).filter(|i| *i != base).collect()),
+            ("and a stranger's entry on a sequence that is not there", (0..n).chain([n + 1]).collect()),
+        ];
+        let cases: Vec<_> = has
+            .into_iter()
+            .map(|(name, has)| {
+                let have: Vec<_> = has.iter().map(|i| all[*i].clone()).collect();
+                serde_json::json!({"name": name, "has": has, "finds": found(&have)})
+            })
+            .collect();
+        let v = serde_json::json!({
+            "about": "DEP-06 'A judge reads the ledger below the dispute to the end': what a judge finds that it \
+                      lacks when it has the `updates` at `has` (indices). `lacks`: runs of sequences of the ledger's \
+                      chain, first and last, of what is past `last` no more than 200 and 4 for each it has; `needed`: \
+                      the highest a member entered on, or custody moved at; `last`: the last of the chain it has; \
+                      `bases`: the sequences of updates members entered on that it does not have; `gaps`: in one fork, \
+                      between two of its updates. Without a replica it has no verdict while something up to `needed` is lacking.",
+            "ledger": s.id,
+            "updates": all.iter().map(|u| hex::encode(u.tlv_encode())).collect::<Vec<_>>(),
+            "cases": cases,
+        });
+        std::fs::write(file, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+        return;
+    }
+    let v: serde_json::Value = serde_json::from_str(include_str!("../../tests/vectors/judge_lacks.json")).unwrap();
+    let updates: Vec<SignedLedgerUpdate> = (v["updates"].as_array().unwrap().iter())
+        .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+        .collect();
+    for c in v["cases"].as_array().unwrap() {
+        let has = c["has"].as_array().unwrap().iter();
+        let have: Vec<_> = has.map(|i| updates[i.as_u64().unwrap() as usize].clone()).collect();
+        assert_eq!(found(&have), c["finds"], "{}", c["name"]);
+    }
+}

@@ -38,21 +38,21 @@ pub(crate) struct ChainRead {
 pub(crate) type ChainReads = Mutex<HashMap<String, ChainRead>>;
 
 /// What `updates` lack of the ledger's chain, from its start up to the fork point of its dispute.
-struct Lack {
+pub(super) struct Lack {
     /// The sequences, lowest first; of what is past the last we have, no more than a part at a time.
-    seqs: Vec<u64>,
+    pub(super) seqs: Vec<u64>,
     /// Up to here the chain is there to be had: custody moved at it, or a seated member entered on it.
-    needed: u64,
+    pub(super) needed: u64,
     /// The last we have.
-    last: u64,
+    pub(super) last: u64,
     /// The sequences of the updates members entered on that are not here: which chain they are of.
-    bases: Vec<u64>,
+    pub(super) bases: Vec<u64>,
     /// The members that entered: whose forks those may be on.
     entrants: HashSet<bitcoin::secp256k1::PublicKey>,
     custodians: HashSet<bitcoin::secp256k1::PublicKey>,
 }
 
-fn lacking(updates: &[SignedLedgerUpdate]) -> Lack {
+pub(super) fn lacking(updates: &[SignedLedgerUpdate]) -> Lack {
     let Some(custody) = Custody::of(updates) else {
         return Lack {
             seqs: vec![0],
@@ -106,7 +106,7 @@ fn lacking(updates: &[SignedLedgerUpdate]) -> Lack {
 /// Where a fork read by operation lacks an update its signer made between two we have: the sequences,
 /// and the later of the two. A fork holds whatever its disputant did meanwhile (it seats a quorum of
 /// its own before it arms), and an arm chains back through all of it.
-fn fork_gaps(updates: &[SignedLedgerUpdate]) -> Vec<(Vec<u64>, &SignedLedgerUpdate)> {
+pub(super) fn fork_gaps(updates: &[SignedLedgerUpdate]) -> Vec<(Vec<u64>, &SignedLedgerUpdate)> {
     let Some(custody) = Custody::of(updates) else {
         return vec![];
     };
