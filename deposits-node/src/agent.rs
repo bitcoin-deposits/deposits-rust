@@ -304,7 +304,7 @@ impl AgentTransport {
 pub struct Ledgers {
     pub agent: AgentTransport,
     /// Reads the chains. It signs nothing of ours.
-    pub reader: NostrTransport,
+    pub reader: Arc<NostrTransport>,
     pub views: Views,
 }
 
@@ -318,6 +318,7 @@ impl Ledgers {
         let reader = NostrTransport::new(SecretKey::new(&mut OsRng), relays.to_vec())
             .await
             .map_err(|e| format!("reading transport: {e}"))?;
+        let reader = Arc::new(reader);
         let views = Views::read(&reader, ledger_ids, data_dir).await;
         Ok(Self {
             agent,
@@ -500,6 +501,9 @@ pub fn load_deposits(
         "  Loaded {} deposits from {}",
         deposits.len(),
         deposits_file.display()
+    );
+    deposits_wallet::wallet_cli::keys::warn_of_shared(
+        (deposits.iter()).map(|d| (d.ledger_id.clone(), d.deposit_id_hex.clone())),
     );
     Ok(deposits)
 }

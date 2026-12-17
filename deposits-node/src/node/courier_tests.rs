@@ -13,7 +13,7 @@ mod deposit_bot;
 
 use super::acquisition_tests::{kp, with_vault};
 use super::bridge_tests::{funded, until, SLOW_DISK, START};
-use super::test_net::{ask, ops, Chain, TestNet, TestNode};
+use super::test_net::{alone, ask, ops, Chain, TestNet, TestNode, ALONE};
 use super::verified_inbound_tests::{publish_old, publisher};
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{Keypair, Secp256k1};
@@ -518,13 +518,19 @@ async fn a_swap_maker_is_paid_before_it_pays() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
     use deposits_wallet::wallet_cli::{payments::route_transfer, swap};
+    if std::env::var(ALONE).is_err() {
+        let name = "courier_tests::the_wallet_routes_through_a_courier_and_swaps_with_a_maker";
+        return assert!(alone(name, "").status().unwrap().success());
+    }
     let w = World::new().await;
     let customer = w.dir.join("wallet");
     let courier = w.courier();
     let mut sent = 0;
-    for kind in [&[][..], &["--ptlc"][..]] {
+    let ptlc = route_transfer(&w.args(&customer, &["a", "b", "4000", "--ptlc"])).await;
+    assert!(ptlc.unwrap_err().to_string().contains("switched off"));
+    for _ in 0..2 {
         let at_first = w.balance(&w.b, w.wallet_deposit).0;
-        let own = [&["a", "b", "4000", "--yes"][..], kind].concat();
+        let own = ["a", "b", "4000", "--yes"];
         // The courier may be starting.
         let mut routed = Err("not tried".into());
         for _ in 0..10 {
@@ -547,7 +553,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
         .await;
     }
     // More than the fee it is told to pay, or for longer than it is told to wait: not locked.
-    for limit in [["--max-fee-sats", "1"], ["--max-lock-blocks", "287"]] {
+    for limit in [["--max-fee", "1"], ["--max-lock-blocks", "287"]] {
         let own = [&["a", "b", "4000"][..], &limit].concat();
         let mut why = String::new();
         for _ in 0..10 {
@@ -558,7 +564,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
                 break;
             }
         }
-        assert!(why.contains("nothing was locked"), "{why}");
+        assert!(why.contains("nothing was locked") || why.contains("nothing sent"), "{why}");
         assert_eq!(w.balance(&w.a, w.wallet_deposit), (START - sent, 0));
     }
     drop(courier);

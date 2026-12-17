@@ -4,6 +4,7 @@ pub mod clock;
 pub mod deposit;
 pub mod discover;
 pub mod escalate;
+pub mod kept;
 pub mod keys;
 pub mod ledger;
 pub mod locks;
@@ -345,9 +346,7 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
     }
 
     let _ = DATA_DIR.set(data_dir.clone());
-    if let Some(sats) = max_fee {
-        let _ = MAX_FEE.set(sats);
-    }
+    *MAX_FEE.lock().unwrap() = max_fee;
     if let Some(url) = esplora.filter(|u| !u.is_empty()) {
         let _ = ESPLORA.set(url);
     }
@@ -504,7 +503,7 @@ pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// See [`explorer_tip`].
 static ESPLORA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// `--max-fee`, in sats. See [`Bill`].
-static MAX_FEE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static MAX_FEE: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
 
 /// What a payment through others costs, to be held against what the user allowed. A courier, a bridge, a
 /// swap's maker and an operator's estimate of a Lightning route each name their own fee, and some are
@@ -549,7 +548,7 @@ impl Bill<'_> {
 
     /// [`Bill::within`], by the `--max-fee` this run was given.
     pub fn allowed(&self, leaves: u64) -> Result<(), String> {
-        self.within(leaves, MAX_FEE.get().copied())
+        self.within(leaves, *MAX_FEE.lock().unwrap())
     }
 
     /// Sign `op` if what it takes from our deposit is allowed. What is signed is what counts: a quote is

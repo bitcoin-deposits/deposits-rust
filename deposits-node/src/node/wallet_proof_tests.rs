@@ -4,6 +4,7 @@
 //! was no proof, and the others had none.
 
 use super::offer_evidence_tests::World;
+use super::test_net::{alone, ALONE};
 use super::verified_inbound_tests::{kp, publish_old};
 use bitcoin::hashes::Hash;
 use deposits_core::fraud::{FraudEvidence, FraudProof};
@@ -57,6 +58,9 @@ fn explorer(tx: Value) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_depositor_proves_with_its_wallet_that_it_was_never_credited() {
+    if std::env::var(ALONE).is_err() {
+        return assert!(alone("wallet_proof_tests::a_depositor_proves_with_its_wallet_that_it_was_never_credited", "").status().unwrap().success());
+    }
     let mut w = World::new().await;
     w.net
         .chain

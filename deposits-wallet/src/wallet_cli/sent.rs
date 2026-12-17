@@ -113,6 +113,22 @@ fn signed(op: &Op) -> Option<([u8; 16], u64, u32)> {
     }
 }
 
+/// The payments on `view`'s chain and what ended them, oldest first. Where the relay lacks updates it is
+/// the chain before the gap: what is missing may have more.
+fn payments(view: &LedgerView) -> std::io::Result<Vec<Op>> {
+    let ends = |op: &Op| {
+        matches!(
+            op,
+            Op::TransferComplete { .. } | Op::TransferFail { .. }
+                | Op::OnchainFulfill { .. } | Op::OnchainFail { .. }
+                | Op::InvoiceFulfill { .. } | Op::InvoiceFail { .. }
+        )
+    };
+    let one = |op: &Op| signed(op).is_some() || ends(op);
+    let updates = view.updates_where(|op| op.leaves().into_iter().any(one))?;
+    Ok(updates.iter().flat_map(|(_, op)| op.leaves()).filter(|op| one(op)).cloned().collect())
+}
+
 /// The right to sign a payment, one command at a time: from looking whether it was signed before until
 /// it is on disk.
 pub struct Turn(#[allow(dead_code)] Option<std::fs::File>);
@@ -237,9 +253,9 @@ impl Sent {
         })
     }
 
-    /// Whether the ledger has taken it.
+    /// Whether the ledger has taken it, or may have: what was kept of its chain cannot be read.
     pub fn taken(&self, view: &LedgerView) -> bool {
-        (view.ops().iter()).any(|(_, op)| op.leaves().iter().any(|op| self.is(op)))
+        payments(view).map_or(true, |ops| ops.iter().any(|op| self.is(op)))
     }
 
     fn is(&self, op: &Op) -> bool {
@@ -293,8 +309,9 @@ impl Sent {
         if view.verified().is_none() {
             return open("the ledger's chain could not be read; ask again".into());
         }
-        let ops = view.ops();
-        let leaves: Vec<&Op> = ops.iter().flat_map(|(_, op)| op.leaves()).collect();
+        let Ok(leaves) = payments(view) else {
+            return open("what was kept of the ledger's chain could not be read; ask again".into());
+        };
         let Some(at) = leaves.iter().position(|op| self.is(op)) else {
             // A member signs an update up to 6 blocks off its own tip.
             if view.height() > self.expiry.saturating_add(6) {
@@ -320,7 +337,7 @@ impl Sent {
             Some(false) => return no("returned".into()),
             None => {}
         }
-        match leaves[at] {
+        match &leaves[at] {
             Op::TransferLock { timeout_height, .. } => match self.secret {
                 true => no(format!(
                     "the money is held until block {timeout_height}, and returned after it"
@@ -341,7 +358,7 @@ impl Sent {
 /// How the lock at the head of `leaves` ended, by the operations after it: paid (`true`), or returned.
 /// An invoice's carries the sequence number its operator gave it, not the lock's, but a payment hash has
 /// one lock at a time: the first that ends one is this one's.
-fn ended(leaves: &[&Op]) -> Option<bool> {
+fn ended(leaves: &[Op]) -> Option<bool> {
     let (lock, after) = leaves.split_first()?;
     after.iter().find_map(|op| match (lock, op) {
         (Op::TransferLock { transfer_id: a, .. }, Op::TransferComplete { transfer_id: b, .. })
@@ -431,9 +448,7 @@ pub enum Paying<'a> {
 impl Paying<'_> {
     /// Whether `view` has a withdrawal or an exit like this one from `deposit` that is not over. (Of what
     /// has a hash [`earlier`] asks.)
-    fn open(&self, view: &LedgerView, deposit: &[u8; 16]) -> bool {
-        let ops = view.ops();
-        let leaves: Vec<&Op> = ops.iter().flat_map(|(_, op)| op.leaves()).collect();
+    fn open(&self, view: &LedgerView, deposit: &[u8; 16], leaves: &[Op]) -> bool {
         match self {
             Self::Hash(_) => false,
             Self::Withdrawal(msats, to) => (leaves.iter().enumerate()).any(|(at, op)| {
@@ -474,16 +489,15 @@ pub async fn fresh_nonce(
 ) -> Result<u64, String> {
     let id = hex::encode(deposit);
     let view = current_view(transport, ledger, std::slice::from_ref(&id)).await?;
-    if !again && paying.open(&view, deposit) {
+    let chain = payments(&view).map_err(|e| format!("nothing sent: the kept chain of the ledger does not read: {e}"))?;
+    if !again && paying.open(&view, deposit, &chain) {
         return Err("nothing sent: the ledger has the same one open already. --again makes another".into());
     }
     let mut used: std::collections::HashSet<u64> = (Sent::all().iter())
         .filter(|s| s.ledger == ledger && s.deposit == id && s.settled(&view).is_none())
         .map(|s| s.nonce)
         .collect();
-    for (_, op) in view.ops() {
-        used.extend(op.leaves().iter().filter_map(signed).filter(|(d, ..)| d == deposit).map(|(_, n, _)| n));
-    }
+    used.extend(chain.iter().filter_map(signed).filter(|(d, ..)| d == deposit).map(|(_, n, _)| n));
     let ledger: [u8; 32] = (hex::decode(ledger).ok().and_then(|b| b.try_into().ok())).ok_or("not a ledger id")?;
     let pays = paying.to_string();
     let nonce = (0..).map(|n| nonce_for(key, network, &ledger, &pays, n)).find(|n| !used.contains(n));
@@ -523,9 +537,9 @@ pub async fn current_view(
         let view = super::ledger_view(transport, ledger).await;
         let ledger = view.require("pay: whether this was paid from it before cannot be told");
         let state = &ledger.map_err(|e| e.to_string())?.state;
-        let there = told.iter().all(|(id, answer)| match (answer["sequence"].as_u64(), answer["chain_hash"].as_str()) {
-            (Some(seq), Some(hash)) => view.reaches(seq, hash),
-            _ => {
+        let there = told.iter().all(|(id, answer)| match answer["chain_hash"].as_str() {
+            Some(hash) => view.reaches(hash),
+            None => {
                 let held = state.deposits.iter().find(|(d, _)| hex::encode(d) == **id);
                 let held = held.map_or((0, 0), |(_, d)| (d.balance, d.locked_balance));
                 let said = |k: &str| answer[k].as_u64().unwrap_or(0);
@@ -617,8 +631,9 @@ pub async fn earlier(
 pub fn held_for(view: &LedgerView, deposits: &[String], hash: &str) -> Option<String> {
     let ours = |d: &[u8; 16]| deposits.contains(&hex::encode(d));
     let script = format!("sha256({hash})");
-    let ops = view.ops();
-    let leaves: Vec<&Op> = ops.iter().flat_map(|(_, op)| op.leaves()).collect();
+    let Ok(leaves) = payments(view) else {
+        return Some("what was kept of the ledger's chain does not read".into());
+    };
     for (at, lock) in leaves.iter().enumerate() {
         let until = match lock {
             Op::TransferLock { source_deposit_id: d, completion_script, timeout_height, .. }
