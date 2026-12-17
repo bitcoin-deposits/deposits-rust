@@ -36,8 +36,8 @@ pub fn dispute_view(
     for u in updates.iter().filter(|u| custody.on_chain(u)) {
         at.entry(u.sequence_number).or_default().push(u);
     }
-    let mut base = base_to_fork_point(&custody, open, updates, &at)
-        .unwrap_or_else(|| vec![open.clone()]);
+    let mut base =
+        base_to_fork_point(&custody, open, updates, &at).unwrap_or_else(|| vec![open.clone()]);
     // On from there while the chain does not fork (with no entry to go by, from the LedgerOpen).
     loop {
         let tip = base.last().unwrap();
@@ -148,7 +148,11 @@ pub fn dispute_is_respectful(view: &[SignedLedgerUpdate]) -> bool {
     let custody = Custody::of(view);
     let reasons: Vec<String> = view
         .iter()
-        .filter(|u| custody.as_ref().is_none_or(|c| c.dispute_enter(u).is_some()))
+        .filter(|u| {
+            custody
+                .as_ref()
+                .is_none_or(|c| c.dispute_enter(u).is_some())
+        })
         .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
             Ok(LedgerOperation::DisputeEnter { reason, .. }) => Some(reason),
             _ => None,
@@ -212,17 +216,19 @@ pub fn rebuild_matching(
     ) {
         Ok(()) => Ok(()),
         // No confiscation of an acquired ledger was ever built under that reading.
-        Err(e) if scoped.len() != updates.len() && !custody_changed(updates) => rebuild_matching_in(
-            chain,
-            ledger_id,
-            updates,
-            network,
-            spend,
-            spend_height,
-            grounds,
-            None,
-        )
-        .map_err(|e2| format!("{}; and under every DisputeEnter: {}", e, e2)),
+        Err(e) if scoped.len() != updates.len() && !custody_changed(updates) => {
+            rebuild_matching_in(
+                chain,
+                ledger_id,
+                updates,
+                network,
+                spend,
+                spend_height,
+                grounds,
+                None,
+            )
+            .map_err(|e2| format!("{}; and under every DisputeEnter: {}", e, e2))
+        }
         Err(e) => Err(e),
     }
 }
@@ -888,8 +894,7 @@ impl crate::node::Node {
             .pop()
             .ok_or("the proposal's arm manifest names an arm we do not hold, or no dispute")?;
         let chain = self.wallet.chain_backend();
-        let taken =
-            super::armers::eligible_armers_grounded(&*chain, &d.updates, None, &d.grounds)?;
+        let taken = super::armers::eligible_armers_grounded(&*chain, &d.updates, None, &d.grounds)?;
         if taken.participants.len() != manifest.len() {
             return Err(format!(
                 "the proposal names {} arms; {} are participants",
@@ -919,22 +924,33 @@ impl crate::node::Node {
         tx: &Transaction,
         height: Option<u32>,
     ) -> bool {
+        self.confiscation_verdict(ledger_id, tx, height).await == Some(true)
+    }
+
+    /// [`Self::authorised_confiscation_spend`]; `None` when that turns on a ground this node cannot
+    /// judge yet (DEP-03 §Grounded arms: a judge of a confiscation then reaches no verdict).
+    pub(crate) async fn confiscation_verdict(
+        &self,
+        ledger_id: &str,
+        tx: &Transaction,
+        height: Option<u32>,
+    ) -> Option<bool> {
         use std::sync::{Mutex, OnceLock};
         static MATCHED: OnceLock<Mutex<std::collections::HashSet<bitcoin::Txid>>> = OnceLock::new();
         let matched = MATCHED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
         let txid = tx.compute_txid();
         if matched.lock().unwrap().contains(&txid) {
-            return true;
+            return Some(true);
         }
         let Some(lid) = hex::decode(ledger_id)
             .ok()
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
         else {
-            return false;
+            return Some(false);
         };
         let updates = self.judge_updates(ledger_id).await;
         if updates.is_empty() {
-            return false;
+            return Some(false);
         }
         let chain = self.wallet.chain_backend();
         let network = self.wallet.network();
@@ -1062,7 +1078,7 @@ impl crate::node::Node {
         height: Option<u32>,
         txid: bitcoin::Txid,
         matched: &std::sync::Mutex<std::collections::HashSet<bitcoin::Txid>>,
-    ) -> bool {
+    ) -> Option<bool> {
         // DEP-03 §When the set is final: a DisputeEnter signed above the spend's block takes no
         // part (its grounds are not judged, so they convict nobody).
         // And the spend's own dispute, whatever custody change has followed it (DEP-06 §Phase 4).
@@ -1091,24 +1107,55 @@ impl crate::node::Node {
                     Err(e) => tracing::debug!("{}: {}", &id_log[..8.min(id_log.len())], e),
                 }
             }
-            rebuild_matching(&*chain, &lid, &updates, network, &tx, height, &grounds)
+            let why =
+                match rebuild_matching(&*chain, &lid, &updates, network, &tx, height, &grounds) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                };
+            // A ground we cannot judge decides it only if the spend is the confiscation one way or
+            // the other: no entry keeps a spend no rule builds from being proven.
+            let turns = match grounds.readings() {
+                None => true,
+                Some(r) => r.iter().any(|g| {
+                    rebuild_matching(&*chain, &lid, &updates, network, &tx, height, g).is_ok()
+                }),
+            } || manifests.iter().any(|d| match d.grounds.readings() {
+                None => true,
+                Some(r) => r.into_iter().any(|grounds| {
+                    let d = NamedDispute {
+                        grounds,
+                        ..d.clone()
+                    };
+                    rebuild_matching_manifest(&*chain, &lid, network, &tx, height, &[d]).is_ok()
+                }),
+            });
+            Err((turns, why))
         })
         .await;
         match verdict {
             Ok(Ok(())) => {
                 matched.lock().unwrap().insert(txid);
-                true
+                Some(true)
             }
-            Ok(Err(why)) => {
+            Ok(Err((true, why))) => {
+                tracing::info!(
+                    "spend {} of {}'s vault: no verdict while a ground is not judged ({})",
+                    &txid.to_string()[..16],
+                    &ledger_id[..16.min(ledger_id.len())],
+                    why
+                );
+                None
+            }
+            Ok(Err((false, why))) => {
                 tracing::info!(
                     "spend {} of {}'s vault is not its confiscation rebuilt from public state: {}",
                     &txid.to_string()[..16],
                     &ledger_id[..16.min(ledger_id.len())],
                     why
                 );
-                false
+                Some(false)
             }
-            Err(_) => false,
+            Err(_) => Some(false),
         }
     }
 }
@@ -1238,7 +1285,10 @@ mod tests {
     #[test]
     fn confiscation_sibling_vector() {
         let text = include_str!("../../tests/vectors/confiscation_sibling.txt");
-        assert_eq!(text.lines().filter(|l| l.starts_with("sibling ")).count(), 9);
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("sibling ")).count(),
+            9
+        );
         authorised_confiscation_cases(text, 6);
     }
 
@@ -1269,13 +1319,23 @@ mod tests {
         use deposits_core::custody::of_held_vault;
         let text = include_str!("../../tests/vectors/confiscation_strange_quorum.txt");
         let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
-        let ups: Vec<_> = text.lines().filter_map(|l| l.strip_prefix("update ")).map(dec).collect();
+        let ups: Vec<_> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("update "))
+            .map(dec)
+            .collect();
         let is_qb = |u: &&SignedLedgerUpdate| {
-            matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::QuorumBegin { .. }))
+            matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::QuorumBegin { .. })
+            )
         };
         let real = ups.iter().find(is_qb).unwrap();
-        let chain: Vec<_> =
-            ups.iter().filter(|u| u.operator_id == real.operator_id).cloned().collect();
+        let chain: Vec<_> = ups
+            .iter()
+            .filter(|u| u.operator_id == real.operator_id)
+            .cloned()
+            .collect();
         let governs = |us: &[SignedLedgerUpdate], at: u64| {
             let c = Custody::of(us).unwrap();
             c.quorum_begin_at(us, at).map(|u| u.chain_hash())
@@ -1582,31 +1642,33 @@ mod tests {
                 &grounds,
             );
             assert_eq!(v.is_ok(), excused, "{name}: {v:?}");
-            let judged = |updates: &[SignedLedgerUpdate],
-                          fork: Option<u64>,
-                          which: &str,
-                          excused: bool| {
-                let m = manifests.get(name).unwrap_or(&manifests["exact"]);
-                let d = NamedDispute::of(updates, m, Some(h), |u| vector_grounds(u, updates))
-                    .unwrap_or_else(|e| panic!("{name}, with {which}: {e}"));
-                if let Some(f) = fork {
-                    let view = dispute_view(&lid, &d.updates).unwrap();
-                    assert_eq!(
-                        dispute_last_valid_sequence(&view),
-                        Some(f),
-                        "the fork point of the manifest's dispute, with {which}"
+            let judged =
+                |updates: &[SignedLedgerUpdate], fork: Option<u64>, which: &str, excused: bool| {
+                    let m = manifests.get(name).unwrap_or(&manifests["exact"]);
+                    let d = NamedDispute::of(updates, m, Some(h), |u| vector_grounds(u, updates))
+                        .unwrap_or_else(|e| panic!("{name}, with {which}: {e}"));
+                    if let Some(f) = fork {
+                        let view = dispute_view(&lid, &d.updates).unwrap();
+                        assert_eq!(
+                            dispute_last_valid_sequence(&view),
+                            Some(f),
+                            "the fork point of the manifest's dispute, with {which}"
+                        );
+                    }
+                    let v = rebuild_matching_manifest(
+                        &chain,
+                        &lid,
+                        bitcoin::Network::Signet,
+                        &tx,
+                        Some(h),
+                        &[d],
                     );
-                }
-                let v = rebuild_matching_manifest(
-                    &chain,
-                    &lid,
-                    bitcoin::Network::Signet,
-                    &tx,
-                    Some(h),
-                    &[d],
-                );
-                assert_eq!(v.is_ok(), excused, "{name}, by its manifest, with {which}: {v:?}");
-            };
+                    assert_eq!(
+                        v.is_ok(),
+                        excused,
+                        "{name}, by its manifest, with {which}: {v:?}"
+                    );
+                };
             if !manifests.is_empty() {
                 judged(&updates, None, "nothing", excused);
             }
@@ -1663,7 +1725,11 @@ mod tests {
                         Some(h),
                         &grounds,
                     );
-                    assert_eq!(p.is_ok(), excused, "{name}, with the sibling {which}: {p:?}");
+                    assert_eq!(
+                        p.is_ok(),
+                        excused,
+                        "{name}, with the sibling {which}: {p:?}"
+                    );
                 }
             }
             // A stranger's own update at sequence 0 under the ledger's id, wherever the relay
@@ -1760,15 +1826,24 @@ mod tests {
         let mut with = updates.clone();
         with.push(z);
         // and a ledger not held is read as its chain, not as the set under its tag
-        let chain = crate::node::request_handlers::dormancy::proved_chain(&with, &hex::encode(with[0].ledger_id));
+        let chain = crate::node::request_handlers::dormancy::proved_chain(
+            &with,
+            &hex::encode(with[0].ledger_id),
+        );
         assert!(!chain.is_empty() && chain.iter().all(|u| u.operator_id != kp.public_key()));
-        assert!(chain.windows(2).all(|w| w[0].sequence_number <= w[1].sequence_number));
+        assert!(chain
+            .windows(2)
+            .all(|w| w[0].sequence_number <= w[1].sequence_number));
         let headless: Vec<SignedLedgerUpdate> = with
             .iter()
             .filter(|u| u.sequence_number != 0)
             .cloned()
             .collect();
-        assert!(crate::node::request_handlers::dormancy::proved_chain(&headless, &hex::encode(headless[0].ledger_id)).is_empty());
+        assert!(crate::node::request_handlers::dormancy::proved_chain(
+            &headless,
+            &hex::encode(headless[0].ledger_id)
+        )
+        .is_empty());
         assert_eq!(crate::node::vault_watch::current_vault(&with), Some(vault));
         assert_eq!(crate::node::rearm::rearm_feerate(&with), feerate);
         assert_ne!(feerate, 999);
@@ -1784,12 +1859,13 @@ mod tests {
         let at = updates
             .iter()
             .find(|u| u.sequence_number == lvs && custody.on_chain(u))?;
-        let (mut z, mut op) = updates.iter().find_map(|u| {
-            match LedgerOperation::tlv_decode(&u.message) {
-                Ok(op @ LedgerOperation::DisputeEnter { .. }) => Some((u.clone(), op)),
-                _ => None,
-            }
-        })?;
+        let (mut z, mut op) =
+            updates
+                .iter()
+                .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                    Ok(op @ LedgerOperation::DisputeEnter { .. }) => Some((u.clone(), op)),
+                    _ => None,
+                })?;
         if let LedgerOperation::DisputeEnter {
             last_valid_sequence,
             ..

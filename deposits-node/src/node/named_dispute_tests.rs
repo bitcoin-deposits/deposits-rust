@@ -663,3 +663,32 @@ async fn a_strangers_entry_nobody_can_judge_convicts_no_signer() {
         );
     }
 }
+
+/// A member's own entry on a proof this judge cannot judge, signed after the spend and dated before it:
+/// the judge reaches no verdict (DEP-03 §Grounded arms), where the lapsed challenge convicted an honest
+/// signer (found 2026-12-16). A spend no reading of that entry builds is still proven.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    unjudgeable_entry(&s, &s.ms[2].kp, 10).await;
+    let judge = s.net.node(77).await;
+    let verdict = judge.node.confiscation_verdict(&s.id, &tx, Some(h)).await;
+    let convicted = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
+    assert_eq!(
+        (verdict, convicted),
+        (None, false),
+        "(excused, a signer convicted)"
+    );
+    let mut theft = tx.clone();
+    theft.output[0].value -= bitcoin::Amount::from_sat(1);
+    let verdict = judge
+        .node
+        .confiscation_verdict(&s.id, &theft, Some(h))
+        .await;
+    assert_eq!(verdict, Some(false), "a spend no reading builds");
+}

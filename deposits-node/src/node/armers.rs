@@ -1287,6 +1287,9 @@ pub fn dispute_enter_grounds(
     out
 }
 
+/// At most this many entries nobody here can judge are tried both ways ([`GroundsVerdicts::readings`]).
+pub const MAX_READINGS: usize = 8;
+
 /// The grounds verdict of every disputant, and the ruleset in force at the dispute's fork point.
 #[derive(Clone, Debug, Default)]
 pub struct GroundsVerdicts {
@@ -1370,6 +1373,41 @@ impl GroundsVerdicts {
             })
             .collect();
         self
+    }
+
+    /// These verdicts with the members' `Unknown` ones decided every way they can turn out; `None`
+    /// when they are too many to try ([`MAX_READINGS`]). Nothing when there are none.
+    pub fn readings(&self) -> Option<Vec<Self>> {
+        let mut keys: Vec<PublicKey> = (self.by_key.iter())
+            .filter(|(k, (v, _))| *v == Verdict::Unknown && !self.strangers.contains(k))
+            .map(|(k, _)| *k)
+            .collect();
+        keys.sort();
+        let beside: Vec<usize> = (0..self.others.len())
+            .filter(|i| self.others[*i].1 == Verdict::Unknown)
+            .collect();
+        let n = keys.len() + beside.len();
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        if n > MAX_READINGS {
+            return None;
+        }
+        let reading = |mask: u32| {
+            let verdict = |bit: usize| match mask >> bit & 1 {
+                1 => Verdict::Grounded,
+                _ => Verdict::Ungrounded,
+            };
+            let mut g = self.clone();
+            for (bit, k) in keys.iter().enumerate() {
+                g.by_key.insert(*k, (verdict(bit), "supposed".into()));
+            }
+            for (j, i) in beside.iter().enumerate() {
+                g.others[*i].1 = verdict(keys.len() + j);
+            }
+            g
+        };
+        Some((0..1u32 << n).map(reading).collect())
     }
 
     /// The armers with grounds (the cut's grounds step), and those without.
