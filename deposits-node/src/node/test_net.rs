@@ -454,22 +454,46 @@ pub(crate) async fn spawn_relay() -> String {
 
 /// A relay that holds `events` already.
 pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
-    spawn_slow_relay(events, u64::MAX).await
+    spawn_relay_ruled(Arc::new(Mutex::new(events)), |_| Rule::Take).await
+}
+
+/// What a relay does with an event it is sent.
+pub(crate) enum Rule {
+    Take,
+    /// Nobody is told.
+    Lose,
+    Refuse,
+}
+
+/// A relay that holds `stored` and does with each event what `rule` says.
+pub(crate) async fn spawn_relay_ruled(
+    stored: Arc<Mutex<Vec<nostr_sdk::Event>>>,
+    rule: impl Fn(&nostr_sdk::Event) -> Rule + Send + Sync + 'static,
+) -> String {
+    spawn_any_relay(stored, rule, u64::MAX).await
 }
 
 /// One that holds `events` and sends `rate` bytes a second on each connection.
 pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -> String {
+    spawn_any_relay(Arc::new(Mutex::new(events)), |_| Rule::Take, rate).await
+}
+
+async fn spawn_any_relay(
+    stored: Arc<Mutex<Vec<nostr_sdk::Event>>>,
+    rule: impl Fn(&nostr_sdk::Event) -> Rule + Send + Sync + 'static,
+    rate: u64,
+) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(events));
+    let rule = Arc::new(rule);
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            let (stored, live) = (stored.clone(), live.clone());
+            let (stored, live, rule) = (stored.clone(), live.clone(), rule.clone());
             tokio::spawn(async move {
                 let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
                     return;
@@ -484,6 +508,18 @@ pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -
                             let Ws::Text(text) = m else { continue };
                             match ClientMessage::from_json(text.as_str()) {
                                 Ok(ClientMessage::Event(e)) => {
+                                    let refused = match rule(&e) {
+                                        Rule::Take => false,
+                                        Rule::Lose => continue,
+                                        Rule::Refuse => true,
+                                    };
+                                    let known = stored.lock().unwrap().iter().any(|s| s.id == e.id);
+                                    if refused || known {
+                                        let why = if refused { "blocked: for now" } else { "duplicate:" };
+                                        let ok = RelayMessage::ok(e.id, !refused, why);
+                                        if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
+                                        continue;
+                                    }
                                     // Requests are ephemeral; answers are kept, for an asker
                                     // that subscribes after they were sent (as the CLI polls).
                                     if e.kind.as_u16() != 20101 {
@@ -555,6 +591,16 @@ impl TestNet {
     pub async fn beside(&self, events: Vec<nostr_sdk::Event>) -> Self {
         Self {
             relay: spawn_relay_with(events).await,
+            chain: self.chain.clone(),
+            chain_url: self.chain_url.clone(),
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// This net's chain, with another relay.
+    pub fn on(&self, relay: String) -> Self {
+        Self {
+            relay,
             chain: self.chain.clone(),
             chain_url: self.chain_url.clone(),
             dir: tempfile::tempdir().unwrap(),

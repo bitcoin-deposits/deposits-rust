@@ -1947,20 +1947,13 @@ impl Node {
             tokio::time::Duration::from_secs(600)
         };
 
-        // Ledger healing (Kind 9100 chains). The relay expires durable
-        // ledger-update events out of its retention window; the daemon holds
-        // the full chain locally, so it periodically re-publishes any update
-        // missing from the relay to keep the chain backfilled (see
-        // `node::heal`). Heavy (paginated relay fetch + bounded re-publish per
-        // owned ledger) and only relevant on the retention timescale, so it
-        // runs on a slow cadence and is spawned so it never blocks the loop.
-        // Under fast_poll (regtest) it runs promptly so tests don't wait an
-        // hour to observe healing.
-        let mut last_heal = tokio::time::Instant::now();
-        let heal_interval = if self.fast_poll {
+        // What the relays lack of our ledgers (see `node::heal`): at the start, as soon as we are
+        // connected, and then again and again. Spawned, so that it never blocks the loop.
+        let mut last_gap_check = None;
+        let gap_interval = if self.fast_poll {
             tokio::time::Duration::from_secs(30)
         } else {
-            tokio::time::Duration::from_secs(3600)
+            tokio::time::Duration::from_secs(300)
         };
 
         if self.fast_poll {
@@ -2011,16 +2004,12 @@ impl Node {
                 last_advertise = tokio::time::Instant::now();
             }
 
-            // Self-healing ledger chains (Kind 9100): re-publish any owned-ledger
-            // updates the relay has expired from its retention window. Spawned so
-            // the paginated relay fetches + bounded re-publish never block the
-            // loop.
-            if last_heal.elapsed() >= heal_interval {
+            if last_gap_check.is_none_or(|at: tokio::time::Instant| at.elapsed() >= gap_interval) {
                 let node = Arc::clone(self);
                 tokio::spawn(async move {
-                    node.auto_heal_ledgers().await;
+                    node.fill_relay_gaps().await;
                 });
-                last_heal = tokio::time::Instant::now();
+                last_gap_check = Some(tokio::time::Instant::now());
             }
 
             // Periodic tasks (every 5s fast / 60s normal)

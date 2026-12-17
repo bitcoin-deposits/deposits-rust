@@ -89,6 +89,7 @@ pub enum Error {
 /// registers a `metrics-exporter-prometheus` recorder and these get
 /// picked up automatically.
 mod answers;
+mod outbox;
 
 mod metrics {
     use std::time::Duration;
@@ -617,6 +618,9 @@ pub struct NostrTransport {
     /// Work queue for mirroring events to the durable relay in the background.
     /// Events are sent here and a background task drains them to slow_client.
     mirror_tx: Option<mpsc::UnboundedSender<Event>>,
+
+    /// The ledger updates `client`'s relays have not confirmed.
+    outbox: outbox::Outbox,
 
     /// Our keypair for signing/decryption
     keys: Keys,
@@ -2016,6 +2020,7 @@ impl NostrTransport {
             #[cfg(feature = "signer")]
             signer: std::sync::Mutex::new(None),
             client,
+            outbox: outbox::Outbox::default(),
             primary_relay_url,
             slow_client,
             history_client,
@@ -2527,6 +2532,55 @@ impl NostrTransport {
         update: &SignedLedgerUpdate,
         override_created_at: Option<u64>,
     ) -> Result<(String, u64), Error> {
+        let event = self.ledger_update_event(update, override_created_at).await?;
+        let ledger_id = update.ledger_id_hex();
+        let event_id = event.id.to_hex();
+        let used_created_at = event.created_at.as_u64();
+
+        // Broadcast to ALL relays (fast + slow) so quorum members on any relay see it
+        {
+            let urls: Vec<RelayUrl> = self.client.relays().await.keys().cloned().collect();
+            // Kept until each has confirmed it.
+            let names: Vec<String> = urls.iter().map(|u| u.to_string()).collect();
+            let of = (ledger_id.clone(), update.sequence_number);
+            self.outbox.sent(&self.client, &names, &event, of);
+            let sent = tokio::time::timeout(
+                Self::SEND_TIMEOUT,
+                self.client
+                    .send_msg_to(urls, ClientMessage::event(event.clone())),
+            )
+            .await
+            .map_err(|_| Error::Nostr("broadcast ledger update timed out".to_string()))
+            .and_then(|sent| {
+                sent.map_err(|e| Error::Nostr(format!("Failed to broadcast ledger update: {}", e)))
+            });
+            if let Err(e) = sent {
+                self.outbox.not_sent(&names, &event.id);
+                return Err(e);
+            }
+        }
+
+        // Also enqueue mirror to durable relay (for relay-specific mirroring)
+        if let Some(ref tx) = self.mirror_tx {
+            let _ = tx.send(event);
+        }
+
+        tracing::debug!(
+            "Broadcast ledger update: ledger={}, seq={}, hash={}",
+            ledger_id,
+            update.sequence_number,
+            &hex::encode(update.content_hash)[..16]
+        );
+
+        Ok((event_id, used_created_at))
+    }
+
+    /// The event that carries `update`.
+    async fn ledger_update_event(
+        &self,
+        update: &SignedLedgerUpdate,
+        override_created_at: Option<u64>,
+    ) -> Result<Event, Error> {
         // Use the hashed ledger_id as the identifier
         let ledger_id = update.ledger_id_hex();
 
@@ -2593,37 +2647,74 @@ impl NostrTransport {
                 .sign_with_keys(&self.keys)
                 .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?
         };
+        Ok(event)
+    }
 
-        let event_id = event.id.to_hex();
-        let used_created_at = event.created_at.as_u64();
+    /// The relays our updates are to be on and that are connected now, by URL.
+    pub async fn update_relays(&self) -> Vec<String> {
+        let mut urls = std::collections::BTreeSet::new();
+        for client in [Some(&self.client), self.slow_client.as_ref()].into_iter().flatten() {
+            let relays = client.relays().await;
+            let up = relays.iter().filter(|(_, r)| r.is_connected());
+            urls.extend(up.map(|(url, _)| url.to_string()));
+        }
+        urls.into_iter().collect()
+    }
 
-        // Broadcast to ALL relays (fast + slow) so quorum members on any relay see it
-        {
-            let relays = self.client.relays().await;
-            let urls: Vec<RelayUrl> = relays.keys().cloned().collect();
-            tokio::time::timeout(
-                Self::SEND_TIMEOUT,
-                self.client
-                    .send_msg_to(urls, ClientMessage::event(event.clone())),
+    /// What the events at `seqs` of `ledger_id` carry on one relay, at most as many as it gives for
+    /// one question; `ours`: those we published. Unchecked: anyone may publish there. `Err`: it did
+    /// not finish its answer.
+    pub async fn updates_held_by(
+        &self,
+        url: &str,
+        ledger_id: &str,
+        seqs: &[u64],
+        ours: bool,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let of_relay = |e: nostr_sdk::client::Error| Error::Nostr(format!("{url}: {e}"));
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
+            .custom_tag(TAG_SEQUENCE, seqs.iter().map(u64::to_string))
+            .limit(500);
+        if ours {
+            filter = filter.authors([self.keys.public_key(), self.operator_author_pubkey()?]);
+        }
+        let relay = self.history_client.relay(url).await.map_err(of_relay)?;
+        let events = relay
+            .fetch_events(
+                vec![filter],
+                std::time::Duration::from_secs(15),
+                nostr_sdk::FilterOptions::ExitOnEOSE,
             )
             .await
-            .map_err(|_| Error::Nostr("broadcast ledger update timed out".to_string()))?
-            .map_err(|e| Error::Nostr(format!("Failed to broadcast ledger update: {}", e)))?;
+            .map_err(|e| Error::Nostr(format!("{url}: {e}")))?;
+        let carried = events.iter().map(|e| BASE64.decode(&e.content).unwrap_or_default());
+        Ok(carried.collect())
+    }
+
+    /// Publish `update` to one relay, dated now so that whoever asks for what is new gets it, and
+    /// wait for its word that it took it.
+    pub async fn publish_update_to(
+        &self,
+        url: &str,
+        update: &SignedLedgerUpdate,
+    ) -> Result<(), Error> {
+        let event = self.ledger_update_event(update, None).await?;
+        self.outbox.replaced(url, &update.ledger_id_hex(), update.sequence_number);
+        let mut relay = self.client.relay(url).await;
+        if let (Err(_), Some(slow)) = (&relay, &self.slow_client) {
+            relay = slow.relay(url).await;
         }
+        let relay = relay.map_err(|e| Error::Nostr(e.to_string()))?;
+        let took = tokio::time::timeout(Self::SEND_TIMEOUT, relay.send_event(event)).await;
+        let took = took.map_err(|_| Error::Nostr("not confirmed".into()))?;
+        took.map(|_| ()).map_err(|e| Error::Nostr(e.to_string()))
+    }
 
-        // Also enqueue mirror to durable relay (for relay-specific mirroring)
-        if let Some(ref tx) = self.mirror_tx {
-            let _ = tx.send(event);
-        }
-
-        tracing::debug!(
-            "Broadcast ledger update: ledger={}, seq={}, hash={}",
-            ledger_id,
-            update.sequence_number,
-            &hex::encode(update.content_hash)[..16]
-        );
-
-        Ok((event_id, used_created_at))
+    /// How many updates `url` has been sent and has not confirmed.
+    pub fn unconfirmed(&self, url: &str) -> usize {
+        self.outbox.waiting(url)
     }
 
     /// Publish a `FraudBroadcast` as a kind:9101 event, tagged with the
