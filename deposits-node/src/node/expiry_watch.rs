@@ -32,6 +32,10 @@ pub(crate) fn auto_dispute_grace_blocks() -> u32 {
         .unwrap_or(DEFAULT_GRACE_BLOCKS)
 }
 
+/// Blocks past the auto-dispute height that a replica the relays show to be behind is left to catch
+/// up. Past that the chain decides: see [`Node::quorum_not_renewed`].
+pub(crate) const BEHIND_GRACE_BLOCKS: u32 = 144;
+
 /// Updates the watch fetches from the relay to find the operator's tip. The
 /// newest by `created_at`; a heal pass republishes old updates with fresh
 /// timestamps, so ask for more than a handful.
@@ -347,6 +351,40 @@ pub(crate) fn dispute_enter_reason(history: &[SignedLedgerUpdate]) -> Option<Str
 }
 
 impl Node {
+    /// Whether our chain shows that the quorum our replica of `ledger_id` holds was never renewed:
+    /// a rotation spends the vault, and the one our newest `QuorumBegin` names is unspent. It is
+    /// what judges an expired quorum whose operator signs an update at a huge sequence that follows
+    /// nothing: every member read as behind for good, and nobody disputed it (found 2026-12-17).
+    pub(crate) fn quorum_not_renewed(&self, ledger_id: &str) -> bool {
+        use bitcoin::hashes::Hash as _;
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::TlvDecode;
+        let held = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+        let Some(held) = held else { return false };
+        let window = held.read().unwrap().history.clone();
+        let history = self.handler.complete_history(ledger_id, window);
+        let newest = history.iter().rev().find_map(|u| {
+            let op = LedgerOperation::tlv_decode(&u.message).ok()?;
+            matches!(op, LedgerOperation::QuorumBegin { .. }).then_some(op)
+        });
+        let Some(LedgerOperation::QuorumBegin {
+            new_outpoint_vout, ..
+        }) = &newest
+        else {
+            return false;
+        };
+        let chain = self.wallet.chain_backend();
+        deposits_core::vault_spend::quorum_begin_rungs(newest.as_ref().unwrap())
+            .iter()
+            .any(|t| {
+                let txid = bitcoin::Txid::from_byte_array(*t);
+                matches!(
+                    chain.is_output_unspent(&txid, *new_outpoint_vout),
+                    Ok(Some(true))
+                )
+            })
+    }
+
     /// The operator's newest sequence for `ledger_id` among the newest
     /// updates the relay holds, or `None` if the relay gave nothing.
     pub(crate) async fn relay_tip_seq(
