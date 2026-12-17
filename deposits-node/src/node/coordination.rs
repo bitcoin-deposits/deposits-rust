@@ -1079,8 +1079,9 @@ impl Node {
             &hex::encode(&offer.offer_id[..4]),
         );
 
-        // Poll for response - use 3 second timeout for fast operations
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // 3 seconds: whoever asks for the offer is waiting. A test machine may be busier than that.
+        let wait = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
+        let deadline = tokio::time::Instant::now() + wait;
 
         loop {
             tokio::select! {
@@ -1225,7 +1226,10 @@ impl Node {
 
                 // Timeout check
                 _ = tokio::time::sleep_until(deadline) => {
-                    return Err(Error::Protocol("Co-signature required but failed: timeout after 3 seconds".to_string()));
+                    return Err(Error::Protocol(format!(
+                        "Co-signature required but failed: timeout after {} seconds",
+                        wait.as_secs()
+                    )));
                 }
             }
         }

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-pa60SpSbn1RayURV2RTLQgBsfIZteHpstPU19srAFWQ=' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-bapAO34NxSm5oiG3fOzM12TMfK7nTIS/YOb+wyPq280=' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Request to Pay · deposits</title>
   <style>
@@ -321,7 +321,7 @@ function setPaid({ seq, by_quorum }) {
   $('status').className = by_quorum ? 'status paid' : 'status';
   $('status').textContent = by_quorum
     ? `Paid: the ledger's quorum signed for it, in update ${seq}.`
-    : `The operator says it was paid, in update ${seq}. Only his word stands behind it: this ledger had no quorum to sign for it.`;
+    : `The operator says it was paid, in update ${seq}. Only the operator's word stands behind it: this ledger had no quorum to sign for it.`;
   $('qr-wrap').style.display = 'none'; $('r-invoice').style.display = 'none'; $('copy').style.display = 'none';
 }
 

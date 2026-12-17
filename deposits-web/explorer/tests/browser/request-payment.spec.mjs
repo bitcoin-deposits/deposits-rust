@@ -119,7 +119,7 @@ test.describe('an invoice is paid', () => {
 
   for (const c of f.alone.cases) test(c.name, async ({ page }) => {
     await shop(page, c.updates, { of: f.alone });
-    await expect(status(page)).toHaveText(/^The operator says .*Only his word .*no quorum/);
+    await expect(status(page)).toHaveText(/^The operator says .*Only the operator's word .*no quorum/);
     await expect(status(page)).not.toHaveClass(/paid/);
     await expect(page.locator('#qr-wrap')).toBeHidden();
   });
