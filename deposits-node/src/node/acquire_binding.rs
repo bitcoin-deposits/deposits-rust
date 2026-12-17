@@ -487,6 +487,14 @@ fn qb_vault(op: &deposits_core::messages::LedgerOperation) -> Option<Vault> {
 static DEEP_VAULTS: std::sync::Mutex<std::collections::BTreeMap<(String, u64), Vault>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// The chain of `ledger_id` is replaced: at the same sequence it may hold another vault.
+pub(crate) fn forget_deep_vaults(ledger_id: &str) {
+    DEEP_VAULTS
+        .lock()
+        .unwrap()
+        .retain(|(id, _), _| id != ledger_id);
+}
+
 /// The sequence of `l`'s latest `QuorumBegin`, when the window in memory starts above it and it
 /// began its present custodian's quorum.
 fn deep_quorum_begin(l: &deposits_core::Ledger) -> Option<u64> {
