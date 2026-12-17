@@ -18,6 +18,7 @@
 //! defines the per-operation translation. Phases 3 onward fill in the per-deposit nonce/expiry
 //! plumbing, the `Authorizer` trait, and the call-site switchover.
 
+mod arity;
 pub mod authorizer;
 pub mod operations;
 pub mod validity;
@@ -65,61 +66,52 @@ pub fn capability_set_to_wire_strings(
 /// want real crypto can substitute a mock.
 pub use miniscript::calculus::{EcdsaVerifier, SchnorrVerifier, Signature, Verifier};
 
-/// Adapter that exposes a snapshot of protocol-side ledger state to the dep-16 evaluator.
-///
-/// v1 (this phase) panics on every reading: the wiring exists, but the actual fields the
-/// evaluator queries are not yet plumbed through. Phase 2 (operation-mapping translation) and
-/// phase 3 (per-deposit nonce/expiry + bookkeeping) populate the readings the descriptor
-/// templates we ship actually use: `balance`, `current_height`, and the three `blocks_since_*`
-/// readings. `rolling_window` and `cumulative_spent_via` are a second slice, deferred until a
-/// template needs them.
-///
-/// Constructed empty by [`ProtocolLedgerState::empty`]; takes a borrow on the protocol state once
-/// the real fields land.
-pub struct ProtocolLedgerState<'a> {
-    // Phantom for now; phase 2 swaps this for a borrow on `deposits_protocol::types::LedgerState`
-    // (or whichever shape the operation-mapping layer ends up wanting).
-    _phantom: std::marker::PhantomData<&'a ()>,
+/// What the evaluator reads of the ledger. No reading is recorded here yet: each answers zero and is
+/// remembered, and an evaluation that made one is no verdict ([`ProtocolLedgerState::unread`]). Each
+/// used to panic, so the first withdrawal from a deposit that has such a descriptor ended every node
+/// that looked at it.
+#[derive(Default)]
+pub struct ProtocolLedgerState {
+    unread: std::cell::Cell<Option<&'static str>>,
 }
 
-impl<'a> Default for ProtocolLedgerState<'a> {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl<'a> ProtocolLedgerState<'a> {
-    /// An empty adapter — every reading panics. Suitable only for descriptors that don't touch
-    /// ledger state at all (e.g., a bare `pk(K)` policy). Useful for phase-1 smoke tests and for
-    /// any future code path that should be inert against ledger reads.
+impl ProtocolLedgerState {
     pub fn empty() -> Self {
-        Self {
-            _phantom: std::marker::PhantomData,
-        }
+        Self::default()
+    }
+
+    /// What the evaluation asked for that is not recorded, if anything.
+    pub fn unread(&self) -> Option<&'static str> {
+        self.unread.get()
+    }
+
+    fn missing(&self, what: &'static str) -> i128 {
+        self.unread.set(Some(what));
+        0
     }
 }
 
-impl<'a> LedgerState for ProtocolLedgerState<'a> {
+impl LedgerState for ProtocolLedgerState {
     fn blocks_since_activity(&self) -> i128 {
-        unimplemented!("ProtocolLedgerState::blocks_since_activity — wired in phase 2/3")
+        self.missing("the deposit's last activity")
     }
     fn blocks_since_open(&self) -> i128 {
-        unimplemented!("ProtocolLedgerState::blocks_since_open — wired in phase 2/3")
+        self.missing("the deposit's age")
     }
     fn blocks_since_received(&self) -> i128 {
-        unimplemented!("ProtocolLedgerState::blocks_since_received — wired in phase 2/3")
+        self.missing("the deposit's last credit")
     }
     fn balance(&self) -> i128 {
-        unimplemented!("ProtocolLedgerState::balance — wired in phase 2/3")
+        self.missing("the balance")
     }
     fn rolling_window(&self, _field: &str, _period: i128) -> i128 {
-        unimplemented!("ProtocolLedgerState::rolling_window — deferred, see PLAN phase 3")
+        self.missing("a rolling window")
     }
     fn cumulative_spent_via(&self, _path: &[usize]) -> i128 {
-        unimplemented!("ProtocolLedgerState::cumulative_spent_via — deferred, see PLAN phase 3")
+        self.missing("the spending by path")
     }
     fn current_height(&self) -> i128 {
-        unimplemented!("ProtocolLedgerState::current_height — wired in phase 2/3")
+        self.missing("the height")
     }
 }
 
