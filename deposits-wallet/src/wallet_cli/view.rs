@@ -34,6 +34,8 @@ pub struct LedgerView {
     /// When everything was last asked for again, and how long that holds.
     reread: Option<(Instant, Duration)>,
     files: Option<Files>,
+    /// How many of the newest updates stay in memory.
+    keep: usize,
     /// How much of the log we have read or written.
     log: u64,
     /// The tip that was kept, until a relay is found to have it.
@@ -49,6 +51,9 @@ const REREAD_AFTER: Duration = Duration::from_secs(60);
 /// How many of a ledger's newest updates are kept in memory, and up to as many more. A start
 /// judges them again, and the state below them is written each time that many came.
 const NEWEST: usize = 1000;
+
+/// How many missing updates are asked for at once.
+const MISSING: usize = 50;
 
 /// How many updates are judged at a time: no more are in memory decoded.
 const AT_ONCE: usize = 4000;
@@ -68,7 +73,18 @@ impl LedgerView {
         ledger_id: &str,
         data_dir: Option<&Path>,
     ) -> Self {
+        Self::read_keeping(transport, ledger_id, data_dir, NEWEST).await
+    }
+
+    /// [`Self::read`], with the `newest` updates kept in memory (tests: a ledger of theirs is short).
+    pub async fn read_keeping(
+        transport: &NostrTransport,
+        ledger_id: &str,
+        data_dir: Option<&Path>,
+        newest: usize,
+    ) -> Self {
         let mut view = Self::empty(ledger_id);
+        view.keep = newest;
         view.files = data_dir.map(|d| Files::new(d, ledger_id));
         view.load();
         view.refresh(transport).await;
@@ -91,6 +107,7 @@ impl LedgerView {
             newest: None,
             reread: None,
             files: None,
+            keep: NEWEST,
             log: 0,
             unconfirmed: None,
             unanswered: None,
@@ -112,7 +129,8 @@ impl LedgerView {
                 let taken = self.reader.take(some);
                 self.log_also(&taken.keep);
                 settled |= !taken.settled.is_empty();
-                whole = taken.whole || !self.settle(&taken.settled);
+                whole = taken.whole;
+                self.settle(&taken.settled);
                 reread |= taken.reread;
             }
             if !more {
@@ -121,8 +139,8 @@ impl LedgerView {
         }
         if whole {
             self.judge_anew();
-        } else if settled {
-            self.keep();
+        } else {
+            self.keep_if(settled);
         }
         reread
     }
@@ -164,18 +182,30 @@ impl LedgerView {
     }
 
     /// The reader let go of `updates`.
-    fn settle(&mut self, updates: &[SignedLedgerUpdate]) -> bool {
+    fn settle(&mut self, updates: &[SignedLedgerUpdate]) {
         let Some(files) = self.files.as_mut().filter(|_| !updates.is_empty()) else {
-            return true;
+            return;
         };
         if let Err(e) = files.settle(updates, &mut self.facts) {
             self.keep_nothing(&e.to_string());
         }
-        true
+    }
+
+    /// Keep the state if updates were `settled`; if none were and too many are in memory (they came
+    /// all at once: the reader notes a state only between one lot and the next), settle them.
+    fn keep_if(&mut self, mut settled: bool) {
+        if self.files.is_some() && self.reader.length() > self.reader.settled() + 2 * self.keep {
+            let older = self.reader.settle_now();
+            settled |= !older.is_empty();
+            self.settle(&older);
+        }
+        if settled {
+            self.keep_state();
+        }
     }
 
     /// Keep what the next start goes on from.
-    fn keep(&mut self) {
+    fn keep_state(&mut self) {
         let (Some(files), Some(kept)) = (&self.files, self.reader.kept()) else {
             return;
         };
@@ -195,14 +225,14 @@ impl LedgerView {
         };
         let _ = files.unsettle();
         let lines = read_lines(&files.path("log"), 0).unwrap_or_default();
-        let mut reader = Reader::new(&self.ledger_id).keep_newest(NEWEST);
+        let mut reader = Reader::new(&self.ledger_id).keep_newest(self.keep);
         reader.take(decode_authentic_all(&lines));
         drop(lines);
         self.facts = Facts::default();
         let settled = reader.settle_now();
         self.reader = reader;
         self.settle(&settled);
-        self.keep();
+        self.keep_state();
     }
 
     /// Ask the relays for what is new and judge it.
@@ -211,19 +241,47 @@ impl LedgerView {
         let since = self.newest.map(|t| t.saturating_sub(60));
         let mut reread = self.fetch(transport, since).await;
         reread |= self.lost_its_tip(transport).await;
-        // Something read lies past the chain's end: there may be a hole before it (a kept file
-        // cut short, a relay that was behind). Read it all once more, and again after a while if
-        // that did not fill it. A stranger's update says nothing of a hole.
+        // Something is missing: asked for again after a while, less and less often.
         let due = self.reread.is_none_or(|(at, hold)| at.elapsed() >= hold);
-        if since.is_some() && (reread || (due && self.reader.has_loose_ends())) {
-            let hold = self
-                .reread
-                .map_or(REREAD_AFTER, |(_, h)| (h * 2).min(REREAD_AFTER * 16));
+        let missing = self.reader.missing(MISSING);
+        if reread && since.is_some() || due && self.verified().is_none() && since.is_some() {
             self.fetch(transport, None).await;
-            if self.unanswered.is_none() {
-                self.reread = Some((Instant::now(), hold));
+        } else if due && !missing.is_empty() {
+            // What lies past the chain's end stands on updates the relay did not give (it lost them,
+            // or a kept file was cut short). Those alone: the whole of a long ledger took minutes
+            // each time, and a relay that lost one (signet's, two of ledger D) has lost it.
+            for seq in missing {
+                match transport.fetch_ledger_updates_at_seq(&self.ledger_id, seq).await {
+                    Ok(found) => drop(self.take(found)),
+                    Err(e) => {
+                        self.unanswered = Some(e.to_string());
+                        break;
+                    }
+                }
             }
+        } else {
+            self.name_responders(transport).await;
+            return;
         }
+        if self.unanswered.is_none() {
+            let longer = |(_, h): (Instant, Duration)| (h * 2).min(REREAD_AFTER * 16);
+            self.reread = Some((Instant::now(), self.reread.map_or(REREAD_AFTER, longer)));
+        }
+        self.name_responders(transport).await;
+    }
+
+    /// Ask for what is missing at the next [`Self::refresh`], however lately that was done.
+    pub fn ask_again_now(&mut self) {
+        self.reread = None;
+    }
+
+    /// How often the whole, or a branch of it, had to be judged.
+    pub fn judged(&self) -> usize {
+        self.reader.judged
+    }
+
+    /// Say who may answer for the ledger: see [`Self::read`].
+    async fn name_responders(&self, transport: &NostrTransport) {
         let keys = match self.operator() {
             Some(operator) => {
                 let key = nostr_key(&operator);
@@ -324,7 +382,7 @@ impl LedgerView {
         let Some(files) = &mut self.files else {
             return;
         };
-        self.reader = Reader::new(&self.ledger_id).keep_newest(NEWEST);
+        self.reader = Reader::new(&self.ledger_id).keep_newest(self.keep);
         // "2 <created_at>". A file that holds the number alone was kept by a wallet that kept
         // updates by chain hash: an altered copy in it may have kept the update itself out, and
         // asking only for what is new would never bring that back. Its updates are still read,
@@ -342,7 +400,7 @@ impl LedgerView {
             if read > length {
                 return Err("the log is shorter than when the state was kept".into());
             }
-            let reader = Reader::resume(&self.ledger_id, NEWEST, kept, hashes)?;
+            let reader = Reader::resume(&self.ledger_id, self.keep, kept, hashes)?;
             Ok((reader, facts, read))
         });
         let from = match kept {
@@ -380,8 +438,8 @@ impl LedgerView {
         }
         if whole {
             self.judge_anew();
-        } else if settled {
-            self.keep();
+        } else {
+            self.keep_if(settled);
         }
     }
 
@@ -402,11 +460,22 @@ impl LedgerView {
         })
     }
 
-    /// "verified through seq N", or why not.
+    /// The sequence the ledger has reached at least, when updates before it are missing: the chain
+    /// as far as it was read is the ledger's, and what became of anything since is not known.
+    pub fn goes_on(&self) -> Option<u64> {
+        self.reader.goes_on()
+    }
+
+    /// "verified through seq N", and whether that is not its end, or why not.
     pub fn standing(&self) -> String {
-        match self.reader.ledger() {
-            Ok(l) => format!("verified through seq {}", l.state.sequence),
-            Err(why) => format!("UNVERIFIED: {why}"),
+        match (self.reader.ledger(), self.goes_on()) {
+            (Ok(l), Some(to)) => format!(
+                "verified through seq {}, but it goes on to {to} at least: the relay lacks seq {}",
+                l.state.sequence,
+                (self.reader.missing(5).iter().map(u64::to_string).collect::<Vec<_>>()).join(", ")
+            ),
+            (Ok(l), None) => format!("verified through seq {}", l.state.sequence),
+            (Err(why), _) => format!("UNVERIFIED: {why}"),
         }
     }
 

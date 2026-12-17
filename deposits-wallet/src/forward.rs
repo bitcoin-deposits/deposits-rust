@@ -126,9 +126,10 @@ impl Views {
         Self(views)
     }
 
-    /// What `f` makes of the ledger, if its chain is verified.
+    /// What `f` makes of the ledger, if its chain is verified to its end.
     async fn of<T>(&self, ledger_id: &str, f: impl FnOnce(&Ledger) -> Option<T>) -> Option<T> {
-        f(self.0.get(ledger_id)?.lock().await.verified()?)
+        let view = self.0.get(ledger_id)?.lock().await;
+        f(view.verified().filter(|_| view.goes_on().is_none())?)
     }
 
     pub async fn refresh(&self, reader: &NostrTransport, ledger_id: &str) {
@@ -187,10 +188,11 @@ impl Views {
             return Err("not one of our ledgers".into());
         };
         let view = view.lock().await;
-        if view.verified().is_none() {
-            return Err(view.standing());
+        match view.lock_behind(source, script) {
+            Some(transfer) => Ok(Some(transfer)),
+            None if view.verified().is_some() && view.goes_on().is_none() => Ok(None),
+            None => Err(view.standing()),
         }
-        Ok(view.lock_behind(source, script))
     }
 }
 
@@ -211,12 +213,13 @@ fn outcome_in(view: &LedgerView, transfer_id: &[u8; 32]) -> LockOutcome {
     let Some(ledger) = view.verified() else {
         return LockOutcome::Unread;
     };
-    if ledger.state.pending_transfers.contains_key(transfer_id) {
-        return LockOutcome::Pending;
-    }
     match view.ended(transfer_id) {
         Some(Ended::Completed(revealed)) => LockOutcome::Completed(revealed),
         Some(Ended::Failed) => LockOutcome::Failed,
+        // it goes on, and we cannot read how: a lock we do not see may be there, one that was
+        // pending may have been opened
+        None if view.goes_on().is_some() => LockOutcome::Unread,
+        None if ledger.state.pending_transfers.contains_key(transfer_id) => LockOutcome::Pending,
         None => LockOutcome::Absent,
     }
 }

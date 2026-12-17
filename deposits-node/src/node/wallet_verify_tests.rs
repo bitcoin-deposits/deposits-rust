@@ -1679,3 +1679,196 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
         assert_eq!(of(&rows), of(&c.updates));
     }
 }
+
+/// `c` with deposits opened up to `n` updates, each cosigned.
+fn longer(mut c: Chain, n: usize) -> Chain {
+    let m = members();
+    let all: Vec<&Keypair> = m.iter().collect();
+    while c.updates.len() < n {
+        c.push(&kp(OP), open(100 + c.updates.len() as u8), 31, &all);
+    }
+    c
+}
+
+fn tip(view: &LedgerView) -> Option<[u8; 32]> {
+    view.last().map(|u| u.chain_hash())
+}
+
+fn kept_file(dir: &tempfile::TempDir, c: &Chain, what: &str) -> std::path::PathBuf {
+    dir.path().join("chains").join(format!("{}.{what}", id(c)))
+}
+
+/// A reader that starts again goes on from what it kept, and what it says is what one says that
+/// reads everything: its tip, its state, and the locks and credits of updates it has let go of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_goes_on_from_what_was_kept() {
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let mut c = funded(&net);
+    let m = members();
+    let all: Vec<&Keypair> = m.iter().collect();
+    c.push(&kp(OP), lock(1), 31, &all);
+    let locked = c.updates.len();
+    let c = longer(c, locked + 12);
+    publish_old(&net, &c.updates[..locked + 8]).await;
+    let LedgerOperation::TransferLock { completion_script, transfer_id, .. } = lock(1) else { panic!() };
+    let read = async || LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    let same = |view: &LedgerView, n: usize| {
+        let whole = deposits_core::chain::verified_ledger(&c.updates[..n], &id(&c)).unwrap();
+        assert_eq!(view.verified().unwrap().state, whole.state, "{}", view.standing());
+        assert!(view.verified().unwrap().history.len() < 5);
+        assert_eq!(view.lock_behind(&deposit(PAYER), &completion_script), Some(transfer_id));
+        assert_eq!(view.lock_behind(&deposit(US), &completion_script), None);
+        assert!(view.credited(&[3; 32]) && !view.credited(&[4; 32]));
+        assert_eq!(view.ended(&transfer_id), None);
+        let all = view.updates_where(|_| true).unwrap();
+        let all: Vec<_> = all.into_iter().map(|(u, _)| u).collect();
+        assert_eq!(hexes(&all), hexes(&c.updates[..n]));
+    };
+    same(&read().await, locked + 8);
+    let state = std::fs::read(kept_file(&dir, &c, "state")).unwrap();
+    same(&read().await, locked + 8);
+    publish_old(&net, &c.updates[locked + 8..]).await;
+    same(&read().await, c.updates.len());
+
+    // Files that do not fit together, or were judged by other rules, are judged anew.
+    let file = |what| kept_file(&dir, &c, what);
+    let older = String::from_utf8(state.clone()).unwrap();
+    let judges = format!("\"{}\"", deposits_wallet::wallet_cli::kept::JUDGES);
+    assert!(older.contains(&judges));
+    let balance = older.replace("\"balance\":1000000", "\"balance\":9000000");
+    assert_ne!(balance, older);
+    let spoil: [(&str, &str, Vec<u8>); 5] = [
+        ("by other rules", "state", balance.replace(&judges, "\"0.0/0\"").into_bytes()),
+        ("no JSON", "state", state[..state.len() / 2].to_vec()),
+        ("cut short", "settled", std::fs::read(file("settled")).unwrap()[..100].to_vec()),
+        ("another's", "settled", vec![7; std::fs::read(file("settled")).unwrap().len()]),
+        // (what follows the last line is read off the relay again)
+        ("a line cut", "log", {
+            let log = std::fs::read(file("log")).unwrap();
+            log[..log.len() - 40].to_vec()
+        }),
+    ];
+    for (what, name, bytes) in spoil {
+        std::fs::write(file(name), bytes).unwrap();
+        if name == "log" {
+            std::fs::remove_file(file("at")).unwrap();
+        }
+        println!("{what}");
+        same(&read().await, c.updates.len());
+        same(&read().await, c.updates.len());
+    }
+    // an older state than the rest: the log has what came since
+    std::fs::write(file("state"), state).unwrap();
+    same(&read().await, c.updates.len());
+}
+
+/// What was kept past the settled state is judged again at each start: an update nobody cosigned, put
+/// on the tip there, is not the ledger's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_tip_nobody_cosigned_is_not_gone_on_from() {
+    use deposits_core::TlvEncode;
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let c = longer(funded(&net), 14);
+    publish_old(&net, &c.updates).await;
+    let read = async || LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    assert_eq!(tip(&read().await), c.updates.last().map(|u| u.chain_hash()));
+    let mut alone = c.clone();
+    alone.push(&kp(OP), open(90), 31, &[]);
+    let file = kept_file(&dir, &c, "state");
+    let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let after = state["reader"]["after"].as_array_mut().unwrap();
+    after.push(serde_json::to_value(alone.updates.last().unwrap().tlv_encode()).unwrap());
+    std::fs::write(&file, state.to_string()).unwrap();
+    assert_eq!(tip(&read().await), c.updates.last().map(|u| u.chain_hash()));
+}
+
+/// The relay has another chain than the one kept (here the operator wrote its ledger anew from before
+/// its first quorum, and the relay lost the rest): the kept state goes, and the whole is judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_tip_the_relay_does_not_have_is_read_again() {
+    let net = TestNet::new(100).await;
+    let dir = tempfile::tempdir().unwrap();
+    // updates no quorum has to cosign
+    let mut base = ledger(&net, &members(), 1);
+    base.updates.truncate(1);
+    let (mut ours, mut theirs) = (base.clone(), base);
+    let seat = |c: &Chain, n: u8| super::acquisition_tests::add(c, &kp(OP), &kp(n), &"ab".repeat(32), None);
+    for n in 0..8 {
+        let op = seat(&ours, 10 + n);
+        ours.push(&kp(OP), op, 30, &[]);
+    }
+    for n in 0..9 {
+        let op = seat(&theirs, 30 + n);
+        theirs.push(&kp(OP), op, 30, &[]);
+    }
+    publish_old(&net, &ours.updates).await;
+    let view = LedgerView::read_keeping(&publisher(&net).await, &id(&ours), Some(dir.path()), 2).await;
+    assert_eq!(tip(&view), ours.updates.last().map(|u| u.chain_hash()));
+    assert!(kept_file(&dir, &ours, "state").exists());
+    let other = TestNet::new(100).await;
+    publish_old(&other, &theirs.updates).await;
+    // (dated long ago, so that only asking for the tip finds it out)
+    let view = LedgerView::read_keeping(&publisher(&other).await, &id(&ours), Some(dir.path()), 2).await;
+    assert_eq!(tip(&view), theirs.updates.last().map(|u| u.chain_hash()), "{}", view.standing());
+}
+
+/// The relay lacks an update in the middle of a ledger (signet's: two of ledger D, 2026-12-17). The
+/// reader says where it stops and that the ledger goes on; a courier takes nothing it does not see
+/// there for absent; and neither what comes after the gap nor a next start has it read everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gap_on_the_relay_is_said_and_asked_for_alone() {
+    use deposits_wallet::forward::{LockOutcome, Views};
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let mut c = longer(funded(&net), 14);
+    let gap = c.updates.len();
+    let m = members();
+    let all: Vec<&Keypair> = m.iter().collect();
+    c.push(&kp(OP), lock(1), 31, &all);
+    let c = longer(c, gap + 8);
+    let LedgerOperation::TransferLock { completion_script, transfer_id, .. } = lock(1) else { panic!() };
+    let without: Vec<_> = c.updates.iter().filter(|u| u.sequence_number as usize != gap).cloned().collect();
+    publish_old(&net, &without[..gap + 3]).await;
+
+    let mut view = LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    let says = |view: &LedgerView, to: usize| {
+        let want = format!("verified through seq {}, but it goes on to {to} at least: the relay lacks seq {gap}", gap - 1);
+        assert_eq!(view.standing(), want);
+        assert_eq!(view.goes_on(), Some(to as u64));
+    };
+    says(&view, gap + 3);
+    let views = Views::read(&w, &[id(&c)], dir.path()).await;
+    assert_eq!(views.outcome(&id(&c), &transfer_id).await, LockOutcome::Unread);
+    assert!(views.own_lock(&id(&c), &deposit(PAYER), &completion_script).await.is_err());
+    assert_eq!(views.available(&id(&c), &deposit(PAYER)).await, None);
+
+    for u in &c.updates[gap + 4..] {
+        w.broadcast_ledger_update(u).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let walked = view.judged();
+    view.refresh(&w).await;
+    says(&view, c.updates.len() - 1);
+    let mut again = LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    says(&again, c.updates.len() - 1);
+    assert_eq!(view.judged(), walked);
+
+    // its operator publishes the one again
+    publish_old(&net, &c.updates[gap..=gap]).await;
+    again.ask_again_now();
+    again.refresh(&w).await;
+    assert_eq!(again.standing(), format!("verified through seq {}", c.updates.len() - 1));
+    let views = Views::read(&w, &[id(&c)], dir.path()).await;
+    assert_eq!(views.outcome(&id(&c), &transfer_id).await, LockOutcome::Pending);
+    // a stranger, or one who once had a seat, cannot have us think there is a gap
+    let mut stranger = c.clone();
+    stranger.updates.push(c.updates[gap].clone());
+    stranger.updates.last_mut().unwrap().sequence_number += 100;
+    stranger.push(&kp(66), open(91), 31, &[]);
+    publish_old(&net, &stranger.updates[stranger.updates.len() - 1..]).await;
+    again.ask_again_now();
+    again.refresh(&w).await;
+    assert_eq!(again.goes_on(), None);
+}

@@ -301,17 +301,49 @@ impl Reader {
         self.on_chain.contains_key(chain_hash)
     }
 
-    /// Whether something one of the ledger's writers wrote lies past the chain's end, never
-    /// judged: there may be a hole before it. Without a chain, whether anything was read at all.
-    pub fn has_loose_ends(&self) -> bool {
-        match &self.ledger {
-            Ok(l) => self.beside.iter().any(|b| {
-                b.u.sequence_number > l.state.sequence
-                    && self.writers.contains(&x_only(&b.u.operator_id))
-                    && !self.was_judged(b)
-            }),
-            Err(_) => !self.beside.is_empty(),
+    /// The highest sequence of an update past the chain's end that stands on one we do not have: the
+    /// ledger goes on, and what it says now is not known. Only whoever may write there counts, its
+    /// operator and its quorum: a member of long ago could have us wait for ever.
+    pub fn goes_on(&self) -> Option<u64> {
+        self.loose().map(|b| b.u.sequence_number).max()
+    }
+
+    /// The lowest sequences missing between the chain's end and [`goes_on`](Self::goes_on), at most
+    /// `most`.
+    pub fn missing(&self, most: usize) -> Vec<u64> {
+        let (Some(to), Ok(l)) = (self.goes_on(), &self.ledger) else {
+            return Vec::new();
+        };
+        let had: HashSet<u64> = self.loose().map(|b| b.u.sequence_number).collect();
+        let lacks = (l.state.sequence + 1..to).filter(|seq| !had.contains(seq));
+        lacks.take(most).collect()
+    }
+
+    fn loose(&self) -> impl Iterator<Item = &Beside> {
+        let mut keys = HashSet::new();
+        let mut end = u64::MAX;
+        if let Ok(l) = &self.ledger {
+            end = l.state.sequence;
+            let quorum = l.state.quorum_members.iter().chain(&l.state.next_quorum_members);
+            keys.extend(quorum.map(|m| x_only(&m.pubkey)));
+            keys.insert(x_only(&l.state.parent_pubkey));
+            keys.extend(self.last().map(|u| x_only(&u.operator_id)));
         }
+        // one on a branch that leaves the chain was judged, or will not be
+        let mut known: HashSet<Hash> = HashSet::new();
+        let mut upward: Vec<&Beside> = self.beside.iter().collect();
+        upward.sort_by_key(|b| b.u.sequence_number);
+        for b in &upward {
+            let below = &b.u.previous_hash;
+            if self.on_chain.contains_key(below) || known.contains(below) || self.was_judged(b) {
+                known.insert(b.hash);
+            }
+        }
+        upward.into_iter().filter(move |b| {
+            b.u.sequence_number > end
+                && keys.contains(&x_only(&b.u.operator_id))
+                && !known.contains(&b.hash)
+        })
     }
 
     fn was_judged(&self, b: &Beside) -> bool {
