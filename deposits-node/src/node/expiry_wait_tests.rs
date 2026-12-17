@@ -250,6 +250,70 @@ async fn a_change_dated_at_the_tier_moves_no_prepared_spend() {
     }
 }
 
+/// Two members enter for the expiry, the third on a proof that the operator signed two updates at one
+/// sequence, and the third signs nothing. The spend the others hold ready for + 720 is nobody else's to
+/// refuse: it has the dispute's shape, the punitive one, and not that of their own entries, or a judge
+/// convicts them for it (cl-deposits' did not, 2026-12-17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_spend_has_the_disputes_shape_not_its_makers() {
+    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+    for proven in [true, false] {
+        let s = Spread::new().await;
+        s.to(EXPIRY + 145);
+        s.honest().await;
+        assert!(s.entered(0) && s.entered(1));
+        if proven {
+            let of = |n: u8| {
+                let mut c = s.chain.clone();
+                let join = LedgerOperation::QuorumJoin {
+                    operator_id: kp(n).public_key(),
+                    ledger_id: "ab".repeat(32),
+                    membership_expires: 9000,
+                };
+                c.push(&kp(1), join, 990, &[]);
+                hex::encode(deposits_core::TlvEncode::tlv_encode(c.updates.last().unwrap()))
+            };
+            let proof = FraudProof {
+                proof_type: FraudProofType::Equivocation,
+                accused: hex::encode(kp(1).public_key().serialize()),
+                ledger_id: s.id.clone(),
+                evidence: FraudEvidence::Equivocation {
+                    sequence: s.tip + 1,
+                    update_a_hex: of(50),
+                    update_b_hex: of(51),
+                },
+            };
+            let hash = proof.proof_hash();
+            let of = FraudBroadcast { proof, embedding: None, causal_chain: vec![] };
+            let mut c = s.chain.clone();
+            let enter = LedgerOperation::DisputeEnter {
+                last_valid_sequence: s.tip,
+                reason: "equivocation".into(),
+                anchor_block_hash: None,
+                anchor_block_height: None,
+                fraud_proof_hash: Some(hash),
+                fraud_proof: Some(serde_json::to_string(&of).unwrap()),
+            };
+            c.push(&s.ms[2].kp, enter, s.net.chain.tip(), &[]);
+            s.publish(&s.ms[2], c.updates.last().unwrap()).await;
+        }
+        s.to(EXPIRY + 719);
+        s.honest().await;
+        assert_eq!(s.taken(), None);
+        let ladder = ready(&s.ms[0], &s.id);
+        assert!(!ladder.is_empty(), "proven: {proven}");
+        s.to(EXPIRY + 720);
+        s.ms[0].node.send_prepared_confiscations().await;
+        let tx = s.taken().expect("sent");
+        assert!(one_of(&ladder, &tx));
+        // the lottery and the anchor; the operator's change between them when nothing is proven
+        assert_eq!(tx.output.len(), if proven { 2 } else { 3 }, "proven: {proven}");
+        s.mine(1);
+        let judge = s.net.node(77).await;
+        assert!(s.excused(&judge, &tx, s.net.chain.tip()).await, "proven: {proven}");
+    }
+}
+
 /// Who wins when both sides look for the block equally often and send at once: a measurement.
 /// RUNS=100 cargo test -p deposits-node --lib -- race_at_one_signature --ignored --nocapture
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
