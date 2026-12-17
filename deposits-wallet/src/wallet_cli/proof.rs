@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 type Failure = Box<dyn std::error::Error>;
 
-const USAGE: &str = "Usage: deposits-wallet invoice_proof <preimage, or - to read it from stdin>\n       \
+const USAGE: &str =
+    "Usage: deposits-wallet invoice_proof <preimage, or - to read it from stdin>\n       \
      deposits-wallet invoice_proof publish <payment_hash> <txid> --esplora <url>";
 
 /// What a chain server says of the anchor: the one output looked for, and the block it is in.
@@ -61,7 +62,9 @@ pub fn prepare(
     let ledger = view.require("accuse its operator")?;
     let text = |k: &str| -> Result<String, Failure> {
         let text = invoice.get(k).and_then(|v| v.as_str());
-        Ok(text.ok_or_else(|| format!("the kept invoice has no {k}"))?.to_string())
+        Ok(text
+            .ok_or_else(|| format!("the kept invoice has no {k}"))?
+            .to_string())
     };
     let hash = sha256::Hash::hash(preimage).to_byte_array();
     let deposit_id: [u8; 16] = hex::decode(text("deposit_id")?)?
@@ -126,6 +129,43 @@ pub fn prepare(
     Ok(proof)
 }
 
+/// The ledger as the relays have it now: the credit may be in what they did not say.
+async fn read_now(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    data_dir: &Path,
+) -> Result<LedgerView, Failure> {
+    let view = LedgerView::read(transport, ledger_id, Some(data_dir)).await;
+    if view.verified().is_some() && !view.is_current() {
+        return Err(
+            "the relays did not finish answering: what the operator did lately is not known. Run this again"
+                .into(),
+        );
+    }
+    Ok(view)
+}
+
+/// Publish `proof`, and see that a relay holds it.
+async fn publish(
+    transport: &deposits_nostr::NostrTransport,
+    proof: &FraudProof,
+) -> Result<String, Failure> {
+    let broadcast = FraudBroadcast {
+        proof: proof.clone(),
+        embedding: None,
+        causal_chain: Vec::new(),
+    };
+    let event = transport.broadcast_fraud_proof(&broadcast).await?;
+    for _ in 0..10 {
+        let newest = transport.fraud_proof_pages(&proof.ledger_id).next().await?;
+        if newest.is_some_and(|page| page.iter().any(|p| p.event_id == event)) {
+            return Ok(event);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Err("no relay we asked holds the proof: it may not be published. Run this again".into())
+}
+
 /// The latest update of the accused's on the ledger: its sequence, and its height.
 fn cited(view: &LedgerView, accused: &str) -> Result<(u64, u32), Failure> {
     let ledger = view.require("accuse its operator")?;
@@ -153,7 +193,11 @@ fn name_anchor(proof: &mut FraudProof, at: u64, txid: &[u8; 32], vout: u32, bloc
 
 /// `proof` with its `anchor`, citing the accused's latest update, if that proves it now: judged here
 /// as every member judges it.
-pub fn complete(view: &LedgerView, mut proof: FraudProof, anchor: &Anchor) -> Result<FraudProof, Failure> {
+pub fn complete(
+    view: &LedgerView,
+    mut proof: FraudProof,
+    anchor: &Anchor,
+) -> Result<FraudProof, Failure> {
     let history = &view.require("accuse its operator")?.history;
     let (at, height) = cited(view, &proof.accused)?;
     let window = fraud::credit_terms(
@@ -161,7 +205,8 @@ pub fn complete(view: &LedgerView, mut proof: FraudProof, anchor: &Anchor) -> Re
         fraud::ANCHOR_DEPTH,
     );
     name_anchor(&mut proof, at, &anchor.txid, anchor.vout, &anchor.block);
-    let judge = |oracle: &dyn BlockOracle| fraud::verify_uncredited_lightning(&proof, history, oracle);
+    let judge =
+        |oracle: &dyn BlockOracle| fraud::verify_uncredited_lightning(&proof, history, oracle);
     // Credited since, or no proof for another reason: that is worth saying before any waiting is.
     match judge(&NoChain) {
         Err(e) if !fraud::is_no_verdict(&e) => return Err(format!("no proof: {e}").into()),
@@ -191,7 +236,9 @@ pub async fn read_anchor(url: &str, txid: &str, script: &[u8]) -> Result<Anchor,
         return Err(format!("{ask}: {}", answer.status()).into());
     }
     let tx: serde_json::Value = answer.json().await?;
-    let outputs = tx["vout"].as_array().ok_or("the chain server's answer lists no outputs")?;
+    let outputs = tx["vout"]
+        .as_array()
+        .ok_or("the chain server's answer lists no outputs")?;
     let script_hex = hex::encode(script);
     let vout = outputs
         .iter()
@@ -202,7 +249,9 @@ pub async fn read_anchor(url: &str, txid: &str, script: &[u8]) -> Result<Anchor,
         return Err("not yet: that transaction is in no block. Run this again when it is.".into());
     }
     let block: bitcoin::BlockHash = status["block_hash"].as_str().unwrap_or_default().parse()?;
-    let height = status["block_height"].as_u64().and_then(|h| h.try_into().ok());
+    let height = status["block_height"]
+        .as_u64()
+        .and_then(|h| h.try_into().ok());
     Ok(Anchor {
         txid: named.to_byte_array(),
         vout: vout as u32,
@@ -226,7 +275,9 @@ fn keep(path: &Path, proof: &FraudProof) -> Result<(), Failure> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&new)?.write_all(serde_json::to_string_pretty(proof)?.as_bytes())?;
+    options
+        .open(&new)?
+        .write_all(serde_json::to_string_pretty(proof)?.as_bytes())?;
     Ok(std::fs::rename(new, path)?)
 }
 
@@ -254,7 +305,10 @@ pub async fn run(args: &[String]) -> Result<String, Failure> {
         }
     }
     let config = super::parse_config(&config_args)?;
-    let relay = config.relays.first().ok_or("No relay specified. Use --relay <url>")?;
+    let relay = config
+        .relays
+        .first()
+        .ok_or("No relay specified. Use --relay <url>")?;
     let transport = || async {
         let builder = deposits_nostr::NostrTransportBuilder::new(config.nostr_key()?);
         Ok::<_, Failure>(builder.relay(relay).build().await?)
@@ -269,21 +323,17 @@ pub async fn run(args: &[String]) -> Result<String, Failure> {
                 return Err("that is no payment hash".into());
             }
             let path = kept_at(&config.data_dir, &payment_hash.to_lowercase());
-            let text = std::fs::read_to_string(&path)
-                .map_err(|_| "no proof is kept for that payment hash: `invoice_proof <preimage>` makes it")?;
+            let text = std::fs::read_to_string(&path).map_err(|_| {
+                "no proof is kept for that payment hash: `invoice_proof <preimage>` makes it"
+            })?;
             // said without what the reader quotes: the preimage is in there
-            let proof: FraudProof =
-                serde_json::from_str(&text).map_err(|_| format!("{} is no proof", path.display()))?;
+            let proof: FraudProof = serde_json::from_str(&text)
+                .map_err(|_| format!("{} is no proof", path.display()))?;
             let anchor = read_anchor(&url, txid, &anchor_script_of(&proof)).await?;
             let transport = transport().await?;
-            let view = super::ledger_view(&transport, &proof.ledger_id).await;
+            let view = read_now(&transport, &proof.ledger_id, &config.data_dir).await?;
             let proof = complete(&view, proof, &anchor)?;
-            let broadcast = FraudBroadcast {
-                proof: proof.clone(),
-                embedding: None,
-                causal_chain: Vec::new(),
-            };
-            let event = transport.broadcast_fraud_proof(&broadcast).await?;
+            let event = publish(&transport, &proof).await?;
             keep(&path, &proof)?;
             Ok(format!(
                 "Published: event {event}. The ledger's quorum members judge it on their own chains; `ledger custody \
@@ -314,7 +364,7 @@ pub async fn run(args: &[String]) -> Result<String, Failure> {
                 })
                 .ok_or("that is the preimage of no invoice this wallet has kept")?;
             let transport = transport().await?;
-            let view = super::ledger_view(&transport, ledger_id).await;
+            let view = read_now(&transport, ledger_id, &config.data_dir).await?;
             let proof = prepare(&view, invoice, &preimage)?;
             let path = kept_at(&config.data_dir, &hash);
             keep(&path, &proof)?;

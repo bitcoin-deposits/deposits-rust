@@ -30,6 +30,8 @@ pub struct LedgerView {
     ledger: Result<Ledger, String>,
     on_chain: HashSet<[u8; 32]>,
     cache: Option<PathBuf>,
+    /// Whether the relays answered the last [`Self::refresh`] in time, with something.
+    current: bool,
 }
 
 /// The x-only form nostr signs events with.
@@ -61,6 +63,7 @@ impl LedgerView {
             ledger: Err("nothing read".into()),
             on_chain: HashSet::new(),
             cache: data_dir.map(|d| d.join("chains").join(format!("{ledger_id}.log"))),
+            current: false,
         };
         view.load();
         view.refresh(transport).await;
@@ -77,6 +80,7 @@ impl LedgerView {
             ledger: Err("nothing read".into()),
             on_chain: HashSet::new(),
             cache: None,
+            current: true,
         };
         view.take(
             updates
@@ -117,6 +121,7 @@ impl LedgerView {
     pub async fn refresh(&mut self, transport: &NostrTransport) {
         // A minute of overlap: relays index by second and clocks differ.
         let since = self.newest.map(|t| t.saturating_sub(60));
+        self.current = false;
         self.fetch(transport, since).await;
         // Something read lies past the chain's end: either a stranger's, or ours with a hole
         // before it (a kept file cut short, a relay that was behind). Read it all once more.
@@ -165,11 +170,15 @@ impl LedgerView {
     }
 
     async fn fetch(&mut self, transport: &NostrTransport, since: Option<u64>) {
+        let asked = std::time::Instant::now();
         match transport
             .fetch_ledger_updates_since(&self.ledger_id, since)
             .await
         {
             Ok((updates, newest)) => {
+                // A relay that is down, or slower than the 10 s it is given, is left out without
+                // an error. The newest event we know is asked for again, so one at least comes.
+                self.current |= newest.is_some() && asked.elapsed().as_secs() < 10;
                 let fresh = self.take(updates);
                 self.newest = self.newest.max(newest);
                 // Judged again only when there is something new to judge: a bridge asks every few
@@ -263,6 +272,11 @@ impl LedgerView {
             Ok(l) => format!("verified through seq {}", l.state.sequence),
             Err(why) => format!("UNVERIFIED: {why}"),
         }
+    }
+
+    /// Whether this is the ledger as the relays have it now, not only as it was read before.
+    pub fn is_current(&self) -> bool {
+        self.current
     }
 
     /// Whether `update` is on the ledger's verified chain.
