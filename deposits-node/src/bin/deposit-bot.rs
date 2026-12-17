@@ -47,17 +47,14 @@ use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
 use deposits_core::messages::LedgerOperation;
 use deposits_core::tlv::TlvDecode;
 use deposits_core::types::{DepositId, SignedLedgerUpdate};
-use deposits_node::nostr::{TAG_EVENT_REF, TAG_LEDGER_REQ};
+use deposits_nostr::LedgerResponse;
+use deposits_wallet::wallet_cli::{view::LedgerView, WalletRequests};
 use nostr_sdk::prelude::*;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
 
-const KIND_LEDGER_REQUEST: u16 = 20101;
-const KIND_LEDGER_RESPONSE: u16 = 20102;
 const KIND_LEDGER_UPDATE: u16 = 9100;
 
 // ─── config ──────────────────────────────────────────────────────────────
@@ -119,7 +116,7 @@ fn parse_deposit_id(s: &str) -> Result<DepositId, String> {
     Ok(out)
 }
 
-fn parse_args() -> Result<Config, String> {
+fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut cfg = Config {
         relay: "ws://localhost:7801".into(),
         data_dir: PathBuf::from("."),
@@ -143,7 +140,6 @@ fn parse_args() -> Result<Config, String> {
         make_invoice_sats: None,
         description: "deposit-bot funding".into(),
     };
-    let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
         let need = |i: usize| -> Result<String, String> {
@@ -467,16 +463,11 @@ fn load_identity(cfg: &Config, seed: &[u8; 32]) -> Result<Identity, String> {
 
 // ─── transport ───────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
-struct ResponseData {
-    success: bool,
-    error: Option<String>,
-    result: Option<serde_json::Value>,
-}
-
 /// Shared bot state.
 struct Bot {
-    client: Client,
+    /// Asks, and hears only who the ledger's verified chain says may answer: a response is
+    /// matched to its request by an id anyone can read.
+    transport: deposits_nostr::NostrTransport,
     ledger_id: String,
     deposit_id: DepositId,
     descriptor: String,
@@ -488,46 +479,23 @@ struct Bot {
     timeout_height: AtomicU32,
     /// Best chain tip seen by the refresher (0 = not yet known).
     tip_height: AtomicU32,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<ResponseData>>>>,
     cfg_fee_fixed: u64,
     cfg_fee_rate_bps: u64,
 }
 
 impl Bot {
+    /// A request that moves value is not sent about a ledger whose chain cannot be verified
+    /// ([`WalletRequests`]).
     async fn send_request(
         &self,
         ledger_id: &str,
         action: &str,
         params: serde_json::Value,
-    ) -> Result<ResponseData, String> {
-        let content = serde_json::to_string(&params).map_err(|e| e.to_string())?;
-        let event = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
-            .tag(Tag::custom(
-                TagKind::SingleLetter(TAG_LEDGER_REQ),
-                [ledger_id.to_string()],
-            ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]))
-            .sign_with_keys(&Keys::new(
-                nostr_sdk::SecretKey::from_slice(&self.keypair.secret_key().secret_bytes())
-                    .map_err(|e| e.to_string())?,
-            ))
-            .map_err(|e| format!("sign: {}", e))?;
-        let event_id = event.id.to_hex();
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(event_id.clone(), tx);
-        let urls: Vec<_> = self.client.relays().await.keys().cloned().collect();
-        self.client
-            .send_msg_to(urls, ClientMessage::event(event))
-            .await
-            .map_err(|e| format!("send: {}", e))?;
-        match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(_)) => Err("response channel closed".into()),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&event_id);
-                Err("response timeout".into())
-            }
-        }
+    ) -> Result<LedgerResponse, String> {
+        let id = self.transport.request(ledger_id, action, params).await;
+        let id = id.map_err(|e| e.to_string())?;
+        let resp = self.transport.wait_for_response(&id, 30_000).await;
+        resp.map_err(|e| e.to_string())
     }
 
     /// Signed op expiry: chain tip + margin from the refresher's tip. Falls back
@@ -647,8 +615,7 @@ impl Bot {
     /// Ask `ledger_id`'s operator to mint a BOLT11 for `deposit_id` (the same
     /// `make_invoice` the LNURL gateway uses — callable by anyone, since the
     /// operator looks the descriptor up from deposit state). Returns
-    /// (bolt11, payment_hash, amount_msats) — all carried in the response, so
-    /// we never have to parse the invoice.
+    /// (bolt11, payment_hash, amount_msats), the last two as the invoice itself has them.
     async fn make_invoice_for(
         &self,
         ledger_id: &str,
@@ -680,32 +647,7 @@ impl Bot {
             .and_then(|v| v.as_str())
             .ok_or("response had no `invoice`")?
             .to_string();
-        let ph_hex = r
-            .get("payment_hash")
-            .and_then(|v| v.as_str())
-            .ok_or("response had no `payment_hash`")?;
-        let ph = hex::decode(ph_hex).map_err(|e| format!("bad payment_hash: {}", e))?;
-        let mut payment_hash = [0u8; 32];
-        if ph.len() != 32 {
-            return Err(format!("payment_hash not 32 bytes: {}", ph.len()));
-        }
-        payment_hash.copy_from_slice(&ph);
-        // Use the operator's *authoritative* minted amount, not our request: an
-        // operator on the old binary floors sub-sat requests to whole sats and
-        // returns `amount_sats`, so paying our requested sub-sat value would
-        // trip "amount_msats does not match invoice". Prefer amount_msat (new
-        // operator, exact), else amount_sats×1000 (current operator, floored),
-        // else our request as a last resort.
-        let amount_msats = r
-            .get("amount_msat")
-            .or_else(|| r.get("amount_msats"))
-            .and_then(|v| v.as_u64())
-            .or_else(|| {
-                r.get("amount_sats")
-                    .and_then(|v| v.as_u64())
-                    .map(|s| s * 1000)
-            })
-            .unwrap_or(amount_msats);
+        let (payment_hash, amount_msats) = invoice_terms(&bolt11, amount_msats)?;
         Ok((bolt11, payment_hash, amount_msats))
     }
 
@@ -773,7 +715,8 @@ impl Bot {
         // the LN economic minimum. Fall back to a small heuristic if the quote
         // is unavailable. The operator caps routing at this signed budget.
         let fee_msats = match self.quote_fee(&invoice).await {
-            Ok(f) => f.max(amount_msats / 100), // never below ~1% of amount
+            // never below ~1% of amount, nor more than it can be worth
+            Ok(f) => f.max(amount_msats / 100).min(max_ln_fee(amount_msats)),
             Err(e) => {
                 eprintln!("  · quote_invoice failed ({}); using heuristic fee", e);
                 (amount_msats / 100).max(50)
@@ -824,6 +767,27 @@ impl Bot {
         }
         Ok(())
     }
+}
+
+/// What paying `bolt11` pays for: its hash and amount. It is refused if it asks for more than
+/// `asked_msats`. (Less is usual: an operator may mint whole sats only.)
+fn invoice_terms(bolt11: &str, asked_msats: u64) -> Result<([u8; 32], u64), String> {
+    let invoice: lightning_invoice::Bolt11Invoice = bolt11
+        .parse()
+        .map_err(|e| format!("not an invoice: {e:?}"))?;
+    match invoice.amount_milli_satoshis() {
+        Some(msats) if msats > 0 && msats <= asked_msats.max(1000) => {
+            Ok((*invoice.payment_hash().as_ref(), msats))
+        }
+        other => Err(format!(
+            "the invoice asks for {other:?} msats, we asked for {asked_msats}"
+        )),
+    }
+}
+
+/// The most we sign away in routing fees for a payment, whatever the quote says.
+fn max_ln_fee(amount_msats: u64) -> u64 {
+    amount_msats / 20 + 10_000
 }
 
 /// Decode a Kind 9100 update and return the msat delta to OUR deposit from an
@@ -929,8 +893,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // rustls 0.23+ won't auto-pick a CryptoProvider; install one before any
     // wss/TLS connection or the relay client panics in a worker thread.
     deposits_nostr::install_default_crypto_provider();
+    run(&std::env::args().collect::<Vec<_>>()).await
+}
 
-    let cfg = match parse_args() {
+pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = match parse_args(args) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {}\n", e);
@@ -977,12 +944,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     client.add_relay(cfg.relay.as_str()).await?;
     client.connect_with_timeout(Duration::from_secs(10)).await;
 
-    // Two subscriptions: request responses (20102) and our deposit's ledger
-    // updates (9100, #d=tag, #i=deposit) for balance. Responses aren't
-    // filtered by ledger — we also query *peer* ledgers' operators for
-    // cross-ledger make_invoice, so we accept any 20102 and match by the #e
-    // (request-id) tag.
-    let resp_filter = Filter::new().kind(Kind::Custom(KIND_LEDGER_RESPONSE));
+    // Our deposit's ledger updates (9100, #d=tag, #i=deposit), for the local
+    // estimate of the balance. Anyone can publish one: what we may spend is asked
+    // of the operator before every payment, and the operator's ledger decides.
     let upd_filter = Filter::new()
         .kind(Kind::Custom(KIND_LEDGER_UPDATE))
         .custom_tag(
@@ -993,12 +957,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             SingleLetterTag::lowercase(Alphabet::I),
             [hex::encode(id.deposit_id)],
         );
-    client
-        .subscribe(vec![resp_filter, upd_filter], None)
-        .await?;
+    client.subscribe(vec![upd_filter], None).await?;
+
+    let transport =
+        deposits_nostr::NostrTransport::new(id.keypair.secret_key(), vec![cfg.relay.clone()])
+            .await?;
+    let mut ledgers: Vec<String> = id.peers.iter().map(|p| p.ledger_id.clone()).collect();
+    ledgers.push(id.ledger_id.clone());
+    ledgers.sort();
+    ledgers.dedup();
+    transport.set_response_ledger_filter(ledgers.clone());
+    for ledger in &ledgers {
+        let view = LedgerView::read(&transport, ledger, Some(&cfg.data_dir)).await;
+        eprintln!(
+            "  ledger {}…: {}",
+            &ledger[..16.min(ledger.len())],
+            view.standing()
+        );
+    }
 
     let bot = Arc::new(Bot {
-        client: client.clone(),
+        transport,
         ledger_id: id.ledger_id.clone(),
         deposit_id: id.deposit_id,
         descriptor: id.descriptor,
@@ -1007,12 +986,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         balance: AtomicI64::new(cfg.initial_sats as i64 * 1000),
         timeout_height: AtomicU32::new(cfg.timeout_height),
         tip_height: AtomicU32::new(0),
-        pending: Arc::new(Mutex::new(HashMap::new())),
         cfg_fee_fixed: cfg.fee_fixed_msats,
         cfg_fee_rate_bps: cfg.fee_rate_bps,
     });
 
-    // Notification loop: route responses to waiters, credit balance on inbound.
+    // Notification loop: credit balance on inbound.
     {
         let bot = bot.clone();
         let mut rx = client.notifications();
@@ -1021,38 +999,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 match rx.recv().await {
                     Ok(RelayPoolNotification::Event { event, .. }) => match event.kind.as_u16() {
-                        KIND_LEDGER_RESPONSE => {
-                            let req_id = event.tags.iter().find_map(|t| {
-                                if t.kind() == TagKind::SingleLetter(TAG_EVENT_REF) {
-                                    t.content().map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(req_id) = req_id {
-                                let resp =
-                                    serde_json::from_str::<serde_json::Value>(&event.content)
-                                        .map(|v| ResponseData {
-                                            success: v
-                                                .get("success")
-                                                .and_then(|s| s.as_bool())
-                                                .unwrap_or(false),
-                                            error: v
-                                                .get("error")
-                                                .and_then(|s| s.as_str())
-                                                .map(String::from),
-                                            result: v.get("result").cloned(),
-                                        })
-                                        .unwrap_or(ResponseData {
-                                            success: false,
-                                            error: Some("bad response json".into()),
-                                            result: None,
-                                        });
-                                if let Some(tx) = bot.pending.lock().unwrap().remove(&req_id) {
-                                    let _ = tx.send(resp);
-                                }
-                            }
-                        }
                         KIND_LEDGER_UPDATE => {
                             if let Some(credit) = inbound_credit_msats(&event.content, &me) {
                                 let nb = bot.balance.fetch_add(credit as i64, Ordering::Relaxed)
@@ -1381,5 +1327,34 @@ mod tests {
             parse_available_msats("Invoice co-signature required but no quorum member responded"),
             None
         );
+    }
+
+    /// What is signed is what the invoice says, and no more than was asked for.
+    #[test]
+    fn an_invoice_for_more_than_was_asked_is_not_paid() {
+        let invoice = |msats: Option<u64>| {
+            let b = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+                .description("x".into())
+                .payment_hash(sha256::Hash::hash(&[7; 32]))
+                .payment_secret(lightning_invoice::PaymentSecret([1; 32]))
+                .duration_since_epoch(Duration::from_secs(deposits_wallet::forward::now_unix()))
+                .min_final_cltv_expiry_delta(18);
+            let b = match msats {
+                Some(m) => b.amount_milli_satoshis(m),
+                None => b,
+            };
+            let sk = SecretKey::from_slice(&[9; 32]).unwrap();
+            b.build_signed(|m| Secp256k1::new().sign_ecdsa_recoverable(m, &sk))
+                .unwrap()
+                .to_string()
+        };
+        let hash = sha256::Hash::hash(&[7; 32]).to_byte_array();
+        assert_eq!(invoice_terms(&invoice(Some(5000)), 5000), Ok((hash, 5000)));
+        // whole sats of what was asked, and one sat at least
+        assert_eq!(invoice_terms(&invoice(Some(5000)), 5999), Ok((hash, 5000)));
+        assert_eq!(invoice_terms(&invoice(Some(1000)), 400), Ok((hash, 1000)));
+        assert!(invoice_terms(&invoice(Some(5001)), 5000).is_err());
+        assert!(invoice_terms(&invoice(None), 5000).is_err());
+        assert!(invoice_terms("lnbc1", 5000).is_err());
     }
 }

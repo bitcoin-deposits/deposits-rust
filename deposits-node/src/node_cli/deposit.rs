@@ -109,19 +109,9 @@ async fn deposit_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     // Sync wallet to get current block height
     node.sync_wallet()?;
 
-    // Fetch the advertisement to get fee structure
-    let relay_url = config
-        .relays
-        .first()
-        .ok_or("No relay configured. Use --relay <url>")?
-        .clone();
-    let secret_key = super::derive_operator_secret(&config.seed, config.network)?;
-    let transport = NostrTransportBuilder::new(secret_key)
-        .relay(&relay_url)
-        .build()
-        .await?;
-
-    let fees = match transport.fetch_ledger_advertisement(ledger_id).await? {
+    // The fees of our own advertisement: the newest by anyone may be a stranger's, and the offer
+    // signs them.
+    let fees = match node.nostr.fetch_own_ledger_advertisement(ledger_id).await? {
         Some(ad) => {
             let fee_struct = ad.to_fee_structure();
             println!("  Using fees from advertisement:");
@@ -792,10 +782,6 @@ async fn deposit_complete(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
 /// Verify the current custodian of a ledger by querying quorum members
 async fn deposit_verify_custodian(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::nostr::{TAG_EVENT_REF, TAG_LEDGER_REQ};
-    use nostr_sdk::prelude::*;
-    use std::collections::HashMap;
-
     let mut ledger_id: Option<String> = None;
     let mut config_args = Vec::new();
 
@@ -823,129 +809,30 @@ async fn deposit_verify_custodian(args: &[String]) -> Result<(), Box<dyn std::er
         .ok_or("No relay configured. Use --relay <url>")?
         .clone();
 
-    println!("Querying quorum members for custodian attestations...");
+    // Not by asking: anybody can answer a request in any number of members' names, and a majority
+    // of a stranger's own answers was printed as the verified custodian. The ledger's chain names it.
+    println!("Reading the ledger's chain for its custodian...");
     println!("  Ledger: {}...", &ledger_id[..16.min(ledger_id.len())]);
-    println!();
-
-    // Create a Nostr client to send requests
-    let keys = Keys::generate();
-    let client = deposits_nostr::client(keys.clone());
-    client.add_relay(&relay_url).await?;
-    client.connect().await;
-
-    // Build the custodian_query request
-    let request_id = format!("{:016x}", rand::random::<u64>());
-    let params = serde_json::json!({});
-
-    let request_content = serde_json::json!({
-        "action": "custodian_query",
-        "ledger_id": ledger_id,
-        "request_id": request_id,
-        "params": params,
-    });
-
-    // Publish request (use "l" tag for ledger_id and "action" tag like other requests)
-    let request_event = EventBuilder::new(
-        Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST),
-        request_content.to_string(),
-    )
-    .tag(Tag::custom(
-        TagKind::SingleLetter(TAG_LEDGER_REQ),
-        [ledger_id.as_str()],
-    ))
-    .tag(Tag::custom(TagKind::custom("action"), ["custodian_query"]))
-    .sign_with_keys(&keys)?;
-
-    let request_event_id = request_event.id.to_hex();
-    client.send_event(request_event).await?;
-    println!(
-        "Sent custodian_query request: {}...",
-        &request_event_id[..16]
-    );
-
-    // Wait for responses (poll for a few seconds)
-    println!("Waiting for quorum attestations...");
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-
-    // Fetch responses
-    let response_filter = Filter::new()
-        .kind(Kind::Custom(crate::nostr::KIND_LEDGER_RESPONSE))
-        .custom_tag(TAG_EVENT_REF, [request_event_id.as_str()])
-        .limit(20);
-
-    let events = client
-        .fetch_events(
-            vec![response_filter],
-            Some(std::time::Duration::from_secs(5)),
-        )
-        .await?;
-
-    // Collect attestations
-    let mut attestations: HashMap<String, Vec<String>> = HashMap::new(); // custodian -> list of attesters
-
-    for event in events {
-        if let Ok(response) = serde_json::from_str::<serde_json::Value>(&event.content) {
-            // Response is wrapped in LedgerResponse with "result" field
-            let result = response.get("result").unwrap_or(&response);
-            if let (Some(custodian), Some(attester)) = (
-                result.get("custodian").and_then(|v| v.as_str()),
-                result.get("attester").and_then(|v| v.as_str()),
-            ) {
-                attestations
-                    .entry(custodian.to_string())
-                    .or_default()
-                    .push(attester.to_string());
-            }
-        }
-    }
-
-    client.disconnect().await?;
-
-    if attestations.is_empty() {
-        println!("No attestations received from quorum members.");
-        println!("This could mean:");
-        println!("  - No quorum members are watching this ledger");
-        println!("  - The ledger_id is incorrect");
-        println!("  - Network issues with the relay");
-        return Ok(());
-    }
-
-    // Find majority
-    let total_responses: usize = attestations.values().map(|v| v.len()).sum();
-    let mut sorted: Vec<_> = attestations.iter().collect();
-    sorted.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
-
-    println!("Received {} attestations:", total_responses);
-    println!();
-
-    for (custodian, attesters) in sorted.iter() {
-        let percentage = (attesters.len() * 100) / total_responses;
-        println!("  Custodian: {}...", &custodian[..16.min(custodian.len())]);
-        println!("    Votes: {} ({}%)", attesters.len(), percentage);
-        for attester in attesters.iter() {
-            println!("      - {}...", &attester[..16.min(attester.len())]);
-        }
-        println!();
-    }
-
-    // Report majority
-    if let Some((majority_custodian, majority_attesters)) = sorted.first() {
-        let percentage = (majority_attesters.len() * 100) / total_responses;
-        if percentage > 50 {
-            println!(
-                "MAJORITY CUSTODIAN ({}%): {}",
-                percentage, majority_custodian
-            );
-            // Machine-parseable output for scripts
-            println!("VERIFIED_CUSTODIAN: {}", majority_custodian);
+    let client = super::recovery::get_or_create_client(&relay_url).await?;
+    let read = super::recovery::ledger_standing(&client, &ledger_id).await;
+    client.disconnect().await.ok();
+    match read {
+        Ok(read) if read.open_end.is_none() && read.disputers.is_empty() => {
+            println!("VERIFIED_CUSTODIAN: {}", read.ledger.state.operator_key);
+            println!("  No open dispute is shown on this relay; it could hold one back.");
             println!();
             println!("Before funding a deposit offer, verify that offer.operator_id matches this custodian.");
-        } else {
-            println!("WARNING: No clear majority. The quorum may be split or compromised.");
-            println!("NO_MAJORITY");
         }
-    } else {
-        println!("NO_ATTESTATIONS");
+        Ok(read) => {
+            println!("NO_VERIFIED_CUSTODIAN");
+            if !read.disputers.is_empty() {
+                println!("  {} seated member(s) dispute the ledger.", read.disputers.len());
+            }
+            if let Some(why) = read.open_end {
+                println!("  Its chain is not verified to its end: {why}.");
+            }
+        }
+        Err(why) => println!("NO_VERIFIED_CUSTODIAN\n  {why}"),
     }
 
     Ok(())

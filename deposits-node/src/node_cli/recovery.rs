@@ -25,7 +25,7 @@ use crate::node_cli::{derive_operator_secret, parse_config};
 static RECOVERY_NOSTR_CLIENT: OnceLock<Mutex<Option<(String, Client)>>> = OnceLock::new();
 
 /// Get or create a connected nostr client for the given relay URL
-async fn get_or_create_client(relay_url: &str) -> Result<Client, Box<dyn std::error::Error>> {
+pub(crate) async fn get_or_create_client(relay_url: &str) -> Result<Client, Box<dyn std::error::Error>> {
     let mutex = RECOVERY_NOSTR_CLIENT.get_or_init(|| Mutex::new(None));
     let mut guard = mutex.lock().await;
 
@@ -91,12 +91,7 @@ pub(crate) async fn not_signed_on_relay(
         .kind(Kind::Custom(KIND_LEDGER_UPDATE))
         .custom_tag(crate::nostr::TAG_LEDGER_ID, [crate::nostr::ledger_tag(ledger_id)])
         .custom_tag(crate::nostr::TAG_SEQUENCE, [draft.sequence_number.to_string()]);
-    let connected = async {
-        while !client.relays().await.values().any(|r| r.is_connected()) {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    };
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), connected).await;
+    connected(client).await;
     let read = crate::nostr::read_whole(client, &filter, 5_000, 256 << 20)
         .await
         .map_err(|e| format!("cannot tell whether we signed here already, so not signing: {e}"))?;
@@ -124,6 +119,58 @@ pub(crate) async fn not_signed_on_relay(
         }
     }
     Ok(())
+}
+
+/// Give a client just made ten seconds to connect; a read says so itself if it has not.
+async fn connected(client: &Client) {
+    let up = async {
+        while !client.relays().await.values().any(|r| r.is_connected()) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), up).await;
+}
+
+/// Every update event under `ledger_id`'s tag on the relay. Anyone can publish there, and a relay
+/// answers with its newest few hundred: one page could be all a stranger's, or leave out the
+/// ledger's beginning. `Err` when the relay did not finish.
+pub(crate) async fn ledger_events(
+    client: &Client,
+    ledger_id: &str,
+) -> Result<Vec<Event>, String> {
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+        .custom_tag(crate::nostr::TAG_LEDGER_ID, [crate::nostr::ledger_tag(ledger_id)]);
+    connected(client).await;
+    const MOST: usize = 200_000;
+    let read = crate::nostr::read_whole(client, &filter, MOST, 512 << 20)
+        .await
+        .map_err(|e| format!("reading the ledger off the relay: {e}"))?;
+    if !read.finished {
+        return Err(format!(
+            "stopped after {} events, and the relay holds more under this ledger's tag. This command \
+             reads no more than {MOST} events or 512 MB. Either read the whole ledger with \
+             `deposits-wallet ledger validate {ledger_id}`, which has no such limit and names its \
+             custodian (800,000 updates took about ten minutes and 5 GB of memory), or ask a node \
+             that keeps a copy of it: `deposits-node ledger list` on a quorum member's",
+            read.events.len()
+        ));
+    }
+    Ok(read.events)
+}
+
+/// What the relay proves of the ledger, for a command that says so.
+pub(crate) async fn ledger_standing(
+    client: &Client,
+    ledger_id: &str,
+) -> Result<deposits_core::standing::Standing, String> {
+    let updates: Vec<SignedLedgerUpdate> = ledger_events(client, ledger_id)
+        .await?
+        .iter()
+        .filter_map(|e| BASE64.decode(&e.content).ok())
+        .filter_map(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+        .collect();
+    deposits_core::standing::standing(&updates, ledger_id)
 }
 
 /// Journal `signed` (fsync'd) before any relay sees it, so a rerun finds it.
@@ -1496,18 +1543,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
     println!("Fetching our DisputeArmed branch...");
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = ledger_events(&client, ledger_id.as_str()).await?;
 
     // Every update of the ledger the relay holds: our own judge reads them (below). Our arm is
     // the latest DisputeArmed of ours, not whichever the relay listed first.
@@ -1685,18 +1721,7 @@ pub async fn recovery_dispute(args: &[String]) -> Result<(), Box<dyn std::error:
     println!("Fetching ledger from Nostr...");
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = ledger_events(&client, ledger_id.as_str()).await?;
 
     // Decode all updates
     let mut all_updates: Vec<SignedLedgerUpdate> = Vec::new();
@@ -1983,18 +2008,7 @@ pub async fn recovery_rebuild_quorum_add(
     println!("Fetching ledger from Nostr...");
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id)],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = ledger_events(&client, ledger_id).await?;
 
     let mut our_updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events.iter() {
@@ -2155,18 +2169,7 @@ pub async fn recovery_rebuild_status(
 
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id)],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = ledger_events(&client, ledger_id).await?;
 
     let mut our_updates: Vec<SignedLedgerUpdate> = Vec::new();
     let mut quorum_members: Vec<PublicKey> = Vec::new();
@@ -2326,18 +2329,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
     println!("Fetching ledger from Nostr...");
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = ledger_events(&client, ledger_id.as_str()).await?;
 
     let mut our_updates: Vec<SignedLedgerUpdate> = Vec::new();
     for event in events.iter() {
@@ -2644,18 +2636,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
     println!("Fetching ledger from Nostr...");
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = ledger_events(&client, ledger_id.as_str()).await?;
 
     // Find all DisputeArmed candidates
     let mut candidates: Vec<(PublicKey, u32, SignedLedgerUpdate)> = Vec::new();
@@ -2986,18 +2967,7 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
     println!("Fetching ledger from Nostr...");
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = ledger_events(&client, ledger_id.as_str()).await?;
 
     let mut our_latest: Option<SignedLedgerUpdate> = None;
     let mut has_custody_acquire = false;
@@ -3242,18 +3212,7 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
     println!("Fetching ledger from Nostr...");
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = ledger_events(&client, ledger_id.as_str()).await?;
 
     let dispute =
         crate::node::armers::cli_dispute_events(&config.electrum_url, events.iter(), None);
@@ -3777,7 +3736,19 @@ pub async fn recovery_confiscate(args: &[String]) -> Result<(), Box<dyn std::err
                                 if let (Ok(signer), Ok(sig_bytes)) =
                                     (signer_hex.parse::<PublicKey>(), hex::decode(sig_hex))
                                 {
-                                    if sig_bytes.len() == 64 && !signatures.contains_key(&signer) {
+                                    // Anyone can answer in a member's name: one that does not
+                                    // verify keeps the member's own from nobody.
+                                    let verifies = voter_set
+                                        .all_voters()
+                                        .contains(&signer)
+                                        && bitcoin::secp256k1::schnorr::Signature::from_slice(
+                                            &sig_bytes,
+                                        )
+                                        .is_ok_and(|s| {
+                                            let key = signer.x_only_public_key().0;
+                                            secp.verify_schnorr(&s, &msg, &key).is_ok()
+                                        });
+                                    if verifies && !signatures.contains_key(&signer) {
                                         let mut sig_arr = [0u8; 64];
                                         sig_arr.copy_from_slice(&sig_bytes);
                                         signatures.insert(signer, sig_arr);
@@ -4017,18 +3988,7 @@ pub async fn recovery_forfeit_sweep(args: &[String]) -> Result<(), Box<dyn std::
     println!("Fetching ledger from Nostr...");
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = ledger_events(&client, ledger_id.as_str()).await?;
 
     // ------------------------------------------------------------------
     // The confiscation TX: --confiscation-txid, or the state file
@@ -4743,18 +4703,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
     let client = get_or_create_client(&relay_url).await?;
 
     // Fetch ledger updates
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let update_events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch updates: {}", e))?;
+    let update_events = ledger_events(&client, ledger_id.as_str()).await?;
 
     // Fetch lottery reveals via the durable KIND_CUSTODY_LOTTERY_REVEAL
     // helper. Each reveal carries a Schnorr signature binding
@@ -5416,18 +5365,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
     // Fetch ledger updates from Nostr
     let client = get_or_create_client(&relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch updates: {}", e))?;
+    let events = ledger_events(&client, ledger_id.as_str()).await?;
 
     // Decode updates and find our branch
     let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
@@ -6112,17 +6050,7 @@ pub async fn recovery_confiscate_plan(args: &[String]) -> Result<(), Box<dyn std
 
     // Step (no header): fetch ledger updates. Used by section 2 + 3 below.
     let client = node.nostr.fetch_client();
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(500);
-    let events = client
-        .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
-        .await
-        .map_err(|e| format!("fetch ledger updates: {}", e))?;
+    let events = ledger_events(&client, ledger_id.as_str()).await?;
 
     let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
     for ev in events.iter() {
@@ -6674,17 +6602,7 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
     // run after the fork stabilises, so the bloated-fork concern from
     // the cosign path doesn't apply).
     let client = get_or_create_client(&relay_url).await?;
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [crate::nostr::ledger_tag(ledger_id.as_str())],
-        )
-        .limit(2000);
-    let update_events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch updates: {}", e))?;
+    let update_events = ledger_events(&client, ledger_id.as_str()).await?;
 
     let mut updates: Vec<SignedLedgerUpdate> = update_events
         .iter()

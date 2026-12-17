@@ -223,13 +223,21 @@ pub struct SplitChains {
     pub forks: Vec<(String, Vec<SignedLedgerUpdate>)>,
 }
 
-/// Split a raw per-ledger relay dump into a canonical main chain plus fork
-/// branches, by the walk the daemon imports with
-/// ([`deposits_core::chain::best_chain_from_genesis`]). Everything not on the chosen main chain is grouped into fork
-/// branches by their divergence point + authoring operator, keyed with
-/// [`DepositsHandler::fork_tracking_key`] exactly like the daemon.
+/// Split a raw per-ledger relay dump into the ledger's own chain and its fork branches. The chain is
+/// the one a node rebuilds a replica by ([`deposits_core::chain::verified_ledger`]): anybody can
+/// publish updates under a ledger's tag, and walked by its links alone a stranger's longer branch, or
+/// one with a `DisputeAcquire` of its own, was archived as the ledger and the ledger as a fork.
+/// Without the `LedgerOpen` that derives the id nothing read is the ledger's, and `main` is empty.
+/// Everything else is grouped into fork branches by divergence point and authoring operator, keyed
+/// with [`DepositsHandler::fork_tracking_key`] exactly like the daemon.
 pub fn split_main_and_forks(ledger_id: &str, updates: &[SignedLedgerUpdate]) -> SplitChains {
-    let main = deposits_core::chain::best_chain_from_genesis(updates, &HashSet::new(), None);
+    let main = match deposits_core::chain::verified_ledger(updates, ledger_id) {
+        Ok(ledger) => ledger.history,
+        Err(why) => {
+            tracing::warn!("archive: ledger {}...: {why}", &ledger_id[..16.min(ledger_id.len())]);
+            Vec::new()
+        }
+    };
     let on_main: HashSet<[u8; 32]> = main.iter().map(|u| u.content_hash).collect();
 
     // Everything not on the main chain is a fork-branch update. Group each by
@@ -933,41 +941,55 @@ mod tests {
         let g = genesis(&op_sk, &op_pk);
         let ledger_id = g.ledger_id_hex();
 
-        // Two seq-1 siblings sharing genesis as parent (a fork at seq 1). Give
-        // one a deeper tail so the best-chain walk prefers it as `main`.
-        let mut child_a = g.clone();
-        child_a.sequence_number = 1;
-        child_a.previous_hash = g.chain_hash();
-        child_a.block_height = 101;
-        child_a.content_hash = child_a.compute_hash();
-        operator_sign(&mut child_a, &op_sk);
-
-        let mut child_a2 = g.clone();
-        child_a2.sequence_number = 2;
-        child_a2.previous_hash = child_a.chain_hash();
-        child_a2.block_height = 102;
-        child_a2.content_hash = child_a2.compute_hash();
-        operator_sign(&mut child_a2, &op_sk);
-
-        let mut child_b = g.clone();
-        child_b.sequence_number = 1;
-        child_b.previous_hash = g.chain_hash();
-        // A distinct op body → distinct content_hash (block_height alone is not
-        // hashed into content_hash, so the two siblings must differ in `message`
-        // — exactly the shape of a real equivocation fork).
-        child_b.message.push(0xAB);
-        child_b.content_hash = child_b.compute_hash();
-        operator_sign(&mut child_b, &op_sk);
+        // Two seq-1 siblings sharing genesis as parent (a fork at seq 1), one with a deeper tail,
+        // which is the chain; and a stranger's branch, deeper than both, that takes the ledger over.
+        let (stranger_sk, stranger) = kp(9);
+        let after = |parent: &SignedLedgerUpdate, n: u64, by: PublicKey, sk: &SecretKey, op: LedgerOperation| {
+            let mut u = parent.clone();
+            u.sequence_number += 1;
+            u.previous_hash = parent.chain_hash();
+            u.block_height += n as u32;
+            u.operator_id = by;
+            u.message = op.tlv_encode();
+            u.content_hash = u.compute_hash();
+            operator_sign(&mut u, sk);
+            u
+        };
+        let join = |n: u64| LedgerOperation::QuorumJoin {
+            operator_id: stranger,
+            ledger_id: format!("{n:064x}"),
+            membership_expires: 5000,
+        };
+        let child_a = after(&g, 1, op_pk, &op_sk, join(1));
+        let child_a2 = after(&child_a, 1, op_pk, &op_sk, join(2));
+        let child_b = after(&g, 1, op_pk, &op_sk, join(3));
+        let mut theirs = vec![after(&g, 1, stranger, &stranger_sk, join(4))];
+        theirs.push(after(
+            &theirs[0],
+            1,
+            stranger,
+            &stranger_sk,
+            LedgerOperation::DisputeAcquire {
+                new_custodian: stranger,
+                claim_txid: [7; 32],
+                new_reserves_address: "x".into(),
+                confiscation_txid: None,
+            },
+        ));
+        for n in 5..9 {
+            theirs.push(after(theirs.last().unwrap(), 1, stranger, &stranger_sk, join(n)));
+        }
 
         let split = split_main_and_forks(
             &ledger_id,
-            &[g.clone(), child_a.clone(), child_a2, child_b.clone()],
+            &[theirs, vec![g.clone(), child_a, child_a2, child_b.clone()]].concat(),
         );
         // Main = genesis + the deeper (a) branch.
         assert_eq!(split.main.len(), 3, "main = genesis + deeper branch");
+        assert!(split.main.iter().all(|u| u.operator_id == op_pk), "the operator's own");
         // The shorter sibling is a fork branch keyed by fork_tracking_key.
-        assert_eq!(split.forks.len(), 1, "one fork branch");
-        let (fork_key, branch) = &split.forks[0];
+        let ours = DepositsHandler::fork_tracking_key(&ledger_id, 1, &op_pk);
+        let (fork_key, branch) = split.forks.iter().find(|(k, _)| *k == ours).unwrap();
         assert_eq!(branch.len(), 1);
         assert_eq!(branch[0].content_hash, child_b.content_hash);
         assert_eq!(

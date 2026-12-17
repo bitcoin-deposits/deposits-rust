@@ -1906,6 +1906,8 @@ impl Node {
             });
         }
 
+        tokio::spawn(Arc::clone(self).watch_one_signature_tiers());
+
         // One-shot startup catch-up: adopt any newer cosigned seqs the relay has
         // for ledgers WE operate (local state may have regressed on restart).
         // Backgrounded so the paginated relay fetches don't delay the main loop;

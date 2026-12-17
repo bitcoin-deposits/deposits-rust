@@ -146,7 +146,8 @@ pub fn first_unauthentic(updates: &[SignedLedgerUpdate]) -> Option<(usize, Strin
             .find_map(|(i, u)| u.verify_authentic().err().map(|e| (base + i, e)))
     };
     const ALONE: usize = 256;
-    if updates.len() <= ALONE {
+    // A browser has no threads to give.
+    if updates.len() <= ALONE || cfg!(target_arch = "wasm32") {
         return scan(0, updates);
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
@@ -161,6 +162,28 @@ pub fn first_unauthentic(updates: &[SignedLedgerUpdate]) -> Option<(usize, Strin
             .into_iter()
             .filter_map(|p| p.join().expect("signature check panicked"))
             .next()
+    })
+}
+
+/// Those of `encoded` that decode and are authentic, in their order; checked side by side.
+pub fn decode_authentic_all<B: AsRef<[u8]> + Sync>(encoded: &[B]) -> Vec<SignedLedgerUpdate> {
+    let of = |part: &[B]| -> Vec<SignedLedgerUpdate> {
+        part.iter()
+            .filter_map(|b| SignedLedgerUpdate::decode_authentic(b.as_ref()).ok())
+            .collect()
+    };
+    const ALONE: usize = 64;
+    if encoded.len() <= ALONE {
+        return of(encoded);
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    std::thread::scope(|s| {
+        let parts: Vec<_> = encoded
+            .chunks(encoded.len().div_ceil(threads))
+            .map(|part| s.spawn(move || of(part)))
+            .collect();
+        let checked = parts.into_iter().map(|p| p.join().expect("signature check panicked"));
+        checked.flatten().collect()
     })
 }
 

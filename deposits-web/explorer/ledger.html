@@ -371,7 +371,7 @@
     <h1 class="section-title">solvency audit</h1>
     <div id="audit-panel">
       <button id="audit-run" class="audit-run">compute solvency</button>
-      <span class="audit-hint">replays every update through the canonical ledger state machine (wasm) — same math as the <code>replay-ledger</code> CLI</span>
+      <span class="audit-hint">verifies the ledger's chain from its first update and adds it up (wasm), as the <code>replay-ledger</code> CLI does; everything else on this page is as published, and anyone can publish</span>
       <div id="audit-result"></div>
     </div>
 
@@ -392,7 +392,7 @@
 
 <script type="module">
 import { OP_NAMES, FIELD_NAMES } from './tlv-catalog.js';
-import { fetchCosignerLedgerMap, installBreadcrumbs, installTopNav, nostrFetchAll } from './shared.js';
+import { fetchCosignerLedgerMap, installBreadcrumbs, installTopNav, nostrFetchAll, nostrFetchWhole } from './shared.js';
 
 // Breadcrumb trail (overview › ledger). Reads ledger/relay from the URL.
 installBreadcrumbs('ledger');
@@ -499,12 +499,13 @@ function escapeHtml(s) {
 }
 
 function quorumBadge(state) {
-  const cls = state === 'Active' ? 'active'
+  const cls = state === 'Active' ? 'pre'
     : state === 'PreQuorum' ? 'pre'
     : state === 'Expired' ? 'expired'
     : state === 'Unknown' ? 'pre'  // neutral/muted — no chain tip to decide
     : '';
-  return `<span class="badge ${cls}">${escapeHtml(state || 'unknown')}</span>`;
+  // Read off events that anyone can publish: what it says, not what it is.
+  return `<span class="badge ${cls}" title="as published, not verified">says ${escapeHtml(state || 'unknown')}</span>`;
 }
 
 // Format a quorum-expiry status snippet for the overview card. The
@@ -574,12 +575,12 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
       <div class="card">
         <h3>reserves</h3>
         <div class="big accent">${escapeHtml(fmt.msats(ad.reserves_amount_msats))}</div>
-        <div class="big-sub">backing depositor balances</div>
+        <div class="big-sub">as advertised, not verified</div>
       </div>
       <div class="card">
         <h3>collateral</h3>
         <div class="big">${escapeHtml(fmt.msats(ad.collateral_amount_msats))}</div>
-        <div class="big-sub">forfeit on proven non-conformance</div>
+        <div class="big-sub">as advertised, not verified</div>
       </div>
       <div class="card">
         <h3>annual fees</h3>
@@ -596,7 +597,7 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
         </dl>
       </div>
       <div class="card">
-        <h3>quorum status</h3>
+        <h3>quorum status, as published</h3>
         ${quorumStatusBlock(quorumExpiry, chainTip)}
       </div>
       <div class="card">
@@ -1049,16 +1050,15 @@ async function runAudit(ledgerId) {
   out.innerHTML = '<div class="loading">loading wasm + fetching every update…</div>';
   try {
     const mod = await loadWasmAudit();
-    // Full update set for this ledger (no op-type filter, unlike the overview).
-    // Paginate past the relay's per-REQ cap (default 500) — a capped audit would
-    // silently miss updates and report a wrong solvency picture.
-    const events = await nostrFetchAll(
-      RELAY_URL,
-      { kinds: [9100], '#d': [ledgerId.slice(0, 16)] },
-      { timeoutMs: 15000 },
+    // Everything under this ledger's tag, or no verdict: what a relay leaves out may be the end.
+    const { events, finished } = await nostrFetchWhole(
+      RELAY_URL, { kinds: [9100], '#d': [ledgerId.slice(0, 16)] },
     );
-    const contents = events.map(e => e.content);
-    const r = JSON.parse(mod.audit(JSON.stringify(contents)));
+    const r = JSON.parse(mod.audit(ledgerId, JSON.stringify(events.map(e => e.content))));
+    if (!r.error && !finished) {
+      r.verified = false; r.solvent = null;
+      r.unverified_because = 'the relay did not send everything it holds for this ledger';
+    }
     if (r.error) {
       out.innerHTML = `<div class="audit-err">audit error: ${escapeHtml(r.error)}</div>`;
       return;
@@ -1072,13 +1072,24 @@ async function runAudit(ledgerId) {
   }
 }
 
+// "SOLVENT" only over the ledger's own chain, verified from the LedgerOpen its id derives from to its
+// end, and with no seated member disputing it. Anybody can publish under a ledger's tag.
 function renderAudit(out, r, eventCount) {
+  if (r.verified !== true || typeof r.solvent !== 'boolean') {
+    out.innerHTML = `
+      <span class="audit-verdict bad">NOT VERIFIED</span>
+      <div class="audit-err">This ledger's chain could not be verified to its end: ${escapeHtml(r.unverified_because || 'no reason given')}.</div>
+      <div class="audit-warn">Nothing is said about its solvency. Try another relay.</div>`;
+    return;
+  }
   const ob = r.obligations_msats, res = r.reserves_msats, lock = r.locked_msats;
   const pct = res > 0 ? Math.min(100, (ob / res) * 100) : 0;
   const headroom = res - ob;
-  const verdict = r.solvent
-    ? '<span class="audit-verdict ok">SOLVENT</span>'
-    : '<span class="audit-verdict bad">INSOLVENT</span>';
+  const verdict = r.disputers.length
+    ? '<span class="audit-verdict bad">DISPUTED</span>'
+    : r.solvent
+      ? '<span class="audit-verdict ok">SOLVENT</span> <span class="audit-hint">by its own books</span>'
+      : '<span class="audit-verdict bad">INSOLVENT</span>';
   const rows = Object.entries(r.op_counts)
     .sort((a, b) => b[1] - a[1])
     .map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td class="n">${v}</td></tr>`)
@@ -1087,13 +1098,15 @@ function renderAudit(out, r, eventCount) {
   const openLocks = locks - (r.op_counts.InvoiceFulfill || 0) - (r.op_counts.InvoiceFail || 0);
   let warn = '';
   if (openLocks > 0) warn += `<div class="audit-warn">⚠ ${openLocks} invoice lock(s) still open (neither fulfilled nor failed).</div>`;
-  if (r.replay_errors > 0) warn += `<div class="audit-warn">⚠ ${r.replay_errors} update(s) failed to decode/apply during replay.</div>`;
+  if (r.disputers.length) warn = `<div class="audit-err">${r.disputers.length} seated member(s) dispute this ledger. Do not deposit until that is settled.</div>` + warn;
+  if (r.ignored > 0) warn += `<div class="audit-warn">${r.ignored} event(s) under this ledger's tag are not on its chain (someone else's, or unreadable) and were left out.</div>`;
+  warn += '<div class="audit-hint" style="margin:0.6rem 0 0">Read from one relay, which can hold something back. The reserves are what the quorum signed for; this page does not look them up on the Bitcoin chain.</div>';
 
   out.innerHTML = `
     ${verdict}
     <div class="cards">
       <div class="card"><h3>obligations</h3><div class="big">${escapeHtml(fmt.msats(ob))}</div><div class="big-sub">Σ deposit balance owed</div></div>
-      <div class="card"><h3>reserves</h3><div class="big accent">${escapeHtml(fmt.msats(res))}</div><div class="big-sub">backing on-chain</div></div>
+      <div class="card"><h3>reserves</h3><div class="big accent">${escapeHtml(fmt.msats(res))}</div><div class="big-sub">as its quorum signed</div></div>
       <div class="card"><h3>headroom</h3><div class="big" style="color:${headroom >= 0 ? 'var(--green)' : 'var(--red)'}">${escapeHtml(fmt.msats(headroom))}</div><div class="big-sub">reserves − obligations</div></div>
       <div class="card"><h3>locked</h3><div class="big">${escapeHtml(fmt.msats(lock))}</div><div class="big-sub">in-flight (subset of obligations)</div></div>
     </div>

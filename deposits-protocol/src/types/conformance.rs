@@ -32,6 +32,13 @@ pub enum ConformanceViolation {
     /// would silently succeed against the state-machine apply, so
     /// conformance treats them as a hard refusal.
     ZeroAmount { operation: &'static str },
+    /// This node could not evaluate the descriptor: it reads something the node has no record of,
+    /// or the evaluation failed. Grounds to refuse a cosignature, never to convict: a judge that
+    /// cannot evaluate has no verdict (DEP-16 §fraud proofs).
+    Unjudged {
+        operation: &'static str,
+        detail: String,
+    },
 
     /// OnchainLock's `destination_address` was empty.
     EmptyDestination,
@@ -159,6 +166,9 @@ impl std::fmt::Display for ConformanceViolation {
                 write!(f, "zero amount in {}", operation)
             }
             Self::EmptyDestination => write!(f, "empty destination address"),
+            Self::Unjudged { operation, detail } => {
+                write!(f, "{}: cannot be judged here: {}", operation, detail)
+            }
             Self::UnparseableDescriptor { operation, detail } => write!(
                 f,
                 "unparseable descriptor in {}: {}",
@@ -254,6 +264,17 @@ impl std::fmt::Display for ConformanceViolation {
     }
 }
 
+/// What an [`Authorizer`] makes of an operation's witness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Authority {
+    /// It satisfies the descriptor.
+    Granted,
+    /// It does not.
+    Denied,
+    /// This node cannot tell, and why: no verdict, so nothing to convict on.
+    Unjudged(String),
+}
+
 /// Authorization surface for descriptor evaluation. The protocol layer
 /// declares the trait; deposits-core's `Dep16Authorizer` provides the real
 /// impl via the dep-16 calculus (descriptor → typed operation → ledger state
@@ -274,6 +295,15 @@ pub trait Authorizer {
     /// descriptor — `DepositKeyRotate` authorizes against the *old* descriptor
     /// while `apply()` is mid-flight installing the new one.
     fn authorize(&self, descriptor: &str, operation: &crate::messages::LedgerOperation) -> bool;
+
+    /// [`Self::authorize`] that also says when it cannot tell.
+    fn judge(&self, descriptor: &str, operation: &crate::messages::LedgerOperation) -> Authority {
+        if self.authorize(descriptor, operation) {
+            Authority::Granted
+        } else {
+            Authority::Denied
+        }
+    }
 
     /// Parse-check a descriptor string, returning `None` if parseable and
     /// `Some(detail)` otherwise. Used to fail unparseable descriptors at

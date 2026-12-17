@@ -1406,132 +1406,25 @@ pub async fn nostr_validate(args: &[String]) -> Result<(), Box<dyn std::error::E
 
     let client = get_or_create_client(relay_url).await?;
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [ledger_tag(ledger_id.as_str())],
-        )
-        .limit(limit);
-
-    let events = client
-        .fetch_events(vec![filter], None)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
-
+    let read = super::recovery::ledger_standing(&client, &ledger_id).await;
     client.disconnect().await.ok();
-
-    if events.is_empty() {
-        println!("No ledger updates found on Nostr.");
-        return Ok(());
-    }
-
-    // Decode all updates
-    let mut updates: Vec<SignedLedgerUpdate> = Vec::new();
-    for event in events.iter() {
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
-                updates.push(update);
+    match read {
+        Ok(read) if read.open_end.is_none() => {
+            println!("Valid: YES, as far as this relay goes");
+            println!("  Every update signed by whoever could, cosigned, linked and applied.");
+            println!("  Sequence: 0..{}", read.ledger.state.sequence);
+            println!("  Tail hash: {}...", &hex::encode(read.ledger.state.chain_tip_hash)[..16]);
+            if !read.disputers.is_empty() {
+                println!("  DISPUTED by {} seated member(s)", read.disputers.len());
             }
         }
-    }
-
-    if updates.is_empty() {
-        println!("No valid updates could be decoded.");
-        return Ok(());
-    }
-
-    // Sort by sequence number and deduplicate (relay may have duplicates)
-    // Include operator_id to preserve different operators' updates at same sequence (e.g., parallel DisputeEnters)
-    updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
-    updates.dedup_by(|a, b| {
-        a.sequence_number == b.sequence_number
-            && a.operator_id == b.operator_id
-            && a.content_hash == b.content_hash
-    });
-
-    println!(
-        "Found {} update(s), validating hash chain...",
-        updates.len()
-    );
-    println!();
-
-    // Validate hash chain
-    let mut valid = true;
-    let mut expected_prev_hash = [0u8; 32];
-    let mut last_valid_seq: i64 = -1;
-    let mut errors: Vec<String> = Vec::new();
-
-    for update in &updates {
-        // Check sequence continuity
-        if update.sequence_number != (last_valid_seq + 1) as u64 && last_valid_seq >= 0 {
-            let err = format!(
-                "Sequence gap: expected {}, got {}",
-                last_valid_seq + 1,
-                update.sequence_number
-            );
-            errors.push(err.clone());
-            println!("  [FAIL] seq={}: {}", update.sequence_number, err);
-            valid = false;
-        }
-
-        // Check previous hash linkage
-        if update.previous_hash != expected_prev_hash {
-            let err = format!(
-                "Hash chain broken: prev_hash {}... != expected {}...",
-                &hex::encode(update.previous_hash)[..8],
-                &hex::encode(expected_prev_hash)[..8]
-            );
-            errors.push(err.clone());
-            println!("  [FAIL] seq={}: {}", update.sequence_number, err);
-            valid = false;
-        }
-
-        // Verify the update's own hash
-        let computed_hash = update.compute_hash();
-        if computed_hash != update.content_hash {
-            let err = format!(
-                "Hash mismatch: computed {}... != stored {}...",
-                &hex::encode(computed_hash)[..8],
-                &hex::encode(update.content_hash)[..8]
-            );
-            errors.push(err.clone());
-            println!("  [FAIL] seq={}: {}", update.sequence_number, err);
-            valid = false;
-        }
-
-        // Update for next iteration
-        expected_prev_hash = update.chain_hash();
-        last_valid_seq = update.sequence_number as i64;
-    }
-
-    println!();
-    if valid {
-        println!("Valid: YES");
-        println!("  Updates: {}", updates.len());
-        println!("  Sequence: 0..{}", last_valid_seq);
-        println!("  Tail hash: {}...", &hex::encode(expected_prev_hash)[..16]);
-    } else {
-        println!("Valid: NO");
-        println!("  Updates: {}", updates.len());
-        println!("  Errors: {}", errors.len());
-        for err in &errors {
-            println!("    - {}", err);
-        }
+        Ok(read) => println!("Valid: NO\n  {}", read.open_end.unwrap_or_default()),
+        Err(why) => println!("Valid: UNKNOWN\n  {why}"),
     }
 
     Ok(())
 }
 
-/// Check dispute status for a ledger - whether it's safe to deposit
-///
-/// DisputeEnter is a LedgerOperation (published as KIND_LEDGER_UPDATE), not KIND_LEDGER_DISPUTE.
-/// We look for DisputeEnter operations in the ledger updates, then check for DisputeAcquire resolution.
-///
-/// Returns:
-/// - SAFE: No custody disputes found
-/// - DISPUTED: Active custody dispute, no DisputeAcquire yet (DO NOT DEPOSIT)
-/// - RESOLVED: Custody dispute resolved with DisputeAcquire (safe to deposit)
 pub async fn nostr_dispute_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut ledger_id: Option<String> = None;
     let mut config_args = Vec::new();
@@ -1565,103 +1458,48 @@ pub async fn nostr_dispute_status(args: &[String]) -> Result<(), Box<dyn std::er
     println!();
 
     let client = get_or_create_client(&relay_url).await?;
-
-    // Dispute ops are ordinary `LedgerOperation`s, published as
-    // KIND_LEDGER_UPDATE events tagged with `TAG_LEDGER_ID` (16-hex prefix)
-    // and carrying a base64-encoded `SignedLedgerUpdate` TLV in `content` —
-    // exactly like every other ledger update (see
-    // `deposits_nostr::broadcast_ledger_update`). The previous version here
-    // queried the wrong tag (`TAG_LEDGER_REQ`, used only for out-of-band
-    // requests) and tried to JSON-parse the content for a `message` hex
-    // field, so it never matched a single real update and reported every
-    // ledger — disputed or not — as SAFE. Query + decode the same way the
-    // wallet's `ledger custody` trace and the node's `auto_rotate_to_quorum`
-    // do, and paginate so a DisputeAcquire at the tail of a long chain isn't
-    // hidden behind the relay's per-query cap.
-    let update_filter = Filter::new()
-        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-        .custom_tag(
-            crate::nostr::TAG_LEDGER_ID,
-            [ledger_tag(ledger_id.as_str())],
-        );
-
-    let update_events = fetch_all_events_paginated(&client, update_filter)
-        .await
-        .map_err(|e| format!("Failed to fetch updates: {}", e))?;
-
-    let mut has_custody_dispute = false;
-    let mut has_custody_acquire = false;
-    let mut new_custodian: Option<String> = None;
-    let mut disputers: Vec<String> = Vec::new();
-
-    for event in update_events.iter() {
-        let Ok(tlv_bytes) = BASE64.decode(&event.content) else {
-            continue;
-        };
-        let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) else {
-            continue;
-        };
-        let Ok(op) = LedgerOperation::tlv_decode(&update.message) else {
-            continue;
-        };
-        match op {
-            LedgerOperation::DisputeEnter { .. } => {
-                has_custody_dispute = true;
-                // The disputant is the update's operator_id (the fork-branch
-                // signer), not the Nostr event author (a delegate key).
-                let author = hex::encode(update.operator_id.serialize());
-                if !disputers.contains(&author) {
-                    disputers.push(author);
-                }
-            }
-            LedgerOperation::DisputeAcquire {
-                new_custodian: nc, ..
-            } => {
-                has_custody_acquire = true;
-                new_custodian = Some(hex::encode(nc.serialize()));
-            }
-            _ => {}
-        }
+    for line in dispute_report(super::recovery::ledger_standing(&client, &ledger_id).await) {
+        println!("{line}");
     }
-
-    if !has_custody_dispute {
-        println!("DISPUTE_STATUS: SAFE");
-        println!("  No custody disputes found for this ledger.");
-        println!("  It is safe to create deposits.");
-        return Ok(());
-    }
-
-    // Found DisputeEnter - check if resolved
-    println!(
-        "  Found DisputeEnter from {} quorum member(s):",
-        disputers.len()
-    );
-    for d in &disputers {
-        println!("    - {}...", &d[..16.min(d.len())]);
-    }
-
-    if has_custody_acquire {
-        println!();
-        println!("DISPUTE_STATUS: RESOLVED");
-        println!("  Custody dispute has been resolved via DisputeAcquire.");
-        if let Some(nc) = new_custodian {
-            println!("  New custodian: {}...", &nc[..16.min(nc.len())]);
-        }
-        println!("  It is safe to create deposits.");
-    } else {
-        println!();
-        println!("DISPUTE_STATUS: DISPUTED");
-        println!("  WARNING: Active custody dispute with NO resolution!");
-        println!(
-            "  Found {} DisputeEnter(s) but no DisputeAcquire.",
-            disputers.len()
-        );
-        println!();
-        println!("  DO NOT DEPOSIT until custody is resolved.");
-        println!("  Wait for DisputeAcquire from the winning candidate.");
-    }
-
     Ok(())
+}
+
+/// What `dispute status` says. It never calls a ledger safe: a relay may hold a dispute back, and a
+/// vault's expiry, its operator's conduct and its place on the Bitcoin chain are not looked at.
+pub(crate) fn dispute_report(
+    read: Result<deposits_core::standing::Standing, String>,
+) -> Vec<String> {
+    let unknown = |why: &str| {
+        vec![
+            "DISPUTE_STATUS: UNKNOWN".to_string(),
+            format!("  The ledger's chain could not be verified to its end: {why}."),
+            "  DO NOT DEPOSIT on what this relay says of it.".to_string(),
+        ]
+    };
+    let read = match read {
+        Ok(read) => read,
+        Err(why) => return unknown(&why),
+    };
+    let mut out = Vec::new();
+    if !read.disputers.is_empty() {
+        out.push("DISPUTE_STATUS: DISPUTED".to_string());
+        out.push("  Seated members that dispute it:".to_string());
+        out.extend(read.disputers.iter().map(|d| format!("    - {d}")));
+        out.push("  DO NOT DEPOSIT until a DisputeAcquire on its own chain ends it.".to_string());
+    } else if let Some(why) = &read.open_end {
+        return unknown(why);
+    } else {
+        out.push("DISPUTE_STATUS: NONE SEEN".to_string());
+        out.push(format!(
+            "  Its chain is verified to seq {}, and no seated member's dispute is on this relay.",
+            read.ledger.state.sequence
+        ));
+        out.push("  A relay can hold one back: ask others too before you deposit.".to_string());
+    }
+    if let Some(c) = read.custodian {
+        out.push(format!("  It has changed hands; its custodian now is {c}."));
+    }
+    out
 }
 
 /// Publish or listen for ledger disputes on Nostr

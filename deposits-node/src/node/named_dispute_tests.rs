@@ -214,6 +214,8 @@ impl Spread {
     /// confirmed. On a starved host a member signs half a minute after it is asked, and a proposal
     /// made before the third arm was read is refused, and made again two minutes later.
     pub async fn confiscate(&self, by: usize) -> (Transaction, u32) {
+        // once the arm window has closed, six blocks after the first entry
+        self.mine(5);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while self.net.chain.spender(self.vault).is_none() && std::time::Instant::now() < until {
             self.ms[by].node.initiate_confiscations().await;
@@ -315,8 +317,28 @@ async fn a_member_behind_enters_again_and_may_win() {
     }
 }
 
+/// The others wait for a member left behind from when it saw that, not from when it is first asked to
+/// sign: that is after the arm window, and they would wait through a second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_time_to_enter_again_counts_from_when_it_is_seen() {
+    let s = Spread::new().await;
+    for (i, lvs) in [(0, s.low), (1, s.tip), (2, s.tip)] {
+        s.dispute(i, lvs).await;
+    }
+    s.settle().await;
+    let seen = s.net.chain.tip();
+    s.ms[0].node.auto_rearm_disputes().await;
+    let kept = std::fs::read(s.ms[0].node.data_dir.join("outrun_waits.json")).expect("noted");
+    let kept: std::collections::BTreeMap<String, Vec<(String, u32)>> =
+        serde_json::from_slice(&kept).unwrap();
+    let since: Vec<u32> = kept.values().flatten().map(|w| w.1).collect();
+    assert_eq!(since, [seen]);
+}
+
 /// The same member never enters again: its low entry moves nothing and is in no draw. It signs
-/// nothing for `dispute_arm_blocks`, the time it would need, and then it does.
+/// nothing for `dispute_arm_blocks`, the time it would need, and then it does. Its own pass never runs
+/// here, so it sees that it was left behind when it is first asked: the test asks once the arm window
+/// has closed, and mines past that wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_stays_behind_loses_and_holds_nobody_up_for_good() {
     let s = Spread::new().await;
@@ -324,6 +346,7 @@ async fn a_member_that_stays_behind_loses_and_holds_nobody_up_for_good() {
         s.dispute(i, lvs).await;
     }
     s.settle().await;
+    s.mine(6); // the arm window has closed, and it is asked
     assert!(
         !s.confiscates(1).await,
         "member 0 is given time to enter again"
@@ -793,6 +816,13 @@ impl Recorded {
             "params": self.v["request"],
         }))
         .unwrap();
+        // a member that could not read the ledger in time refuses for now: a busy host, not its vote
+        for _ in 0..9 {
+            let vote = m.node.process_confiscation_sign_request(&request).await;
+            if vote.2.as_deref() != Some("could not find ledger genesis") {
+                return vote;
+            }
+        }
         m.node.process_confiscation_sign_request(&request).await
     }
 
@@ -1000,7 +1030,7 @@ async fn a_claim_that_never_landed_seats_nobody_a_builder_counts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn confiscation_proposal_vector() {
     if let Ok(file) = std::env::var("WRITE_PROPOSAL") {
-        return write_proposal(&file, false).await;
+        return write_proposal(&file, Entries::OneAgain).await;
     }
     for text in [PROPOSAL, PROPOSAL_CL] {
         let r = Recorded::read(text).await;
@@ -1186,7 +1216,7 @@ async fn enter_unproved(s: &Spread, i: usize, lvs: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unproved_lower_entry_moves_neither_the_anchor_nor_the_sum() {
     if let Ok(file) = std::env::var("WRITE_UNPROVED") {
-        return write_proposal(&file, true).await;
+        return write_proposal(&file, Entries::OneUnproved).await;
     }
     let r = Recorded::read(PROPOSAL_UNPROVED).await;
     assert_eq!(r.v["request"]["arms"].as_array().unwrap().len(), 2);
@@ -1241,22 +1271,32 @@ async fn an_unproved_lower_entry_moves_neither_the_anchor_nor_the_sum() {
     assert!(s.excused(&judge, &tx, h).await);
 }
 
-async fn write_proposal(file: &str, unproved: bool) {
+async fn write_proposal(file: &str, entries: Entries) {
     use nostr_sdk::{Filter, Kind, RelayPoolNotification};
     let s = Spread::new().await;
-    if unproved {
-        enter_unproved(&s, 0, s.low).await;
+    match entries {
+        Entries::OneUnproved => enter_unproved(&s, 0, s.low).await,
+        _ => s.dispute(0, s.low).await,
+    }
+    if entries == Entries::OneBackdated {
+        s.dispute(1, s.low).await;
+        enter_backdated(&s, 2).await;
     } else {
-        s.dispute(0, s.low).await;
-    }
-    for i in [1, 2] {
-        s.dispute(i, s.tip).await;
-    }
-    s.settle().await;
-    if !unproved {
-        s.ms[0].node.auto_rearm_disputes().await;
+        for i in [1, 2] {
+            s.dispute(i, s.tip).await;
+        }
     }
     s.settle().await;
+    let again: &[usize] = match entries {
+        Entries::OneUnproved => &[],
+        Entries::OneAgain => &[0],
+        Entries::OneBackdated => &[0, 1],
+    };
+    for i in again {
+        s.ms[*i].node.auto_rearm_disputes().await;
+    }
+    s.settle().await;
+    s.mine(6);
     let ear = s.net.node(78).await;
     let client = ear.node.nostr.client();
     let requests = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_LEDGER_REQUEST));
@@ -1291,7 +1331,12 @@ async fn write_proposal(file: &str, unproved: bool) {
         s.ms.iter()
             .map(|m| hex::encode(m.kp.secret_bytes()))
             .collect();
-    let note = if unproved {
+    let note = if entries == Entries::OneBackdated {
+        "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): of a lapsed \
+         quorum of three two entered at 6, and the third at 8 on an entry dated below the update it \
+         follows, which a replica may refuse and a judge counts. The two entered again at 8; proposed \
+         by the second."
+    } else if entries == Entries::OneUnproved {
         "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): of a lapsed \
          quorum of three the first entered naming 6 on a fault it gives no proof of, and armed; the \
          others entered at 8. Proposed by the second. Its anchor and its sum are both 8's."
@@ -1306,6 +1351,67 @@ async fn write_proposal(file: &str, unproved: bool) {
         "fork_point": s.tip, "transactions": txs, "updates": hexes, "request": params,
     });
     std::fs::write(file, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}
+
+/// How the three members of a recorded dispute entered.
+#[derive(PartialEq, Clone, Copy)]
+enum Entries {
+    OneAgain,
+    OneUnproved,
+    OneBackdated,
+}
+
+/// Member `i`'s `DisputeEnter` at the chain's last update, dated below that update.
+async fn enter_backdated(s: &Spread, i: usize) {
+    let mut c = s.chain.clone();
+    let below = c.updates[s.tip as usize].block_height - 1;
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: s.tip,
+        reason: "quorum_expired".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: None,
+        fraud_proof: None,
+    };
+    c.push(&s.ms[i].kp, enter, below, &[]);
+    s.publish(&s.ms[i], c.updates.last().unwrap()).await;
+}
+
+/// An entry dated below the update it follows is in a judge's reading, so it is in a builder's and a
+/// voter's, whatever a replica makes of it: cl-deposits' refused it, and its members started the
+/// dispute at 6 where ours started at 8 (found 2026-12-17). Our request over it, cl-deposits' of the
+/// same state, and a vote on each; `WRITE_BACKDATED=<file>` records ours, and cl-deposits' gate reads both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_dated_below_what_it_follows_counts_for_everybody() {
+    if let Ok(file) = std::env::var("WRITE_BACKDATED") {
+        return write_proposal(&file, Entries::OneBackdated).await;
+    }
+    for text in [
+        include_str!("../../tests/vectors/confiscation_backdated_entry.json"),
+        include_str!("../../tests/vectors/confiscation_backdated_entry_cl.json"),
+    ] {
+        let r = Recorded::read(text).await;
+        // before the others enter again, it alone says where the dispute starts
+        let colluder = r.ups.iter().find(|u| {
+            let before = |p: &&SignedLedgerUpdate| p.chain_hash() == u.previous_hash;
+            (r.ups.iter().find(before)).is_some_and(|p| p.block_height > u.block_height)
+        });
+        let colluder = colluder.unwrap().operator_id;
+        let opener = r.ups.iter().find(|u| u.sequence_number == 0);
+        let opener = opener.unwrap().operator_id;
+        let first: Vec<_> = (r.ups.iter())
+            .filter(|u| {
+                u.operator_id == colluder || u.operator_id == opener || u.sequence_number <= 8
+            })
+            .cloned()
+            .collect();
+        let starts =
+            deposits_core::fork_support::dispute_readings(&first, None, Some(r.height), None);
+        assert_eq!(starts.unwrap()[0].fork.0, 8);
+        assert!(r.excused(false).await);
+        let (ok, _, e) = r.vote(0).await;
+        assert!(ok, "{e:?}");
+    }
 }
 
 /// A judge of a ledger longer than its in-memory history, on a relay that gives it the dispute and
@@ -1427,7 +1533,8 @@ async fn settled(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> Opti
 }
 
 /// The proof that a lapsed challenge of `tx`, the confiscation confirmed at `h`, publishes against its
-/// signer `signer` on the ledger `accused` it operates. Mines past the lapse.
+/// signer `signer` on the ledger `accused` it operates. Mines past the lapse. One without an anchor needs
+/// no challenge.
 pub(super) fn lapse_proof(
     s: &Spread,
     tx: &Transaction,
@@ -1438,11 +1545,12 @@ pub(super) fn lapse_proof(
     use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
     use deposits_core::TlvEncode;
     let challenger = kp(181);
+    let anchor = deposits_core::tapscript_reserves::anchor_of(tx);
     let mut own = Chain::open(&challenger, "bcrt1qchallenger", 0, 0);
     let challenge = LedgerOperation::QuorumChallenge {
         challenged_ledger_id: s.chain.id,
         challenged_txid: tx.compute_txid().to_byte_array(),
-        challenged_anchor: deposits_core::tapscript_reserves::anchor_of(tx).unwrap(),
+        challenged_anchor: anchor.unwrap_or_default(),
     };
     own.push(&challenger, challenge, h, &[]);
     let qb = s.chain.updates.iter().rfind(|u| {
@@ -1474,8 +1582,8 @@ pub(super) fn lapse_proof(
             spend_tx_hex: bitcoin::consensus::encode::serialize_hex(tx),
             spend_block_hash: FakeChain::hash_at(h),
             prevouts: tx.input.iter().map(spent).collect(),
-            challenge_update: Some(hex::encode(own.updates[1].tlv_encode())),
-            lapse_block_hash: Some(FakeChain::hash_at(h + 79)),
+            challenge_update: anchor.map(|_| hex::encode(own.updates[1].tlv_encode())),
+            lapse_block_hash: anchor.map(|_| FakeChain::hash_at(h + 79)),
         },
     };
     FraudBroadcast {
@@ -1573,10 +1681,16 @@ async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
 
 /// `tx` paying one satoshi less, signed anew by whoever signed it: a theft its signers really made.
 pub(super) fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
+    let less = |t: &mut Transaction| t.output[0].value -= bitcoin::Amount::from_sat(1);
+    resigned_as(s, tx, less)
+}
+
+/// `tx` as `change` makes it, signed anew by whoever signed it.
+fn resigned_as(s: &Spread, tx: &Transaction, change: impl Fn(&mut Transaction)) -> Transaction {
     use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
     use bitcoin::taproot::{LeafVersion, TapLeafHash};
     let mut theft = tx.clone();
-    theft.output[0].value -= bitcoin::Amount::from_sat(1);
+    change(&mut theft);
     let at = (tx.input.iter())
         .position(|i| i.previous_output == s.vault)
         .unwrap();
@@ -1623,6 +1737,45 @@ pub(super) fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
     witness.push(&stack[n - 1]);
     theft.input[at].witness = witness;
     theft
+}
+
+/// DEP-06 §"Arm-and-reveal forfeiture" has a punitive confiscation pay each armer a share, and
+/// `recovery confiscate` builds one. No node does, and no judge reads one: whoever signs it is convicted.
+/// At the tier where one signature is enough, that command needs nobody else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confiscation_that_pays_armer_shares_convicts_its_signers() {
+    use deposits_core::tapscript_reserves::build_armer_share_output;
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (honest, _) = s.confiscate(0).await;
+    let ctx = s.ms[0].node.lottery_context(&s.id).await.unwrap();
+    let owed = bitcoin::Amount::from_sat(8_000);
+    let shares = |t: &mut Transaction| {
+        let (n, fee) = (ctx.participants.len() as u64, 400);
+        let each = ((RES + COL) / 1000 - fee - owed.to_sat()) / n;
+        t.output.truncate(1);
+        t.output[0].value = owed;
+        for (_, p) in &ctx.participants {
+            let net = bitcoin::Network::Regtest;
+            let (voters, of) = (&ctx.recovery_voters, ctx.recovery_threshold);
+            let o = build_armer_share_output(&p.pubkey, &p.commitment_hash, voters, of, net).unwrap();
+            t.output.push(bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(each),
+                script_pubkey: o.script_pubkey(),
+            });
+        }
+    };
+    let tx = resigned_as(&s, &honest, shares);
+    s.net.chain.swap(&honest, &tx);
+    let h = s.net.chain.tip();
+    let judge = s.net.node(77).await;
+    assert!(!s.excused(&judge, &tx, h).await);
+    for m in &s.ms {
+        assert!(convicts(&s, &judge, &tx, h, m).await);
+    }
 }
 
 /// The whole path, from the judge through the challenge watch to the accusation: a node that keeps the
@@ -1877,7 +2030,7 @@ async fn members_whose_chains_drop_calls_leave_nobody_out() {
         for i in 0..3 {
             s.dispute(i, s.tip).await;
         }
-        s.mine(1);
+        s.mine(6); // the arm window closes
         s.net.chain.flaky.store(flaky, Relaxed);
         for pass in 0..300 {
             if s.net.chain.spender(s.vault).is_some() {
@@ -1965,7 +2118,7 @@ async fn a_node_whose_chain_is_syncing_holds_back() {
     for i in 0..3 {
         s.dispute(i, s.tip).await;
     }
-    s.mine(1);
+    s.mine(6); // the arm window closes: only the syncing holds it back
     sync(50);
     for _ in 0..5 {
         s.ms[0].node.initiate_confiscations().await;
@@ -2116,7 +2269,7 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
         s.dispute(i, s.tip).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    s.mine(1);
+    s.mine(6); // the arm window closes
     let marked = || s.ms.iter().filter(|m| m.node.lottery_completed(&s.id)).count();
     let claim_pass = async || {
         for m in &s.ms {
@@ -2328,7 +2481,17 @@ async fn a_quorum_change_dated_ahead_moves_no_spend() {
         r.unwrap()[0].fork.0
     };
     assert_eq!((fork(LAST - 1), fork(LAST)), (s.tip, s.tip + 1));
-    let (tx, h) = s.confiscate(0).await;
+    for _ in 0..300 {
+        if s.net.chain.spender(s.vault).is_some() {
+            break;
+        }
+        n.initiate_confiscations().await;
+        n.collect_confiscation_signatures().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let tx = s.net.chain.spender(s.vault).expect("confiscated");
+    s.mine(1);
+    let h = s.net.chain.tip();
     assert_eq!(h, LAST);
     let judge = s.net.node(77).await;
     assert!(s.excused(&judge, &tx, h).await);
@@ -2380,5 +2543,109 @@ async fn entries_a_few_blocks_ahead_are_waited_for_in_both() {
             waits,
             "at {tip}"
         );
+    }
+}
+
+/// Every member reveals, and the one the draw picks never claims: its machine is gone, or its coin is.
+/// Who the draw picked, and the confiscation and its height.
+pub(super) async fn unclaimed(s: &Spread) -> (usize, Transaction, u32) {
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (tx, h) = s.confiscate(0).await;
+    s.mine(3);
+    for m in &s.ms {
+        m.node.auto_reveal_on_confiscation().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ctx = s.ms[0].node.lottery_context(&s.id).await.unwrap();
+    let path = super::lottery_recovery::lottery_claim_path(&ctx.preimages, false);
+    let super::lottery_recovery::LotteryClaimPath::Full(pre) = path else {
+        panic!("all have revealed");
+    };
+    let w = deposits_core::tapscript_reserves::LotteryOutput::calculate_winner(&pre).unwrap();
+    let w = ctx.participants[w].0.x_only_public_key().0;
+    let w = (s.ms.iter()).position(|m| m.pk().x_only_public_key().0 == w);
+    (w.unwrap(), tx, h)
+}
+
+/// The drawn winner can't claim: it goes away after revealing, or the coin it pledged is gone (it may
+/// have pledged another's: nothing asks for the owner's signature). DEP-06 gives the others a new arm
+/// round 144 blocks after the confiscation, and by the steps of `drive_rearm` they win and claim it. But
+/// a node of ours takes none of them unless `DEPOSITS_REARM_DRIVE=1`, so the lottery of a quorum of ours
+/// stays where it is for as long as the winner doesn't come back (found 2026-12-17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lottery_its_winner_cannot_claim_is_armed_again() {
+    for coin_gone in [false, true] {
+        let s = Spread::new().await;
+        let (w, tx, h) = unclaimed(&s).await;
+        let lottery = bitcoin::OutPoint::new(tx.compute_txid(), 0);
+        let others: Vec<usize> = (0..3).filter(|i| *i != w).collect();
+        if coin_gone {
+            let ups = s.ms[w].node.fetch_dispute_whole(&s.id).await.unwrap();
+            let arm =
+                ups.iter()
+                    .find_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
+                        Ok(LedgerOperation::DisputeArmed {
+                            replacement_collateral: Some(c),
+                            ..
+                        }) if u.operator_id == s.ms[w].pk() => Some(c),
+                        _ => None,
+                    });
+            let c = arm.unwrap();
+            let coin = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array(c.txid), c.vout);
+            let mut spend = tx.clone();
+            spend.input.truncate(1);
+            spend.input[0].previous_output = coin;
+            s.net.chain.confirm(spend);
+            s.ms[w].node.auto_lottery_claim_or_yield().await;
+            s.mine(1);
+        }
+        for i in &others {
+            s.ms[*i].node.auto_lottery_claim_or_yield().await;
+        }
+        s.mine(h + 145 - s.net.chain.tip());
+        assert!(s.net.chain.spender(lottery).is_none(), "{coin_gone}");
+        // as it runs
+        for i in &others {
+            s.ms[*i].node.drive_rearms().await;
+            s.ms[*i].node.auto_lottery_claim_or_yield().await;
+        }
+        s.mine(7);
+        for i in &others {
+            s.ms[*i].node.drive_rearms().await;
+        }
+        let armed = s.ms[w].node.fetch_dispute_whole(&s.id).await.unwrap();
+        let again = |u: &&SignedLedgerUpdate| {
+            matches!(
+                deposits_core::TlvDecode::tlv_decode(&u.message),
+                Ok(LedgerOperation::DisputeArmed {
+                    rearm_round: Some(_),
+                    ..
+                })
+            )
+        };
+        assert!(armed.iter().find(again).is_none(), "nobody arms round 2");
+        // with the driver on; its windows recur
+        let mut claimed = false;
+        s.mine(140);
+        for _ in 0..40 {
+            for i in &others {
+                let _ = s.ms[*i].node.drive_rearm(&s.id).await;
+                // kept per process, which here is every node's
+                super::rearm::rearm_done().lock().unwrap().clear();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            s.mine(1);
+            let round2 = s.net.chain.spender(lottery);
+            let round2 = round2.map(|t| bitcoin::OutPoint::new(t.compute_txid(), 0));
+            if let Some(claim) = round2.and_then(|o| s.net.chain.spender(o)) {
+                assert_eq!(claim.input.len(), 2, "with the claimant's own coin");
+                claimed = true;
+                break;
+            }
+        }
+        assert!(claimed, "{coin_gone}");
     }
 }

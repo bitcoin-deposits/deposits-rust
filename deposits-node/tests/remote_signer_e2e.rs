@@ -71,8 +71,9 @@ fn spawn_signer(
         .spawn()
         .expect("spawn deposits-signer run");
 
-    // Wait up to ~3 s for the socket to come up.
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // It binds in well under a second, but its first start reads it off the disk, which took more
+    // than 3 s on a busy one. One that exits is noticed at once.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if socket.exists() {
             std::thread::sleep(Duration::from_millis(50));
@@ -96,14 +97,14 @@ fn spawn_signer(
 
 fn signer_binary() -> PathBuf {
     // Location of the just-built `deposits-signer` binary. Cargo's CARGO_BIN_*
-    // doesn't help us across crates, so we walk the workspace target dir.
+    // doesn't help us across crates: it is beside `deps/`, where this test runs from. (Under the
+    // workspace's `target` it was an older one whenever CARGO_TARGET_DIR named another place.)
     if let Ok(p) = std::env::var("DEPOSITS_SIGNER_BIN") {
         return p.into();
     }
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut p = std::env::current_exe().expect("this test's path");
     p.pop();
-    p.push("target");
-    p.push("debug");
+    p.pop();
     p.push("deposits-signer");
     assert!(
         p.exists(),

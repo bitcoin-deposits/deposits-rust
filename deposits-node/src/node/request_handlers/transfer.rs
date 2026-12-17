@@ -607,9 +607,19 @@ impl Node {
             Some(t) => t,
             None => return (false, None, Some("Missing transfer_id".to_string())),
         };
-        let preimage_hex = match request.params.get("preimage").and_then(|v| v.as_str()) {
-            Some(p) => p,
-            None => return (false, None, Some("Missing preimage".to_string())),
+        // DEP-13 §Step 5: whichever opens the lock, the preimage of a `sha256(..)` or the scalar
+        // of a `pointlock(..)`.
+        let given = ["preimage", "scalar"].map(|f| request.params.get(f).and_then(|v| v.as_str()));
+        let opening_hex = match given {
+            [Some(o), None] | [None, Some(o)] => o,
+            [None, None] => return (false, None, Some("Missing preimage or scalar".to_string())),
+            _ => {
+                return (
+                    false,
+                    None,
+                    Some("Give a preimage or a scalar, not both".to_string()),
+                )
+            }
         };
 
         // Parse transfer_id
@@ -618,21 +628,29 @@ impl Node {
             _ => return (false, None, Some("Invalid transfer_id".to_string())),
         };
 
-        // Parse preimage
-        let preimage: Vec<u8> = match hex::decode(preimage_hex) {
+        let opening: Vec<u8> = match hex::decode(opening_hex) {
             Ok(bytes) if bytes.len() == 32 => bytes,
             _ => {
                 return (
                     false,
                     None,
-                    Some("Invalid preimage (must be 32 bytes)".to_string()),
+                    Some("Invalid preimage or scalar (must be 32 bytes)".to_string()),
                 )
             }
         };
+        let operation = LedgerOperation::TransferComplete {
+            transfer_id,
+            script_witness: DescriptorWitness {
+                stack: vec![opening],
+            },
+            commitment: None,
+            dest_commitment: None,
+        };
 
-        // Verify the preimage matches the hash in the pending transfer
+        // It must open the pending transfer's lock, as the cosigners will judge it.
         let ledger_id = &request.ledger_id;
         {
+            use deposits_core::types::Authorizer;
             let ledgers = self.handler.ledgers.lock().unwrap();
             let ledger_arc = match ledgers.get(ledger_id) {
                 Some(l) => l.clone(),
@@ -650,37 +668,13 @@ impl Node {
                 Some(p) => p,
                 None => return (false, None, Some("Pending transfer not found".to_string())),
             };
-
-            // Verify preimage: hash it and check against completion_script
-            // completion_script is like "sha256(abc123...)"
-            if let Some(rest) = pending.completion_script.strip_prefix("sha256(") {
-                // (the script is the payer's string: "sha256(" alone is one too)
-                let expected_hash_hex = rest.strip_suffix(')').unwrap_or(rest);
-                let expected_hash = match hex::decode(expected_hash_hex) {
-                    Ok(h) => h,
-                    Err(_) => {
-                        return (
-                            false,
-                            None,
-                            Some("Invalid hash in completion_script".to_string()),
-                        )
-                    }
-                };
-
-                use bitcoin::hashes::{sha256, Hash};
-                let actual_hash = sha256::Hash::hash(&preimage);
-                if actual_hash.as_byte_array()[..] != expected_hash[..] {
-                    return (
-                        false,
-                        None,
-                        Some("Preimage does not match hash".to_string()),
-                    );
-                }
-            } else {
+            if !deposits_core::dep16::Dep16Authorizer::new()
+                .authorize(&pending.completion_script, &operation)
+            {
                 return (
                     false,
                     None,
-                    Some("Only sha256() completion scripts supported".to_string()),
+                    Some(format!("Does not open {}", pending.completion_script)),
                 );
             }
         }
@@ -703,17 +697,6 @@ impl Node {
             };
             let ledger = ledger_arc.read().unwrap();
             ledger.state.pending_transfers.get(&transfer_id).cloned()
-        };
-
-        // Create and append the operation
-        let script_witness = DescriptorWitness {
-            stack: vec![preimage],
-        };
-        let operation = LedgerOperation::TransferComplete {
-            transfer_id,
-            script_witness,
-            commitment: None,
-            dest_commitment: None,
         };
 
         // Commit via staged flow
