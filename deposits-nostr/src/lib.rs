@@ -4512,7 +4512,8 @@ impl NostrTransport {
         let mut ads = Vec::new();
         for event in events.iter() {
             if let Ok(mut ad) = serde_json::from_str::<SwapAdvertisement>(&event.content) {
-                if ad.network != network {
+                // Signed by the maker it names, or it is someone else's word about them.
+                if ad.network != network || ad.maker_pubkey != event.pubkey.to_hex() {
                     continue;
                 }
                 if ad.expires_at != 0 && ad.expires_at < now {
@@ -4604,6 +4605,7 @@ impl NostrTransport {
     pub async fn wait_for_swap_response(
         &self,
         rx: &mut tokio::sync::broadcast::Receiver<RelayPoolNotification>,
+        maker_pubkey: &str,
         request_event_id: &str,
         timeout_ms: u64,
     ) -> Result<SwapResponse, Error> {
@@ -4622,7 +4624,10 @@ impl NostrTransport {
                 }
             };
             if let RelayPoolNotification::Event { event, .. } = notif {
-                if event.kind.as_u16() != KIND_SWAP_RESPONSE {
+                // The maker's own word: anyone can answer the request's public id.
+                if event.kind.as_u16() != KIND_SWAP_RESPONSE
+                    || event.pubkey.to_hex() != maker_pubkey
+                {
                     continue;
                 }
                 if let Ok(mut resp) = serde_json::from_str::<SwapResponse>(&event.content) {

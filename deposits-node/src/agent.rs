@@ -10,9 +10,12 @@ use crate::nostr::{NostrTransport, TAG_EVENT_REF, TAG_LEDGER_ID, TAG_LEDGER_REQ,
 use bitcoin::secp256k1::rand::rngs::OsRng;
 use bitcoin::secp256k1::rand::RngCore;
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+use deposits_core::compute_deposit_id;
 use deposits_core::types::PendingTransfer;
-use deposits_core::{compute_deposit_id, LedgerOperation};
-use deposits_wallet::wallet_cli::view::LedgerView;
+pub use deposits_wallet::forward::{
+    complete_request, open_state, read_state, sign_lock, write_state, Chains, LedgerSide,
+    LockOutcome, Opening, Views,
+};
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
 use std::future::Future;
@@ -42,55 +45,6 @@ pub struct AgentDeposit {
     /// Operator's transfer fee (we pay it on outbound locks)
     pub operator_fee_fixed_msats: u64,
     pub operator_fee_rate_bps: u16,
-}
-
-/// Where one of our transfers stands on its ledger's verified chain.
-#[derive(Debug, Clone, PartialEq)]
-pub enum LockOutcome {
-    /// The chain cannot be read: nothing is known.
-    Unread,
-    /// Not on the chain as far as it was read.
-    Absent,
-    Pending,
-    /// Completed, with what its witness revealed.
-    Completed(Option<[u8; 32]>),
-    /// Refunded to its sender.
-    Failed,
-}
-
-/// What opens a lock: the preimage of a `sha256(..)`, the scalar of a `pointlock(..)`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Opening {
-    Preimage([u8; 32]),
-    Scalar([u8; 32]),
-}
-
-/// The ledger side of a swap: what the verified chain says, and the two requests we send. The
-/// answer to a request decides nothing: whether it landed is the chain's to say.
-pub trait LedgerSide: Send + Sync + 'static {
-    fn outcome(
-        &self,
-        ledger_id: &str,
-        transfer_id: &[u8; 32],
-    ) -> impl Future<Output = LockOutcome> + Send;
-    /// A lock `source` ever made on the chain behind `script`. `Err`: it cannot be read.
-    fn own_lock(
-        &self,
-        ledger_id: &str,
-        source: &[u8; 16],
-        script: &str,
-    ) -> impl Future<Output = Result<Option<[u8; 32]>, String>> + Send;
-    fn send_lock(
-        &self,
-        ledger_id: &str,
-        request: serde_json::Value,
-    ) -> impl Future<Output = Result<(), String>> + Send;
-    fn send_complete(
-        &self,
-        ledger_id: &str,
-        transfer_id: &[u8; 32],
-        opening: Opening,
-    ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 pub struct AgentTransport {
@@ -351,7 +305,7 @@ pub struct Ledgers {
     pub agent: AgentTransport,
     /// Reads the chains. It signs nothing of ours.
     pub reader: NostrTransport,
-    pub views: HashMap<String, tokio::sync::Mutex<LedgerView>>,
+    pub views: Views,
 }
 
 impl Ledgers {
@@ -364,12 +318,7 @@ impl Ledgers {
         let reader = NostrTransport::new(SecretKey::new(&mut OsRng), relays.to_vec())
             .await
             .map_err(|e| format!("reading transport: {e}"))?;
-        let mut views = HashMap::new();
-        for id in ledger_ids {
-            let view = LedgerView::read(&reader, id, Some(data_dir)).await;
-            eprintln!("  ledger {}...: {}", &id[..16], view.standing());
-            views.insert(id.clone(), tokio::sync::Mutex::new(view));
-        }
+        let views = Views::read(&reader, ledger_ids, data_dir).await;
         Ok(Self {
             agent,
             reader,
@@ -377,48 +326,9 @@ impl Ledgers {
         })
     }
 
-    pub async fn refresh(&self, ledger_id: &str) {
-        if let Some(v) = self.views.get(ledger_id) {
-            v.lock().await.refresh(&self.reader).await;
-        }
-    }
-
-    /// The transfers pending to `deposit` on the verified chain.
-    pub async fn pending_to(&self, ledger_id: &str, deposit: &[u8; 16]) -> Vec<PendingTransfer> {
-        let Some(v) = self.views.get(ledger_id) else {
-            return Vec::new();
-        };
-        v.lock().await.verified().map_or(Vec::new(), |l| {
-            l.state
-                .pending_transfers
-                .values()
-                .filter(|t| t.destination_deposit_id == *deposit)
-                .cloned()
-                .collect()
-        })
-    }
-
-    /// What the ledger charges `deposit` to send: (fixed msats, bps).
-    pub async fn transfer_fees(&self, ledger_id: &str, deposit: &[u8; 16]) -> Option<(u64, u16)> {
-        let view = self.views.get(ledger_id)?.lock().await;
-        let fees = &view.verified()?.state.deposits.get(deposit)?.transfer_fees;
-        Some((fees.fixed_msats, fees.rate_bps))
-    }
-
-    /// What `deposit` may still lock or send.
-    pub async fn available(&self, ledger_id: &str, deposit: &[u8; 16]) -> Option<u64> {
-        let view = self.views.get(ledger_id)?.lock().await;
-        let d = view.verified()?.state.deposits.get(deposit)?;
-        Some(d.available_balance())
-    }
-
     /// Whether the ledger's operator, as its chain names it, advertises a lock primitive.
     pub async fn advertises(&self, ledger_id: &str, obligation: &str) -> bool {
-        let operator = match self.views.get(ledger_id) {
-            Some(v) => v.lock().await.operator(),
-            None => None,
-        };
-        let Some(operator) = operator else {
+        let Some(operator) = self.views.operator(ledger_id).await else {
             return false;
         };
         let key = deposits_wallet::wallet_cli::view::nostr_key(&operator);
@@ -452,42 +362,19 @@ impl Ledgers {
     }
 }
 
-/// Where `transfer_id` stands on the chain `view` verified.
-pub fn outcome_in(view: &LedgerView, transfer_id: &[u8; 32]) -> LockOutcome {
-    let Some(ledger) = view.verified() else {
-        return LockOutcome::Unread;
-    };
-    if ledger.state.pending_transfers.contains_key(transfer_id) {
-        return LockOutcome::Pending;
+impl Chains for Ledgers {
+    async fn refresh(&self, ledger_id: &str) {
+        self.views.refresh(&self.reader, ledger_id).await;
     }
-    view.ops()
-        .into_iter()
-        .rev()
-        .find_map(|(_, op)| match op {
-            LedgerOperation::TransferComplete {
-                transfer_id: t,
-                script_witness,
-                ..
-            } if t == *transfer_id => Some(LockOutcome::Completed(
-                script_witness
-                    .stack
-                    .first()
-                    .and_then(|b| b.as_slice().try_into().ok()),
-            )),
-            LedgerOperation::TransferFail { transfer_id: t, .. } if t == *transfer_id => {
-                Some(LockOutcome::Failed)
-            }
-            _ => None,
-        })
-        .unwrap_or(LockOutcome::Absent)
+
+    async fn pending_to(&self, ledger_id: &str, deposit: &[u8; 16]) -> Vec<PendingTransfer> {
+        self.views.pending_to(ledger_id, deposit).await
+    }
 }
 
 impl LedgerSide for Ledgers {
     async fn outcome(&self, ledger_id: &str, transfer_id: &[u8; 32]) -> LockOutcome {
-        match self.views.get(ledger_id) {
-            Some(v) => outcome_in(&*v.lock().await, transfer_id),
-            None => LockOutcome::Unread,
-        }
+        self.views.outcome(ledger_id, transfer_id).await
     }
 
     async fn own_lock(
@@ -496,22 +383,7 @@ impl LedgerSide for Ledgers {
         source: &[u8; 16],
         script: &str,
     ) -> Result<Option<[u8; 32]>, String> {
-        let Some(view) = self.views.get(ledger_id) else {
-            return Err("not one of our ledgers".into());
-        };
-        let view = view.lock().await;
-        if view.verified().is_none() {
-            return Err(view.standing());
-        }
-        Ok(view.ops().into_iter().rev().find_map(|(_, op)| match op {
-            LedgerOperation::TransferLock {
-                source_deposit_id,
-                completion_script,
-                transfer_id,
-                ..
-            } if source_deposit_id == *source && completion_script == script => Some(transfer_id),
-            _ => None,
-        }))
+        self.views.own_lock(ledger_id, source, script).await
     }
 
     async fn send_lock(&self, ledger_id: &str, request: serde_json::Value) -> Result<(), String> {
@@ -524,134 +396,9 @@ impl LedgerSide for Ledgers {
         transfer_id: &[u8; 32],
         opening: Opening,
     ) -> Result<(), String> {
-        let (field, opening) = match opening {
-            Opening::Preimage(p) => ("preimage", p),
-            Opening::Scalar(s) => ("scalar", s),
-        };
-        let params = serde_json::json!({
-            "transfer_id": hex::encode(transfer_id),
-            field: hex::encode(opening),
-        });
+        let params = complete_request(transfer_id, opening);
         self.ask(ledger_id, "transfer_complete", params).await
     }
-}
-
-/// A TransferLock of ours, signed: what to watch for on the chain and the request to send, which
-/// may be sent again as it stands.
-pub struct SignedLock {
-    pub transfer_id: [u8; 32],
-    pub op_expiry: u32,
-    pub request: serde_json::Value,
-}
-
-/// Sign a lock of `amount` (and the operator's `fee`) from `source` to `to` behind `script`.
-///
-/// `when` is the chain's tip and the last height the operation may land at. It expires no later
-/// than the lock's own timeout either: one held back by an operator and put on the ledger once
-/// its other leg is gone would be completed at our cost.
-pub fn sign_lock(
-    source: &AgentDeposit,
-    to: [u8; 16],
-    amount: u64,
-    fee: u64,
-    script: String,
-    timeout_height: u32,
-    (tip, last): (u32, u32),
-) -> Result<SignedLock, String> {
-    let (mut transfer_nonce, mut transfer_id) = ([0u8; 32], [0u8; 32]);
-    OsRng.fill_bytes(&mut transfer_nonce);
-    OsRng.fill_bytes(&mut transfer_id);
-    let nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = deposits_core::types::op_expiry_for(tip, None)
-        .min(last)
-        .min(timeout_height);
-    let op = LedgerOperation::TransferLock {
-        transfer_nonce,
-        source_deposit_id: source.deposit_id,
-        destination_deposit_id: to,
-        amount,
-        fee,
-        completion_script: script.clone(),
-        timeout_height,
-        transfer_id,
-        nonce,
-        expiry: op_expiry,
-        witness: deposits_core::types::DescriptorWitness::new(),
-        commitment: None,
-    };
-    let Some(LedgerOperation::TransferLock { witness, .. }) =
-        deposits_core::signing::sign_op(op, &source.keypair.secret_key())
-    else {
-        return Err("the lock cannot be signed".into());
-    };
-    Ok(SignedLock {
-        transfer_id,
-        op_expiry,
-        request: serde_json::json!({
-            "transfer_nonce": hex::encode(transfer_nonce),
-            "source_deposit_id": hex::encode(source.deposit_id),
-            "destination_deposit_id": hex::encode(to),
-            "amount": amount,
-            "fee": fee,
-            "completion_script": script,
-            "timeout_height": timeout_height,
-            "transfer_id": hex::encode(transfer_id),
-            "op_nonce": nonce,
-            "op_expiry": op_expiry,
-            "signature": hex::encode(&witness.stack[0]),
-        }),
-    })
-}
-
-// ─── State on disk ──────────────────────────────────────────────────────────
-
-/// Take `path` for this process alone (two on one state would each lock for the same swap), and
-/// read it: `None` when there is none yet. One that cannot be read stops the program: started
-/// without the swaps it is in the middle of, it would never settle or claim them. The state is
-/// ours for as long as the returned file is open.
-pub fn open_state<T: serde::de::DeserializeOwned>(
-    path: &std::path::Path,
-) -> Result<(std::fs::File, Option<T>), String> {
-    let lock = std::fs::File::create(path.with_extension("lock"))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if lock.try_lock().is_err() {
-        return Err(format!("another process runs on {}", path.display()));
-    }
-    Ok((lock, read_state(path)?))
-}
-
-/// The state in `path`, or why it cannot be read ([`open_state`]).
-pub fn read_state<T: serde::de::DeserializeOwned>(
-    path: &std::path::Path,
-) -> Result<Option<T>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
-        .map(Some)
-        .map_err(|e| {
-            format!(
-                "cannot read {}: {e}. It holds the swaps in flight; repair it, or move it away \
-                 if there are none",
-                path.display()
-            )
-        })
-}
-
-/// Write `state` to `path` and say whether it is on disk: a step that cannot be taken back is
-/// not taken before it is. The caller makes the snapshot and calls this under one lock, or of
-/// two at once the older could land last.
-#[must_use]
-pub fn write_state<T: serde::Serialize>(path: &std::path::Path, state: &T) -> bool {
-    let written = serde_json::to_string_pretty(state)
-        .map_err(std::io::Error::other)
-        .and_then(|json| crate::write_durably(path, json.as_bytes()));
-    if let Err(e) = &written {
-        eprintln!("[STATE] persist to {} failed: {e}", path.display());
-    }
-    written.is_ok()
 }
 
 // ─── Keys and deposits, as the wallet keeps them ─────────────────────────────

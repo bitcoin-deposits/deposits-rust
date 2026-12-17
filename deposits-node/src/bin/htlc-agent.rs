@@ -18,41 +18,22 @@
 //!     --node sim:~/.deposits-wallet \
 //!     --margin-fixed 100 --margin-bps 10
 
-use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::rand::rngs::OsRng;
-use bitcoin::secp256k1::{PublicKey, Scalar, Secp256k1, SecretKey};
-use deposits_core::types::PendingTransfer;
+use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use deposits_node::agent::{
     derive_secret_key, expand_tilde, fetch_advertisements, load_deposits, load_or_generate_seed,
-    open_state, sign_lock, write_state, AgentDeposit, AgentRequest, AgentTransport, LedgerSide,
-    Ledgers, LockOutcome, NodeConfig, Opening,
+    AgentDeposit, AgentRequest, AgentTransport, Ledgers, NodeConfig,
 };
 use deposits_node::nostr::{TAG_LEDGER_ID, TAG_SEQUENCE};
+use deposits_wallet::forward::{carry_routes, now_unix, Forwarder, Route, RouteLock, RouteState};
 use nostr_sdk::prelude::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
 const KIND_AGENT_ADVERTISE: u16 = 39102;
-/// How long a route waits for its leg 1 (DEP-13 §Route Request Protocol).
-const ROUTE_VALID_SECS: u64 = 600;
-/// How long a finished route is kept to be looked at.
-const ROUTE_KEPT_SECS: u64 = 7 * 86_400;
-/// Routes waiting for a leg 1, at most: anyone may ask, and each is kept on disk.
-const MAX_REQUESTED: usize = 1000;
-/// Leg 2 is open at least this long when it is signed. A receiver reveals only against a lock
-/// with some blocks left (the wallets ask for 6), so a shorter one only ties our money up.
-const MIN_LEG2_BLOCKS: u32 = 12;
-/// Leg 2 goes on the ledger within this many blocks of being signed or not at all: the sender
-/// waits a minute or two, and one that lands later is a lock nobody opens.
-const LEG2_LANDS_WITHIN: u32 = 6;
-/// Between two looks at the ledgers.
-const POLL_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 3000 });
-/// Before a request is sent again; doubled each time, to [`RESEND_MOST`].
-const RESEND_FIRST: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
-const RESEND_MOST: Duration = Duration::from_secs(120);
 
 // ─── Data Types ─────────────────────────────────────────────────────────────
 
@@ -68,6 +49,21 @@ struct LedgerFees {
     fee_out_rate_bps: u64,
 }
 
+struct SharedState {
+    deposits: Vec<AgentDeposit>,
+    forwarder: Arc<Forwarder>,
+    started_at: Instant,
+    margin_fixed_msats: u64,
+    margin_rate_bps: u64,
+    ledger_fees: HashMap<String, LedgerFees>,
+}
+
+impl SharedState {
+    fn deposit_on(&self, ledger_id: &str) -> Option<&AgentDeposit> {
+        self.deposits.iter().find(|d| d.ledger_id == ledger_id)
+    }
+}
+
 struct Config {
     relay: String,
     ledgers_relay: String,
@@ -79,197 +75,6 @@ struct Config {
     timeout_margin_blocks: u32,
     bitcoin_cli: String,
     api_port: u16,
-}
-
-/// What both legs are locked behind.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-enum RouteLock {
-    /// `sha256(hash)` on both.
-    Htlc { hash: [u8; 32] },
-    /// `pointlock(P + G·t)` on leg 1, `pointlock(P)` on leg 2. Leg 2's opening `s` gives leg 1's,
-    /// `s + t`; `t` is never told to anyone (DEP-13 §Courier PTLC pattern).
-    Ptlc { point_p: String, t: [u8; 32] },
-}
-
-impl RouteLock {
-    /// `P + G·t`.
-    fn point_b(point_p: &str, t: &[u8; 32]) -> Option<PublicKey> {
-        let p: PublicKey = point_p.parse().ok()?;
-        let t = SecretKey::from_slice(t).ok()?;
-        p.combine(&t.public_key(&Secp256k1::new())).ok()
-    }
-
-    fn leg1_script(&self) -> Option<String> {
-        Some(match self {
-            RouteLock::Htlc { hash } => format!("sha256({})", hex::encode(hash)),
-            RouteLock::Ptlc { point_p, t } => format!("pointlock({})", Self::point_b(point_p, t)?),
-        })
-    }
-
-    fn leg2_script(&self) -> String {
-        match self {
-            RouteLock::Htlc { hash } => format!("sha256({})", hex::encode(hash)),
-            RouteLock::Ptlc { point_p, .. } => format!("pointlock({point_p})"),
-        }
-    }
-
-    /// What opens leg 1, given what leg 2 revealed.
-    fn leg1_opening(&self, revealed: &[u8; 32]) -> Option<Opening> {
-        match self {
-            RouteLock::Htlc { hash } => (sha256::Hash::hash(revealed).to_byte_array() == *hash)
-                .then_some(Opening::Preimage(*revealed)),
-            RouteLock::Ptlc { point_p, t } => {
-                let s = SecretKey::from_slice(revealed).ok()?;
-                let opening = s.add_tweak(&Scalar::from_be_bytes(*t).ok()?).ok()?;
-                (opening.public_key(&Secp256k1::new()) == Self::point_b(point_p, t)?)
-                    .then(|| Opening::Scalar(opening.secret_bytes()))
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-enum RouteState {
-    /// Told to the sender; leg 1 has not been seen.
-    Requested,
-    /// Leg 2 is signed and may be out. `request` is what is sent, again as it stands if need be.
-    Forwarding {
-        leg1: [u8; 32],
-        leg2: [u8; 32],
-        op_expiry: u32,
-        request: serde_json::Value,
-    },
-    /// Leg 2 is paid out: leg 1 is owed to us for as long as it is there.
-    Claiming {
-        leg1: [u8; 32],
-        leg2: [u8; 32],
-        revealed: [u8; 32],
-    },
-    Done,
-    Failed(String),
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct Route {
-    source: String,
-    dest: String,
-    dest_deposit: [u8; 16],
-    /// What leg 1 must carry, what we keep of it, and what leg 2's operator takes from us.
-    amount_msats: u64,
-    fee_msats: u64,
-    leg2_fee_msats: u64,
-    lock: RouteLock,
-    created_at: u64,
-    state: RouteState,
-}
-
-impl Route {
-    fn forward_msats(&self) -> u64 {
-        self.amount_msats - self.fee_msats
-    }
-
-    fn age_secs(&self) -> u64 {
-        now_unix().saturating_sub(self.created_at)
-    }
-
-    /// Whether there is still something to look for on its ledgers.
-    fn live(&self) -> bool {
-        match self.state {
-            RouteState::Requested => self.age_secs() < ROUTE_VALID_SECS,
-            RouteState::Forwarding { .. } | RouteState::Claiming { .. } => true,
-            RouteState::Done | RouteState::Failed(_) => false,
-        }
-    }
-
-    /// As the status API lists it. Nothing in it opens a lock.
-    fn shown(&self) -> serde_json::Value {
-        let (status, leg1, leg2) = match &self.state {
-            RouteState::Requested => ("Pending".into(), None, None),
-            RouteState::Forwarding { leg1, leg2, .. } => {
-                ("OutboundLocked".into(), Some(leg1), Some(leg2))
-            }
-            RouteState::Claiming { leg1, leg2, .. } => {
-                ("Completing".into(), Some(leg1), Some(leg2))
-            }
-            RouteState::Done => ("Done".into(), None, None),
-            RouteState::Failed(why) => (serde_json::json!({ "Failed": why }), None, None),
-        };
-        let status: serde_json::Value = status;
-        serde_json::json!({
-            "kind": match self.lock {
-                RouteLock::Htlc { .. } => "cross_ledger_htlc",
-                RouteLock::Ptlc { .. } => "cross_ledger_ptlc",
-            },
-            "status": status,
-            "inbound_ledger": &self.source[..16],
-            "inbound_transfer_id": leg1.map(hex::encode),
-            "amount_msats": self.amount_msats,
-            "outbound_ledger": &self.dest[..16],
-            "outbound_transfer_id": leg2.map(hex::encode),
-            "age_secs": self.age_secs(),
-        })
-    }
-}
-
-/// By the script its leg 1 must carry.
-type Routes = HashMap<String, Route>;
-
-struct SharedState {
-    deposits: Vec<AgentDeposit>,
-    routes: Mutex<Routes>,
-    state_file: PathBuf,
-    writing: Mutex<()>,
-    started_at: Instant,
-    margin_fixed_msats: u64,
-    margin_rate_bps: u64,
-    timeout_margin_blocks: u32,
-    /// Per-ledger directional fees
-    ledger_fees: HashMap<String, LedgerFees>,
-    /// When each route's request was last sent, and how often.
-    sent: Mutex<HashMap<String, (Instant, u32)>>,
-}
-
-impl SharedState {
-    /// Put the routes on disk. A step that cannot be taken back is not taken before they are.
-    #[must_use]
-    fn persist(&self) -> bool {
-        let _one = self.writing.lock().unwrap();
-        let routes = self.routes.lock().unwrap().clone();
-        write_state(&self.state_file, &routes)
-    }
-
-    /// Move a route on, and say whether that is on disk.
-    #[must_use]
-    fn set(&self, key: &str, state: RouteState) -> bool {
-        if let Some(r) = self.routes.lock().unwrap().get_mut(key) {
-            r.state = state;
-        }
-        self.sent.lock().unwrap().remove(key);
-        self.persist()
-    }
-
-    /// Whether it is time to send a route's request (again), counted as sent if so.
-    fn may_send(&self, key: &str) -> bool {
-        let mut sent = self.sent.lock().unwrap();
-        let (at, times) = sent.get(key).copied().unwrap_or((Instant::now(), 0));
-        let wait = RESEND_FIRST * 2u32.pow(times.saturating_sub(1).min(16));
-        if times > 0 && at.elapsed() < wait.min(RESEND_MOST) {
-            return false;
-        }
-        sent.insert(key.into(), (Instant::now(), times + 1));
-        true
-    }
-
-    fn deposit_on(&self, ledger_id: &str) -> Option<&AgentDeposit> {
-        self.deposits.iter().find(|d| d.ledger_id == ledger_id)
-    }
-}
-
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 fn deposits_shown(deposits: &[AgentDeposit]) -> Vec<serde_json::Value> {
@@ -325,6 +130,9 @@ fn take_route(
     let ours = state
         .deposit_on(source)
         .ok_or("agent has no deposit on source_ledger")?;
+    let ours_out = state
+        .deposit_on(dest)
+        .ok_or("agent has no deposit on dest_ledger")?;
     let fees = |id: &str| state.ledger_fees.get(id).ok_or("no fees set for a ledger");
     let (fee_in, fee_out) = (fees(source)?, fees(dest)?);
     let fee = |fixed: u64, bps: u64| {
@@ -349,21 +157,6 @@ fn take_route(
         return Err("insufficient courier liquidity on the destination ledger".into());
     }
 
-    let mut routes = state.routes.lock().unwrap();
-    routes.retain(|_, r| match r.state {
-        RouteState::Requested => r.age_secs() < ROUTE_VALID_SECS,
-        RouteState::Done | RouteState::Failed(_) => r.age_secs() < ROUTE_KEPT_SECS,
-        _ => true,
-    });
-    // Asked again in the same terms (an answer lost on a relay), it is the same route.
-    let same = |r: &Route| {
-        r.source == source
-            && r.dest == dest
-            && r.dest_deposit == dest_deposit
-            && r.amount_msats == amount_msats
-            && r.fee_msats == fee_msats
-            && r.state == RouteState::Requested
-    };
     let lock = match params["lock_type"].as_str().unwrap_or("htlc") {
         "htlc" => RouteLock::Htlc {
             hash: hex::decode(text("hash")?)
@@ -375,17 +168,10 @@ fn take_route(
             let p: PublicKey = text("point_p")?
                 .parse()
                 .map_err(|e| format!("point_p is not a compressed point: {e}"))?;
-            let point_p = p.to_string();
-            let before = routes.values().find(|r| {
-                same(r) && matches!(&r.lock, RouteLock::Ptlc { point_p: q, .. } if *q == point_p)
-            });
-            before.map_or_else(
-                || RouteLock::Ptlc {
-                    point_p: point_p.clone(),
-                    t: SecretKey::new(&mut OsRng).secret_bytes(),
-                },
-                |r| r.lock.clone(),
-            )
+            RouteLock::Ptlc {
+                point_p: p.to_string(),
+                t: SecretKey::new(&mut OsRng).secret_bytes(),
+            }
         }
         other => {
             return Err(format!(
@@ -393,39 +179,20 @@ fn take_route(
             ))
         }
     };
-    let key = lock.leg1_script().ok_or("P + T is no point")?;
-    match routes.get(&key) {
-        // The hash is public once asked for: a second request must not redirect the first, and
-        // a hash whose route has run is not locked behind again.
-        Some(r) if !same(r) => return Err("a route for this hash already exists".into()),
-        Some(_) => {}
-        None => {
-            let waiting = |r: &&Route| r.state == RouteState::Requested;
-            if routes.values().filter(waiting).count() >= MAX_REQUESTED {
-                return Err("too many routes are waiting; try again later".into());
-            }
-            routes.insert(
-                key.clone(),
-                Route {
-                    source: source.into(),
-                    dest: dest.into(),
-                    dest_deposit,
-                    amount_msats,
-                    fee_msats,
-                    leg2_fee_msats,
-                    lock: lock.clone(),
-                    created_at: now_unix(),
-                    state: RouteState::Requested,
-                },
-            );
-        }
-    }
-    drop(routes);
-    // Before the sender is told to lock: after a restart we must still know where it goes.
-    if !state.persist() {
-        state.routes.lock().unwrap().remove(&key);
-        return Err("the route could not be recorded".into());
-    }
+    // The lock may be an earlier one's, if this was asked for before.
+    let Route { lock, .. } = state.forwarder.register(Route {
+        source: source.into(),
+        dest: dest.into(),
+        ours_in: ours.deposit_id,
+        ours_out: ours_out.deposit_id,
+        dest_deposit,
+        amount_msats,
+        fee_msats,
+        leg2_fee_msats,
+        lock,
+        created_at: now_unix(),
+        state: RouteState::Requested,
+    })?;
     eprintln!(
         "  Route registered: {}... to {}..., {amount_msats} msats, fee={fee_msats}, \
          forward={forward}",
@@ -476,13 +243,17 @@ async fn answer_route(
                 }
             }
         }
-        let (fee_fixed_msats, fee_rate_bps) =
-            ledgers
-                .transfer_fees(dest, &ours.deposit_id)
-                .await
-                .ok_or("the destination ledger's chain cannot be read")?;
+        let (fee_fixed_msats, fee_rate_bps) = ledgers
+            .views
+            .transfer_fees(dest, &ours.deposit_id)
+            .await
+            .ok_or("the destination ledger's chain cannot be read")?;
         let standing = Standing {
-            available_msats: ledgers.available(dest, &ours.deposit_id).await.unwrap_or(0),
+            available_msats: ledgers
+                .views
+                .available(dest, &ours.deposit_id)
+                .await
+                .unwrap_or(0),
             fee_fixed_msats,
             fee_rate_bps,
         };
@@ -491,213 +262,6 @@ async fn answer_route(
     match answer.await {
         Ok(result) => serde_json::json!({ "success": true, "result": result }),
         Err(e) => serde_json::json!({ "success": false, "error": e }),
-    }
-}
-
-// ─── Carrying a route ───────────────────────────────────────────────────────
-
-/// Leg 2 for `route`, if `t`, pending to us on the source ledger's verified chain, is its leg 1.
-/// Leg 2 ends `timeout_margin_blocks` before leg 1 does, so that whatever opens it opens leg 1 in
-/// time; a leg 1 that leaves no room for both is not forwarded, and goes back to its sender.
-fn leg2_for(
-    state: &SharedState,
-    route: &Route,
-    t: &PendingTransfer,
-    tip: Option<u32>,
-) -> Result<RouteState, String> {
-    if t.amount < route.amount_msats {
-        return Err(format!("carries {} of {}", t.amount, route.amount_msats));
-    }
-    let tip = tip.ok_or("the chain's tip is unknown")?;
-    let timeout = t.timeout_height.saturating_sub(state.timeout_margin_blocks);
-    if timeout < tip + MIN_LEG2_BLOCKS {
-        return Err(format!(
-            "its timeout {} is {} blocks off; we need {}",
-            t.timeout_height,
-            t.timeout_height.saturating_sub(tip),
-            state.timeout_margin_blocks + MIN_LEG2_BLOCKS
-        ));
-    }
-    let ours = state.deposit_on(&route.dest).ok_or("no deposit there")?;
-    let lock = sign_lock(
-        ours,
-        route.dest_deposit,
-        route.forward_msats(),
-        route.leg2_fee_msats,
-        route.lock.leg2_script(),
-        timeout,
-        (tip, tip + LEG2_LANDS_WITHIN),
-    )?;
-    Ok(RouteState::Forwarding {
-        leg1: t.transfer_id,
-        leg2: lock.transfer_id,
-        op_expiry: lock.op_expiry,
-        request: lock.request,
-    })
-}
-
-/// Take `route` one step further, as the two ledgers' chains stand.
-async fn step<L: LedgerSide>(
-    state: &SharedState,
-    ledgers: &L,
-    key: &str,
-    route: &Route,
-    leg1s: &[PendingTransfer],
-    tip: Option<u32>,
-) -> Result<(), String> {
-    let mut now = route.state.clone();
-    if now == RouteState::Requested {
-        // Any that will do: the hash is public, and a stranger may lock a little behind it too.
-        let mut leg1 = Ok(None);
-        for t in leg1s.iter().filter(|t| t.completion_script == key) {
-            leg1 = leg2_for(state, route, t, tip).map(|leg2| Some((t, leg2)));
-            if leg1.is_ok() {
-                break;
-            }
-        }
-        let Some((t, leg2)) = leg1? else {
-            return Ok(());
-        };
-        now = leg2;
-        if !state.set(key, now.clone()) {
-            // Not on disk, so not sent: after a restart we would lock a second time.
-            let _ = state.set(key, RouteState::Requested);
-            return Err("leg 2 could not be recorded, and is not sent".into());
-        }
-        eprintln!(
-            "[LEG 1] {}... is on ledger {}...; locking {} msats on {}...",
-            hex::encode(&t.transfer_id[..8]),
-            &route.source[..16],
-            route.forward_msats(),
-            &route.dest[..16]
-        );
-    }
-    if let RouteState::Forwarding {
-        leg1,
-        leg2,
-        op_expiry,
-        request,
-    } = &now
-    {
-        match ledgers.outcome(&route.dest, leg2).await {
-            LockOutcome::Pending | LockOutcome::Unread => return Ok(()),
-            LockOutcome::Failed => {
-                let _ = state.set(key, RouteState::Failed("leg 2 was never claimed".into()));
-                return Ok(());
-            }
-            LockOutcome::Absent if tip.is_some_and(|t| t <= *op_expiry) => {
-                if state.may_send(key) {
-                    ledgers.send_lock(&route.dest, request.clone()).await?;
-                }
-                return Ok(());
-            }
-            // Too late for it to land, unless its operator back-dates: watched for as long as
-            // there is a leg 1 to claim.
-            LockOutcome::Absent => {
-                let leg1 = ledgers.outcome(&route.source, leg1).await;
-                if let LockOutcome::Failed | LockOutcome::Completed(_) = leg1 {
-                    let _ = state.set(key, RouteState::Failed("leg 2 never landed".into()));
-                }
-                return Ok(());
-            }
-            LockOutcome::Completed(revealed) => {
-                let revealed = revealed
-                    .filter(|r| route.lock.leg1_opening(r).is_some())
-                    .ok_or("leg 2 was completed by something that does not open leg 1")?;
-                eprintln!("[LEG 2] {}... is claimed", hex::encode(&leg2[..8]));
-                now = RouteState::Claiming {
-                    leg1: *leg1,
-                    leg2: *leg2,
-                    revealed,
-                };
-                // The claim can always be sent: the chain keeps what was revealed.
-                let _ = state.set(key, now.clone());
-            }
-        }
-    }
-    if let RouteState::Claiming { leg1, revealed, .. } = &now {
-        match ledgers.outcome(&route.source, leg1).await {
-            LockOutcome::Completed(_) => {
-                eprintln!("[DONE] leg 1 {}... is ours", hex::encode(&leg1[..8]));
-                let _ = state.set(key, RouteState::Done);
-            }
-            LockOutcome::Failed => {
-                eprintln!(
-                    "[LOST] leg 1 {}... was refunded while we claimed it: {} msats",
-                    hex::encode(&leg1[..8]),
-                    route.forward_msats()
-                );
-                let why = "leg 1 was refunded while we claimed it";
-                let _ = state.set(key, RouteState::Failed(why.into()));
-            }
-            _ if state.may_send(key) => {
-                let opening = route.lock.leg1_opening(revealed).ok_or("no opening")?;
-                ledgers.send_complete(&route.source, leg1, opening).await?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Every POLL_INTERVAL: read each ledger a live route runs over, and take every route a step on.
-async fn run_ledger_loop(state: Arc<SharedState>, ledgers: Arc<Ledgers>, bitcoin_cli: String) {
-    let busy: Arc<Mutex<HashSet<String>>> = Default::default();
-    let said: Arc<Mutex<HashSet<(String, String)>>> = Default::default();
-    loop {
-        tokio::time::sleep(POLL_INTERVAL).await;
-        let live: Vec<(String, Route)> = state
-            .routes
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, r)| r.live())
-            .map(|(k, r)| (k.clone(), r.clone()))
-            .collect();
-        if live.is_empty() {
-            said.lock().unwrap().clear();
-            continue;
-        }
-        let ids: BTreeSet<&str> = live
-            .iter()
-            .flat_map(|(_, r)| [r.source.as_str(), r.dest.as_str()])
-            .collect();
-        nostr_sdk::async_utility::futures_util::future::join_all(
-            ids.iter().map(|id| ledgers.refresh(id)),
-        )
-        .await;
-        let tip = chain_tip_height(&bitcoin_cli).await;
-        let mut leg1s: HashMap<&str, Vec<PendingTransfer>> = HashMap::new();
-        for id in ids {
-            if let Some(d) = state.deposit_on(id) {
-                leg1s.insert(id, ledgers.pending_to(id, &d.deposit_id).await);
-            }
-        }
-        for (key, _) in &live {
-            // One step of a route at a time; a step waits for an answer.
-            if !busy.lock().unwrap().insert(key.clone()) {
-                continue;
-            }
-            // As it stands now: the copy above is from before the ledgers were read.
-            let Some(route) = state.routes.lock().unwrap().get(key).cloned() else {
-                busy.lock().unwrap().remove(key);
-                continue;
-            };
-            let to_us = leg1s
-                .get(route.source.as_str())
-                .cloned()
-                .unwrap_or_default();
-            let (state, ledgers, key) = (state.clone(), ledgers.clone(), key.clone());
-            let (busy, said) = (busy.clone(), said.clone());
-            tokio::spawn(async move {
-                if let Err(why) = step(&state, &*ledgers, &key, &route, &to_us, tip).await {
-                    if said.lock().unwrap().insert((key.clone(), why.clone())) {
-                        eprintln!("  [WAIT] {}...: {why}", &key[..24.min(key.len())]);
-                    }
-                }
-                busy.lock().unwrap().remove(&key);
-            });
-        }
     }
 }
 
@@ -983,7 +547,7 @@ async fn run_api_server(port: u16, state: Arc<SharedState>) {
             let (status, body) = match (method, path) {
                 (_, "/status") => {
                     let (mut active, mut completed, mut failed) = (0, 0, 0);
-                    for r in state.routes.lock().unwrap().values() {
+                    for r in state.forwarder.routes.lock().unwrap().values() {
                         match r.state {
                             RouteState::Requested => {}
                             RouteState::Done => completed += 1,
@@ -1011,6 +575,7 @@ async fn run_api_server(port: u16, state: Arc<SharedState>) {
                 }
                 (_, "/routes") => {
                     let snapshots: Vec<serde_json::Value> = state
+                        .forwarder
                         .routes
                         .lock()
                         .unwrap()
@@ -1284,7 +849,12 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     // Transport, the state no one else is on, and the ledgers as their verified chains say
     let state_file = config.nodes[0].data_dir.join("courier-state.json");
-    let (_ours, routes) = open_state::<Routes>(&state_file)?;
+    let keys = deposits
+        .iter()
+        .map(|d| ((d.ledger_id.clone(), d.deposit_id), d.keypair))
+        .collect();
+    let margin = config.timeout_margin_blocks;
+    let forwarder = Arc::new(Forwarder::open(state_file.clone(), margin, keys)?);
     let nostr_key = derive_secret_key(&config.nodes[0].seed, config.network)?;
     let (agent, mut request_rx) =
         AgentTransport::new(nostr_key, &relay_urls, &ledger_ids, &["request_route"]).await?;
@@ -1296,10 +866,11 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let default_fee = deposits_core::types::TransferFeeSchedule::default();
     for d in &mut deposits {
         (d.operator_fee_fixed_msats, d.operator_fee_rate_bps) = ledgers
+            .views
             .transfer_fees(&d.ledger_id, &d.deposit_id)
             .await
             .unwrap_or((default_fee.fixed_msats, default_fee.rate_bps));
-        if let Some(available) = ledgers.available(&d.ledger_id, &d.deposit_id).await {
+        if let Some(available) = ledgers.views.available(&d.ledger_id, &d.deposit_id).await {
             d.balance_msats = available as i64;
         }
     }
@@ -1333,29 +904,24 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         );
     }
 
-    let routes = routes.unwrap_or_default();
-    let open = routes.values().filter(|r| r.live()).count();
+    let open = forwarder.live().len();
     if open > 0 {
         eprintln!("Resuming {open} route(s) from {}", state_file.display());
     }
     let shared = Arc::new(SharedState {
         deposits: deposits.clone(),
-        routes: Mutex::new(routes),
-        state_file,
-        writing: Mutex::new(()),
+        forwarder: forwarder.clone(),
         started_at: Instant::now(),
         margin_fixed_msats: config.margin_fixed_msats,
         margin_rate_bps: config.margin_rate_bps,
-        timeout_margin_blocks: config.timeout_margin_blocks,
         ledger_fees: ledger_fees.clone(),
-        sent: Mutex::new(HashMap::new()),
     });
     tokio::spawn(run_api_server(config.api_port, shared.clone()));
-    tokio::spawn(run_ledger_loop(
-        shared.clone(),
-        ledgers.clone(),
-        config.bitcoin_cli.clone(),
-    ));
+    let bitcoin_cli = config.bitcoin_cli.clone();
+    tokio::spawn(carry_routes(forwarder, ledgers.clone(), move |_| {
+        let cli = bitcoin_cli.clone();
+        async move { chain_tip_height(&cli).await }
+    }));
 
     // Publish agent advertisement
     let network_str = match config.network {
@@ -1425,67 +991,11 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deposits_node::agent::read_state;
+    use bitcoin::hashes::{sha256, Hash};
+    use deposits_wallet::forward::{read_state, Routes};
 
-    const TIP: u32 = 1000;
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const LEG1: [u8; 32] = [1; 32];
-    const PREIMAGE: [u8; 32] = [7; 32];
-
-    /// Two ledgers that answer nothing: what lands is told by `at` alone.
-    #[derive(Default)]
-    struct Chains {
-        at: HashMap<[u8; 32], LockOutcome>,
-        locks: Vec<serde_json::Value>,
-        takes_locks: bool,
-        completes: Vec<([u8; 32], Opening)>,
-        takes_completes: bool,
-    }
-    #[derive(Default)]
-    struct Mock(Mutex<Chains>);
-    impl LedgerSide for Mock {
-        async fn outcome(&self, _: &str, tid: &[u8; 32]) -> LockOutcome {
-            let at = &self.0.lock().unwrap().at;
-            at.get(tid).cloned().unwrap_or(LockOutcome::Absent)
-        }
-        async fn own_lock(
-            &self,
-            _: &str,
-            _: &[u8; 16],
-            _: &str,
-        ) -> Result<Option<[u8; 32]>, String> {
-            Ok(None)
-        }
-        async fn send_lock(&self, ledger: &str, request: serde_json::Value) -> Result<(), String> {
-            assert_eq!(ledger, B);
-            let mut m = self.0.lock().unwrap();
-            if m.takes_locks {
-                m.at.insert(id(&request), LockOutcome::Pending);
-            }
-            m.locks.push(request);
-            Err("no answer".into())
-        }
-        async fn send_complete(
-            &self,
-            ledger: &str,
-            tid: &[u8; 32],
-            opening: Opening,
-        ) -> Result<(), String> {
-            assert_eq!(ledger, A);
-            let mut m = self.0.lock().unwrap();
-            m.completes.push((*tid, opening));
-            if m.takes_completes {
-                m.at.insert(*tid, LockOutcome::Completed(None));
-            }
-            Ok(()) // whatever became of it: a forged answer says so too
-        }
-    }
-
-    fn id(request: &serde_json::Value) -> [u8; 32] {
-        let id = hex::decode(request["transfer_id"].as_str().unwrap()).unwrap();
-        id.try_into().unwrap()
-    }
 
     fn state() -> (SharedState, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1506,23 +1016,20 @@ mod tests {
             fee_out_fixed_msats: 102,
             fee_out_rate_bps: 30,
         };
+        let path = dir.path().join("courier-state.json");
         let state = SharedState {
             deposits: vec![deposit(A), deposit(B)],
-            routes: Default::default(),
-            state_file: dir.path().join("courier-state.json"),
-            writing: Mutex::new(()),
+            forwarder: Arc::new(Forwarder::open(path, 144, HashMap::new()).unwrap()),
             started_at: Instant::now(),
             margin_fixed_msats: 100,
             margin_rate_bps: 10,
-            timeout_margin_blocks: 144,
             ledger_fees: [(A.to_string(), fees.clone()), (B.to_string(), fees)].into(),
-            sent: Default::default(),
         };
         (state, dir)
     }
 
     fn hash() -> String {
-        hex::encode(sha256::Hash::hash(&PREIMAGE).to_byte_array())
+        hex::encode(sha256::Hash::hash(&[7u8; 32]).to_byte_array())
     }
 
     fn params(to: u8, amount: u64) -> serde_json::Value {
@@ -1545,42 +1052,9 @@ mod tests {
         take_route(state, params, standing)
     }
 
-    fn leg1(id: [u8; 32], amount: u64, timeout_height: u32) -> PendingTransfer {
-        PendingTransfer {
-            transfer_id: id,
-            nonce: [0; 32],
-            source_deposit_id: [0x99; 16],
-            destination_deposit_id: [0xc0; 16],
-            amount,
-            fee: 0,
-            completion_script: format!("sha256({})", hash()),
-            timeout_height,
-        }
-    }
-
-    /// A pass over the one route `state` holds, after a wait long enough to send again.
-    async fn pass(
-        state: &SharedState,
-        m: &Mock,
-        leg1s: &[PendingTransfer],
-        tip: Option<u32>,
-    ) -> (RouteState, Result<(), String>) {
-        let one = |state: &SharedState| {
-            let routes = state.routes.lock().unwrap();
-            let (k, r) = routes.iter().next().unwrap();
-            (k.clone(), r.clone())
-        };
-        let (key, route) = one(state);
-        for (at, _) in state.sent.lock().unwrap().values_mut() {
-            *at = Instant::now() - RESEND_MOST;
-        }
-        let r = step(state, m, &key, &route, leg1s, tip).await;
-        (one(state).1.state, r)
-    }
-
     #[test]
     fn a_route_is_taken_once_and_not_redirected() {
-        let (state, _dir) = state();
+        let (state, dir) = state();
         let r = ask(&state, &params(5, 1_000_000), u64::MAX).unwrap();
         // in 100 + 10 bps, out 102 + 30 bps
         assert_eq!(r["fee_msats"], 4202);
@@ -1595,15 +1069,18 @@ mod tests {
             "another amount"
         );
         // On disk before the sender is told to lock.
-        let kept: Routes = read_state(&state.state_file).unwrap().unwrap();
+        let kept: Routes = read_state(&dir.path().join("courier-state.json"))
+            .unwrap()
+            .unwrap();
         let kept = kept.values().next().unwrap();
         assert_eq!(
             (kept.dest_deposit, kept.forward_msats()),
             ([5; 16], 995_798)
         );
         // A finished one is not run again: its preimage is public.
-        let key = format!("sha256({})", hash());
-        assert!(state.set(&key, RouteState::Done));
+        for r in state.forwarder.routes.lock().unwrap().values_mut() {
+            r.state = RouteState::Done;
+        }
         assert!(ask(&state, &params(5, 1_000_000), u64::MAX).is_err());
     }
 
@@ -1619,160 +1096,9 @@ mod tests {
         same["dest_ledger"] = A.into();
         assert!(ask(&state, &same, u64::MAX).is_err());
         // Unrecorded, it is not offered.
-        let (mut state, _dir) = self::state();
-        state.state_file = "/nonexistent/courier-state.json".into();
+        let (state, dir) = self::state();
+        drop(dir);
         assert!(ask(&state, &params(5, 1_000_000), u64::MAX).is_err());
-        assert!(state.routes.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_point_lock_opens_with_the_blinding_added() {
-        let secp = Secp256k1::new();
-        let s = SecretKey::from_slice(&[3; 32]).unwrap();
-        let lock = RouteLock::Ptlc {
-            point_p: s.public_key(&secp).to_string(),
-            t: [4; 32],
-        };
-        let Some(Opening::Scalar(sum)) = lock.leg1_opening(&[3; 32]) else {
-            panic!("no scalar")
-        };
-        let opened = SecretKey::from_slice(&sum).unwrap().public_key(&secp);
-        assert_eq!(lock.leg1_script().unwrap(), format!("pointlock({opened})"));
-        assert_eq!(lock.leg1_opening(&[5; 32]), None);
-        let hash = sha256::Hash::hash(&PREIMAGE).to_byte_array();
-        let lock = RouteLock::Htlc { hash };
-        assert_eq!(
-            lock.leg1_opening(&PREIMAGE),
-            Some(Opening::Preimage(PREIMAGE))
-        );
-        assert_eq!(lock.leg1_opening(&[8; 32]), None);
-    }
-
-    /// Leg 2 is locked only for a leg 1 that carries the amount and outlasts it by the margin.
-    #[tokio::test]
-    async fn a_leg_1_that_does_not_cover_leg_2_is_not_forwarded() {
-        let (state, _dir) = state();
-        ask(&state, &params(5, 1_000_000), u64::MAX).unwrap();
-        let m = Mock::default();
-        let enough = TIP + 144 + MIN_LEG2_BLOCKS;
-        for (leg1, tip) in [
-            (leg1(LEG1, 999_999, enough), Some(TIP)),
-            (leg1(LEG1, 1_000_000, enough - 1), Some(TIP)),
-            (leg1(LEG1, 1_000_000, 10), Some(TIP)),
-            (leg1(LEG1, 1_000_000, enough), None),
-        ] {
-            let (now, r) = pass(&state, &m, &[leg1], tip).await;
-            assert_eq!(now, RouteState::Requested);
-            assert!(r.is_err());
-        }
-        // Behind some other hash, it is not this route's.
-        let mut other = leg1(LEG1, 1_000_000, enough);
-        other.completion_script = format!("sha256({})", hex::encode([9; 32]));
-        let (now, _) = pass(&state, &m, &[other], Some(TIP)).await;
-        assert_eq!(now, RouteState::Requested);
-        assert!(m.0.lock().unwrap().locks.is_empty());
-
-        let ok = [leg1([2; 32], 1, 2000), leg1(LEG1, 1_000_000, enough)];
-        pass(&state, &m, &ok, Some(TIP)).await.1.unwrap_err(); // no answer
-        let sent = m.0.lock().unwrap().locks[0].clone();
-        assert_eq!(sent["amount"], 995_798);
-        assert_eq!(sent["timeout_height"], TIP + MIN_LEG2_BLOCKS);
-        assert_eq!(sent["op_expiry"], TIP + LEG2_LANDS_WITHIN);
-        assert_eq!(sent["destination_deposit_id"], hex::encode([5; 16]));
-    }
-
-    /// An answer is lost, the courier restarts, the sender locks a second leg 1: one leg 2.
-    #[tokio::test]
-    async fn leg_2_is_signed_once() {
-        let (mut state, _dir) = state();
-        ask(&state, &params(5, 1_000_000), u64::MAX).unwrap();
-        let m = Mock::default();
-        let leg1s = [leg1(LEG1, 1_000_000, 2000), leg1([2; 32], 1_000_000, 2000)];
-        let mut sent = Vec::new();
-        for _ in 0..3 {
-            let (now, _) = pass(&state, &m, &leg1s, Some(TIP)).await;
-            let on_disk: Routes = read_state(&state.state_file).unwrap().unwrap();
-            assert_eq!(on_disk.values().next().unwrap().state, now);
-            state.routes = Mutex::new(on_disk); // as after a restart
-            sent = m.0.lock().unwrap().locks.clone();
-        }
-        assert_eq!(sent.len(), 3);
-        assert!(sent.iter().all(|s| *s == sent[0]), "the same operation");
-        // Past its expiry it is not sent any more, but still watched: it may have been held back.
-        let (now, _) = pass(&state, &m, &leg1s, Some(TIP + 7)).await;
-        assert!(matches!(now, RouteState::Forwarding { .. }));
-        assert_eq!(m.0.lock().unwrap().locks.len(), 3);
-        m.0.lock()
-            .unwrap()
-            .at
-            .insert(id(&sent[0]), LockOutcome::Completed(Some(PREIMAGE)));
-        pass(&state, &m, &leg1s, Some(TIP + 7)).await.1.unwrap();
-        assert_eq!(
-            m.0.lock().unwrap().completes,
-            vec![(LEG1, Opening::Preimage(PREIMAGE))]
-        );
-    }
-
-    /// Not on disk, not sent: a courier that forgets the lock it sent locks a second time.
-    #[tokio::test]
-    async fn an_unrecorded_leg_2_is_not_sent() {
-        let (mut state, _dir) = state();
-        ask(&state, &params(5, 1_000_000), u64::MAX).unwrap();
-        state.state_file = "/nonexistent/courier-state.json".into();
-        let m = Mock::default();
-        let leg1s = [leg1(LEG1, 1_000_000, 2000)];
-        let (now, r) = pass(&state, &m, &leg1s, Some(TIP)).await;
-        assert_eq!(now, RouteState::Requested);
-        assert!(r.is_err());
-        assert!(m.0.lock().unwrap().locks.is_empty());
-    }
-
-    /// Leg 1 is claimed until its chain shows it: not until an answer says so, not for a while.
-    #[tokio::test]
-    async fn leg_1_is_claimed_until_the_chain_says_so() {
-        for end in ["claimed", "refunded"] {
-            let (state, _dir) = state();
-            ask(&state, &params(5, 1_000_000), u64::MAX).unwrap();
-            let m = Mock::default();
-            m.0.lock().unwrap().takes_locks = true;
-            let leg1s = [leg1(LEG1, 1_000_000, 2000)];
-            let _ = pass(&state, &m, &leg1s, Some(TIP)).await;
-            let leg2 = id(&m.0.lock().unwrap().locks[0]);
-            // Something is on the chain that does not open leg 1: nothing is claimed with it.
-            let set = |tid, o| m.0.lock().unwrap().at.insert(tid, o);
-            set(leg2, LockOutcome::Completed(Some([8; 32])));
-            assert!(pass(&state, &m, &[], Some(TIP)).await.1.is_err());
-            assert!(m.0.lock().unwrap().completes.is_empty());
-
-            set(LEG1, LockOutcome::Pending);
-            set(leg2, LockOutcome::Completed(Some(PREIMAGE)));
-            for n in 1..=5 {
-                // long past leg 1's timeout, with no tip to be had
-                let (now, _) = pass(&state, &m, &[], None).await;
-                assert!(matches!(now, RouteState::Claiming { .. }));
-                assert_eq!(m.0.lock().unwrap().completes.len(), n);
-            }
-            if end == "claimed" {
-                m.0.lock().unwrap().takes_completes = true;
-                pass(&state, &m, &[], None).await.1.unwrap();
-                assert_eq!(pass(&state, &m, &[], None).await.0, RouteState::Done);
-            } else {
-                set(LEG1, LockOutcome::Failed);
-                let (now, _) = pass(&state, &m, &[], None).await;
-                assert!(matches!(now, RouteState::Failed(_)));
-            }
-        }
-    }
-
-    #[test]
-    fn a_state_file_that_does_not_read_stops_the_courier() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("courier-state.json");
-        let (ours, none) = open_state::<Routes>(&path).unwrap();
-        assert!(none.is_none());
-        assert!(open_state::<Routes>(&path).is_err(), "one at a time");
-        drop(ours);
-        std::fs::write(&path, "{").unwrap();
-        assert!(open_state::<Routes>(&path).is_err());
+        assert!(state.forwarder.routes.lock().unwrap().is_empty());
     }
 }

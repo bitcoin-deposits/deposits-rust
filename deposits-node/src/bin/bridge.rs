@@ -537,7 +537,8 @@ fn sign_receive_lock(
     tip: u32,
 ) -> Result<ReceiveState, String> {
     let mut lock = sign_lock(
-        source,
+        &source.keypair,
+        source.deposit_id,
         rcv.wallet_deposit_id,
         rcv.amount_x_msats,
         rcv.transfer_fee_msats,
@@ -922,7 +923,7 @@ async fn run_ledger_loop(
         tokio::time::sleep(POLL_INTERVAL).await;
         let ids: BTreeSet<String> = state.deposits.iter().map(|d| d.ledger_id.clone()).collect();
         for ledger_id in ids.iter().filter(|id| state.has_work(id)) {
-            ledgers.refresh(ledger_id).await;
+            ledgers.views.refresh(&ledgers.reader, ledger_id).await;
         }
         let tip = ln_tip(&ln).await;
 
@@ -930,7 +931,7 @@ async fn run_ledger_loop(
             if !state.has_work(&d.ledger_id) {
                 continue;
             }
-            for t in ledgers.pending_to(&d.ledger_id, &d.deposit_id).await {
+            for t in ledgers.views.pending_to(&d.ledger_id, &d.deposit_id).await {
                 match accept_lock(&state, tip, &d.ledger_id, &t) {
                     Ok(Some(job)) => {
                         eprintln!(
@@ -2051,7 +2052,10 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     // schedule when the advertisement omits them (same as htlc-agent).
     let default_fee = deposits_core::types::TransferFeeSchedule::default();
     for d in &mut deposits {
-        let recorded = ledgers.transfer_fees(&d.ledger_id, &d.deposit_id).await;
+        let recorded = ledgers
+            .views
+            .transfer_fees(&d.ledger_id, &d.deposit_id)
+            .await;
         let (fixed, rate) = recorded.unwrap_or_else(|| match ledger_ad_map.get(&d.ledger_id) {
             Some(info) if info.transfer_fee_fixed_msats > 0 || info.transfer_fee_rate_bps > 0 => {
                 (info.transfer_fee_fixed_msats, info.transfer_fee_rate_bps)
@@ -2686,14 +2690,38 @@ mod tests {
         async fn run(&self) {
             let job = PayJob::resumed(&self.state.pays.lock().unwrap()[&self.hash]).unwrap();
             let ln: Arc<dyn LightningBackend> = self.ln.clone();
-            drive_pay(self.state.clone(), ln, self.ledger.clone(), job).await;
+            let pay = drive_pay(self.state.clone(), ln, self.ledger.clone(), job);
+            if tokio::time::timeout(Duration::from_secs(120), pay)
+                .await
+                .is_err()
+            {
+                panic!(
+                    "the pay has not ended after 120 s: {:?}, the node's record {:?}",
+                    self.now(),
+                    self.ln.0.lock().unwrap().payments
+                );
+            }
         }
 
         fn sent(&self) -> usize {
             self.ln.0.lock().unwrap().pays.len()
         }
 
-        /// The payee does `f` after a while.
+        /// The payee does `f` a while after the payment reached the node.
+        fn once_paid(&self, ms: u64, f: impl FnOnce(&MockLn) + Send + 'static) {
+            let ln = self.ln.clone();
+            tokio::spawn(async move {
+                while ln.0.lock().unwrap().pays.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                f(&ln);
+            });
+        }
+
+        /// The node does `f` after a while, whatever the bridge has done. Not for the end of a
+        /// payment: before the pay call arrives (its record is synced to disk first, which a busy
+        /// disk can take long over) the call would put it back in flight, for good.
         fn later(&self, ms: u64, f: impl FnOnce(&MockLn) + Send + 'static) {
             let ln = self.ln.clone();
             tokio::spawn(async move {
@@ -2722,7 +2750,7 @@ mod tests {
         w.ledger.0.lock().unwrap().completes_lost = 3;
         let hash = w.hash;
         // The payee holds the HTLC for a while (many polls), then settles.
-        w.later(1500, move |ln| {
+        w.once_paid(1500, move |ln| {
             ln.record(&hash, PaymentStatus::Succeeded, Some(preimage))
         });
         let started = Instant::now();
@@ -2792,7 +2820,7 @@ mod tests {
         // The node records the payment as failed: the pay fails, nothing is claimed.
         let w = Pay::new([4; 32], 200);
         let hash = w.hash;
-        w.later(300, move |ln| ln.record(&hash, PaymentStatus::Failed, None));
+        w.once_paid(300, move |ln| ln.record(&hash, PaymentStatus::Failed, None));
         w.run().await;
         assert!(w.ledger.0.lock().unwrap().completes.is_empty());
         failed(w.now(), "the payment failed");
@@ -2802,10 +2830,10 @@ mod tests {
         let preimage = [6u8; 32];
         let w = Pay::new(preimage, 200);
         let hash = w.hash;
-        w.later(100, move |ln| {
+        w.once_paid(100, move |ln| {
             ln.record(&hash, PaymentStatus::Succeeded, Some([0xee; 32]))
         });
-        w.later(500, move |ln| {
+        w.once_paid(500, move |ln| {
             ln.record(&hash, PaymentStatus::Succeeded, Some(preimage))
         });
         w.run().await;
@@ -2847,7 +2875,7 @@ mod tests {
         // Written down, and killed before the node had it: sent now.
         let w = Pay::new(preimage, 200);
         w.is(paying(200));
-        w.later(300, move |ln| {
+        w.once_paid(300, move |ln| {
             ln.record(&hash, PaymentStatus::Succeeded, Some(preimage))
         });
         w.run().await;
@@ -2968,6 +2996,8 @@ mod tests {
             transfer_id: [1; 32],
             timeout_height: 281,
         };
+        // Made once: one second later it would be another invoice for the same hash.
+        let other_invoice = invoice([8; 32], 5000, 0, 18);
         for busy in [
             paying.clone(),
             PayState::Claiming {
@@ -2983,10 +3013,7 @@ mod tests {
                 q.quoted_at_unix = 0; // held for days
             }
             assert_eq!(quote(&state, &b)["success"], false, "asked again");
-            assert_eq!(
-                quote(&state, &invoice([8; 32], 5000, 0, 18))["success"],
-                true
-            );
+            assert_eq!(quote(&state, &other_invoice)["success"], true);
             assert_eq!(state.pays.lock().unwrap()[&hash].state, busy);
             let kept = read_state::<PersistedState>(&state.state_file)
                 .unwrap()

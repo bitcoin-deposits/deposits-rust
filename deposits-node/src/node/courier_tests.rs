@@ -85,7 +85,12 @@ impl World {
         let network = bitcoin::Network::Regtest;
         let sk = crate::agent::derive_secret_key_at_index(&seed, network, 0).unwrap();
         let courier_kp = Keypair::from_secret_key(&Secp256k1::new(), &sk);
-        let wallet = kp(99);
+        let wallet_dir = dir.join("wallet");
+        std::fs::create_dir(&wallet_dir).unwrap();
+        let wallet_seed = [0x43u8; 32];
+        std::fs::write(wallet_dir.join("seed.hex"), hex::encode(wallet_seed)).unwrap();
+        let sk = crate::agent::derive_secret_key_at_index(&wallet_seed, network, 0).unwrap();
+        let wallet = Keypair::from_secret_key(&Secp256k1::new(), &sk);
 
         let mut members = vec![net.node(10).await, net.node(11).await, net.node(12).await];
         members.sort_by_key(|m| m.pk().serialize());
@@ -140,17 +145,16 @@ impl World {
             let published = s.op.node.nostr.publish_ledger_advertisement(&ad).await;
             published.unwrap();
         }
-        let deposit = |alias: &str, id: &str| {
-            serde_json::json!({
-                "alias": alias, "ledger_id": id, "key_index": 0,
-                "descriptor": format!("pk({})", courier_kp.public_key()),
-            })
-        };
-        std::fs::write(
-            dir.join("deposits.json"),
-            serde_json::json!([deposit("a", &a.id), deposit("b", &b.id)]).to_string(),
-        )
-        .unwrap();
+        for (dir, key) in [(&dir, &courier_kp), (&wallet_dir, &wallet)] {
+            let deposit = |alias: &str, id: &str| {
+                serde_json::json!({
+                    "alias": alias, "ledger_id": id, "key_index": 0,
+                    "descriptor": format!("pk({})", key.public_key()),
+                })
+            };
+            let deposits = serde_json::json!([deposit("a", &a.id), deposit("b", &b.id)]);
+            std::fs::write(dir.join("deposits.json"), deposits.to_string()).unwrap();
+        }
         let nostr = crate::agent::derive_secret_key(&seed, network).unwrap();
         World {
             net,
@@ -164,6 +168,19 @@ impl World {
             dir,
             _tmp: tmp,
         }
+    }
+
+    /// Arguments for a wallet command: the courier's own wallet's, or the customer's.
+    fn args(&self, dir: &std::path::Path, own: &[&str]) -> Vec<String> {
+        let common = [
+            "--relay",
+            &self.net.relay,
+            "--network",
+            "regtest",
+            "--data-dir",
+        ];
+        let all = own.iter().chain(&common).map(|s| s.to_string());
+        all.chain([dir.to_str().unwrap().to_string()]).collect()
     }
 
     fn courier(&self) -> Courier {
@@ -414,30 +431,20 @@ async fn a_courier_is_paid_for_a_point_locked_route() {
 async fn a_swap_maker_is_paid_before_it_pays() {
     use deposits_wallet::wallet_cli::swap::{swap_advertise, swap_listen};
     let w = World::new().await;
-    let common = [
-        "--relay",
-        &w.net.relay,
-        "--network",
-        "regtest",
-        "--data-dir",
-        w.dir.to_str().unwrap(),
-    ]
-    .map(String::from);
-    let args = |own: &[&str]| -> Vec<String> {
-        let own = own.iter().map(|s| s.to_string());
-        own.chain(common.iter().cloned()).collect()
-    };
-    swap_advertise(&args(&["b", "10000", "--fee-fixed", "1000"]))
+    swap_advertise(&w.args(&w.dir, &["b", "10000", "--fee-fixed", "1000"]))
         .await
         .unwrap();
-    let listen = args(&[]);
+    let listen = w.args(&w.dir, &[]);
     let _maker = Courier::run(move || async move { swap_listen(&listen).await });
 
-    let t =
-        crate::nostr::NostrTransport::new(w.wallet.secret_key(), vec![w.net.relay.clone()])
-            .await
-            .unwrap();
-    let ad = t.fetch_swap_advertisements("regtest").await.unwrap().remove(0);
+    let t = crate::nostr::NostrTransport::new(w.wallet.secret_key(), vec![w.net.relay.clone()])
+        .await
+        .unwrap();
+    let ad = t
+        .fetch_swap_advertisements("regtest")
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(ad.source_ledger, w.b.id);
     let preimage = [7u8; 32];
     let hash = sha256::Hash::hash(&preimage).to_string();
@@ -457,8 +464,14 @@ async fn a_swap_maker_is_paid_before_it_pays() {
     t.subscribe_swap_responses().await.unwrap();
     let mut fee = None;
     for _ in 0..10 {
-        let id = t.publish_swap_request(&ad.maker_pubkey, &req).await.unwrap();
-        if let Ok(r) = t.wait_for_swap_response(&mut rx, &id, 3000).await {
+        let id = t
+            .publish_swap_request(&ad.maker_pubkey, &req)
+            .await
+            .unwrap();
+        if let Ok(r) = t
+            .wait_for_swap_response(&mut rx, &ad.maker_pubkey, &id, 3000)
+            .await
+        {
             assert!(r.accepted, "{:?}", r.reason);
             fee = Some(r.fee_msats);
             break;
@@ -479,7 +492,8 @@ async fn a_swap_maker_is_paid_before_it_pays() {
         w.balance(&w.a, w.courier_deposit),
     );
 
-    w.lock_leg1(&w.leg1_of(&format!("sha256({hash})"), 1, X + fee)).await;
+    w.lock_leg1(&w.leg1_of(&format!("sha256({hash})"), 1, X + fee))
+        .await;
     until("the maker locks", 30, || !w.leg2s().is_empty()).await;
     let (id, to, amount, timeout, _) = w.leg2s().remove(0);
     assert_eq!((to, amount, timeout), (w.wallet_deposit, X, T1 - 144));
@@ -489,6 +503,68 @@ async fn a_swap_maker_is_paid_before_it_pays() {
     w.must(&w.b, "transfer_complete", reveal).await;
     until("the maker is paid", 60, || {
         w.balance(&w.a, w.courier_deposit).0 == START + X + fee
+    })
+    .await;
+}
+
+/// The wallet's own commands, against the two programs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
+    use deposits_wallet::wallet_cli::{payments::route_transfer, swap};
+    let w = World::new().await;
+    let customer = w.dir.join("wallet");
+    let courier = w.courier();
+    let mut sent = 0;
+    for kind in [&[][..], &["--ptlc"][..]] {
+        let at_first = w.balance(&w.b, w.wallet_deposit).0;
+        let own = [&["a", "b", "4000", "--yes"][..], kind].concat();
+        // The courier may be starting.
+        let mut routed = Err("not tried".into());
+        for _ in 0..10 {
+            routed = route_transfer(&w.args(&customer, &own)).await;
+            if routed.is_ok() {
+                break;
+            }
+            let before_the_lock = w.balance(&w.a, w.wallet_deposit).1 == 0;
+            assert!(before_the_lock, "{routed:?}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        routed.unwrap();
+        sent += X;
+        let got = w.balance(&w.b, w.wallet_deposit).0 - at_first;
+        assert!(got > X * 99 / 100 && got < X, "{got}");
+        until("the courier is paid", 60, || {
+            w.balance(&w.a, w.courier_deposit).0 == START + sent
+        })
+        .await;
+    }
+    // More than the fee it is told to pay, or for longer than it is told to wait: not locked.
+    for limit in [["--max-fee-sats", "1"], ["--max-lock-blocks", "287"]] {
+        let own = [&["a", "b", "4000"][..], &limit].concat();
+        let refused = route_transfer(&w.args(&customer, &own)).await;
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains("nothing was locked"), "{why}");
+        assert_eq!(w.balance(&w.a, w.wallet_deposit), (START - sent, 0));
+    }
+    drop(courier);
+
+    swap::swap_advertise(&w.args(&w.dir, &["a", "10000", "--fee-fixed", "1000"]))
+        .await
+        .unwrap();
+    let listen = w.args(&w.dir, &[]);
+    let _maker = Courier::run(move || async move { swap::swap_listen(&listen).await });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let t = publisher(&w.net).await;
+    let ad = t.fetch_swap_advertisements("regtest").await.unwrap();
+    let (a0, b0) = (
+        w.balance(&w.a, w.wallet_deposit).0,
+        w.balance(&w.b, w.wallet_deposit).0,
+    );
+    let own = [&ad[0].event_id, "2000", "--from", "b", "--receive-on", "a"];
+    swap::swap_request(&w.args(&customer, &own)).await.unwrap();
+    assert_eq!(w.balance(&w.a, w.wallet_deposit), (a0 + 2_000_000, 0));
+    until("the maker is paid", 60, || {
+        w.balance(&w.b, w.wallet_deposit) == (b0 - 2_001_000, 0)
     })
     .await;
 }

@@ -4,24 +4,23 @@
 //! signaling openness to swap funds out of one ledger in exchange for funds on
 //! another. `swap-list`: discover open swap ads on the network.
 //!
-//! Negotiation and execution (bilateral HTLC) are handled in a follow-up.
+//! `swap-request` (the taker) and `swap-listen` (the maker) carry one out: the taker makes up the
+//! preimage and locks to the maker first, the maker locks to the taker against that
+//! ([`crate::forward`]), the taker claims, and what it reveals pays the maker.
 
 use super::WalletRequests;
-use deposits_core::messages::LedgerOperation;
-use deposits_core::tlv::TlvDecode;
-use deposits_core::types::{compute_deposit_id, TransferFeeSchedule};
+use crate::forward::{
+    carry_routes, complete_request, now_unix, sign_lock, Chains, Forwarder, LedgerSide,
+    LockOutcome, Opening, Route, RouteLock, RouteState, Views,
+};
+use deposits_core::types::{compute_deposit_id, PendingTransfer};
 use deposits_nostr::{SwapAdvertisement, SwapRequest, SwapResponse};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{derive_secret_key, derive_secret_key_at_index, parse_config, NostrTransportBuilder};
 
 // ────────────────────────── HTLC execution helpers ──────────────────────────
-
-fn default_operator_fee(amount_msats: u64) -> u64 {
-    let sched = TransferFeeSchedule::default();
-    sched
-        .fixed_msats
-        .saturating_add(amount_msats.saturating_mul(sched.rate_bps as u64) / 10_000)
-}
 
 async fn current_block_for(
     transport: &deposits_nostr::NostrTransport,
@@ -51,107 +50,104 @@ fn configure_swap_response_filter(
     transport.clear_response_subscription();
 }
 
-/// Submit a TransferLock via the operator. Returns the transfer_id.
-async fn submit_transfer_lock(
-    transport: &deposits_nostr::NostrTransport,
-    ledger_id: &str,
-    source_sk: &bitcoin::secp256k1::SecretKey,
-    source_deposit_id: [u8; 16],
-    dest_deposit_id: [u8; 16],
-    amount_msats: u64,
-    operator_fee_msats: u64,
-    completion_script: &str,
-    timeout_height: u32,
-) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    use bitcoin::secp256k1::rand::rngs::OsRng;
-    use bitcoin::secp256k1::rand::RngCore;
+/// How long a swap's two locks are open, in blocks. The taker holds the preimage, so it locks
+/// first and for longer: the maker's lock ends [`SWAP_LEFT_BLOCKS`] before the taker's does, which
+/// is the time the maker has to claim with what the taker reveals at the last moment.
+const SWAP_LEFT_BLOCKS: u32 = 144;
+const SWAP_RIGHT_BLOCKS: u32 = 288;
 
-    let mut transfer_nonce = [0u8; 32];
-    OsRng.fill_bytes(&mut transfer_nonce);
-    let mut transfer_id = [0u8; 32];
-    OsRng.fill_bytes(&mut transfer_id);
+/// What `ad` charges for a swap of `amount_msats`.
+fn swap_fee(ad: &SwapAdvertisement, amount_msats: u64) -> u64 {
+    let part = amount_msats as u128 * ad.fee_rate_bps as u128 / 10_000;
+    ad.fee_fixed_msats
+        .saturating_add(part.try_into().unwrap_or(u64::MAX))
+}
 
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
-    let proto = deposits_core::messages::LedgerOperation::TransferLock {
-        transfer_nonce,
-        source_deposit_id,
-        destination_deposit_id: dest_deposit_id,
-        amount: amount_msats,
-        fee: operator_fee_msats,
-        completion_script: completion_script.to_string(),
-        timeout_height,
-        transfer_id,
-        nonce: op_nonce,
-        expiry: op_expiry,
-        witness: deposits_core::types::DescriptorWitness::new(),
-        commitment: None,
-    };
-    let signed = deposits_core::signing::sign_op(proto, source_sk)
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
+/// The start of an id, to show. It may be anything a stranger sent.
+fn short(id: &str) -> &str {
+    id.get(..16).unwrap_or(id)
+}
+
+/// The ledgers of a swap, read and asked as the wallet reads and asks.
+struct SwapLedgers {
+    transport: std::sync::Arc<deposits_nostr::NostrTransport>,
+    views: Views,
+}
+
+impl SwapLedgers {
+    async fn ask(&self, ledger: &str, action: &str, req: serde_json::Value) -> Result<(), String> {
+        let id = self.transport.request(ledger, action, req).await;
+        let id = id.map_err(|e| e.to_string())?;
+        let resp = self.transport.wait_for_response(&id, 15_000).await;
+        let resp = resp.map_err(|e| format!("{action}: {e}"))?;
+        if resp.success {
+            Ok(())
+        } else {
+            Err(format!("{action}: {}", resp.error.unwrap_or_default()))
         }
-        _ => unreachable!("sign_op preserves variant"),
-    };
-
-    let params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(source_deposit_id),
-        "destination_deposit_id": hex::encode(dest_deposit_id),
-        "amount": amount_msats,
-        "fee": operator_fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
-
-    let req_id = transport
-        .request(ledger_id, "transfer_lock", params)
-        .await?;
-    let resp = transport.wait_for_response(&req_id, 10_000).await?;
-    if !resp.success {
-        return Err(format!(
-            "transfer_lock rejected: {}",
-            resp.error.as_deref().unwrap_or("unknown")
-        )
-        .into());
     }
-    Ok(transfer_id)
 }
 
-async fn submit_transfer_complete(
+impl LedgerSide for SwapLedgers {
+    async fn outcome(&self, ledger_id: &str, transfer_id: &[u8; 32]) -> LockOutcome {
+        self.views.outcome(ledger_id, transfer_id).await
+    }
+    async fn own_lock(
+        &self,
+        ledger_id: &str,
+        source: &[u8; 16],
+        script: &str,
+    ) -> Result<Option<[u8; 32]>, String> {
+        self.views.own_lock(ledger_id, source, script).await
+    }
+    async fn send_lock(&self, ledger_id: &str, request: serde_json::Value) -> Result<(), String> {
+        self.ask(ledger_id, "transfer_lock", request).await
+    }
+    async fn send_complete(
+        &self,
+        ledger_id: &str,
+        transfer_id: &[u8; 32],
+        opening: Opening,
+    ) -> Result<(), String> {
+        let request = complete_request(transfer_id, opening);
+        self.ask(ledger_id, "transfer_complete", request).await
+    }
+}
+
+impl Chains for SwapLedgers {
+    async fn refresh(&self, ledger_id: &str) {
+        self.views.refresh(&self.transport, ledger_id).await;
+    }
+    async fn pending_to(&self, ledger_id: &str, deposit: &[u8; 16]) -> Vec<PendingTransfer> {
+        self.views.pending_to(ledger_id, deposit).await
+    }
+}
+
+/// Read `ledger_id` until `found` finds what it looks for on its verified chain.
+async fn watch_for<T>(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
-    transfer_id: [u8; 32],
-    preimage: [u8; 32],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let params = serde_json::json!({
-        "transfer_id": hex::encode(transfer_id),
-        "preimage": hex::encode(preimage),
-    });
-    let req_id = transport
-        .request(ledger_id, "transfer_complete", params)
-        .await?;
-    let resp = transport.wait_for_response(&req_id, 10_000).await?;
-    if !resp.success {
-        return Err(format!(
-            "transfer_complete rejected: {}",
-            resp.error.as_deref().unwrap_or("unknown")
-        )
-        .into());
+    timeout_sec: u64,
+    found: impl Fn(&super::view::LedgerView) -> Option<T>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
+    let mut view = super::ledger_view(transport, ledger_id).await;
+    loop {
+        if let Some(it) = found(&view) {
+            return Ok(it);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "not on {}... after {timeout_sec} s ({})",
+                short(ledger_id),
+                view.standing()
+            )
+            .into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        view.refresh(transport).await;
     }
-    Ok(())
 }
-
-/// How many blocks short of the agreed timeout a counterparty's lock may be (the time it took
-/// to lock, and the operator's view of the tip).
-const SWAP_TIMEOUT_SLACK: u32 = 12;
 
 /// Poll `ledger_id` until its verified chain holds a pending lock matching (hash, dest, amount),
 /// returning its transfer_id. The caller reveals its preimage against this (or locks its own
@@ -173,24 +169,10 @@ pub async fn watch_for_lock(
         expected_amount,
         min_timeout_height,
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
-    let mut view = super::ledger_view(transport, ledger_id).await;
-    loop {
-        let lock = view.pending_lock(|t| agreed.accepts(t));
-        if let Some(transfer_id) = lock {
-            return Ok(transfer_id);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(format!(
-                "timeout waiting for transfer_lock on {} ({})",
-                &ledger_id[..16],
-                view.standing()
-            )
-            .into());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        view.refresh(transport).await;
-    }
+    watch_for(transport, ledger_id, timeout_sec, |view| {
+        view.pending_lock(|t| agreed.accepts(t))
+    })
+    .await
 }
 
 /// Poll `ledger_id` for the TransferComplete of `transfer_id` on its verified chain, and
@@ -201,42 +183,10 @@ pub async fn watch_for_reveal(
     transfer_id: [u8; 32],
     timeout_sec: u64,
 ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
-    let mut view = super::ledger_view(transport, ledger_id).await;
-    loop {
-        if let Some(preimage) = view.revealed(&transfer_id) {
-            return Ok(preimage);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(format!(
-                "timeout waiting for TransferComplete on {} ({})",
-                &ledger_id[..16],
-                view.standing()
-            )
-            .into());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        view.refresh(transport).await;
-    }
-}
-
-/// Find a deposit record whose computed deposit_id matches `target`.
-fn find_deposit_by_id<'a>(
-    deposits: &'a [serde_json::Value],
-    config: &super::WalletConfig,
-    target: [u8; 16],
-) -> Option<&'a serde_json::Value> {
-    deposits.iter().find(|d| {
-        let key_index = d.get("key_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let sk = match derive_secret_key_at_index(&config.seed, config.network, key_index) {
-            Ok(k) => k,
-            Err(_) => return false,
-        };
-        let secp = bitcoin::secp256k1::Secp256k1::new();
-        let pk = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &sk).public_key();
-        let descriptor = format!("pk({})", hex::encode(pk.serialize()));
-        compute_deposit_id(&descriptor) == target
+    watch_for(transport, ledger_id, timeout_sec, |view| {
+        view.revealed(&transfer_id)
     })
+    .await
 }
 
 /// Publish a SwapAdvertisement from one of this wallet's deposits.
@@ -577,13 +527,14 @@ pub async fn swap_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 ///          --relay <url>
 ///
 /// Sends an ephemeral Kind 20103 swap_request to the ad's author, then waits
-/// for a Kind 20104 response. This phase only negotiates — the HTLC execution
-/// is wired in separately.
+/// for a Kind 20104 response, locks to the maker, and claims once the maker has locked.
 pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use bitcoin::hashes::{sha256, Hash};
     use bitcoin::secp256k1::rand::rngs::OsRng;
     use bitcoin::secp256k1::rand::RngCore;
 
+    let (lock_opts, args) = super::locks::LockOptions::take(args)?;
+    let args = &args[..];
     let mut ad_prefix: Option<String> = None;
     let mut amount_sats: Option<u64> = None;
     let mut from_alias: Option<String> = None;
@@ -799,7 +750,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     println!("Waiting for maker response (timeout {}ms)...", timeout_ms);
 
     let resp = transport
-        .wait_for_swap_response(&mut rx, &req_event_id, timeout_ms)
+        .wait_for_swap_response(&mut rx, &ad.maker_pubkey, &req_event_id, timeout_ms)
         .await?;
 
     println!();
@@ -809,80 +760,114 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         return Ok(());
     }
 
-    println!("ACCEPTED");
-    println!(
-        "  Fee: {} msats, timeouts: left +{} / right +{} blocks",
-        resp.fee_msats, resp.timeout_left_blocks, resp.timeout_right_blocks
-    );
-    let maker_dest_hex = resp
+    let maker_dest_id: [u8; 16] = resp
         .maker_dest_deposit_id
         .as_deref()
-        .ok_or("maker did not supply maker_dest_deposit_id")?;
-    let maker_dest_bytes = hex::decode(maker_dest_hex)?;
-    if maker_dest_bytes.len() != 16 {
-        return Err("maker_dest_deposit_id must be 32 hex chars".into());
+        .and_then(|id| hex::decode(id).ok()?.try_into().ok())
+        .ok_or("maker_dest_deposit_id must be 32 hex chars")?;
+    if resp.fee_msats > swap_fee(&ad, amount_msats) {
+        return Err(format!(
+            "the maker asks {} msats where its ad says {}; nothing was locked",
+            resp.fee_msats,
+            swap_fee(&ad, amount_msats)
+        )
+        .into());
     }
-    let mut maker_dest_id = [0u8; 16];
-    maker_dest_id.copy_from_slice(&maker_dest_bytes);
-
     // Configure the response filter so subsequent transfer_lock /
     // transfer_complete calls (on both legs) are deliverable.
     configure_swap_response_filter(&transport, &ad.source_ledger, &from_ledger);
+    // The maker's ledger must be one we can read before anything is locked: its lock counts only
+    // as that ledger's verified chain shows it.
+    super::ledger_view(&transport, &ad.source_ledger)
+        .await
+        .require("the maker's lock")?;
+    let left_block = current_block_for(&transport, &ad.source_ledger).await?;
+    let right_view = super::ledger_view(&transport, &from_ledger).await;
+    right_view.require("the lock")?;
+    let tip = current_block_for(&transport, &from_ledger)
+        .await?
+        .max(left_block);
+    let right_amount = amount_msats.saturating_add(resp.fee_msats);
+    let operator_fee = super::payments::transfer_fee(&right_view, &from_deposit_id, right_amount);
+    let right_timeout = tip.saturating_add(resp.timeout_right_blocks);
 
-    // ── 1/3: wait for maker's lock on the ad's source ledger ──
+    println!("ACCEPTED");
+    super::locks::LockTerms {
+        amount_msats: right_amount,
+        service_fee_msats: resp.fee_msats,
+        operator_fee_msats: operator_fee,
+        tip,
+        timeout: right_timeout,
+    }
+    .agree(&lock_opts)?;
     println!();
-    println!(
-        "[1/3] waiting for maker to lock on source ledger ({}...)",
-        &ad.source_ledger[..12]
-    );
-    let left_transfer_id = watch_for_lock(
-        &transport,
-        &ad.source_ledger,
-        &hex::encode(hash.as_byte_array()),
-        recv_deposit_id,
-        amount_msats,
-        // as agreed, less a dozen blocks for the time the maker took to lock
-        current_block_for(&transport, &ad.source_ledger)
-            .await?
-            .saturating_add(resp.timeout_left_blocks.saturating_sub(SWAP_TIMEOUT_SLACK)),
-        120,
-    )
-    .await?;
-    println!("      locked: {}...", &hex::encode(left_transfer_id)[..16]);
 
-    // ── 2/3: lock on our source ledger ──
+    // ── 1/3: we lock first. We hold the preimage, so the maker cannot claim before we reveal. ──
     println!(
-        "[2/3] locking {} sats on our source ledger ({}...)",
-        (amount_msats + resp.fee_msats) / 1000,
+        "[1/3] locking {} msats on our source ledger ({}...)",
+        right_amount,
         &from_ledger[..12]
     );
-    let right_amount = amount_msats.saturating_add(resp.fee_msats);
-    let right_operator_fee = default_operator_fee(right_amount);
-    let right_block = current_block_for(&transport, &from_ledger).await?;
-    let right_timeout = right_block.saturating_add(resp.timeout_right_blocks);
-
-    let hash_hex = hex::encode(hash.as_byte_array());
-    let completion_script = format!("sha256({})", hash_hex);
-    let right_transfer_id = submit_transfer_lock(
-        &transport,
-        &from_ledger,
-        &from_sk,
+    let from_key = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &from_sk);
+    let script = format!("sha256({})", hex::encode(hash.as_byte_array()));
+    let lock = sign_lock(
+        &from_key,
         from_deposit_id,
         maker_dest_id,
         right_amount,
-        right_operator_fee,
-        &completion_script,
+        operator_fee,
+        script.clone(),
         right_timeout,
-    )
-    .await?;
-    println!("      locked: {}...", &hex::encode(right_transfer_id)[..16]);
+        (tip, tip + crate::forward::LEG2_LANDS_WITHIN),
+    )?;
+    let sent = transport.request(&from_ledger, "transfer_lock", lock.request);
+    let answer = match sent.await {
+        Ok(id) => transport.wait_for_response(&id, 10_000).await,
+        Err(e) => Err(e),
+    };
+    match answer {
+        Ok(r) if r.success => {}
+        // It may be on the ledger all the same; if it is not, the maker will not lock.
+        Ok(r) => println!("      refused: {}", r.error.unwrap_or_default()),
+        Err(e) => println!("      not confirmed: {e}"),
+    }
+
+    // ── 2/3: wait for the maker's lock on the ad's source ledger ──
+    println!(
+        "[2/3] waiting for maker to lock on source ledger ({}...)",
+        &ad.source_ledger[..12]
+    );
+    let agreed = super::locks::AgreedLock::forwarded(
+        recv_deposit_id,
+        script,
+        amount_msats,
+        tip,
+        right_timeout,
+    );
+    let left_transfer_id = watch_for(&transport, &ad.source_ledger, 180, |view| {
+        view.pending_lock(|t| agreed.accepts(t))
+    })
+    .await
+    .map_err(|e| {
+        format!(
+            "the maker has not locked: {e}. Nothing was revealed, so it cannot claim; our lock \
+             goes back at block {right_timeout}"
+        )
+    })?;
+    println!("      locked: {}...", &hex::encode(left_transfer_id)[..16]);
 
     // ── 3/3: reveal preimage on source ledger, claiming maker's lock ──
     println!(
         "[3/3] revealing preimage on source ledger ({}...)",
         &ad.source_ledger[..12]
     );
-    submit_transfer_complete(&transport, &ad.source_ledger, left_transfer_id, preimage).await?;
+    super::payments::claim(
+        &transport,
+        &ad.source_ledger,
+        &left_transfer_id,
+        Opening::Preimage(preimage),
+    )
+    .await?;
 
     println!();
     println!(
@@ -952,23 +937,72 @@ pub async fn swap_listen(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         _ => "unknown",
     };
 
-    // Index our ads by event_id for fast lookup on each request.
     let all_ads = transport.fetch_swap_advertisements(network_str).await?;
     let our_ads: Vec<SwapAdvertisement> = all_ads
         .into_iter()
         .filter(|a| a.maker_pubkey == our_pubkey_hex)
         .collect();
 
-    if our_ads.is_empty() {
+    // Our deposits, with their keys: the ledgers we can swap on.
+    let mut keys = HashMap::new();
+    for d in &deposits {
+        let Some(ledger) = d.get("ledger_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let index = d.get("key_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let sk = derive_secret_key_at_index(&config.seed, config.network, index)?;
+        let key = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &sk);
+        let id = compute_deposit_id(&format!("pk({})", key.public_key()));
+        keys.insert((ledger.to_string(), id), key);
+    }
+    let mut ledger_ids: Vec<String> = keys.keys().map(|(l, _)| l.clone()).collect();
+    ledger_ids.sort();
+    ledger_ids.dedup();
+    transport.set_response_ledger_filter(ledger_ids.clone());
+
+    let forwarder = Arc::new(Forwarder::open(
+        config.data_dir.join("swap-state.json"),
+        SWAP_LEFT_BLOCKS,
+        keys.clone(),
+    )?);
+    let resumed = forwarder.live().len();
+    if our_ads.is_empty() && resumed == 0 {
         return Err("No swap advertisements published from this wallet. Publish one first with swap-advertise.".into());
     }
+    if resumed > 0 {
+        println!("swap-listen: going on with {resumed} swap(s)");
+    }
+    let maker = Maker {
+        ads: our_ads,
+        deposits: keys.into_keys().collect(),
+        forwarder: forwarder.clone(),
+        ledgers: Arc::new(SwapLedgers {
+            views: Views::read(&transport, &ledger_ids, &config.data_dir).await,
+            transport: transport.clone(),
+        }),
+    };
+    let for_tip = transport.clone();
+    let carrying = tokio::spawn(carry_routes(
+        forwarder.clone(),
+        maker.ledgers.clone(),
+        move |ledgers| {
+            let transport = for_tip.clone();
+            async move {
+                let mut tip = None;
+                for id in &ledgers {
+                    tip = tip.max(current_block_for(&transport, id).await.ok());
+                }
+                tip
+            }
+        },
+    ));
 
     let mut rx = transport.create_notification_receiver();
     transport.subscribe_swap_requests(&our_pubkey_hex).await?;
 
     println!(
         "swap-listen: {} of our ad(s) visible, listening for requests as {}...",
-        our_ads.len(),
+        maker.ads.len(),
         &our_pubkey_hex[..16]
     );
 
@@ -980,7 +1014,7 @@ pub async fn swap_listen(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             .await
             .unwrap_or(None);
         if let Some(req) = maybe_req {
-            handle_swap_request(&transport, &our_ads, &deposits, &config, &req).await;
+            maker.handle(&req).await;
             if once {
                 break;
             }
@@ -989,35 +1023,41 @@ pub async fn swap_listen(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             break;
         }
     }
+    // --once: a swap taken on is carried to its end.
+    while !forwarder.live().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    carrying.abort();
 
     Ok(())
 }
 
-async fn handle_swap_request(
-    transport: &std::sync::Arc<deposits_nostr::NostrTransport>,
-    our_ads: &[SwapAdvertisement],
-    deposits: &[serde_json::Value],
-    config: &super::WalletConfig,
-    req: &SwapRequest,
-) {
-    println!();
-    println!(
-        "[request {}] from {}...",
-        &req.event_id[..16],
-        &req.taker_pubkey[..16]
-    );
-    println!("  ad:     {}...", &req.swap_ad_event_id[..16]);
-    println!("  amount: {} msats", req.amount_msats);
-    println!(
-        "  taker source ledger: {}...",
-        &req.taker_source_ledger[..16]
-    );
+struct Maker {
+    ads: Vec<SwapAdvertisement>,
+    /// Our deposits: ledger and id.
+    deposits: Vec<(String, [u8; 16])>,
+    forwarder: Arc<Forwarder>,
+    ledgers: Arc<SwapLedgers>,
+}
 
-    let reject = |reason: &str| {
-        let resp = SwapResponse {
+impl Maker {
+    async fn handle(&self, req: &SwapRequest) {
+        println!();
+        println!(
+            "[request {}] from {}...",
+            short(&req.event_id),
+            short(&req.taker_pubkey)
+        );
+        println!("  ad:     {}...", short(&req.swap_ad_event_id));
+        println!("  amount: {} msats", req.amount_msats);
+        println!(
+            "  taker source ledger: {}...",
+            short(&req.taker_source_ledger)
+        );
+        let mut resp = SwapResponse {
             request_event_id: req.event_id.clone(),
             accepted: false,
-            reason: Some(reason.to_string()),
+            reason: None,
             maker_dest_deposit_id: None,
             timeout_left_blocks: 0,
             timeout_right_blocks: 0,
@@ -1025,302 +1065,118 @@ async fn handle_swap_request(
             event_id: String::new(),
             timestamp: 0,
         };
-        (resp, reason.to_string())
-    };
-
-    // Match to one of our ads.
-    let ad = match our_ads.iter().find(|a| a.event_id == req.swap_ad_event_id) {
-        Some(a) => a,
-        None => {
-            let (resp, msg) = reject("no matching ad (stale or replaced?)");
-            println!("  → REJECT: {}", msg);
-            let _ = transport
-                .publish_swap_response(&req.taker_pubkey, &resp)
-                .await;
-            return;
-        }
-    };
-
-    // Limits.
-    if ad.min_swap_msats > 0 && req.amount_msats < ad.min_swap_msats {
-        let (resp, msg) = reject("amount below ad minimum");
-        println!("  → REJECT: {}", msg);
-        let _ = transport
-            .publish_swap_response(&req.taker_pubkey, &resp)
-            .await;
-        return;
-    }
-    if ad.max_swap_msats > 0 && req.amount_msats > ad.max_swap_msats {
-        let (resp, msg) = reject("amount above ad maximum");
-        println!("  → REJECT: {}", msg);
-        let _ = transport
-            .publish_swap_response(&req.taker_pubkey, &resp)
-            .await;
-        return;
-    }
-    if req.amount_msats > ad.available_msats {
-        let (resp, msg) = reject("amount exceeds ad availability");
-        println!("  → REJECT: {}", msg);
-        let _ = transport
-            .publish_swap_response(&req.taker_pubkey, &resp)
-            .await;
-        return;
-    }
-
-    // Find our deposit on taker's source ledger — that's where we receive.
-    // Skip the taker's own source deposit (would collapse the swap to a no-op).
-    let taker_source_id_hex = req.taker_source_deposit_id.as_str();
-    let maker_dest = deposits.iter().find(|d| {
-        let ledger_match =
-            d.get("ledger_id").and_then(|v| v.as_str()) == Some(&req.taker_source_ledger);
-        let our_did = crate::wallet_cli::deposit_record_identity(d)
-            .map(|(_, id)| id)
-            .unwrap_or_default();
-        ledger_match && our_did != taker_source_id_hex
-    });
-    let maker_dest = match maker_dest {
-        Some(d) => d,
-        None => {
-            let (resp, msg) = reject("no deposit on taker's source ledger to receive on");
-            println!("  → REJECT: {}", msg);
-            let _ = transport
-                .publish_swap_response(&req.taker_pubkey, &resp)
-                .await;
-            return;
-        }
-    };
-    let maker_dest_key_index = maker_dest
-        .get("key_index")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let maker_dest_sk =
-        match derive_secret_key_at_index(&config.seed, config.network, maker_dest_key_index) {
-            Ok(k) => k,
-            Err(_) => {
-                let (resp, msg) = reject("failed to derive maker dest key");
-                println!("  → REJECT: {}", msg);
-                let _ = transport
-                    .publish_swap_response(&req.taker_pubkey, &resp)
-                    .await;
-                return;
+        match self.take(req).await {
+            Ok(route) => {
+                println!(
+                    "  → ACCEPT (fee {} msats, left +{SWAP_LEFT_BLOCKS} / right \
+                     +{SWAP_RIGHT_BLOCKS}); waiting for the taker's lock",
+                    route.fee_msats
+                );
+                resp.accepted = true;
+                resp.maker_dest_deposit_id = Some(hex::encode(route.ours_in));
+                resp.timeout_left_blocks = SWAP_LEFT_BLOCKS;
+                resp.timeout_right_blocks = SWAP_RIGHT_BLOCKS;
+                resp.fee_msats = route.fee_msats;
             }
-        };
-    let secp = bitcoin::secp256k1::Secp256k1::new();
-    let maker_dest_pk =
-        bitcoin::secp256k1::Keypair::from_secret_key(&secp, &maker_dest_sk).public_key();
-    let maker_dest_descriptor = format!("pk({})", hex::encode(maker_dest_pk.serialize()));
-    let maker_dest_id = compute_deposit_id(&maker_dest_descriptor);
-
-    // Fee = fixed + amount * rate_bps / 10000
-    let fee_msats = ad
-        .fee_fixed_msats
-        .saturating_add(req.amount_msats.saturating_mul(ad.fee_rate_bps as u64) / 10_000);
-
-    // Timeouts: left leg shorter (maker's lock), right leg longer (taker's).
-    // Default: 144 blocks for left, 288 blocks for right (~1 and ~2 days on main;
-    // trivially fast on regtest). Safe under the protocol's 1008-block cap.
-    let timeout_left_blocks: u32 = 144;
-    let timeout_right_blocks: u32 = 288;
-
-    let resp = SwapResponse {
-        request_event_id: req.event_id.clone(),
-        accepted: true,
-        reason: None,
-        maker_dest_deposit_id: Some(hex::encode(maker_dest_id)),
-        timeout_left_blocks,
-        timeout_right_blocks,
-        fee_msats,
-        event_id: String::new(),
-        timestamp: 0,
-    };
-
-    match transport
-        .publish_swap_response(&req.taker_pubkey, &resp)
-        .await
-    {
-        Ok(rid) => println!(
-            "  → ACCEPT (fee {} msats, left +{} / right +{}): response {}",
-            fee_msats,
-            timeout_left_blocks,
-            timeout_right_blocks,
-            &rid[..16]
-        ),
-        Err(e) => {
-            println!("  → ACCEPT failed to publish: {}", e);
-            return;
+            Err(why) => {
+                println!("  → REJECT: {why}");
+                resp.reason = Some(why);
+            }
         }
-    }
-
-    // ── Maker-side HTLC execution ──
-    // Run in a spawned task so the listener can keep accepting new requests
-    // concurrently.
-    let transport = std::sync::Arc::clone(transport);
-    let ad = ad.clone();
-    let req = req.clone();
-    let config = config.clone();
-    let maker_source_sk = match derive_ad_source_sk(&ad, deposits, &config) {
-        Ok(k) => k,
-        Err(e) => {
-            println!("  execution error: {}", e);
-            return;
-        }
-    };
-    let ad_source_deposit_bytes = match hex::decode(&ad.source_deposit_id) {
-        Ok(b) if b.len() == 16 => {
-            let mut out = [0u8; 16];
-            out.copy_from_slice(&b);
-            out
-        }
-        _ => {
-            println!("  execution error: ad.source_deposit_id malformed");
-            return;
-        }
-    };
-    let taker_dest_id = match hex::decode(&req.taker_dest_deposit_id) {
-        Ok(b) if b.len() == 16 => {
-            let mut out = [0u8; 16];
-            out.copy_from_slice(&b);
-            out
-        }
-        _ => {
-            println!("  execution error: req.taker_dest_deposit_id malformed");
-            return;
-        }
-    };
-
-    tokio::spawn(async move {
-        if let Err(e) = execute_maker_swap(
-            &transport,
-            &ad,
-            &req,
-            &maker_source_sk,
-            ad_source_deposit_bytes,
-            taker_dest_id,
-            maker_dest_id,
-            timeout_left_blocks,
-            fee_msats,
-        )
-        .await
-        {
-            println!(
-                "  maker execution failed ({}...): {}",
-                &req.event_id[..16],
-                e
-            );
-        } else {
-            println!("  swap {} completed on maker side", &req.event_id[..16]);
-        }
-    });
-}
-
-/// Look up the maker's source deposit secret key from `deposits.json` by
-/// matching against `ad.source_deposit_id`.
-fn derive_ad_source_sk(
-    ad: &SwapAdvertisement,
-    deposits: &[serde_json::Value],
-    config: &super::WalletConfig,
-) -> Result<bitcoin::secp256k1::SecretKey, Box<dyn std::error::Error + Send + Sync>> {
-    let target_bytes = hex::decode(&ad.source_deposit_id)
-        .map_err(|e| format!("bad source_deposit_id hex: {}", e))?;
-    if target_bytes.len() != 16 {
-        return Err("source_deposit_id must be 32 hex chars".into());
-    }
-    let mut target = [0u8; 16];
-    target.copy_from_slice(&target_bytes);
-
-    let dep = find_deposit_by_id(deposits, config, target)
-        .ok_or("maker's source deposit not found in wallet deposits.json")?;
-    let key_index = dep.get("key_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    derive_secret_key_at_index(&config.seed, config.network, key_index)
-        .map_err(|e| format!("key derivation: {}", e).into())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_maker_swap(
-    transport: &deposits_nostr::NostrTransport,
-    ad: &SwapAdvertisement,
-    req: &SwapRequest,
-    maker_source_sk: &bitcoin::secp256k1::SecretKey,
-    maker_source_deposit_id: [u8; 16],
-    taker_dest_deposit_id: [u8; 16],
-    maker_dest_deposit_id: [u8; 16],
-    timeout_left_blocks: u32,
-    _fee_msats: u64,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let completion_script = format!("sha256({})", req.hash_hex);
-
-    // Configure the response filter up-front to cover both legs.
-    configure_swap_response_filter(transport, &ad.source_ledger, &req.taker_source_ledger);
-
-    // ── 1/4: lock on LEFT (our source ledger) ──
-    let left_block = current_block_for(transport, &ad.source_ledger)
-        .await
-        .map_err(|e| format!("fetch left block: {}", e))?;
-    let left_timeout = left_block.saturating_add(timeout_left_blocks);
-    let left_operator_fee = default_operator_fee(req.amount_msats);
-
-    let left_transfer_id = submit_transfer_lock(
-        transport,
-        &ad.source_ledger,
-        maker_source_sk,
-        maker_source_deposit_id,
-        taker_dest_deposit_id,
-        req.amount_msats,
-        left_operator_fee,
-        &completion_script,
-        left_timeout,
-    )
-    .await
-    .map_err(|e| format!("lock left: {}", e))?;
-    println!(
-        "  [{}...] maker locked left leg {} sats, tx {}...",
-        &req.event_id[..16],
-        req.amount_msats / 1000,
-        &hex::encode(left_transfer_id)[..16]
-    );
-
-    // ── 2/4: wait for taker's lock on RIGHT ──
-    let right_amount = req.amount_msats.saturating_add(_fee_msats);
-    let right_transfer_id = watch_for_lock(
-        transport,
-        &req.taker_source_ledger,
-        &req.hash_hex,
-        maker_dest_deposit_id,
-        right_amount,
-        current_block_for(transport, &req.taker_source_ledger)
+        let transport = &self.ledgers.transport;
+        if let Err(e) = transport
+            .publish_swap_response(&req.taker_pubkey, &resp)
             .await
-            .map_err(|e| format!("fetch right block: {}", e))?
-            // it must outlast our own lock on the left, which the taker may claim at its last
-            // block, by long enough for us to claim this one with what that reveals
-            .saturating_add(timeout_left_blocks.saturating_add(SWAP_TIMEOUT_SLACK)),
-        180,
-    )
-    .await
-    .map_err(|e| format!("watch right lock: {}", e))?;
-    println!(
-        "  [{}...] taker locked right leg {} sats, tx {}...",
-        &req.event_id[..16],
-        right_amount / 1000,
-        &hex::encode(right_transfer_id)[..16]
-    );
+        {
+            println!("  answer failed to publish: {e}");
+        }
+    }
 
-    // ── 3/4: wait for taker to reveal preimage on LEFT ──
-    let preimage = watch_for_reveal(transport, &ad.source_ledger, left_transfer_id, 180)
-        .await
-        .map_err(|e| format!("watch left reveal: {}", e))?;
-    println!(
-        "  [{}...] taker revealed preimage, claiming right leg",
-        &req.event_id[..16]
-    );
+    /// Take the swap on: from here it is carried as a route ([`crate::forward`]), in which the
+    /// taker pays us `amount + fee` on its ledger before we pay it `amount` on ours.
+    async fn take(&self, req: &SwapRequest) -> Result<Route, String> {
+        let ad = self
+            .ads
+            .iter()
+            .find(|a| a.event_id == req.swap_ad_event_id)
+            .ok_or("no matching ad (stale or replaced?)")?;
+        if ad.expires_at != 0 && ad.expires_at < now_unix() {
+            return Err("the ad has expired".into());
+        }
+        if req.amount_msats == 0 || req.amount_msats < ad.min_swap_msats {
+            return Err("amount below ad minimum".into());
+        }
+        if ad.max_swap_msats > 0 && req.amount_msats > ad.max_swap_msats {
+            return Err("amount above ad maximum".into());
+        }
+        let id = |hex: &str| -> Option<[u8; 16]> { hex::decode(hex).ok()?.try_into().ok() };
+        let ours_out = id(&ad.source_deposit_id).ok_or("malformed ad")?;
+        if !self
+            .deposits
+            .contains(&(ad.source_ledger.clone(), ours_out))
+        {
+            return Err("the ad's deposit is not in this wallet".into());
+        }
+        let dest_deposit = id(&req.taker_dest_deposit_id).ok_or("malformed deposit id")?;
+        let hash = hex::decode(&req.hash_hex).ok();
+        let hash = hash
+            .and_then(|h| h.try_into().ok())
+            .ok_or("malformed hash")?;
+        if req.taker_source_ledger == ad.source_ledger {
+            return Err("both sides of the swap are on one ledger".into());
+        }
+        // Our deposit on the taker's ledger, where we are paid. Not the one the taker pays from
+        // (a swap with ourselves).
+        let taker_source = id(&req.taker_source_deposit_id);
+        let (_, ours_in) = self
+            .deposits
+            .iter()
+            .find(|(l, d)| *l == req.taker_source_ledger && Some(*d) != taker_source)
+            .ok_or("no deposit on taker's source ledger to receive on")?;
 
-    // ── 4/4: claim right leg using the revealed preimage ──
-    submit_transfer_complete(
-        transport,
-        &req.taker_source_ledger,
-        right_transfer_id,
-        preimage,
-    )
-    .await
-    .map_err(|e| format!("complete right: {}", e))?;
-    Ok(())
+        // Out of the ad: what it offers less what earlier swaps took. One only asked for takes
+        // nothing: asking is free, and anyone could use the ad up.
+        let taken: u64 = {
+            let routes = self.forwarder.routes.lock().unwrap();
+            let same = |r: &&Route| {
+                (&r.dest, r.ours_out) == (&ad.source_ledger, ours_out)
+                    && r.created_at >= ad.timestamp
+                    && !matches!(r.state, RouteState::Requested | RouteState::Failed(_))
+            };
+            let taken = routes.values().filter(same).map(|r| r.forward_msats());
+            taken.fold(0, u64::saturating_add)
+        };
+        if req.amount_msats.saturating_add(taken) > ad.available_msats {
+            return Err("amount exceeds ad availability".into());
+        }
+        let views = &self.ledgers.views;
+        self.ledgers.refresh(&ad.source_ledger).await;
+        let (fixed, bps) = views
+            .transfer_fees(&ad.source_ledger, &ours_out)
+            .await
+            .ok_or("the ad's ledger cannot be read")?;
+        let part = (req.amount_msats as u128 * bps as u128 / 10_000) as u64;
+        let leg2_fee_msats = fixed.saturating_add(part);
+        let available = views.available(&ad.source_ledger, &ours_out).await;
+        if req.amount_msats.saturating_add(leg2_fee_msats) > available.unwrap_or(0) {
+            return Err("insufficient balance".into());
+        }
+        let fee_msats = swap_fee(ad, req.amount_msats);
+        self.forwarder.register(Route {
+            source: req.taker_source_ledger.clone(),
+            dest: ad.source_ledger.clone(),
+            ours_in: *ours_in,
+            ours_out,
+            dest_deposit,
+            amount_msats: req
+                .amount_msats
+                .checked_add(fee_msats)
+                .ok_or("amount out of range")?,
+            fee_msats,
+            leg2_fee_msats,
+            lock: RouteLock::Htlc { hash },
+            created_at: now_unix(),
+            state: RouteState::Requested,
+        })
+    }
 }
