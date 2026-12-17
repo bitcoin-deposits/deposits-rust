@@ -29,6 +29,30 @@ fn one(s: &Spread, by: &Keypair, seq: u64, linked: bool) -> SignedLedgerUpdate {
     c.updates.pop().unwrap()
 }
 
+/// Publish `u`, and wait until every member reads it off the relay: a publisher is not told that the
+/// relay holds it, and a sweep before it does is no attack.
+async fn put(s: &Spread, u: &SignedLedgerUpdate) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    s.publish(&s.ms[0], u).await;
+    let content = STANDARD.encode(u.tlv_encode());
+    let at = nostr_sdk::Filter::new()
+        .kind(nostr_sdk::Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
+        .custom_tag(crate::nostr::TAG_SEQUENCE, [u.sequence_number.to_string()]);
+    for m in &s.ms {
+        let mut tries = 0;
+        loop {
+            let read = crate::nostr::read_whole(m.node.nostr.fetch_client(), &at, 100, 1 << 20).await;
+            if read.is_ok_and(|r| r.events.iter().any(|e| e.content == content)) {
+                break;
+            }
+            tries += 1;
+            assert!(tries < 100, "the relay never held it");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
 /// How many of the members hold a dispute of their own after the sweep.
 async fn disputing(s: &Spread) -> usize {
     let mut n = 0;
@@ -79,7 +103,7 @@ async fn an_operator_does_not_sign_its_expiry_dispute_away() {
         ("next, following the tip, cosigned by nobody", 1, true),
     ] {
         let s = Spread::new().await;
-        s.publish(&s.ms[0], &one(&s, &op, s.tip + ahead, linked)).await;
+        put(&s, &one(&s, &op, s.tip + ahead, linked)).await;
         mine_to(&s, due());
         assert_eq!(disputing(&s).await, 0, "{what}: time to catch up");
         mine_to(&s, due() + BEHIND_GRACE_BLOCKS);
@@ -102,7 +126,7 @@ async fn nobody_else_puts_an_expiry_dispute_off() {
         one(&s, &s.ms[1].kp, s.tip + 5_000_000, false),
         one(&s, &s.ms[1].kp, s.tip + 1, true),
     ] {
-        s.publish(&s.ms[0], &u).await;
+        put(&s, &u).await;
     }
     mine_to(&s, due());
     assert_eq!(disputing(&s).await, 3);
@@ -113,7 +137,7 @@ async fn nobody_else_puts_an_expiry_dispute_off() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_chain_decides_for_a_replica_that_is_behind() {
     let s = Spread::new().await;
-    s.publish(&s.ms[0], &one(&s, &kp(1), s.tip + 5_000_000, false)).await;
+    put(&s, &one(&s, &kp(1), s.tip + 5_000_000, false)).await;
     mine_to(&s, due() + BEHIND_GRACE_BLOCKS);
     s.net.chain.unread.lock().unwrap().insert(s.vault.txid);
     assert_eq!(s.ms[0].node.vault_says(&s.id), VaultSays::Unread);
@@ -127,7 +151,7 @@ async fn the_chain_decides_for_a_replica_that_is_behind() {
     assert_eq!(disputing(&s).await, 3);
 
     let s = Spread::new().await;
-    s.publish(&s.ms[0], &one(&s, &kp(1), s.tip + 5_000_000, false)).await;
+    put(&s, &one(&s, &kp(1), s.tip + 5_000_000, false)).await;
     spend_vault(&s);
     mine_to(&s, due() + BEHIND_GRACE_BLOCKS);
     assert_eq!(s.ms[0].node.vault_says(&s.id), VaultSays::Renewed);
@@ -138,7 +162,7 @@ async fn the_chain_decides_for_a_replica_that_is_behind() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relays_that_do_not_answer_show_no_replica_current() {
     let s = Spread::new().await;
-    s.publish(&s.ms[0], &one(&s, &kp(1), s.tip + 5_000_000, false)).await;
+    put(&s, &one(&s, &kp(1), s.tip + 5_000_000, false)).await;
     let n = &s.ms[1].node;
     for _ in 0..50 {
         if n.relay_tip_seq(&s.id, &kp(1).public_key()).await == Some(Some(s.tip + 5_000_000)) {
