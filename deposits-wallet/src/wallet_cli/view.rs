@@ -13,6 +13,7 @@
 //! shows nothing from such a view as fact, and releases nothing against it.
 
 use bitcoin::secp256k1::PublicKey;
+use deposits_core::chain::{Reader, Taken};
 use deposits_core::ledger::Ledger;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::tlv::{TlvDecode, TlvEncode};
@@ -20,17 +21,25 @@ use deposits_core::SignedLedgerUpdate;
 use deposits_nostr::NostrTransport;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub struct LedgerView {
     pub ledger_id: String,
-    /// The authentic updates read so far under the ledger's tag: candidates.
-    read: Vec<SignedLedgerUpdate>,
+    /// The chain, from the authentic updates read so far under the ledger's tag.
+    reader: Reader,
+    /// Those read so far, by their whole encoding.
     seen: HashSet<[u8; 32]>,
     newest: Option<u64>,
-    ledger: Result<Ledger, String>,
-    on_chain: HashSet<[u8; 32]>,
+    /// When everything was last asked for again, and how long that holds.
+    reread: Option<(Instant, Duration)>,
     cache: Option<PathBuf>,
+    /// Why the last read brought nothing, if it did not.
+    pub unanswered: Option<String>,
 }
+
+/// Between two times everything is asked for again because something seems to be missing; doubled
+/// each time, 16-fold at most.
+const REREAD_AFTER: Duration = Duration::from_secs(60);
 
 /// The x-only form nostr signs events with.
 pub fn nostr_key(pk: &PublicKey) -> nostr_sdk::PublicKey {
@@ -53,15 +62,8 @@ impl LedgerView {
         ledger_id: &str,
         data_dir: Option<&Path>,
     ) -> Self {
-        let mut view = LedgerView {
-            ledger_id: ledger_id.to_string(),
-            read: Vec::new(),
-            seen: HashSet::new(),
-            newest: None,
-            ledger: Err("nothing read".into()),
-            on_chain: HashSet::new(),
-            cache: data_dir.map(|d| d.join("chains").join(format!("{ledger_id}.log"))),
-        };
+        let mut view = Self::empty(ledger_id);
+        view.cache = data_dir.map(|d| d.join("chains").join(format!("{ledger_id}.log")));
         view.load();
         view.refresh(transport).await;
         view
@@ -69,65 +71,62 @@ impl LedgerView {
 
     /// A view of `updates` alone (tests, and a chain handed over out of band).
     pub fn of(ledger_id: &str, updates: &[SignedLedgerUpdate]) -> Self {
-        let mut view = LedgerView {
-            ledger_id: ledger_id.to_string(),
-            read: Vec::new(),
-            seen: HashSet::new(),
-            newest: None,
-            ledger: Err("nothing read".into()),
-            on_chain: HashSet::new(),
-            cache: None,
-        };
+        let mut view = Self::empty(ledger_id);
         view.take(
             updates
                 .iter()
                 .filter(|u| u.verify_authentic().is_ok())
                 .cloned(),
         );
-        view.judge();
         view
     }
 
-    fn take(
-        &mut self,
-        updates: impl IntoIterator<Item = SignedLedgerUpdate>,
-    ) -> Vec<SignedLedgerUpdate> {
-        let mut fresh = Vec::new();
-        for u in updates {
-            // By the whole encoding, never by a hash: a copy with a key's parity byte flipped has
-            // the update's hashes and verifies, and kept under the hash it kept the update out
-            // (the wallet stopped short of the tip, or went on naming an ousted operator).
-            if self.seen.insert(encoding_id(&u)) {
-                fresh.push(u.clone());
-                self.read.push(u);
-            }
+    fn empty(ledger_id: &str) -> Self {
+        LedgerView {
+            ledger_id: ledger_id.to_string(),
+            reader: Reader::new(ledger_id),
+            seen: HashSet::new(),
+            newest: None,
+            reread: None,
+            cache: None,
+            unanswered: None,
         }
-        fresh
     }
 
-    fn judge(&mut self) {
-        self.ledger = deposits_core::chain::ledger_of_authentic(&self.read, &self.ledger_id);
-        self.on_chain = match &self.ledger {
-            Ok(l) => l.history.iter().map(|u| u.chain_hash()).collect(),
-            Err(_) => HashSet::new(),
-        };
+    fn take(&mut self, updates: impl IntoIterator<Item = SignedLedgerUpdate>) -> Taken {
+        // By the whole encoding, never by a hash: a copy with a key's parity byte flipped has
+        // the update's hashes and verifies, and kept under the hash it kept the update out
+        // (the wallet stopped short of the tip, or went on naming an ousted operator).
+        let mut now = HashSet::new();
+        let fresh: Vec<_> = updates
+            .into_iter()
+            .filter(|u| {
+                let id = encoding_id(u);
+                !self.seen.contains(&id) && now.insert(id)
+            })
+            .collect();
+        let taken = self.reader.take(fresh);
+        self.seen.extend(taken.keep.iter().map(encoding_id));
+        taken
     }
 
-    /// Ask the relays for what is new and judge again.
+    /// Ask the relays for what is new and judge it.
     pub async fn refresh(&mut self, transport: &NostrTransport) {
         // A minute of overlap: relays index by second and clocks differ.
         let since = self.newest.map(|t| t.saturating_sub(60));
-        self.fetch(transport, since).await;
-        // Something read lies past the chain's end: either a stranger's, or ours with a hole
-        // before it (a kept file cut short, a relay that was behind). Read it all once more.
-        let tip = self.verified().map(|l| l.state.sequence);
-        if since.is_some()
-            && self
-                .read
-                .iter()
-                .any(|u| tip.is_none_or(|t| u.sequence_number > t))
-        {
+        let reread = self.fetch(transport, since).await;
+        // Something read lies past the chain's end: there may be a hole before it (a kept file
+        // cut short, a relay that was behind). Read it all once more, and again after a while if
+        // that did not fill it. A stranger's update says nothing of a hole.
+        let due = self.reread.is_none_or(|(at, hold)| at.elapsed() >= hold);
+        if since.is_some() && (reread || (due && self.reader.has_loose_ends())) {
+            let hold = self
+                .reread
+                .map_or(REREAD_AFTER, |(_, h)| (h * 2).min(REREAD_AFTER * 16));
             self.fetch(transport, None).await;
+            if self.unanswered.is_none() {
+                self.reread = Some((Instant::now(), hold));
+            }
         }
         let keys = match self.operator() {
             Some(operator) => {
@@ -164,25 +163,31 @@ impl LedgerView {
         transport.expect_responders(&self.ledger_id, keys, self.operator().is_some());
     }
 
-    async fn fetch(&mut self, transport: &NostrTransport, since: Option<u64>) {
+    /// Whether everything has to be read again ([`Taken::reread`]).
+    async fn fetch(&mut self, transport: &NostrTransport, since: Option<u64>) -> bool {
         match transport
             .fetch_ledger_updates_since(&self.ledger_id, since)
             .await
         {
             Ok((updates, newest)) => {
-                let fresh = self.take(updates);
-                self.newest = self.newest.max(newest);
-                // Judged again only when there is something new to judge: a bridge asks every few
-                // seconds, and the whole chain is replayed each time.
-                if !fresh.is_empty() || self.ledger.is_err() {
-                    self.judge();
-                }
-                self.store(&fresh);
+                self.unanswered = None;
+                let taken = self.take(updates);
+                // No later than now: an event is dated by whoever signs it, and one dated next
+                // year would have us ask for nothing that comes before it.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                self.newest = self.newest.max(newest).map(|t| t.min(now));
+                self.store(&taken.keep);
+                taken.reread
             }
             Err(e) => {
-                if self.read.is_empty() {
-                    self.ledger = Err(format!("the relays did not answer: {e}"));
+                self.unanswered = Some(e.to_string());
+                if self.reader.judged == 0 {
+                    self.reader
+                        .set_unread(format!("the relays did not answer: {e}"));
                 }
+                false
             }
         }
     }
@@ -242,12 +247,12 @@ impl LedgerView {
 
     /// The ledger, if its chain was built.
     pub fn verified(&self) -> Option<&Ledger> {
-        self.ledger.as_ref().ok()
+        self.reader.ledger().as_ref().ok()
     }
 
     /// The ledger, or a refusal to do `what` on an unverified one.
     pub fn require(&self, what: &str) -> Result<&Ledger, Box<dyn std::error::Error>> {
-        self.ledger.as_ref().map_err(|why| {
+        self.reader.ledger().as_ref().map_err(|why| {
             format!(
                 "refusing to {what}: ledger {}... is UNVERIFIED ({why}). Nothing the relays \
                  returned for it is proven to be its chain.",
@@ -259,7 +264,7 @@ impl LedgerView {
 
     /// "verified through seq N", or why not.
     pub fn standing(&self) -> String {
-        match &self.ledger {
+        match self.reader.ledger() {
             Ok(l) => format!("verified through seq {}", l.state.sequence),
             Err(why) => format!("UNVERIFIED: {why}"),
         }
@@ -267,7 +272,7 @@ impl LedgerView {
 
     /// Whether `update` is on the ledger's verified chain.
     pub fn holds(&self, update: &SignedLedgerUpdate) -> bool {
-        self.on_chain.contains(&update.chain_hash())
+        self.reader.is_on_chain(&update.chain_hash())
     }
 
     /// The verified chain's operations, oldest first; none when unverified.
@@ -321,5 +326,40 @@ impl LedgerView {
                 .iter()
                 .any(|m| m.pubkey.serialize()[1..] == key.serialize()[1..])
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What reading a long ledger costs, and what one more update costs then. Read-only, and only
+    /// when asked: `RECORDED=<a node's ledger_*.json> TAKE=40000 cargo test --release
+    /// -p deposits-wallet --lib recorded_ledger_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn recorded_ledger_cost() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use std::io::BufRead;
+        let path = std::env::var("RECORDED").unwrap();
+        let take: usize = std::env::var("TAKE").unwrap().parse().unwrap();
+        let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let t = std::time::Instant::now();
+        let mut updates: Vec<SignedLedgerUpdate> = file
+            .lines()
+            .take(take)
+            .map(|l| l.unwrap())
+            .filter_map(|l| BASE64.decode(l.trim_matches(['[', ']', ',', '"', ' '])).ok())
+            .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
+            .collect();
+        println!("{} updates read and checked: {:?}", updates.len(), t.elapsed());
+        let last = updates.pop().unwrap();
+        let id = last.ledger_id_hex();
+        let t = std::time::Instant::now();
+        let mut view = LedgerView::of(&id, &updates);
+        println!("judged: {:?}; {}", t.elapsed(), view.standing());
+        let t = std::time::Instant::now();
+        view.take([last]);
+        println!("one more: {:?}; {}", t.elapsed(), view.standing());
     }
 }

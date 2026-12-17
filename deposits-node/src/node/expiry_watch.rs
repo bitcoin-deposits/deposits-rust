@@ -20,16 +20,44 @@ use super::*;
 use deposits_core::types::DisputeState;
 use deposits_core::SignedLedgerUpdate;
 
-/// Blocks past `quorum_expiry` before a member auto-disputes: the Tier-1
-/// boundary (DEP-05 §Lifecycle), giving the operator the window to
-/// re-establish before cosigners race to confiscate. Override via
-/// `DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS` for test/dev.
+/// Blocks past `quorum_expiry` before a member enters a dispute on it (DEP-05 §"The wait before an
+/// expiry dispute"): a day for an operator that is late, not gone, to re-establish. Set by
+/// `DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS`, bounded for each quorum ([`expiry_dispute_bound`]). 720
+/// until 2026-12, when cl-deposits waited 3.
 pub(crate) fn auto_dispute_grace_blocks() -> u32 {
-    const DEFAULT_GRACE_BLOCKS: u32 = 720;
+    const DEFAULT_GRACE_BLOCKS: u32 = 144;
     std::env::var("DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_GRACE_BLOCKS)
+}
+
+/// The longest a member of a quorum of `members` can wait past its expiry so that the arm window of
+/// a dispute entered at once after it closes before one signature opens the vault. `None` under a
+/// ruleset we do not know. Vector `expiry_dispute_wait.json`.
+pub(crate) fn expiry_dispute_bound(
+    ruleset: &str,
+    members: &[deposits_core::types::QuorumMember],
+) -> Option<u32> {
+    let tiers = (deposits_core::ruleset::lookup(ruleset)?.tier_config_factory)(members.len() + 1, 0);
+    let alone = tiers
+        .tiers
+        .iter()
+        .find(|t| t.threshold == 1 && !t.requires_tie_breaker)?;
+    let window = super::rearm::arm_window_of(members.iter().map(|m| m.dispute_arm_blocks));
+    Some(alone.timelock_blocks.saturating_sub(window).saturating_sub(2))
+}
+
+/// The wait for a quorum, and the bound when `setting` is longer than it.
+pub(crate) fn expiry_dispute_wait(
+    setting: u32,
+    ruleset: &str,
+    members: &[deposits_core::types::QuorumMember],
+) -> (u32, Option<u32>) {
+    match expiry_dispute_bound(ruleset, members) {
+        Some(bound) if setting > bound => (bound, Some(bound)),
+        _ => (setting, None),
+    }
 }
 
 /// The first height a member acts (enters, arms, proposes, signs) on the expiry of a `QuorumBegin`
@@ -502,6 +530,60 @@ impl Node {
                 })
                 .then_some(hash)
         })
+    }
+
+    /// Blocks past its `quorum_expiry` we wait before we dispute `state`'s quorum: our setting, or
+    /// the bound of this quorum when that is shorter, said loudly once for each.
+    pub(crate) fn expiry_dispute_grace(
+        &self,
+        ledger_id: &str,
+        state: &deposits_core::types::LedgerState,
+    ) -> u32 {
+        let setting = self
+            .auto_dispute_grace_blocks
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let members = state.disputing_quorum();
+        let (wait, bound) = expiry_dispute_wait(setting, &state.active_ruleset_name, members);
+        if let Some(bound) = bound {
+            static SAID: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<(String, Option<u32>)>>,
+            > = std::sync::OnceLock::new();
+            let new = SAID
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap()
+                .insert((ledger_id.to_string(), state.quorum_expiry));
+            if new {
+                tracing::error!(
+                    "WARNING {}: a wait of {setting} blocks before an expiry dispute \
+                     (DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS) is too long for its quorum of {}: one \
+                     member alone could take the vault before the others have armed. Waiting {bound} \
+                     (expiry {:?})",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    members.len(),
+                    state.quorum_expiry
+                );
+            }
+        }
+        wait
+    }
+
+    /// Whether the operator of `ledger_id` still has the wait before an expiry dispute ahead of it,
+    /// whoever asks us to enter one: a peer's `DisputeEnter`, a notice, or a `QuorumExpired` proof,
+    /// which anyone can publish. Our own sweep enters once it is over.
+    pub(crate) fn expiry_dispute_is_early(&self, ledger_id: &str) -> bool {
+        let Some(arc) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return false;
+        };
+        let l = arc.read().unwrap();
+        let Some(expiry) = l.state.quorum_expiry else {
+            return false;
+        };
+        let wait = self.expiry_dispute_grace(ledger_id, &l.state);
+        let Ok((height, _)) = self.wallet.fetch_block_info() else {
+            return true;
+        };
+        height <= expiry.saturating_add(wait)
     }
 
     /// Why we do not act yet on the expiry of `ledger_id`'s quorum, or `None` (DEP-05 §"After a
