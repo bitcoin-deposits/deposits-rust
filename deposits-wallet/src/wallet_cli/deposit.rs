@@ -153,6 +153,9 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
     let quorum_expiry = view.require("open a deposit on it")?.state.quorum_expiry;
     if let Some(expiry) = quorum_expiry {
         let tip = super::clock(&transport, &ledger_id, &[0; 16]).await?.tip;
+        if super::ESPLORA.get().is_none() {
+            println!("  Block {tip}, by the ledger and its operator's word; --esplora <url> checks it.");
+        }
         let blocks_remaining = expiry - tip;
         if blocks_remaining < 144 {
             eprintln!(
