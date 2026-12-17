@@ -69,6 +69,7 @@ test('offerAddressUsable refuses, and stores nothing', async () => {
       ledgerResponders: async () => opener && { opener },
       computeDepositIdFromDescriptor: () => bytes(c.deposit_id),
       bytesToHex: b => Buffer.from(b).toString('hex'), hexToBytes: bytes, sha256: crypto.sha256, schnorr,
+      window: { _ledgerUnverified: {} },
       cachedBlockHeight: c.deadline_block - 1,
       log: m => said.push(m), storeEvidence: (...a) => stored.push(a),
     };
