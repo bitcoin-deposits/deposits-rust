@@ -511,10 +511,16 @@ pub fn as_of_vault<'a>(
 // the first of a custodian's, if the members it seats did. As cl-deposits' custody.lisp; vector
 // `confiscation_strange_quorum.txt`.
 
-fn members(qb: &SignedLedgerUpdate) -> Vec<PublicKey> {
+fn x_only(k: &PublicKey) -> XOnlyPublicKey {
+    k.x_only_public_key().0
+}
+
+/// The x-only keys `qb` seats: the parity byte of a key on an update is under no signature, so a copy
+/// of one with it flipped verifies, and has its hashes.
+fn members(qb: &SignedLedgerUpdate) -> Vec<XOnlyPublicKey> {
     match decode(qb) {
         Some(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
-            quorum_members.iter().map(|m| m.pubkey).collect()
+            quorum_members.iter().map(|m| x_only(&m.pubkey)).collect()
         }
         _ => Vec::new(),
     }
@@ -547,13 +553,12 @@ fn authentic(u: &SignedLedgerUpdate) -> bool {
 }
 
 /// How many of `members` cosigned `u`.
-fn cosigned_by(u: &SignedLedgerUpdate, members: &[PublicKey]) -> usize {
-    let by: HashSet<[u8; 33]> = u
+fn cosigned_by(u: &SignedLedgerUpdate, members: &[XOnlyPublicKey]) -> usize {
+    let by: HashSet<XOnlyPublicKey> = u
         .cosignatures
         .iter()
-        .map(|c| c.cosigner_pubkey)
+        .map(|c| x_only(&c.cosigner_pubkey))
         .filter(|k| members.contains(k))
-        .map(|k| k.serialize())
         .collect();
     if by.is_empty() || !authentic(u) {
         0
@@ -594,7 +599,7 @@ fn by_chain_hash(updates: &[SignedLedgerUpdate]) -> HashMap<[u8; 32], &SignedLed
 /// A `DisputeEnter`'s links: who signed it, its fork point, the lowest sequence they reach, and the
 /// `QuorumBegin`s they pass (chain hashes).
 struct EntryPath {
-    by: PublicKey,
+    by: XOnlyPublicKey,
     lvs: u64,
     floor: u64,
     passes: HashSet<[u8; 32]>,
@@ -611,7 +616,7 @@ fn entry_paths(
         .iter()
         .filter_map(|e| {
             let mut path = EntryPath {
-                by: e.operator_id,
+                by: x_only(&e.operator_id),
                 lvs: enter_lvs(e)?,
                 floor: e.sequence_number,
                 passes: HashSet::new(),
@@ -641,7 +646,7 @@ fn members_in(
     paths
         .iter()
         .filter(|p| members.contains(&p.by) && on(p))
-        .map(|p| p.by.serialize())
+        .map(|p| p.by)
         .collect::<HashSet<_>>()
         .len()
 }
@@ -700,7 +705,8 @@ fn quorum_begins<'a>(
                 && span.acquired.is_none_or(|a| u.sequence_number > a)
                 && span.holds(u)
                 && decode(u).is_some()
-                && seen.insert(u.chain_hash())
+                // once each, copies with a parity byte flipped too (a list made by hand has no hashes)
+                && seen.insert((u.sequence_number, u.chain_hash(), &u.message))
         })
         .collect();
     all.sort_by_key(|u| u.sequence_number);
