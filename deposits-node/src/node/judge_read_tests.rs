@@ -284,15 +284,48 @@ async fn a_long_ledger_is_read_over_several_calls() {
     assert_eq!(verdict(&s, &judge, &tx, h).await, Some(true));
 }
 
-/// How long a ledger as long as signet's longest takes to judge: LONG updates, in a release build.
+/// How long reading a ledger as long as signet's longest takes: LONG updates, each published by its
+/// operator, in a release build. RUST_LOG=deposits_node::node::judge_read=debug says where it goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore]
 async fn how_long_a_long_ledger_takes() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
     let long = std::env::var("LONG").map_or(10_000, |l| l.parse().unwrap());
-    let (s, tx, h) = confiscated(long).await;
+    let s = Spread::new().await;
+    let mut c = s.chain.clone();
+    let op = super::acquisition_tests::kp(1);
+    let like = c.updates[s.tip as usize].message.clone();
+    let like = <LedgerOperation as deposits_core::TlvDecode>::tlv_decode(&like).unwrap();
+    let members: Vec<_> = s.ms.iter().map(|m| &m.kp).collect();
+    while (c.updates.len() as u64) < long {
+        c.push(&op, like.clone(), 300, &members);
+    }
+    let lvs = c.updates.len() as u64 - 1;
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: lvs,
+        reason: "quorum_expired".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: None,
+        fraud_proof: None,
+    };
+    c.push(members[0], enter, 1010, &[]);
+    let now = Timestamp::now().as_u64();
+    let events = c.updates.iter().map(|u| {
+        let by = members.iter().copied().chain([&op]).find(|k| k.public_key() == u.operator_id);
+        EventBuilder::new(Kind::Custom(9100), STANDARD.encode(u.tlv_encode()))
+            .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+            .tag(Tag::parse(["n", &u.sequence_number.to_string()]).unwrap())
+            .tag(Tag::parse(["t", &u.message[2].to_string()]).unwrap())
+            .custom_created_at(Timestamp::from(now - 2 * long + u.sequence_number))
+            .sign_with_keys(&Keys::new(by.unwrap().secret_key().into()))
+            .unwrap()
+    });
+    give(&s.net.relay, events.collect());
+    cap(&s.net.relay, 500);
     let judge = s.net.node(77).await;
-    let began = std::time::Instant::now();
-    let mut calls = 0;
+    let (began, mut calls) = (std::time::Instant::now(), 0);
     loop {
         let (read, whole) = judge.node.relay_for_judge(&s.id).await;
         calls += 1;
@@ -301,8 +334,6 @@ async fn how_long_a_long_ledger_takes() {
             break;
         }
     }
-    let began = std::time::Instant::now();
-    println!("LONG {long}: the verdict {:?} after {:?}", verdict(&s, &judge, &tx, h).await, began.elapsed());
     let rss = std::fs::read_to_string("/proc/self/status").unwrap();
     println!("LONG {long}: {}", rss.lines().find(|l| l.starts_with("VmHWM")).unwrap());
 }

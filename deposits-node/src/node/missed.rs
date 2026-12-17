@@ -263,9 +263,13 @@ impl Node {
         .await
     }
 
-    /// Who our replica says `ledger_id` has seated or been operated by.
-    fn seated_ever(&self, ledger_id: &str) -> HashSet<nostr_sdk::PublicKey> {
-        self.parties_held(ledger_id)
+    /// Who sat on `ledger_id` or operated it, by its chain as our replica or `read` has it.
+    fn seated_ever(
+        &self,
+        ledger_id: &str,
+        read: &[SignedLedgerUpdate],
+    ) -> HashSet<nostr_sdk::PublicKey> {
+        self.parties_known(ledger_id, read)
             .iter()
             .filter_map(|k| nostr_sdk::PublicKey::from_slice(k).ok())
             .collect()
@@ -319,11 +323,12 @@ impl Node {
         if !unseen(read.end) {
             return read;
         }
-        // Anyone may publish as many of those as it likes: then its members' by name. Whom our
-        // replica, or a QuorumBegin of one of those read here, seats. None known, nothing was read.
+        // Anyone may publish as many of those as it likes: then its members' by name. Whom the ledger's
+        // chain seats, as our replica or what came here has it, or a QuorumBegin of one of those. None
+        // known, nothing was read.
         let mut asked = HashSet::new();
         let mut ask: std::collections::VecDeque<_> =
-            self.seated_ever(ledger_id).into_iter().collect();
+            self.seated_ever(ledger_id, &read.updates).into_iter().collect();
         let most = ask.len() + MOST_LEARNED;
         read.end = if ask.is_empty() {
             Walk::Cut

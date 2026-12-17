@@ -146,7 +146,8 @@ impl Node {
         ledger_id: &str,
         budget: Duration,
     ) -> (Vec<SignedLedgerUpdate>, bool) {
-        let (mut relay, whole) = match self.walk_dispute_ops(ledger_id).await {
+        let first = Instant::now();
+        let (mut relay, dispute) = match self.walk_dispute_ops(ledger_id).await {
             Ok(all) => (all, true),
             Err((part, _)) => (part, false),
         };
@@ -161,9 +162,6 @@ impl Node {
         let mut gaps = kept.gaps;
         gaps.retain(|_, at| at.elapsed() < GAP_READ);
         relay.extend((kept.updates.into_iter()).filter(|u| seen.insert(u.chain_hash())));
-        if !whole {
-            return (relay, false);
-        }
         let held = {
             let l = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
             l.map(|l| l.read().unwrap().history.clone())
@@ -183,6 +181,7 @@ impl Node {
         let mut based: BTreeSet<u64> = BTreeSet::new();
         // nothing of the chain's signers from here on
         let mut nothing_from = u64::MAX;
+        let (ops, mut windows, mut asking) = (first.elapsed(), 0, Duration::ZERO);
         let whole = 'read: loop {
             let lack = lacking(&all);
             let bases: BTreeSet<u64> = (lack.bases.iter().copied())
@@ -211,7 +210,9 @@ impl Node {
                 if some[0] >= nothing_from {
                     break;
                 }
+                let asked = Instant::now();
                 let (got, all_read) = self.read_window(ledger_id, some, &lack.custodians, late).await;
+                (windows, asking) = (windows + 1, asking + asked.elapsed());
                 if some[0] > lack.last && !got.iter().any(|u| lack.custodians.contains(&u.operator_id)) {
                     nothing_from = some[0];
                 }
@@ -281,7 +282,18 @@ impl Node {
             }
         };
         self.keep_judge_chain(ledger_id, &relay, gaps);
-        (relay, whole)
+        tracing::debug!(
+            "read {} for a judge: {} updates, whole {}; its dispute in {:?}, {} windows in {:?}, {:?} in all",
+            &ledger_id[..16.min(ledger_id.len())],
+            relay.len(),
+            dispute && whole,
+            ops,
+            windows,
+            asking,
+            first.elapsed()
+        );
+        // not all of the dispute, and the rest is read all the same: it can still excuse
+        (relay, dispute && whole)
     }
 
     /// The updates of `ledger_id` at the sequences `some`, and whether that is all the relays have there:
