@@ -854,6 +854,8 @@ mod acquisition_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod recovery_command_tests;
+#[cfg(test)]
 mod offer_evidence_tests;
 #[cfg(test)]
 mod signed_offer_tests;

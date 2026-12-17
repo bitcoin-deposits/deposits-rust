@@ -1283,27 +1283,10 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
     let original_operator = read.opener;
     let last_valid_sequence = read.last_valid.sequence_number;
     let last_valid_hash = read.last_valid.chain_hash();
-    let mut violation_details = read.fault.map(|(_, why)| why).unwrap_or_default();
-
-    if violation_details.is_empty() {
-        let dispute_filter = Filter::new()
-            .kind(Kind::Custom(KIND_LEDGER_DISPUTE))
-            .custom_tag(crate::nostr::TAG_LEDGER_ID, [ledger_id.as_str()])
-            .limit(10);
-
-        let disputes = client
-            .fetch_events(vec![dispute_filter], None)
-            .await
-            .map_err(|e| format!("Failed to fetch disputes: {}", e))?;
-
-        if disputes.is_empty() {
-            return Err(
-                "No violation found and no dispute published. Run 'recovery start' first.".into(),
-            );
-        }
-
-        violation_details = "Dispute published - preparing candidate branch".to_string();
-    }
+    // Only the operator's own fault is one. Anybody publishes a dispute under a ledger's tag, and one
+    // made this member sign a `DisputeEnter` on a conforming ledger (found 2026-12-16).
+    let violation_details = (read.fault.map(|(_, why)| why))
+        .ok_or("No violation found: the ledger is conforming, whatever dispute is published of it.")?;
 
     println!("  Last valid sequence: {}", last_valid_sequence);
     println!("  Violation: {}", violation_details);
