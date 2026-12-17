@@ -333,6 +333,8 @@ async fn false_proofs_crowd_no_true_one_out() {
     };
     let stranger = w.net.node(77).await;
     stranger.node.nostr.broadcast_fraud_proof(&say(&p)).await.unwrap();
+    // a relay's newest are told apart by the second
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let mut crowd = Vec::new();
     for i in 0..210u32 {
         let mut f = p.clone();
