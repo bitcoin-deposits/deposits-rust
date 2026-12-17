@@ -1029,8 +1029,17 @@ impl crate::node::Node {
         }
     }
 
-    /// [`crate::handler::DepositsHandler::whole_replica`], read off the async threads.
+    /// [`crate::handler::DepositsHandler::whole_replica`], read off the async threads. Where memory
+    /// holds it all nothing is waited for: a proof false on its face, which anyone can make, is
+    /// refused in the loop and does not take the place of one that takes long.
     pub(crate) async fn whole_replica(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
+        let held = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+        if let Some(l) = held {
+            let l = l.read().unwrap();
+            if l.history.first().is_some_and(|u| u.sequence_number == 0) {
+                return l.history.clone();
+            }
+        }
         let (handler, id) = (std::sync::Arc::clone(&self.handler), ledger_id.to_string());
         tokio::task::spawn_blocking(move || handler.whole_replica(&id))
             .await
