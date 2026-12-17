@@ -1205,6 +1205,15 @@ mod tests {
         authorised_confiscation_cases(text, 2);
     }
 
+    /// A stranger's entry on a proof about a ledger nobody holds (DEP-03 "Only a member's entry
+    /// counts"): no judge has a verdict on it, ever, and every verdict on the confiscation holds.
+    #[test]
+    fn confiscation_unjudgeable_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_unjudgeable.txt");
+        assert_eq!(text.lines().filter(|l| l.starts_with("entry ")).count(), 1);
+        authorised_confiscation_cases(text, 2);
+    }
+
     /// A respectful confiscation of a dispute whose entries name different sequences pays the
     /// lottery what the ledger owes at the fork point: 2,000 sats at 6, not the 8,000 at 8 that
     /// a member who entered there holds. What the builder uses is the same amount.

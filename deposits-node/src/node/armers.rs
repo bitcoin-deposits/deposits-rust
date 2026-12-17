@@ -921,6 +921,17 @@ pub fn eligible_armers_round(
     cut_armers(chain, updates, None, arms, Some(closes), grounds)
 }
 
+/// The members of the `QuorumBegin` governing at `lvs`, as it lists them.
+pub fn members_at(updates: &[SignedLedgerUpdate], lvs: u64) -> Vec<PublicKey> {
+    let qb = Custody::of(updates).and_then(|c| c.quorum_begin_at(updates, lvs));
+    match qb.and_then(|u| LedgerOperation::tlv_decode(&u.message).ok()) {
+        Some(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
+            quorum_members.iter().map(|m| m.pubkey).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The ledger's own update at the dispute's fork point `lvs`: its signer is the operator the
 /// dispute accuses.
 pub fn fork_point_update(updates: &[SignedLedgerUpdate], lvs: u64) -> Option<&SignedLedgerUpdate> {
@@ -1230,6 +1241,14 @@ pub fn dispute_enter_grounds(
             .is_none_or(|p| p.sequence_number < u.sequence_number)
         {
             latest.insert(u.operator_id, u);
+        }
+    }
+    // Only a member of the disputed vault's quorum enters its dispute (DEP-03 §"Only a member's entry
+    // counts"): a stranger's entry, its proof one nobody can judge yet, stopped every cut.
+    if let Some(lvs) = dispute_last_valid_sequence(&scoped) {
+        if deposits_core::types::ruleset_strict_lottery(&ruleset_at(&scoped, lvs)) {
+            let members = members_at(&scoped, lvs);
+            latest.retain(|k, _| members.contains(k));
         }
     }
     let mut out: Vec<(PublicKey, String, GroundsClass)> = latest

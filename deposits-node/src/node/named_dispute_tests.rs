@@ -4,7 +4,7 @@
 //! once, and nothing ran them.
 
 use super::acquisition_tests::{kp, with_vault};
-use super::test_net::{Chain, TestNet, TestNode};
+use super::test_net::{Chain, FakeChain, TestNet, TestNode};
 use super::*;
 use bitcoin::hashes::Hash as _;
 use bitcoin::secp256k1::Keypair;
@@ -63,7 +63,15 @@ impl Spread {
         // txid for the whole process, and two equal worlds would answer for each other.
         static WORLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut c = with_vault(&net, &op, &format!("bcrt1qspread{n}"), &quorum, 1000, RES, COL);
+        let mut c = with_vault(
+            &net,
+            &op,
+            &format!("bcrt1qspread{n}"),
+            &quorum,
+            1000,
+            RES,
+            COL,
+        );
         let signers: Vec<&Keypair> = quorum.iter().map(|(k, _)| k).collect();
         let (mut low, mut h) = (0, 300);
         for (seed, sats) in [(99u8, 2_000u64), (98, 6_000)] {
@@ -411,7 +419,11 @@ async fn strange_quorum_during(beside: u64, after: bool) {
     }
     // one that held none of it and reads only the relay
     let judge = s.net.node(77).await;
-    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true), "{beside} {after}");
+    assert_eq!(
+        judged(&s, &judge, &tx, h).await,
+        (true, true),
+        "{beside} {after}"
+    );
 }
 
 /// A proposal of ours with everything it was built from, as cl-deposits votes on it and builds it
@@ -511,4 +523,143 @@ async fn write_proposal(file: &str) {
         "fork_point": s.low, "transactions": txs, "updates": hexes, "request": params,
     });
     std::fs::write(file, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}
+
+/// `by`'s `DisputeEnter` beside member 0's, `past` its sequence, on a proof about a ledger nobody
+/// holds: no verdict on it, now or later.
+async fn unjudgeable_entry(s: &Spread, by: &Keypair, past: u64) {
+    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+    let ups = s.ms[0].node.fetch_settled_updates(&s.id).await;
+    let mut u = ups
+        .iter()
+        .filter(|u| u.operator_id == s.ms[0].pk())
+        .min_by_key(|u| u.sequence_number)
+        .unwrap()
+        .clone();
+    let proof = FraudProof {
+        proof_type: FraudProofType::UncreditedOnchainPayment,
+        accused: s.chain.opener.to_string(),
+        ledger_id: hex::encode([0x0b; 32]),
+        evidence: FraudEvidence::UncreditedMigration {
+            source_notice_update: String::new(),
+            source_qb_update: "00".into(),
+            proof_update: String::new(),
+            confirmed_at_block_hash: [1; 32],
+            source_chain: Vec::new(),
+        },
+    };
+    let op = LedgerOperation::DisputeEnter {
+        last_valid_sequence: s.tip,
+        reason: "uncredited_onchain_payment".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: Some(proof.proof_hash()),
+        fraud_proof: Some(
+            serde_json::to_string(&FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof,
+            })
+            .unwrap(),
+        ),
+    };
+    u.operator_id = by.public_key();
+    u.sequence_number += past;
+    u.message = deposits_core::TlvEncode::tlv_encode(&op);
+    u.operator_signature = bitcoin::secp256k1::Secp256k1::new()
+        .sign_schnorr_no_aux_rand(
+            &bitcoin::secp256k1::Message::from_digest(u.operator_digest()),
+            by,
+        )
+        .serialize();
+    u.content_hash = u.compute_hash();
+    s.publish(&s.ms[0], &u).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+}
+
+/// Whether a lapsed challenge of `tx`, the confiscation confirmed at `h`, convicts `signer`: what
+/// any node makes of the proof that a lapse publishes against each of its signers.
+async fn convicts(
+    s: &Spread,
+    judge: &TestNode,
+    tx: &Transaction,
+    h: u32,
+    signer: &TestNode,
+) -> bool {
+    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+    use deposits_core::TlvEncode;
+    let challenger = kp(181);
+    let mut own = Chain::open(&challenger, "bcrt1qchallenger", 0, 0);
+    let challenge = LedgerOperation::QuorumChallenge {
+        challenged_ledger_id: s.chain.id,
+        challenged_txid: tx.compute_txid().to_byte_array(),
+        challenged_anchor: deposits_core::tapscript_reserves::anchor_of(tx).unwrap(),
+    };
+    own.push(&challenger, challenge, h, &[]);
+    let qb = s.chain.updates.iter().rfind(|u| {
+        matches!(
+            deposits_core::TlvDecode::tlv_decode(&u.message),
+            Ok(LedgerOperation::QuorumBegin { .. })
+        )
+    });
+    let spent = |i: &bitcoin::TxIn| {
+        let o = i.previous_output;
+        let (from, _) = (s.net.chain.confirmed().into_iter())
+            .find(|(t, _)| t.compute_txid() == o.txid)
+            .unwrap();
+        let out = &from.output[o.vout as usize];
+        format!(
+            "{}:{}",
+            out.value.to_sat(),
+            out.script_pubkey.to_hex_string()
+        )
+    };
+    s.mine(80);
+    let proof = FraudProof {
+        proof_type: FraudProofType::UnauthorizedVaultSpend,
+        accused: signer.pk().to_string(),
+        ledger_id: hex::encode(Chain::open(&signer.kp, "bcrt1qown", 0, 0).id),
+        evidence: FraudEvidence::UnauthorizedVaultSpend {
+            spent_ledger_id: s.id.clone(),
+            governing_quorumbegin_seq: qb.unwrap().sequence_number,
+            spend_tx_hex: bitcoin::consensus::encode::serialize_hex(tx),
+            spend_block_hash: FakeChain::hash_at(h),
+            prevouts: tx.input.iter().map(spent).collect(),
+            challenge_update: Some(hex::encode(own.updates[1].tlv_encode())),
+            lapse_block_hash: Some(FakeChain::hash_at(h + 79)),
+        },
+    };
+    let broadcast = FraudBroadcast {
+        embedding: None,
+        causal_chain: vec![],
+        proof,
+    };
+    let verdict = judge.node.verify_fraud_grounds(&broadcast).await;
+    eprintln!("the lapsed challenge against an honest signer: {verdict:?}");
+    verdict.is_ok()
+}
+
+/// One signed message, on a proof that can never be judged, left an honest confiscation with no
+/// judge to excuse it, and convicted its signers (found 2026-12-16): a stranger's, signed at any time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strangers_entry_nobody_can_judge_convicts_no_signer() {
+    for stranger in [false, true] {
+        let s = Spread::new().await;
+        for i in 0..3 {
+            s.dispute(i, s.tip).await;
+        }
+        if stranger {
+            unjudgeable_entry(&s, &kp(180), 0).await;
+        }
+        s.mine(1);
+        let (tx, h) = s.confiscate(0).await;
+        let judge = s.net.node(77).await;
+        let excused = judged(&s, &judge, &tx, h).await.0;
+        let convicted = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
+        assert_eq!(
+            (excused, convicted),
+            (true, false),
+            "(excused, a signer convicted), with the entry: {stranger}"
+        );
+    }
 }
