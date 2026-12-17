@@ -1199,7 +1199,7 @@ impl crate::node::Node {
         match self.walk_dispute(ledger_id).await {
             Ok(all) => (all, true),
             // it can still excuse
-            Err(_) => (self.fetch_all_ledger_updates_paginated(ledger_id).await, false),
+            Err((part, _)) => (part, false),
         }
     }
 

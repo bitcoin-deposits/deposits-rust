@@ -88,9 +88,6 @@ pub(crate) async fn walk_events(
             }
         })
         .await;
-        if here == Walk::Cut {
-            return Walk::Cut;
-        }
         end = end.max(Some(here));
     }
     end.unwrap_or(Walk::Cut)
@@ -194,6 +191,29 @@ fn seated_by(u: &SignedLedgerUpdate) -> Vec<nostr_sdk::PublicKey> {
     }
 }
 
+/// What [`Node::read_updates`] read.
+pub(crate) struct Read {
+    pub updates: Vec<SignedLedgerUpdate>,
+    /// The newest `created_at` of an event that held one.
+    pub newest: Option<u64>,
+    pub end: Walk,
+    /// Members that published more than we read of one.
+    flooders: HashSet<nostr_sdk::PublicKey>,
+    seen: HashSet<([u8; 33], [u8; 32])>,
+}
+
+impl Default for Read {
+    fn default() -> Self {
+        Self {
+            updates: Vec::new(),
+            newest: None,
+            end: Walk::Done,
+            flooders: HashSet::new(),
+            seen: HashSet::new(),
+        }
+    }
+}
+
 impl Node {
     pub(crate) const WHOLE_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -202,8 +222,7 @@ impl Node {
         ledger_id: &str,
         narrow: impl Fn(Filter) -> Filter,
         limits: impl Into<Limits>,
-        into: &mut Vec<SignedLedgerUpdate>,
-        seen: &mut HashSet<([u8; 33], [u8; 32])>,
+        into: &mut Read,
     ) -> Walk {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let base = narrow(
@@ -226,10 +245,17 @@ impl Node {
                 let Ok(u) = SignedLedgerUpdate::decode_authentic(&tlv) else {
                     return;
                 };
-                if crate::nostr::update_is_of(&u, ledger_id)
-                    && seen.insert((u.operator_id.serialize(), u.content_hash))
+                if !crate::nostr::update_is_of(&u, ledger_id) {
+                    return;
+                }
+                into.newest = into.newest.max(Some(e.created_at.as_u64()));
+                // By signer as well: disputants' entries at one sequence, from one fork point, carry
+                // the same content (DEP-06 authorised confiscation, CI 2026-10-14).
+                if into
+                    .seen
+                    .insert((u.operator_id.serialize(), u.content_hash))
                 {
-                    into.push(u);
+                    into.updates.push(u);
                 }
             },
         )
@@ -253,76 +279,87 @@ impl Node {
         &self,
         ledger_id: &str,
     ) -> Result<Vec<SignedLedgerUpdate>, String> {
-        let all = self.walk_dispute(ledger_id).await?;
+        let all = self.walk_dispute(ledger_id).await.map_err(|e| e.1)?;
         Ok(self.settled_updates(ledger_id, all).await)
     }
 
-    /// [`Self::fetch_dispute_whole`], custody not yet settled.
+    /// The updates the relays hold of `ledger_id`, those of the operations `types` alone if any are
+    /// given, from `since` on. Where there are more than the pages allowed, or one second holds more
+    /// than a page, then those of a dispute or a rotation (or of `types`), and at last what each party
+    /// to the ledger published, by its name: nobody's flood hides another's. How it ended is of the
+    /// last of these. `Cut` still gives what came.
+    pub(crate) async fn read_updates(
+        &self,
+        ledger_id: &str,
+        types: &[u8],
+        since: Option<u64>,
+    ) -> Read {
+        let mut read = Read::default();
+        let from = |f: Filter| match since {
+            Some(t) => f.since(Timestamp::from(t)),
+            None => f,
+        };
+        let named: Vec<String> = match types {
+            [] => DISPUTE_OPS.map(String::from).to_vec(),
+            t => t.iter().map(|t| t.to_string()).collect(),
+        };
+        let typed = |f: Filter| from(f).custom_tag(crate::nostr::TAG_OP_TYPE, named.clone());
+        let pages = Self::RELAY_FETCH_MAX_PAGES;
+        let unseen = |end| matches!(end, Walk::More | Walk::Crowded);
+        read.end = if types.is_empty() {
+            self.walk_updates(ledger_id, from, pages, &mut read).await
+        } else {
+            Walk::More
+        };
+        // A deep ledger is longer than the pages allowed: the dispute's own updates must be whole.
+        if unseen(read.end) {
+            read.end = self.walk_updates(ledger_id, typed, pages, &mut read).await;
+        }
+        if !unseen(read.end) {
+            return read;
+        }
+        // Anyone may publish as many of those as it likes: then its members' by name. Whom our
+        // replica, or a QuorumBegin of one of those read here, seats. None known, nothing was read.
+        let mut asked = HashSet::new();
+        let mut ask: std::collections::VecDeque<_> =
+            self.seated_ever(ledger_id).into_iter().collect();
+        let most = ask.len() + MOST_LEARNED;
+        read.end = if ask.is_empty() {
+            Walk::Cut
+        } else {
+            Walk::Done
+        };
+        while let Some(k) = ask.pop_front() {
+            if asked.len() >= most || !asked.insert(k) {
+                continue;
+            }
+            let by_k = |f: Filter| typed(f).author(k);
+            let one = self
+                .walk_updates(ledger_id, by_k, MOST_OF_ONE, &mut read)
+                .await;
+            if one == Walk::More {
+                read.flooders.insert(k);
+            } else {
+                read.end = read.end.max(one);
+            }
+            // what it signed may have come before, from everyone's
+            let of_k = |u: &&SignedLedgerUpdate| nostr_key(&u.operator_id) == Some(k);
+            ask.extend(read.updates.iter().filter(of_k).flat_map(seated_by));
+        }
+        read
+    }
+
+    /// [`Self::fetch_dispute_whole`], custody not yet settled; `Err` with what came.
     pub(crate) async fn walk_dispute(
         &self,
         ledger_id: &str,
-    ) -> Result<Vec<SignedLedgerUpdate>, String> {
-        let (mut all, mut seen) = (Vec::new(), HashSet::new());
-        let mut flooders: HashSet<nostr_sdk::PublicKey> = HashSet::new();
-        let mut end = self
-            .walk_updates(
-                ledger_id,
-                |f| f,
-                Self::RELAY_FETCH_MAX_PAGES,
-                &mut all,
-                &mut seen,
-            )
-            .await;
-        let unseen = |end| matches!(end, Walk::More | Walk::Crowded);
-        // A deep ledger is longer than the pages allowed: the dispute's own updates must be whole.
-        if unseen(end) {
-            let typed = |f: Filter| f.custom_tag(crate::nostr::TAG_OP_TYPE, DISPUTE_OPS);
-            end = self
-                .walk_updates(
-                    ledger_id,
-                    typed,
-                    Self::RELAY_FETCH_MAX_PAGES,
-                    &mut all,
-                    &mut seen,
-                )
-                .await;
-            // Anyone may publish as many of those as it likes: then its members' by name.
-            if unseen(end) {
-                // Whom our replica, or a QuorumBegin of one of those read here, seats. None known,
-                // nothing was read.
-                let mut asked = HashSet::new();
-                let mut ask: std::collections::VecDeque<_> =
-                    self.seated_ever(ledger_id).into_iter().collect();
-                let most = ask.len() + MOST_LEARNED;
-                end = if ask.is_empty() {
-                    Walk::Cut
-                } else {
-                    Walk::Done
-                };
-                while let Some(k) = ask.pop_front() {
-                    if asked.len() >= most || !asked.insert(k) {
-                        continue;
-                    }
-                    let from = all.len();
-                    let one = self
-                        .walk_updates(
-                            ledger_id,
-                            |f| typed(f).author(k),
-                            MOST_OF_ONE,
-                            &mut all,
-                            &mut seen,
-                        )
-                        .await;
-                    if one == Walk::More {
-                        flooders.insert(k);
-                    } else {
-                        end = end.max(one);
-                    }
-                    let by_k = |u: &&SignedLedgerUpdate| nostr_key(&u.operator_id) == Some(k);
-                    ask.extend(all[from..].iter().filter(by_k).flat_map(seated_by));
-                }
-            }
-        }
+    ) -> Result<Vec<SignedLedgerUpdate>, (Vec<SignedLedgerUpdate>, String)> {
+        let Read {
+            updates: mut all,
+            end,
+            flooders,
+            ..
+        } = self.read_updates(ledger_id, &[], None).await;
         // Builder and voters stop at different points of a flood: neither counts its arm. Its entry
         // still gives the dispute its shape.
         if !flooders.is_empty() {
@@ -364,7 +401,7 @@ impl Node {
             ledger_tag_of(ledger_id),
             why
         );
-        Err(why)
+        Err((all, why))
     }
 
     /// The fraud proofs published about the ledgers we hold since the last such read that finished,

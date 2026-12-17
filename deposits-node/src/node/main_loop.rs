@@ -755,103 +755,16 @@ impl Node {
     }
 
     /// The paginated fetch, from `since` (a `created_at`, inclusive) when given, else the
-    /// whole chain; also the newest `created_at` seen.
+    /// whole chain; also the newest `created_at` seen of them. As far as the relays gave it: whoever
+    /// must know whether that is all asks [`Self::read_updates`].
     pub(crate) async fn fetch_ledger_updates_window(
         &self,
         ledger_id: &str,
         op_types: &[u8],
         since: Option<u64>,
     ) -> (Vec<deposits_core::types::SignedLedgerUpdate>, Option<u64>) {
-        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-        use deposits_core::TlvDecode;
-        use nostr_sdk::{Filter, Kind, Timestamp};
-
-        let client = self.nostr.fetch_client();
-        let mut all = Vec::new();
-        // Keyed by operator as well: disputants' fork DisputeEnters at one sequence, from one
-        // fork point, carry the same content and differ only in who signed them; deduplicated
-        // by content alone, all but one vanished and the rebuild lost their arms (DEP-06
-        // authorised confiscation, CI 2026-10-14).
-        let mut seen: std::collections::HashSet<([u8; 33], [u8; 32])> =
-            std::collections::HashSet::new();
-        // Page created_at BACKWARDS so the ENTIRE chain comes back, including
-        // the genesis / QuorumBegin (the OLDEST events). The old forward
-        // `.since` cursor against a newest-first relay only ever returned the
-        // newest page, and `page_count < RELAY_FETCH_MIN_PAGE` exited after one
-        // ~500-event page — so on a deep ledger (thousands of updates, e.g. a
-        // long-lived disputed one) the early QuorumBegin never came back and
-        // arm-time lottery-N derivation failed with "cannot determine lottery
-        // N". Same bug/fix as `reimport_joined_ledger`; terminate on a stall,
-        // never on page size (the relay caps below our requested limit).
-        let mut until_ts: Option<u64> = None;
-        let mut pages = 0u32;
-        let mut stalls = 0u32;
-        let mut newest_ts: Option<u64> = None;
-
-        loop {
-            let mut filter = Filter::new()
-                .kind(Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
-                .custom_tag(
-                    crate::nostr::TAG_LEDGER_ID,
-                    [crate::nostr::ledger_tag(ledger_id)],
-                )
-                .limit(Self::RELAY_FETCH_PAGE_LIMIT);
-            if !op_types.is_empty() {
-                filter = filter.custom_tag(
-                    crate::nostr::TAG_OP_TYPE,
-                    op_types.iter().map(|t| t.to_string()),
-                );
-            }
-            if let Some(ts) = until_ts {
-                filter = filter.until(Timestamp::from(ts));
-            }
-            if let Some(ts) = since {
-                filter = filter.since(Timestamp::from(ts));
-            }
-
-            let events = match client
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(15)))
-                .await
-            {
-                Ok(e) => e,
-                Err(_) => break,
-            };
-            if events.is_empty() {
-                break;
-            }
-
-            let mut page_min_ts: Option<u64> = None;
-            let mut fresh = 0usize;
-            for event in events.iter() {
-                let ts = event.created_at.as_u64();
-                if page_min_ts.is_none() || ts < page_min_ts.unwrap() {
-                    page_min_ts = Some(ts);
-                }
-                newest_ts = newest_ts.max(Some(ts));
-                if let Ok(tlv) = BASE64.decode(&event.content) {
-                    if let Ok(u) = deposits_core::types::SignedLedgerUpdate::decode_authentic(&tlv) {
-                        if crate::nostr::update_is_of(&u, ledger_id)
-                            && seen.insert((u.operator_id.serialize(), u.content_hash))
-                        {
-                            all.push(u);
-                            fresh += 1;
-                        }
-                    }
-                }
-            }
-            pages += 1;
-            match plan_reimport_page(
-                fresh,
-                page_min_ts,
-                pages,
-                Self::RELAY_FETCH_MAX_PAGES,
-                &mut stalls,
-            ) {
-                ReimportPage::Stop => break,
-                ReimportPage::Continue { until_ts: next } => until_ts = Some(next),
-            }
-        }
-        (all, newest_ts)
+        let read = self.read_updates(ledger_id, op_types, since).await;
+        (read.updates, read.newest)
     }
 
     /// Whether a backward reimport walk of `ledger_id` holds, whole, the branch of a winner that
