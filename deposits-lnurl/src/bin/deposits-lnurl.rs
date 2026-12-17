@@ -547,7 +547,7 @@ async fn discover_ledger_info(state: &AppState, ledger_id: &str) -> Option<Ledge
                 .ok()
                 .flatten()
                 .filter(|ad| ad.operator_pubkey == hex::encode(operator.serialize()));
-            Some(info_of(nostr_key(&operator), ad, before))
+            Some(info_of(operator, view.members(), ad, before))
         }
     };
     *slot = Some(Known {
@@ -561,13 +561,16 @@ async fn discover_ledger_info(state: &AppState, ledger_id: &str) -> Option<Ledge
 /// What `operator`, the ledger's as its chain stands now, states in its advertisement `ad`. With
 /// no advertisement to be had, what was known `before` stands if it was this operator's.
 fn info_of(
-    operator: PublicKey,
+    ledger_operator: deposits_wallet::wallet_cli::view::PublicKey,
+    members: Vec<deposits_wallet::wallet_cli::view::PublicKey>,
     ad: Option<deposits_nostr::LedgerAdvertisement>,
     before: Option<LedgerInfo>,
 ) -> LedgerInfo {
+    let operator = deposits_wallet::wallet_cli::view::nostr_key(&ledger_operator);
     if ad.is_none() {
-        if let Some(b) = before.filter(|b| b.responders.first() == Some(&operator)) {
-            return b;
+        if let Some(b) = before.filter(|b| b.operator == ledger_operator) {
+            // The advertisement is remembered; who is seated is the chain's to say, now.
+            return LedgerInfo { members, ..b };
         }
     }
     let messaging_pubkey = ad
@@ -581,8 +584,8 @@ fn info_of(
     LedgerInfo {
         operator_pubkey: messaging_pubkey,
         responders,
-        operator,
-        members: view.members(),
+        operator: ledger_operator,
+        members,
         max_deposit_balance_msats: ad.map_or(0, |ad| ad.max_deposit_balance_msats),
     }
 }
@@ -861,7 +864,12 @@ async fn make_lnurl_invoice(
         .map_err(|e| e.to_string());
     if let Err(e) = vouched {
         // The quorum may have rotated since we read the chain: read it afresh for the next one.
-        state.ledger_info.lock().await.remove(&ledger_id);
+        let slot = state.ledger_info.lock().await.get(&ledger_id).cloned();
+        if let Some(slot) = slot {
+            if let Some(known) = slot.lock().await.as_mut() {
+                known.info = None;
+            }
+        }
         return Err(lnurl_err(&e));
     }
     let payment_hash_hex = response
@@ -1254,18 +1262,27 @@ mod verified_tests {
     /// A ledger that changed hands: neither its old operator nor that one's delegate is heard.
     #[test]
     fn an_ousted_operator_is_not_heard() {
-        let key = || Keys::generate().public_key();
-        let (old, delegate, new) = (key(), key(), key());
+        use deposits_wallet::wallet_cli::view::nostr_key;
+        let key = |n: u8| {
+            let secret = bitcoin::secp256k1::SecretKey::from_slice(&[n; 32]).unwrap();
+            secret.public_key(&bitcoin::secp256k1::Secp256k1::new())
+        };
+        let (old_key, new_key) = (key(1), key(2));
+        let (old, delegate, new) = (nostr_key(&old_key), Keys::generate().public_key(), nostr_key(&new_key));
         let before = LedgerInfo {
             operator_pubkey: delegate,
             responders: vec![old, delegate],
+            operator: old_key,
+            members: vec![key(3)],
             max_deposit_balance_msats: 7,
         };
         // The same operator, its advertisement not to be had just now: as before.
-        let info = info_of(old, None, Some(before.clone()));
+        let info = info_of(old_key, vec![key(4)], None, Some(before.clone()));
+        // who is seated is as the chain says now, not as it was remembered
+        assert_eq!(info.members, [key(4)]);
         assert!(answers_for(&info.responders, &delegate));
         assert_eq!(info.max_deposit_balance_msats, 7);
-        let info = info_of(new, None, Some(before));
+        let info = info_of(new_key, vec![], None, Some(before));
         assert_eq!(info.operator_pubkey, new);
         for gone in [old, delegate] {
             assert!(!answers_for(&info.responders, &gone));
