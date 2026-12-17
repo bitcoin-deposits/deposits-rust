@@ -226,6 +226,7 @@ fn dormancy_fold() {
         dormancy_accept: None,
         premium: None,
         receiver_quorum_begin: None,
+        skipped: Vec::new(),
     };
     assert!(
         with_apply_ctx(at(10), || st.apply(&notice(12))).is_err(),

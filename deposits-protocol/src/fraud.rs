@@ -635,10 +635,11 @@ impl FraudProof {
             u: &crate::types::SignedLedgerUpdate,
         ) -> Vec<bitcoin::secp256k1::XOnlyPublicKey> {
             let mut v = vec![u.operator_id.x_only_public_key().0];
+            let verifies = u.cosignature_checker();
             v.extend(
                 u.cosignatures
                     .iter()
-                    .filter(|c| u.cosignature_verifies(c))
+                    .filter(|c| verifies(c))
                     .map(|c| c.cosigner_pubkey.x_only_public_key().0),
             );
             v
@@ -1130,9 +1131,10 @@ pub fn verify_stale_cosignature(
     })?;
 
     // (5) the member declared it.
+    let verifies = stale_update.cosignature_checker();
     if !declaring
         .iter()
-        .any(|c| c.cosigner_pubkey == s.operator_id && stale_update.cosignature_verifies(c))
+        .any(|c| c.cosigner_pubkey == s.operator_id && verifies(c))
     {
         return Err("the cosignature declaring that hash is not the member's".into());
     }
@@ -4993,12 +4995,9 @@ fn verify_embedding_and_causal_chain(
         })?;
         let link_ok = history.iter().any(|u| {
             u.sequence_number == link.sequence
-                && u.cosignatures
-                    .iter()
-                    .any(|c| {
-                        hex::encode(c.member_ledger_hash) == link.member_ledger_hash
-                            && u.cosignature_verifies(c)
-                    })
+                && u.cosigned_by(|c| {
+                    hex::encode(c.member_ledger_hash) == link.member_ledger_hash
+                })
         });
         if !link_ok {
             return Err(format!(

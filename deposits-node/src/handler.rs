@@ -2025,21 +2025,6 @@ impl DepositsHandler {
         changes
     }
 
-    /// Process an incoming message from a peer
-    pub fn handle_message(
-        &self,
-        message: DepositsMessage,
-        _sender: PublicKey,
-    ) -> Result<(), Error> {
-        // The legacy `DepositsMessage::LedgerUpdate(msg)` p2p dispatch
-        // path has been deleted — production senders publish ledger
-        // updates as Kind 9100 Nostr events, routed through
-        // `LedgerActor`. Any DepositsMessage variant arriving here is
-        // unhandled by design; log and drop.
-        tracing::debug!("Unhandled message type: {:?}", message.message_type());
-        Ok(())
-    }
-
     /// Get pending events and clear the queue
     pub fn drain_events(&self) -> Vec<ProtocolEvent> {
         let mut events = self.events.lock().unwrap();

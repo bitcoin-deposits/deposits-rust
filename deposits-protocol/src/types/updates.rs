@@ -72,6 +72,11 @@ pub struct SignedLedgerUpdate {
     pub cosignatures: Vec<CosignEntry>,
 }
 
+/// The most cosignatures an update can carry and count: a cosigner outside the quorum refuses it
+/// (DEP-05 §"Only the quorum's"), and a quorum has at most this many members (DEP-05 §Size
+/// policy).
+pub const MAX_COSIGNATURES: usize = crate::constants::MAX_QUORUM_SIZE_POLICY;
+
 /// DEP-02 §Co-signing tag.
 pub const COSIGN_TAG: &[u8] = b"deposits/cosign/v2";
 /// DEP-02 §Operator tag.
@@ -270,6 +275,23 @@ impl SignedLedgerUpdate {
         Self::cosign_digest_for_data(&self.cosign_data(), member_ledger_hash)
     }
 
+    /// [`Self::cosign_digest`] for any number of cosigners, hashing the header and the message
+    /// once. They were hashed for each, and an update anyone can sign may carry a message of
+    /// megabytes beside thousands of cosignatures.
+    pub fn cosign_digests(&self) -> impl Fn(&[u8; 32]) -> [u8; 32] {
+        use bitcoin::hashes::{sha256, Hash, HashEngine};
+        let tag = sha256::Hash::hash(COSIGN_TAG);
+        let mut prefix = sha256::HashEngine::default();
+        prefix.input(tag.as_byte_array());
+        prefix.input(tag.as_byte_array());
+        prefix.input(&self.cosign_data());
+        move |member_ledger_hash| {
+            let mut e = prefix.clone();
+            e.input(member_ledger_hash);
+            sha256::Hash::from_engine(e).to_byte_array()
+        }
+    }
+
     /// The digest the operator signs:
     /// `tagged_hash("deposits/operator-update/v2", operator_signing_data())`.
     pub fn operator_digest(&self) -> [u8; 32] {
@@ -298,6 +320,14 @@ impl SignedLedgerUpdate {
     /// see `deposits_core::acceptance`.
     pub fn verify_authentic(&self) -> Result<(), String> {
         let at = |e: String| format!("seq {}: {e}", self.sequence_number);
+        // No quorum need be known to say so, and nothing is hashed or verified for it: anyone can
+        // sign an update of their own with tens of thousands.
+        if self.cosignatures.len() > MAX_COSIGNATURES {
+            return Err(at(format!(
+                "{} cosignatures: some are by no member",
+                self.cosignatures.len()
+            )));
+        }
         if !self.verify_hash() {
             return Err(at("content_hash is not the update's hash".into()));
         }
@@ -340,7 +370,8 @@ impl SignedLedgerUpdate {
         }
 
         let secp = Secp256k1::verification_only();
-        let cosign_data = self.cosign_data();
+        let digest_of = self.cosign_digests();
+        let members: std::collections::HashSet<&PublicKey> = quorum_members.iter().collect();
 
         let mut seen = std::collections::HashSet::new();
         for entry in &self.cosignatures {
@@ -354,7 +385,7 @@ impl SignedLedgerUpdate {
             }
 
             // Check member is in quorum
-            if !quorum_members.contains(&entry.cosigner_pubkey) {
+            if !members.contains(&entry.cosigner_pubkey) {
                 return Err(format!(
                     "Cosigner {} not in quorum",
                     hex::encode(&pk_bytes[..8])
@@ -369,7 +400,7 @@ impl SignedLedgerUpdate {
                 )
             })?;
             let (xonly, _) = entry.cosigner_pubkey.x_only_public_key();
-            let digest = Self::cosign_digest_for_data(&cosign_data, &entry.member_ledger_hash);
+            let digest = digest_of(&entry.member_ledger_hash);
             secp.verify_schnorr(&sig, &Message::from_digest(digest), &xonly)
                 .map_err(|e| {
                     format!(
@@ -389,16 +420,30 @@ impl SignedLedgerUpdate {
     /// nor the pubkey beside them, so anyone can alter those in a copy it still signs (DEP-06
     /// §What a signature covers).
     pub fn cosignature_verifies(&self, entry: &CosignEntry) -> bool {
+        self.cosignature_checker()(entry)
+    }
+
+    /// Whether a cosignature of this update that passes `test` verifies.
+    pub fn cosigned_by(&self, test: impl Fn(&CosignEntry) -> bool) -> bool {
+        let mut these = self.cosignatures.iter().filter(|c| test(c)).peekable();
+        these.peek().is_some() && these.any(self.cosignature_checker())
+    }
+
+    /// [`Self::cosignature_verifies`] for any number of this update's cosignatures.
+    pub fn cosignature_checker(&self) -> impl Fn(&CosignEntry) -> bool {
         use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
-        Signature::from_slice(&entry.cosign_signature).is_ok_and(|sig| {
-            Secp256k1::verification_only()
-                .verify_schnorr(
+        let secp = Secp256k1::verification_only();
+        let digest_of = self.cosign_digests();
+        move |entry| {
+            Signature::from_slice(&entry.cosign_signature).is_ok_and(|sig| {
+                secp.verify_schnorr(
                     &sig,
-                    &Message::from_digest(self.cosign_digest(&entry.member_ledger_hash)),
+                    &Message::from_digest(digest_of(&entry.member_ledger_hash)),
                     &entry.cosigner_pubkey.x_only_public_key().0,
                 )
                 .is_ok()
-        })
+            })
+        }
     }
 
     /// Check if this update has cosignatures and an operator signature.
@@ -1180,18 +1225,34 @@ impl TlvDecode for SignedLedgerUpdate {
                 });
             }
         }
+        // Nobody signs an unknown record: an odd one is skipped, an even one refused (DEP-02).
+        if let Some(t) = reader
+            .types()
+            .find(|t| t % 2 == 0 && *t > signed_update_fields::COSIGNATURES)
+        {
+            return Err(TlvError::InvalidFieldValue {
+                field_type: t,
+                reason: "an even type an update does not have".into(),
+            });
+        }
         let message = reader.read_raw(signed_update_fields::MESSAGE)?.to_vec();
         // Derive message_type from the operation discriminant in message bytes
         let message_type = crate::messages::LedgerOperation::message_type_from_bytes(&message);
         let cosignatures = if let Ok(raw) = reader.read_raw(signed_update_fields::COSIGNATURES) {
             let mut entries = Vec::new();
             let mut off = 0;
-            while off + 2 <= raw.len() {
-                let entry_len = u16::from_be_bytes([raw[off], raw[off + 1]]) as usize;
-                off += 2;
-                if off + entry_len > raw.len() || entry_len < 129 {
-                    break;
+            while off < raw.len() {
+                // whole entries and nothing else: the rest was dropped without a word, so a copy
+                // cut short read as the update with fewer cosignatures
+                let whole = raw.len() - off >= 2 + 129 && raw[off..off + 2] == 129u16.to_be_bytes();
+                if !whole {
+                    return Err(TlvError::InvalidFieldValue {
+                        field_type: signed_update_fields::COSIGNATURES,
+                        reason: "not a list of 129-byte entries".into(),
+                    });
                 }
+                let entry_len = 129;
+                off += 2;
                 let pk = PublicKey::from_slice(&raw[off..off + 33]).map_err(|e| {
                     TlvError::InvalidFieldValue {
                         field_type: signed_update_fields::COSIGNATURES,
@@ -1623,5 +1684,53 @@ mod tests {
         let candidates: Vec<PublicKey> = vec![];
 
         assert!(select_entropy_winner(&entropy_hash, &candidates).is_none());
+    }
+
+    /// One event carries a message of 1.5 MB and thousands of cosignatures, signed by anyone.
+    /// The message was hashed again for each of them.
+    #[test]
+    fn many_cosignatures_cost_one_hash_of_the_message() {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
+        let secp = Secp256k1::new();
+        let kp = |i: u32| {
+            let mut b = [1u8; 32];
+            b[..4].copy_from_slice(&i.to_be_bytes());
+            Keypair::from_seckey_slice(&secp, &b).unwrap()
+        };
+        let mut u = SignedLedgerUpdate {
+            message: vec![7; 1_500_000],
+            message_type: 0,
+            operator_id: kp(0).public_key(),
+            ledger_id: [1; 32],
+            sequence_number: 1,
+            previous_hash: [2; 32],
+            content_hash: [0; 32],
+            block_height: 5,
+            block_hash: [3; 32],
+            operator_signature: [0; 64],
+            cosignatures: Vec::new(),
+        };
+        let digest = Message::from_digest(u.cosign_digest(&[5; 32]));
+        u.cosignatures = (1..=300)
+            .map(|i| CosignEntry {
+                cosigner_pubkey: kp(i).public_key(),
+                cosign_signature: secp.sign_schnorr_no_aux_rand(&digest, &kp(i)).serialize(),
+                member_ledger_hash: [5; 32],
+            })
+            .collect();
+        u.operator_signature = secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(u.operator_digest()), &kp(0))
+            .serialize();
+        u.content_hash = u.compute_hash();
+        let one = std::time::Instant::now();
+        u.cosign_digest(&[5; 32]);
+        let (one, all) = (one.elapsed(), std::time::Instant::now());
+        let signers: Vec<_> = u.cosignatures.iter().map(|c| c.cosigner_pubkey).collect();
+        u.verify_cosign_signatures(&signers, 300).unwrap();
+        let all = all.elapsed();
+        assert!(all < one * 60, "one hash {one:?}, all {all:?}");
+        u.cosignatures[299].member_ledger_hash = [6; 32];
+        assert!(!u.cosignature_verifies(&u.cosignatures[299]));
+        assert!(u.verify_cosign_signatures(&signers, 300).is_err());
     }
 }

@@ -373,11 +373,20 @@ impl ChainBackend for FakeChain {
 /// A NIP-01 relay on a loopback port: stores what is not ephemeral, delivers to open
 /// subscriptions. Returns its URL.
 pub(crate) async fn spawn_relay() -> String {
-    spawn_relay_with(Vec::new()).await
+    spawn_relay_holding(Vec::new(), usize::MAX).await
 }
 
 /// A relay that holds `events` already.
 pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
+    spawn_relay_holding(events, usize::MAX).await
+}
+
+/// One that refuses events over `max` bytes of JSON, as relays do.
+pub(crate) async fn spawn_relay_taking(max: usize) -> String {
+    spawn_relay_holding(Vec::new(), max).await
+}
+
+async fn spawn_relay_holding(events: Vec<nostr_sdk::Event>, max: usize) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
@@ -402,6 +411,10 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
                             let Some(Ok(m)) = got else { return };
                             let Ws::Text(text) = m else { continue };
                             match ClientMessage::from_json(text.as_str()) {
+                                Ok(ClientMessage::Event(e)) if e.as_json().len() > max => {
+                                    let no = RelayMessage::ok(e.id, false, "invalid: event too large");
+                                    if out.send(Ws::Text(no.as_json().into())).await.is_err() { return }
+                                }
                                 Ok(ClientMessage::Event(e)) => {
                                     // Requests are ephemeral; answers are kept, for an asker
                                     // that subscribes after they were sent (as the CLI polls).

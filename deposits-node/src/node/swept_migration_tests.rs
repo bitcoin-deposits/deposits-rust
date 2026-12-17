@@ -27,6 +27,7 @@ pub(super) fn migrated(
         dormancy_accept: Some(accept.tlv_encode()),
         premium: None,
         receiver_quorum_begin: None,
+        skipped: Vec::new(),
     };
     src.push(&source, notice, height, &[]);
     let spec = VaultSpec {

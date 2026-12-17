@@ -1,0 +1,93 @@
+//! Events larger than the Nostr library takes by default (70 KiB), and relays that refuse large
+//! ones: a challenge answer carries a run of the ledger's updates and may be either.
+
+use super::test_net::{spawn_relay_taking, TestNet};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use deposits_nostr::KIND_CHALLENGE_ANSWER;
+
+const LEDGER: [u8; 32] = [0x6d; 32];
+
+/// `n` pieces of a ledger as an answer holds them, 1,000 bytes each.
+fn updates(n: usize) -> Vec<String> {
+    (0..n).map(|i| BASE64.encode([&(i as u32).to_be_bytes()[..], &[7u8; 996]].concat())).collect()
+}
+
+/// What a reader finds of the answers to the spend: every update, sorted.
+async fn read(net: &TestNet, seed: u8) -> Vec<String> {
+    let reader = net.node(seed).await;
+    let got = reader.node.nostr.fetch_challenge_answers(&hex::encode(LEDGER), &[]).await.unwrap();
+    let mut all: Vec<String> = got
+        .iter()
+        .flat_map(|(_, a)| a["updates"].as_array().cloned().unwrap_or_default())
+        .map(|u| u.as_str().unwrap().to_string())
+        .collect();
+    all.sort();
+    all
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+/// Another implementation sends an answer as one event. Regtest has them up to 98 KB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_over_70_kb_is_read() {
+    use nostr_sdk::{Client, EventBuilder, JsonUtil, Keys, Kind, Tag};
+    let net = TestNet::new(100).await;
+    let lid = hex::encode(LEDGER);
+    let all = updates(74);
+    let keys = Keys::generate();
+    let event = EventBuilder::new(
+        Kind::Custom(KIND_CHALLENGE_ANSWER),
+        serde_json::json!({"challenged_ledger_id": lid, "txid": "20".repeat(32),
+            "anchor": "e7".repeat(32), "updates": all})
+        .to_string(),
+    )
+    .tag(Tag::parse(["l", &lid]).unwrap())
+    .sign_with_keys(&keys)
+    .unwrap();
+    let size = event.as_json().len();
+    assert!(size > 98_000 && size < 110_000, "{size}");
+    let client = Client::new(keys);
+    client.add_relay(&net.relay).await.unwrap();
+    client.connect().await;
+    client.send_event(event).await.unwrap();
+    assert!(read(&net, 3).await == sorted(all), "every update is read");
+}
+
+/// Ours goes out in pieces that every reader sees, and in smaller ones where a relay insists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_a_relay_refuses_for_its_size_is_sent_in_pieces() {
+    for takes in [65_536, 10_000] {
+        let mut net = TestNet::new(100).await;
+        net.relay = spawn_relay_taking(takes).await;
+        let all = updates(90);
+        let us = net.node(3).await;
+        us.node
+            .nostr
+            .publish_spend_challenge_event(KIND_CHALLENGE_ANSWER, &hex::encode(LEDGER), &"20".repeat(32), &"e7".repeat(32), &all)
+            .await
+            .unwrap_or_else(|e| panic!("takes {takes}: {e}"));
+        assert!(read(&net, 4).await == sorted(all), "takes {takes}");
+    }
+}
+
+/// An update no relay takes is said to be undelivered, so the challenge is not counted answered;
+/// the rest of the answer is out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_cannot_be_delivered_is_no_answer() {
+    let mut net = TestNet::new(100).await;
+    net.relay = spawn_relay_taking(10_000).await;
+    let mut all = updates(6);
+    all.push(BASE64.encode(vec![9u8; 12_000]));
+    let us = net.node(3).await;
+    let sent = us
+        .node
+        .nostr
+        .publish_spend_challenge_event(KIND_CHALLENGE_ANSWER, &hex::encode(LEDGER), &"20".repeat(32), &"e7".repeat(32), &all)
+        .await;
+    assert!(sent.is_err(), "{sent:?}");
+    all.pop();
+    assert!(read(&net, 4).await == sorted(all), "the rest is read");
+}

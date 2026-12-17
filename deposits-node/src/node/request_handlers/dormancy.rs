@@ -468,6 +468,7 @@ impl Node {
                     dormancy_accept,
                     premium: p.get("premium_msats").and_then(|v| v.as_u64()),
                     receiver_quorum_begin,
+                    skipped: Vec::new(),
                 };
                 match self.commit_operation(&ledger_id, op).await {
                     Ok(h) => (

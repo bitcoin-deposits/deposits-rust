@@ -1025,7 +1025,7 @@ impl Node {
         if ledger_id.len() != 64 || !ledger_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Protocol(format!(
                 "not a ledger id: {}",
-                &ledger_id[..ledger_id.len().min(80)]
+                crate::nostr::short(ledger_id, 80)
             )));
         }
         // Retired by the operator: an inbound update or proof naming it does not bring it back.
@@ -3043,11 +3043,6 @@ impl Node {
                 .process_events_with_timeout(events_timeout_ms)
                 .await;
             metrics::record_run_loop_phase("process_events", process_events_start.elapsed());
-
-            // Handle P2P messages
-            while let Some(inbound) = self.nostr.try_recv() {
-                self.handle_inbound(inbound);
-            }
 
             // Handle ledger requests — persistent per-ledger worker dispatch.
             //

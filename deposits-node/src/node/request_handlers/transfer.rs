@@ -653,9 +653,9 @@ impl Node {
 
             // Verify preimage: hash it and check against completion_script
             // completion_script is like "sha256(abc123...)"
-            if pending.completion_script.starts_with("sha256(") {
-                let expected_hash_hex =
-                    &pending.completion_script[7..pending.completion_script.len() - 1];
+            if let Some(rest) = pending.completion_script.strip_prefix("sha256(") {
+                // (the script is the payer's string: "sha256(" alone is one too)
+                let expected_hash_hex = rest.strip_suffix(')').unwrap_or(rest);
                 let expected_hash = match hex::decode(expected_hash_hex) {
                     Ok(h) => h,
                     Err(_) => {
@@ -769,5 +769,53 @@ mod transfer_bound_tests {
         assert_eq!(transfer_bound_height(None, Some(19683)), 19683);
         assert_eq!(transfer_bound_height(Some(0), Some(19683)), 19683);
         assert_eq!(transfer_bound_height(None, None), 0);
+    }
+}
+
+#[cfg(test)]
+mod completion_script_tests {
+    use crate::node::test_net::{Chain, TestNet};
+
+    /// The payer writes the script. Cutting "sha256(" to what is between its brackets panicked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_script_cut_short_is_refused() {
+        let net = TestNet::new(100).await;
+        let m = net.node(3).await;
+        let c = Chain::open(&m.kp, "bcrt1qown", 1_000, 0);
+        m.hold(&c);
+        let lid = hex::encode(c.id);
+        for (i, script) in ["sha256(", "sha256()", "sha256(\u{e9}", "sha256(00"].iter().enumerate() {
+            let id = [i as u8; 32];
+            {
+                let l = m.node.handler.ledgers.lock().unwrap()[&lid].clone();
+                l.write().unwrap().state.pending_transfers.insert(
+                    id,
+                    deposits_core::types::PendingTransfer {
+                        transfer_id: id,
+                        nonce: [0; 32],
+                        source_deposit_id: Default::default(),
+                        destination_deposit_id: Default::default(),
+                        amount: 1,
+                        fee: 0,
+                        completion_script: script.to_string(),
+                        timeout_height: 1_000,
+                    },
+                );
+            }
+            let request = crate::nostr::LedgerRequest {
+                action: "transfer_complete".into(),
+                ledger_id: lid.clone(),
+                params: serde_json::json!({"transfer_id": hex::encode(id), "preimage": "00".repeat(32)}),
+                event_id: String::new(),
+                sender: String::new(),
+                timestamp: 0,
+                gift_wrap_sender: None,
+                subkey_account: None,
+                subkey_attestation: None,
+                addressee: None,
+            };
+            let (ok, _, why) = m.node.process_transfer_complete_request(&request).await;
+            assert!(!ok, "{script}: {why:?}");
+        }
     }
 }

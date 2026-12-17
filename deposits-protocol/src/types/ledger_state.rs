@@ -1615,6 +1615,7 @@ impl LedgerState {
                 dormancy_accept,
                 premium,
                 receiver_quorum_begin,
+                ..
             } => {
                 let h = apply_ctx().height;
                 if next.dormancy_notice.is_some() {

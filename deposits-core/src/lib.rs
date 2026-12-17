@@ -60,6 +60,7 @@ pub use deposits_protocol::display_name;
 pub use deposits_protocol::error;
 pub use deposits_protocol::fraud;
 pub use deposits_protocol::messages;
+pub use deposits_protocol::short;
 pub use deposits_protocol::signature_utils;
 pub use deposits_protocol::tlv;
 pub use deposits_protocol::types;

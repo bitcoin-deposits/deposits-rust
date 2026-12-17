@@ -12,14 +12,6 @@ pub(crate) enum OfferCredit {
 }
 
 impl Node {
-    /// Handle an inbound message
-    pub(crate) fn handle_inbound(&self, inbound: InboundMessage) {
-        tracing::debug!("Received message from {}", inbound.sender);
-        if let Err(e) = self.handler.handle_message(inbound.message, inbound.sender) {
-            tracing::error!("Failed to handle message: {}", e);
-        }
-    }
-
     /// Get the data directory path.
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir

@@ -490,6 +490,7 @@ impl TlvEncode for LedgerOperation {
                 nonce,
                 expiry,
                 witness,
+                skipped,
             } => {
                 builder = builder
                     .deposit_id_field(DEPOSIT_ID, deposit_id)
@@ -502,6 +503,9 @@ impl TlvEncode for LedgerOperation {
                     .u64_field(NONCE, *nonce)
                     .u32_field(EXPIRY, *expiry)
                     .witness_field(WITNESS, witness);
+                for (t, b) in skipped {
+                    builder = builder.bytes_field(*t, b);
+                }
             }
             Self::DormancyNotice {
                 rotation_height,
@@ -511,6 +515,7 @@ impl TlvEncode for LedgerOperation {
                 dormancy_accept,
                 premium,
                 receiver_quorum_begin,
+                skipped,
             } => {
                 builder = builder.u32_field(ROTATION_HEIGHT, *rotation_height);
                 if let Some(r) = migration_receiver {
@@ -531,6 +536,9 @@ impl TlvEncode for LedgerOperation {
                 }
                 if let Some(q) = receiver_quorum_begin {
                     builder = builder.bytes_field(RECEIVER_QUORUM_BEGIN, q);
+                }
+                for (t, b) in skipped {
+                    builder = builder.bytes_field(*t, b);
                 }
             }
             Self::MigrationCredit {
@@ -1035,6 +1043,7 @@ impl TlvDecode for LedgerOperation {
 
         let reader = TlvReader::new(data)?;
         let discriminant = reader.read_u8(DISCRIMINANT)?;
+        super::op_shapes::check(discriminant, &reader)?;
 
         match discriminant {
             1 => Ok(Self::LedgerOpen {
@@ -1046,17 +1055,7 @@ impl TlvDecode for LedgerOperation {
                 protocol_version: reader.read_string_opt(PROTOCOL_VERSION)?,
             }),
             12 => {
-                let members_bytes = reader.read_raw_opt(QUORUM_MEMBERS).unwrap_or(&[]);
-                let mut pubkeys = Vec::new();
-                let mut off = 0;
-                while off + 33 <= members_bytes.len() {
-                    if let Ok(pk) =
-                        bitcoin::secp256k1::PublicKey::from_slice(&members_bytes[off..off + 33])
-                    {
-                        pubkeys.push(pk);
-                    }
-                    off += 33;
-                }
+                let pubkeys = read_pubkeys(reader.read_raw_opt(QUORUM_MEMBERS), QUORUM_MEMBERS)?;
                 // Parallel ledger_id list. New field; absent in older
                 // events. Each entry is `u8 len || ledger_id_bytes`.
                 let lids_bytes = reader.read_raw_opt(QUORUM_MEMBER_LEDGER_IDS).unwrap_or(&[]);
@@ -1189,6 +1188,7 @@ impl TlvDecode for LedgerOperation {
                 nonce: reader.read_u64(NONCE)?,
                 expiry: reader.read_u32(EXPIRY)?,
                 witness: reader.read_witness(WITNESS)?,
+                skipped: super::op_shapes::skipped(discriminant, &reader),
             }),
             102 => Ok(Self::DormancyNotice {
                 rotation_height: reader.read_u32(ROTATION_HEIGHT)?,
@@ -1203,6 +1203,7 @@ impl TlvDecode for LedgerOperation {
                 receiver_quorum_begin: reader
                     .read_raw_opt(RECEIVER_QUORUM_BEGIN)
                     .map(|b| b.to_vec()),
+                skipped: super::op_shapes::skipped(discriminant, &reader),
             }),
             105 => Ok(Self::MigrationCredit {
                 source_notice_update: reader.read_raw(SOURCE_NOTICE_UPDATE)?.to_vec(),
@@ -2417,6 +2418,29 @@ fn read_pubkey_opt(
         })
     })
     .transpose()
+}
+
+/// Keys back to back, 33 bytes each. One that is no key, or bytes left over, and the list is
+/// refused: skipped, it seated another quorum than the one its signers and cl-deposits read.
+fn read_pubkeys(
+    raw: Option<&[u8]>,
+    field_type: u64,
+) -> Result<Vec<bitcoin::secp256k1::PublicKey>, TlvError> {
+    raw.unwrap_or(&[])
+        .chunks(33)
+        .map(|c| {
+            if c.len() != 33 {
+                return Err(TlvError::InvalidFieldValue {
+                    field_type,
+                    reason: "not a multiple of 33 bytes".into(),
+                });
+            }
+            bitcoin::secp256k1::PublicKey::from_slice(c).map_err(|e| TlvError::InvalidFieldValue {
+                field_type,
+                reason: format!("invalid pubkey: {e}"),
+            })
+        })
+        .collect()
 }
 
 /// DEP-02 type 280 / 336: repeated `deposit_id(16) ‖ amount_msats(8) ‖ vout(4)`.
