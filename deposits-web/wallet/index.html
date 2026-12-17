@@ -2039,13 +2039,18 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
     event = await createEvent(nostrKey, 20101, content, tags);
   }
 
+  // No answer is not a refusal: what we signed holds until it expires.
+  const until = params.op_expiry ?? params.expiry;
+  const mayBeTaken = until
+    ? `. This is not a failed payment yet: the ledger may have taken it, and can until block ${until}. Refresh the balance to see, and do not send it again before that block`
+    : '';
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       const p = pendingRequests.get(event.id);
       pendingRequests.delete(event.id);
       reject(new Error(p && p.unvouched
         ? `An answer to ${action} came, signed by ${p.unvouched.slice(0, 16)}..., but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator that is valid now. Not taken.`
-        : `Timeout waiting for ${action} response`));
+        : `Timeout waiting for ${action} response${mayBeTaken}`));
     }, timeoutMs);
 
     pendingRequests.set(event.id, { resolve, reject, timeout, expect: who ? who.keys : null, unverified: !who,
