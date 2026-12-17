@@ -1282,6 +1282,52 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
+    /// Which of two branches a member stands on, by an entry that chains to the update it names, and
+    /// that one the operator's and cosigned. Every other entry says nothing.
+    #[test]
+    fn entry_chains_vector() {
+        let text = include_str!("../../tests/vectors/entry_chains.txt");
+        let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
+        let ups: Vec<_> = text.lines().filter_map(|l| l.strip_prefix("update ")).map(dec).collect();
+        let (mut n, mut wrong) = (0, Vec::new());
+        for l in text.lines().filter_map(|l| l.strip_prefix("case ")) {
+            let w: Vec<&str> = l.split(' ').collect();
+            n += 1;
+            let mut us = ups.clone();
+            us.extend(w[2].split(',').map(dec));
+            for _ in 0..2 {
+                us.reverse();
+                let c = Custody::of(&us).unwrap();
+                let got = c.quorum_begin_at(&us, 7).map(|u| u.sequence_number);
+                if got != Some(w[1].parse().unwrap()) {
+                    wrong.push((w[0], w[1], got));
+                }
+            }
+        }
+        assert_eq!(n, 17);
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// The confiscation of regtest ledger b19e890e as it confirmed, by a member of its second
+    /// `QuorumBegin`, with every update the relay held. Its node was behind: its entry names 12 and
+    /// chains to 9, and cl-deposits lost that entry. (This reading never did; it is excused here with
+    /// or without [`entry_chains_vector`]'s rule, since two other members entered on 12.)
+    #[test]
+    fn confiscation_appended_entry_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_appended_entry.txt");
+        PROVEN.set(true);
+        authorised_confiscation_cases(text, 1);
+    }
+
+    /// The second confiscation of regtest ledger c5d4449f: a member of its lottery entered again 15
+    /// blocks after it confirmed. cl-deposits counted that entry and lost the member's arm.
+    #[test]
+    fn confiscation_entered_after_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_entered_after.txt");
+        PROVEN.set(true);
+        authorised_confiscation_cases(text, 1);
+    }
+
     /// The governing `QuorumBegin` itself, with no spend to read: of every update, and by our replica.
     /// Only a second whole chain, entered on by as many, needs the spend or a replica.
     #[test]
@@ -1501,6 +1547,12 @@ mod tests {
             .collect()
     }
 
+    thread_local! {
+        /// The proofs of a recorded dispute rest on ledgers its vector does not hold; a judge that
+        /// had them found every one good (recorded_spends.rs judges the same spend with them).
+        static PROVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// Grounds as a node holding the ledger judges them: a carried NonConformingUpdate against the
     /// original operator's chain in `all`.
     fn vector_grounds(
@@ -1526,6 +1578,7 @@ mod tests {
                     Err(e) => (Verdict::Ungrounded, e),
                 }
             }
+            _ if PROVEN.get() => (Verdict::Grounded, "verified when it was recorded".into()),
             _ => (Verdict::Unknown, "not verified here".into()),
         })
     }
@@ -1600,14 +1653,16 @@ mod tests {
         let h: u32 = kv["spend_height"].parse().unwrap();
         assert_eq!(cases.len(), expected_cases);
         let origin = Custody::of(&updates).unwrap().operator();
-        let grounds = vector_grounds(&updates, &updates);
+        // as a judge reads them (judge_with): no entry signed above the spend's block takes part
+        let counted = deposits_core::rotation_order::without_enters_above(&updates, Some(h));
+        let grounds = vector_grounds(&counted, &updates);
         for (name, excused, hex_tx) in cases {
             let tx: Transaction =
                 bitcoin::consensus::deserialize(&hex::decode(hex_tx).unwrap()).unwrap();
             let v = rebuild_matching(
                 &chain,
                 &lid,
-                &updates,
+                &counted,
                 bitcoin::Network::Signet,
                 &tx,
                 Some(h),

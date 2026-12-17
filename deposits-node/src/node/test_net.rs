@@ -44,6 +44,9 @@ pub(crate) struct FakeChain {
     pub blind: std::sync::atomic::AtomicBool,
     /// Heights whose block was replaced by another (a reorganisation), and how many times.
     pub replaced: Mutex<HashMap<u32, u8>>,
+    /// A recorded chain's block hashes, by height, and what spends each output of it.
+    pub recorded: Mutex<HashMap<u32, [u8; 32]>>,
+    pub spends: Mutex<HashMap<OutPoint, Txid>>,
     /// How many whole blocks were read, and how many scans by script were asked.
     pub block_reads: std::sync::atomic::AtomicU32,
     pub script_scans: std::sync::atomic::AtomicU32,
@@ -122,6 +125,10 @@ impl FakeChain {
     }
     pub fn spender(&self, o: OutPoint) -> Option<Transaction> {
         let s = self.state.lock().unwrap();
+        if !self.recorded.lock().unwrap().is_empty() {
+            let by = *self.spends.lock().unwrap().get(&o)?;
+            return s.txs.get(&by).map(|(t, _)| t.clone());
+        }
         s.txs
             .values()
             .find(|(t, _)| t.input.iter().any(|i| i.previous_output == o))
@@ -132,6 +139,9 @@ impl FakeChain {
     }
     /// The hash of the block now at `height`: [`Self::hash_at`] unless it was replaced.
     pub fn hash_now(&self, height: u32) -> [u8; 32] {
+        if let Some(h) = self.recorded.lock().unwrap().get(&height) {
+            return *h;
+        }
         match self.replaced.lock().unwrap().get(&height) {
             None => Self::hash_at(height),
             Some(n) => {
@@ -353,13 +363,18 @@ impl ChainBackend for FakeChain {
 /// A NIP-01 relay on a loopback port: stores what is not ephemeral, delivers to open
 /// subscriptions. Returns its URL.
 pub(crate) async fn spawn_relay() -> String {
+    spawn_relay_with(Vec::new()).await
+}
+
+/// A relay that holds `events` already.
+pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let stored: Arc<Mutex<Vec<Event>>> = Default::default();
+    let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(events));
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
@@ -441,6 +456,16 @@ pub(crate) struct TestNet {
 }
 
 impl TestNet {
+    /// This net's chain, with a relay of its own that holds `events`.
+    pub async fn beside(&self, events: Vec<nostr_sdk::Event>) -> Self {
+        Self {
+            relay: spawn_relay_with(events).await,
+            chain: self.chain.clone(),
+            chain_url: self.chain_url.clone(),
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
     pub async fn new(tip: u32) -> Self {
         // RUST_LOG=deposits_node=info shows what the nodes say.
         let _ = tracing_subscriber::fmt()
@@ -456,6 +481,8 @@ impl TestNet {
             hidden: Default::default(),
             unread: Default::default(),
             replaced: Default::default(),
+            recorded: Default::default(),
+            spends: Default::default(),
             block_reads: Default::default(),
             script_scans: Default::default(),
             broadcasts: Default::default(),
@@ -480,7 +507,9 @@ impl TestNet {
     pub fn config(&self, seed: u8) -> NodeConfig {
         NodeConfig {
             seed: [seed; 32],
-            network: bitcoin::Network::Regtest,
+            // a recorded signet's spends are judged as signet's (recorded_spends.rs)
+            network: std::env::var("CHAIN")
+                .map_or(bitcoin::Network::Regtest, |c| c.parse().unwrap()),
             electrum_url: self.chain_url.clone(),
             relays: vec![self.relay.clone()],
             slow_relays: vec![],
