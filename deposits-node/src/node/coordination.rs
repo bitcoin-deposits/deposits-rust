@@ -732,9 +732,17 @@ impl Node {
         }
 
         // Send the multicast request to the ledger
+        let attested = self
+            .operator_attestation()
+            .map_err(|e| CosignFailure::Failed(e.to_string()))?;
         let request_id = self
             .nostr
-            .send_ledger_request(ledger_id, "cosign_update", params)
+            .send_ledger_request_ext(
+                ledger_id,
+                "cosign_update",
+                params,
+                Some((&attested.0, &attested.1)),
+            )
             .await
             .map_err(|e| {
                 CosignFailure::Failed(format!("Failed to send co_sign request: {:?}", e))

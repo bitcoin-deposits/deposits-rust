@@ -2514,7 +2514,7 @@ impl DepositsHandler {
 
     /// The rows below sequence `below` that [`is_custody_row`] names, by sequence, in the log's order
     /// where two share one. Streamed and pre-filtered as [`Self::read_persisted_quorum_begins_at`].
-    fn read_persisted_custody_rows_at(
+    pub(crate) fn read_persisted_custody_rows_at(
         data_dir: &std::path::Path,
         ledger_id: &str,
         below: u64,

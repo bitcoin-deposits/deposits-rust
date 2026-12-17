@@ -554,6 +554,13 @@ impl Node {
                 );
             }
         };
+        // DEP-04 §Who may ask: its operator's word, as our replica has it once it caught up. The
+        // request carries no signature of the operator's, and a stranger's draft at the next
+        // sequence, once signed, is the one a separate signer remembers: it refused the operator's
+        // own there for good, and the ledger stood still (2026-12-17).
+        if let Err(why) = self.check_asked_by_operator(request) {
+            return (false, None, Some(why));
+        }
         let target_operator_id = Some(target_operator_id);
         let operator_ledger_arc = Some(operator_ledger_arc);
 
