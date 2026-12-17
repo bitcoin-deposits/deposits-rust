@@ -462,3 +462,67 @@ async fn a_winner_owes_what_is_beneath_the_arms_its_lottery_counted() {
     gapped.remove(0);
     assert_eq!(records(&[gapped]), Ok((0, 1)), "it reaches no entry");
 }
+
+/// What only an arm the claim does not name has on record is no duty. The depositor of that payment did
+/// nothing wrong, and our own winner credits it (DEP-06 §Residue).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_winner_credits_what_only_a_silent_arm_has_on_record() {
+    let w = World::owing(4, OWED, 49_000_000, &[], |_| Vec::new()).await;
+    let acquired = w.chain.updates.last().unwrap().clone();
+    let (at, entry, lvs) = w
+        .chain
+        .updates
+        .iter()
+        .find_map(|u| {
+            let op = LedgerOperation::tlv_decode(&u.message).unwrap();
+            let LedgerOperation::DisputeEnter {
+                last_valid_sequence,
+                ..
+            } = op
+            else {
+                return None;
+            };
+            Some((u.sequence_number, op, last_valid_sequence))
+        })
+        .unwrap();
+    let mut fork = w.chain.clone();
+    fork.updates.retain(|u| u.sequence_number < at);
+    let paid = w.net.chain.fund_at(40, offered().script_pubkey(), 300);
+    let member = w.ms[1].kp;
+    let proof = offer_proof_of(&fork, &kp(1), &w.ms[0].kp, *paid.txid.as_ref(), lvs, 95, 300);
+    let record = LedgerOperation::ObligationRecord {
+        source_notice_update: None,
+        source_qb_update: None,
+        uncredited_proof: Some(serde_json::to_vec(&proof).unwrap()),
+    };
+    let arm = LedgerOperation::DisputeArmed {
+        armed_block: 1802,
+        commitment_hash: [2; 20],
+        target_reserves: "t".into(),
+        replacement_collateral: None,
+        rearm_round: None,
+    };
+    for (op, h) in [(entry, 1800), (record, 1800), (arm, 1802)] {
+        fork.push(&member, op, h, &[]);
+    }
+    let held = deposits_core::Ledger::from_export(deposits_core::validation::LedgerExport::new(
+        fork.id,
+        0,
+        fork.opener,
+        fork.reserves.clone(),
+        fork.updates.clone(),
+        1802,
+    ))
+    .unwrap();
+    w.w.node.handler.ledgers.lock().unwrap().insert(
+        format!("{}{}", w.id, member.public_key()),
+        std::sync::Arc::new(std::sync::RwLock::new(held)),
+    );
+    let forks = w.w.node.held_forks(&w.id);
+    let history = w.w.ledger(&w.id).history;
+    let (duty, noted) = w.w.node.payment_records(&history, &acquired, &forks).unwrap();
+    assert_eq!((duty.len(), noted.len()), (0, 1));
+    w.settle(6).await.unwrap();
+    w.drive(6).await;
+    assert_eq!(w.credits(), (vec![300_000], true));
+}
