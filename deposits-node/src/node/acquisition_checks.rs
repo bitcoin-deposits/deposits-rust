@@ -6,7 +6,8 @@
 //! These run when a member is asked to sign, never when a recorded chain is replayed.
 
 use super::acquisition_rules::{
-    claim_descent, declared_vault_script, fee_allowance, least_vault_sats, value_refusal, Descent,
+    claim_descent, declared_vault_script, fee_allowance, first_vault_due, least_moved, least_vault_sats,
+    value_refusal, Descent,
     VaultSpec,
 };
 use super::*;
@@ -44,9 +45,14 @@ pub(crate) fn asked_sequence(params: &serde_json::Value) -> Result<Option<u64>, 
     }
 }
 
+fn is_acquire(u: &SignedLedgerUpdate) -> bool {
+    use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE};
+    op_is(&u.message, DISPUTE_ACQUIRE)
+}
+
 impl Node {
     /// A transaction of our chain view, or `None` while it cannot be had.
-    fn known_tx(&self, txid: &Txid) -> Option<Transaction> {
+    pub(super) fn known_tx(&self, txid: &Txid) -> Option<Transaction> {
         self.wallet.chain_backend().get_tx(txid).ok().flatten()
     }
 
@@ -54,7 +60,8 @@ impl Node {
     /// (no `QuorumBegin` after it) names its author's own claim of the lottery that vault's
     /// confiscation locked. A vault that descends from the claim is not enough: the winner's claim
     /// may pay a loser's address, and anybody can make a spend that looks like one.
-    fn check_acquire_binds(&self, history: &[SignedLedgerUpdate]) -> Result<(), String> {
+    /// The round it closes.
+    pub(super) fn check_acquire_binds(&self, history: &[SignedLedgerUpdate]) -> Result<u32, String> {
         use super::acquire_binding::{acquires_in, judge_own_acquire_on, AcquireVerdict};
         let acquire = acquires_in(history, usize::MAX, None)
             .pop()
@@ -64,7 +71,7 @@ impl Node {
             .ok_or("not yet: our replica lacks the QuorumBegin whose vault was confiscated")?;
         let backend = self.wallet.chain_backend();
         match judge_own_acquire_on(backend.as_ref(), &vault, &acquire.claim) {
-            (AcquireVerdict::Binds, round) if round >= acquire.min_round => Ok(()),
+            (AcquireVerdict::Binds, round) if round >= acquire.min_round => Ok(round),
             (AcquireVerdict::Unconfirmed, _) => Err(format!(
                 "not yet: the claim {} is unconfirmed or unknown to our chain view",
                 Txid::from_byte_array(acquire.claim.txid)
@@ -75,6 +82,65 @@ impl Node {
                 v.reason()
             )),
         }
+    }
+
+    /// [`first_vault_due`] of the claim `history` ends in, which closed `round`: what it spent and paid
+    /// from the chain, its pledge from its author's arm in that lottery, dated no later than the block
+    /// that locked it.
+    pub(crate) fn claim_due(
+        &self,
+        state: &LedgerState,
+        history: &[SignedLedgerUpdate],
+        round: u32,
+    ) -> Result<u64, String> {
+        let (claim, seq) = open_acquire(history).ok_or("no DisputeAcquire")?;
+        let author = (history.iter())
+            .find(|u| u.sequence_number == seq && is_acquire(u))
+            .map(|u| u.operator_id)
+            .ok_or("no DisputeAcquire")?;
+        let known = |t: &Txid| {
+            self.known_tx(t)
+                .ok_or_else(|| format!("not yet: {t} is unknown to our chain view"))
+        };
+        let tx = known(&claim)?;
+        let mut spent = Vec::new();
+        for i in &tx.input {
+            let o = i.previous_output;
+            let out = known(&o.txid)?.output.get(o.vout as usize).map(|o| o.value.to_sat());
+            spent.push(out.ok_or_else(|| format!("the claim {claim} spends {o}, which does not exist"))?);
+        }
+        let paid: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+        let lottery = *spent.first().ok_or("the claim spends nothing")?;
+        let locked = (self.wallet.chain_backend())
+            .get_tx_block_height(&tx.input[0].previous_output.txid)
+            .ok()
+            .flatten()
+            .ok_or("not yet: the lottery's block is unknown to our chain view")?;
+        let then: Vec<SignedLedgerUpdate> = (history.iter())
+            .filter(|u| u.operator_id == author && u.block_height <= locked)
+            .cloned()
+            .collect();
+        let pledge = |u: &SignedLedgerUpdate| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::DisputeArmed { replacement_collateral, .. }) => {
+                Some(replacement_collateral.map(|c| c.amount))
+            }
+            _ => None,
+        };
+        let arms: Vec<Option<u64>> = then.iter().filter_map(pledge).collect();
+        if arms.is_empty() {
+            return Err("not yet: our replica lacks the winner's arm".into());
+        }
+        let counted = super::rearm::our_round_arm(&then, &author, round);
+        let declared = counted.and_then(|u| pledge(&u).flatten());
+        let declared = declared.or(arms.iter().any(|a| a.is_some()).then_some(0));
+        Ok(first_vault_due(
+            lottery,
+            declared,
+            state.total_deposit_balance(),
+            state.reserves_amount,
+            state.collateral_amount,
+            spent.iter().sum::<u64>().saturating_sub(paid),
+        ))
     }
 
     /// [`Self::check_new_vault`] on our replica `history` (in memory, capped). A custodian's first
@@ -147,7 +213,7 @@ impl Node {
         let Some((claim, _)) = acquire else {
             return Ok(());
         };
-        self.check_acquire_binds(history)?;
+        let round = self.check_acquire_binds(history)?;
         if *new_outpoint_vout != 0 {
             return Err("the vault is not output 0 of its funding transaction".into());
         }
@@ -171,10 +237,16 @@ impl Node {
             }
         };
         let owed = self.recorded_owed(state, history)?;
-        match value_refusal(claim_sats, hops, out.value.to_sat(), *amount, owed) {
+        let due = self.claim_due(state, history, round)?;
+        match value_refusal(claim_sats, due, hops, out.value.to_sat(), *amount, owed) {
             None => Ok(()),
             Some("vault_below_claim") => Err(format!(
                 "the vault's {} sats are less than the claim output, whole but for the fees",
+                out.value.to_sat()
+            )),
+            Some("vault_below_declared") => Err(format!(
+                "the vault's {} sats are less than the {due} the lottery and the winner's declared \
+                 pledge come to, whole but for the fees",
                 out.value.to_sat()
             )),
             Some(_) => Err(format!(
@@ -244,7 +316,7 @@ impl Node {
         let (claim, seq) = open_acquire(&history)
             .ok_or("its custody did not change, or its custodian has begun a quorum")?;
         self.check_chain_since(&state, &history, seq)?;
-        self.check_acquire_binds(&history)?;
+        let round = self.check_acquire_binds(&history)?;
         let vault = |k: &str| -> Result<VaultSpec, String> {
             serde_json::from_value(p.get(k).cloned().unwrap_or_default())
                 .map_err(|e| format!("{k}: {e}"))
@@ -320,21 +392,22 @@ impl Node {
                 next.quorum_expiry
             ));
         }
-        if !matches!(
-            claim_descent(|t| self.known_tx(t), &claim, &in0.previous_output.txid),
-            Descent::Hops(_)
-        ) {
+        let Descent::Hops(hops) =
+            claim_descent(|t| self.known_tx(t), &claim, &in0.previous_output.txid)
+        else {
             return Err("the vault does not descend from the claim".into());
-        }
+        };
+        let due = least_moved(self.claim_due(&state, &history, round)?, hops + 1);
         let sats = prevouts[0].value.to_sat();
         let least = (sats - fee_allowance(sats).min(sats)).max(least_vault_sats(
             self.recorded_owed(&state, &history)?,
             collateral_floor_bps(&state.next_quorum_members),
         ));
+        let least = least.max(due);
         if out0.value.to_sat() < least {
             return Err(
                 "the next vault would hold less than the vault, whole but for the fee, or than \
-                 the ledger owes"
+                 the claim should have paid, or than the ledger owes"
                     .into(),
             );
         }

@@ -1154,11 +1154,12 @@ impl Node {
             .map_err(protocol)?
             .script_pubkey();
         let feerate = self.wallet.median_feerate(height).unwrap_or(2).max(2);
+        let due = self.due_in_vault(ledger_id, plan).map_err(protocol)?;
         // The slack is wanted beside what is owed, not owed: with no coin of ours to pay for it, go
         // without.
         let (mut least, mut fee, mut need, mut coin) = (0, 0, None, None);
         for slack in [super::promise_policy::repeat_credit_slack_msat(), 0] {
-            least = least_vault_sats(owed.saturating_add(slack), floor);
+            least = least_vault_sats(owed.saturating_add(slack), floor).max(due);
             (fee, need) = spend_fee(plan.sats, least, feerate, vbytes, plan.fee);
             coin = match need {
                 Some(n) => self.acquisition_coin(ledger_id, plan, n).await?,
@@ -1247,6 +1248,24 @@ impl Node {
             }
         }
         Ok((tx, fee))
+    }
+
+    /// The least `plan`'s vault must hold for its members to cosign, the claim having paid less than it
+    /// should ([`Node::claim_due`]): what a coin of ours makes up.
+    fn due_in_vault(&self, ledger_id: &str, plan: &Plan) -> Result<u64, String> {
+        use super::acquisition_rules::{claim_descent, least_moved, Descent};
+        let (state, history) = self.acquired_chain(ledger_id).map_err(|e| e.to_string())?;
+        let round = self.check_acquire_binds(&history)?;
+        let due = self.claim_due(&state, &history, round)?;
+        let before = if plan.source == plan.claim {
+            0
+        } else {
+            match claim_descent(|t| self.known_tx(t), &plan.claim, &plan.source) {
+                Descent::Hops(n) => n,
+                _ => return Err("not yet: the way from the claim to our vault is unknown".into()),
+            }
+        };
+        Ok(least_moved(due, before + 1))
     }
 
     /// The P2WPKH witness of input `i`, at our key.
