@@ -335,6 +335,7 @@ impl Node {
             imported_joined_ledgers: Mutex::new(std::collections::HashSet::new()),
             pending_confiscations: Mutex::new(HashMap::new()),
             confiscation_ladders: Mutex::new(HashMap::new()),
+            prepared_confiscations: Mutex::new(HashMap::new()),
             pending_subset_claims: Mutex::new(HashMap::new()),
             wallet_sync_running: std::sync::atomic::AtomicBool::new(false),
             height_sync_running: std::sync::atomic::AtomicBool::new(false),
@@ -347,6 +348,7 @@ impl Node {
             recent_verified_proofs: Mutex::new(Default::default()),
             aside: Mutex::new(Default::default()),
             readings: Mutex::new(Default::default()),
+            watches_running: Default::default(),
             me: Default::default(),
             #[cfg(test)]
             slow_reads: Mutex::new(None),
@@ -363,6 +365,7 @@ impl Node {
             known_confiscation_txids: Mutex::new(std::collections::HashSet::new()),
             seen_lottery_reveals: Mutex::new(HashMap::new()),
             last_relay_fetch_times: Mutex::new(HashMap::new()),
+            auto_dispute_grace_blocks: super::expiry_watch::auto_dispute_grace_blocks().into(),
             last_resync_requests: Mutex::new(HashMap::new()),
             conflicts_in_hand: Mutex::new(Default::default()),
             cosign_catchup_gates: Mutex::new(HashMap::new()),

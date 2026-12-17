@@ -323,7 +323,6 @@ impl Node {
                         Ok(a) => a,
                         Err(e) => return (false, None, Some(e.to_string())),
                     };
-                    let mut notification_rx = self.nostr.create_notification_receiver();
                     let req_id = match self
                         .nostr
                         .send_ledger_request_ext(
@@ -345,45 +344,24 @@ impl Node {
                     };
                     self.track_sent_event(&req_id);
 
-                    // Poll for response (3s timeout)
-                    let deadline =
-                        tokio::time::Instant::now() + tokio::time::Duration::from_secs(3);
-                    let mut cosign_result: Option<serde_json::Value> = None;
-                    loop {
-                        // Drain notifications to trigger response processing
-                        match tokio::time::timeout(
-                            tokio::time::Duration::from_millis(100),
-                            notification_rx.recv(),
-                        )
-                        .await
-                        {
-                            Ok(Ok(n)) => {
-                                self.nostr.dispatch_or_extract_request(n, "");
-                            }
-                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-                            _ => {}
-                        }
-                        // Check for our response
-                        while let Some(response) = self.nostr.try_recv_response() {
+                    // Filed under the request's id: the main loop's queue is the main loop's.
+                    let cosign_result = self
+                        .nostr
+                        .wait_for_valid_response(&req_id, 3000, |r| {
                             // One that does not verify keeps no other member's from us.
-                            if response.request_id == req_id && response.success {
-                                cosign_result = response.result.filter(|r| {
+                            r.success
+                                && r.result.as_ref().is_some_and(|r| {
                                     self.invoice_cosigned(
                                         &request.ledger_id,
                                         &terms,
                                         &operator_signature,
                                         r,
                                     )
-                                });
-                                if cosign_result.is_some() {
-                                    break;
-                                }
-                            }
-                        }
-                        if cosign_result.is_some() || tokio::time::Instant::now() >= deadline {
-                            break;
-                        }
-                    }
+                                })
+                        })
+                        .await
+                        .ok()
+                        .and_then(|r| r.result);
 
                     match cosign_result {
                         Some(r) => {

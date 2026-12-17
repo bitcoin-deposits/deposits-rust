@@ -728,7 +728,7 @@ impl Receiver {
                 "message_type": u.message_type,
             }),
             event_id: String::new(),
-            sender: String::new(),
+            sender: hex::encode(kp(1).x_only_public_key().0.serialize()),
             timestamp: 0,
             gift_wrap_sender: None,
             subkey_account: None,
@@ -830,6 +830,87 @@ async fn how_long_a_source_may_be() {
             let took = began.elapsed().as_secs_f64();
             eprintln!("SOURCE {n:5} updates, asked {turn}: {took:6.1} s {said:?}");
         }
+    }
+}
+
+/// A challenge of a spend is answered while the watch of a migration reads the receiver's ledger,
+/// which is as long as the receiver likes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_challenge_is_answered_while_a_watch_reads_a_long_ledger() {
+    use std::time::{Duration, Instant};
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.publish(&w.chain).await;
+    let mut sm = w.net.node(41).await;
+    sm.hold(&w.src);
+    sm.start().await;
+    let node = sm.node.clone();
+    *node.slow_reads.lock().unwrap() = Some(Duration::from_secs(20));
+    let (id, begun) = (hex::encode(w.src.id), w.src.updates.last().unwrap());
+    let op = LedgerOperation::tlv_decode(&begun.message).unwrap();
+    let spend = hex::encode(deposits_core::vault_spend::quorum_begin_rungs(&op)[0]);
+    let anchor = hex::encode(begun.previous_hash);
+    node.drive_watches();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = Instant::now();
+    let nostr = &w.m.node.nostr;
+    let kind = deposits_nostr::KIND_SPEND_CHALLENGE;
+    nostr.publish_spend_challenge_event(kind, &id, &spend, &anchor, &[]).await.unwrap();
+    loop {
+        // a minute later
+        *node.handler.challenge_answer_pass.lock().unwrap() = None;
+        node.drive_watches();
+        let kind = deposits_nostr::KIND_CHALLENGE_ANSWER;
+        if !nostr.fetch_spend_challenge_events(kind, &id).await.unwrap().is_empty() {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(12), "the answer waits for the watch");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let began = Instant::now();
+    node.drive_migration_watch().await;
+    assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+}
+
+/// The operator about to be disputed picked the ledger its accept names. An arm does not hold the
+/// loop while that is read, records the migration once it is, and does not wait past its window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_arm_waits_for_a_long_source_and_not_past_its_window() {
+    use std::time::{Duration, Instant};
+    for late in [false, true] {
+        let mut w = Receiver::new().await;
+        w.migrates();
+        w.publish(&w.src).await;
+        *w.m.node.slow_reads.lock().unwrap() = Some(Duration::from_secs(12));
+        let (id, tip) = (hex::encode(w.chain.id), w.chain.updates.len() as u64 - 1);
+        let arm = || async {
+            let began = Instant::now();
+            let on = [7; 32];
+            let said = w.m.node.auto_arm_for_dispute_on_proof(&id, tip, on, "equivocation").await;
+            assert!(began.elapsed() < Duration::from_secs(10), "the loop is held");
+            said.unwrap_err().to_string()
+        };
+        let recorded = || {
+            let ledgers = w.m.node.handler.ledgers.lock().unwrap();
+            let fork = ledgers.iter().find(|(k, _)| k.starts_with(&id) && **k != id).unwrap().1;
+            let fork = fork.read().unwrap();
+            super::test_net::ops(&fork.history)
+                .iter()
+                .any(|o| matches!(o, LedgerOperation::ObligationRecord { .. }))
+        };
+        let said = arm().await;
+        assert!(said.contains("not arming") && said.contains("is being read"), "{said}");
+        assert!(!recorded());
+        if late {
+            w.net.mine(400, &[&w.m]);
+            *w.m.node.slow_reads.lock().unwrap() = Some(Duration::from_secs(60));
+        } else {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+        }
+        // what it still lacks is a coin to pledge
+        let said = arm().await;
+        assert!(said.contains("replacement collateral"), "late: {late}: {said}");
+        assert_eq!(recorded(), !late);
     }
 }
 

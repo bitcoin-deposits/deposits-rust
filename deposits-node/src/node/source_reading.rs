@@ -2,7 +2,9 @@
 //! fold it takes about a second for every thousand updates, and a cosign request gets ten: a member
 //! asked to cosign the credit of a migration from a long ledger began to read it, was cut off, and
 //! began again at the next request. The receiver never got its credit cosigned, and is convicted of
-//! not crediting the migration when its window closes (DEP-20 §8.3).
+//! not crediting the migration when its window closes (DEP-20 §8.3). The watches, the residue and
+//! an arm ask here too: the answers to spend challenges waited for the first, and an operator about
+//! to be disputed picks the ledger its accept names, however long.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -11,7 +13,8 @@ use deposits_core::SignedLedgerUpdate;
 
 use super::Node;
 
-/// What whoever asks waits. A reading not done by then goes on, and the next request has it.
+/// What whoever asks waits, from when the reading began: however many ask, one after the other, a
+/// ledger costs them this once. A reading not done by then goes on, and who asks later has it.
 const WAIT: Duration = Duration::from_secs(5);
 /// After reading for a time, the answer stands so many times that long. A short ledger is read
 /// again at once, and a long one takes a quarter of the time at most.
@@ -26,7 +29,7 @@ type Chains = Vec<Vec<SignedLedgerUpdate>>;
 
 #[derive(Default)]
 struct Reading {
-    under_way: bool,
+    under_way: Option<Instant>,
     done: Option<(Instant, Duration, Chains)>,
 }
 
@@ -41,18 +44,18 @@ impl Readings {
 
     /// Whether `source` is to be read now.
     fn begin(&mut self, source: &str) -> bool {
-        let under_way = self.0.values().filter(|r| r.under_way).count();
-        if under_way >= AT_ONCE || self.0.get(source).is_some_and(|r| r.under_way) {
+        let under_way = self.0.values().filter(|r| r.under_way.is_some()).count();
+        if under_way >= AT_ONCE || self.0.get(source).is_some_and(|r| r.under_way.is_some()) {
             return false;
         }
         if self.0.len() >= KEPT && !self.0.contains_key(source) {
-            let done = self.0.iter().filter(|(_, r)| !r.under_way);
+            let done = self.0.iter().filter(|(_, r)| r.under_way.is_none());
             let oldest = done.min_by_key(|(_, r)| r.done.as_ref().map(|d| d.0));
             if let Some(id) = oldest.map(|(id, _)| id.clone()) {
                 self.0.remove(&id);
             }
         }
-        self.0.entry(source.to_string()).or_default().under_way = true;
+        self.0.entry(source.to_string()).or_default().under_way = Some(Instant::now());
         true
     }
 }
@@ -64,7 +67,7 @@ impl Drop for UnderWay {
     fn drop(&mut self) {
         if let Some(node) = self.0.upgrade() {
             if let Some(r) = node.readings.lock().unwrap().0.get_mut(&self.1) {
-                r.under_way = false;
+                r.under_way = None;
             }
         }
     }
@@ -83,13 +86,15 @@ impl Node {
                 if let Some(chains) = readings.read(source, |took| took * REST) {
                     return Ok(chains);
                 }
-                if asked.elapsed() >= WAIT {
+                if readings.begin(source) {
+                    tokio::spawn(read(me.clone(), source.to_string()));
+                }
+                // none under way: all that may be are
+                let since = readings.0.get(source).and_then(|r| r.under_way);
+                if since.unwrap_or(asked).elapsed() >= WAIT {
                     return readings.read(source, |_| STANDS).ok_or_else(|| {
                         format!("not yet: the ledger {source} is being read; ask again")
                     });
-                }
-                if readings.begin(source) {
-                    tokio::spawn(read(me.clone(), source.to_string()));
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

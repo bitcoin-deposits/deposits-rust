@@ -65,6 +65,15 @@ pub(crate) struct FakeChain {
 }
 
 impl FakeChain {
+    /// Put `tx` in the mempool, whatever a mempool would say of it.
+    pub fn accept(&self, tx: Transaction) {
+        self.state.lock().unwrap().txs.insert(tx.compute_txid(), (tx, None));
+    }
+
+    pub fn output(&self, o: OutPoint) -> TxOut {
+        self.state.lock().unwrap().txs[&o.txid].0.output[o.vout as usize].clone()
+    }
+
     /// Fails as often as `flaky` says.
     fn answers(&self) -> Result<(), Error> {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -534,8 +543,8 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
 }
 
 /// A relay that does not finish: a proxy before `relay` that keeps back the end ("EOSE") of as many
-/// answers about ledger updates and fraud proofs as it is told to.
-pub(crate) async fn unfinishing(relay: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+/// answers about `kinds` as it is told to.
+pub(crate) async fn unfinishing(relay: &str, kinds: &'static [u16]) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use futures_util::{SinkExt, StreamExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let to = relay.to_string();
@@ -543,6 +552,7 @@ pub(crate) async fn unfinishing(relay: &str) -> (String, std::sync::Arc<std::syn
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let keep_back = std::sync::Arc::new(AtomicUsize::new(0));
     let left = keep_back.clone();
+    let of = kinds;
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (to, left) = (to.clone(), left.clone());
@@ -556,8 +566,8 @@ pub(crate) async fn unfinishing(relay: &str) -> (String, std::sync::Arc<std::syn
                         m = a_in.next() => {
                             let Some(Ok(m)) = m else { return };
                             if let Ok(serde_json::Value::Array(v)) = serde_json::from_str(m.to_text().unwrap_or("")) {
-                                let kinds = v.get(2).map(|f| f["kinds"].to_string()).unwrap_or_default();
-                                if v[0] == "REQ" && (kinds == "[9100]" || kinds == "[9101]") {
+                                let asked = v.get(2).map(|f| f["kinds"].to_string()).unwrap_or_default();
+                                if v[0] == "REQ" && of.iter().any(|k| asked == format!("[{k}]")) {
                                     histories.insert(v[1].to_string());
                                 }
                             }
@@ -663,9 +673,44 @@ impl TestNet {
         }
     }
 
+    /// [`Self::node`], its key held by a signer of its own, as a `deposits-signer` process holds it:
+    /// with the signer's memory on disk, so that the same call again is both of them restarted.
+    pub async fn node_with_signer(&self, seed: u8) -> TestNode {
+        use deposits_signer::{policy::SeqPolicy, server};
+        let mut config = self.config(seed);
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let secp = Secp256k1::new();
+        let daemon = Node::load_or_init_transport_secret(&config.data_dir).unwrap();
+        let transport = Keypair::from_seckey_slice(&secp, &[0x77; 32]).unwrap();
+        let ctx = Arc::new(server::ServerCtx {
+            transport,
+            allowlist: vec![daemon.public_key(&secp)],
+            signer: Arc::new(deposits_signer_api::LocalSigner::random()),
+            seed: Some(config.seed),
+            policy: Arc::new(SeqPolicy::load(config.data_dir.join("anti_equivocation.json")).unwrap()),
+        });
+        let socket_path = config.data_dir.join("signer.sock");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let ctx = ctx.clone();
+                tokio::spawn(async move { server::serve_connection(&mut stream, &ctx).await });
+            }
+        });
+        config.signer = Some(crate::node::RemoteSignerConfig {
+            socket_path,
+            signer_pubkey: transport.public_key(),
+        });
+        self.node_of(config).await
+    }
+
     /// A node of this net, listening.
     pub async fn node(&self, seed: u8) -> TestNode {
-        let config = self.config(seed);
+        self.node_of(self.config(seed)).await
+    }
+
+    async fn node_of(&self, config: NodeConfig) -> TestNode {
         std::fs::create_dir_all(&config.data_dir).unwrap();
         let secret = crate::node_cli::derive_operator_secret(&config.seed, config.network).unwrap();
         let node = Arc::new(Node::new(config).await.unwrap());
@@ -740,6 +785,16 @@ impl TestNode {
             .insert(id.clone(), Arc::new(RwLock::new(l)));
         self.node.handler.persist_ledger_to_disk(&id).unwrap();
         self.node.ensure_actor_for(&id);
+    }
+
+    /// `id` as a ledger longer than the in-memory history is held: its last update in memory, all
+    /// of it in the log.
+    pub fn keep_only_the_newest(&self, id: &str) {
+        let l = self.node.handler.ledgers.lock().unwrap()[id].clone();
+        let mut l = l.write().unwrap();
+        let cut = l.history.len() - 1;
+        l.drop_history(cut);
+        assert_ne!(l.history[0].sequence_number, 0);
     }
 
     pub fn ledger(&self, id: &str) -> Ledger {

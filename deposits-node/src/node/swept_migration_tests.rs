@@ -465,6 +465,25 @@ async fn dangling(source: [u8; 32]) -> World {
     World::after(4, 2_000_000_000, 49_000_000, &[], before, |_| Vec::new()).await
 }
 
+/// Neither the watch of what a confiscation left unpaid nor the winner sizing its vault waits for a
+/// long ledger to be read; the winner does not take that for nothing owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_residue_does_not_wait_for_a_long_source() {
+    use std::time::{Duration, Instant};
+    let src = Chain::open(&kp(40), "bcrt1qsource", 0, 0);
+    let w = dangling(src.id).await;
+    for t in [&w.w, &w.ms[0]] {
+        *t.node.slow_reads.lock().unwrap() = Some(Duration::from_secs(15));
+    }
+    let began = Instant::now();
+    w.ms[0].node.drive_obligation_watch().await;
+    assert!(began.elapsed() < Duration::from_secs(9), "{:?}", began.elapsed());
+    let began = Instant::now();
+    let said = w.w.node.acquisition_owed(&w.id).await.map_err(|e| e.to_string());
+    assert!(began.elapsed() < Duration::from_secs(9), "{:?}", began.elapsed());
+    assert!(matches!(&said, Err(e) if e.contains("is being read")), "{said:?}");
+}
+
 /// How long what reads the source of a migration that a confiscation left open takes. By hand,
 /// optimised.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

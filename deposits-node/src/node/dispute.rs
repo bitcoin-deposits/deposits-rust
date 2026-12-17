@@ -30,6 +30,31 @@ pub(crate) fn ladder_rung_due(n: usize, h_c: u32, height: u32) -> usize {
     (((height - h_c) / 6) as usize).min(n - 1)
 }
 
+/// Blocks before the tier one signature opens at which a member builds and signs its spend there.
+pub(crate) const PREPARE_BLOCKS: u32 = 6;
+
+/// DEP-03 §"When one signature is enough": the rung a holder of `rungs`, assembled, starts at. 0,
+/// unless one signature spends the vault: then the highest whose fee is above rung 0's by at most a
+/// twentieth of what rung 0 pays out, since whoever sends a higher one replaces it. Vector
+/// `confiscation_first_rung.json`.
+pub(crate) fn ladder_first_rung(rungs: &[bitcoin::Transaction]) -> usize {
+    let Some(r0) = rungs.first() else { return 0 };
+    // [signatures (empty where absent) .., leaf, control block]
+    let signed = r0.input.first().map_or(0, |i| {
+        let n = i.witness.len().saturating_sub(2);
+        i.witness.iter().take(n).filter(|s| !s.is_empty()).count()
+    });
+    if signed != 1 {
+        return 0;
+    }
+    let pays = |t: &bitcoin::Transaction| t.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+    let p0 = pays(r0);
+    rungs
+        .iter()
+        .rposition(|r| p0.saturating_sub(pays(r)).saturating_mul(20) <= p0)
+        .unwrap_or(0)
+}
+
 /// A `confiscation_sign` answer's signatures, per rung and per input, each verified against
 /// `rung_sighashes`: the longest prefix of rungs it signed in full. A signer that predates the
 /// ladder answers rung 0 alone (`signature`, `sweep_signatures`). `None` if not even rung 0.
@@ -415,6 +440,12 @@ pub(crate) fn own_fork_kinds(
         .collect();
     out.sort_by_key(|(k, kind)| (*kind != OwnForkKind::Live, k.clone()));
     out
+}
+
+/// Whether `e` is an arm that waits for what it has yet to read (DEP-06 §Confiscation obligations).
+fn waits_to_arm(e: &Error) -> bool {
+    let e = e.to_string();
+    e.contains("not arming ") && e.contains(" yet: ")
 }
 
 /// Why a reading of a ledger's fraud proofs is no answer.
@@ -993,17 +1024,13 @@ impl Node {
             Err(_) => return,
         };
 
-        // Grace period (DEP-05 §Lifecycle): once `quorum_expiry` passes,
+        // The wait (DEP-05 §"The wait before an expiry dispute"): once `quorum_expiry` passes,
         // both re-establishment (operator-initiated) and confiscation
         // (cosigner-initiated) become available — but if cosigners
         // auto-dispute the instant expiry hits, the operator has zero
-        // wall-clock window to attempt self-rescue. Hold off auto-
-        // dispute until the Tier-1 boundary opens (`quorum_expiry +
-        // 720`), giving the operator the post-expiry majority-
-        // confiscation window to re-establish via `quorum repair`
-        // before partner cosigners race to confiscate. Override via
-        // `DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS` for test/dev.
-        let grace_blocks = super::expiry_watch::auto_dispute_grace_blocks();
+        // wall-clock window to attempt self-rescue. Hold off a day, and
+        // never so long that one signature opens the vault before our
+        // arm window has closed (`expiry_dispute_grace`, per quorum).
 
         // Snapshot: which ledgers are we a quorum member of that have
         // passed expiry by more than the grace period? Take a copy
@@ -1033,8 +1060,7 @@ impl Node {
                     Some(e) => e,
                     None => continue,
                 };
-                let auto_dispute_block = expiry.saturating_add(grace_blocks);
-                if current_height <= auto_dispute_block {
+                if current_height <= expiry {
                     continue;
                 }
                 // Operator of own ledger doesn't auto-dispute.
@@ -1048,6 +1074,10 @@ impl Node {
                     .iter()
                     .any(|m| m.pubkey == self.node_id);
                 if !in_quorum {
+                    continue;
+                }
+                let wait = self.expiry_dispute_grace(key, &l.state);
+                if current_height <= expiry.saturating_add(wait) {
                     continue;
                 }
                 let tip_seq = l.state.sequence;
@@ -1081,6 +1111,12 @@ impl Node {
                     "Auto-dispute: ledger {} is past quorum_expiry and already disputed by us",
                     ledger_prefix
                 );
+                continue;
+            }
+
+            // DEP-05 §"After a late rotation": the operator has the first word.
+            if let Some(why) = self.expiry_wait(&ledger_id).await {
+                tracing::info!("Auto-dispute: ledger {ledger_prefix} is past quorum_expiry; waiting: {why}");
                 continue;
             }
 
@@ -1259,6 +1295,11 @@ impl Node {
                     backoff.lock().unwrap().remove(&ledger_id);
                     tracing::debug!("Re-arm pass on {}... done", &ledger_id[..16]);
                 }
+                // It waits for a read, inside a window of a few blocks: no failure to back off from.
+                Err(e) if waits_to_arm(&e) => {
+                    backoff.lock().unwrap().remove(&ledger_id);
+                    tracing::warn!("Re-arm pass on {}...: {e} (next try next pass)", &ledger_id[..16]);
+                }
                 Err(e) => {
                     let mut b = backoff.lock().unwrap();
                     // A shared bitcoind busy with another member's scan is
@@ -1388,6 +1429,23 @@ impl Node {
         }
 
         self.drop_expiry_disputes_of_unseated_custodians(ledger_id);
+
+        // DEP-05 §"After a late rotation": no entry and no arm on the expiry ground while the
+        // operator may still follow a late rotation up. Arming a fork of ours that entered on it
+        // (`auto_rearm_disputes` names no ground) is the same ground.
+        let on_expiry = fraud_proof_hash.is_none()
+            && (anchor.is_some()
+                || reason.is_some_and(super::expiry_watch::is_expiry_reason)
+                || (reason.is_none() && self.our_dispute_is_expiry(ledger_id)));
+        if on_expiry {
+            if let Some(why) = self.expiry_wait(ledger_id).await {
+                tracing::info!(
+                    "Dispute on {}: neither entering nor arming yet: {why}",
+                    &ledger_id[..16.min(ledger_id.len())]
+                );
+                return Ok(());
+            }
+        }
 
         // 0. Create a fork of the disputed ledger (or reuse existing one)
         // Punitive: not on a lapsed quorum (an expiry dispute carries its anchor). Joining
@@ -1784,15 +1842,18 @@ impl Node {
                     }
                 }
             }
-            let (on_relays, unread) = self
+            let (found, unread) = self
                 .fetch_uncredited_payment_proofs(&ledger_id_hex, &operator_history)
                 .await;
-            if let Some(why) = unread {
-                // Waiting for the rest would let anyone who publishes enough keep us from arming.
-                // What we miss is owed still, by the winner (§Residue).
-                tracing::warn!("arming {}... without all of {why}", &ledger_id_hex[..16]);
+            if let Some(unread) = unread {
+                if self.arm_may_wait(&ledger_id_hex, &unread).await {
+                    return Err(Error::Protocol(format!(
+                        "not arming {} yet: {unread}",
+                        &ledger_id_hex[..16]
+                    )));
+                }
             }
-            for j in on_relays {
+            for j in found {
                 let key = serde_json::from_slice::<deposits_core::fraud::FraudProof>(&j)
                     .ok()
                     .and_then(|p| match p.evidence {
@@ -1842,7 +1903,20 @@ impl Node {
         let pending_obligation = pending_obligation.flatten();
         if let Some((source, manifest_hash)) = pending_obligation {
             use deposits_core::TlvEncode;
-            let hist = self.receiver_history(&hex::encode(source)).await;
+            // The operator we are about to dispute picked this ledger, and its length.
+            let hist = match self.history_soon(&hex::encode(source)).await {
+                Ok(h) => h,
+                Err(unread) => {
+                    let id = hex::encode(fork_arc.read().unwrap().state.ledger_id);
+                    if self.arm_may_wait(&id, &unread).await {
+                        return Err(Error::Protocol(format!(
+                            "not arming {} yet: {unread}",
+                            &id[..16]
+                        )));
+                    }
+                    Vec::new()
+                }
+            };
             let nu = hist.iter().rev().find(|u| {
                 matches!(LedgerOperation::tlv_decode(&u.message),
                     Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == manifest_hash)
@@ -3537,9 +3611,10 @@ impl Node {
     ) -> (Vec<Vec<u8>>, Option<String>) {
         use deposits_core::fraud::FraudEvidence;
         let mut pages = self.nostr.fraud_proof_pages(ledger_id);
+        let mut unread = None;
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut seen: Vec<(String, u32)> = Vec::new();
-        let unread = loop {
+        let cut = loop {
             let page = match pages.next().await {
                 Ok(Some(page)) => page,
                 Ok(None) => break pages.is_cut().then(|| TOO_MANY_PROOFS.to_string()),
@@ -3552,17 +3627,65 @@ impl Node {
                 if b.proof.ledger_id != ledger_id || seen.contains(&(txid.clone(), *vout)) {
                     continue;
                 }
-                if deposits_core::fraud::verify_uncredited_onchain(&b.proof, history, &*self.wallet)
-                    .is_ok()
-                {
-                    seen.push((txid.clone(), *vout));
-                    if let Ok(j) = serde_json::to_vec(&b.proof) {
-                        out.push(j);
+                match deposits_core::fraud::verify_uncredited_onchain(
+                    &b.proof,
+                    history,
+                    &*self.wallet,
+                ) {
+                    Ok(_) => {
+                        seen.push((txid.clone(), *vout));
+                        if let Ok(j) = serde_json::to_vec(&b.proof) {
+                            out.push(j);
+                        }
                     }
+                    Err(e) if deposits_core::fraud::is_no_verdict(&e) => {
+                        unread = Some(format!("a proof cannot be judged yet: {e}"));
+                    }
+                    Err(_) => {}
                 }
             }
         };
-        (out, unread)
+        (out, unread.or(cut))
+    }
+
+    /// Whether our arm on `ledger_id` can still wait for what `unread` says was not read: until a
+    /// third of the arm window, and 2 to 6 blocks, is left of it. What is not on a fork before its arm
+    /// is not owed by the confiscation; but a silent relay, or a crowd of proofs, must not keep a
+    /// member from arming. (cl's `arm-may-wait`.)
+    async fn arm_may_wait(&self, ledger_id: &str, unread: &str) -> bool {
+        // Every entry we can see: another's, earlier than ours, closes the window before ours would.
+        let mut dispute = self.fetch_settled_updates(ledger_id).await;
+        let (mut held, mut window) = (Vec::new(), super::rearm::arm_window_of([]));
+        for (key, l) in self.handler.ledgers.lock().unwrap().iter() {
+            if key.starts_with(ledger_id) {
+                held.push(std::sync::Arc::clone(l));
+            }
+        }
+        for l in held {
+            let l = l.read().unwrap();
+            dispute.extend(l.history.iter().cloned());
+            if l.state.custody_fork_sequence.is_none() {
+                let named = l.state.disputing_quorum();
+                window = super::rearm::arm_window_of(named.iter().map(|m| m.dispute_arm_blocks));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        dispute.retain(|u| seen.insert(u.chain_hash()));
+        dispute.sort_by_key(|u| u.sequence_number);
+        let Some(closes) = self.arm_window_closes(ledger_id, &dispute) else {
+            return false;
+        };
+        let last = closes.saturating_sub((window / 3).clamp(2, 6));
+        let height = self.fresh_height();
+        if height < last {
+            return true;
+        }
+        tracing::error!(
+            "ARMING {}... WITHOUT ALL THAT MAY BE OWED: {unread}. The window closes at block {closes} \
+             (ours: {height}). A depositor's proof on the relays that we have not read is not on our fork.",
+            &ledger_id[..16.min(ledger_id.len())]
+        );
+        false
     }
 
     /// The `proof_type` of a fraud broadcast about `ledger_id` that verifies: one this node has
@@ -4032,11 +4155,21 @@ impl Node {
     /// threshold of signatures, keep the ladder for rebroadcast, and broadcast the rung the
     /// schedule names.
     fn assemble_and_broadcast_confiscation(&self, pc: PendingConfiscation) {
+        let assembled = self.assemble_confiscation(&pc);
+        if assembled.is_empty() {
+            return;
+        }
+        tracing::info!("  Lottery address: {}", pc.lottery_address);
+        self.send_confiscation(assembled, &pc.ledger_prefix, pc.h_c);
+    }
+
+    /// Every rung of `pc` that has a threshold of signatures, complete; none, said, without rung 0.
+    fn assemble_confiscation(&self, pc: &PendingConfiscation) -> Vec<bitcoin::Transaction> {
         let control_block = match pc.taproot_output.control_block_for_tier(pc.tier_index) {
             Some(cb) => cb,
             None => {
                 tracing::error!("Failed to get control block for tier");
-                return;
+                return Vec::new();
             }
         };
         let mut assembled: Vec<bitcoin::Transaction> = Vec::new();
@@ -4070,15 +4203,19 @@ impl Node {
                 pc.signatures.len(),
                 pc.required_sigs
             );
-            return;
         }
+        assembled
+    }
+
+    /// Keep the assembled ladder and broadcast the rung the schedule names.
+    fn send_confiscation(&self, assembled: Vec<bitcoin::Transaction>, prefix: &str, h_c: u32) {
         let height = self.fresh_height();
         // The schedule counts from our first broadcast of this ladder.
         let h_c = match self
             .confiscation_ladders
             .lock()
             .unwrap()
-            .get(&pc.ledger_prefix)
+            .get(prefix)
         {
             Some((prior, h))
                 if prior.first().map(|t| t.compute_txid())
@@ -4086,15 +4223,127 @@ impl Node {
             {
                 *h
             }
-            _ => height.max(pc.h_c),
+            _ => height.max(h_c),
         };
-        let i = ladder_rung_due(assembled.len(), h_c, height);
-        self.broadcast_confiscation_rung(&assembled[i], &pc.ledger_prefix, i);
-        tracing::info!("  Lottery address: {}", pc.lottery_address);
+        let i = ladder_rung_due(assembled.len(), h_c, height).max(ladder_first_rung(&assembled));
+        self.broadcast_confiscation_rung(&assembled[i], prefix, i);
         self.confiscation_ladders
             .lock()
             .unwrap()
-            .insert(pc.ledger_prefix.clone(), (assembled, h_c));
+            .insert(prefix.to_string(), (assembled, h_c));
+    }
+
+    /// Whether the mempool spends the vault of `rungs` with something we must not outbid: anything
+    /// but a confiscation at our tier, which pays the operator the same change. The operator's late
+    /// rotation is one; a spend we cannot read counts as one.
+    fn another_kind_of_spend_waits(&self, rungs: &[bitcoin::Transaction]) -> bool {
+        let Some(ours) = rungs.first() else { return false };
+        let Some(vault) = ours.input.first().map(|i| i.previous_output) else {
+            return false;
+        };
+        let backend = self.wallet.chain_backend();
+        if matches!(backend.is_output_unspent(&vault.txid, vault.vout), Ok(Some(true))) {
+            return false;
+        }
+        let script = backend
+            .get_tx(&vault.txid)
+            .ok()
+            .flatten()
+            .and_then(|t| t.output.get(vault.vout as usize).cloned())
+            .map(|o| o.script_pubkey)
+            .unwrap_or_default();
+        match backend.unconfirmed_spend(&vault, &script) {
+            Ok(Some(t)) => {
+                let id = t.compute_txid();
+                let change = |t: &bitcoin::Transaction| {
+                    (t.output.len() > 2).then(|| t.output[1].script_pubkey.clone())
+                };
+                !rungs.iter().any(|r| r.compute_txid() == id)
+                    && !(t.lock_time == ours.lock_time
+                        && change(ours).is_some()
+                        && change(&t) == change(ours))
+            }
+            _ => true,
+        }
+    }
+
+    /// The block at which the arm window of `ledger_id`'s dispute closes: its earliest counted
+    /// `DisputeEnter` (its anchor's height, else its own) plus the longest `dispute_arm_blocks` a
+    /// member named. `None` without an entry. (cl's `dispute-arm-closes`.)
+    pub(crate) fn arm_window_closes(
+        &self,
+        ledger_id: &str,
+        updates: &[deposits_core::SignedLedgerUpdate],
+    ) -> Option<u32> {
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::TlvDecode;
+        let entered = deposits_core::rotation_order::dispute_scope(updates)
+            .iter()
+            .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeEnter { anchor_block_height, .. }) => {
+                    Some(anchor_block_height.unwrap_or(u.block_height))
+                }
+                _ => None,
+            })
+            .min()?;
+        let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+        let l = arc.read().unwrap();
+        let named = l.state.disputing_quorum().iter().map(|m| m.dispute_arm_blocks);
+        Some(entered + super::rearm::arm_window_of(named))
+    }
+
+    /// The height from which one member's signature spends `ledger_id`'s vault.
+    pub(crate) fn one_signature_opens(&self, ledger_id: &str) -> Option<u32> {
+        let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+        let l = arc.read().unwrap();
+        let expiry = l.state.quorum_expiry?;
+        let rules = deposits_core::ruleset::lookup(&l.state.active_ruleset_name)?;
+        (rules.tier_config_factory)(l.state.disputing_quorum().len() + 1, expiry)
+            .tiers
+            .iter()
+            .find(|t| t.threshold == 1 && !t.requires_tie_breaker)
+            .map(|t| t.timelock_blocks)
+    }
+
+    /// The spends we hold ready whose tier has opened go out (DEP-03 §"When one signature is
+    /// enough"). Called at every new tip ([`Self::watch_one_signature_tiers`]).
+    pub(crate) async fn send_prepared_confiscations(&self) {
+        let height = self.fresh_height();
+        let due: Vec<(String, String, Vec<bitcoin::Transaction>)> = self
+            .prepared_confiscations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.opens <= height)
+            .map(|(k, p)| (k.clone(), p.prefix.clone(), p.rungs.clone()))
+            .collect();
+        for (ledger_id, prefix, rungs) in due {
+            let armed = self.our_armed_forks(true).iter().any(|k| k.starts_with(&ledger_id));
+            if !armed || self.vault_spent_by_another_confs(&rungs, height.saturating_sub(PREPARE_BLOCKS)).is_some() {
+                self.prepared_confiscations.lock().unwrap().remove(&ledger_id);
+                continue;
+            }
+            if self.expiry_wait(&ledger_id).await.is_some() || self.another_kind_of_spend_waits(&rungs) {
+                tracing::info!("confiscation of {prefix}: ready, and held: its operator's rotation goes first");
+                continue;
+            }
+            self.prepared_confiscations.lock().unwrap().remove(&ledger_id);
+            self.send_confiscation(rungs, &prefix, 0);
+        }
+    }
+
+    /// Wait for the block at which a spend we hold ready can go out, and send it: the periodic
+    /// tasks, a minute apart, would leave the first word to whoever looks more often.
+    pub(crate) async fn watch_one_signature_tiers(self: std::sync::Arc<Self>) {
+        loop {
+            let opens = self.prepared_confiscations.lock().unwrap().values().map(|p| p.opens).min();
+            let near = opens.is_some_and(|o| o <= self.fresh_height() + 1);
+            let wait = if near { 500 } else { 10_000 };
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            if near {
+                self.send_prepared_confiscations().await;
+            }
+        }
     }
 
     fn broadcast_confiscation_rung(&self, tx: &bitcoin::Transaction, prefix: &str, rung: usize) {
@@ -4171,7 +4420,11 @@ impl Node {
                 }
                 continue;
             }
-            let i = ladder_rung_due(rungs.len(), h_c, height);
+            let first = ladder_first_rung(&rungs);
+            if first > 0 && self.another_kind_of_spend_waits(&rungs) {
+                continue;
+            }
+            let i = ladder_rung_due(rungs.len(), h_c, height).max(first);
             self.broadcast_confiscation_rung(&rungs[i], &prefix, i);
         }
     }
@@ -4208,7 +4461,14 @@ impl Node {
     }
 
     /// Non-blocking: initiate confiscation for armed ledgers that don't already have a pending request.
+    /// And [`PREPARE_BLOCKS`] before one signature is enough, build and sign the spend for that
+    /// tier, kept to go out with the block that opens it.
     pub(crate) async fn initiate_confiscations(&self) {
+        Box::pin(self.confiscations_pass(true)).await;
+        Box::pin(self.confiscations_pass(false)).await;
+    }
+
+    async fn confiscations_pass(&self, ahead: bool) {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use bitcoin::secp256k1::{Keypair, Message, PublicKey, XOnlyPublicKey};
         use bitcoin::sighash::{SighashCache, TapSighashType};
@@ -4249,6 +4509,13 @@ impl Node {
         for ledger_id in armed_ledger_ids {
             let label = self.dispute_label(&ledger_id);
             let ledger_prefix = label.as_str();
+            if ahead {
+                let h = self.fresh_height();
+                let near = |o: u32| h < o && o <= h + PREPARE_BLOCKS;
+                if !self.one_signature_opens(&ledger_id).is_some_and(near) {
+                    continue;
+                }
+            }
 
             // Skip if we've already revealed (cache or relay query) —
             // reveal happens after confiscation, so this implies the
@@ -4265,7 +4532,7 @@ impl Node {
             // ladder that bump_confiscations is pushing.
             {
                 let pending = self.pending_confiscations.lock().unwrap();
-                if pending.contains_key(ledger_prefix)
+                if (!ahead && pending.contains_key(ledger_prefix))
                     || self
                         .confiscation_ladders
                         .lock()
@@ -4302,6 +4569,7 @@ impl Node {
             // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
             // Of those, the ones our own arm set chains to give the fork point (§Arm manifests): what
             // every voter checks and every judge rebuilds from the manifest we send.
+            let closes = self.arm_window_closes(&ledger_id, &paginated_updates);
             let (paginated_updates, grounds, manifest) =
                 match self.dispute_to_confiscate(&paginated_updates).await {
                     Ok(dispute) => dispute,
@@ -4418,6 +4686,17 @@ impl Node {
 
             // Filter out original operator from quorum_members (VoterSet adds operator as tie_breaker)
             quorum_members.retain(|pk| *pk != operator);
+            // Only a member of the vault has a signature its script counts.
+            if !quorum_members.contains(&our_pubkey) {
+                tracing::debug!("not a member of the vault of {}: not proposing", ledger_prefix);
+                continue;
+            }
+            if self.our_dispute_is_expiry(&ledger_id) {
+                if let Some(why) = self.expiry_wait(&ledger_id).await {
+                    tracing::info!("confiscation of {ledger_prefix}: not proposing yet: {why}");
+                    continue;
+                }
+            }
 
             // DEP-03 eligibility cut: armers whose replacement collateral
             // fails are excluded from the lottery rather than stalling it.
@@ -4710,7 +4989,17 @@ impl Node {
             // degraded = fewer recovery-quorum sigs required. Skip
             // requires_tie_breaker (operator-alone), which the
             // recovery quorum can't satisfy by definition.
-            let current_height = self.wallet.get_block_height().ok().unwrap_or(0);
+            let current_height = match self.one_signature_opens(&ledger_id) {
+                Some(opens) if ahead => opens,
+                _ => self.wallet.get_block_height().ok().unwrap_or(0),
+            };
+            // DEP-03 §Signing: only once the arm window has closed. Without it the first of several
+            // members to start confiscated alone where one signature is enough, in the pass it
+            // entered in (a ledger long past its expiry; cl-deposits always waited).
+            if let Some(closes) = closes.filter(|c| current_height < *c) {
+                tracing::info!("confiscation of {ledger_prefix}: the arm window closes at {closes}");
+                continue;
+            }
             let (tier_index, tier) = {
                 let mut chosen: Option<(usize, &deposits_core::tapscript_reserves::ThresholdTier)> =
                     None;
@@ -4866,8 +5155,25 @@ impl Node {
                     created_at: std::time::Instant::now(),
                     h_c,
                 };
+                if ahead {
+                    let rungs = self.assemble_confiscation(&pc);
+                    if !rungs.is_empty() {
+                        tracing::info!("  Ready for height {}", tier.timelock_blocks);
+                        let ready = PreparedConfiscation {
+                            prefix: ledger_prefix.to_string(),
+                            opens: tier.timelock_blocks,
+                            rungs,
+                        };
+                        self.prepared_confiscations.lock().unwrap().insert(ledger_id.clone(), ready);
+                    }
+                    continue;
+                }
                 tracing::info!("  Broadcasting confiscation (enough sigs locally)...");
                 self.assemble_and_broadcast_confiscation(pc);
+                continue;
+            }
+
+            if ahead {
                 continue;
             }
 

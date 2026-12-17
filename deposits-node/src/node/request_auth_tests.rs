@@ -115,11 +115,19 @@ pub(crate) struct Quorum {
 
 impl Quorum {
     pub(crate) async fn new() -> Self {
+        Self::with(false).await
+    }
+
+    /// `signers`: each member's key is held by a signer of its own, which keeps what it signed.
+    async fn with(signers: bool) -> Self {
         let net = TestNet::new(100).await;
         let mut op = net.node(1).await;
         let mut ms = Vec::new();
         for i in 0..3 {
-            ms.push(net.node(10 + i).await);
+            ms.push(match signers {
+                true => net.node_with_signer(10 + i).await,
+                false => net.node(10 + i).await,
+            });
         }
         let own = |t: &TestNode| Chain::open(&t.kp, "bcrt1qown", 0, 0);
         let seats: Vec<_> = ms.iter().map(|m| (m.kp, hex::encode(own(m).id))).collect();
@@ -200,6 +208,71 @@ async fn only_the_operator_credits_on_its_word() {
     assert_eq!(q.balance(), RES, "the operator's CLI");
     let u = q.op.ledger(&q.id).history.last().unwrap().clone();
     assert!(u.cosignatures.len() >= 2, "members cosign a bare credit");
+}
+
+/// What the operator of `on` asks its quorum to cosign `op` next with.
+fn cosign_params(on: &deposits_core::ledger::Ledger, op: LedgerOperation, height: u32) -> serde_json::Value {
+    let mut c = Chain {
+        id: on.history[0].ledger_id,
+        opener: on.operator_key(),
+        reserves: String::new(),
+        updates: on.history.clone(),
+    };
+    c.push(&kp(0x51), op, height, &[]);
+    let u = c.updates.last().unwrap();
+    serde_json::json!({
+        "sequence_number": u.sequence_number,
+        "cosign_data_hex": hex::encode(u.cosign_data()),
+        "content_hash_hex": hex::encode(u.content_hash),
+        "message_type": u.message_type,
+    })
+}
+
+/// A stranger asks the members to cosign an update the operator never wrote, at its next sequence.
+/// They must not: a member whose key a separate signer holds signs one update a sequence and
+/// remembers it on disk, so the operator's own was refused ever after and the ledger stood still
+/// (DEP-04 §Who may ask; the request carries no signature of the operator's but this one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_cannot_stop_a_ledger_by_having_an_update_cosigned() {
+    for (signers, restart) in [(false, false), (true, false), (true, true)] {
+        let mut q = Quorum::with(signers).await;
+        let ledger = q.op.ledger(&q.id);
+        let tip = q.net.chain.tip();
+        let draft = super::super::batch_rules_tests::open(77);
+        let draft = ledger.state.fill_balance_commitments_at(draft, tip);
+        let params = cosign_params(&ledger, draft, tip);
+        let stranger = SecretKey::from_slice(&[0x51; 32]).unwrap();
+        for m in &q.ms {
+            let request = LedgerRequest {
+                action: "cosign_update".into(),
+                ledger_id: q.id.clone(),
+                params: params.clone(),
+                event_id: "cd".repeat(32),
+                sender: hex::encode(stranger.x_only_public_key(&Default::default()).0.serialize()),
+                timestamp: now(),
+                gift_wrap_sender: None,
+                subkey_account: None,
+                subkey_attestation: None,
+                addressee: None,
+            };
+            let (ok, _, why) = m.node.process_cosign_request(&request).await;
+            let why = why.unwrap_or_default();
+            assert!(!ok && why.contains("is for this ledger's operator"), "cosigned: {why}");
+        }
+        if restart {
+            q.ms.clear();
+            for i in 0..3 {
+                let mut m = q.net.node_with_signer(10 + i).await;
+                m.start().await;
+                q.ms.push(m);
+            }
+        }
+        let credit = serde_json::json!({
+            "deposit_id": q.deposit, "amount_msats": 1000, "invoice_id": "mine",
+        });
+        let r = q.ask(&q.op.kp.secret_key(), "deposit_credit", credit).await;
+        assert!(r.success, "signers {signers}, restart {restart}: {:?}", r.error);
+    }
 }
 
 /// A request on the operator's authority, sent again by whoever kept it.
@@ -472,6 +545,13 @@ fn whose_word_a_request_is() {
         "../../../deposits-core/tests/vectors/request_auth.json"
     ))
     .unwrap();
+    let mut for_it: Vec<&str> = REQUESTS
+        .iter()
+        .filter(|(_, c, _)| matches!(c, Caller::LedgerOperator | Caller::UpdatesOperator))
+        .map(|(a, _, _)| *a)
+        .collect();
+    for_it.sort();
+    assert_eq!(serde_json::json!(for_it), v["asked_by_the_operator"]);
     let operator: PublicKey = v["operator"].as_str().unwrap().parse().unwrap();
     let cases = v["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 8);

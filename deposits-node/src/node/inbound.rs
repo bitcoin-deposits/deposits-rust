@@ -1487,6 +1487,13 @@ impl Node {
             return;
         }
 
+        // DEP-05 §"The wait before an expiry dispute": one member's early entry does not shorten the
+        // operator's time. Ours follows from our own sweep.
+        if self.expiry_dispute_is_early(ledger_id) {
+            tracing::info!("Fork DisputeEnter for {ledger_prefix}: its operator still has time; not entering yet");
+            return;
+        }
+
         tracing::info!(
             "Fork DisputeEnter for {} verified (anchor height {} > quorum_expiry {}, fork at tip seq {}); auto-arming with our own anchor",
             ledger_prefix, anchor_block_height, quorum_expiry, tip_seq,
@@ -1589,6 +1596,12 @@ impl Node {
             tracing::info!(
                 "Ignoring the dispute notice: its custodian has begun no quorum to lapse"
             );
+            return;
+        }
+        if super::expiry_watch::is_expiry_reason(&dispute.reason)
+            && self.expiry_dispute_is_early(&dispute.ledger_id)
+        {
+            tracing::info!("Dispute notice on a lapsed quorum: its operator still has time");
             return;
         }
         if self.ledger_grounds_arms(&dispute.ledger_id)
@@ -1841,13 +1854,7 @@ impl Node {
                         answers_readable &= verdict.is_some();
                     }
                     spend_read = Some((txid, *spend_block_hash, read));
-                    answer_pool = {
-                        let ledgers = self.handler.ledgers.lock().unwrap();
-                        ledgers
-                            .get(spent_ledger_id)
-                            .map(|l| l.read().unwrap().history.clone())
-                            .unwrap_or_default()
-                    };
+                    answer_pool = self.whole_replica(spent_ledger_id).await;
                     let relay = self
                         .fetch_ledger_updates_paginated_filtered(spent_ledger_id, &[])
                         .await;
@@ -1900,6 +1907,7 @@ impl Node {
                 if !uncredited_proof.is_empty()
                     || deposits_core::fraud::chain_through(&pool, &tip).is_none()
                 {
+                    pool.extend(self.whole_replica(&lid).await);
                     pool.extend(self.fetch_all_ledger_updates_paginated(&lid).await);
                 }
                 match deposits_core::fraud::chain_through(&pool, &tip) {
@@ -1916,30 +1924,24 @@ impl Node {
             }
         }
 
-        // An uncredited payment rests on who sat in the accused's quorums, from the chain's start:
-        // memory holds the newest updates only.
-        let uncredited = |e: &deposits_core::fraud::FraudEvidence| {
+        // What rests on a ledger's chain from its start is judged on all of it: memory holds the
+        // newest updates only. An uncredited payment: who sat in the accused's quorums. A vault
+        // spend: its QuorumBegin and the rotation that answers it. A dereliction: the dispute the
+        // accused was in, or not.
+        let rests_on = {
             use deposits_core::fraud::FraudEvidence::*;
-            matches!(
-                e,
-                UncreditedOnchain { .. } | UncreditedMigration { .. } | UncreditedLightning { .. }
-            )
-        };
-        let rests_on =
             match &broadcast.proof.evidence {
-                e if uncredited(e) => Some(&broadcast.proof.ledger_id),
-                deposits_core::fraud::FraudEvidence::DisputeDereliction {
-                    original_proof, ..
-                } if uncredited(&original_proof.evidence) => Some(&original_proof.ledger_id),
+                UncreditedOnchain { .. } | UncreditedMigration { .. } | UncreditedLightning { .. } => {
+                    Some(&broadcast.proof.ledger_id)
+                }
+                UnauthorizedVaultSpend { spent_ledger_id, .. } => Some(spent_ledger_id),
+                DisputeDereliction { original_proof, .. } => Some(&original_proof.ledger_id),
                 _ => None,
-            };
+            }
+        };
         if let Some(lid) = rests_on {
-            let held = {
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers.get(lid).map(|a| a.read().unwrap().history.clone())
-            };
-            if let Some(h) = held {
-                overrides.insert(lid.clone(), self.handler.complete_history(lid, h));
+            if self.handler.ledgers.lock().unwrap().contains_key(lid) {
+                overrides.insert(lid.clone(), self.whole_replica(lid).await);
             }
         }
 
@@ -2500,6 +2502,15 @@ impl Node {
         };
         let last_valid_seq =
             fraud_proof_last_valid_seq(&broadcast.proof.evidence, ledger_id, replica_tip);
+
+        // Our own sweep enters on the expiry, once the wait is over.
+        if broadcast.proof.proof_type.is_respectful() && self.expiry_dispute_is_early(ledger_id) {
+            tracing::info!(
+                "QuorumExpired proof on {}: its operator still has time; not entering yet",
+                &ledger_id[..16.min(ledger_id.len())]
+            );
+            return Judged::Done;
+        }
 
         tracing::warn!(
             "INITIATING DISPUTE based on fraud proof: ledger={}, last_valid_seq={}, type={:?}",

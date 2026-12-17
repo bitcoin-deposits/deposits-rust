@@ -334,12 +334,17 @@ impl Node {
                     &*self.wallet.chain_backend(),
                 );
                 let found = match (&known, a.source) {
-                    (Ok(Some(s)), _) => Some(s.clone()),
+                    (Ok(Some(s)), _) => Ok(Some(s.clone())),
                     (Ok(None), Some(s)) => self.migration_source(&s, &a.manifest_hash).await,
-                    _ => None,
+                    _ => Ok(None),
+                };
+                let (found, unread) = match found {
+                    Ok(found) => (found, None),
+                    Err(why) => (None, Some(why)),
                 };
                 missing = match known {
                     Err(why) => Some(why),
+                    _ if unread.is_some() => unread,
                     _ if found.is_none() && conf.input.len() > 1 => Some(
                         "the migration it swept: its source's updates are not on our relays".into(),
                     ),
@@ -386,25 +391,32 @@ impl Node {
         Ok((state, self.handler.complete_history(ledger_id, history)))
     }
 
-    /// `source`'s notice for the accept of `manifest_hash`, and the `QuorumBegin` that consumed it.
+    /// `source`'s notice for the accept of `manifest_hash`, and the `QuorumBegin` that consumed it;
+    /// or why its ledger is not read yet.
     async fn migration_source(
         &self,
         source: &[u8; 32],
         manifest_hash: &[u8; 32],
-    ) -> Option<Source> {
-        let src = self.receiver_history(&hex::encode(source)).await;
-        let nu = src.iter().rev().find(|u| {
-            matches!(LedgerOperation::tlv_decode(&u.message),
-                Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == *manifest_hash)
-        })?;
-        let id = bitcoin::hashes::sha256::Hash::hash(&nu.message).to_byte_array();
-        let qu = src.iter().find(|u| {
-            matches!(LedgerOperation::tlv_decode(&u.message),
-                Ok(LedgerOperation::QuorumBegin { consumed_notice: Some(c), .. }) if c == id)
-        })?;
-        Some((nu.tlv_encode(), qu.tlv_encode()))
+    ) -> Result<Option<Source>, String> {
+        let src = self.history_soon(&hex::encode(source)).await?;
+        Ok(consumed_notice(&src, manifest_hash))
     }
+}
 
+fn consumed_notice(src: &[SignedLedgerUpdate], manifest_hash: &[u8; 32]) -> Option<Source> {
+    let nu = src.iter().rev().find(|u| {
+        matches!(LedgerOperation::tlv_decode(&u.message),
+            Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == *manifest_hash)
+    })?;
+    let id = bitcoin::hashes::sha256::Hash::hash(&nu.message).to_byte_array();
+    let qu = src.iter().find(|u| {
+        matches!(LedgerOperation::tlv_decode(&u.message),
+            Ok(LedgerOperation::QuorumBegin { consumed_notice: Some(c), .. }) if c == id)
+    })?;
+    Some((nu.tlv_encode(), qu.tlv_encode()))
+}
+
+impl Node {
     /// What the new vault of a ledger we acquired is sized for, in msats: `(owed, hold)`. `owed`
     /// is what its reserves must cover, the ledger's obligations and the residue. `hold` is room
     /// beside it they keep when the vault has it: for payments proven to us and on no record, and
