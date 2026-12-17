@@ -577,7 +577,9 @@ impl Node {
                 height,
             )?
             else {
-                return Ok(RoundState::Ended("the round's output is spent by an unknown spend"));
+                return Ok(RoundState::Ended(
+                    "the round's output is spent by an unknown spend",
+                ));
             };
             let Some(spend_height) = chain
                 .get_tx_block_height(&spend.compute_txid())
@@ -901,22 +903,25 @@ const REARM_SIGN_WAIT_SECS: u64 = 90;
 /// Seconds between two passes over one dispute (each fetches the ledger's chain).
 const REARM_PASS_SECS: u64 = 30;
 
-fn pending_rearms() -> &'static std::sync::Mutex<HashMap<String, PendingRearm>> {
-    static P: std::sync::OnceLock<std::sync::Mutex<HashMap<String, PendingRearm>>> =
-        std::sync::OnceLock::new();
-    P.get_or_init(Default::default)
+/// What the driver remembers of the disputes it drives.
+#[derive(Default)]
+pub(crate) struct RearmDriver {
+    /// Our proposals waiting for signatures, by ledger.
+    pending: std::sync::Mutex<HashMap<String, PendingRearm>>,
+    /// When each ledger's next pass is due.
+    next: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// When this process first saw each of our forks (the order in which never-passed disputes are
+    /// taken: the newest first).
+    first_seen: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// (ledger, round, what): reveals published and yields made, once each.
+    done: std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>,
 }
-fn next_rearm_pass() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
-    static P: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::OnceLock::new();
-    P.get_or_init(Default::default)
-}
-/// When this process first saw each of our forks (the order in which never-passed disputes
-/// are taken: the newest first).
-fn rearm_first_seen() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
-    static P: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::OnceLock::new();
-    P.get_or_init(Default::default)
+
+/// Whether we drive later arm rounds at all: unless `DEPOSITS_REARM_DRIVE` is `0`. Until December 2026
+/// only when it was `1`, and nobody set it: the lottery of a quorum of ours whose winner went away was
+/// never armed again.
+pub(crate) fn rearm_drive(setting: Option<&str>) -> bool {
+    setting != Some("0")
 }
 
 /// The dispute a re-arm pass visits next, of `ids` (our forks now), or None once none is due,
@@ -980,15 +985,6 @@ pub(crate) fn next_rearm_target(
             sa.cmp(&sb).then(ra.cmp(&rb)).then_with(|| b.cmp(a))
         })
         .cloned()
-}
-
-/// (ledger, round, what): reveals published and yields made, once each.
-pub(super) fn rearm_done() -> &'static std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>
-{
-    static P: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>,
-    > = std::sync::OnceLock::new();
-    P.get_or_init(Default::default)
 }
 
 /// Our preimage for re-arm round `round` from round 1's seed: a fresh preimage per round (cl's
@@ -1136,9 +1132,7 @@ impl Node {
     /// a round, not the dispute). cl's `drive-rearms`.
     pub(crate) async fn drive_rearms(&self) {
         self.publish_queued_manifests().await;
-        // Arming, proposing and claiming re-arm rounds are not yet regtest-verified
-        // (cl-deposits redteam/check-rearm-rust.sh): off unless DEPOSITS_REARM_DRIVE=1.
-        if std::env::var("DEPOSITS_REARM_DRIVE").ok().as_deref() != Some("1") {
+        if !rearm_drive(std::env::var("DEPOSITS_REARM_DRIVE").ok().as_deref()) {
             return;
         }
         // One dispute at a time, re-chosen after each: the forks are re-read before every choice
@@ -1178,11 +1172,11 @@ impl Node {
             };
             let now = std::time::Instant::now();
             let id = {
-                let mut seen = rearm_first_seen().lock().unwrap();
+                let mut seen = self.rearm.first_seen.lock().unwrap();
                 for id in &ids {
                     seen.entry(id.clone()).or_insert(now);
                 }
-                let next = next_rearm_pass().lock().unwrap();
+                let next = self.rearm.next.lock().unwrap();
                 match next_rearm_target(&ids, &next, &seen, &recency, now) {
                     Some(id) => {
                         // A dispute's first visit, with how long it waited for one: the visits
@@ -1229,7 +1223,7 @@ impl Node {
                     300
                 }
             };
-            next_rearm_pass().lock().unwrap().insert(
+            self.rearm.next.lock().unwrap().insert(
                 id.clone(),
                 std::time::Instant::now() + std::time::Duration::from_secs(wait),
             );
@@ -1340,7 +1334,7 @@ impl Node {
         // The tier: the pending request's while it is waited on, else the next open tier after
         // the one that timed out (tier 0 first).
         let (tier, fresh) = {
-            let mut pending = pending_rearms().lock().unwrap();
+            let mut pending = self.rearm.pending.lock().unwrap();
             let prior = pending.get(ledger_id).map(|p| {
                 (
                     p.tier,
@@ -1412,7 +1406,7 @@ impl Node {
             } else {
                 String::new()
             };
-            pending_rearms().lock().unwrap().insert(
+            self.rearm.pending.lock().unwrap().insert(
                 ledger_id.to_string(),
                 PendingRearm {
                     request_id,
@@ -1423,7 +1417,9 @@ impl Node {
                 },
             );
         } else {
-            let request_id = pending_rearms()
+            let request_id = self
+                .rearm
+                .pending
                 .lock()
                 .unwrap()
                 .get(ledger_id)
@@ -1432,7 +1428,7 @@ impl Node {
             let responses = self.fetch_sign_responses(&request_id).await;
             let msg = bitcoin::secp256k1::Message::from_digest(sighash);
             let secp = bitcoin::secp256k1::Secp256k1::verification_only();
-            let mut pending = pending_rearms().lock().unwrap();
+            let mut pending = self.rearm.pending.lock().unwrap();
             if let Some(p) = pending.get_mut(ledger_id) {
                 if p.sighash != sighash {
                     pending.remove(ledger_id);
@@ -1461,7 +1457,9 @@ impl Node {
         }
         // Enough? Exactly `threshold` signatures, the lowest sorted voters' we hold (the fee was
         // sized for that witness); a threshold-1 leaf names only the lowest sorted voter.
-        let held = pending_rearms()
+        let held = self
+            .rearm
+            .pending
             .lock()
             .unwrap()
             .get(ledger_id)
@@ -1486,7 +1484,7 @@ impl Node {
             .wallet
             .broadcast(&spend)
             .map_err(|e| format!("broadcast: {}", e))?;
-        pending_rearms().lock().unwrap().remove(ledger_id);
+        self.rearm.pending.lock().unwrap().remove(ledger_id);
         tracing::info!(
             "re-arm {}: lottery round {} unclaimed; spent into round {}'s lottery (tier {}): {}",
             pfx,
@@ -1530,7 +1528,7 @@ impl Node {
         let me_x = self.node_id.x_only_public_key().0;
         if !cur.lottery.participants.iter().any(|p| p.pubkey == me_x) {
             let key = (ledger_id.to_string(), round, "yield");
-            if !rearm_done().lock().unwrap().contains(&key) {
+            if !self.rearm.done.lock().unwrap().contains(&key) {
                 let reason = LedgerOperation::DisputeYield {
                     lost_to: None,
                     reestablished: None,
@@ -1540,7 +1538,7 @@ impl Node {
                 self.publish_custody_yield(ledger_id, &our_armed, reason)
                     .await
                     .map_err(|e| e.to_string())?;
-                rearm_done().lock().unwrap().insert(key);
+                self.rearm.done.lock().unwrap().insert(key);
                 tracing::info!(
                     "re-arm {}: round {}: armed but not in its lottery ({}); yielded",
                     pfx,
@@ -1554,9 +1552,9 @@ impl Node {
             .round_preimage(ledger_id, round)
             .ok_or("no preimage for the round")?;
         let key = (ledger_id.to_string(), round, "reveal");
-        if !rearm_done().lock().unwrap().contains(&key) {
+        if !self.rearm.done.lock().unwrap().contains(&key) {
             self.publish_lottery_reveal(ledger_id, &preimage).await;
-            rearm_done().lock().unwrap().insert(key);
+            self.rearm.done.lock().unwrap().insert(key);
             tracing::info!(
                 "re-arm {}: round {}'s lottery on chain; revealed",
                 pfx,
@@ -1611,7 +1609,7 @@ impl Node {
                 );
                 return Ok(());
             }
-            if !rearm_done().lock().unwrap().contains(&key) {
+            if !self.rearm.done.lock().unwrap().contains(&key) {
                 self.publish_custody_yield(
                     ledger_id,
                     &our_armed,
@@ -1619,7 +1617,7 @@ impl Node {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-                rearm_done().lock().unwrap().insert(key);
+                self.rearm.done.lock().unwrap().insert(key);
                 tracing::info!("re-arm {}: re-arm round {}: yielded", pfx, round);
             }
             return Ok(());
@@ -1651,6 +1649,13 @@ impl Node {
 #[cfg(test)]
 mod drive_tests {
     use super::*;
+
+    /// On unless turned off: off by default, no quorum of ours armed a second round.
+    #[test]
+    fn later_rounds_are_driven_unless_turned_off() {
+        assert!(rearm_drive(None) && rearm_drive(Some("1")) && rearm_drive(Some("")));
+        assert!(!rearm_drive(Some("0")));
+    }
 
     fn key(i: u8) -> XOnlyPublicKey {
         let secp = bitcoin::secp256k1::Secp256k1::new();
@@ -1930,7 +1935,11 @@ mod backoff_tests {
             _: u32,
         ) -> Result<Option<Transaction>, Error> {
             Ok(if *o == self.vault {
-                self.confiscation.lock().unwrap().as_ref().map(|(t, _)| t.clone())
+                self.confiscation
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|(t, _)| t.clone())
             } else {
                 None
             })
@@ -1989,8 +1998,14 @@ mod backoff_tests {
         // Round 2's window is open and we have not armed it: the pass arms.
         assert!(rearm_arm_decision(true, false, 0).is_none());
         // ... and not while its window is closed, or once armed.
-        assert!(matches!(rearm_arm_decision(false, false, 0), Some(RearmPass::Idle(_))));
-        assert!(matches!(rearm_arm_decision(true, true, 1), Some(RearmPass::Progress)));
+        assert!(matches!(
+            rearm_arm_decision(false, false, 0),
+            Some(RearmPass::Idle(_))
+        ));
+        assert!(matches!(
+            rearm_arm_decision(true, true, 1),
+            Some(RearmPass::Progress)
+        ));
     }
 
     /// regtest rearm-rust 1211-093634: a dispute that begins while a pass is walking a restarted

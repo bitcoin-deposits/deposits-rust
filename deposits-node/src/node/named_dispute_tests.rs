@@ -691,6 +691,11 @@ impl Recorded {
         }
     }
 
+    /// The relay's events recorded under `key`.
+    fn events(&self, key: &str) -> Vec<nostr_sdk::Event> {
+        serde_json::from_value(self.v[key].clone()).unwrap()
+    }
+
     fn rungs(&self) -> Vec<Transaction> {
         let rungs = self.v["request"]["unsigned_rungs"].as_array().unwrap();
         rungs
@@ -2385,9 +2390,9 @@ async fn unclaimed(s: &Spread) -> (usize, Transaction, u32) {
 
 /// The drawn winner can't claim: it goes away after revealing, or the coin it pledged is gone (it may
 /// have pledged another's: nothing asks for the owner's signature). DEP-06 gives the others a new arm
-/// round 144 blocks after the confiscation, and by the steps of `drive_rearm` they win and claim it. But
-/// a node of ours takes none of them unless `DEPOSITS_REARM_DRIVE=1`, so the lottery of a quorum of ours
-/// stays where it is for as long as the winner doesn't come back (found 2026-12-17).
+/// round 144 blocks after the confiscation, and they win and claim it. Until `DEPOSITS_REARM_DRIVE` was
+/// on by default none of our nodes took part in one, and the lottery of a quorum of ours stayed where it
+/// was for as long as the winner didn't come back (found 2026-12-17).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lottery_its_winner_cannot_claim_is_armed_again() {
     for coin_gone in [false, true] {
@@ -2420,34 +2425,27 @@ async fn a_lottery_its_winner_cannot_claim_is_armed_again() {
         }
         s.mine(h + 145 - s.net.chain.tip());
         assert!(s.net.chain.spender(lottery).is_none(), "{coin_gone}");
-        // as it runs
-        for i in &others {
-            s.ms[*i].node.drive_rearms().await;
-            s.ms[*i].node.auto_lottery_claim_or_yield().await;
-        }
-        s.mine(7);
+        // as it runs, unless it is turned off: no member had to be told
         for i in &others {
             s.ms[*i].node.drive_rearms().await;
         }
-        let armed = s.ms[w].node.fetch_dispute_whole(&s.id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let ups = s.ms[w].node.fetch_dispute_whole(&s.id).await.unwrap();
         let again = |u: &&SignedLedgerUpdate| {
             matches!(
                 deposits_core::TlvDecode::tlv_decode(&u.message),
                 Ok(LedgerOperation::DisputeArmed {
-                    rearm_round: Some(_),
+                    rearm_round: Some(2),
                     ..
                 })
             )
         };
-        assert!(armed.iter().find(again).is_none(), "nobody arms round 2");
-        // with the driver on; its windows recur
+        assert_eq!(ups.iter().filter(again).count(), 2, "each of the others");
+        // its later passes, which it makes half a minute apart
         let mut claimed = false;
-        s.mine(140);
         for _ in 0..40 {
             for i in &others {
                 let _ = s.ms[*i].node.drive_rearm(&s.id).await;
-                // kept per process, which here is every node's
-                super::rearm::rearm_done().lock().unwrap().clear();
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             s.mine(1);
@@ -2461,4 +2459,334 @@ async fn a_lottery_its_winner_cannot_claim_is_armed_again() {
         }
         assert!(claimed, "{coin_gone}");
     }
+}
+
+/// The drawn winner comes back once the others have armed again: while their window is open (and arms
+/// before it claims), while the spend into the second round waits in the mempool, or after it confirmed. Whoever's transaction
+/// confirms first has the money, only that one is the ledger's custodian in anybody's reading, and
+/// nobody stands convicted: not the winner that was late, not those who signed the second round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_winner_that_comes_back_late_takes_what_is_still_there() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Back {
+        Window,
+        Arming,
+        Waiting,
+        After,
+    }
+    for back in [Back::Window, Back::Arming, Back::Waiting, Back::After] {
+        let s = Spread::new().await;
+        let (w, tx, h) = unclaimed(&s).await;
+        let lottery = bitcoin::OutPoint::new(tx.compute_txid(), 0);
+        let others: Vec<usize> = (0..3).filter(|i| *i != w).collect();
+        s.mine(h + 145 - s.net.chain.tip());
+        let pass = |who: Vec<usize>| {
+            let s = &s;
+            async move {
+                for i in who {
+                    let r = s.ms[i].node.drive_rearm(&s.id).await;
+                    let r = r.map(|p| match p {
+                        super::rearm::RearmPass::Progress => "progress",
+                        super::rearm::RearmPass::Idle(w) | super::rearm::RearmPass::NoOutput(w) => {
+                            w
+                        }
+                    });
+                    println!("{back:?} at {} member {i}: {r:?}", s.net.chain.tip());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        };
+        pass(others.clone()).await;
+        if matches!(back, Back::Waiting | Back::After) {
+            s.mine(6);
+            for _ in 0..20 {
+                if s.net.chain.spender(lottery).is_some() {
+                    break;
+                }
+                pass(others.clone()).await;
+            }
+            let spend = s.net.chain.spender(lottery).expect("the second round");
+            assert_eq!(spend.input[0].sequence.0, 144);
+        }
+        if back == Back::After {
+            s.mine(1);
+        }
+        // it is back: its passes, the one that arms first in `Arming`
+        if back == Back::Arming {
+            pass(vec![w]).await;
+        }
+        for _ in 0..2 {
+            s.ms[w].node.auto_lottery_claim_or_yield().await;
+            pass(vec![w]).await;
+        }
+        // one that armed the second round first is in that one, and claims no earlier lottery
+        if back == Back::Arming {
+            assert!(s.net.chain.spender(lottery).is_none());
+            s.mine(6);
+            for _ in 0..20 {
+                if s.net.chain.spender(lottery).is_some() {
+                    break;
+                }
+                pass(vec![0, 1, 2]).await;
+            }
+        }
+        s.mine(1);
+        let first = s
+            .net
+            .chain
+            .spender(lottery)
+            .expect("claimed or armed again");
+        let late_won = first.input[0].sequence.0 != 144;
+        println!(
+            "{back:?}: {}",
+            if late_won {
+                "the late winner's claim"
+            } else {
+                "the second round"
+            }
+        );
+        assert!(back != Back::Window || late_won);
+        assert!(!matches!(back, Back::Arming | Back::After) || !late_won);
+        let mut claim = late_won.then(|| first.clone());
+        for _ in 0..40 {
+            let over = claim.is_some();
+            for i in if over { others.clone() } else { vec![0, 1, 2] } {
+                s.ms[i].node.auto_lottery_claim_or_yield().await;
+            }
+            pass(vec![0, 1, 2]).await;
+            s.mine(1);
+            if over {
+                break;
+            }
+            claim = s
+                .net
+                .chain
+                .spender(bitcoin::OutPoint::new(first.compute_txid(), 0));
+        }
+        let claim = claim.expect("somebody has it");
+        // custody as anybody reads it, once the claim is deep enough to be settled
+        s.mine(10);
+        let reader = s.net.node(77).await;
+        let ups = reader.node.fetch_settled_updates(&s.id).await;
+        // the settled reading keeps only an acquisition whose claim spent the dispute's lottery
+        let acquired: Vec<_> = (ups.iter())
+            .filter_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeAcquire { claim_txid, .. }) => {
+                    Some((u.operator_id, claim_txid))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acquired.len(), 1, "{back:?}");
+        assert_eq!(acquired[0].1, claim.compute_txid().to_byte_array());
+        // in the second round of `Arming` it may win again; in the others' it has no part
+        let late = acquired[0].0 == s.ms[w].pk();
+        assert!(late == late_won || back == Back::Arming, "{back:?}");
+        // beside any arm of its maker's the claim deviates from nothing
+        let maker = acquired[0].0;
+        let block = FakeChain::hash_at(
+            s.net
+                .chain
+                .confirmed()
+                .iter()
+                .find(|(t, _)| *t == claim)
+                .unwrap()
+                .1,
+        );
+        let mut arms = 0;
+        for u in reader.node.fetch_dispute_whole(&s.id).await.unwrap() {
+            let op: LedgerOperation = deposits_core::TlvDecode::tlv_decode(&u.message).unwrap();
+            if u.operator_id != maker || !matches!(op, LedgerOperation::DisputeArmed { .. }) {
+                continue;
+            }
+            arms += 1;
+            let proof = deposits_core::fraud::FraudProof {
+                proof_type: deposits_core::fraud::FraudProofType::WinnerCollateralDeviation,
+                accused: hex::encode(maker.serialize()),
+                ledger_id: s.id.clone(),
+                evidence: deposits_core::fraud::FraudEvidence::WinnerCollateralDeviation {
+                    winner_armed_update_hex: hex::encode(deposits_core::TlvEncode::tlv_encode(&u)),
+                    claim_txid: claim.compute_txid().to_string(),
+                    claim_block_hash: block,
+                },
+            };
+            // the step a node takes before this one reads the proof's txid backwards and finds no
+            // claim at all (ADVERSARIAL.md): asked of the check itself
+            let verdict = deposits_core::fraud::verify_winner_collateral_deviation(
+                &proof,
+                &claim,
+                deposits_core::tapscript_reserves::claim_claimant_commitment(
+                    &claim.input[0].witness,
+                ),
+                s.net
+                    .chain
+                    .output(claim.input[0].previous_output)
+                    .value
+                    .to_sat(),
+                &crate::chain_backend::ChainOracle(s.net.chain.as_ref()),
+            );
+            println!(
+                "{back:?}: the claim beside arm {}: {verdict:?}",
+                u.sequence_number
+            );
+            let why = verdict.expect_err("no deviation");
+            assert!(why.contains("no deviation found") || why.contains("not the one the claim's"));
+        }
+        assert_eq!(arms, if back == Back::Window { 1 } else { 2 }, "{back:?}");
+        for m in &s.ms {
+            assert!(!convicts(&s, &reader, &tx, h, m).await, "{back:?}");
+        }
+        use nostr_sdk::{Filter, Kind};
+        let proofs = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF));
+        let client = reader.node.nostr.client();
+        let wait = Some(std::time::Duration::from_secs(5));
+        for e in client
+            .fetch_events(vec![proofs], wait)
+            .await
+            .unwrap()
+            .iter()
+        {
+            let v: serde_json::Value = serde_json::from_str(&e.content).unwrap();
+            let accused = v["proof"]["accused"].to_string();
+            println!(
+                "{back:?}: accused {accused} of {}",
+                v["proof"]["proof_type"]
+            );
+            assert!(!s.ms.iter().any(|m| accused.contains(&m.pk().to_string())));
+        }
+    }
+}
+
+/// Our `lottery_rearm_sign` request for the second round of a lottery whose winner went away, with
+/// everything it rests on, and the second round's claim (`rearm_request.json`, in both repositories):
+/// cl-deposits signs the one and draws, and builds, the other, and its own request of the same state
+/// (`rearm_request_cl.json`) is signed here. `WRITE_REARM=<file>` records ours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rearm_request_vector() {
+    if let Ok(file) = std::env::var("WRITE_REARM") {
+        return write_rearm(&file).await;
+    }
+    for text in [
+        include_str!("../../tests/vectors/rearm_request.json"),
+        include_str!("../../tests/vectors/rearm_request_cl.json"),
+    ] {
+        let r = Recorded::read(text).await;
+        let voter = r.v["voter"].as_u64().unwrap() as usize;
+        let m = r.member(voter).await;
+        super::test_net::give(&r.net.relay, r.events("events"));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let request: crate::nostr::LedgerRequest = serde_json::from_value(serde_json::json!({
+            "action": "lottery_rearm_sign",
+            "ledger_id": r.v["ledger"],
+            "params": r.v["request"],
+        }))
+        .unwrap();
+        let (ok, result, e) = m.node.process_lottery_rearm_sign_request(&request).await;
+        assert!(ok, "{e:?}");
+        assert!(result.unwrap().contains("signature"));
+    }
+}
+
+async fn write_rearm(file: &str) {
+    use nostr_sdk::{Filter, Kind, RelayPoolNotification};
+    let s = Spread::new().await;
+    let (w, tx, h) = unclaimed(&s).await;
+    let others: Vec<usize> = (0..3).filter(|i| *i != w).collect();
+    s.mine(h + 145 - s.net.chain.tip());
+    for i in &others {
+        s.ms[*i].node.drive_rearm(&s.id).await.unwrap();
+    }
+    s.mine(6);
+    let ear = s.net.node(78).await;
+    let client = ear.node.nostr.client();
+    let requests = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_LEDGER_REQUEST));
+    client.subscribe(vec![requests], None).await.unwrap();
+    let mut heard = client.notifications();
+    let events = || async {
+        let kinds = [
+            deposits_nostr::KIND_CHALLENGE_ANSWER,
+            deposits_nostr::KIND_CUSTODY_LOTTERY_REVEAL,
+        ];
+        let all = Filter::new().kinds(kinds.map(Kind::Custom));
+        let wait = Some(std::time::Duration::from_secs(5));
+        let got = client.fetch_events(vec![all], wait).await.unwrap();
+        let mut got: Vec<_> = got.iter().cloned().collect();
+        got.sort_by_key(|e| (e.created_at, e.id));
+        serde_json::to_value(got).unwrap()
+    };
+    let state = || async {
+        let ups = ear.node.fetch_settled_updates(&s.id).await;
+        let hex = |u| hex::encode(deposits_core::TlvEncode::tlv_encode(u));
+        let txs = s.net.chain.confirmed().into_iter().map(|(t, h)| {
+            serde_json::json!({"tx": bitcoin::consensus::encode::serialize_hex(&t), "height": h})
+        });
+        (
+            ups.iter().map(hex).collect::<Vec<_>>(),
+            txs.collect::<Vec<_>>(),
+        )
+    };
+    let (updates, transactions) = state().await;
+    let (height, before) = (s.net.chain.tip(), events().await);
+    s.ms[others[0]].node.drive_rearm(&s.id).await.unwrap();
+    let request = loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), heard.recv()).await;
+        if let RelayPoolNotification::Event { event, .. } = n.unwrap().unwrap() {
+            let v: serde_json::Value = serde_json::from_str(&event.content).unwrap_or_default();
+            if v.get("unsigned_tx").is_some() && v.get("tier").is_some() {
+                break v;
+            }
+        }
+    };
+    let lottery = bitcoin::OutPoint::new(tx.compute_txid(), 0);
+    let mut claimed = None;
+    for _ in 0..30 {
+        for i in &others {
+            let _ = s.ms[*i].node.drive_rearm(&s.id).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let round2 = s.net.chain.spender(lottery);
+        let round2 = round2.map(|t| bitcoin::OutPoint::new(t.compute_txid(), 0));
+        claimed = round2.and_then(|o| s.net.chain.spender(o));
+        if claimed.is_some() {
+            break;
+        }
+        s.mine(1);
+    }
+    let claim = claimed.expect("the second round is claimed");
+    let (_, second) = state().await;
+    let tip = s.net.chain.tip();
+    let at = bitcoin::Txid::from_raw_hash(claim.input[0].previous_output.txid.to_raw_hash());
+    let spend = s
+        .net
+        .chain
+        .confirmed()
+        .into_iter()
+        .find(|(t, _)| t.compute_txid() == at);
+    let arms = ear.node.fetch_settled_updates(&s.id).await;
+    let claimant =
+        arms.iter()
+            .find_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeArmed {
+                    replacement_collateral: Some(c),
+                    rearm_round: Some(2),
+                    ..
+                }) if c.txid == claim.input[1].previous_output.txid.to_byte_array() => {
+                    Some(u.operator_id)
+                }
+                _ => None,
+            });
+    let claimant = s.ms.iter().position(|m| Some(m.pk()) == claimant).unwrap();
+    let keys = s.ms.iter().map(|m| hex::encode(m.kp.secret_bytes()));
+    let v = serde_json::json!({
+        "note": "A lottery_rearm_sign request a deposits-rust node sent (named_dispute_tests.rs): all three members of a lapsed quorum revealed, the one the draw picked (`gone`) never claimed, the two others armed the second round. `proposer` asks `voter`. Then the second round's spend as it confirmed, what was revealed, and the claim of the one it drew.",
+        "ledger": s.id, "height": height, "member_keys": keys.collect::<Vec<_>>(),
+        "gone": w, "proposer": others[0], "voter": others[1],
+        "transactions": transactions, "updates": updates, "events": before, "request": request,
+        "second_round": {
+            "height": tip, "spend_height": spend.map(|(_, h)| h), "transactions": second,
+            "events": events().await, "claimant": claimant,
+            "claim": bitcoin::consensus::encode::serialize_hex(&claim),
+        },
+    });
+    std::fs::write(file, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
