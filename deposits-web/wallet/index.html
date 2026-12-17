@@ -1795,6 +1795,7 @@ function verifyNostrEvent(ev) {
 
 window._ledgerOpeners = {};    // ledgerId -> the opener's 33-byte key (hex), once proven
 window._ledgerResponders = {}; // ledgerId -> { at, who }
+window._ledgerUnverified = {}; // ledgerId -> why `who` is null
 
 async function ledgerOpener(ledgerId) {
   if (window._ledgerOpeners[ledgerId]) return window._ledgerOpeners[ledgerId];
@@ -1844,8 +1845,21 @@ function delegationNames(delegation, operatorX, ledgerId, delegateX, now) {
 async function ledgerResponders(ledgerId) {
   const cached = window._ledgerResponders[ledgerId];
   if (cached && Date.now() - cached.at < 60000) return cached.who;
-  const opener = await ledgerOpener(ledgerId);
+  let opener = await ledgerOpener(ledgerId);
   let who = null;
+  window._ledgerUnverified[ledgerId] = opener ? null : 'no LedgerOpen that derives its id is on the relays, so its operator is not known';
+  if (opener) {
+    // A DisputeAcquire (tag t = 55) moves a ledger to the member that won it, and this wallet does
+    // not read the chain that would prove to whom. The opener is then not taken for the operator.
+    // Anyone can publish one, so anyone can make a ledger unusable here; none is trusted for it.
+    const moved = await fetchEvents({ kinds: [9100], '#d': [ledgerTag(ledgerId)], '#t': ['55'], limit: 1 }, 5000);
+    if (moved.length || !moved.whole) {
+      window._ledgerUnverified[ledgerId] = moved.length
+        ? 'the relays show a DisputeAcquire on it: it may have passed from its opener to a member of its quorum, and this wallet cannot tell to whom'
+        : 'the relays did not say whether it has changed hands';
+      opener = null;
+    }
+  }
   if (opener) {
     const x = opener.slice(2);
     who = { opener, keys: [x], ad: null };
@@ -1980,9 +1994,9 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
   // delegate field.
   const who = await ledgerResponders(ledgerId);
   if (!who && !WALLET_QUESTIONS.includes(action)) {
-    throw new Error(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED: no LedgerOpen that derives its id is on the relays, so its operator is not known. ${action} not sent.`);
+    throw new Error(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED: ${window._ledgerUnverified[ledgerId]}. ${action} not sent.`);
   }
-  if (!who) log(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED: the answer to ${action} is whoever's that sends one`, 'error');
+  if (!who) log(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED (${window._ledgerUnverified[ledgerId]}): the answer to ${action} is whoever's that sends one`, 'error');
   // The operator's own advertisement; for an unverified ledger, whatever one was discovered.
   const ad = who ? who.ad : (window._discoveredAds || {})[ledgerId];
   const operatorPubkey = who ? who.opener : ad?.operator_pubkey;
@@ -2106,6 +2120,7 @@ async function fetchEvents(filter, timeoutMs = 10000) {
     const cleanup = () => {
       if (done) return;
       done = true;
+      events.whole = needed > 0 && eoseCount >= needed; // every relay asked has answered to its end
       fetchListeners.delete(subId);
       wsSend(['CLOSE', subId]);
       resolve(events);
@@ -3601,7 +3616,7 @@ function logCreditDepth(r) {
 // and it CANNOT check that the cosigner sits in the ledger's quorum: that is said, not hidden.
 async function offerAddressUsable(r, deposit, params) {
   const who = await ledgerResponders(deposit.ledger_id);
-  const fault = !who ? "the ledger's operator is not known" : offerFault(r, {
+  const fault = !who ? `the ledger's operator is not known: ${window._ledgerUnverified[deposit.ledger_id]}` : offerFault(r, {
     ledgerId: deposit.ledger_id, depositIdHex: bytesToHex(computeDepositIdFromDescriptor(params.descriptor)),
     operator: who.opener, minSats: params.min_sats, maxSats: params.max_sats, height: cachedBlockHeight || 0,
   }, { sha256, verify: (sig, hash, key) => schnorr.verify(sig, hash, key), bytes: hexToBytes });
