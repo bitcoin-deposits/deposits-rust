@@ -1039,7 +1039,7 @@ async fn a_pledge_the_chain_does_not_answer_for_is_no_verdict() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_whose_chains_drop_calls_leave_nobody_out() {
     use std::sync::atomic::Ordering::Relaxed;
-    for flaky in [0, 1, 2] {
+    for flaky in [0, 5, 20] {
         super::armers::forget_pledge_verdicts();
         let s = Spread::new().await;
         for i in 0..3 {

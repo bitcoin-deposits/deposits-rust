@@ -65,8 +65,13 @@ pub(crate) struct FakeChain {
 }
 
 impl FakeChain {
-    /// Fails as often as `flaky` says.
+    /// Fails as often as `flaky` says, asked again as [`BitcoindRpcBackend`] asks.
+    ///
+    /// [`BitcoindRpcBackend`]: crate::bitcoind_backend::BitcoindRpcBackend
     fn answers(&self) -> Result<(), Error> {
+        crate::chain_backend::asked_again(|| self.answers_once())
+    }
+    fn answers_once(&self) -> Result<(), Error> {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static ASKED: AtomicU64 = AtomicU64::new(1);
         let mut x = ASKED

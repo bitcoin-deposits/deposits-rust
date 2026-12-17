@@ -81,6 +81,76 @@ pub(crate) fn settled_by_custody_change(
     matches!((enter, parent), (Some(e), Some(p)) if e.previous_hash != p.chain_hash())
 }
 
+/// Our own `DisputeEnter`s whose ground, a lapsed challenge, was found answered, by chain hash
+/// ([`super::Node::judge_own_grounds`]).
+static ANSWERED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The newest `DisputeEnter` of a fork.
+fn entry(
+    history: &[deposits_core::SignedLedgerUpdate],
+) -> Option<&deposits_core::SignedLedgerUpdate> {
+    use deposits_core::vault_spend::{op_is, DISPUTE_ENTER};
+    (history.iter().rev()).find(|u| op_is(&u.message, DISPUTE_ENTER))
+}
+
+/// The proof `u`, a `DisputeEnter`, carries, when it is of a challenge that lapsed.
+fn lapsed_ground(
+    u: &deposits_core::SignedLedgerUpdate,
+) -> Option<deposits_core::fraud::FraudBroadcast> {
+    use deposits_core::{fraud::FraudEvidence, messages::LedgerOperation, TlvDecode};
+    let Ok(LedgerOperation::DisputeEnter { fraud_proof, .. }) =
+        LedgerOperation::tlv_decode(&u.message)
+    else {
+        return None;
+    };
+    serde_json::from_str::<deposits_core::fraud::FraudBroadcast>(&fraud_proof?)
+        .ok()
+        .filter(|b| {
+            matches!(
+                b.proof.evidence,
+                FraudEvidence::UnauthorizedVaultSpend {
+                    challenge_update: Some(_),
+                    ..
+                }
+            )
+        })
+}
+
+impl super::Node {
+    /// Judge again the lapsed challenges our own disputes rest on: an answer, however late, rebuts
+    /// one. The co-sign path reads what this finds and waits for nothing.
+    pub(crate) async fn judge_own_grounds(&self) {
+        let ours: Vec<_> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            (ledgers.iter())
+                .filter(|(key, _)| key.len() > 64)
+                .filter_map(|(key, arc)| {
+                    let l = arc.read().unwrap();
+                    let u = entry(&l.history).filter(|_| l.state.parent_pubkey == self.node_id)?;
+                    Some((key[..8].to_string(), u.chain_hash(), lapsed_ground(u)?))
+                })
+                .collect()
+        };
+        for (ledger, entered, ground) in ours {
+            match self.verify_fraud_grounds(&ground).await {
+                Ok(()) => {
+                    ANSWERED.lock().unwrap().remove(&entered);
+                }
+                Err(e) if self.grounds_unjudged(&ground.proof, &e) => {}
+                Err(e) => {
+                    if ANSWERED.lock().unwrap().insert(entered) {
+                        tracing::warn!(
+                            "our dispute of {ledger} rests on a challenge that is answered after all \
+                             ({e}): we cosign for it again"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The refusal for the base ledger `ledger_id` given every fork of it in `ledgers`
 /// (keys `<ledger_id>_<seq>_<pk16>`), as member `own_hex`. A member also refuses on a ledger whose
 /// log it keeps but cannot vouch for (`LedgerProtocolState::under_cosigned`).
@@ -117,10 +187,16 @@ pub(crate) fn refusal_for(
             // DEP-05 §"The ground of a dispute": read from the record, not only its label, so
             // a legacy generic reason on an expiry dispute stops freezing co-signing.
             let label = super::expiry_watch::dispute_enter_reason(&fork.history)?;
-            let reason = if super::expiry_watch::dispute_enter_is_expiry(
+            // Our own, entered on a challenge that has an answer after all, stops us from nothing: no
+            // yield can say so yet (DEP-06, open), and the operator is honest.
+            let answered = hex::encode(fork.state.parent_pubkey.serialize()) == own_hex
+                && entry(&fork.history)
+                    .is_some_and(|u| ANSWERED.lock().unwrap().contains(&u.chain_hash()));
+            let expiry = super::expiry_watch::dispute_enter_is_expiry(
                 &fork.history,
                 base.state.quorum_expiry,
-            )? {
+            )?;
+            let reason = if answered || expiry {
                 "quorum_expired".to_string()
             } else {
                 label

@@ -1010,3 +1010,64 @@ async fn write_update_acceptance_vector() {
     );
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
+
+/// A member that disputed on a challenge which is answered after all cosigns for the honest operator
+/// again, though no yield can say so: its own fork froze the ledger for good (found 2026-12-16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_dispute_on_an_answered_challenge_stops_no_cosigning() {
+    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+    let net = TestNet::new(100).await;
+    let (m, c) = member(&net, 3, 0).await;
+    let refusal = || {
+        let ledgers = m.node.handler.ledgers.lock().unwrap().clone();
+        let base = ledgers[&id(&c)].read().unwrap().clone();
+        cosign_policy::refusal_for(&ledgers, &id(&c), &base, &m.node.node_id_hex)
+    };
+    assert_eq!(refusal(), None);
+    // the other ground is a proof of another kind, which no answer rebuts
+    for lapsed in [true, false] {
+        let tip = last(&c).sequence_number;
+        let proof = FraudProof {
+            proof_type: FraudProofType::UnauthorizedVaultSpend,
+            accused: c.opener.to_string(),
+            ledger_id: id(&c),
+            evidence: FraudEvidence::UnauthorizedVaultSpend {
+                spent_ledger_id: id(&c),
+                governing_quorumbegin_seq: 1,
+                spend_tx_hex: "00".into(),
+                spend_block_hash: super::test_net::FakeChain::hash_at(50),
+                prevouts: vec![],
+                challenge_update: lapsed.then(|| "00".into()),
+                lapse_block_hash: lapsed.then(|| super::test_net::FakeChain::hash_at(60)),
+            },
+        };
+        let mut fork = c.clone();
+        let enter = LedgerOperation::DisputeEnter {
+            last_valid_sequence: tip,
+            reason: "unauthorized_vault_spend".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: Some(proof.proof_hash()),
+            fraud_proof: serde_json::to_string(&FraudBroadcast {
+                proof,
+                embedding: None,
+                causal_chain: vec![],
+            })
+            .ok(),
+        };
+        fork.push(&m.kp, enter, 90, &[]);
+        {
+            let mut ledgers = m.node.handler.ledgers.lock().unwrap();
+            let mut l = ledgers[&id(&c)].read().unwrap().clone();
+            l.history = fork.updates;
+            l.state.parent_pubkey = m.kp.public_key();
+            l.state.dispute_fork_sequence = tip;
+            let key = format!("{}_{tip:06}_{}", id(&c), &m.node.node_id_hex[..16]);
+            ledgers.insert(key, std::sync::Arc::new(std::sync::RwLock::new(l)));
+        }
+        let why = refusal().expect("we disputed it");
+        assert!(why.contains("we disputed this ledger"), "{why}");
+        m.node.judge_own_grounds().await;
+        assert_eq!(refusal().is_none(), lapsed, "lapsed: {lapsed}");
+    }
+}

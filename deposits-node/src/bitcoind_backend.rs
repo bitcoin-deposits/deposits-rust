@@ -160,7 +160,12 @@ impl BitcoindRpcBackend {
         });
         // Off tokio's coop budget: see `off_budget` (a block walk's 129th call
         // otherwise waits out the whole timeout for an answer already in).
-        let envelope = crate::chain_backend::off_budget(|| self.exchange(method, &req))?;
+        // An exchange that fails is no answer, and is tried again; an error bitcoind reports is one.
+        // Never a broadcast: its second answer is "already known".
+        let envelope = crate::chain_backend::off_budget(|| match method {
+            "sendrawtransaction" => self.exchange(method, &req),
+            _ => crate::chain_backend::asked_again(|| self.exchange(method, &req)),
+        })?;
         decode_envelope(method, envelope)
     }
 
@@ -824,7 +829,8 @@ mod tests {
     /// handle that AND `user:pass` form (some operators put a real
     /// rpcuser in bitcoin.conf and ignore the cookie).
     /// A stub JSON-RPC server answering every request at once, keep-alive.
-    fn stub_rpc() -> String {
+    /// Answers 42, but drops every `drops`-th request unanswered (0: none).
+    fn stub_rpc(drops: usize) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -851,6 +857,13 @@ mod tests {
                         }
                         let mut body = vec![0; len];
                         r.read_exact(&mut body).unwrap();
+                        static ASKED: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if drops > 0
+                            && ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % drops == 0
+                        {
+                            return;
+                        }
                         let out = r#"{"result":42,"error":null,"id":"deposits-node"}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -872,7 +885,7 @@ mod tests {
     /// "getblock times out every minute"). `call` runs off the budget.
     #[test]
     fn a_block_walk_in_one_task_poll_does_not_stall() {
-        let url = stub_rpc();
+        let url = stub_rpc(0);
         let mk = |timeout| {
             std::sync::Arc::new(BitcoindRpcBackend {
                 url: url.clone(),
@@ -927,6 +940,26 @@ mod tests {
         // reqwest's blocking client must be dropped outside the runtime.
         drop(rt);
         drop((raw, b));
+    }
+
+    /// A dropped request is asked again; a broadcast is not, and a bitcoind that is gone is an error.
+    #[test]
+    fn a_dropped_request_is_asked_again() {
+        let backend = |url: String| BitcoindRpcBackend::new(url, "u", "p").unwrap();
+        let b = backend(stub_rpc(2));
+        for _ in 0..20 {
+            assert_eq!(b.get_tip_height().unwrap(), 42);
+        }
+        let sent = (0..4)
+            .filter(|_| {
+                b.call::<_, u32>("sendrawtransaction", serde_json::json!(["00"]))
+                    .is_err()
+            })
+            .count();
+        assert!(sent > 0, "a broadcast is sent once");
+        assert!(backend("http://127.0.0.1:1".into())
+            .get_tip_height()
+            .is_err());
     }
 
     #[test]
