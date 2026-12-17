@@ -176,6 +176,10 @@ pub struct Ledger {
     /// the whole log and drops what does not fit again. About 150 bytes a credit.
     #[serde(skip, default)]
     pub credits_dropped: std::collections::BTreeMap<([u8; 32], u32, String), u64>,
+    /// The invoices paid by the updates taken out of `history`, as [`Self::credits_dropped`]: the
+    /// payment hash, the sequence, and the deposit it was paid from. About 100 bytes a payment.
+    #[serde(skip, default)]
+    pub payments_dropped: std::collections::HashMap<[u8; 32], (u64, crate::types::DepositId)>,
     /// The newest checkpoint: the state after `seq`, made by replaying the updates since the
     /// previous checkpoint from it, never copied from `state` (see [`Ledger::verify_checkpoint`]).
     /// Persisted beside the ledger log; in memory here.
@@ -283,6 +287,18 @@ pub fn signed_nonce(op: &LedgerOperation) -> Option<(crate::types::DepositId, u6
             expiry,
             ..
         } => Some((*source_deposit_id, *nonce, *expiry)),
+        _ => None,
+    }
+}
+
+/// The payment hash an `InvoiceFulfill` paid, and the deposit.
+fn invoice_paid(op: &LedgerOperation) -> Option<([u8; 32], crate::types::DepositId)> {
+    match op {
+        LedgerOperation::InvoiceFulfill {
+            payment_id,
+            deposit_id,
+            ..
+        } => Some((*payment_id, *deposit_id)),
         _ => None,
     }
 }
@@ -406,6 +422,7 @@ impl Ledger {
             created_at: std::collections::HashMap::new(),
             pre_quorum_begin: None,
             credits_dropped: Default::default(),
+            payments_dropped: Default::default(),
             verified_checkpoint: None,
         }
     }
@@ -424,6 +441,7 @@ impl Ledger {
             created_at: std::collections::HashMap::new(),
             pre_quorum_begin: None,
             credits_dropped: Default::default(),
+            payments_dropped: Default::default(),
             verified_checkpoint: None,
         }
     }
@@ -446,6 +464,7 @@ impl Ledger {
             created_at: std::collections::HashMap::new(),
             pre_quorum_begin: None,
             credits_dropped: Default::default(),
+            payments_dropped: Default::default(),
             verified_checkpoint: None,
         }
     }
@@ -1514,6 +1533,9 @@ impl Ledger {
             });
         }
 
+        // DEP-09 §Transfer ID: one lock for an id. Nor would they cosign this.
+        self.check_pending_ids(&operation)?;
+
         let authorizer = crate::dep16::Dep16Authorizer::new();
         let violations = self
             .state
@@ -2063,6 +2085,7 @@ impl Ledger {
             created_at: std::collections::HashMap::new(),
             pre_quorum_begin: None,
             credits_dropped: Default::default(),
+            payments_dropped: Default::default(),
             verified_checkpoint: None,
         }
     }
@@ -2133,18 +2156,48 @@ impl Ledger {
         )
     }
 
+    /// The deposit that paid the invoice with payment hash `id` on this ledger, however long ago.
+    /// Decodes of the updates in memory only those that may pay one.
+    pub fn invoice_payer(&self, id: &[u8; 32]) -> Option<crate::types::DepositId> {
+        // an operation's TLV starts with its discriminant: InvoiceFulfill or Batch
+        let may = |m: &[u8]| !matches!(m, [0, 1, d, ..] if *d != 33 && *d != 90);
+        let held = self.history.iter().rev().filter(|u| may(&u.message));
+        let mut paid = held.filter_map(|u| {
+            let op = <LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message).ok()?;
+            let mut all = op.leaves().iter().filter_map(invoice_paid);
+            all.find(|(paid, _)| paid == id)
+        });
+        let held = paid.next().map(|(_, by)| by);
+        held.or_else(|| self.payments_dropped.get(id).map(|(_, by)| *by))
+    }
+
+    fn check_pending_ids(&self, operation: &LedgerOperation) -> DepositsResult<()> {
+        let paid = |id: &[u8; 32]| self.invoice_payer(id);
+        match self.state.pending_id_refusal(operation, paid) {
+            None => Ok(()),
+            Some(details) => Err(DepositsError::ProtocolViolation {
+                violation_type: "pending_id_taken".to_string(),
+                details,
+            }),
+        }
+    }
+
     /// Take the oldest `n` updates out of memory, remembering what they credited. Every cut of
     /// `history` goes through here.
     pub fn drop_history(&mut self, n: usize) {
         if self.history.first().is_some_and(|u| u.sequence_number == 0) {
             // a whole chain: what another had credited is not this one's
             self.credits_dropped.clear();
+            self.payments_dropped.clear();
         }
         for u in self.history.drain(..n) {
             let Ok(op) = <LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message) else {
                 continue;
             };
             for leaf in op.leaves() {
+                if let Some((id, by)) = invoice_paid(leaf) {
+                    self.payments_dropped.insert(id, (u.sequence_number, by));
+                }
                 if let LedgerOperation::OnchainCredit {
                     txid,
                     vout,
@@ -2267,6 +2320,7 @@ impl Ledger {
             });
         }
 
+        self.check_pending_ids(operation)?;
         self.validate_operation(operation)?;
 
         if let Some(why) = self.repeat_credit_refusal(operation) {

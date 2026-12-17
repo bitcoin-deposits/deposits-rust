@@ -214,6 +214,12 @@ impl Node {
             Some(s) => s,
             None => return (false, None, Some("Missing completion_script".to_string())),
         };
+        // `transfer_complete` takes a preimage only: the recipient of such a lock gives its secret
+        // away and is not paid. We do not advertise it either (`NOT_OFFERED`).
+        if completion_script.contains("pointlock(") {
+            let why = "this operator does not offer pointlock: it could not be completed here";
+            return (false, None, Some(why.to_string()));
+        }
         let timeout_height = match request
             .params
             .get("timeout_height")
