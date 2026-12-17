@@ -3,7 +3,7 @@
 use super::missed::{walk_events, Walk};
 use super::named_dispute_tests::Spread;
 use super::repeat_proof_tests::{proof, signed};
-use super::test_net::{mute, spawn_relay_that, spawn_relay_with, Chain, TestNet};
+use super::test_net::{mute, spawn_relay_that, spawn_relay_with, stall, Chain, TestNet};
 use super::verified_inbound_tests::{kp as vkp, ledger, publisher};
 use super::*;
 use deposits_core::messages::LedgerOperation;
@@ -138,25 +138,47 @@ async fn a_read_the_relay_did_not_finish_confiscates_nothing() {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     s.mine(1);
-    mute(&s.net.relay, true);
+    // what it gives leaves out the arms the others signed: half a dispute passed for the whole
+    stall(
+        &s.net.relay,
+        Some(|e| e.tags.iter().any(|t| t.as_slice() == ["t", "57"])),
+        false,
+    );
     let why = s.ms[0].node.fetch_dispute_whole(&s.id).await.unwrap_err();
     assert!(why.contains("waiting since 20"), "{why}");
-    assert!(s.ms[0]
-        .node
-        .dispute_waits
-        .lock()
-        .unwrap()
-        .contains_key(&s.id));
+    let waits = |i: usize| {
+        let w = s.ms[i].node.dispute_waits.lock().unwrap();
+        w.contains_key(&s.id)
+    };
+    assert!(waits(0));
+    let pending = || s.ms[0].node.pending_confiscations.lock().unwrap().len();
+    // nor one that gives everything and never says so
+    for withheld in [
+        (|e| e.tags.iter().any(|t| t.as_slice() == ["t", "57"])) as fn(&nostr_sdk::Event) -> bool,
+        |_| false,
+    ] {
+        stall(&s.net.relay, Some(withheld), false);
+        s.ms[0].node.initiate_confiscations().await;
+        assert_eq!(pending(), 0);
+    }
+    // the builder read it whole; the voters it asks can not
+    stall(&s.net.relay, Some(|_| false), true);
     s.ms[0].node.initiate_confiscations().await;
-    assert!(s.ms[0]
-        .node
-        .pending_confiscations
-        .lock()
-        .unwrap()
-        .is_empty());
-    mute(&s.net.relay, false);
+    assert_eq!(pending(), 1);
+    for _ in 0..60 {
+        if waits(1) && waits(2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(waits(1) && waits(2), "both were asked");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    s.ms[0].node.collect_confiscation_signatures().await;
+    assert!(s.net.chain.spender(s.vault).is_none(), "nobody signed");
+    stall(&s.net.relay, None, false);
+    s.ms[0].node.pending_confiscations.lock().unwrap().clear();
     assert!(s.ms[0].node.fetch_dispute_whole(&s.id).await.is_ok());
-    assert!(s.ms[0].node.dispute_waits.lock().unwrap().is_empty());
+    assert!(!waits(0));
     let (tx, h) = s.confiscate(0).await;
     assert!(s.excused(&s.ms[1], &tx, h).await);
 }

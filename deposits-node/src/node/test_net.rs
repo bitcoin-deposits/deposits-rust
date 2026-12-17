@@ -387,6 +387,24 @@ pub(crate) fn mute(url: &str, on: bool) {
     }
 }
 
+type Withheld = fn(&nostr_sdk::Event) -> bool;
+/// Relays, by url, that never finish an answer ([`stall`]): what they leave out of it, and whether
+/// they only start at the next request a node sends another.
+fn stalled() -> &'static Mutex<HashMap<String, (Withheld, bool)>> {
+    static M: OnceLock<Mutex<HashMap<String, (Withheld, bool)>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` answer with what `withheld` leaves, and never say it is done; with
+/// `after_request`, from the next request one node sends another. `None`: finish again.
+pub(crate) fn stall(url: &str, withheld: Option<Withheld>, after_request: bool) {
+    let mut m = stalled().lock().unwrap();
+    match withheld {
+        Some(w) => m.insert(url.into(), (w, after_request)),
+        None => m.remove(url),
+    };
+}
+
 /// One that answers a request only when `answers` says so of it: how many it was asked before, and
 /// what for. The others get neither events nor the end of them, as from a relay too busy to finish.
 /// Also what it stores.
@@ -403,7 +421,10 @@ pub(crate) async fn spawn_relay_that(
     let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(events));
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
     let (kept, name) = (stored.clone(), url.clone());
-    let (answers, asked) = (Arc::new(answers), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let (answers, asked) = (
+        Arc::new(answers),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (stored, live) = (stored.clone(), live.clone());
@@ -426,6 +447,8 @@ pub(crate) async fn spawn_relay_that(
                                     // that subscribes after they were sent (as the CLI polls).
                                     if e.kind.as_u16() != 20101 {
                                         stored.lock().unwrap().push((*e).clone());
+                                    } else if let Some(s) = stalled().lock().unwrap().get_mut(&name) {
+                                        s.1 = false;
                                     }
                                     let ok = RelayMessage::ok(e.id, true, "");
                                     let _ = live.send(*e);
@@ -452,12 +475,16 @@ pub(crate) async fn spawn_relay_that(
                                         }
                                         stored.iter().filter(|e| take.contains(&e.id)).cloned().collect()
                                     };
+                                    let part = stalled().lock().unwrap().get(&name).filter(|s| !s.1).map(|s| s.0);
                                     for e in had {
+                                        if part.is_some_and(|withheld| withheld(&e)) {
+                                            continue;
+                                        }
                                         let m = RelayMessage::event(subscription_id.clone(), e);
                                         if out.send(Ws::Text(m.as_json().into())).await.is_err() { return }
                                     }
                                     let eose = RelayMessage::eose(subscription_id.clone());
-                                    if out.send(Ws::Text(eose.as_json().into())).await.is_err() { return }
+                                    if part.is_none() && out.send(Ws::Text(eose.as_json().into())).await.is_err() { return }
                                     subs.insert(subscription_id, filters);
                                 }
                                 Ok(ClientMessage::Close(id)) => { subs.remove(&id); }
