@@ -264,7 +264,7 @@ impl Node {
         // the armers' collateral at its window's close by replaying the ledger, which a
         // `t`-filtered fetch cannot ("replay failed at seq 8: DepositNotFound", rearm-mixed).
         // A sign request is rare; the claim task's periodic keeps the filtered fetch.
-        let updates = self.fetch_settled_updates(ledger_id).await;
+        let updates = self.fetch_dispute_whole(ledger_id).await?;
         if updates.is_empty() {
             return Err("no ledger updates on the relay".into());
         }
@@ -401,17 +401,19 @@ impl Node {
     }
 
     /// Round `round`'s lottery from a published arm manifest: one valid in a window of the round
-    /// (opening at `o`) that closed at or before `spend_height`, whose lottery pays `spk`.
+    /// (opening at `o`) that closed at or before `spend_height`, whose lottery pays `spk`: the
+    /// output of `spend`.
     pub(crate) async fn manifest_round_lottery(
         &self,
         ledger_id: &str,
         view: &RearmView,
         round: u32,
         o: u32,
+        spend: bitcoin::Txid,
         spend_height: u32,
         spk: &bitcoin::ScriptBuf,
     ) -> Option<(LotteryOutput, Vec<LotteryParticipant>)> {
-        let manifests = self.arm_manifests(ledger_id, round, &view.every_fork).await;
+        let manifests = self.arm_manifests(ledger_id, round, &view.every_fork, Some(spend)).await.unwrap_or_default();
         for m in &manifests {
             for j in 0.. {
                 let (opens, closes) =
@@ -600,6 +602,7 @@ impl Node {
                     view,
                     round + 1,
                     rearm_round_opens(height, revealed),
+                    spend.compute_txid(),
                     spend_height,
                     &spend.output[0].script_pubkey,
                 )
@@ -1475,17 +1478,18 @@ impl Node {
             .lottery
             .recovery_witness(tier, &sigs)
             .map_err(|e| e.to_string())?;
-        let txid = self
-            .wallet
-            .broadcast(&spend)
-            .map_err(|e| format!("broadcast: {}", e))?;
-        pending_rearms().lock().unwrap().remove(ledger_id);
+        // before anyone can hold the spend
         if let Some(arms) =
             self.rearm_round_arm_set(view, cur.round + 1, cur.height, cur.revealed, tip)
         {
             self.publish_arm_manifest(ledger_id, &spend, cur.round + 1, &arms)
                 .await;
         }
+        let txid = self
+            .wallet
+            .broadcast(&spend)
+            .map_err(|e| format!("broadcast: {}", e))?;
+        pending_rearms().lock().unwrap().remove(ledger_id);
         tracing::info!(
             "re-arm {}: lottery round {} unclaimed; spent into round {}'s lottery (tier {}): {}",
             pfx,

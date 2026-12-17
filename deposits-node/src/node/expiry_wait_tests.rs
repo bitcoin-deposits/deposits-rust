@@ -657,7 +657,7 @@ async fn a_ledger_long_past_its_expiry_waits_for_the_other_members() {
     s.mine(1);
     assert!(s.excused(&s.ms[0], &tx, s.net.chain.tip()).await);
     let all = s.ms[0].node.judge_updates(&s.id).await;
-    let arms = s.ms[0].node.arm_manifests(&s.id, 1, &all).await;
+    let arms = s.ms[0].node.arm_manifests(&s.id, 1, &all, None).await.unwrap();
     let of = |n: usize| arms.iter().any(|m| m.len() == n);
     assert!(of(3) && !of(1), "all three are in the lottery");
 }

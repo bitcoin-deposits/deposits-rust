@@ -915,6 +915,33 @@ fn a_genuine_equivocation_still_verifies() {
     assert!(verify_fraud_broadcast(&bc, &nothing, &no_blocks, &AllowAll).is_err());
 }
 
+/// A judge's work is in the updates it was given, not in the sequences they claim: it went through
+/// every number below the highest, so one update a stranger signed at 2^64 - 2 kept every judge of
+/// this equivocation from ever answering (found 2026-12-17).
+#[test]
+fn a_huge_sequence_holds_up_no_judge() {
+    use deposits_protocol::fraud::{find_equivocation, verify_equivocation};
+    let y = ledger_c_prefix();
+    let at = |seq, prev, by, n| {
+        signed_update(seq, ledger(), prev, by, &credit(n, n as u64).tlv_encode(), false)
+    };
+    let (a, b) = (at(4, y[3].chain_hash(), OP, 1), at(4, y[3].chain_hash(), OP, 2));
+    for by in [77, OP] {
+        let mut history = y.clone();
+        history.extend([a.clone(), b.clone(), at(u64::MAX - 1, [9; 32], by, 3)]);
+        let (pair, whole) = (equivocation(&a, &b), history.clone());
+        let (tx, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let verdict = verify_equivocation(&pair, &whole);
+            let _ = tx.send((verdict, find_equivocation(&whole, &pubkey(OP))));
+        });
+        let (verdict, found) = answers
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("an answer");
+        assert_eq!((verdict, found), (Ok(()), Some(4)));
+    }
+}
+
 /// `u` cosigned by each of `cosigners` (key seeds), then signed by `OP` over those cosignatures.
 fn cosigned(mut u: SignedLedgerUpdate, cosigners: &[u8]) -> SignedLedgerUpdate {
     let secp = Secp256k1::new();

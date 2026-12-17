@@ -243,6 +243,18 @@ fn write_commitment(
     }
 }
 
+/// A field that names an update's sequence: at most 2^64 - 2, as an update's own (DEP-02,
+/// `sequence_bounds.json`).
+fn read_sequence(reader: &TlvReader, field_type: u64) -> TlvResult<u64> {
+    match reader.read_u64(field_type)? {
+        u64::MAX => Err(TlvError::InvalidFieldValue {
+            field_type,
+            reason: "2^64 - 1 is no sequence".to_string(),
+        }),
+        seq => Ok(seq),
+    }
+}
+
 /// Read an optional balance commitment from its two flat odd tags. The pair
 /// MUST appear together (DEP-02): a half-present pair is a decode error, so
 /// a malformed producer can't ship an ambiguous commitment.
@@ -1245,7 +1257,7 @@ impl TlvDecode for LedgerOperation {
                 deposit_id: reader.read_deposit_id(DEPOSIT_ID)?,
                 amount: reader.read_u64(AMOUNT)?,
                 invoice_id: reader.read_string(INVOICE_ID)?,
-                sequence_number: reader.read_u64(SEQUENCE_NUMBER)?,
+                sequence_number: read_sequence(&reader, SEQUENCE_NUMBER)?,
                 wallet_authorization: reader.read_bytes_opt(INVOICE_CREDIT_WALLET_AUTH)?,
                 commitment: read_commitment(&reader, BALANCE_AFTER, LOCKED_AFTER)?,
             }),
@@ -1253,7 +1265,7 @@ impl TlvDecode for LedgerOperation {
                 deposit_id: reader.read_deposit_id(DEPOSIT_ID)?,
                 amount: reader.read_u64(AMOUNT)?,
                 payment_id: reader.read_bytes(PAYMENT_ID)?,
-                sequence_number: reader.read_u64(SEQUENCE_NUMBER)?,
+                sequence_number: read_sequence(&reader, SEQUENCE_NUMBER)?,
                 nonce: reader.read_u64(NONCE)?,
                 expiry: reader.read_u32(EXPIRY)?,
                 // Absent on legacy ops → None (no enforced release deadline).
@@ -1269,14 +1281,14 @@ impl TlvDecode for LedgerOperation {
                 // events that still carry an AMOUNT tag decode fine (unread tags
                 // are skipped).
                 payment_id: reader.read_bytes(PAYMENT_ID)?,
-                sequence_number: reader.read_u64(SEQUENCE_NUMBER)?,
+                sequence_number: read_sequence(&reader, SEQUENCE_NUMBER)?,
                 commitment: read_commitment(&reader, BALANCE_AFTER, LOCKED_AFTER)?,
             }),
             33 => Ok(Self::InvoiceFulfill {
                 deposit_id: reader.read_deposit_id(DEPOSIT_ID)?,
                 amount: reader.read_u64(AMOUNT)?,
                 payment_id: reader.read_bytes(PAYMENT_ID)?,
-                sequence_number: reader.read_u64(SEQUENCE_NUMBER)?,
+                sequence_number: read_sequence(&reader, SEQUENCE_NUMBER)?,
                 witness: reader.read_witness(WITNESS)?,
                 preimage: reader.read_bytes(PREIMAGE)?,
                 commitment: read_commitment(&reader, BALANCE_AFTER, LOCKED_AFTER)?,
@@ -1382,7 +1394,7 @@ impl TlvDecode for LedgerOperation {
                 commitment: read_commitment(&reader, BALANCE_AFTER, LOCKED_AFTER)?,
             }),
             54 => Ok(Self::DisputeEnter {
-                last_valid_sequence: reader.read_u64(LAST_VALID_SEQUENCE)?,
+                last_valid_sequence: read_sequence(&reader, LAST_VALID_SEQUENCE)?,
                 reason: reader.read_string(REASON)?,
                 anchor_block_hash: reader.read_bytes_opt(DISPUTE_ANCHOR_BLOCK_HASH)?,
                 anchor_block_height: reader.read_u32_opt(DISPUTE_ANCHOR_BLOCK_HEIGHT)?,

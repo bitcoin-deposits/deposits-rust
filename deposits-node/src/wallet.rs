@@ -570,6 +570,14 @@ impl Wallet {
         self.drain_pending_into(&mut wallet);
     }
 
+    /// Take the coins `tx` spends out of every later selection.
+    pub(crate) fn note_unconfirmed(&self, tx: &Transaction) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.record_broadcast(tx, now);
+    }
+
     /// Build a reserves redeem script
     ///
     /// Structure:
@@ -702,16 +710,16 @@ impl Wallet {
         crate::chain_backend::from_env(&self.electrum_url)
     }
 
-    /// Send an on-chain withdrawal with OP_RETURN commitment
+    /// Sign an on-chain withdrawal with OP_RETURN commitment; broadcast nothing
     ///
-    /// Builds and broadcasts a transaction that:
+    /// Builds a transaction that:
     /// 1. Sends the specified amount to the destination address
     /// 2. Includes an OP_RETURN output with the withdrawal_id commitment
-    pub fn send_withdrawal(
+    pub fn sign_withdrawal(
         &self,
         signer: &dyn deposits_signer_api::Signer,
         withdrawal: &deposits_core::types::OnChainWithdrawal,
-    ) -> Result<String, Error> {
+    ) -> Result<bitcoin::Transaction, Error> {
         use bdk_wallet::bitcoin::ecdsa::Signature as BtcEcdsaSignature;
         use bdk_wallet::bitcoin::hashes::Hash as _;
         use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, SighashCache};
@@ -749,14 +757,7 @@ impl Wallet {
                 .map_err(|e| Error::Wallet(format!("Failed to build withdrawal tx: {}", e)))?
         };
 
-        let txid = self.sign_node_wallet_psbt_and_broadcast(signer, psbt)?;
-        tracing::info!(
-            "Broadcast withdrawal tx: {} (amount: {} sats, op_return: {})",
-            txid,
-            withdrawal.amount_sats,
-            hex::encode(&withdrawal.withdrawal_id[..8])
-        );
-        Ok(txid.to_string())
+        self.sign_node_wallet_psbt(signer, psbt)
     }
 
     /// Build, sign, and broadcast ONE transaction paying every recipient
@@ -805,8 +806,18 @@ impl Wallet {
     fn sign_node_wallet_psbt_and_broadcast(
         &self,
         signer: &dyn deposits_signer_api::Signer,
-        mut psbt: bdk_wallet::bitcoin::psbt::Psbt,
+        psbt: bdk_wallet::bitcoin::psbt::Psbt,
     ) -> Result<String, Error> {
+        let tx = self.sign_node_wallet_psbt(signer, psbt)?;
+        let txid = crate::chain_backend::from_env(&self.electrum_url).broadcast_tx(&tx)?;
+        Ok(txid.to_string())
+    }
+
+    fn sign_node_wallet_psbt(
+        &self,
+        signer: &dyn deposits_signer_api::Signer,
+        mut psbt: bdk_wallet::bitcoin::psbt::Psbt,
+    ) -> Result<bitcoin::Transaction, Error> {
         use bdk_wallet::bitcoin::ecdsa::Signature as BtcEcdsaSignature;
         use bdk_wallet::bitcoin::hashes::Hash as _;
         use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, SighashCache};
@@ -897,12 +908,8 @@ impl Wallet {
             psbt.inputs[input_index].bip32_derivation.clear();
         }
 
-        let tx = psbt
-            .extract_tx()
-            .map_err(|e| Error::Wallet(format!("Failed to extract tx: {}", e)))?;
-
-        let txid = crate::chain_backend::from_env(&self.electrum_url).broadcast_tx(&tx)?;
-        Ok(txid.to_string())
+        psbt.extract_tx()
+            .map_err(|e| Error::Wallet(format!("Failed to extract tx: {}", e)))
     }
 
     /// Check if an address has received funds

@@ -306,12 +306,15 @@ impl Node {
         let takes = |arc: &Arc<std::sync::RwLock<deposits_core::Ledger>>| {
             takes_join(&arc.read().unwrap().state, &self.node_id, height)
         };
-        if ledgers.get(asked).map_or(true, takes) {
+        let takes = |id: &str, arc: &Arc<std::sync::RwLock<deposits_core::Ledger>>| {
+            takes(arc) && !self.joins_stall(id)
+        };
+        if ledgers.get(asked).map_or(true, |arc| takes(asked, arc)) {
             return asked.to_string();
         }
         ledgers
             .iter()
-            .filter(|(id, arc)| id.len() == 64 && takes(arc))
+            .filter(|(id, arc)| id.len() == 64 && takes(id, arc))
             .map(|(id, _)| id.clone())
             .min()
             .unwrap_or_else(|| asked.to_string())
@@ -551,10 +554,47 @@ impl Node {
         let at = OutPoint::new(claim, 0);
         match self.wallet.unspent_output_paying(at, &self.own_script())? {
             Some((sats, confs)) if confs > 0 => Ok(sats),
-            Some(_) => Err(Error::Protocol(format!("our claim {claim} is unconfirmed"))),
-            None => Err(Error::Protocol(format!(
-                "our claim's output {at} is not an unspent output at our key"
-            ))),
+            Some(_) => {
+                self.resend_claim(claim);
+                Err(Error::Protocol(format!("our claim {claim} is unconfirmed")))
+            }
+            None => {
+                self.resend_claim(claim);
+                Err(Error::Protocol(format!(
+                    "our claim's output {at} is not an unspent output at our key"
+                )))
+            }
+        }
+    }
+
+    fn claim_path(&self, claim: Txid) -> std::path::PathBuf {
+        self.data_dir.join(format!("lottery_claim_{claim}.hex"))
+    }
+
+    /// Keep a lottery claim of ours, before it is broadcast: our acquire names its txid.
+    pub(super) fn keep_claim(&self, tx: &bitcoin::Transaction) -> Result<(), Error> {
+        let path = self.claim_path(tx.compute_txid());
+        std::fs::File::create(&path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(bitcoin::consensus::encode::serialize_hex(tx).as_bytes())?;
+                f.sync_all()
+            })
+            .map_err(|e| Error::Wallet(format!("{}: {e}; not claiming", path.display())))
+    }
+
+    /// Send our unconfirmed claim again. The claim pass is done with a lottery once it has
+    /// broadcast the claim (`lottery_completed`), so one that fell out of the mempool was gone for
+    /// good, and the win with it.
+    fn resend_claim(&self, claim: Txid) {
+        let Ok(kept) = std::fs::read_to_string(self.claim_path(claim)) else {
+            return;
+        };
+        let sent = bitcoin::consensus::encode::deserialize_hex(&kept)
+            .map_err(|e| Error::Wallet(e.to_string()))
+            .and_then(|tx| self.wallet.broadcast(&tx));
+        if let Err(e) = sent {
+            tracing::debug!("our claim {claim}, sent again: {e}");
         }
     }
 
@@ -604,7 +644,10 @@ impl Node {
     /// DEP-05 `min_member_collateral`: the msats `operator` has at stake on ledgers of its own, as
     /// our chain view shows them: over the newest `QuorumBegin` of each ledger we hold that it
     /// operates or that the relays advertise as its, what the vault holds beyond the reserves.
-    /// Never `except`'s.
+    /// One only advertised has to prove that `QuorumBegin` by its whole chain: its operator's
+    /// signature alone let it declare depositors' reserves to be its own stake, in a `QuorumBegin`
+    /// of a ledger that does not exist copied from the real one. A vault counts once, however many
+    /// ledgers name it, at the least any of them shows. Never `except`'s.
     pub(crate) async fn operator_collateral(&self, operator: &PublicKey, except: &str) -> u64 {
         let mut vaults: HashMap<String, LedgerOperation> = HashMap::new();
         let mut held: std::collections::HashSet<String> = Default::default();
@@ -637,20 +680,41 @@ impl Node {
                     &[deposits_core::vault_spend::QUORUM_BEGIN],
                 )
                 .await;
-            if let Some(op) = newest_quorum_begin(&begins, Some(operator)) {
-                vaults.insert(id, op);
+            // its whole chain is read only where the newest it signed shows something at stake
+            let lead = newest_quorum_begin(&begins, Some(operator))
+                .and_then(|op| self.vault_collateral(operator, &op));
+            if lead.is_none_or(|(_, msats)| msats == 0) {
+                continue;
+            }
+            let all = self.fetch_all_ledger_updates_paginated(&id).await;
+            let Ok(proven) = deposits_core::chain::verified_ledger(&all, &id) else {
+                continue;
+            };
+            if proven.state.operator_key == *operator {
+                if let Some(op) = newest_quorum_begin(&proven.history, None) {
+                    vaults.insert(id, op);
+                }
             }
         }
-        vaults
+        let mut coins: HashMap<OutPoint, u64> = HashMap::new();
+        for (at, msats) in vaults
             .values()
             .filter_map(|op| self.vault_collateral(operator, op))
-            .sum()
+        {
+            let least = coins.entry(at).or_insert(msats);
+            *least = msats.min(*least);
+        }
+        coins.values().sum()
     }
 
     /// The collateral behind a `QuorumBegin` of `operator`'s: a rung of it is confirmed and unspent
     /// at the script the operator's key and its own fields give, and what that output holds beyond
-    /// the reserves, at most what is declared.
-    fn vault_collateral(&self, operator: &PublicKey, op: &LedgerOperation) -> Option<u64> {
+    /// the reserves, at most what is declared. That output, and the msats.
+    fn vault_collateral(
+        &self,
+        operator: &PublicKey,
+        op: &LedgerOperation,
+    ) -> Option<(OutPoint, u64)> {
         let LedgerOperation::QuorumBegin {
             new_outpoint_vout,
             amount,
@@ -675,8 +739,12 @@ impl Node {
                     .ok()
                     .flatten()
                     .filter(|(_, confs)| *confs >= need)
+                    .map(|(sats, _)| (at, sats))
             })
-            .map(|(sats, _)| (*collateral_amount).min((sats * 1000).saturating_sub(*amount)))
+            .map(|(at, sats)| {
+                let beyond = (sats * 1000).saturating_sub(*amount);
+                (at, beyond.min(*collateral_amount))
+            })
     }
 
     /// The staged members whose commitment runs past the margin.

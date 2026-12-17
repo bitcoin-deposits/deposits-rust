@@ -2044,27 +2044,19 @@ impl Node {
     pub fn cancel_withdrawal(&self, withdrawal_id: &[u8; 32], reason: String) -> Result<(), Error> {
         let current_block = self.wallet.get_block_height()?;
 
-        {
-            let mut withdrawals = self.withdrawals.lock().unwrap();
-            match withdrawals.get_mut(withdrawal_id) {
-                Some((_, status @ OnChainWithdrawalStatus::Locked { .. })) => {
-                    *status = OnChainWithdrawalStatus::Cancelled {
-                        cancelled_at_block: current_block,
-                        reason,
-                    };
-                }
-                Some((_, status)) => {
-                    return Err(Error::Protocol(format!(
-                        "Cannot cancel withdrawal in state: {:?}",
-                        status
-                    )));
-                }
-                None => return Err(Error::OfferNotFound),
+        self.update_withdrawals(|all| match all.get_mut(withdrawal_id) {
+            Some((_, status @ OnChainWithdrawalStatus::Locked { .. })) => {
+                *status = OnChainWithdrawalStatus::Cancelled {
+                    cancelled_at_block: current_block,
+                    reason,
+                };
+                Ok(())
             }
-        }
-
-        self.save_withdrawals()?;
-        Ok(())
+            Some((_, status)) => Err(Error::Protocol(format!(
+                "Cannot cancel withdrawal in state: {status:?}"
+            ))),
+            None => Err(Error::OfferNotFound),
+        })
     }
 
     /// List all withdrawals
@@ -2521,27 +2513,7 @@ impl Node {
             map.insert(withdrawal.withdrawal_id, (withdrawal, status));
         }
 
-        tracing::info!("Loaded {} withdrawals from disk", map.len());
         Ok(map)
-    }
-
-    /// Save withdrawals to disk
-    pub(crate) fn save_withdrawals(&self) -> Result<(), Error> {
-        let withdrawals_file = self.data_dir.join("wallet").join("withdrawals.json");
-
-        let withdrawals: Vec<(OnChainWithdrawal, OnChainWithdrawalStatus)> = {
-            let withdrawals = self.withdrawals.lock().unwrap();
-            withdrawals.values().cloned().collect()
-        };
-
-        let contents = serde_json::to_string_pretty(&withdrawals)
-            .map_err(|e| Error::Wallet(format!("Failed to serialize withdrawals: {}", e)))?;
-
-        std::fs::write(&withdrawals_file, contents)
-            .map_err(|e| Error::Wallet(format!("Failed to write withdrawals: {}", e)))?;
-
-        tracing::info!("Saved {} withdrawals to disk", withdrawals.len());
-        Ok(())
     }
 
     // ========================================================================

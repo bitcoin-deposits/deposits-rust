@@ -495,7 +495,7 @@ async fn a_deposed_operator_that_goes_on_sells_nothing_of_the_winners() {
                 causal_chain: vec![],
                 proof: p,
             };
-            let why = n.node.verify_fraud_grounds(&body, u64::MAX).await.expect_err("not owed");
+            let why = n.node.verify_fraud_grounds(&body, later.sequence_number).await.expect_err("not owed");
             assert!(!why.is_empty());
             let eleven = fraud::unhonoured_obligation_proof(
                 &on.updates, acquire, &conf, None, None, Some(&json), &forks,
@@ -506,7 +506,7 @@ async fn a_deposed_operator_that_goes_on_sells_nothing_of_the_winners() {
                 causal_chain: vec![],
                 proof: eleven,
             };
-            let why = n.node.verify_fraud_grounds(&body, u64::MAX).await.expect_err("no debt of the winner's");
+            let why = n.node.verify_fraud_grounds(&body, later.sequence_number).await.expect_err("no debt of the winner's");
             assert!(why.contains("does not verify before the custody change"), "{why}");
         }
         assert_eq!(n.ledger(&id).state.operator_key, w.w.pk());

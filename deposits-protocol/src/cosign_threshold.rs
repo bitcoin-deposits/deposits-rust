@@ -163,50 +163,54 @@ pub fn cosign_requirement(
         return CosignRequirement::allowed(0, LifecycleTier::Tier0, false);
     };
 
-    let class = OperationClass::of(op);
-
-    // Pre-Lifecycle rulesets (legacy): preserve old behavior. Strict
-    // majority always; the cosigner-edge gate (validate_for_cosign)
-    // separately refuses everything past expiry.
-    if !uses_lifecycle_cascade(&state.active_ruleset_name) {
-        return CosignRequirement::allowed(majority(signer_count), LifecycleTier::Tier0, false);
-    }
-
-    // The first QuorumBegin (no active quorum yet) is always Tier-0:
-    // there's no quorum_expiry to anchor a cascade against. Strict
-    // majority of the staged set, per DEP-02 §Hash Chain.
-    let Some(tier) = tier_for_chain_tip(state.quorum_expiry, chain_tip) else {
-        return CosignRequirement::allowed(majority(signer_count), LifecycleTier::Tier0, false);
+    let tier = if uses_lifecycle_cascade(&state.active_ruleset_name) {
+        tier_for_chain_tip(state.quorum_expiry, chain_tip).unwrap_or(LifecycleTier::Tier0)
+    } else {
+        LifecycleTier::Tier0
     };
-
-    match (class, tier) {
-        // Tier 0 (active period): both classes at strict majority.
-        (_, LifecycleTier::Tier0) => {
-            CosignRequirement::allowed(majority(signer_count), tier, false)
-        }
-
-        // Past expiry, value-moving ops are uncosignable. The operator
-        // must first re-establish via QuorumBegin (which IS cosignable
-        // at the matching degraded threshold).
-        (OperationClass::ValueMoving, _) => CosignRequirement::refused(
+    match cosignatures_asked(
+        op,
+        signer_count,
+        state.quorum_expiry,
+        &state.active_ruleset_name,
+        chain_tip,
+    ) {
+        Some(n) => CosignRequirement::allowed(n, tier, tier == LifecycleTier::Tier3),
+        // The operator must first re-establish via QuorumBegin, which is cosignable at the matching
+        // degraded threshold.
+        None => CosignRequirement::refused(
             tier,
             "value-moving op past quorum_expiry — re-establish via QuorumBegin first",
         ),
-
-        // Establishment ops past expiry follow the tier cascade.
-        (OperationClass::Establishment, LifecycleTier::Tier0PostExpiry) => {
-            CosignRequirement::allowed(majority(signer_count), tier, false)
-        }
-        (OperationClass::Establishment, LifecycleTier::Tier1) => {
-            CosignRequirement::allowed(minority(signer_count), tier, false)
-        }
-        (OperationClass::Establishment, LifecycleTier::Tier2) => {
-            CosignRequirement::allowed(1, tier, false)
-        }
-        (OperationClass::Establishment, LifecycleTier::Tier3) => {
-            CosignRequirement::allowed(0, tier, true)
-        }
     }
+}
+
+/// DEP-05 §Lifecycle: the cosignatures `op` needs at `height` of a quorum of `quorum_size` begun
+/// under `ruleset_name` to last until `quorum_expiry`; `None` when none can be enough (a
+/// value-moving operation past expiry). Whoever asks what a quorum cosigned asks this: a replica by
+/// its state ([`cosign_requirement`]), a judge by the `QuorumBegin` (deposits-core's custody.rs).
+pub fn cosignatures_asked(
+    op: &LedgerOperation,
+    quorum_size: usize,
+    quorum_expiry: Option<u32>,
+    ruleset_name: &str,
+    height: u32,
+) -> Option<usize> {
+    let moves_value = OperationClass::of(op) == OperationClass::ValueMoving;
+    let active = !uses_lifecycle_cascade(ruleset_name)
+        || matches!(
+            tier_for_chain_tip(quorum_expiry, height),
+            None | Some(LifecycleTier::Tier0)
+        );
+    if moves_value {
+        return active.then(|| majority(quorum_size));
+    }
+    Some(establishment_requirement(
+        quorum_size,
+        quorum_expiry,
+        ruleset_name,
+        height,
+    ))
 }
 
 /// DEP-05: the cosignatures, of a quorum of `quorum_size`, an establishment (a `QuorumBegin`

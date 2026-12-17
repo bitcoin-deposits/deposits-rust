@@ -81,6 +81,9 @@ case UnhonouredObligation valid grounded-arms-v7 0 permitted
 # (or cited evidence) is at sequence 40, when the disputant's replica tip is 52.
 #   before-fault = 39 (a faulty update); tip = 52 (an omission or lapse: the evidence stays in the fork)
 # Format: forkpoint <proof_type> <before-fault|tip>
+# `forkpoint-cosigned`: the same when every update of the replica, the one at 40 and all after it
+# included, carries its cosignatures (2026-12-16): an equivocation's uncosigned version takes none of
+# them back.
 forkpoint NonConformingUpdate before-fault
 forkpoint Equivocation before-fault
 forkpoint UncreditedOnchainPayment tip
@@ -88,3 +91,5 @@ forkpoint UncreditedLightningPayment tip
 forkpoint UnhonouredObligation tip
 forkpoint QuorumExpired tip
 forkpoint DisputeDereliction tip
+forkpoint-cosigned Equivocation tip
+forkpoint-cosigned NonConformingUpdate before-fault

@@ -518,6 +518,10 @@ pub struct Node {
 
     /// When a consent request last had us read the relays for a ledger, by ledger.
     pub(crate) consent_fetches: Mutex<HashMap<String, std::time::Instant>>,
+    /// When a ledger of ours last failed to take a `QuorumJoin` (`record_join_on_one_of_ours`).
+    pub(crate) stalled_joins: Mutex<HashMap<String, std::time::Instant>>,
+    /// The ledgers we are recording a `QuorumJoin` for, or stopped waiting to, by when we began.
+    pub(crate) joins_under_way: Mutex<HashMap<String, std::time::Instant>>,
     /// DEP-06 §Phase 4: who was asked into an acquired ledger's quorum since we started, by
     /// ledger; each is asked once before we settle for fewer.
     pub(crate) acquisition_asked:
@@ -693,9 +697,18 @@ pub struct Node {
     /// Pending confiscation requests awaiting co-signatures from quorum members.
     /// Key is the ledger prefix (from custody_armed marker).
     pending_confiscations: Mutex<HashMap<String, PendingConfiscation>>,
+    /// DEP-03 §Arm manifests: the confiscations (by txid) whose arm set we have published.
+    arm_manifests_sent: Mutex<std::collections::HashSet<bitcoin::Txid>>,
     /// DEP-03 §Confiscation ladder: assembled rungs of confiscations we proposed, by ledger
     /// prefix, with `h_c`, rebroadcast on schedule until one confirms.
     confiscation_ladders: Mutex<HashMap<String, (Vec<bitcoin::Transaction>, u32)>>,
+    /// Ledgers whose dispute the relays have not finished giving us, and since when (unix).
+    dispute_waits: Mutex<HashMap<String, u64>>,
+    /// The proofs (by hash) [`Node::read_missed_proofs`] has handled: its reads overlap.
+    missed_proofs_handled: Mutex<std::collections::HashSet<String>>,
+    /// The arm manifests we published, on disk too, and when we last looked for them on the relays.
+    kept_manifests: Mutex<Vec<manifests::KeptManifest>>,
+    manifests_mended: Mutex<Option<std::time::Instant>>,
 
     /// Ledger id -> the spend we hold ready for the height at which one signature is enough.
     prepared_confiscations: Mutex<HashMap<String, PreparedConfiscation>>,
@@ -728,8 +741,7 @@ pub struct Node {
     /// Proofs whose verification takes long, and how long the loop rests from judging.
     aside: Mutex<judge_aside::Aside>,
     readings: Mutex<source_reading::Readings>,
-    watches_running: [std::sync::atomic::AtomicBool; 3],
-    consents: consent_lane::Consents,
+    watches_running: [std::sync::atomic::AtomicBool; 6],
     /// This node, for work that goes on past whoever asked for it. Set once it is shared.
     me: std::sync::OnceLock<std::sync::Weak<Node>>,
     #[cfg(test)]
@@ -738,6 +750,10 @@ pub struct Node {
     /// Our dispute forks whose own updates did not all reach the relay;
     /// retried every periodic (see `fork_publish`).
     pending_fork_publications: Mutex<std::collections::HashSet<String>>,
+
+    /// Of those, the ones a start queued: what the relay already holds of them under our key is not
+    /// sent again.
+    forks_to_look_for: Mutex<std::collections::HashSet<String>>,
 
     /// Punitive fraud proofs we verified and disputed, awaiting a
     /// dereliction scan of the faulted ledger's OTHER quorum members once
@@ -767,6 +783,9 @@ pub struct Node {
     /// Txids of confiscations we built, which spend a vault legitimately
     /// before any `QuorumBegin` records them.
     pub(crate) known_confiscation_txids: Mutex<std::collections::HashSet<[u8; 32]>>,
+
+    /// Relay walks (`reimport_joined_ledger`): the pages of unfinished ones, and how many run.
+    pub(crate) relay_walks: relay_walk::Walks,
 
     /// Preimages from `lottery_reveal` requests received live, by ledger id.
     /// The request kind is ephemeral: the relay does not keep it to fetch
@@ -862,13 +881,17 @@ impl Node {
 pub mod acquire_binding;
 pub mod acquire_rotation;
 pub(crate) mod acquisition_checks;
+#[cfg(test)]
+mod amount_overflow_tests;
+mod withdraw_once;
+#[cfg(test)]
+mod withdraw_once_tests;
 pub(crate) mod acquisition_rules;
 pub mod armers;
 pub mod auto_tasks;
 pub(crate) mod chain_health;
 pub mod confiscation_rebuild;
 pub(crate) mod consent_bounds;
-mod consent_lane;
 pub mod coordination;
 pub mod cosign_policy;
 pub mod cosign_restage;
@@ -880,6 +903,8 @@ pub(crate) mod second_dispute_tests;
 mod acquisition_tests;
 #[cfg(test)]
 mod expiry_wait_tests;
+#[cfg(test)]
+mod huge_sequence_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
@@ -906,6 +931,8 @@ mod sign_once_tests;
 mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
+#[cfg(test)]
+mod whole_read_tests;
 #[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]
@@ -940,6 +967,8 @@ pub mod dispute_tip;
 pub(crate) mod early_updates;
 pub mod expiry_watch;
 pub mod fork_publish;
+#[cfg(test)]
+mod fork_support_tests;
 pub mod heal;
 pub mod inbound;
 pub mod init;
@@ -958,6 +987,7 @@ pub mod parked_proofs;
 pub mod proof_visitors;
 pub mod rearm;
 pub mod residue;
+pub(crate) mod relay_walk;
 pub mod replacement_collateral;
 pub(crate) mod request_auth;
 pub mod request_handlers;
@@ -965,4 +995,10 @@ pub mod rung_recovery;
 pub mod rung_signatures;
 pub mod vault_watch;
 pub mod write_ahead;
+mod manifests;
+#[cfg(test)]
+mod manifests_tests;
+mod missed;
+#[cfg(test)]
+mod missed_tests;
 pub mod yield_backfill;
