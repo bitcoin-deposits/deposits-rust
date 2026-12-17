@@ -178,6 +178,7 @@ impl Node {
 
         // Load existing deposit offers from disk
         let deposit_offers = Self::load_deposit_offers(&config.data_dir)?;
+        let kept_manifests = super::manifests::load(&config.data_dir);
         super::rearm::load_spend_unknown(&config.data_dir);
 
         // Load existing withdrawals from disk
@@ -337,6 +338,8 @@ impl Node {
             confiscation_ladders: Mutex::new(HashMap::new()),
             dispute_waits: Mutex::new(HashMap::new()),
             missed_proofs_handled: Mutex::new(Default::default()),
+            kept_manifests: Mutex::new(kept_manifests),
+            manifests_mended: Mutex::new(None),
             pending_subset_claims: Mutex::new(HashMap::new()),
             wallet_sync_running: std::sync::atomic::AtomicBool::new(false),
             height_sync_running: std::sync::atomic::AtomicBool::new(false),

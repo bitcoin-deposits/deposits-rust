@@ -692,6 +692,9 @@ pub struct Node {
     dispute_waits: Mutex<HashMap<String, u64>>,
     /// The proofs (by hash) [`Node::read_missed_proofs`] has handled: its reads overlap.
     missed_proofs_handled: Mutex<std::collections::HashSet<String>>,
+    /// The arm manifests we published, on disk too, and when we last looked for them on the relays.
+    kept_manifests: Mutex<Vec<manifests::KeptManifest>>,
+    manifests_mended: Mutex<Option<std::time::Instant>>,
 
     /// Pending `lottery_subset_attest` requests for revealer-subset claims,
     /// keyed by ledger id (see `lottery_recovery`).
@@ -922,6 +925,9 @@ pub mod rung_recovery;
 pub mod rung_signatures;
 pub mod vault_watch;
 pub mod write_ahead;
+mod manifests;
+#[cfg(test)]
+mod manifests_tests;
 mod missed;
 #[cfg(test)]
 mod missed_tests;

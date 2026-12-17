@@ -371,6 +371,18 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
     spawn_relay_that(events, |_, _| true).await.0
 }
 
+type Store = Arc<Mutex<Vec<nostr_sdk::Event>>>;
+fn stores() -> &'static Mutex<HashMap<String, Store>> {
+    static M: OnceLock<Mutex<HashMap<String, Store>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` lose every stored event `gone` says so of.
+pub(crate) fn lose(url: &str, gone: impl Fn(&nostr_sdk::Event) -> bool) {
+    let store = stores().lock().unwrap().get(url).unwrap().clone();
+    store.lock().unwrap().retain(|e| !gone(e));
+}
+
 /// Relays, by url, that answer no request for now ([`mute`]).
 fn muted() -> &'static Mutex<std::collections::HashSet<String>> {
     static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -403,6 +415,7 @@ pub(crate) async fn spawn_relay_that(
     let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(events));
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
     let (kept, name) = (stored.clone(), url.clone());
+    stores().lock().unwrap().insert(url.clone(), stored.clone());
     let (answers, asked) = (Arc::new(answers), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {

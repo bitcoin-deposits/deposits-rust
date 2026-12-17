@@ -1475,17 +1475,18 @@ impl Node {
             .lottery
             .recovery_witness(tier, &sigs)
             .map_err(|e| e.to_string())?;
-        let txid = self
-            .wallet
-            .broadcast(&spend)
-            .map_err(|e| format!("broadcast: {}", e))?;
-        pending_rearms().lock().unwrap().remove(ledger_id);
+        // before anyone can hold the spend
         if let Some(arms) =
             self.rearm_round_arm_set(view, cur.round + 1, cur.height, cur.revealed, tip)
         {
             self.publish_arm_manifest(ledger_id, &spend, cur.round + 1, &arms)
                 .await;
         }
+        let txid = self
+            .wallet
+            .broadcast(&spend)
+            .map_err(|e| format!("broadcast: {}", e))?;
+        pending_rearms().lock().unwrap().remove(ledger_id);
         tracing::info!(
             "re-arm {}: lottery round {} unclaimed; spent into round {}'s lottery (tier {}): {}",
             pfx,

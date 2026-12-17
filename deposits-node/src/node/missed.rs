@@ -38,60 +38,70 @@ pub(crate) async fn walk_events(
     mut take: impl FnMut(Event),
 ) -> Walk {
     let mut seen: HashSet<nostr_sdk::EventId> = HashSet::new();
-    let mut end = Walk::Cut;
+    let mut end = None;
     for relay in client.relays().await.into_values() {
         if !relay.is_connected() {
             continue;
         }
-        if end == Walk::Cut {
-            end = Walk::Done;
+        let here = walk_relay(&relay, base, max_pages, page_timeout, |e| {
+            if seen.insert(e.id) {
+                take(e);
+            }
+        })
+        .await;
+        if here == Walk::Cut {
+            return Walk::Cut;
         }
-        let mut here: HashSet<nostr_sdk::EventId> = HashSet::new();
-        let mut until: Option<u64> = None;
-        let mut pages = 0;
-        loop {
-            if pages == max_pages {
-                end = Walk::More;
-                break;
-            }
-            pages += 1;
-            let mut f = base.clone().limit(PAGE);
-            if let Some(t) = until {
-                f = f.until(Timestamp::from(t));
-            }
-            let Ok(events) = relay
-                .fetch_events(vec![f], page_timeout, nostr_sdk::FilterOptions::ExitOnEOSE)
-                .await
-            else {
-                return Walk::Cut;
-            };
-            let Some(oldest) = events.iter().map(|e| e.created_at.as_u64()).min() else {
-                break;
-            };
-            let full_second =
-                events.len() > 1 && events.iter().all(|e| e.created_at.as_u64() == oldest);
-            let mut fresh = false;
-            for e in events {
-                if here.insert(e.id) {
-                    fresh = true;
-                    if seen.insert(e.id) {
-                        take(e);
-                    }
-                }
-            }
-            until = match (fresh, until) {
-                (true, _) => Some(oldest),
-                // a second that fills a page shows nothing new: go on below it
-                (false, Some(t)) if full_second && t > 0 => Some(t - 1),
-                _ => break,
-            };
-        }
+        end = end.max(Some(here));
     }
-    end
+    end.unwrap_or(Walk::Cut)
+}
+
+/// [`walk_events`] on one relay.
+pub(crate) async fn walk_relay(
+    relay: &nostr_sdk::Relay,
+    base: &Filter,
+    max_pages: u32,
+    page_timeout: std::time::Duration,
+    mut take: impl FnMut(Event),
+) -> Walk {
+    let mut here: HashSet<nostr_sdk::EventId> = HashSet::new();
+    let mut until: Option<u64> = None;
+    for _ in 0..max_pages {
+        let mut f = base.clone().limit(PAGE);
+        if let Some(t) = until {
+            f = f.until(Timestamp::from(t));
+        }
+        let Ok(events) = relay
+            .fetch_events(vec![f], page_timeout, nostr_sdk::FilterOptions::ExitOnEOSE)
+            .await
+        else {
+            return Walk::Cut;
+        };
+        let Some(oldest) = events.iter().map(|e| e.created_at.as_u64()).min() else {
+            return Walk::Done;
+        };
+        let full_second =
+            events.len() > 1 && events.iter().all(|e| e.created_at.as_u64() == oldest);
+        let mut fresh = false;
+        for e in events {
+            if here.insert(e.id) {
+                fresh = true;
+                take(e);
+            }
+        }
+        until = match (fresh, until) {
+            (true, _) => Some(oldest),
+            // a second that fills a page shows nothing new: go on below it
+            (false, Some(t)) if full_second && t > 0 => Some(t - 1),
+            _ => return Walk::Done,
+        };
+    }
+    Walk::More
 }
 
 impl Node {
-    const WHOLE_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    pub(crate) const WHOLE_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
     async fn walk_updates(
         &self,
