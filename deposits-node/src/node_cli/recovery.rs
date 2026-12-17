@@ -6763,30 +6763,18 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         );
     }
 
-    // Extract DisputeArmed participants + RCs.
-    let mut participants: Vec<(PublicKey, LotteryParticipant)> = Vec::new();
-    let mut rc_decls: std::collections::HashMap<PublicKey, ReplacementCollateral> =
-        std::collections::HashMap::new();
-    for u in &updates {
-        if let Ok(LedgerOperation::DisputeArmed {
-            commitment_hash,
-            target_reserves,
-            replacement_collateral,
-            ..
-        }) = LedgerOperation::tlv_decode(&u.message)
-        {
-            let xonly = u.operator_id.x_only_public_key().0;
-            if !participants.iter().any(|(_, p)| p.pubkey == xonly) {
-                participants.push((
-                    u.operator_id,
-                    LotteryParticipant::new(xonly, commitment_hash, target_reserves),
-                ));
-            }
-            if let Some(rc) = replacement_collateral {
-                rc_decls.insert(u.operator_id, rc);
-            }
-        }
-    }
+    // The lottery's participants and what each pledged, by the DEP-03 cut: as the signers read them.
+    let set = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &updates)?;
+    let rc_decls: std::collections::HashMap<PublicKey, ReplacementCollateral> = set
+        .participants
+        .iter()
+        .filter_map(|a| Some((a.key, a.collateral.clone()?)))
+        .collect();
+    let participants: Vec<(PublicKey, LotteryParticipant)> = set
+        .participants
+        .into_iter()
+        .map(|a| (a.key, a.participant))
+        .collect();
     if participants.is_empty() {
         return Err(format!(
             "only {} lottery participants — need at least 1",
@@ -6794,11 +6782,6 @@ pub async fn recovery_refund(args: &[String]) -> Result<(), Box<dyn std::error::
         )
         .into());
     }
-    participants = crate::node::armers::cli_armer_set_updates(&config.electrum_url, &updates)?
-        .participants
-        .into_iter()
-        .map(|a| (a.key, a.participant))
-        .collect();
     println!("  {} lottery participants", participants.len());
     println!("  {} replacement-collateral declarations", rc_decls.len());
 
