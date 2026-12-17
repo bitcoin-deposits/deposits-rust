@@ -16,6 +16,9 @@ use std::collections::HashSet;
 pub(crate) enum Walk {
     /// Every relay finished: there is no more.
     Done,
+    /// As `Done`, but one second held more events than the relay gives at once: anyone can date as many
+    /// as it likes beside another's, and what is hidden there was not seen.
+    Crowded,
     /// The pages allowed were not enough.
     More,
     /// A relay did not finish a page, or none is connected.
@@ -27,6 +30,12 @@ const DISPUTE_OPS: [&str; 5] = ["12", "54", "55", "56", "57"];
 /// Read again from this long before the last finished read: clocks differ.
 const OVERLAP_SECS: u64 = 600;
 const PAGE: usize = 500;
+/// Asked for first, four times as many each time one comes quickly, a quarter, and no more than that
+/// again, after one that did not finish: a page of 500 events of a megabyte each never does, and whoever published them kept a quorum
+/// from confiscating. Small first, since a relay goes on sending a page we gave up on.
+const FIRST_PAGE: usize = 8;
+/// No relay gives fewer than this of what it has.
+const LEAST_CAP: usize = 100;
 
 /// Walk the stored events matching `base` back from the newest, on every connected relay, handing
 /// each page's new ones to `take` as it arrives.
@@ -67,22 +76,47 @@ pub(crate) async fn walk_relay(
 ) -> Walk {
     let mut here: HashSet<nostr_sdk::EventId> = HashSet::new();
     let mut until: Option<u64> = None;
+    let mut end = Walk::Done;
+    let (mut page, mut ceiling) = (FIRST_PAGE, PAGE);
+    let mut growing = false;
     for _ in 0..max_pages {
-        let mut f = base.clone().limit(PAGE);
+        let asked = page;
+        let mut f = base.clone().limit(asked);
         if let Some(t) = until {
             f = f.until(Timestamp::from(t));
         }
-        let Ok(events) = relay
-            .fetch_events(vec![f], page_timeout, nostr_sdk::FilterOptions::ExitOnEOSE)
-            .await
-        else {
-            return Walk::Cut;
+        // One event comes soon or not at all: a relay that gives nothing is not waited for twice.
+        let time = if asked == 1 {
+            page_timeout / 3
+        } else {
+            page_timeout
         };
+        let started = std::time::Instant::now();
+        let got = relay
+            .fetch_events(vec![f], time, nostr_sdk::FilterOptions::ExitOnEOSE)
+            .await;
+        let Ok(events) = got else {
+            match until {
+                // more of that second than fits in the time
+                Some(t) if growing && t > 0 => {
+                    (end, until, growing) = (Walk::Crowded, Some(t - 1), false);
+                }
+                _ if asked == 1 => return Walk::Cut,
+                _ => {}
+            }
+            page = if asked <= FIRST_PAGE { 1 } else { asked / 4 };
+            ceiling = page;
+            continue;
+        };
+        growing = false;
+        if started.elapsed() < page_timeout / 8 {
+            page = (asked * 4).min(ceiling);
+        }
         let Some(oldest) = events.iter().map(|e| e.created_at.as_u64()).min() else {
-            return Walk::Done;
+            return end;
         };
-        let full_second =
-            events.len() > 1 && events.iter().all(|e| e.created_at.as_u64() == oldest);
+        let n = events.len();
+        let one_second = events.iter().all(|e| e.created_at.as_u64() == oldest);
         let mut fresh = false;
         for e in events {
             if here.insert(e.id) {
@@ -92,9 +126,18 @@ pub(crate) async fn walk_relay(
         }
         until = match (fresh, until) {
             (true, _) => Some(oldest),
-            // a second that fills a page shows nothing new: go on below it
-            (false, Some(t)) if full_second && t > 0 => Some(t - 1),
-            _ => return Walk::Done,
+            // that second fills the page: ask for more of it, and go on below it when the relay gives no more
+            (false, Some(t)) if one_second && n >= asked && asked < PAGE => {
+                (page, growing) = ((asked * 4).min(PAGE), true);
+                Some(t)
+            }
+            (false, Some(t)) if one_second && n > 1 && t > 0 => {
+                if n >= LEAST_CAP {
+                    end = Walk::Crowded;
+                }
+                Some(t - 1)
+            }
+            _ => return end,
         };
     }
     Walk::More
@@ -184,8 +227,9 @@ impl Node {
                 &mut seen,
             )
             .await;
+        let unseen = |end| matches!(end, Walk::More | Walk::Crowded);
         // A deep ledger is longer than the pages allowed: the dispute's own updates must be whole.
-        if end == Walk::More {
+        if unseen(end) {
             let typed = |f: Filter| f.custom_tag(crate::nostr::TAG_OP_TYPE, DISPUTE_OPS);
             end = self
                 .walk_updates(
@@ -197,7 +241,7 @@ impl Node {
                 )
                 .await;
             // Anyone may publish as many of those as it likes: then its members' by name.
-            if end == Walk::More {
+            if unseen(end) {
                 end = Walk::Done;
                 for k in self.seated_ever(ledger_id) {
                     end = end.max(
@@ -213,7 +257,8 @@ impl Node {
                 }
             }
         }
-        if end == Walk::Done {
+        // a member's own crowd hides only its own
+        if end <= Walk::Crowded {
             let waited = self.dispute_waits.lock().unwrap().remove(ledger_id);
             if let Some(since) = waited {
                 tracing::info!(

@@ -115,7 +115,11 @@ pub struct TaprootReservesInfo {
 /// The wallet's chain, as a fraud proof's verifier reads it.
 impl deposits_core::fraud::BlockOracle for Wallet {
     fn confirms(&self, block_hash: &[u8; 32]) -> Option<u32> {
-        self.confirms_block(block_hash)
+        self.confirms_block(block_hash).ok().flatten()
+    }
+
+    fn confirms_read(&self, block_hash: &[u8; 32]) -> Result<Option<u32>, String> {
+        self.confirms_block(block_hash).map_err(|e| e.to_string())
     }
 
     fn output_in_block(
@@ -251,15 +255,24 @@ impl Wallet {
         crate::chain_backend::from_env(&self.electrum_url).get_tx(&txid)
     }
 
-    /// DEP-20 §4: a splice-in outpoint (txid in internal order), confirmed and unspent: its
+    /// DEP-20 §4: a splice-in outpoint (txid in internal order), `depth` deep and unspent: its
     /// output (value and scriptPubKey enter the rotation's sighash).
-    pub fn splice_prevout(&self, txid: [u8; 32], vout: u32) -> Result<bitcoin::TxOut, String> {
+    pub fn splice_prevout(
+        &self,
+        txid: [u8; 32],
+        vout: u32,
+        depth: u32,
+    ) -> Result<bitcoin::TxOut, String> {
         use bitcoin::hashes::Hash;
         let txid =
             bitcoin::Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::from_byte_array(txid));
         match self.get_outpoint_value_and_confs(txid, vout) {
-            Ok(Some((_, confs))) if confs >= 1 => {}
-            Ok(Some(_)) => return Err("splice-in outpoint is unconfirmed".into()),
+            Ok(Some((_, confs))) if confs >= depth => {}
+            Ok(Some((_, confs))) => {
+                return Err(format!(
+                    "not yet: the splice-in outpoint has {confs} of {depth} confirmations"
+                ))
+            }
             Ok(None) => {
                 return Err(format!(
                     "splice-in outpoint {txid}:{vout} is spent or unknown"
@@ -390,19 +403,18 @@ impl Wallet {
 
     /// Resolve an arbitrary block hash against the verifier's confirmed
     /// chain. Returns `Some(height)` iff the block is in our best
-    /// chain; `None` if unknown / not confirmed / network error.
-    /// Network errors map to `None` deliberately — fraud-proof verifiers
-    /// reject on `None`, so the conservative failure mode is "not
-    /// confirmed" rather than crashing the verifier.
-    pub fn confirms_block(&self, block_hash: &[u8; 32]) -> Option<u32> {
+    /// chain; `None` if unknown / not confirmed. An error, never `None`, when the chain did not
+    /// answer: a verifier rejects on `None`, for good.
+    pub fn confirms_block(&self, block_hash: &[u8; 32]) -> Result<Option<u32>, Error> {
         if let Some(h) = self.confirmed_blocks.lock().unwrap().get(block_hash) {
-            return Some(*h);
+            return Ok(Some(*h));
         }
         let bh = bitcoin::BlockHash::from_byte_array(*block_hash);
-        let height = crate::chain_backend::from_env(&self.electrum_url)
-            .get_block_height_if_in_best_chain(&bh)
-            .ok()
-            .flatten()?;
+        let Some(height) = crate::chain_backend::from_env(&self.electrum_url)
+            .get_block_height_if_in_best_chain(&bh)?
+        else {
+            return Ok(None);
+        };
         let tip = *self.block_height.lock().unwrap();
         if tip >= height.saturating_add(CONFIRMED_BLOCK_CACHE_DEPTH) {
             let mut cache = self.confirmed_blocks.lock().unwrap();
@@ -411,7 +423,7 @@ impl Wallet {
             }
             cache.insert(*block_hash, height);
         }
-        Some(height)
+        Ok(Some(height))
     }
 
     /// Get the wallet balance (non-reserves funds)

@@ -439,7 +439,7 @@ impl Node {
         };
         let splice_prevout = match splice_in_outpoint {
             Some((stxid, svout)) => {
-                Some(self.wallet.splice_prevout(*stxid, *svout).map_err(other)?)
+                Some(self.wallet.splice_prevout(*stxid, *svout, 1).map_err(other)?)
             }
             None => None,
         };

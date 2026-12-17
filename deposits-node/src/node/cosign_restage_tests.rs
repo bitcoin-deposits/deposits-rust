@@ -331,6 +331,7 @@ async fn run(scenario: Scenario) -> Outcome {
             block_height: H,
             block_hash: hash_at(H),
             tier_floor: None,
+            not_after: None,
             reply,
         })
         .await

@@ -741,6 +741,12 @@ impl FraudProof {
 pub trait BlockOracle {
     fn confirms(&self, block_hash: &[u8; 32]) -> Option<u32>;
 
+    /// [`Self::confirms`], or why the chain did not say. No block known is an answer; no answer is
+    /// not "no such block", which refused a true proof for good.
+    fn confirms_read(&self, block_hash: &[u8; 32]) -> Result<Option<u32>, String> {
+        Ok(self.confirms(block_hash))
+    }
+
     /// Output `vout` of `txid` (internal byte order) in the block `block_hash`, read from the
     /// verifier's own chain (DEP-06 §The payment). An oracle that reads no transactions answers
     /// `Unread`: a verdict that rests on a payment is then never reached, not guessed.
@@ -839,6 +845,38 @@ fn chain_payment(
         ))),
         ChainOutput::Unread(e) => Err(Unproven::NoVerdict(format!("{named} was not read: {e}"))),
     }
+}
+
+/// DEP-10 §Depth: the confirmations at which a payment on `network` is credited, and its credit
+/// cosigned.
+pub const fn deposit_depth(network: bitcoin::Network) -> u32 {
+    match network {
+        bitcoin::Network::Bitcoin => 6,
+        bitcoin::Network::Regtest => 1,
+        _ => 3,
+    }
+}
+
+/// [`deposit_depth`] of the network an offer's `funding_address` is written for: what a judge, who
+/// is told no network, has to go by.
+fn address_deposit_depth(address: &str) -> u32 {
+    deposit_depth(match address {
+        a if a.starts_with("bcrt1") => bitcoin::Network::Regtest,
+        a if a.starts_with("bc1") => bitcoin::Network::Bitcoin,
+        _ => bitcoin::Network::Signet,
+    })
+}
+
+/// DEP-06 §The payment: how long past the depth a credit waits for an operator always has: the
+/// blocks a member's tip may be behind or ahead of its own (DEP-02).
+pub const CREDIT_MARGIN_BLOCKS: u32 = 6;
+
+/// DEP-06 §The payment: the blocks after a payment confirmed by which its credit must be on the
+/// ledger: the ledger's own `terms`, never fewer than its `depth` and [`CREDIT_MARGIN_BLOCKS`].
+/// Terms shorter than that would convict an operator for waiting as DEP-10 §Depth has it wait.
+/// Mirrors cl-deposits' `credit-terms`.
+pub fn credit_terms(terms: u32, depth: u32) -> u32 {
+    terms.max(depth + CREDIT_MARGIN_BLOCKS)
 }
 
 /// The scriptPubKey of an offer's `funding_address`: a segwit address, as DEP-10 writes one.
@@ -1644,7 +1682,8 @@ pub fn verify_quorum_expired(
     };
 
     // (1) anchor block confirmed.
-    let anchor_height = block_oracle.confirms(anchor_block_hash).ok_or_else(|| {
+    let anchor_height = block_oracle.confirms_read(anchor_block_hash);
+    let anchor_height = anchor_height.map_err(|e| format!("{NO_VERDICT}{e}"))?.ok_or_else(|| {
         format!(
             "anchor_block_hash {} not in verifier's confirmed chain",
             hex::encode(&anchor_block_hash[..8])
@@ -2869,44 +2908,78 @@ pub fn proves_non_conformance(v: &crate::types::ConformanceViolation) -> bool {
     }
 }
 
-/// Why `fault` may not follow `state`: `Some(reason)` when the state machine
-/// refuses its operation or conformance reports a violation that
-/// [`proves_non_conformance`], `None` when it applies cleanly. `Err` when its
-/// operation does not decode (not judged: fail closed). Conformance runs with
-/// `authorizer` (see [`verify_non_conforming_update`]).
+/// What [`judge_in_place`] made of an update.
+enum Judged {
+    Conforms,
+    /// Applied, and it breaks a rule.
+    Breaks(String),
+    /// The state machine refuses it: the state is as it was.
+    Refused(String),
+}
+
+/// The one judgment of `update`, after `predecessor`, whose state `state` is: DEP-02's header rule,
+/// what the state machine refuses, and every conformance violation that [`proves_non_conformance`],
+/// at the update's own height. `state` becomes the state after it. The verifiers ([`fault_rejection`])
+/// and the searches ([`first_rule_break`]) both judge by this, so one finds what the other proves.
+/// `Err` when its operation does not decode (not judged: fail closed).
+fn judge_in_place(
+    state: &mut crate::types::LedgerState,
+    predecessor: Option<&crate::types::SignedLedgerUpdate>,
+    update: &crate::types::SignedLedgerUpdate,
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<Judged, String> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+
+    // DEP-02 §Block height and hash: judged before the state machine sees it.
+    let header = header_violation(
+        predecessor,
+        update,
+        signed_header_applies(Some(state), update),
+    );
+    let op = match LedgerOperation::tlv_decode(&update.message) {
+        Ok(op) => op,
+        Err(_) if header.is_some() => return Ok(Judged::Refused(header.unwrap_or_default())),
+        Err(e) => {
+            return Err(format!(
+                "fault update at seq {} does not decode ({}) — not judged, fail closed",
+                update.sequence_number, e
+            ))
+        }
+    };
+    let before = state.before(&op);
+    if let Err(e) = state.apply_update_in_place(update) {
+        return Ok(Judged::Refused(
+            header.unwrap_or_else(|| format!("state machine refuses it: {}", e)),
+        ));
+    }
+    if let Some(v) = header {
+        return Ok(Judged::Breaks(v));
+    }
+    let proving: Vec<_> = state
+        .check_conformance(&op, &before, authorizer, update.block_height)
+        .into_iter()
+        .filter(proves_non_conformance)
+        .collect();
+    Ok(if proving.is_empty() {
+        Judged::Conforms
+    } else {
+        Judged::Breaks(format!("conformance violations: {:?}", proving))
+    })
+}
+
+/// Why `fault` may not follow `state`, or `None` when it applies cleanly ([`judge_in_place`]).
+/// `authorizer`: see [`verify_non_conforming_update`].
 fn fault_rejection(
     state: &crate::types::LedgerState,
     predecessor: Option<&crate::types::SignedLedgerUpdate>,
     fault: &crate::types::SignedLedgerUpdate,
     authorizer: &impl crate::types::Authorizer,
 ) -> Result<Option<String>, String> {
-    use crate::messages::LedgerOperation;
-    use crate::tlv::TlvDecode;
-
-    if let Some(v) = header_violation(
-        predecessor,
-        fault,
-        signed_header_applies(Some(state), fault),
-    ) {
-        return Ok(Some(v));
-    }
-
-    let op = LedgerOperation::tlv_decode(&fault.message).map_err(|e| {
-        format!(
-            "fault update at seq {} does not decode ({}) — not judged, fail closed",
-            fault.sequence_number, e
-        )
-    })?;
     Ok(
-        match state.apply_with_verifier(&op, authorizer, fault.block_height) {
-            Err(e) => Some(format!("state machine refuses it: {}", e)),
-            Ok((_, violations)) => {
-                let proving: Vec<_> = violations
-                    .into_iter()
-                    .filter(proves_non_conformance)
-                    .collect();
-                (!proving.is_empty()).then(|| format!("conformance violations: {:?}", proving))
-            }
+        match judge_in_place(&mut state.clone(), predecessor, fault, authorizer)? {
+            Judged::Conforms => None,
+            Judged::Breaks(why) | Judged::Refused(why) => Some(why),
         },
     )
 }
@@ -2921,9 +2994,7 @@ fn fault_rejection(
 /// of the signed updates before them, then one forward replay along the chain
 /// ending at the newest signed update that reaches genesis, checking each
 /// update on it (and any signed sibling linking into it) against the state
-/// before it. The replay applies in place and checks conformance without the
-/// pre-state (a subset of the full check, so no clone per update); siblings,
-/// which are rare, get the full check on a clone. Whatever it finds is
+/// before it, by the same judgment as the verifier ([`judge_in_place`]). Whatever it finds is
 /// confirmed with [`verify_non_conforming_update`] before it is returned.
 /// Structural faults are preferred, newest first; otherwise the first rule
 /// break in sequence order.
@@ -2992,9 +3063,9 @@ pub fn find_non_conforming_update(
 /// signed sibling linking into that chain) that is `eligible`, that the
 /// state before it refuses or flags with a violation that
 /// [`proves_non_conformance`], and that `confirm` accepts. One forward
-/// replay: each chain update is applied in place and checked on the
-/// post-state without the pre-state (a subset of the full check, so no clone
-/// per update); siblings, which are rare, get the full check on a clone.
+/// replay: each chain update is judged in place, as a verifier judges it
+/// ([`judge_in_place`]), with a copy of the few entries of the state before it that it is
+/// judged by; siblings, which are rare, on a clone of the state.
 /// The caller's `confirm` runs the full verifier on a candidate.
 fn first_rule_break<'a>(
     index: &OperatorIndex<'a>,
@@ -3041,42 +3112,17 @@ fn first_rule_break<'a>(
             }
         }
         let u = chain[seq];
-        // DEP-02 §Block height and hash: judged before the state machine sees it.
-        if let Some(reason) = header_violation(
-            Some(chain[seq - 1]),
-            u,
-            signed_header_applies(Some(&state), u),
-        ) {
-            if eligible(u) && confirm(u) {
-                return Some((u, reason));
+        // Refused, or not decoded, it ends the search: the chain can't be replayed past it.
+        match judge_in_place(&mut state, Some(chain[seq - 1]), u, authorizer).ok()? {
+            Judged::Conforms => {}
+            Judged::Breaks(reason) => {
+                if eligible(u) && confirm(u) {
+                    return Some((u, reason));
+                }
             }
-        }
-        // What is judged from the state before it: a Batch (its inner operations, one by one)
-        // and the depositor-signed operations (the nonce a replay reuses is in that state).
-        let before = matches!(
-            u.message.get(..3),
-            Some([0, 1, 23 | 31 | 36 | 70 | 90 | 100 | 101])
-        )
-        .then(|| state.clone());
-        let op = match state.apply_update_in_place(u) {
-            Ok(op) => op,
-            Err(e) => {
-                // Refused by the state machine (nothing was mutated); the
-                // chain can't be replayed past it.
-                let reason = format!("state machine refuses it: {}", e);
+            Judged::Refused(reason) => {
                 return (eligible(u) && confirm(u)).then_some((u, reason));
             }
-        };
-        if !eligible(u) {
-            continue;
-        }
-        let proving: Vec<_> = state
-            .check_conformance(&op, before.as_ref(), authorizer, u.block_height)
-            .into_iter()
-            .filter(proves_non_conformance)
-            .collect();
-        if !proving.is_empty() && confirm(u) {
-            return Some((u, format!("conformance violations: {:?}", proving)));
         }
     }
     None
@@ -3108,32 +3154,24 @@ pub fn conforming_through(
     let mut good = if from == 0 { 0 } else { below };
     for w in chain.windows(2) {
         let (pred, u) = (&w[0], &w[1]);
-        let judged = u.sequence_number >= from;
-        if judged {
-            let header = signed_header_applies(Some(&state), u);
-            let Ok(op) = crate::messages::LedgerOperation::tlv_decode(&u.message) else {
-                return good;
-            };
-            if header_violation(Some(pred), u, header).is_some() || accepts(&state, &op, u).is_err()
-            {
+        if u.sequence_number < from {
+            if state.apply_update_in_place(u).is_err() {
                 return good;
             }
+            continue;
         }
-        // For every type: a rule judged from the state before is skipped without it, in silence.
-        let before = judged.then(|| state.clone());
-        let Ok(op) = state.apply_update_in_place(u) else {
+        let Ok(op) = crate::messages::LedgerOperation::tlv_decode(&u.message) else {
             return good;
         };
-        if judged {
-            if state
-                .check_conformance(&op, before.as_ref(), authorizer, u.block_height)
-                .iter()
-                .any(proves_non_conformance)
-            {
-                return good;
-            }
-            good = u.sequence_number;
+        if accepts(&state, &op, u).is_err()
+            || !matches!(
+                judge_in_place(&mut state, Some(pred), u, authorizer),
+                Ok(Judged::Conforms)
+            )
+        {
+            return good;
         }
+        good = u.sequence_number;
     }
     good
 }
@@ -3763,8 +3801,12 @@ pub fn judge_uncredited_onchain(
     }
 
     // (4) the payment, from our own chain, and the ledger's own terms (governing
-    //     service_response_blocks at proof_sequence) after the block it confirmed in.
-    let terms = governing_service_response_blocks(accused_history, *proof_sequence);
+    //     service_response_blocks at proof_sequence) after the block it confirmed in, or the
+    //     time a credit takes when they are shorter.
+    let terms = credit_terms(
+        governing_service_response_blocks(accused_history, *proof_sequence),
+        address_deposit_depth(funding_address),
+    );
     let (confirmed, paid_script, sats) = chain_payment(
         block_oracle,
         &txid_bytes,
