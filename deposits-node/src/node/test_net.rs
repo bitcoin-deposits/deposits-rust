@@ -497,7 +497,7 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
 /// One that refuses events over `max` bytes of JSON, as relays do.
 pub(crate) async fn spawn_relay_taking(max: usize) -> String {
     let rule = move |e: &nostr_sdk::Event| match nostr_sdk::JsonUtil::as_json(e).len() > max {
-        true => Rule::Refuse,
+        true => Rule::Never,
         false => Rule::Take,
     };
     spawn_relay_ruled(Default::default(), rule).await
@@ -546,6 +546,8 @@ pub(crate) enum Rule {
     /// Nobody is told.
     Lose,
     Refuse,
+    /// And says it never will.
+    Never,
 }
 
 /// A relay that holds `stored` and does with each event what `rule` says.
@@ -745,15 +747,22 @@ async fn spawn_relay_full(
                                 Ok(ClientMessage::Event(e)) => {
                                     let first = balking().lock().unwrap().get_mut(&name)
                                         .is_some_and(|b| (b.0)(&e) && b.1.insert(e.id));
-                                    let refused = match rule(&e) {
+                                    let rule = rule(&e);
+                                    let never = matches!(rule, Rule::Never);
+                                    let refused = match rule {
                                         _ if first => true,
+                                        Rule::Never => true,
                                         Rule::Take => false,
                                         Rule::Lose => continue,
                                         Rule::Refuse => true,
                                     };
                                     let known = stored.lock().unwrap().iter().any(|s| s.id == e.id);
                                     if refused || known {
-                                        let why = if refused { "blocked: for now" } else { "duplicate:" };
+                                        let why = match refused {
+                                            true if never => "invalid: event too large",
+                                            true => "blocked: for now",
+                                            false => "duplicate:",
+                                        };
                                         let ok = RelayMessage::ok(e.id, !refused, why);
                                         if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
                                         continue;
@@ -1059,6 +1068,14 @@ impl TestNode {
         let cut = l.history.len() - 1;
         l.drop_history(cut);
         assert_ne!(l.history[0].sequence_number, 0);
+    }
+
+    /// The same with the newest `n` in memory.
+    pub fn keep_the_newest(&self, id: &str, n: usize) {
+        let l = self.node.handler.ledgers.lock().unwrap()[id].clone();
+        let mut l = l.write().unwrap();
+        let cut = l.history.len().saturating_sub(n);
+        l.drop_history(cut);
     }
 
     pub fn ledger(&self, id: &str) -> Ledger {
