@@ -3626,7 +3626,7 @@ pub fn verify_winner_collateral_deviation(
 /// operators signed their offers (regtest, 2026-12). Their disputes, confiscations and residue are
 /// history and are judged as they were; no other unsigned offer is evidence. Shared vector:
 /// `recorded_offers.json`.
-pub const RECORDED_UNSIGNED_OFFERS: [&str; 10] = [
+pub const RECORDED_UNSIGNED_OFFERS: [&str; 11] = [
     "f35c645c52cba39a13138a11ed2dc6abe19d66773a782a9a7bac8ab1ea6db31b",
     "af828903ae5003480cfd083ab7db87acbdd76de8691b0dfb5de97c120ca0511c",
     "1ec5fdb192c75fb3f280ae9f84587af028ba3cd49d4052de7a38d8d42e274501",
@@ -3637,6 +3637,7 @@ pub const RECORDED_UNSIGNED_OFFERS: [&str; 10] = [
     "39f6b27957b3964021e156ecf91380f2aa31e9ec15d5ae89c7ffb0bf2de48229",
     "e2b04bdd8990b571fc66208be2e86a1beca06ed0157dbb033b3ddf1bcbbff5b5",
     "6f7769b49abf28c9aeb6175b455af11c3d1f17bbd90ea530f3c6fbee4e409104",
+    "8c74b25162aedb70fd7f281c74d4c9166f0384ad3cdc8f063cbea898a4e1cc2c",
 ];
 
 /// The offer `proof`'s evidence carries is the accused operator's, by its signature, and the stated
