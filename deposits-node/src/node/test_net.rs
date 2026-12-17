@@ -501,6 +501,12 @@ pub(crate) fn cap(url: &str, n: usize) {
     capped().lock().unwrap().insert(url.into(), n);
 }
 
+/// Have the relay at `url` give whatever it is asked for at once, as no real one does: for a test that
+/// compares what is judged of a whole ledger, not how much of it a reader gets.
+pub(crate) fn uncap(url: &str) {
+    cap(url, usize::MAX);
+}
+
 /// Relays, by url, that answer no request for now ([`mute`]).
 fn muted() -> &'static Mutex<std::collections::HashSet<String>> {
     static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -614,7 +620,8 @@ async fn spawn_relay_full(
                                             let most = capped().lock().unwrap().get(&name).copied();
                                             if let Some(n) = f.limit.into_iter().chain(most).min() {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
-                                                hits.truncate(n.min(500)); // and none gives more
+                                                // and none gives more, but one that gives whatever it is asked for ([`uncap`])
+                                                hits.truncate(if most == Some(usize::MAX) { n } else { n.min(500) });
                                             }
                                             take.extend(hits.into_iter().map(|e| e.id));
                                         }
