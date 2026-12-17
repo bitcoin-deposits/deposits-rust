@@ -460,9 +460,7 @@ impl Node {
     /// two conflicting `(seq, content)` updates), so cosigners ground the
     /// confiscation via `fetch_equivocation_inline_evidence` — no kind:9101
     /// embedding/causal-chain needed (a cosigner can't embed on a ledger it
-    /// doesn't operate). `last_valid_sequence = equiv_seq − 1`: everything
-    /// strictly before the equivocated seq stays canonical and replays onto the
-    /// fork. No grace period — equivocation is provable misbehavior, unlike a
+    /// doesn't operate). The fork starts where [`Self::equivocation_last_valid_seq`] says. No grace period — equivocation is provable misbehavior, unlike a
     /// deadline miss where the operator gets a self-rescue window.
     pub(crate) async fn emit_equivocation_proof(
         &self,
@@ -471,7 +469,16 @@ impl Node {
     ) {
         let accused_ledger = update_a.ledger_id_hex();
         let equiv_seq = update_a.sequence_number;
-        let last_valid = equiv_seq.saturating_sub(1);
+        let last_valid = {
+            let tip = self
+                .handler
+                .ledgers
+                .lock()
+                .unwrap()
+                .get(&accused_ledger)
+                .map_or(0, |l| l.read().unwrap().next_sequence().saturating_sub(1));
+            self.equivocation_last_valid_seq(&accused_ledger, equiv_seq, tip)
+        };
 
         // DEP-03 §Grounded arms: the DisputeEnter carries the equivocation proof as its grounds.
         let proof = {
@@ -514,6 +521,14 @@ impl Node {
                 e
             ),
         }
+    }
+
+    /// DEP-06 §"Where it forks": the last valid sequence for an equivocation at `seq`. A member
+    /// whose own chain has an update there, and every one to its `tip`, cosigned at the threshold
+    /// forks from the tip: the sibling nobody cosigned is the operator's lie, and the deposits its
+    /// quorum cosigned are the ledger's. Otherwise the update before it.
+    pub(crate) fn equivocation_last_valid_seq(&self, ledger_id: &str, seq: u64, tip: u64) -> u64 {
+        equivocation_fork_point(seq, tip, self.handler.unvouched(ledger_id, tip).is_none())
     }
 
     /// Ledger ids `operator` operates: its Kind 39100 advertisements (tag
@@ -2399,8 +2414,12 @@ impl Node {
                 .map(|arc| arc.read().unwrap().next_sequence().saturating_sub(1))
                 .unwrap_or(0)
         };
-        let last_valid_seq =
-            fraud_proof_last_valid_seq(&broadcast.proof.evidence, ledger_id, replica_tip);
+        let last_valid_seq = match &broadcast.proof.evidence {
+            deposits_core::fraud::FraudEvidence::Equivocation { sequence, .. } => {
+                self.equivocation_last_valid_seq(ledger_id, *sequence, replica_tip)
+            }
+            e => fraud_proof_last_valid_seq(e, ledger_id, replica_tip),
+        };
 
         tracing::warn!(
             "INITIATING DISPUTE based on fraud proof: ledger={}, last_valid_seq={}, type={:?}",
@@ -2664,15 +2683,18 @@ impl Node {
         // One creation at a time per ledger: the choice below and the insert
         // at the end must be one step (`DepositsHandler::creating_fork`).
         self.handler.creating_fork(ledger_id, || {
-            self.create_dispute_fork_serialized(ledger_id, last_valid_seq, punitive)
+            self.create_dispute_fork_serialized(ledger_id, last_valid_seq, punitive, false)
         })
     }
 
-    fn create_dispute_fork_serialized(
+    /// [`Self::create_dispute_fork`], under its lock; `again` as for
+    /// [`fork_for_entry`](super::dispute::fork_for_entry).
+    pub(super) fn create_dispute_fork_serialized(
         &self,
         ledger_id: &str,
         last_valid_seq: u64,
         punitive: bool,
+        again: bool,
     ) -> Result<String, Error> {
         use crate::handler::DepositsHandler;
 
@@ -2696,7 +2718,7 @@ impl Node {
         // 2026-11-14, signed no punitive DisputeEnter, and was proved derelict.
         let exact = DepositsHandler::fork_tracking_key(ledger_id, last_valid_seq, &our_pubkey);
         let ours = self.our_fork_kinds(ledger_id);
-        match super::dispute::fork_for_dispute(&exact, punitive, &ours) {
+        match super::dispute::fork_for_entry(&exact, punitive, again, &ours) {
             super::dispute::ForkChoice::Use(existing_fork) => {
                 tracing::info!(
                     "Already have fork for ledger {}: {}",
@@ -2707,7 +2729,7 @@ impl Node {
             }
             super::dispute::ForkChoice::Refuse(why) => return Err(Error::Protocol(why)),
             super::dispute::ForkChoice::Create { bypassed } => {
-                for k in &bypassed {
+                for k in bypassed.iter().filter(|_| !again) {
                     tracing::warn!(
                         "Dispute on {}: not absorbed by our un-armed expiry fork {} \
                          (it stands down when its ground is answered); forking at {}",
@@ -2916,6 +2938,8 @@ pub(crate) fn merge_ledger_ids(advertised: Vec<String>, held: Vec<String>) -> Ve
 /// NonConformingCosignature on another ledger (cross-ledger contagion: this
 /// ledger's own chain is intact), and the rest. Before this, NonConformingUpdate
 /// fell to the replica tip: ref3 disputed C's fault at 17,840 from 20,181.
+///
+/// An equivocation's is [`equivocation_fork_point`] where the disputant's chain is cosigned.
 pub(crate) fn fraud_proof_last_valid_seq(
     evidence: &deposits_core::fraud::FraudEvidence,
     ledger_id: &str,
@@ -2941,6 +2965,17 @@ pub(crate) fn fraud_proof_last_valid_seq(
     match fault {
         Some(seq) => seq.saturating_sub(1),
         None => replica_tip,
+    }
+}
+
+/// The last valid sequence for an equivocation at `seq`, for a member whose chain runs to `tip`;
+/// `cosigned`: every update of it carries its cosignatures. Vector `dispute_entry.txt` (forkpoint
+/// rows).
+pub(crate) fn equivocation_fork_point(seq: u64, tip: u64, cosigned: bool) -> u64 {
+    if cosigned && tip >= seq {
+        tip
+    } else {
+        tip.min(seq.saturating_sub(1))
     }
 }
 
@@ -3304,6 +3339,23 @@ mod fraud_proof_base_tests {
             n += 1;
         }
         assert_eq!(n, 7);
+        // a member whose whole chain is cosigned (`equivocation_last_valid_seq`)
+        let cosigned: Vec<u64> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("forkpoint-cosigned "))
+            .map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                let got = match w[0] {
+                    "Equivocation" => super::equivocation_fork_point(40, 52, true),
+                    t => fraud_proof_last_valid_seq(&evidence(t).unwrap(), C, 52),
+                };
+                assert_eq!(got, if w[1] == "tip" { 52 } else { 39 }, "{l}");
+                got
+            })
+            .collect();
+        assert_eq!(cosigned, [52, 39]);
+        assert_eq!(super::equivocation_fork_point(40, 52, false), 39);
+        assert_eq!(super::equivocation_fork_point(40, 30, true), 30);
     }
 
     /// What `handle_fraud_proof` does with a VERIFIED proof once it holds the

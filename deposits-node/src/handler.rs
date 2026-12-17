@@ -756,7 +756,8 @@ impl DepositsHandler {
                     DisputeState::Normal => 3,
                     DisputeState::Tombstoned => 4,
                 };
-                let over = crate::node::dispute_era::left_behind(k, start);
+                let over = crate::node::dispute_era::left_behind(k, start)
+                    || crate::node::dispute_era::superseded(&ledgers, k, &self.our_node_id);
                 ((!k.ends_with(ours), over, rank, k.clone()), k)
             })
             .min_by(|a, b| a.0.cmp(&b.0))

@@ -346,8 +346,32 @@ impl Custody {
             .collect()
     }
 
-    /// The lowest fork point any [`Self::dispute_enter`] of `updates` names.
+    /// The dispute's fork point in a reading of it ([`crate::fork_support::dispute_readings`]):
+    /// where its chain ends, or, where `updates` hold more of the chain than a reading does, the
+    /// highest sequence an entry names. A seated member's entry names it; others' only when no
+    /// member has entered.
     pub fn fork_point(&self, updates: &[SignedLedgerUpdate]) -> Option<u64> {
+        let tip = updates
+            .iter()
+            .filter(|u| self.on_chain(u))
+            .map(|u| u.sequence_number)
+            .max()?;
+        let named = |seated: bool| {
+            updates
+                .iter()
+                .filter_map(|u| {
+                    self.dispute_enter(u)
+                        .filter(|lvs| !seated || self.seated(updates, u, *lvs))
+                })
+                .max()
+        };
+        Some(named(true).or_else(|| named(false))?.min(tip))
+    }
+
+    /// The lowest sequence a seated member's entry names (others' only when no member has
+    /// entered): the fork point before 2026-12-16, kept so that a confiscation built under that
+    /// reading stays excused.
+    pub fn lowest_named(&self, updates: &[SignedLedgerUpdate]) -> Option<u64> {
         // A seated member's entry names it. Anyone can sign a DisputeEnter (an outsider may
         // enter, and acquire): one naming a lower sequence moved the fork point, and an honest
         // confiscation no longer rebuilt (review 2026-12-16). Others' name it only when no

@@ -258,6 +258,10 @@ pub(crate) enum OwnForkKind {
     Past(u64),
     /// Anything else live: a punitive dispute, or an armed one.
     Live,
+    /// A later entry of ours, from a higher sequence, stands for it ([`dispute_era::superseded`]).
+    ///
+    /// [`dispute_era::superseded`]: super::dispute_era::superseded
+    Superseded,
 }
 
 /// The kind of our live punitive fork entered at `fork_last_valid_sequence` (DEP-06 §Enter). Vector
@@ -323,7 +327,22 @@ pub(crate) fn fork_for_dispute(
     punitive: bool,
     ours: &[(String, OwnForkKind)],
 ) -> ForkChoice {
-    if let Some((_, kind)) = ours.iter().find(|(k, _)| k == exact) {
+    fork_for_entry(exact, punitive, false, ours)
+}
+
+/// [`fork_for_dispute`]; `again`: the dispute forks from `exact`'s base now, past our live fork
+/// (DEP-03 §"Where a dispute starts"), which a new entry there supersedes.
+pub(crate) fn fork_for_entry(
+    exact: &str,
+    punitive: bool,
+    again: bool,
+    ours: &[(String, OwnForkKind)],
+) -> ForkChoice {
+    let new_lvs = super::fork_publish::fork_key_last_valid_seq(exact);
+    if let Some((_, kind)) = ours
+        .iter()
+        .find(|(k, kind)| k == exact && *kind != OwnForkKind::Superseded)
+    {
         return match kind {
             OwnForkKind::Tombstoned => ForkChoice::Refuse(format!(
                 "our fork {} at this base is over (yielded or lost)",
@@ -338,13 +357,15 @@ pub(crate) fn fork_for_dispute(
         };
     }
     let mut bypassed = Vec::new();
-    let new_lvs = super::fork_publish::fork_key_last_valid_seq(exact);
     for (k, kind) in ours {
         match kind {
-            OwnForkKind::Tombstoned => {}
+            OwnForkKind::Tombstoned | OwnForkKind::Superseded => {}
             OwnForkKind::ExpiryUnarmed if punitive => bypassed.push(k.clone()),
             OwnForkKind::ExpiryAnswered => bypassed.push(k.clone()),
             OwnForkKind::Past(qb) if !punitive || new_lvs.is_none_or(|lvs| lvs >= *qb) => {
+                bypassed.push(k.clone())
+            }
+            _ if again && super::fork_publish::fork_key_last_valid_seq(k) < new_lvs => {
                 bypassed.push(k.clone())
             }
             _ => return ForkChoice::Use(k.clone()),
@@ -395,6 +416,7 @@ pub(crate) fn own_fork_kinds(
                 (DisputeState::Tombstoned, _) => OwnForkKind::Tombstoned,
                 // of a dispute that ended with a custody change
                 _ if super::dispute_era::left_behind(k, start) => OwnForkKind::Tombstoned,
+                _ if super::dispute_era::superseded(ledgers, k, me) => OwnForkKind::Superseded,
                 (_, Some(lvs)) => own_expiry_fork_kind(
                     &l.state.active_ruleset_name,
                     lvs,
@@ -1189,6 +1211,7 @@ impl Node {
     /// [`ScanRetry::default`]: crate::chain_backend::ScanRetry
     pub(crate) async fn auto_rearm_disputes(&self) {
         use deposits_core::types::DisputeState;
+        self.enter_again_where_outrun().await;
         let our_pk16 = &hex::encode(self.node_id.serialize())[..16];
         let incomplete: Vec<(String, u64)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
@@ -1198,7 +1221,9 @@ impl Node {
                 .filter_map(|(key, arc)| {
                     let seq = super::fork_publish::fork_key_last_valid_seq(key)?;
                     let start = crate::handler::custody_start(&ledgers, &key[..64]);
-                    if super::dispute_era::left_behind(key, start) {
+                    if super::dispute_era::left_behind(key, start)
+                        || super::dispute_era::superseded(&ledgers, key, &self.node_id)
+                    {
                         return None;
                     }
                     let l = arc.read().unwrap();
@@ -1280,6 +1305,112 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// DEP-03 §"Where a dispute starts": a fork of ours that owes less than the ledger does at the
+    /// dispute's fork point cannot win, so once we hold the chain up to there we enter again from
+    /// it, on the grounds we entered on, and arm. Until we hold it, we fetch it.
+    async fn enter_again_where_outrun(&self) {
+        use deposits_core::types::DisputeState;
+        let entered: std::collections::BTreeMap<String, (u64, bool)> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let pk16 = hex::encode(self.node_id.serialize())[..16].to_string();
+            ledgers
+                .iter()
+                .filter(|(k, _)| k.len() > 64 && k.ends_with(&pk16))
+                .filter(|(k, _)| {
+                    let start = crate::handler::custody_start(&ledgers, &k[..64]);
+                    !super::dispute_era::left_behind(k, start)
+                        && !super::dispute_era::superseded(&ledgers, k, &self.node_id)
+                })
+                .filter_map(|(k, arc)| {
+                    let l = arc.read().unwrap();
+                    (l.state.parent_pubkey == self.node_id
+                        && matches!(
+                            l.state.dispute_state,
+                            DisputeState::Disputed | DisputeState::Armed
+                        ))
+                    .then_some(())?;
+                    let expiry = crate::handler::fork_enters_on_expiry(&l.history);
+                    let lvs = super::fork_publish::fork_key_last_valid_seq(k)?;
+                    Some((k[..64].to_string(), (lvs, expiry)))
+                })
+                .collect()
+        };
+        for (ledger_id, (lvs, expiry)) in entered {
+            if let Err(e) = Box::pin(self.enter_again(&ledger_id, lvs, expiry)).await {
+                tracing::warn!("Dispute on {}: entering again: {}", &ledger_id[..16], e);
+            }
+        }
+    }
+
+    async fn enter_again(&self, ledger_id: &str, lvs: u64, expiry: bool) -> Result<(), Error> {
+        use deposits_core::fork_support::dispute_readings;
+        let mut updates = self.fetch_settled_updates(ledger_id).await;
+        // Nobody can stand behind an entry on updates nobody else has.
+        let unpublished = self.held_beyond(ledger_id, &updates);
+        for u in unpublished.iter().filter(|u| u.sequence_number <= lvs) {
+            tracing::info!(
+                "Dispute on {}: publishing the operator's update {}, which the relays lack and our \
+                 entry rests on",
+                &ledger_id[..16],
+                u.sequence_number
+            );
+            let _ = self.nostr.broadcast_ledger_update_at(u, None).await;
+        }
+        updates.extend(unpublished);
+        let Some((seq, hash)) = dispute_readings(&updates, None, None)
+            .ok()
+            .and_then(|r| r.into_iter().next())
+            .filter(|r| r.supported && r.fork.0 > lvs)
+            .filter(|r| !r.updates.iter().any(|u| u.operator_id == self.node_id))
+            .map(|r| r.fork)
+        else {
+            return Ok(());
+        };
+        if self.dispute_vault_spent(ledger_id, lvs).await == Some(true) {
+            return Ok(());
+        }
+        self.cosign_catch_up_from_relay(ledger_id, seq + 1).await;
+        let held = self
+            .handler
+            .ledgers
+            .lock()
+            .unwrap()
+            .get(ledger_id)
+            .is_some_and(|l| {
+                let l = l.read().unwrap();
+                l.history
+                    .iter()
+                    .any(|u| u.sequence_number == seq && u.chain_hash() == hash)
+            });
+        if !held {
+            tracing::info!(
+                "Dispute on {}: it forks from {}, past our entry at {}; waiting for the chain up to \
+                 there",
+                &ledger_id[..16],
+                seq,
+                lvs
+            );
+            return Ok(());
+        }
+        tracing::warn!(
+            "Dispute on {}: it forks from {}, past our entry at {}; entering again there",
+            &ledger_id[..16],
+            seq,
+            lvs
+        );
+        let anchor = if expiry {
+            let (h, block) = self.wallet.fetch_block_info()?;
+            Some((block, h))
+        } else {
+            None
+        };
+        self.handler.creating_fork(ledger_id, || {
+            self.create_dispute_fork_serialized(ledger_id, seq, !expiry, true)
+        })?;
+        self.auto_arm_for_dispute_with_anchor(ledger_id, seq, anchor)
+            .await
     }
 
     /// Auto-arm carrying the QuorumExpired anchor evidence inline on
@@ -4291,9 +4422,9 @@ impl Node {
             // Paginated relay fetch — bloated forks would
             // otherwise hide DisputeArmed at the tail beyond a
             // single 500-event window.
-            let paginated_updates: Vec<SignedLedgerUpdate> = self
-                .fetch_settled_updates(ledger_id.as_str())
-                .await;
+            let paginated_updates: Vec<SignedLedgerUpdate> =
+                self.fetch_settled_updates(ledger_id.as_str()).await;
+            let paginated_updates = self.with_held(&ledger_id, paginated_updates);
             if paginated_updates.is_empty() {
                 continue;
             }

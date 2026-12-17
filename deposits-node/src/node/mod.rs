@@ -685,6 +685,8 @@ pub struct Node {
     /// Pending confiscation requests awaiting co-signatures from quorum members.
     /// Key is the ledger prefix (from custody_armed marker).
     pending_confiscations: Mutex<HashMap<String, PendingConfiscation>>,
+    /// DEP-03 §Arm manifests: the confiscations (by txid) whose arm set we have published.
+    arm_manifests_sent: Mutex<std::collections::HashSet<bitcoin::Txid>>,
     /// DEP-03 §Confiscation ladder: assembled rungs of confiscations we proposed, by ledger
     /// prefix, with `h_c`, rebroadcast on schedule until one confirms.
     confiscation_ladders: Mutex<HashMap<String, (Vec<bitcoin::Transaction>, u32)>>,
@@ -889,6 +891,8 @@ pub mod dispute_tip;
 pub(crate) mod early_updates;
 pub mod expiry_watch;
 pub mod fork_publish;
+#[cfg(test)]
+mod fork_support_tests;
 pub mod heal;
 pub mod inbound;
 pub mod init;

@@ -1212,7 +1212,12 @@ impl crate::Node {
     /// `DisputeEnter`, `DisputeArmed` and later update by an operator other than the ledger's
     /// origin, within the current dispute) as the Challenge Answer. Returns whether an answer
     /// was published.
-    async fn answer_confiscation_challenge(&self, id: &str, txid: &[u8], anchor: &[u8]) -> bool {
+    pub(crate) async fn answer_confiscation_challenge(
+        &self,
+        id: &str,
+        txid: &[u8],
+        anchor: &[u8],
+    ) -> bool {
         use base64::Engine;
         use bitcoin::hashes::Hash;
         use deposits_core::TlvEncode;

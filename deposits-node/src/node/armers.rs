@@ -1446,7 +1446,7 @@ pub fn cli_dispute(
             custodian: None,
         };
     };
-    let updates = deposits_core::rotation_order::dispute_scope(&updates);
+    let updates = deposits_core::rotation_order::dispute_scope_final(&updates, None);
     let seq = custody.fork_point(&updates).unwrap_or(u64::MAX);
     let governing = custody
         .quorum_begin_at(&updates, seq)
