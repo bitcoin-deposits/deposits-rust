@@ -467,6 +467,30 @@ pub fn is_unverified(transport: &deposits_nostr::NostrTransport, ledger_id: &str
     matches!(transport.responders(ledger_id), Some((_, false)))
 }
 
+/// The chain tip as far as `ledger_id` shows it, for the timeout of a lock we make: the height its
+/// operator advertises, or that of its newest verified update, whichever is higher. A custodian that
+/// won the ledger in a dispute may never have advertised it. It may lie behind the true tip, so it
+/// does not tell whether a lock we receive lasts long enough.
+pub async fn tip_for(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+) -> Result<u32, Box<dyn std::error::Error>> {
+    let view = ledger_view(transport, ledger_id).await;
+    let ad = operator_ad(transport, ledger_id).await?;
+    let told = ad.map_or(0, |ad| ad.current_block);
+    let seen = (view.verified())
+        .and_then(|l| l.history.last())
+        .map_or(0, |u| u.block_height);
+    match told.max(seen) {
+        0 => Err(format!(
+            "no block height for ledger {}: it is not verified, and its operator advertises none",
+            &ledger_id[..16]
+        )
+        .into()),
+        tip => Ok(tip),
+    }
+}
+
 /// The ledger's advertisement: the newest its operator (as the verified chain names it) signed.
 /// Anyone can publish one under a ledger's tag, with any fees, delegate and block height. For
 /// an unverified ledger it is the newest anyone published, and the caller was warned.
