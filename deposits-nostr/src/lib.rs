@@ -4967,6 +4967,7 @@ impl NostrTransport {
         max_pages: u32,
     ) -> Result<Vec<Event>, Error> {
         let mut pages = EventPages::new(client.clone(), base_filter, max_pages);
+        pages.patient = true;
         let mut all: Vec<Event> = Vec::new();
         while let Some(page) = pages.next().await? {
             all.extend(page);
@@ -6686,6 +6687,24 @@ struct EventPages {
     stalls: u32,
     pages: u32,
     done: bool,
+    /// What a page is given to come in.
+    timeout: std::time::Duration,
+    /// Go on after a page that did not come in time, for whatever there is.
+    patient: bool,
+    /// The connections that were up at the start, and whether each page came in time.
+    connected: Option<std::collections::HashSet<(String, usize)>>,
+    in_time: bool,
+}
+
+/// What a page of history is given to come in.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The connections of `client` that are up: each relay, and which connection to it.
+async fn connections(client: &Client) -> std::collections::HashSet<(String, usize)> {
+    let relays = client.relays().await;
+    let up = relays.iter().filter(|(_, r)| r.is_connected());
+    up.map(|(url, r)| (url.to_string(), r.stats().attempts()))
+        .collect()
 }
 
 impl EventPages {
@@ -6699,7 +6718,26 @@ impl EventPages {
             stalls: 0,
             pages: 0,
             done: false,
+            timeout: READ_TIMEOUT,
+            patient: false,
+            connected: None,
+            in_time: true,
         }
+    }
+
+    /// Whether a relay answered every page to the end: the library returns what had come when its
+    /// time was up, or the connection went, as if it were all. Asked after the last.
+    async fn is_whole(&self) -> bool {
+        let still = connections(&self.client).await;
+        let at_the_start = self.connected.as_ref();
+        self.in_time && at_the_start.is_some_and(|c| !c.is_disjoint(&still))
+    }
+
+    /// Read from the newest again; what was read is not returned again.
+    fn start_again(&mut self) {
+        (self.until, self.connected) = (None, None);
+        (self.stalls, self.pages) = (0, 0);
+        (self.done, self.in_time) = (false, true);
     }
 
     /// The next page's new events, perhaps none; `None` after the last. After an error the same
@@ -6718,11 +6756,16 @@ impl EventPages {
         if let Some(ts) = self.until {
             filter = filter.until(ts);
         }
+        if self.connected.is_none() {
+            self.connected = Some(connections(&self.client).await);
+        }
+        let asked = std::time::Instant::now();
         let events = self
             .client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
+            .fetch_events(vec![filter], Some(self.timeout))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to fetch events: {}", e)))?;
+        self.in_time &= asked.elapsed() < self.timeout;
         if events.is_empty() {
             self.done = true;
             return Ok(None);
@@ -6745,6 +6788,8 @@ impl EventPages {
                 self.until = Some(Timestamp::from(until_secs))
             }
         }
+        // It will not be whole, and the next page would take as long.
+        self.done |= !self.in_time && !self.patient;
         Ok(Some(page))
     }
 }
@@ -6759,10 +6804,15 @@ impl FraudProofPages {
         Self(EventPages::new(client, filter, FRAUD_PROOF_PAGES))
     }
 
-    /// The next page's proofs, newest first; `None` after the last page.
+    /// The next page's proofs, newest first; `None` after the last page. An error when no relay
+    /// answered to the end: asked again after that, it reads from the newest, for what is new.
     pub async fn next(&mut self) -> Result<Option<Vec<FraudProofEvent>>, Error> {
         let Some(mut events) = self.0.next().await? else {
-            return Ok(None);
+            if self.0.is_whole().await {
+                return Ok(None);
+            }
+            self.0.start_again();
+            return Err(Error::Nostr("no relay answered to the end".into()));
         };
         events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
         let read = |e: &Event| {

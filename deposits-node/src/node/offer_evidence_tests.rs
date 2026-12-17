@@ -520,7 +520,9 @@ async fn a_true_proof_among_more_than_wait_is_found() {
     }
     assert!(waiting.len() >= 128, "{}", waiting.len());
     for _ in 0..2000 {
-        // the crowd goes on faster than we judge
+        // The crowd goes on faster than we judge, but slower than a relay's page a second: of one
+        // second a relay gives its newest page and no more.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         for proof in more(2) {
             publish(proof).await;
         }
