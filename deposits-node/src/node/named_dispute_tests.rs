@@ -227,7 +227,7 @@ impl Spread {
         )
     }
 
-    async fn settle(&self) {
+    pub(super) async fn settle(&self) {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         self.mine(1);
     }
@@ -246,7 +246,7 @@ impl Spread {
     }
 
     /// How many arms the published manifest that rebuilds `tx` names.
-    async fn drawn(&self, judge: &TestNode, tx: &Transaction, h: u32) -> usize {
+    pub(super) async fn drawn(&self, judge: &TestNode, tx: &Transaction, h: u32) -> usize {
         let n = &judge.node;
         let ups = n.fetch_settled_updates(&self.id).await;
         let manifests = n.arm_manifests(&self.id, 1, &ups, None).await.unwrap();
@@ -331,7 +331,7 @@ async fn a_member_that_stays_behind_loses_and_holds_nobody_up_for_good() {
     // a voter signs from nowhere but the highest entry it holds
     let ups = s.ms[2].node.fetch_settled_updates(&s.id).await;
     let low = arms_of(&ups, &[&s.ms[0]]);
-    let e = s.ms[2].node.dispute_proposed(&ups, &low).await.unwrap_err();
+    let e = s.ms[2].node.dispute_proposed(&ups, &low).await.unwrap_err().why;
     assert!(
         e.contains(&format!("the proposal forks from {}", s.low)),
         "{e}"
@@ -404,7 +404,7 @@ async fn a_withheld_update_shuts_nobody_out() {
             .node
             .dispute_proposed(&ups, &alone)
             .await
-            .unwrap_err();
+            .unwrap_err().why;
         assert!(
             !e.contains("enter again"),
             "it does not hold the credit: {e}"
@@ -419,7 +419,7 @@ async fn a_withheld_update_shuts_nobody_out() {
             .node
             .dispute_proposed(&ups, &alone)
             .await
-            .unwrap_err();
+            .unwrap_err().why;
         assert!(
             e.contains("enter again"),
             "it signs its own place away: {e}"
@@ -431,7 +431,7 @@ async fn a_withheld_update_shuts_nobody_out() {
             .node
             .dispute_proposed(&ups, &alone)
             .await
-            .unwrap_err();
+            .unwrap_err().why;
         assert!(
             again.contains(&format!("before {until}")),
             "{e}; then {again}"
@@ -485,7 +485,7 @@ async fn a_member_left_out_at_the_fork_point_does_not_wait() {
     s.settle().await;
     let ups = s.ms[2].node.fetch_settled_updates(&s.id).await;
     let two = arms_of(&ups, &[&s.ms[0], &s.ms[1]]);
-    let e = s.ms[2].node.dispute_proposed(&ups, &two).await.unwrap_err();
+    let e = s.ms[2].node.dispute_proposed(&ups, &two).await.unwrap_err().why;
     assert!(e.contains("leaves out the armer"), "{e}");
     assert!(!s.ms[2].node.data_dir.join("outrun_waits.json").exists());
 }
@@ -2239,7 +2239,7 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
 }
 
 /// Member `i` enters the lapsed quorum at `lvs` by hand and arms, both dated `at`.
-async fn arms_by_hand(s: &Spread, i: usize, lvs: u64, at: u32) {
+pub(super) async fn arms_by_hand(s: &Spread, i: usize, lvs: u64, at: u32) {
     let by = &s.ms[i].kp;
     let (tip, hash) = s.ms[i].node.wallet.fetch_block_info().unwrap();
     let coin = s.net.chain.fund(s.ms[i].script(), 70_000_000);
@@ -2458,7 +2458,7 @@ async fn entries_a_few_blocks_ahead_are_waited_for_in_both() {
 
 /// Every member reveals, and the one the draw picks never claims: its machine is gone, or its coin is.
 /// Who the draw picked, and the confiscation and its height.
-async fn unclaimed(s: &Spread) -> (usize, Transaction, u32) {
+pub(super) async fn unclaimed(s: &Spread) -> (usize, Transaction, u32) {
     for i in 0..3 {
         s.dispute(i, s.tip).await;
     }

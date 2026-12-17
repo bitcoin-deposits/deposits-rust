@@ -13,6 +13,7 @@
 //! construction and the windows are `rearm_windows.json`.
 
 use super::*;
+use super::arms_exchange::Refusal;
 
 use bitcoin::secp256k1::XOnlyPublicKey;
 use bitcoin::OutPoint;
@@ -361,6 +362,47 @@ impl Node {
         Ok(Some((lottery, participants)))
     }
 
+    /// Round `round`'s lottery over the arms `named`, as [`Self::rearm_round_lottery`] builds it
+    /// over our own cut, or a refusal ([`Self::weigh_proposed_arms`]): each is of the round and of
+    /// the window we take, our cut takes it, and no armer is left out whose arm stands.
+    fn rearm_named_lottery(
+        &self,
+        view: &RearmView,
+        round: u32,
+        prev_height: u32,
+        prev_revealed: bool,
+        tip: u32,
+        named: &[super::armers::NamedArm],
+    ) -> Result<LotteryOutput, Refusal> {
+        let chain = self.wallet.chain_backend();
+        self.weigh_proposed_arms(&view.every_fork, named, None, None)?;
+        let o = rearm_round_opens(prev_height, prev_revealed);
+        let cut = |a: u32, b: u32| {
+            super::armers::eligible_armers_round(&*chain, &view.updates, round, a, b, &view.grounds)
+        };
+        let window = rearm_round_window(o, view.arm_window, tip, |a, b| {
+            cut(a, b).is_ok_and(|s| !s.participants.is_empty())
+        });
+        let (_, opens, closes) =
+            window.ok_or("no re-arm spend is due (no window has closed with a cut)")?;
+        let arms = super::armers::collect_manifest_armers(
+            &view.every_fork,
+            named,
+            round,
+            opens.into(),
+            closes,
+        )?;
+        let grounds = &view.grounds;
+        let taken =
+            super::armers::eligible_armers_named(&*chain, &view.updates, arms, closes, grounds)?;
+        let ours = cut(opens, closes)?;
+        let cuts = (&taken.participants[..], &ours.participants[..]);
+        self.weigh_proposed_arms(&view.every_fork, named, Some(cuts), None)?;
+        let network = self.wallet.network();
+        let over = taken.lottery_participants();
+        Ok(lottery_over(over, &view.voters, view.threshold, network)?)
+    }
+
     /// The arm set (key, arm sequence per participant) of round `round`'s cut, as
     /// [`Self::rearm_round_lottery`] picks it: the manifest its spend's signers publish.
     pub(crate) fn rearm_round_arm_set(
@@ -691,7 +733,8 @@ impl Node {
                     ledger_prefix,
                     reason
                 );
-                (false, None, Some(reason))
+                let says = reason.says.map(|v| v.to_string());
+                (false, says, Some(reason.why))
             }
         }
     }
@@ -707,7 +750,7 @@ impl Node {
             bitcoin::Transaction,
             Vec<super::armers::NamedArm>,
         ),
-        String,
+        Refusal,
     > {
         use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
         use bitcoin::taproot::{LeafVersion, TapLeafHash};
@@ -729,12 +772,13 @@ impl Node {
             .ok_or_else(|| "missing or invalid unsigned_tx".to_string())
             .and_then(|b| super::lottery_recovery::parse_unsigned_tx(&b))?;
 
+        self.take_request_attachments(request);
         let view = self.rearm_view(&request.ledger_id).await?;
         if !deposits_core::types::ruleset_strict_lottery(&view.grounds.ruleset) {
             return Err(format!(
                 "re-arm rounds run under strict-lottery-v8, not {}",
                 view.grounds.ruleset
-            ));
+            ).into());
         }
         let cur = self
             .current_round_lottery(&request.ledger_id, &view)
@@ -756,16 +800,27 @@ impl Node {
             .map_err(|e| e.to_string())?;
         // The spend's nSequence is the tier's CSV; it must have passed at the next block.
         if tip + 1 < cur.height + csv {
-            return Err(format!("recovery tier {} is not open yet", tier));
+            return Err(format!("recovery tier {} is not open yet", tier).into());
         }
-        let (next, _) = self
-            .rearm_round_lottery(&view, cur.round + 1, cur.height, cur.revealed, tip)?
-            .ok_or_else(|| {
-                format!(
-                    "no re-arm spend is due for round {} (no window has closed with a cut)",
-                    cur.round
-                )
-            })?;
+        let named = match request.params.get("arms") {
+            Some(v) => Some(super::armers::parse_manifest(v).ok_or("malformed arms")?),
+            None => None, // a build from before the exchange: our own cut
+        };
+        let next = match &named {
+            Some(n) => {
+                self.rearm_named_lottery(&view, cur.round + 1, cur.height, cur.revealed, tip, n)?
+            }
+            None => {
+                self.rearm_round_lottery(&view, cur.round + 1, cur.height, cur.revealed, tip)?
+                    .ok_or_else(|| {
+                        format!(
+                            "no re-arm spend is due for round {} (no window has closed with a cut)",
+                            cur.round
+                        )
+                    })?
+                    .0
+            }
+        };
         let (ours, _, _) = cur
             .lottery
             .rearm_spend(
@@ -780,7 +835,7 @@ impl Node {
             return Err(format!(
                 "the re-arm spend is not the one we rebuild (tier {})",
                 tier
-            ));
+            ).into());
         }
         let prevouts = [bitcoin::TxOut {
             value: bitcoin::Amount::from_sat(cur.value),
@@ -798,8 +853,10 @@ impl Node {
         if sighash != claimed {
             return Err("sighash mismatch".into());
         }
-        let arms = self
-            .rearm_round_arm_set(&view, cur.round + 1, cur.height, cur.revealed, tip)
+        let arms = named
+            .or_else(|| {
+                self.rearm_round_arm_set(&view, cur.round + 1, cur.height, cur.revealed, tip)
+            })
             .unwrap_or_default();
         Ok((sighash, cur.round, tier, ours, arms))
     }
@@ -813,6 +870,10 @@ struct PendingRearm {
     tier: usize,
     signatures: HashMap<XOnlyPublicKey, [u8; 64]>,
     created_at: std::time::Instant,
+    /// The arms it names, what we attached, and the voters whose refusal we have heeded.
+    manifest: Vec<super::armers::NamedArm>,
+    attached: Vec<super::armers::NamedArm>,
+    heeded: std::collections::HashSet<XOnlyPublicKey>,
 }
 
 /// What a pass over one dispute found, for its back-off.
@@ -1396,12 +1457,26 @@ impl Node {
                 )
                 .map_err(|e| format!("re-arm sign: {}", e))?;
             signatures.insert(me, ours);
+            let manifest = self
+                .rearm_round_arm_set(view, cur.round + 1, cur.height, cur.revealed, tip)
+                .unwrap_or_default();
+            let mut attached = Vec::new();
             let request_id = if signatures.len() < threshold {
-                let params = serde_json::json!({
+                let updates;
+                (updates, attached) =
+                    self.attach_asked(ledger_id, &view.every_fork, &manifest, &[]);
+                self.publish_named_chains(ledger_id, &view.every_fork, &manifest, &attached)
+                    .await;
+                let mut params = serde_json::json!({
                     "unsigned_tx": hex::encode(bitcoin::consensus::serialize(&spend)),
                     "tier": tier,
                     "sighash": hex::encode(sighash),
+                    // DEP-03 §Arm manifests: the arms it was built from, for the voter to check
+                    "arms": super::armers::manifest_json(&manifest),
                 });
+                if !updates.is_empty() {
+                    params["attached"] = serde_json::json!(updates);
+                }
                 let id = self
                     .nostr
                     .send_ledger_request(ledger_id, "lottery_rearm_sign", params)
@@ -1428,6 +1503,9 @@ impl Node {
                     tier,
                     signatures,
                     created_at: std::time::Instant::now(),
+                    manifest,
+                    attached,
+                    heeded: Default::default(),
                 },
             );
         } else {
@@ -1437,7 +1515,31 @@ impl Node {
                 .get(ledger_id)
                 .map(|p| p.request_id.clone())
                 .unwrap_or_default();
-            let responses = self.fetch_sign_responses(&request_id).await;
+            let (responses, refusals) = self.fetch_sign_answers(&request_id).await;
+            for (by, response) in refusals {
+                let Some(said) = &response.result else {
+                    continue;
+                };
+                let voter = order.iter().copied().find(|x| {
+                    nostr_sdk::PublicKey::from_slice(&x.serialize())
+                        .is_ok_and(|m| super::arms_exchange::answers_for(&by, &m, &response, ledger_id))
+                });
+                let (manifest, attached) = {
+                    let mut pending = pending_rearms().lock().unwrap();
+                    let Some((p, v)) = pending.get_mut(ledger_id).zip(voter) else {
+                        continue;
+                    };
+                    if !p.heeded.insert(v) {
+                        continue;
+                    }
+                    (p.manifest.clone(), p.attached.clone())
+                };
+                if self.heed_refusal(ledger_id, said, &manifest, &attached) {
+                    tracing::info!("re-arm {pfx}: a voter holds other arms, proposing again");
+                    pending_rearms().lock().unwrap().remove(ledger_id);
+                    return Ok(());
+                }
+            }
             let msg = bitcoin::secp256k1::Message::from_digest(sighash);
             let secp = bitcoin::secp256k1::Secp256k1::verification_only();
             let mut pending = pending_rearms().lock().unwrap();

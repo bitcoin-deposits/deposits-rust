@@ -351,6 +351,7 @@ impl Node {
             arm_manifests_sent: Default::default(),
             confiscation_ladders: Mutex::new(HashMap::new()),
             dispute_waits: Mutex::new(HashMap::new()),
+            arms_exchange: Default::default(),
             missed_proofs_handled: Mutex::new(Default::default()),
             kept_manifests: Mutex::new(kept_manifests),
             manifests_mended: Mutex::new(None),

@@ -801,7 +801,20 @@ impl Node {
         &self,
         request_id: &str,
     ) -> Vec<(bitcoin::secp256k1::PublicKey, Vec<u8>)> {
+        self.fetch_sign_answers(request_id).await.0
+    }
+
+    /// [`Self::fetch_sign_responses`], and the refusals, each with who signed it.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn fetch_sign_answers(
+        &self,
+        request_id: &str,
+    ) -> (
+        Vec<(bitcoin::secp256k1::PublicKey, Vec<u8>)>,
+        Vec<(nostr_sdk::PublicKey, crate::nostr::LedgerResponse)>,
+    ) {
         use nostr_sdk::{Filter, Kind};
+        let mut refused = Vec::new();
 
         let filter = Filter::new()
             .kind(Kind::Custom(crate::nostr::KIND_LEDGER_RESPONSE))
@@ -813,7 +826,7 @@ impl Node {
             .await
         {
             Ok(e) => e,
-            Err(_) => return Vec::new(),
+            Err(_) => return Default::default(),
         };
         let mut out = Vec::new();
         for event in events.iter() {
@@ -830,8 +843,9 @@ impl Node {
                     Ok(r) => {
                         tracing::info!(
                             "lottery_subset_attest refused: {}",
-                            r.error.unwrap_or_default()
+                            r.error.as_deref().unwrap_or_default()
                         );
+                        refused.push((event.pubkey, r));
                         continue;
                     }
                     Err(_) => continue,
@@ -853,7 +867,7 @@ impl Node {
                 out.push((signer, sig));
             }
         }
-        out
+        (out, refused)
     }
 
     /// A recovery voter (cl-deposits `handle-lottery-subset-attest`): sign a

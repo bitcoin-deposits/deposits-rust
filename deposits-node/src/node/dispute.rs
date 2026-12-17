@@ -4280,6 +4280,7 @@ impl Node {
 
             // Process responses and add signatures
             let mut ready_to_broadcast = false;
+            let mut again = false;
             {
                 let mut pending = self.pending_confiscations.lock().unwrap();
                 let pc = match pending.get_mut(&prefix) {
@@ -4309,6 +4310,9 @@ impl Node {
                     if let Ok(response) =
                         serde_json::from_str::<crate::nostr::LedgerResponse>(&event.content)
                     {
+                        if let (false, Some(said)) = (response.success, &response.result) {
+                            again |= self.heed_voter(pc, event.pubkey, &response, said);
+                        }
                         if response.success {
                             if let Some(result) = &response.result {
                                 if let Some((signer, sigs)) =
@@ -4334,8 +4338,30 @@ impl Node {
 
             if ready_to_broadcast {
                 self.broadcast_confiscation(&prefix).await;
+            } else if again {
+                tracing::info!("Confiscation {prefix}: a voter holds other arms, proposing again");
+                self.pending_confiscations.lock().unwrap().remove(&prefix);
             }
         }
+    }
+
+    /// One voter's refusal of `pc`, the first of each that says what it lacks or holds besides.
+    fn heed_voter(
+        &self,
+        pc: &mut PendingConfiscation,
+        by: nostr_sdk::PublicKey,
+        response: &crate::nostr::LedgerResponse,
+        said: &serde_json::Value,
+    ) -> bool {
+        let voter = pc.voter_set.all_voters().into_iter().find(|k| {
+            nostr_sdk::PublicKey::from_slice(&k.x_only_public_key().0.serialize()).is_ok_and(|m| {
+                super::arms_exchange::answers_for(&by, &m, response, &pc.ledger_id)
+            })
+        });
+        voter.is_some_and(|k| {
+            pc.heeded.insert(k)
+                && self.heed_refusal(&pc.ledger_id, said, &pc.manifest, &pc.attached)
+        })
     }
 
     /// Build witness and broadcast a confiscation transaction that has enough signatures.
@@ -4772,6 +4798,8 @@ impl Node {
             // Of those, the ones our own arm set chains to give the fork point (§Arm manifests): what
             // every voter checks and every judge rebuilds from the manifest we send.
             let closes = self.arm_window_closes(&ledger_id, &paginated_updates);
+            let entries = super::arms_exchange::entries_of(&paginated_updates, self.tip());
+            let held = paginated_updates.clone();
             let (paginated_updates, grounds, manifest) =
                 match self.dispute_to_confiscate(&paginated_updates).await {
                     Ok(dispute) => dispute,
@@ -5336,6 +5364,10 @@ impl Node {
                     ledger_prefix: ledger_prefix.to_string(),
                     created_at: std::time::Instant::now(),
                     h_c,
+                    ledger_id: ledger_id.clone(),
+                    manifest: manifest.clone(),
+                    attached: Vec::new(),
+                    heeded: Default::default(),
                 };
                 if ahead {
                     let rungs = self.assemble_confiscation(&pc);
@@ -5379,7 +5411,11 @@ impl Node {
                 None
             };
 
-            let request_params = serde_json::json!({
+            // What a voter said it lacks of our last set goes with this one.
+            let (updates, attached) = self.attach_asked(&ledger_id, &held, &manifest, &entries);
+            self.publish_named_chains(&ledger_id, &held, &manifest, &attached)
+                .await;
+            let mut request_params = serde_json::json!({
                 "ledger_id": ledger_id,
                 "sighash": hex::encode(sighash_bytes),
                 "unsigned_tx": unsigned_tx_hex,
@@ -5398,7 +5434,16 @@ impl Node {
                 "unsigned_rungs": unsigned_rungs,
                 // DEP-03 §Arm manifests: the arm set it was built from, for the voter to check
                 "arms": super::armers::manifest_json(&manifest),
+                // and the entries its shape was read from
+                "entries": super::armers::manifest_json(&entries),
             });
+            if !updates.is_empty() {
+                request_params["attached"] = serde_json::json!(updates);
+            }
+            #[cfg(test)]
+            if self.arms_exchange.lock().unwrap().before {
+                request_params.as_object_mut().unwrap().remove("entries");
+            }
 
             let request_id = match self
                 .nostr
@@ -5433,6 +5478,10 @@ impl Node {
                 ledger_prefix: ledger_prefix.to_string(),
                 created_at: std::time::Instant::now(),
                 h_c,
+                ledger_id: ledger_id.clone(),
+                manifest,
+                attached,
+                heeded: Default::default(),
             };
 
             {

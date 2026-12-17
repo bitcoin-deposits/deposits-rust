@@ -934,6 +934,17 @@ pub fn eligible_armers_round(
     cut_armers(chain, updates, None, arms, Some(closes), grounds)
 }
 
+/// [`eligible_armers_round`] over the arms a proposer names instead of the round's own pick.
+pub fn eligible_armers_named(
+    chain: &dyn ChainBackend,
+    updates: &[SignedLedgerUpdate],
+    arms: Vec<Armer>,
+    closes: u32,
+    grounds: &GroundsVerdicts,
+) -> Result<ArmerSet, String> {
+    cut_armers(chain, updates, None, arms, Some(closes), grounds)
+}
+
 /// Whose entries count in the dispute `updates` hold (DEP-03 "Only a member's entry counts"): the keys
 /// the disputed vault's `QuorumBegin` seats, as it lists them; `None` where everybody's do: before
 /// `strict-lottery-v8`, or with no `QuorumBegin` at the fork point (it seats nobody, and there is no vault).

@@ -449,6 +449,11 @@ struct PendingConfiscation {
     /// DEP-03 §Confiscation ladder: a floor for the height the broadcast schedule counts from,
     /// which is our first broadcast of the ladder.
     h_c: u32,
+    /// The arms it names, what we attached, and the voters whose refusal we have heeded.
+    ledger_id: String,
+    manifest: Vec<armers::NamedArm>,
+    attached: Vec<armers::NamedArm>,
+    heeded: std::collections::HashSet<bitcoin::secp256k1::PublicKey>,
 }
 
 /// A confiscation built and signed before the tier that one signature opens.
@@ -704,6 +709,8 @@ pub struct Node {
     confiscation_ladders: Mutex<HashMap<String, (Vec<bitcoin::Transaction>, u32)>>,
     /// Ledgers whose dispute the relays have not finished giving us, and since when (unix).
     dispute_waits: Mutex<HashMap<String, u64>>,
+    /// The arms and entries builder and voters send each other.
+    pub(crate) arms_exchange: Mutex<arms_exchange::Exchange>,
     /// The proofs (by hash) [`Node::read_missed_proofs`] has handled: its reads overlap.
     missed_proofs_handled: Mutex<std::collections::HashSet<String>>,
     /// The arm manifests we published, on disk too, and when we last looked for them on the relays.
@@ -878,6 +885,7 @@ mod withdraw_once;
 mod withdraw_once_tests;
 pub(crate) mod acquisition_rules;
 pub mod armers;
+pub(crate) mod arms_exchange;
 pub mod auto_tasks;
 pub(crate) mod chain_health;
 pub mod confiscation_rebuild;
@@ -990,4 +998,6 @@ mod manifests_tests;
 mod missed;
 #[cfg(test)]
 mod missed_tests;
+#[cfg(test)]
+mod arms_exchange_tests;
 pub mod yield_backfill;
