@@ -83,7 +83,7 @@ impl Follow {
         }
     }
 
-    /// `{"tip": seq, "paid": seq or null}`: the credit after the update `after` that paid the invoice.
+    /// `{"tip": seq, "paid": {"seq": seq, "by_quorum": bool} or null}`: the credit after the update `after` that paid the invoice.
     pub fn paid(&mut self, deposit_id: &str, payment_hash: &str, amount_msats: f64, after: f64) -> String {
         let invoice = deposits_audit::follow::Invoice {
             deposit_id,
@@ -93,7 +93,10 @@ impl Follow {
         };
         let paid = self.0.paid(&invoice);
         match paid.and_then(|paid| Ok((paid, self.0.tip()?))) {
-            Ok((paid, tip)) => serde_json::json!({ "tip": tip, "paid": paid }).to_string(),
+            Ok((paid, tip)) => {
+                let paid = paid.map(|p| serde_json::json!({ "seq": p.seq, "by_quorum": p.by_quorum }));
+                serde_json::json!({ "tip": tip, "paid": paid }).to_string()
+            }
             Err(why) => serde_json::json!({ "error": why }).to_string(),
         }
     }

@@ -1880,7 +1880,7 @@ mod one_site_a_host_tests {
     /// A shared cache keeps one answer for a name: nobody but the one who asks may choose which.
     #[tokio::test]
     async fn only_the_host_header_names_the_site_and_no_cache_keeps_it() {
-        let app = gateway("example.com");
+        let app = gateway("example.com").await;
         let there = "ledgers.example.com";
         for (by, value) in [
             ("x-forwarded-host", there.to_string()),

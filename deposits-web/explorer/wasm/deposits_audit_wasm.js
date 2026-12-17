@@ -34,7 +34,7 @@ export class Follow {
         return this;
     }
     /**
-     * `{"tip": seq, "paid": seq or null}`: the credit after the update `after` that paid the invoice.
+     * `{"tip": seq, "paid": {"seq": seq, "by_quorum": bool} or null}`: the credit after the update `after` that paid the invoice.
      * @param {string} deposit_id
      * @param {string} payment_hash
      * @param {number} amount_msats

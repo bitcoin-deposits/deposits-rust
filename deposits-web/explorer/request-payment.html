@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-L9za46pgIvvffuUE3DQgHSRMnm7nPuXVyMiorhaKY7M=' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-pa60SpSbn1RayURV2RTLQgBsfIZteHpstPU19srAFWQ=' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Request to Pay · deposits</title>
   <style>
@@ -316,10 +316,12 @@ function creditPublished() {
   $('status').textContent = 'A credit for this invoice was published. It is NOT verified here, and anyone can publish one. ' + HOW_TO_CHECK;
 }
 
-function setPaid(seq) {
+function setPaid({ seq, by_quorum }) {
   stopWatch();
-  $('status').className = 'status paid';
-  $('status').textContent = `Paid: the ledger's quorum signed for it, in update ${seq}.`;
+  $('status').className = by_quorum ? 'status paid' : 'status';
+  $('status').textContent = by_quorum
+    ? `Paid: the ledger's quorum signed for it, in update ${seq}.`
+    : `The operator says it was paid, in update ${seq}. Only his word stands behind it: this ledger had no quorum to sign for it.`;
   $('qr-wrap').style.display = 'none'; $('r-invoice').style.display = 'none'; $('copy').style.display = 'none';
 }
 
@@ -350,8 +352,8 @@ function watchPayment(deposit, paymentHash, amountMsats, chain = null, after = n
       await chain.advance();
       if (watching !== me) return;
       if (chain.refused()) { stopWatch(); return unverifiable(); }
-      const seq = chain.paid(deposit, paymentHash.toLowerCase(), amountMsats, after);
-      if (seq !== null) return setPaid(seq);
+      const paid = chain.paid(deposit, paymentHash.toLowerCase(), amountMsats, after);
+      if (paid) return setPaid(paid);
     } while (more);
     checking = false;
   };

@@ -133,8 +133,21 @@ pub(crate) fn with_vault(
     collateral: u64,
 ) -> Chain {
     let mut c = Chain::open(by, name, amount, collateral);
+    seat_vault(net, &mut c, by, members, expiry, (amount, collateral));
+    c
+}
+
+/// Its first quorum, and the vault it holds.
+pub(crate) fn seat_vault(
+    net: &TestNet,
+    c: &mut Chain,
+    by: &Keypair,
+    members: &[(Keypair, String)],
+    expiry: u32,
+    (amount, collateral): (u64, u64),
+) {
     for (m, lid) in members {
-        let op = add(&c, by, m, lid, None);
+        let op = add(c, by, m, lid, None);
         c.push(by, op, 20, &[]);
     }
     let spec = VaultSpec {
@@ -166,7 +179,6 @@ pub(crate) fn with_vault(
     );
     let signers: Vec<&Keypair> = members.iter().map(|(m, _)| m).collect();
     c.push(by, op, 21, &signers);
-    c
 }
 
 /// The confiscation of `vault` and of `also`, `sats` in a lottery's output, confirmed.

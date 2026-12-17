@@ -1,7 +1,7 @@
 //! `deposits-audit/tests/fixtures/invoice_chain.json`: a ledger's chain up to when an invoice was made,
 //! and what may come after it, for whoever says "paid" of one (`deposits_audit::follow`, the explorer).
 
-use super::acquisition_tests::{kp, with_vault};
+use super::acquisition_tests::{kp, seat_vault, with_vault};
 use super::bridge_tests::{funded, START};
 use super::test_net::{Chain, TestNet};
 use bitcoin::secp256k1::Keypair;
@@ -80,8 +80,29 @@ async fn the_invoice_chain_fixture() {
         ("refused: its operator signed another there", [paid.clone(), more].concat()),
         ("refused: a member disputes it", [paid, after(&[(&a, enter(tip), &[])])].concat()),
     ];
+    // a ledger that has no quorum, where its operator's is the only signature
+    let mut alone = Chain::open(&op, "bcrt1qalone", 20_000_000_000, 30_000_000_000);
+    let theirs = funded(&mut alone, &op, &kp(40), &[]);
+    assert_eq!(theirs, shop);
+    let begun = alone.updates.len();
+    let pays = |cosigners: &[&Keypair]| {
+        let mut c = alone.clone();
+        c.push(&op, credit(shop, 7, PRICE, START), 32, cosigners);
+        c
+    };
+    let mut seated = pays(&[]);
+    seat_vault(&net, &mut seated, &op, &seats, 5000, (20_000_000_000, 30_000_000_000));
+    let word = [
+        ("word: no quorum", pays(&[])),
+        ("word: strangers' cosignatures", pays(&[&kp(51), &kp(52), &kp(53)])),
+        ("word: a quorum only after the credit", seated),
+    ]
+    .map(|(name, c)| (name, c.updates[begun..].to_vec()));
+    let named = |cases: &[(&str, Vec<SignedLedgerUpdate>)]| -> Vec<Value> {
+        cases.iter().map(|(name, updates)| json!({ "name": name, "updates": blobs(updates) })).collect()
+    };
     let got = json!({
-        "description": "Written by deposits-node's the_invoice_chain_fixture (WRITE_FIXTURE=1). chain: a ledger up to when the invoice was made; each case: what was published after it.",
+        "description": "Written by deposits-node's the_invoice_chain_fixture (WRITE_FIXTURE=1). chain: a ledger up to when the invoice was made; each case: what was published after it. alone: the same of a ledger without a quorum, where only its operator's word stands behind a credit.",
         "ledger_id": hex::encode(chain.id),
         "deposit_id": hex::encode(shop),
         "payment_hash": hex::encode([7; 32]),
@@ -89,7 +110,13 @@ async fn the_invoice_chain_fixture() {
         "amount_msats": PRICE,
         "tip": tip,
         "chain": blobs(&chain.updates),
-        "cases": cases.iter().map(|(name, updates)| json!({ "name": name, "updates": blobs(updates) })).collect::<Vec<_>>(),
+        "cases": named(&cases),
+        "alone": {
+            "ledger_id": hex::encode(alone.id),
+            "tip": alone.updates[begun - 1].sequence_number,
+            "chain": blobs(&alone.updates),
+            "cases": named(&word),
+        },
     });
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../deposits-audit/tests/fixtures/invoice_chain.json");
     if std::env::var_os("WRITE_FIXTURE").is_some() {

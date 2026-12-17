@@ -69,7 +69,8 @@ test.describe('request-payment page', () => {
 test.describe('an invoice is paid', () => {
   const f = JSON.parse(readFileSync(new URL('../../../../deposits-audit/tests/fixtures/invoice_chain.json', import.meta.url), 'utf8'));
   const seqOf = (blob) => {  // the update's sequence, TLV tag 5 of eight bytes or fewer, by its place here
-    const all = [...f.chain, ...f.cases.flatMap(c => c.updates)];
+    const a = f.alone, own = a.cases.find(c => c.updates.includes(blob));
+    if (own || a.chain.includes(blob)) return own ? a.tip + 1 + own.updates.indexOf(blob) : a.chain.indexOf(blob);
     const i = f.chain.indexOf(blob);
     if (i >= 0) return i;
     const c = f.cases.find(c => c.updates.includes(blob));
@@ -80,8 +81,8 @@ test.describe('an invoice is paid', () => {
   const status = (page) => page.locator('#status');
 
   // A relay that holds `held`, and shows `then` once the invoice is out. `cut`: it never ends a whole read.
-  async function shop(page, then, { cut = false, hash = f.payment_hash } = {}) {
-    let held = f.chain.map(event);
+  async function shop(page, then, { cut = false, hash = f.payment_hash, of = f } = {}) {
+    let held = of.chain.map(event);
     const live = [];
     await page.routeWebSocket(/127\.0\.0\.1:7777/, (ws) => ws.onMessage((m) => {
       const [type, id, filter] = JSON.parse(m);
@@ -94,7 +95,7 @@ test.describe('an invoice is paid', () => {
       if (!cut || named) ws.send(JSON.stringify(['EOSE', id]));
     }));
     await page.route('**/api/request-payment?*', (r) => r.fulfill({ json: { pr: 'lnbc1x', attestations: { payment_hash: hash } } }));
-    await page.goto(`/request-payment.html#ledger=${f.ledger_id}&deposit=${f.deposit_id}&amount=${f.amount_msats / 1000}&relay=ws://127.0.0.1:7777`);
+    await page.goto(`/request-payment.html#ledger=${of.ledger_id}&deposit=${f.deposit_id}&amount=${f.amount_msats / 1000}&relay=ws://127.0.0.1:7777`);
     await expect(page.locator('#result')).toHaveClass(/show/, { timeout: 15_000 });
     if (!cut) await expect(status(page)).toHaveText(/waiting/);  // the chain was verified
     const events = then.map((b, i) => event(b, 5_000 + i));
@@ -114,6 +115,13 @@ test.describe('an invoice is paid', () => {
     await page.waitForTimeout(1500);
     await expect(status(page)).not.toHaveText(/^Paid/);
     await expect(status(page)).not.toHaveClass(/paid/);
+  });
+
+  for (const c of f.alone.cases) test(c.name, async ({ page }) => {
+    await shop(page, c.updates, { of: f.alone });
+    await expect(status(page)).toHaveText(/^The operator says .*Only his word .*no quorum/);
+    await expect(status(page)).not.toHaveClass(/paid/);
+    await expect(page.locator('#qr-wrap')).toBeHidden();
   });
 
   test("unpaid: the payment is on the chain from before the invoice", async ({ page }) => {
