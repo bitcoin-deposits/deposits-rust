@@ -19,8 +19,9 @@ block 45d52533637ddc272a93a81e3847e8ec50fd51cfc76fdcf96acbe124d21b5854 150
 block b78a5fa67f190c37fa7d1ba0d73b7e9a47831c061f58433212ff20c66e4c018d 160
 block fd1d5c5e90b8bfe3a312f1a09a75f87b05634170415300dc15fff82f1e51600d 230
 block c25d46fe4d2fa94296ead9e0d678a04842df3720c22173746ec0ef64300f0f1c 240
-# The migration output, as the verifier's own chain holds it: output txid vout block_hash script sats.
+# The migration output and the vault the source's QuorumBegin declares, of one transaction, as the verifier's own chain holds it: output txid vout block_hash script sats.
 output c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3 1 45d52533637ddc272a93a81e3847e8ec50fd51cfc76fdcf96acbe124d21b5854 51515151515151515151515151515151515151515151515151515151515151515151 5900
+output c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3 0 45d52533637ddc272a93a81e3847e8ec50fd51cfc76fdcf96acbe124d21b5854 5120ea5882f1c3ecc230a2f0141adfc7c299efd3a0fefe9d63271db00f73c06bc80e 39000
 terms 72
 produce 11 11
 produce 10 none

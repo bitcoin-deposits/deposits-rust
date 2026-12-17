@@ -237,6 +237,20 @@ async fn an_honest_operator_is_not_framed() {
     }
 }
 
+/// A seated member cosigns an offer its operator never made, naming an address somebody else was paid
+/// at. Nobody paid the operator, and its signature is not on the offer (DEP-10): no evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_is_not_convicted_of_a_payment_between_strangers() {
+    let mut w = World::new().await;
+    let payee = kp(88).x_only_public_key().0;
+    w.address = Address::p2tr(&Secp256k1::new(), payee, None, Network::Regtest);
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    let mut p = w.proof(&kp(11), paid, 9000);
+    sign_offer_evidence(&mut p, &kp(1), &kp(11), false);
+    assert!(!w.receives(&p).await, "a payment between strangers");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_payment_never_credited_still_convicts() {
     let w = World::new().await;

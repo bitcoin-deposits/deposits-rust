@@ -103,6 +103,11 @@ impl<'de> Deserialize<'de> for OneReading {
     }
 }
 
+/// An array of texts; null is absent, as for every optional field.
+fn null_or_texts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
 impl<'de> Deserialize<'de> for FraudProof {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
@@ -380,6 +385,14 @@ pub enum FraudEvidence {
         /// The receiver's signed update (TLV hex) its own `service_response_blocks` or more
         /// after that block; the deadline is never carried (the verifier reads the receiver's terms).
         proof_update: String,
+        /// The source ledger's updates (TLV hex), or none: for a verifier whose relays withhold
+        /// them. No part of the proof's hash; what they prove is judged, not believed.
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "null_or_texts"
+        )]
+        source_chain: Vec<String>,
     },
 
     /// DEP-06 §Confiscation obligations (proof 11).
@@ -829,6 +842,12 @@ pub trait BlockOracle {
     fn output_in_block(&self, _txid: &[u8; 32], _vout: u32, _block_hash: &[u8; 32]) -> ChainOutput {
         ChainOutput::Unread("this verifier reads no transactions".into())
     }
+
+    /// Output `vout` of `txid` in whichever block of the verifier's best chain holds it; `Absent`
+    /// when none does (unknown, or still unconfirmed).
+    fn output_confirmed(&self, _txid: &[u8; 32], _vout: u32) -> ChainOutput {
+        ChainOutput::Unread("this verifier reads no transactions".into())
+    }
 }
 
 /// What the verifier's own chain says of an output a proof names.
@@ -946,10 +965,8 @@ fn cosigners_of_operator(
 )> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
-    let mut chain: Vec<&crate::types::SignedLedgerUpdate> = history
-        .iter()
-        .filter(|u| u.sequence_number <= seq)
-        .collect();
+    let mut chain: Vec<&crate::types::SignedLedgerUpdate> =
+        history.iter().filter(|u| u.sequence_number <= seq).collect();
     chain.sort_by_key(|u| u.sequence_number);
     let first = chain.first().filter(|u| u.sequence_number == 0)?;
     let mut operator = first.operator_id;
@@ -987,10 +1004,8 @@ fn check_cosigner(
     if proof.ledger_id != hex::encode(pu.ledger_id) {
         return Err("the proof names another ledger".into());
     }
-    let (operator, seats) =
-        cosigners_of_operator(history, pu.sequence_number, height).ok_or_else(|| {
-            Unproven::NoVerdict("the ledger's chain is not held from its start".into())
-        })?;
+    let (operator, seats) = cosigners_of_operator(history, pu.sequence_number, height)
+        .ok_or_else(|| Unproven::NoVerdict("the ledger's chain is not held from its start".into()))?;
     if !proof
         .accused
         .eq_ignore_ascii_case(&hex::encode(operator.serialize()))
@@ -1024,8 +1039,7 @@ pub fn onchain_credit_seq(
     history
         .iter()
         .filter(|u| {
-            <crate::LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message)
-                .is_ok_and(|op| credits(&op, txid, vout))
+            <crate::LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message).is_ok_and(|op| credits(&op, txid, vout))
         })
         .map(|u| u.sequence_number)
         .min()
@@ -1429,6 +1443,7 @@ pub fn verify_inactive_quorum_member(
         defrauded_updates,
         None,
         block_oracle,
+        &|_: &str| None,
         authorizer,
     )
 }
@@ -1442,6 +1457,7 @@ pub fn verify_inactive_quorum_member_rooted(
     defrauded_updates: &[crate::types::SignedLedgerUpdate],
     defrauded_root: Option<&crate::types::LedgerState>,
     block_oracle: &dyn BlockOracle,
+    ledgers: &dyn LedgerProvider,
     authorizer: &impl crate::types::Authorizer,
 ) -> Result<(), String> {
     use crate::messages::LedgerOperation;
@@ -1539,6 +1555,7 @@ pub fn verify_inactive_quorum_member_rooted(
         id: String,
         chain: Vec<SignedLedgerUpdate>,
         root: Option<&'r crate::types::LedgerState>,
+        outer: &'r dyn LedgerProvider,
     }
     impl LedgerProvider for Defrauded<'_> {
         fn ledger_history(&self, lid: &str) -> Option<Vec<SignedLedgerUpdate>> {
@@ -1551,11 +1568,22 @@ pub fn verify_inactive_quorum_member_rooted(
                 None
             }
         }
+        fn source_chains(
+            &self,
+            id: &[u8; 32],
+            carried: &[SignedLedgerUpdate],
+        ) -> Vec<Vec<SignedLedgerUpdate>> {
+            self.outer.source_chains(id, carried)
+        }
+        fn vault_script(&self, qb: &SignedLedgerUpdate) -> Result<Vec<u8>, Unproven> {
+            self.outer.vault_script(qb)
+        }
     }
     let provider = Defrauded {
         id: original_proof.ledger_id.clone(),
         chain: chain.clone(),
         root: defrauded_root,
+        outer: ledgers,
     };
     verify_fraud_evidence(original_proof, &provider, block_oracle, authorizer)
         .map_err(|e| format!("the original proof does not verify: {e}"))?;
@@ -3769,11 +3797,17 @@ pub fn judge_uncredited_onchain(
         .ok_or_else(|| format!("proof_sequence {} not in accused history", proof_sequence))?;
 
     // (2) who cosigned, before anything is asked of the chain.
-    check_cosigner(accused_history, proof, &cosigner_pk, proof_update, None)?;
+    check_cosigner(
+        accused_history,
+        proof,
+        &cosigner_pk,
+        proof_update,
+        None,
+    )?;
 
     // (3) no OnchainCredit for this (txid, vout) at seq <= proof_sequence, batched ones included.
-    if let Some(seq) =
-        onchain_credit_seq(accused_history, &txid_bytes, *vout).filter(|seq| seq <= proof_sequence)
+    if let Some(seq) = onchain_credit_seq(accused_history, &txid_bytes, *vout)
+        .filter(|seq| seq <= proof_sequence)
     {
         return Err(format!(
             "OnchainCredit found at seq {} — operator did credit, not fraud",
@@ -3796,14 +3830,10 @@ pub fn judge_uncredited_onchain(
         return Err("the payment does not pay the offer's address".into());
     }
     if sats != *amount_sats {
-        return Err(
-            format!("the payment is {sats} sats, not the {amount_sats} the proof states").into(),
-        );
+        return Err(format!("the payment is {sats} sats, not the {amount_sats} the proof states").into());
     }
     if sats < least {
-        return Err(
-            format!("the payment is {sats} sats, below the offer's minimum {least}").into(),
-        );
+        return Err(format!("the payment is {sats} sats, below the offer's minimum {least}").into());
     }
     if confirmed > *deadline_block {
         return Err(format!(
@@ -3988,6 +4018,7 @@ pub fn uncredited_migration_proof(
             source_qb_update: hex::encode(qu.tlv_encode()),
             proof_update: hex::encode(pu.tlv_encode()),
             confirmed_at_block_hash: confirmed_block_hash,
+            source_chain: Vec::new(),
         },
     })
 }
@@ -4020,6 +4051,7 @@ fn obligation_context(
 ) -> Result<
     (
         crate::types::MigrationEvidence,
+        crate::types::AcceptState,
         Vec<crate::types::SignedLedgerUpdate>,
     ),
     String,
@@ -4044,7 +4076,7 @@ fn obligation_context(
     {
         return Err("the migration was not dangling at the custody change".into());
     }
-    Ok((ev, prefix))
+    Ok((ev, a, prefix))
 }
 
 /// What an obligation's evidence owes: the entries, and the payment (txid, vout) or migration
@@ -4065,7 +4097,7 @@ fn obligation_owed(
     notice: &[u8],
     qb: &[u8],
     uncredited_proof: &str,
-    oracle: Option<&dyn BlockOracle>,
+    oracle: Option<(&dyn BlockOracle, &dyn LedgerProvider)>,
 ) -> Result<Owed, String> {
     if !uncredited_proof.is_empty() {
         let proof: FraudProof =
@@ -4091,7 +4123,7 @@ fn obligation_owed(
             .cloned()
             .collect();
         prefix.sort_by_key(|u| u.sequence_number);
-        if let Some(o) = oracle {
+        if let Some((o, _)) = oracle {
             sats = verify_uncredited_onchain(&proof, &prefix, o).map_err(|e| {
                 format!("the payment proof does not verify before the custody change: {e}")
             })?;
@@ -4113,7 +4145,20 @@ fn obligation_owed(
             prefix,
         });
     }
-    let (ev, prefix) = obligation_context(history, acquire, notice, qb)?;
+    let (ev, accept, prefix) = obligation_context(history, acquire, notice, qb)?;
+    // The producer's own pass reads no chain: what it makes is verified before it goes out.
+    if let Some((o, l)) = oracle {
+        migration_fault(
+            &accept,
+            &ev,
+            &|vout| migration_output(o, &ev, vout),
+            &|qb| l.vault_script(qb),
+        )
+        .map_err(|e| match e {
+            Unproven::Invalid(e) => format!("the migration was not owed: {e}"),
+            e => e.to_string(),
+        })?;
+    }
     Ok(Owed {
         entries: ev.migrated,
         txid: ev.txid,
@@ -4266,14 +4311,15 @@ pub fn recorded_payments(
         })
         .collect();
     let since = |seq: u64| vault.is_none_or(|v| seq > v);
-    let record =
-        |u: &crate::types::SignedLedgerUpdate| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::ObligationRecord {
-                uncredited_proof: Some(json),
-                ..
-            }) => Some(json),
-            _ => None,
-        };
+    let record = |u: &crate::types::SignedLedgerUpdate| match LedgerOperation::tlv_decode(
+        &u.message,
+    ) {
+        Ok(LedgerOperation::ObligationRecord {
+            uncredited_proof: Some(json),
+            ..
+        }) => Some(json),
+        _ => None,
+    };
     let mut out: Vec<Vec<u8>> = history
         .iter()
         .filter(|u| u.sequence_number < acquired && since(u.sequence_number))
@@ -4388,6 +4434,7 @@ pub fn verify_unhonoured_obligation(
     history: &[crate::types::SignedLedgerUpdate],
     forks: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
+    ledgers: &dyn LedgerProvider,
 ) -> Result<(), String> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
@@ -4443,7 +4490,7 @@ pub fn verify_unhonoured_obligation(
         &hex::decode(source_notice_update).map_err(|e| e.to_string())?,
         &hex::decode(source_qb_update).map_err(|e| e.to_string())?,
         uncredited_proof,
-        Some(block_oracle),
+        Some((block_oracle, ledgers)),
     )?;
     let prefix = &owed.prefix;
     let vault = prefix
@@ -4489,7 +4536,9 @@ pub fn verify_unhonoured_obligation(
     }
     let begun = acquirer_quorum_begin(history, au.sequence_number)
         .filter(|b| b.sequence_number < pu.sequence_number)
-        .ok_or("the accused has begun no quorum before the proof update: no residue is due yet")?;
+        .ok_or(
+            "the accused has begun no quorum before the proof update: no residue is due yet",
+        )?;
     if ph < residue_due(ah, srb, begun.block_height) {
         return Err(format!(
             "the proof update is fewer than {} blocks after the accused's QuorumBegin",
@@ -4556,20 +4605,175 @@ pub fn check_uncredited_record(
     Ok(proof)
 }
 
+/// DEP-06 §Migration evidence, the one rule of who builds, cosigns or judges what rests on a
+/// source's notice and `QuorumBegin` (`ev`, already bound to one another): the height at which they
+/// migrated to `accept`, or why they did not. Anyone can sign such a pair on a ledger of its own, so
+/// nothing in it counts but what the accept and the chain bear out:
+/// - the source is the one the accept names, the notice's manifest the one it hashes, the migrated
+///   entries are of that manifest, each deposit once, within the accepted total, before it expired;
+/// - the output (`read`, by its number) pays the accept's address exactly the entries and the
+///   premium;
+/// - the same transaction pays the vault the `QuorumBegin` declares under its signer's own key
+///   (`vault_script`): without it a real migration's output could be signed for again, by anyone,
+///   with other amounts.
+///
+/// Mirrors cl-deposits' `fr:migration-fault`; vector `migration_evidence.json`.
+pub fn migration_fault(
+    accept: &crate::types::AcceptState,
+    ev: &crate::types::MigrationEvidence,
+    read: &dyn Fn(u32) -> Result<(u32, Vec<u8>, u64), Unproven>,
+    vault_script: &dyn Fn(&crate::types::SignedLedgerUpdate) -> Result<Vec<u8>, Unproven>,
+) -> Result<u32, Unproven> {
+    use bitcoin::hashes::{sha256, Hash};
+    if ev.migrated.is_empty() || !ev.has_vout {
+        return Err("the source's QuorumBegin migrates nothing".into());
+    }
+    if accept.source.is_some_and(|s| s != ev.qb_update.ledger_id) {
+        return Err("the updates are not of the source ledger the accept names".into());
+    }
+    let digest = sha256::Hash::hash(&crate::messages::encode_manifest(&ev.offered)).to_byte_array();
+    if ev.offered.is_empty()
+        || ev.manifest_hash != accept.manifest_hash
+        || digest != accept.manifest_hash
+    {
+        return Err("the notice does not carry the manifest the accept is for".into());
+    }
+    if !ev.migrated.iter().all(|m| {
+        ev.offered
+            .iter()
+            .any(|o| o.deposit_id == m.deposit_id && o.descriptor == m.descriptor)
+    }) {
+        return Err("the QuorumBegin migrates deposits the accepted manifest does not list".into());
+    }
+    if ev
+        .migrated
+        .windows(2)
+        .any(|w| w[0].deposit_id >= w[1].deposit_id)
+    {
+        return Err("the migrated deposits are not in ascending order".into());
+    }
+    let owed = ev
+        .migrated
+        .iter()
+        .fold(ev.premium.unwrap_or(0), |a, m| a.saturating_add(m.amount));
+    if owed > accept.total {
+        return Err("the migration exceeds the accepted total".into());
+    }
+    if ev.qb_update.block_height >= accept.expires {
+        return Err("the accept had expired when the source rotated".into());
+    }
+    let vault = vault_script(&ev.qb_update)?;
+    let (height, script, sats) = read(ev.vout)?;
+    if script != accept.spk {
+        return Err("the rotation's migration output does not pay the accept's exit_address".into());
+    }
+    if sats != owed / 1000 {
+        return Err(format!(
+            "the rotation's migration output is {sats} sats, not the {} of its entries and premium",
+            owed / 1000
+        )
+        .into());
+    }
+    match read(ev.vault_vout) {
+        Ok((_, script, _)) if script == vault => Ok(height),
+        Err(Unproven::NoVerdict(e)) => Err(Unproven::NoVerdict(e)),
+        _ => {
+            Err("the transaction does not pay the vault the source's QuorumBegin declares".into())
+        }
+    }
+}
+
+/// [`migration_fault`]'s reading of `ev`'s transaction in whichever block holds it.
+pub fn migration_output(
+    oracle: &dyn BlockOracle,
+    ev: &crate::types::MigrationEvidence,
+    vout: u32,
+) -> Result<(u32, Vec<u8>, u64), Unproven> {
+    match oracle.output_confirmed(&ev.txid, vout) {
+        ChainOutput::Paid {
+            height,
+            script,
+            sats,
+        } => Ok((height, script, sats)),
+        ChainOutput::Absent | ChainOutput::NoBlock(_) => {
+            Err("the migration output is not confirmed".into())
+        }
+        ChainOutput::Unread(e) => Err(Unproven::NoVerdict(format!(
+            "the migration output {}:{vout} was not read: {e}",
+            hex::encode(ev.txid)
+        ))),
+    }
+}
+
+/// The most hex of a source ledger's chain a proof we make carries: a relay takes events up to
+/// 70 kB, and a proof it refuses convicts nobody.
+const CARRIED_CHAIN_HEX: usize = 40_000;
+
+impl FraudProof {
+    /// This migration proof with `chain`, its source ledger's updates, beside it, for judges whose
+    /// relays withhold that ledger; unchanged when they are too long.
+    pub fn with_source_chain(mut self, chain: &[crate::types::SignedLedgerUpdate]) -> Self {
+        use crate::tlv::TlvEncode;
+        let hexes: Vec<String> = chain.iter().map(|u| hex::encode(u.tlv_encode())).collect();
+        if let FraudEvidence::UncreditedMigration { source_chain, .. } = &mut self.evidence {
+            if hexes.iter().map(String::len).sum::<usize>() <= CARRIED_CHAIN_HEX {
+                *source_chain = hexes;
+            }
+        }
+        self
+    }
+}
+
+/// The most updates of a source ledger's chain a proof may carry.
+pub const MAX_SOURCE_CHAIN: usize = 10_000;
+
+/// Where `updates` stand on `chains`, each a ledger's verified chain: on one of them, or off it (a
+/// chain that reaches past them holds another in the place of one), or not told, none reaching
+/// that far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnChain {
+    On,
+    Off,
+    Unknown,
+}
+
+pub fn on_source_chain(
+    chains: &[Vec<crate::types::SignedLedgerUpdate>],
+    updates: &[&crate::types::SignedLedgerUpdate],
+) -> OnChain {
+    let at = |c: &[crate::types::SignedLedgerUpdate], u: &crate::types::SignedLedgerUpdate| {
+        c.iter()
+            .find(|x| x.sequence_number == u.sequence_number)
+            .map(|x| x.chain_hash() == u.chain_hash())
+    };
+    if chains
+        .iter()
+        .any(|c| updates.iter().all(|u| at(c, u) == Some(true)))
+    {
+        OnChain::On
+    } else if chains
+        .iter()
+        .any(|c| updates.iter().all(|u| at(c, u).is_some()))
+    {
+        OnChain::Off
+    } else {
+        OnChain::Unknown
+    }
+}
+
 /// Verify an `UncreditedOnchainPayment` claim with DEP-20 §8.3 migration evidence.
 ///
-/// Checks: the notice and the QuorumBegin are the same source operator's signed updates on one
-/// ledger, the notice first; the notice's accept is the accused's signed `DormancyAccept` on the
-/// proof's ledger, over the notice's manifest, unexpired at the QuorumBegin; the QuorumBegin
-/// migrates entries of that manifest to the accused; its rotation is in the block
-/// `confirmed_at_block_hash` of the verifier's chain, its output `migration_vout` paying the
-/// accept's `exit_address` the migrated total and the premium (DEP-20 §8.3); the accused signed `proof_sequence` at least
-/// `service_response_blocks` later; and some migrated entry has no matching credit (deposit,
-/// exact amount, rotation txid and `migration_vout`) at or before `proof_sequence`.
+/// The accused (receiver) has a `DormancyAccept` on its ledger, which the source's notice carries;
+/// the source's `QuorumBegin` consumed that notice and migrated entries of the accepted manifest to
+/// the accused, as the verifier's own chain bears out ([`migration_fault`]); both are on the source
+/// ledger's verified chain, the ledger the accept names; and the accused signed `proof_update` (in
+/// its history) at least its own `service_response_blocks` after the payment, with no
+/// `MigrationCredit` of it by then.
 pub fn verify_uncredited_migration(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
     block_oracle: &dyn BlockOracle,
+    ledgers: &dyn LedgerProvider,
 ) -> Result<(), String> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
@@ -4579,141 +4783,111 @@ pub fn verify_uncredited_migration(
         source_qb_update,
         proof_update,
         confirmed_at_block_hash,
+        source_chain,
     } = &proof.evidence
     else {
         return Err("verify_uncredited_migration: wrong evidence type".into());
     };
-    let decode = |h: &str, what: &str| -> Result<(SignedLedgerUpdate, LedgerOperation), String> {
-        let u =
-            SignedLedgerUpdate::tlv_decode(&hex::decode(h).map_err(|e| format!("{what}: {e}"))?)
-                .map_err(|e| format!("{what}: {e:?}"))?;
-        u.verify_operator_signature()
-            .map_err(|e| format!("{what}: {e}"))?;
-        let op = LedgerOperation::tlv_decode(&u.message).map_err(|e| format!("{what}: {e:?}"))?;
-        Ok((u, op))
+    let bytes = |h: &str, what: &str| hex::decode(h).map_err(|e| format!("{what}: {e}"));
+    let id: [u8; 32] = bytes(&proof.ledger_id, "ledger_id")?
+        .try_into()
+        .map_err(|_| "ledger_id is not 32 bytes")?;
+    let ours = |u: &SignedLedgerUpdate| {
+        accused_history
+            .iter()
+            .any(|h| h.sequence_number == u.sequence_number && h.chain_hash() == u.chain_hash())
     };
-    let (nu, notice) = decode(source_notice_update, "source notice")?;
-    let (qu, qb) = decode(source_qb_update, "source QuorumBegin")?;
-    if nu.operator_id != qu.operator_id
-        || nu.ledger_id != qu.ledger_id
-        || nu.sequence_number >= qu.sequence_number
-    {
-        return Err("the notice and QuorumBegin are not one source ledger's, in order".into());
+    let ev = crate::types::migration_evidence(
+        &id,
+        &bytes(source_notice_update, "source notice")?,
+        &bytes(source_qb_update, "source QuorumBegin")?,
+    )?;
+    let au = &ev.accept_update;
+    let accept = LedgerOperation::tlv_decode(&au.message)
+        .ok()
+        .and_then(|op| crate::types::AcceptState::of(&op))
+        .filter(|_| {
+            au.verify_operator_signature().is_ok()
+                && hex::encode(au.operator_id.serialize()) == proof.accused
+        })
+        .ok_or("the notice carries no DormancyAccept of the accused's")?;
+    if !ours(au) {
+        return Err("the accept is not in the accused's history".into());
     }
-    let LedgerOperation::DormancyNotice {
-        migration_receiver: Some(receiver),
-        manifest_hash: Some(manifest_hash),
-        migration_manifest: offered,
-        dormancy_accept: Some(accept_bytes),
-        premium,
-        ..
-    } = notice
-    else {
-        return Err("the source notice names no migration".into());
-    };
-    let au = SignedLedgerUpdate::tlv_decode(&accept_bytes).map_err(|e| format!("accept: {e:?}"))?;
-    au.verify_operator_signature()
-        .map_err(|e| format!("accept: {e}"))?;
-    let Ok(LedgerOperation::DormancyAccept {
-        manifest_hash: accept_hash,
-        expires_at_height,
-        exit_address,
-        ..
-    }) = LedgerOperation::tlv_decode(&au.message)
-    else {
-        return Err("the notice's accept is not a DormancyAccept".into());
-    };
-    let accused = hex::encode(au.operator_id.serialize());
-    if au.operator_id != receiver
-        || accused != proof.accused
-        || hex::encode(au.ledger_id) != proof.ledger_id
-    {
-        return Err("the accept is not the accused's, on the proof's ledger".into());
-    }
-    if accept_hash != manifest_hash {
-        return Err("the accept is for another manifest".into());
-    }
-    let LedgerOperation::QuorumBegin {
-        migration_manifest,
-        migration_receiver,
-        migration_vout: Some(vout),
-        new_outpoint_txid,
-        ..
-    } = qb
-    else {
-        return Err("the source QuorumBegin records no migration".into());
-    };
-    if migration_receiver != Some(receiver) || migration_manifest.is_empty() {
-        return Err("the source QuorumBegin migrates to someone else".into());
-    }
-    if !migration_manifest
-        .iter()
-        .all(|m| offered.iter().any(|o| o.deposit_id == m.deposit_id))
-    {
-        return Err("the QuorumBegin migrates deposits the accepted manifest does not list".into());
-    }
-    if qu.block_height >= expires_at_height {
-        return Err("the accept had expired when the source rotated".into());
+    if !ev.to_us {
+        return Err("the source QuorumBegin migrates nothing to the accused".into());
     }
     // The proof update: the accused's signature, its ledger, and in its history (an update
-    // that is not is equivocation, a separate proof). Its signed header dates it.
-    let pu = SignedLedgerUpdate::tlv_decode(
-        &hex::decode(proof_update).map_err(|e| format!("proof update: {e}"))?,
-    )
-    .map_err(|e| format!("proof update: {e:?}"))?;
+    // that is not is equivocation, a separate proof). Its signed header dates it (DEP-02).
+    let pu = SignedLedgerUpdate::tlv_decode(&bytes(proof_update, "proof update")?)
+        .map_err(|e| format!("proof update: {e:?}"))?;
     pu.verify_operator_signature()
         .map_err(|e| format!("proof update: {e}"))?;
     if pu.operator_id != au.operator_id || pu.ledger_id != au.ledger_id {
         return Err("the proof update is not the accused's signed update on its ledger".into());
     }
-    if !accused_history
-        .iter()
-        .any(|u| u.sequence_number == pu.sequence_number && u.chain_hash() == pu.chain_hash())
-    {
+    if !ours(&pu) {
         return Err("the proof update is not in the accused's history".into());
     }
-    // DEP-02: dated by its signed height.
+    if migration_credited(
+        &ev.migrated,
+        accused_history,
+        pu.sequence_number,
+        ev.txid,
+        ev.vout,
+    ) {
+        return Err("every migrated deposit was credited — not fraud".into());
+    }
     let ph = pu.block_height;
     // The deadline is the accused's own terms at the accept, never a carried value.
     let srb = governing_service_response_blocks(accused_history, au.sequence_number);
-    // The migration output, from our own chain: the source's signature alone would let it record a
-    // rotation it never made, or date it by any old block.
-    let (confirmed, script, sats) = chain_payment(
-        block_oracle,
-        &new_outpoint_txid,
-        vout,
-        confirmed_at_block_hash,
-        ph.saturating_sub(srb),
+    let confirmed = migration_fault(
+        &accept,
+        &ev,
+        &|vout| {
+            chain_payment(
+                block_oracle,
+                &ev.txid,
+                vout,
+                confirmed_at_block_hash,
+                ph.saturating_sub(srb),
+            )
+        },
+        &|qb| ledgers.vault_script(qb),
     )
     .map_err(|e| e.to_string())?;
-    let owed = migration_manifest
-        .iter()
-        .fold(0u64, |a, m| a.saturating_add(m.amount));
-    if script != exit_address {
-        return Err(
-            "the rotation's migration output does not pay the accept's exit_address".into(),
-        );
-    }
-    if sats != owed.saturating_add(premium.unwrap_or(0)) / 1000 {
-        return Err(format!(
-            "the rotation's migration output is {sats} sats, not the migrated total"
-        ));
-    }
     if i64::from(ph) - i64::from(confirmed) < i64::from(srb) {
         return Err(format!(
             "the proof update is fewer than {srb} blocks (the accused's terms) after {confirmed}"
         ));
     }
-    if migration_credited(
-        &migration_manifest,
-        accused_history,
-        pu.sequence_number,
-        new_outpoint_txid,
-        vout,
+    let carried: Vec<SignedLedgerUpdate> = if source_chain.len() <= MAX_SOURCE_CHAIN {
+        source_chain
+            .iter()
+            .map(|h| {
+                SignedLedgerUpdate::tlv_decode(&bytes(h, "source_chain")?)
+                    .map_err(|e| format!("source_chain: {e:?}"))
+            })
+            .collect::<Result<_, String>>()?
+    } else {
+        Vec::new()
+    };
+    let source = ev.qb_update.ledger_id;
+    match on_source_chain(
+        &ledgers.source_chains(&source, &carried),
+        &[&ev.notice_update, &ev.qb_update],
     ) {
-        return Err("every migrated deposit was credited — not fraud".into());
+        OnChain::On => Ok(()),
+        OnChain::Off => {
+            Err("the notice and QuorumBegin are not on the source ledger's chain".into())
+        }
+        OnChain::Unknown => Err(Unproven::NoVerdict(format!(
+            "the source ledger {}'s chain is not read as far as seq {}",
+            hex::encode(source),
+            ev.qb_update.sequence_number
+        ))
+        .to_string()),
     }
-    Ok(())
 }
 
 // ============================================================================
@@ -4810,6 +4984,26 @@ pub trait LedgerProvider {
     fn ledger_checkpoint(&self, _ledger_id: &str) -> Option<crate::types::LedgerState> {
         None
     }
+    /// The verified chains (DEP-02 §A reader without a replica) of the source ledger a migration
+    /// proof names: what `carried`, the updates the proof brought of it, proves, and the
+    /// verifier's own reading. None: no verdict on such a proof.
+    fn source_chains(
+        &self,
+        _ledger_id: &[u8; 32],
+        _carried: &[crate::types::SignedLedgerUpdate],
+    ) -> Vec<Vec<crate::types::SignedLedgerUpdate>> {
+        Vec::new()
+    }
+    /// The script of the vault `quorum_begin` declares under its signer's key (DEP-03; built in
+    /// deposits-core, `vault_spend::quorum_begin_vault_script`).
+    fn vault_script(
+        &self,
+        _quorum_begin: &crate::types::SignedLedgerUpdate,
+    ) -> Result<Vec<u8>, Unproven> {
+        Err(Unproven::NoVerdict(
+            "this verifier builds no vault script".into(),
+        ))
+    }
 }
 
 impl<F> LedgerProvider for F
@@ -4897,6 +5091,7 @@ pub fn verify_fraud_evidence(
                 &defrauded,
                 root.as_ref(),
                 block_oracle,
+                ledgers,
                 authorizer,
             )?;
         }
@@ -4908,7 +5103,7 @@ pub fn verify_fraud_evidence(
                 )
             })?;
             if matches!(proof.evidence, FraudEvidence::UncreditedMigration { .. }) {
-                verify_uncredited_migration(proof, &accused_history, block_oracle)?;
+                verify_uncredited_migration(proof, &accused_history, block_oracle, ledgers)?;
             } else {
                 verify_uncredited_onchain(proof, &accused_history, block_oracle)?;
             }
@@ -4941,7 +5136,7 @@ pub fn verify_fraud_evidence(
                 )
             })?;
             let forks = ledgers.ledger_forks(&proof.ledger_id);
-            verify_unhonoured_obligation(proof, &accused_history, &forks, block_oracle)?;
+            verify_unhonoured_obligation(proof, &accused_history, &forks, block_oracle, ledgers)?;
         }
         FraudProofType::QuorumExpired => {
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
@@ -5086,6 +5281,7 @@ impl FraudEvidence {
                 source_qb_update,
                 proof_update,
                 confirmed_at_block_hash,
+                source_chain: _,
             } => {
                 out.extend_from_slice(source_notice_update.as_bytes());
                 out.extend_from_slice(source_qb_update.as_bytes());
