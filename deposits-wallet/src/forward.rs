@@ -364,18 +364,140 @@ pub fn read_state<T: serde::de::DeserializeOwned>(
         })
 }
 
-/// Write `state` to `path` and say whether it is on disk: a step that cannot be taken back is
-/// not taken before it is. The caller makes the snapshot and calls this under one lock, or of
-/// two at once the older could land last.
-#[must_use]
-pub fn write_state<T: serde::Serialize>(path: &std::path::Path, state: &T) -> bool {
-    let written = serde_json::to_string_pretty(state)
-        .map_err(std::io::Error::other)
-        .and_then(|json| write_durably(path, json.as_bytes()));
-    if let Err(e) = &written {
-        eprintln!("[STATE] persist to {} failed: {e}", path.display());
+/// A state file, written by a thread of its own, the newest state last.
+///
+/// A disk can take a minute over a sync (one did). Only a step that cannot be taken back waits
+/// for it ([`Disk::written`]); a claim or a settlement never does: it can be made again from what
+/// the ledger and the node have on record, and waiting could cost the money it is for. And no
+/// wait is on a thread the other swaps run on.
+pub struct Disk {
+    shared: Arc<DiskShared>,
+}
+
+struct DiskShared {
+    path: PathBuf,
+    next: Mutex<NextWrite>,
+    wake: std::sync::Condvar,
+    done: tokio::sync::watch::Sender<Written>,
+    /// Held while a write is under way.
+    writing: Mutex<()>,
+    /// `path` is this process's for as long as this is open ([`open_state`]).
+    _ours: Option<std::fs::File>,
+}
+
+#[derive(Default)]
+struct NextWrite {
+    number: u64,
+    state: Option<String>,
+    closed: bool,
+}
+
+/// The last state tried, and the last one that is on disk.
+#[derive(Clone, Copy, Default)]
+struct Written {
+    tried: u64,
+    kept: u64,
+}
+
+/// A state given to [`Disk::write`].
+#[derive(Debug, Clone, Copy)]
+pub struct Ticket(u64);
+
+impl Disk {
+    /// `ours`: what [`open_state`] gave for `path`.
+    pub fn new(path: PathBuf, ours: Option<std::fs::File>) -> Self {
+        let shared = Arc::new(DiskShared {
+            path,
+            next: Mutex::default(),
+            wake: std::sync::Condvar::new(),
+            done: tokio::sync::watch::Sender::new(Written::default()),
+            writing: Mutex::new(()),
+            _ours: ours,
+        });
+        let writer = shared.clone();
+        std::thread::spawn(move || writer.run());
+        Self { shared }
     }
-    written.is_ok()
+
+    /// Have the state `snapshot` takes written. It is taken here, in turn: of two at once the
+    /// older cannot land last.
+    pub fn write<T: serde::Serialize>(&self, snapshot: impl FnOnce() -> T) -> Ticket {
+        let mut next = self.shared.next.lock().unwrap();
+        next.state = Some(serde_json::to_string_pretty(&snapshot()).expect("a state serializes"));
+        next.number += 1;
+        self.shared.wake.notify_one();
+        Ticket(next.number)
+    }
+
+    /// Wait until `t`, or a later state, was written: whether it is on disk.
+    pub async fn written(&self, t: Ticket) -> bool {
+        let mut done = self.shared.done.subscribe();
+        let last = done.wait_for(|w| w.tried >= t.0).await;
+        last.is_ok_and(|w| w.kept >= t.0)
+    }
+
+    /// Wait until everything given to [`Disk::write`] so far was tried.
+    pub async fn idle(&self) {
+        let last = self.shared.next.lock().unwrap().number;
+        self.written(Ticket(last)).await;
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.shared.path
+    }
+
+    /// No write ends while this is held: a disk that has stopped.
+    #[doc(hidden)]
+    pub fn stall(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.shared.writing.lock().unwrap()
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        self.shared.next.lock().unwrap().closed = true;
+        self.shared.wake.notify_one();
+    }
+}
+
+impl DiskShared {
+    fn run(&self) {
+        loop {
+            let (number, state) = {
+                let mut next = self.next.lock().unwrap();
+                loop {
+                    if let Some(state) = next.state.take() {
+                        break (next.number, state);
+                    }
+                    if next.closed {
+                        return;
+                    }
+                    next = self.wake.wait(next).unwrap();
+                }
+            };
+            let began = Instant::now();
+            let written = {
+                let _one = self.writing.lock().unwrap();
+                write_durably(&self.path, state.as_bytes())
+            };
+            if began.elapsed() > Duration::from_secs(5) {
+                eprintln!(
+                    "[STATE] writing {} took {} s: new swaps wait for this disk",
+                    self.path.display(),
+                    began.elapsed().as_secs()
+                );
+            }
+            if let Err(e) = &written {
+                eprintln!("[STATE] persist to {} failed: {e}", self.path.display());
+            }
+            self.done.send_modify(|w| {
+                w.tried = number;
+                if written.is_ok() {
+                    w.kept = number;
+                }
+            });
+        }
+    }
 }
 
 // ─── A route ────────────────────────────────────────────────────────────────
@@ -533,11 +655,9 @@ pub struct Forwarder {
     keys: HashMap<(String, [u8; 16]), Keypair>,
     /// Between the timeouts of leg 2 and of leg 1.
     margin_blocks: u32,
-    state_file: PathBuf,
-    writing: Mutex<()>,
+    pub disk: Disk,
     /// When each route's request was last sent, and how often.
     sent: Mutex<HashMap<String, (Instant, u32)>>,
-    _ours: std::fs::File,
 }
 
 impl Forwarder {
@@ -552,44 +672,46 @@ impl Forwarder {
             routes: Mutex::new(routes.unwrap_or_default()),
             keys,
             margin_blocks,
-            state_file,
-            writing: Mutex::new(()),
+            disk: Disk::new(state_file, Some(ours)),
             sent: Mutex::new(HashMap::new()),
-            _ours: ours,
         })
     }
 
     /// Take up `route`, on disk, before its sender is told to lock: after a restart we must
     /// still know where it goes. Asked again in the same terms (an answer lost on a relay) it is
     /// the route there already is, which is returned.
-    pub fn register(&self, route: Route) -> Result<Route, String> {
+    pub async fn register(&self, route: Route) -> Result<Route, String> {
         let key = route.lock.leg1_script().ok_or("P + T is no point")?;
-        {
+        let known = {
             let mut routes = self.routes.lock().unwrap();
             routes.retain(|_, r| match r.state {
                 RouteState::Requested => r.age_secs() < ROUTE_VALID_SECS,
                 RouteState::Done | RouteState::Failed(_) => r.age_secs() < ROUTE_KEPT_SECS,
                 _ => true,
             });
-            if let Some(r) = routes.values().find(|r| r.same_terms(&route)) {
-                return Ok(r.clone());
+            let known = routes.values().find(|r| r.same_terms(&route)).cloned();
+            if known.is_none() {
+                // The hash is public once asked for: a second request must not redirect the
+                // first, and a hash whose route has run is not locked behind again.
+                if routes.contains_key(&key) {
+                    return Err("a route for this hash already exists".into());
+                }
+                let waiting = |r: &&Route| r.state == RouteState::Requested;
+                if routes.values().filter(waiting).count() >= MAX_REQUESTED {
+                    return Err("too many routes are waiting; try again later".into());
+                }
+                routes.insert(key.clone(), route.clone());
             }
-            // The hash is public once asked for: a second request must not redirect the first,
-            // and a hash whose route has run is not locked behind again.
-            if routes.contains_key(&key) {
-                return Err("a route for this hash already exists".into());
+            known
+        };
+        // Asked again while the first is still being written: its answer waits for the disk too.
+        if !self.disk.written(self.persist()).await {
+            if known.is_none() {
+                self.routes.lock().unwrap().remove(&key);
             }
-            let waiting = |r: &&Route| r.state == RouteState::Requested;
-            if routes.values().filter(waiting).count() >= MAX_REQUESTED {
-                return Err("too many routes are waiting; try again later".into());
-            }
-            routes.insert(key.clone(), route.clone());
-        }
-        if !self.persist() {
-            self.routes.lock().unwrap().remove(&key);
             return Err("the route could not be recorded".into());
         }
-        Ok(route)
+        Ok(known.unwrap_or(route))
     }
 
     /// The routes there is still something to do for.
@@ -599,17 +721,13 @@ impl Forwarder {
         live.map(|(k, r)| (k.clone(), r.clone())).collect()
     }
 
-    /// Put the routes on disk. A step that cannot be taken back is not taken before they are.
-    #[must_use]
-    fn persist(&self) -> bool {
-        let _one = self.writing.lock().unwrap();
-        let routes = self.routes.lock().unwrap().clone();
-        write_state(&self.state_file, &routes)
+    /// Have the routes written. A step that cannot be taken back waits until they are.
+    fn persist(&self) -> Ticket {
+        self.disk.write(|| self.routes.lock().unwrap().clone())
     }
 
-    /// Move a route on, and say whether that is on disk.
-    #[must_use]
-    fn set(&self, key: &str, state: RouteState) -> bool {
+    /// Move a route on, and have that written.
+    fn set(&self, key: &str, state: RouteState) -> Ticket {
         if let Some(r) = self.routes.lock().unwrap().get_mut(key) {
             r.state = state;
         }
@@ -704,9 +822,9 @@ async fn step<L: LedgerSide>(
             return Ok(());
         };
         now = leg2;
-        if !state.set(key, now.clone()) {
+        if !state.disk.written(state.set(key, now.clone())).await {
             // Not on disk, so not sent: after a restart we would lock a second time.
-            let _ = state.set(key, RouteState::Requested);
+            state.set(key, RouteState::Requested);
             return Err("leg 2 could not be recorded, and is not sent".into());
         }
         eprintln!(
@@ -727,7 +845,7 @@ async fn step<L: LedgerSide>(
         match ledgers.outcome(&route.dest, leg2).await {
             LockOutcome::Pending | LockOutcome::Unread => return Ok(()),
             LockOutcome::Failed => {
-                let _ = state.set(key, RouteState::Failed("leg 2 was never claimed".into()));
+                state.set(key, RouteState::Failed("leg 2 was never claimed".into()));
                 return Ok(());
             }
             LockOutcome::Absent if tip.is_some_and(|t| t <= *op_expiry) => {
@@ -741,7 +859,7 @@ async fn step<L: LedgerSide>(
             LockOutcome::Absent => {
                 let leg1 = ledgers.outcome(&route.source, leg1).await;
                 if let LockOutcome::Failed | LockOutcome::Completed(_) = leg1 {
-                    let _ = state.set(key, RouteState::Failed("leg 2 never landed".into()));
+                    state.set(key, RouteState::Failed("leg 2 never landed".into()));
                 }
                 return Ok(());
             }
@@ -755,8 +873,8 @@ async fn step<L: LedgerSide>(
                     leg2: *leg2,
                     revealed,
                 };
-                // The claim can always be sent: the chain keeps what was revealed.
-                let _ = state.set(key, now.clone());
+                // The claim does not wait for the disk: the chain keeps what was revealed.
+                state.set(key, now.clone());
             }
         }
     }
@@ -764,7 +882,7 @@ async fn step<L: LedgerSide>(
         match ledgers.outcome(&route.source, leg1).await {
             LockOutcome::Completed(_) => {
                 eprintln!("[DONE] leg 1 {}... is ours", hex::encode(&leg1[..8]));
-                let _ = state.set(key, RouteState::Done);
+                state.set(key, RouteState::Done);
             }
             LockOutcome::Failed => {
                 eprintln!(
@@ -773,7 +891,7 @@ async fn step<L: LedgerSide>(
                     route.forward_msats()
                 );
                 let why = "leg 1 was refunded while we claimed it";
-                let _ = state.set(key, RouteState::Failed(why.into()));
+                state.set(key, RouteState::Failed(why.into()));
             }
             _ if state.may_send(key) => {
                 let opening = route.lock.leg1_opening(revealed).ok_or("no opening")?;
@@ -992,7 +1110,7 @@ mod tests {
     #[tokio::test]
     async fn a_leg_1_that_does_not_cover_leg_2_is_not_forwarded() {
         let (state, _dir) = state();
-        state.register(route()).unwrap();
+        state.register(route()).await.unwrap();
         let m = Mock::default();
         let enough = TIP + 144 + MIN_LEG2_BLOCKS;
         for (leg1, tip) in [
@@ -1025,13 +1143,14 @@ mod tests {
     #[tokio::test]
     async fn leg_2_is_signed_once() {
         let (mut state, _dir) = state();
-        state.register(route()).unwrap();
+        state.register(route()).await.unwrap();
         let m = Mock::default();
         let leg1s = [leg1(LEG1, 1_000_000, 2000), leg1([2; 32], 1_000_000, 2000)];
         let mut sent = Vec::new();
         for _ in 0..3 {
             let (now, _) = pass(&state, &m, &leg1s, Some(TIP)).await;
-            let on_disk: Routes = read_state(&state.state_file).unwrap().unwrap();
+            state.disk.idle().await;
+            let on_disk: Routes = read_state(state.disk.path()).unwrap().unwrap();
             assert_eq!(on_disk.values().next().unwrap().state, now);
             state.routes = Mutex::new(on_disk); // as after a restart
             sent = m.0.lock().unwrap().locks.clone();
@@ -1057,8 +1176,8 @@ mod tests {
     #[tokio::test]
     async fn an_unrecorded_leg_2_is_not_sent() {
         let (mut state, _dir) = state();
-        state.register(route()).unwrap();
-        state.state_file = "/nonexistent/courier-state.json".into();
+        state.register(route()).await.unwrap();
+        state.disk = Disk::new("/nonexistent/courier-state.json".into(), None);
         let m = Mock::default();
         let leg1s = [leg1(LEG1, 1_000_000, 2000)];
         let (now, r) = pass(&state, &m, &leg1s, Some(TIP)).await;
@@ -1067,12 +1186,40 @@ mod tests {
         assert!(m.0.lock().unwrap().locks.is_empty());
     }
 
+    /// A disk that has stopped keeps a new leg 2 back, and never a claim.
+    #[tokio::test]
+    async fn a_claim_does_not_wait_for_the_disk() {
+        let (state, _dir) = state();
+        state.register(route()).await.unwrap();
+        let m = Mock::default();
+        let leg1s = [leg1(LEG1, 1_000_000, 2000)];
+        let soon = Duration::from_secs(2);
+        {
+            let _stopped = state.disk.stall();
+            let locking = pass(&state, &m, &leg1s, Some(TIP));
+            assert!(tokio::time::timeout(soon, locking).await.is_err());
+            assert!(
+                m.0.lock().unwrap().locks.is_empty(),
+                "not on disk, not sent"
+            );
+        }
+        let _ = pass(&state, &m, &leg1s, Some(TIP)).await;
+        let leg2 = id(&m.0.lock().unwrap().locks[0]);
+        let revealed = LockOutcome::Completed(Some(PREIMAGE));
+        m.0.lock().unwrap().at.insert(leg2, revealed);
+        let _stopped = state.disk.stall();
+        let claiming = pass(&state, &m, &leg1s, Some(TIP));
+        let claimed = tokio::time::timeout(Duration::from_secs(60), claiming).await;
+        claimed.expect("the claim waits for the disk").1.unwrap();
+        assert_eq!(m.0.lock().unwrap().completes.len(), 1);
+    }
+
     /// Leg 1 is claimed until its chain shows it: not until an answer says so, not for a while.
     #[tokio::test]
     async fn leg_1_is_claimed_until_the_chain_says_so() {
         for end in ["claimed", "refunded"] {
             let (state, _dir) = state();
-            state.register(route()).unwrap();
+            state.register(route()).await.unwrap();
             let m = Mock::default();
             m.0.lock().unwrap().takes_locks = true;
             let leg1s = [leg1(LEG1, 1_000_000, 2000)];

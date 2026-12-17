@@ -13,8 +13,8 @@ use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
 use deposits_core::compute_deposit_id;
 use deposits_core::types::PendingTransfer;
 pub use deposits_wallet::forward::{
-    complete_request, open_state, read_state, sign_lock, write_state, Chains, LedgerSide,
-    LockOutcome, Opening, Views,
+    complete_request, open_state, read_state, sign_lock, Chains, Disk, LedgerSide,
+    LockOutcome, Opening, Ticket, Views,
 };
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;

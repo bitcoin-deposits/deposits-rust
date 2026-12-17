@@ -44,8 +44,8 @@ use deposits_core::types::PendingTransfer;
 use deposits_core::{compute_deposit_id, LedgerOperation};
 use deposits_node::agent::{
     derive_secret_key, expand_tilde, fetch_advertisements, load_deposits, load_or_generate_seed,
-    open_state, sign_lock, write_state, AgentDeposit, AgentRequest, AgentTransport, LedgerSide,
-    Ledgers, LockOutcome, NodeConfig, Opening,
+    open_state, sign_lock, AgentDeposit, AgentRequest, AgentTransport, Disk, LedgerSide, Ledgers,
+    LockOutcome, NodeConfig, Opening, Ticket,
 };
 use deposits_node::lightning_backend::{self, HoldInvoiceState, LightningBackend};
 use deposits_node::nostr::{
@@ -301,8 +301,7 @@ struct SharedState {
     receives: Mutex<Vec<PendingReceive>>,
     pays: Mutex<HashMap<[u8; 32], QuotedPay>>,
     seen_hashes: Mutex<HashSet<[u8; 32]>>,
-    state_file: PathBuf,
-    writing: Mutex<()>,
+    disk: Disk,
     stats: BridgeStats,
     started_at: Instant,
     fees: BridgeFees,
@@ -313,15 +312,11 @@ struct SharedState {
 }
 
 impl SharedState {
-    /// Write the receive table + pay table + seen-hash set to the state
-    /// file. Called on every state transition (crash recovery: reload +
-    /// resume). Returns whether it is on disk: a step that cannot be taken
-    /// back is not taken before it is.
-    #[must_use]
-    fn persist(&self) -> bool {
-        // One writer at a time, and the snapshot inside: of two at once the older could land last.
-        let _one = self.writing.lock().unwrap();
-        let doc = PersistedState {
+    /// Have the receive table, the pay table and the seen hashes written (crash recovery: reload
+    /// and resume). On every transition; a step that cannot be taken back waits until it is on
+    /// disk (`state.disk.written`), and nothing else does.
+    fn persist(&self) -> Ticket {
+        self.disk.write(|| PersistedState {
             seen_hashes: self
                 .seen_hashes
                 .lock()
@@ -331,8 +326,7 @@ impl SharedState {
                 .collect(),
             receives: self.receives.lock().unwrap().clone(),
             pays: self.pays.lock().unwrap().values().cloned().collect(),
-        };
-        write_state(&self.state_file, &doc)
+        })
     }
 
     /// Whether a ledger has anything for us to look for on it.
@@ -618,6 +612,28 @@ async fn handle_issue_hold_invoice(
         return err_response("payment_hash belongs to an invoice quoted here");
     }
 
+    // Asked again in the same terms while nobody has paid it (the answer was lost, or is still
+    // waiting for our disk): the same invoice.
+    let same = state
+        .receives
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r.payment_hash == payment_hash
+                && r.state == ReceiveState::AwaitingHtlc
+                && r.ledger_id == ledger_id
+                && r.wallet_deposit_id == wallet_deposit_id
+                && r.amount_x_msats == amount_x_msats
+        })
+        .cloned();
+    if let Some(r) = same {
+        if !state.disk.written(state.persist()).await {
+            return err_response("the bridge cannot write its state: no invoice");
+        }
+        return receive_response(state, &r);
+    }
+
     // Refuse hashes we've seen before: re-using H across invoices would let
     // an old on-ledger reveal settle a new HTLC.
     if !register_payment_hash(&mut state.seen_hashes.lock().unwrap(), payment_hash) {
@@ -668,17 +684,18 @@ async fn handle_issue_hold_invoice(
         }
     };
 
-    state.receives.lock().unwrap().push(PendingReceive {
+    let receive = PendingReceive {
         payment_hash,
         ledger_id,
         wallet_deposit_id,
         amount_x_msats,
         service_fee_msats,
         transfer_fee_msats,
-        bolt11: bolt11.clone(),
+        bolt11,
         state: ReceiveState::AwaitingHtlc,
-    });
-    if !state.persist() {
+    };
+    state.receives.lock().unwrap().push(receive.clone());
+    if !state.disk.written(state.persist()).await {
         // The payer must not be handed an invoice we would not know after a restart.
         state
             .receives
@@ -696,12 +713,17 @@ async fn handle_issue_hold_invoice(
         transfer_fee_msats
     );
 
+    receive_response(state, &receive)
+}
+
+/// What a wallet is told of a receive it asked for.
+fn receive_response(state: &SharedState, r: &PendingReceive) -> serde_json::Value {
     serde_json::json!({
         "success": true,
         "result": {
-            "bolt11": bolt11,
-            "service_fee_msats": service_fee_msats,
-            "transfer_fee_msats": transfer_fee_msats,
+            "bolt11": r.bolt11,
+            "service_fee_msats": r.service_fee_msats,
+            "transfer_fee_msats": r.transfer_fee_msats,
             "hold_window_blocks": state.fees.hold_window_blocks,
         }
     })
@@ -710,7 +732,10 @@ async fn handle_issue_hold_invoice(
 /// Handle `quote_invoice` (pay direction). Decodes the BOLT-11, quotes a
 /// service fee, and stores the quote keyed by payment hash so the inbound
 /// lock can be matched later.
-fn handle_quote_invoice(state: &Arc<SharedState>, params: &serde_json::Value) -> serde_json::Value {
+async fn handle_quote_invoice(
+    state: &Arc<SharedState>,
+    params: &serde_json::Value,
+) -> serde_json::Value {
     let ledger_id = match params["ledger_id"].as_str() {
         Some(s) => s.to_string(),
         None => return err_response("missing ledger_id"),
@@ -796,8 +821,11 @@ fn handle_quote_invoice(state: &Arc<SharedState>, params: &serde_json::Value) ->
             },
         );
     }
-    // (A quote lost in a crash costs nothing: the lock finds none and is refunded.)
-    let _ = state.persist();
+    // On disk before the wallet hears of it: it locks on this quote, and a bridge that forgot it
+    // leaves the lock to its timeout.
+    if !state.disk.written(state.persist()).await {
+        return err_response("the bridge cannot write its state: no quote");
+    }
 
     eprintln!(
         "[PAY] quoted: hash={}... amount={} sf={}",
@@ -919,6 +947,7 @@ async fn run_ledger_loop(
     ln: Arc<dyn LightningBackend>,
 ) {
     let mut refused: HashSet<([u8; 32], String)> = HashSet::new();
+    let busy: Arc<Mutex<HashSet<[u8; 32]>>> = Default::default();
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
         let ids: BTreeSet<String> = state.deposits.iter().map(|d| d.ledger_id.clone()).collect();
@@ -956,16 +985,32 @@ async fn run_ledger_loop(
             }
         }
 
-        let open: Vec<PendingReceive> = state
-            .receives
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| !matches!(r.state, ReceiveState::Settled | ReceiveState::Cancelled))
-            .cloned()
-            .collect();
-        for rcv in open {
-            step_receive(&state, &ln, &*ledgers, tip, rcv).await;
+        let open: Vec<[u8; 32]> = {
+            let receives = state.receives.lock().unwrap();
+            let open = receives
+                .iter()
+                .filter(|r| !matches!(r.state, ReceiveState::Settled | ReceiveState::Cancelled));
+            open.map(|r| r.payment_hash).collect()
+        };
+        // Side by side, each one step at a time: a new lock waits for the disk and for its
+        // operator, and another's settlement must not.
+        for hash in open {
+            if !busy.lock().unwrap().insert(hash) {
+                continue;
+            }
+            // As it stands now that no other step of it runs.
+            let rcv = {
+                let receives = state.receives.lock().unwrap();
+                receives.iter().find(|r| r.payment_hash == hash).cloned()
+            };
+            let (state, ledgers, ln, busy) =
+                (state.clone(), ledgers.clone(), ln.clone(), busy.clone());
+            tokio::spawn(async move {
+                if let Some(rcv) = rcv {
+                    step_receive(&state, &ln, &*ledgers, tip, rcv).await;
+                }
+                busy.lock().unwrap().remove(&hash);
+            });
         }
     }
 }
@@ -1042,6 +1087,7 @@ async fn step_receive<L: LedgerSide>(
         } => match ledger.outcome(&rcv.ledger_id, transfer_id).await {
             LockOutcome::Completed(Some(p)) if sha256_of(&p) == rcv.payment_hash => {
                 eprintln!("[WITNESS] {tag}... preimage revealed on the ledger — settling");
+                // Settling does not wait for the disk: the ledger keeps what was revealed.
                 set_receive_state(
                     state,
                     &rcv.payment_hash,
@@ -1159,7 +1205,8 @@ async fn lock_for_held_htlc<L: LedgerSide>(
         rcv.amount_x_msats,
         hex::encode(rcv.wallet_deposit_id)
     );
-    if !set_receive_state(state, &rcv.payment_hash, locking) {
+    let written = set_receive_state(state, &rcv.payment_hash, locking);
+    if !state.disk.written(written).await {
         // Sent and then forgotten, it would be made a second time.
         eprintln!("[FAIL] {tag}... cannot write the lock down — not sending it");
         set_receive_state(state, &rcv.payment_hash, ReceiveState::AwaitingHtlc);
@@ -1251,12 +1298,12 @@ async fn settle_once(
     }
 }
 
-/// Transition a receive entry and persist the state file: whether it is on disk.
+/// Move a receive on, and have that written.
 fn set_receive_state(
     state: &Arc<SharedState>,
     payment_hash: &[u8; 32],
     new_state: ReceiveState,
-) -> bool {
+) -> Ticket {
     if let Some(r) = state
         .receives
         .lock()
@@ -1389,7 +1436,7 @@ fn accept_lock(
         PayJob::resumed(q).expect("a lock just seen")
     };
     // (Not on disk: nothing is paid before `Paying` is.)
-    let _ = state.persist();
+    state.persist();
     Ok(Some(job))
 }
 
@@ -1416,7 +1463,7 @@ fn payment_status(
     }
 }
 
-fn set_pay_state(state: &Arc<SharedState>, payment_hash: &[u8; 32], new_state: PayState) -> bool {
+fn set_pay_state(state: &Arc<SharedState>, payment_hash: &[u8; 32], new_state: PayState) -> Ticket {
     if let Some(q) = state.pays.lock().unwrap().get_mut(payment_hash) {
         q.state = new_state;
     }
@@ -1490,7 +1537,8 @@ async fn pay_and_claim<L: LedgerSide>(
         }
     };
 
-    // The invoice IS paid: the claim is all that pays us back.
+    // The invoice IS paid: the claim is all that pays us back. It does not wait for the disk:
+    // after a restart the node still has the preimage.
     set_pay_state(
         state,
         &job.payment_hash,
@@ -1538,6 +1586,23 @@ struct Follow {
     /// Whether the node's FAILED for this hash is this attempt's: not when we sent a retry of
     /// a failed payment and got no answer.
     failure_is_ours: bool,
+}
+
+/// The most blocks of timelock a payment for `job` may carry, sent now: it has to resolve
+/// `PAY_RESOLVE_MARGIN_BLOCKS` before the lock ends.
+async fn room_to_pay(ln: &Arc<dyn LightningBackend>, job: &PayJob) -> Result<u32, String> {
+    let tip = ln_tip(ln).await.ok_or("LN tip unavailable")?;
+    let limit = job
+        .timeout_height
+        .saturating_sub(tip.saturating_add(PAY_RESOLVE_MARGIN_BLOCKS));
+    if limit < MIN_PAY_CLTV_BLOCKS {
+        return Err(format!(
+            "the lock ends at {}, tip {tip}: no room for a payment that resolves \
+             {PAY_RESOLVE_MARGIN_BLOCKS} blocks before it",
+            job.timeout_height
+        ));
+    }
+    Ok(limit)
 }
 
 /// Send the payment, unless the node already holds it for this lock. `Err`: nothing is out.
@@ -1611,26 +1676,31 @@ async fn send_payment<L: LedgerSide>(
             }
         }
     }
-    let Some(tip) = ln_tip(ln).await else {
-        return not_sent("LN tip unavailable".into());
-    };
-    let limit = job
-        .timeout_height
-        .saturating_sub(tip.saturating_add(PAY_RESOLVE_MARGIN_BLOCKS));
-    if limit < MIN_PAY_CLTV_BLOCKS {
-        return not_sent(format!(
-            "the lock ends at {}, tip {tip}: no room for a payment that resolves \
-             {PAY_RESOLVE_MARGIN_BLOCKS} blocks before it",
-            job.timeout_height
-        ));
+    if let Err(why) = room_to_pay(ln, job).await {
+        return not_sent(why);
     }
     // On disk BEFORE paying: past this point a restart must know the payment may be out.
     let paying = PayState::Paying {
         transfer_id: job.transfer_id,
         timeout_height: job.timeout_height,
     };
-    if !set_pay_state(state, &job.payment_hash, paying) {
+    if !state
+        .disk
+        .written(set_pay_state(state, &job.payment_hash, paying))
+        .await
+    {
         return not_sent("the bridge cannot write its state".into());
+    }
+    // Counted from the tip as it is now: blocks may have come while the disk was busy, and a limit
+    // counted before them lets the payment outlast the lock.
+    let limit = match room_to_pay(ln, job).await {
+        Ok(limit) => limit,
+        Err(why) => return not_sent(why),
+    };
+    if let LockOutcome::Completed(_) | LockOutcome::Failed =
+        ledger.outcome(&job.ledger_id, &job.transfer_id).await
+    {
+        return not_sent("the lock has ended".into());
     }
     let (ln2, invoice, max_fee) = (ln.clone(), job.bolt11.clone(), job.max_fee_msats);
     let paid = tokio::task::spawn_blocking(move || {
@@ -2030,7 +2100,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     eprintln!("Connected to {} relays", relay_urls.len());
 
     let state_file = config.nodes[0].data_dir.join("bridge-state.json");
-    let (_ours, persisted) = open_state::<PersistedState>(&state_file)?;
+    let (ours, persisted) = open_state::<PersistedState>(&state_file)?;
     let persisted = persisted.unwrap_or_default();
 
     // Transport, and the ledgers as their verified chains say
@@ -2120,8 +2190,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         receives: Mutex::new(persisted.receives),
         pays: Mutex::new(pays_map),
         seen_hashes: Mutex::new(seen_hashes),
-        state_file,
-        writing: Mutex::new(()),
+        disk: Disk::new(state_file, Some(ours)),
         stats: BridgeStats::default(),
         started_at: Instant::now(),
         fees: config.fees,
@@ -2192,7 +2261,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         tokio::spawn(async move {
             let response = match action.as_str() {
                 "issue_hold_invoice" => handle_issue_hold_invoice(&state, &ln, &params).await,
-                "quote_invoice" => handle_quote_invoice(&state, &params),
+                "quote_invoice" => handle_quote_invoice(&state, &params).await,
                 _ => err_response(format!("unknown action {:?}", action)),
             };
             if let Err(e) = ledgers
@@ -2596,8 +2665,7 @@ mod tests {
             receives: Mutex::new(vec![]),
             pays: Mutex::new(HashMap::new()),
             seen_hashes: Mutex::new(HashSet::new()),
-            state_file: dir.path().join("bridge-state.json"),
-            writing: Mutex::new(()),
+            disk: Disk::new(dir.path().join("bridge-state.json"), None),
             stats: BridgeStats::default(),
             started_at: Instant::now(),
             fees: BridgeFees {
@@ -2931,11 +2999,12 @@ mod tests {
             .to_string()
     }
 
-    fn quote(state: &Arc<SharedState>, bolt11: &str) -> serde_json::Value {
+    async fn quote(state: &Arc<SharedState>, bolt11: &str) -> serde_json::Value {
         handle_quote_invoice(
             state,
             &serde_json::json!({ "ledger_id": LEDGER, "bolt11": bolt11 }),
         )
+        .await
     }
 
     fn pending(tid: u8, hash: [u8; 32], amount: u64, timeout_height: u32) -> PendingTransfer {
@@ -2953,13 +3022,13 @@ mod tests {
 
     /// One pay per payment hash: while one is out, neither another quote nor another lock
     /// touches its entry, and no age makes it go.
-    #[test]
-    fn a_pay_in_flight_is_not_another_requests_to_replace() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pay_in_flight_is_not_another_requests_to_replace() {
         let (state, _dir) = shared();
         let preimage = [7u8; 32];
         let hash = sha256_of(&preimage);
         let b = invoice(preimage, 4_000_000, 0, 80);
-        let q = quote(&state, &b);
+        let q = quote(&state, &b).await;
         assert_eq!(q["success"], true, "{q}");
         assert_eq!(
             q["result"]["min_lock_window_blocks"], 181,
@@ -2967,10 +3036,10 @@ mod tests {
         );
         // Another invoice for the same hash does not take the quote's place.
         assert_eq!(
-            quote(&state, &invoice(preimage, 1000, 0, 80))["success"],
+            quote(&state, &invoice(preimage, 1000, 0, 80)).await["success"],
             false
         );
-        assert_eq!(quote(&state, &b)["success"], true, "the same one may");
+        assert_eq!(quote(&state, &b).await["success"], true, "the same one may");
 
         let t = |tid, amount, timeout| pending(tid, hash, amount, timeout);
         let take = |t: &PendingTransfer, tip| accept_lock(&state, tip, LEDGER, t);
@@ -3012,21 +3081,21 @@ mod tests {
                 q.state = busy.clone();
                 q.quoted_at_unix = 0; // held for days
             }
-            assert_eq!(quote(&state, &b)["success"], false, "asked again");
-            assert_eq!(quote(&state, &other_invoice)["success"], true);
+            assert_eq!(quote(&state, &b).await["success"], false, "asked again");
+            assert_eq!(quote(&state, &other_invoice).await["success"], true);
             assert_eq!(state.pays.lock().unwrap()[&hash].state, busy);
-            let kept = read_state::<PersistedState>(&state.state_file)
+            let kept = read_state::<PersistedState>(state.disk.path())
                 .unwrap()
                 .unwrap();
             assert!(kept.pays.iter().any(|q| q.state == busy), "and on disk");
         }
         // Nor is an invoice quoted that has expired, or that asks more than a lock can cover.
         assert_eq!(
-            quote(&state, &invoice([9; 32], 5000, 3601, 18))["success"],
+            quote(&state, &invoice([9; 32], 5000, 3601, 18)).await["success"],
             false
         );
         assert_eq!(
-            quote(&state, &invoice([9; 32], 5000, 0, 2000))["success"],
+            quote(&state, &invoice([9; 32], 5000, 0, 2000)).await["success"],
             false
         );
     }
@@ -3126,7 +3195,8 @@ mod tests {
             );
         }
         // Killed here: what is on disk is the lock that may be out.
-        let on_disk = read_state::<PersistedState>(&r.state.state_file)
+        r.state.disk.idle().await;
+        let on_disk = read_state::<PersistedState>(r.state.disk.path())
             .unwrap()
             .unwrap()
             .receives;
@@ -3222,7 +3292,8 @@ mod tests {
         r.step(203).await;
         // Killed here: the preimage is on disk, and the settle is made whatever the relays say.
         r.ledger().unread = true;
-        let on_disk = read_state::<PersistedState>(&r.state.state_file)
+        r.state.disk.idle().await;
+        let on_disk = read_state::<PersistedState>(r.state.disk.path())
             .unwrap()
             .unwrap()
             .receives;
@@ -3256,5 +3327,94 @@ mod tests {
         r.ln().hold = Some(HoldInvoiceState::Canceled);
         r.step(207).await;
         assert_eq!(r.now(), ReceiveState::Cancelled);
+    }
+
+    /// A sync can take minutes. What is owed to us is claimed meanwhile: the node and the ledger
+    /// keep the preimage, and past the lock's or the HTLC's timeout nothing is owed any more.
+    /// (Both waited for the disk, on a thread the bridge's other swaps run on.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn neither_a_claim_nor_a_settlement_waits_for_the_disk() {
+        let soon = Duration::from_secs(60);
+        let preimage = [7u8; 32];
+        let w = Pay::new(preimage, 400);
+        w.is(PayState::Paying {
+            transfer_id: TID,
+            timeout_height: 400,
+        });
+        w.ln.record(&w.hash, PaymentStatus::Succeeded, Some(preimage));
+        let stopped = w.state.disk.stall();
+        let run = tokio::time::timeout(soon, w.run()).await;
+        run.expect("the claim waits for the disk");
+        assert_eq!(w.now(), PayState::Completed);
+        drop(stopped);
+
+        let r = Receive::new(preimage, Receive::locked());
+        let revealed = LockOutcome::Completed(Some(preimage));
+        r.ledger().at.insert(TID, revealed);
+        let _stopped = r.state.disk.stall();
+        let step = tokio::time::timeout(soon, r.step(150)).await;
+        step.expect("the settlement waits for the disk");
+        assert!(r.ln().settled);
+    }
+
+    /// Nothing is paid before it is on disk, and the payment's timelock is counted from the tip
+    /// there is then. (It was counted from the one read before the write.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocks_that_come_while_the_disk_is_busy_shorten_the_payment() {
+        for (tip, limits) in [(150, vec![400 - 150 - 18]), (381, vec![])] {
+            let w = Pay::new([7; 32], 400);
+            let stopped = w.state.disk.stall();
+            let (state, ledger, hash) = (w.state.clone(), w.ledger.clone(), w.hash);
+            let ln: Arc<dyn LightningBackend> = w.ln.clone();
+            let job = PayJob::resumed(&state.pays.lock().unwrap()[&hash]).unwrap();
+            tokio::spawn(drive_pay(state, ln, ledger, job));
+            let end = Instant::now() + Duration::from_secs(60);
+            while !matches!(w.now(), PayState::Paying { .. }) {
+                assert!(Instant::now() < end, "{:?}", w.now());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(w.sent(), 0, "not on disk, not paid");
+            w.ln.0.lock().unwrap().tip = tip;
+            drop(stopped);
+            while w.sent() == 0 && !matches!(w.now(), PayState::Failed(_)) {
+                assert!(Instant::now() < end, "{:?}", w.now());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let sent: Vec<u32> = w.ln.0.lock().unwrap().pays.iter().map(|p| p.2).collect();
+            assert_eq!(sent, limits);
+        }
+    }
+
+    /// A wallet that heard nothing asks again: the same invoice, once it is on disk. In other
+    /// terms, or once the HTLC is held, the hash is spent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_receive_asked_for_again_is_the_same_invoice() {
+        let preimage = [8u8; 32];
+        let r = Receive::new(preimage, ReceiveState::AwaitingHtlc);
+        let hash = sha256_of(&preimage);
+        r.state.seen_hashes.lock().unwrap().insert(hash);
+        let ln: Arc<dyn LightningBackend> = r.ln.clone();
+        let ask = |amount: u64| {
+            let (state, ln) = (r.state.clone(), ln.clone());
+            async move {
+                let params = serde_json::json!({
+                    "ledger_id": LEDGER, "deposit_id": hex::encode([2; 16]),
+                    "amount_msats": amount, "payment_hash": hex::encode(hash),
+                });
+                handle_issue_hold_invoice(&state, &ln, &params).await
+            }
+        };
+        {
+            let _stopped = r.state.disk.stall();
+            let early = tokio::time::timeout(Duration::from_millis(500), ask(4_000_000)).await;
+            assert!(early.is_err(), "no invoice that is not on disk");
+        }
+        let again = ask(4_000_000).await;
+        assert_eq!(again["result"]["bolt11"], "lnbcrt-hold", "{again}");
+        assert_eq!(ask(4_000_001).await["success"], false);
+        r.state.receives.lock().unwrap()[0].state = Receive::locked();
+        assert_eq!(ask(4_000_000).await["success"], false);
+        assert_eq!(r.state.receives.lock().unwrap().len(), 1);
     }
 }

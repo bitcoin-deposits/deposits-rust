@@ -23,12 +23,20 @@ use std::time::Duration;
 const RES: u64 = 200_000_000;
 pub(super) const START: u64 = 50_000_000;
 const X: u64 = 4_000_000;
+/// How long a step is waited for, in seconds: each is on disk first, here and at the operator's,
+/// and one sync on a busy disk took 40 s.
+pub(super) const SLOW_DISK: u64 = 240;
 
 /// A bridge process: its own runtime, so that killing it stops everything it had running.
 struct Bridge(Option<tokio::runtime::Runtime>);
 
 impl Bridge {
     fn start(relay: &str, dir: &std::path::Path) -> Self {
+        // A killed process writes nothing more. The one before this, killed by stopping its
+        // runtime, has a writer that may still be at the disk: its state is free after that.
+        let lock = std::fs::File::create(dir.join("bridge-state.lock")).unwrap();
+        lock.lock().unwrap();
+        drop(lock);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -229,7 +237,7 @@ impl World {
         )
         .await
         .unwrap();
-        for _ in 0..20 {
+        for _ in 0..SLOW_DISK / 3 {
             let id = t
                 .send_agent_request_on_ledger(&self.bridge_key, &self.id, action, params.clone())
                 .await
@@ -336,11 +344,11 @@ async fn a_bridge_pays_against_the_ledgers_lock_and_claims_it_across_a_restart()
         &w.id,
         "transfer_lock",
         params,
-        20,
+        SLOW_DISK,
     )
     .await;
     assert!(r.as_ref().is_some_and(|r| r.success), "{r:?}");
-    until("the invoice is paid", 30, || {
+    until("the invoice is paid", SLOW_DISK, || {
         !w.lnd.lock().unwrap().cltv_limits.is_empty()
     })
     .await;
@@ -361,7 +369,7 @@ async fn a_bridge_pays_against_the_ledgers_lock_and_claims_it_across_a_restart()
     }
     assert_eq!(w.balance(w.bridge_deposit), (START, 0));
     let _b = w.bridge();
-    until("the lock is claimed", 60, || {
+    until("the lock is claimed", SLOW_DISK, || {
         w.balance(w.bridge_deposit).0 == START + X + service
     })
     .await;
@@ -401,7 +409,7 @@ async fn a_bridge_locks_once_for_a_held_htlc_and_settles_on_the_ledgers_reveal()
         .unwrap()
         .holds
         .insert(hash.clone(), ("ACCEPTED", 230));
-    until("the bridge locks", 30, || {
+    until("the bridge locks", SLOW_DISK, || {
         !w.locks_from(w.bridge_deposit).is_empty()
     })
     .await;
@@ -451,13 +459,13 @@ async fn a_bridge_locks_once_for_a_held_htlc_and_settles_on_the_ledgers_reveal()
         serde_json::json!({
             "transfer_id": hex::encode(transfer_id), "preimage": hex::encode(preimage),
         }),
-        20,
+        SLOW_DISK,
     )
     .await;
     assert!(r.as_ref().is_some_and(|r| r.success), "{r:?}");
     assert_eq!(w.balance(w.wallet_deposit).0, START + X);
     let _b = w.bridge();
-    until("the HTLC is settled", 60, || hold(&w) == "SETTLED").await;
+    until("the HTLC is settled", SLOW_DISK, || hold(&w) == "SETTLED").await;
     assert_eq!(w.locks_from(w.bridge_deposit).len(), 1);
     assert_eq!(w.balance(w.bridge_deposit).1, 0);
 }

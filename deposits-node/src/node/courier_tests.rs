@@ -12,7 +12,7 @@ mod courier;
 mod deposit_bot;
 
 use super::acquisition_tests::{kp, with_vault};
-use super::bridge_tests::{funded, until, START};
+use super::bridge_tests::{funded, until, SLOW_DISK, START};
 use super::test_net::{ask, ops, Chain, TestNet, TestNode};
 use super::verified_inbound_tests::{publish_old, publisher};
 use bitcoin::hashes::{sha256, Hash};
@@ -204,6 +204,10 @@ impl World {
         ]
         .map(String::from)
         .to_vec();
+        // The one before it, killed by stopping its runtime, may still be writing its state.
+        let lock = std::fs::File::create(self.dir.join("courier-state.lock")).unwrap();
+        lock.lock().unwrap();
+        drop(lock);
         Courier::run(move || async move { courier::run(&args).await })
     }
 
@@ -254,7 +258,7 @@ impl World {
         )
         .await
         .unwrap();
-        for _ in 0..20 {
+        for _ in 0..SLOW_DISK / 3 {
             let id = t
                 .send_agent_request_on_ledger(
                     &self.courier_key,
@@ -375,7 +379,7 @@ async fn a_courier_forwards_the_ledgers_lock_and_claims_it_across_a_restart() {
 
     // The lock the operator takes.
     w.lock_leg1(&w.leg1(&script, 2)).await;
-    until("leg 2 is locked", 30, || !w.leg2s().is_empty()).await;
+    until("leg 2 is locked", SLOW_DISK, || !w.leg2s().is_empty()).await;
     let (leg2, to, amount, timeout, leg2_script) = w.leg2s().remove(0);
     assert_eq!(
         (to, amount, timeout, leg2_script),
@@ -391,7 +395,7 @@ async fn a_courier_forwards_the_ledgers_lock_and_claims_it_across_a_restart() {
     w.must(&w.b, "transfer_complete", reveal).await;
     assert_eq!(w.balance(&w.a, w.courier_deposit), (START, 0));
     let _c = w.courier();
-    until("leg 1 is claimed", 60, || {
+    until("leg 1 is claimed", SLOW_DISK, || {
         w.balance(&w.a, w.courier_deposit).0 == START + X
     })
     .await;
@@ -414,14 +418,14 @@ async fn a_courier_is_paid_for_a_point_locked_route() {
     let t: bitcoin::secp256k1::PublicKey = r["blinding_point"].as_str().unwrap().parse().unwrap();
     let p_b = p.combine(&t).unwrap();
     w.lock_leg1(&w.leg1(&format!("pointlock({p_b})"), 1)).await;
-    until("leg 2 is locked", 30, || !w.leg2s().is_empty()).await;
+    until("leg 2 is locked", SLOW_DISK, || !w.leg2s().is_empty()).await;
     let (leg2, .., script) = w.leg2s().remove(0);
     assert_eq!(script, format!("pointlock({p})"));
     let reveal = serde_json::json!({
         "transfer_id": hex::encode(leg2), "scalar": hex::encode(s.secret_bytes()),
     });
     w.must(&w.b, "transfer_complete", reveal).await;
-    until("leg 1 is claimed", 60, || {
+    until("leg 1 is claimed", SLOW_DISK, || {
         w.balance(&w.a, w.courier_deposit).0 == START + X
     })
     .await;
@@ -497,14 +501,14 @@ async fn a_swap_maker_is_paid_before_it_pays() {
 
     w.lock_leg1(&w.leg1_of(&format!("sha256({hash})"), 1, X + fee))
         .await;
-    until("the maker locks", 30, || !w.leg2s().is_empty()).await;
+    until("the maker locks", SLOW_DISK, || !w.leg2s().is_empty()).await;
     let (id, to, amount, timeout, _) = w.leg2s().remove(0);
     assert_eq!((to, amount, timeout), (w.wallet_deposit, X, T1 - 144));
     let reveal = serde_json::json!({
         "transfer_id": hex::encode(id), "preimage": hex::encode(preimage),
     });
     w.must(&w.b, "transfer_complete", reveal).await;
-    until("the maker is paid", 60, || {
+    until("the maker is paid", SLOW_DISK, || {
         w.balance(&w.a, w.courier_deposit).0 == START + X + fee
     })
     .await;
@@ -536,7 +540,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
         sent += X;
         let got = w.balance(&w.b, w.wallet_deposit).0 - at_first;
         assert!(got > X * 99 / 100 && got < X, "{got}");
-        until("the courier is paid", 60, || {
+        until("the courier is paid", SLOW_DISK, || {
             w.balance(&w.a, w.courier_deposit).0 == START + sent
         })
         .await;
@@ -566,7 +570,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
     let own = [&ad[0].event_id, "2000", "--from", "b", "--receive-on", "a"];
     swap::swap_request(&w.args(&customer, &own)).await.unwrap();
     assert_eq!(w.balance(&w.a, w.wallet_deposit), (a0 + 2_000_000, 0));
-    until("the maker is paid", 60, || {
+    until("the maker is paid", SLOW_DISK, || {
         w.balance(&w.b, w.wallet_deposit) == (b0 - 2_001_000, 0)
     })
     .await;

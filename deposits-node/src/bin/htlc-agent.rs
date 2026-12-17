@@ -109,7 +109,7 @@ struct Standing {
 }
 
 /// Take up a route request: register the route, on disk, and say where to lock.
-fn take_route(
+async fn take_route(
     state: &SharedState,
     params: &serde_json::Value,
     standing: Standing,
@@ -180,19 +180,22 @@ fn take_route(
         }
     };
     // The lock may be an earlier one's, if this was asked for before.
-    let Route { lock, .. } = state.forwarder.register(Route {
-        source: source.into(),
-        dest: dest.into(),
-        ours_in: ours.deposit_id,
-        ours_out: ours_out.deposit_id,
-        dest_deposit,
-        amount_msats,
-        fee_msats,
-        leg2_fee_msats,
-        lock,
-        created_at: now_unix(),
-        state: RouteState::Requested,
-    })?;
+    let Route { lock, .. } = state
+        .forwarder
+        .register(Route {
+            source: source.into(),
+            dest: dest.into(),
+            ours_in: ours.deposit_id,
+            ours_out: ours_out.deposit_id,
+            dest_deposit,
+            amount_msats,
+            fee_msats,
+            leg2_fee_msats,
+            lock,
+            created_at: now_unix(),
+            state: RouteState::Requested,
+        })
+        .await?;
     eprintln!(
         "  Route registered: {}... to {}..., {amount_msats} msats, fee={fee_msats}, \
          forward={forward}",
@@ -257,7 +260,7 @@ async fn answer_route(
             fee_fixed_msats,
             fee_rate_bps,
         };
-        take_route(state, params, standing)
+        take_route(state, params, standing).await
     };
     match answer.await {
         Ok(result) => serde_json::json!({ "success": true, "result": result }),
@@ -1039,7 +1042,7 @@ mod tests {
         })
     }
 
-    fn ask(
+    async fn ask(
         state: &SharedState,
         params: &serde_json::Value,
         available_msats: u64,
@@ -1049,23 +1052,26 @@ mod tests {
             fee_fixed_msats: 2,
             fee_rate_bps: 20,
         };
-        take_route(state, params, standing)
+        take_route(state, params, standing).await
     }
 
-    #[test]
-    fn a_route_is_taken_once_and_not_redirected() {
+    #[tokio::test]
+    async fn a_route_is_taken_once_and_not_redirected() {
         let (state, dir) = state();
-        let r = ask(&state, &params(5, 1_000_000), u64::MAX).unwrap();
+        let r = ask(&state, &params(5, 1_000_000), u64::MAX).await.unwrap();
         // in 100 + 10 bps, out 102 + 30 bps
         assert_eq!(r["fee_msats"], 4202);
         assert_eq!(r["forward_amount_msats"], 995_798);
-        assert_eq!(ask(&state, &params(5, 1_000_000), u64::MAX).unwrap(), r);
+        assert_eq!(
+            ask(&state, &params(5, 1_000_000), u64::MAX).await.unwrap(),
+            r
+        );
         assert!(
-            ask(&state, &params(6, 1_000_000), u64::MAX).is_err(),
+            ask(&state, &params(6, 1_000_000), u64::MAX).await.is_err(),
             "to another"
         );
         assert!(
-            ask(&state, &params(5, 2_000_000), u64::MAX).is_err(),
+            ask(&state, &params(5, 2_000_000), u64::MAX).await.is_err(),
             "another amount"
         );
         // On disk before the sender is told to lock.
@@ -1081,24 +1087,27 @@ mod tests {
         for r in state.forwarder.routes.lock().unwrap().values_mut() {
             r.state = RouteState::Done;
         }
-        assert!(ask(&state, &params(5, 1_000_000), u64::MAX).is_err());
+        assert!(ask(&state, &params(5, 1_000_000), u64::MAX).await.is_err());
     }
 
-    #[test]
-    fn a_route_we_cannot_pay_is_refused() {
+    #[tokio::test]
+    async fn a_route_we_cannot_pay_is_refused() {
         let (state, _dir) = state();
         // 995,798 forwarded and 1,993 for the operator.
-        assert!(ask(&state, &params(5, 1_000_000), 997_790).is_err());
-        assert!(ask(&state, &params(5, 1_000_000), 997_791).is_ok());
-        assert!(ask(&state, &params(5, 202), u64::MAX).is_err(), "all fees");
-        assert!(ask(&state, &params(5, u64::MAX), u64::MAX).is_err());
+        assert!(ask(&state, &params(5, 1_000_000), 997_790).await.is_err());
+        assert!(ask(&state, &params(5, 1_000_000), 997_791).await.is_ok());
+        assert!(
+            ask(&state, &params(5, 202), u64::MAX).await.is_err(),
+            "all fees"
+        );
+        assert!(ask(&state, &params(5, u64::MAX), u64::MAX).await.is_err());
         let mut same = params(5, 1_000_000);
         same["dest_ledger"] = A.into();
-        assert!(ask(&state, &same, u64::MAX).is_err());
+        assert!(ask(&state, &same, u64::MAX).await.is_err());
         // Unrecorded, it is not offered.
         let (state, dir) = self::state();
         drop(dir);
-        assert!(ask(&state, &params(5, 1_000_000), u64::MAX).is_err());
+        assert!(ask(&state, &params(5, 1_000_000), u64::MAX).await.is_err());
         assert!(state.forwarder.routes.lock().unwrap().is_empty());
     }
 }

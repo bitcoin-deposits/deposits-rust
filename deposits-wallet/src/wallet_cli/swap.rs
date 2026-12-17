@@ -1162,21 +1162,23 @@ impl Maker {
             return Err("insufficient balance".into());
         }
         let fee_msats = swap_fee(ad, req.amount_msats);
-        self.forwarder.register(Route {
-            source: req.taker_source_ledger.clone(),
-            dest: ad.source_ledger.clone(),
-            ours_in: *ours_in,
-            ours_out,
-            dest_deposit,
-            amount_msats: req
-                .amount_msats
-                .checked_add(fee_msats)
-                .ok_or("amount out of range")?,
-            fee_msats,
-            leg2_fee_msats,
-            lock: RouteLock::Htlc { hash },
-            created_at: now_unix(),
-            state: RouteState::Requested,
-        })
+        self.forwarder
+            .register(Route {
+                source: req.taker_source_ledger.clone(),
+                dest: ad.source_ledger.clone(),
+                ours_in: *ours_in,
+                ours_out,
+                dest_deposit,
+                amount_msats: req
+                    .amount_msats
+                    .checked_add(fee_msats)
+                    .ok_or("amount out of range")?,
+                fee_msats,
+                leg2_fee_msats,
+                lock: RouteLock::Htlc { hash },
+                created_at: now_unix(),
+                state: RouteState::Requested,
+            })
+            .await
     }
 }
