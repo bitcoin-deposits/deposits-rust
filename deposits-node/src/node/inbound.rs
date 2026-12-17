@@ -1844,13 +1844,7 @@ impl Node {
                         answers_readable &= verdict.is_some();
                     }
                     spend_read = Some((txid, *spend_block_hash, read));
-                    answer_pool = {
-                        let ledgers = self.handler.ledgers.lock().unwrap();
-                        ledgers
-                            .get(spent_ledger_id)
-                            .map(|l| l.read().unwrap().history.clone())
-                            .unwrap_or_default()
-                    };
+                    answer_pool = self.whole_replica(spent_ledger_id).await;
                     let relay = self
                         .fetch_ledger_updates_paginated_filtered(spent_ledger_id, &[])
                         .await;
@@ -1903,6 +1897,7 @@ impl Node {
                 if !uncredited_proof.is_empty()
                     || deposits_core::fraud::chain_through(&pool, &tip).is_none()
                 {
+                    pool.extend(self.whole_replica(&lid).await);
                     pool.extend(self.fetch_all_ledger_updates_paginated(&lid).await);
                 }
                 match deposits_core::fraud::chain_through(&pool, &tip) {
@@ -1919,30 +1914,24 @@ impl Node {
             }
         }
 
-        // An uncredited payment rests on who sat in the accused's quorums, from the chain's start:
-        // memory holds the newest updates only.
-        let uncredited = |e: &deposits_core::fraud::FraudEvidence| {
+        // What rests on a ledger's chain from its start is judged on all of it: memory holds the
+        // newest updates only. An uncredited payment: who sat in the accused's quorums. A vault
+        // spend: its QuorumBegin and the rotation that answers it. A dereliction: the dispute the
+        // accused was in, or not.
+        let rests_on = {
             use deposits_core::fraud::FraudEvidence::*;
-            matches!(
-                e,
-                UncreditedOnchain { .. } | UncreditedMigration { .. } | UncreditedLightning { .. }
-            )
-        };
-        let rests_on =
             match &broadcast.proof.evidence {
-                e if uncredited(e) => Some(&broadcast.proof.ledger_id),
-                deposits_core::fraud::FraudEvidence::DisputeDereliction {
-                    original_proof, ..
-                } if uncredited(&original_proof.evidence) => Some(&original_proof.ledger_id),
+                UncreditedOnchain { .. } | UncreditedMigration { .. } | UncreditedLightning { .. } => {
+                    Some(&broadcast.proof.ledger_id)
+                }
+                UnauthorizedVaultSpend { spent_ledger_id, .. } => Some(spent_ledger_id),
+                DisputeDereliction { original_proof, .. } => Some(&original_proof.ledger_id),
                 _ => None,
-            };
+            }
+        };
         if let Some(lid) = rests_on {
-            let held = {
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers.get(lid).map(|a| a.read().unwrap().history.clone())
-            };
-            if let Some(h) = held {
-                overrides.insert(lid.clone(), self.handler.complete_history(lid, h));
+            if self.handler.ledgers.lock().unwrap().contains_key(lid) {
+                overrides.insert(lid.clone(), self.whole_replica(lid).await);
             }
         }
 
@@ -2337,7 +2326,7 @@ impl Node {
             return Judged::Refused;
         }
         self.settle_parked_proof(broadcast);
-        if self.awaits_answer(broadcast) {
+        if self.awaits_answer(broadcast).await {
             return Judged::Done;
         }
 

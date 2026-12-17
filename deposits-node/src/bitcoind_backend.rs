@@ -62,6 +62,22 @@ enum AuthSource {
 }
 
 impl BitcoindRpcBackend {
+    /// bitcoind says no block holds `txid`: it is in the mempool, or unknown to its transaction
+    /// index. False where it cannot say (no `txindex`, or one still being built).
+    fn in_no_block(&self, txid: &bitcoin::Txid) -> Result<bool, Error> {
+        let got: Result<GetRawTransactionVerbose, Error> = self.call(
+            "getrawtransaction",
+            serde_json::json!([txid.to_string(), true]),
+        );
+        match got {
+            Ok(tx) => Ok(tx.blockhash.is_none()),
+            Err(e) => {
+                let e = e.to_string();
+                Ok(e.contains("error -5") && e.contains("No such mempool or blockchain transaction"))
+            }
+        }
+    }
+
     fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client, Error> {
         reqwest::blocking::Client::builder()
             .timeout(timeout)
@@ -601,6 +617,13 @@ impl ChainBackend for BitcoindRpcBackend {
         if confirmed.is_some() {
             return Ok(ConfirmedSpend::Unspent);
         }
+        // An output no block holds has no spend to look for. The walk below reads a block a call:
+        // a member asked to cosign the rotation of a vault that never confirmed took 64 s over a
+        // thousand blocks, at every request, while its ledger's other requests waited (signet
+        // rehearsal, 2026-12; the requester waits 30 s).
+        if self.in_no_block(&outpoint.txid)? {
+            return Ok(ConfirmedSpend::Unknown);
+        }
         match self.find_spending_tx(outpoint, script, scan_from)? {
             Some(tx) => match self.get_tx_block_height(&tx.compute_txid())? {
                 Some(h) => Ok(ConfirmedSpend::SpentAt(h)),
@@ -613,6 +636,26 @@ impl ChainBackend for BitcoindRpcBackend {
                 scan_from,
             )),
         }
+    }
+
+    fn spent_in_a_block(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+        _script: &bitcoin::Script,
+    ) -> Result<crate::chain_backend::ConfirmedSpend, Error> {
+        use crate::chain_backend::{missing_output_verdict, ConfirmedSpend};
+        let unspent: Option<GetTxOut> = self.call(
+            "gettxout",
+            serde_json::json!([outpoint.txid.to_string(), outpoint.vout, false]),
+        )?;
+        if unspent.is_some() {
+            return Ok(ConfirmedSpend::Unspent);
+        }
+        // In a block and not among the unspent: spent, in some block up to the tip.
+        Ok(missing_output_verdict(
+            self.get_tx_block_height(&outpoint.txid)?,
+            self.get_tip_height()?.saturating_add(1),
+        ))
     }
 
     fn spent_within(
@@ -825,11 +868,17 @@ mod tests {
     /// rpcuser in bitcoin.conf and ignore the cookie).
     /// A stub JSON-RPC server answering every request at once, keep-alive.
     fn stub_rpc() -> String {
+        stub_rpc_of(|_| r#"{"result":42,"error":null,"id":"deposits-node"}"#.into())
+    }
+
+    /// The same, answering each request's body with `answer` of it.
+    fn stub_rpc_of(answer: impl Fn(&str) -> String + Clone + Send + 'static) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
+                let answer = answer.clone();
                 std::thread::spawn(move || {
                     conn.set_nodelay(true).unwrap();
                     let mut r = BufReader::new(conn.try_clone().unwrap());
@@ -851,7 +900,7 @@ mod tests {
                         }
                         let mut body = vec![0; len];
                         r.read_exact(&mut body).unwrap();
-                        let out = r#"{"result":42,"error":null,"id":"deposits-node"}"#;
+                        let out = answer(&String::from_utf8(body).unwrap());
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                             out.len(),
@@ -863,6 +912,94 @@ mod tests {
             }
         });
         format!("http://{}", addr)
+    }
+
+    /// An output no block holds is answered without a walk of the chain; where bitcoind has no
+    /// transaction index it cannot say so, and the walk is made.
+    #[test]
+    fn the_spend_of_an_output_no_block_holds_is_not_searched_for() {
+        use crate::chain_backend::ConfirmedSpend;
+        let walked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for (says, walks) in [
+            (
+                r#"{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."},"id":"x"}"#,
+                false,
+            ),
+            (
+                r#"{"result":null,"error":{"code":-5,"message":"No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions."},"id":"x"}"#,
+                true,
+            ),
+        ] {
+            let seen = walked.clone();
+            seen.store(0, std::sync::atomic::Ordering::SeqCst);
+            let url = stub_rpc_of(move |body| {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                match v["method"].as_str().unwrap() {
+                    "gettxout" => r#"{"result":null,"error":null,"id":"x"}"#.into(),
+                    "getrawtransaction" => says.into(),
+                    "getblockcount" => r#"{"result":10,"error":null,"id":"x"}"#.into(),
+                    _ => {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        r#"{"result":null,"error":{"code":-1,"message":"walked"},"id":"x"}"#.into()
+                    }
+                }
+            });
+            let b = BitcoindRpcBackend {
+                url,
+                auth: AuthSource::UserPass {
+                    user: "u".into(),
+                    pass: "p".into(),
+                },
+                client: BitcoindRpcBackend::http_client(Duration::from_secs(5)).unwrap(),
+            };
+            let o = bitcoin::OutPoint::null();
+            let got = b.confirmed_spend(&o, bitcoin::Script::new(), 1);
+            let n = walked.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(n > 0, walks, "{says}");
+            if !walks {
+                assert!(matches!(got, Ok(ConfirmedSpend::Unknown)), "{got:?}");
+            }
+        }
+    }
+
+    /// Whether a vault is spent is answered without reading a block, the vault in one or in none.
+    #[test]
+    fn whether_an_output_is_spent_takes_no_walk() {
+        use crate::chain_backend::ConfirmedSpend;
+        for confirmed in [true, false] {
+            let url = stub_rpc_of(move |body| {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                match v["method"].as_str().unwrap() {
+                    "gettxout" => r#"{"result":null,"error":null,"id":"x"}"#.into(),
+                    "getblockcount" => r#"{"result":5000,"error":null,"id":"x"}"#.into(),
+                    // the header alone, for the height
+                    "getblock" if v["params"][1] == 1 => {
+                        r#"{"result":{"height":7,"confirmations":4994},"error":null,"id":"x"}"#.into()
+                    }
+                    "getrawtransaction" if confirmed => format!(
+                        r#"{{"result":{{"hex":"","blockhash":"{}","confirmations":4994}},"error":null,"id":"x"}}"#,
+                        "11".repeat(32)
+                    ),
+                    "getrawtransaction" => r#"{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction."},"id":"x"}"#.into(),
+                    other => panic!("read {other}"),
+                }
+            });
+            let b = BitcoindRpcBackend {
+                url,
+                auth: AuthSource::UserPass {
+                    user: "u".into(),
+                    pass: "p".into(),
+                },
+                client: BitcoindRpcBackend::http_client(Duration::from_secs(5)).unwrap(),
+            };
+            let got = b
+                .spent_in_a_block(&bitcoin::OutPoint::null(), bitcoin::Script::new())
+                .unwrap();
+            match confirmed {
+                true => assert!(matches!(got, ConfirmedSpend::SpentBefore(_)), "{got:?}"),
+                false => assert!(matches!(got, ConfirmedSpend::Unknown), "{got:?}"),
+            }
+        }
     }
 
     /// Many synchronous calls inside one async task poll (a block walk run from

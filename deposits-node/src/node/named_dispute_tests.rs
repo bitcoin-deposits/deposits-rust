@@ -176,12 +176,11 @@ impl Spread {
     }
 
     /// Member `by` confiscates and the others sign, until the vault is spent and the spend
-    /// confirmed.
+    /// confirmed. On a starved host a member signs half a minute after it is asked, and a proposal
+    /// made before the third arm was read is refused, and made again two minutes later.
     pub async fn confiscate(&self, by: usize) -> (Transaction, u32) {
-        for _ in 0..300 {
-            if self.net.chain.spender(self.vault).is_some() {
-                break;
-            }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while self.net.chain.spender(self.vault).is_none() && std::time::Instant::now() < until {
             self.ms[by].node.initiate_confiscations().await;
             self.ms[by].node.collect_confiscation_signatures().await;
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -631,6 +630,47 @@ async fn write_proposal(file: &str) {
         "fork_point": s.low, "transactions": txs, "updates": hexes, "request": params,
     });
     std::fs::write(file, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}
+
+/// A judge of a ledger longer than its in-memory history, on a relay that gives it the dispute and
+/// not the ledger's start: the honest confiscation is one, read from its own log. From memory alone
+/// it had no LedgerOpen and the confiscation's signers were thieves (ledgers A and C, signet
+/// rehearsal 2026-12-17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_judge_reads_its_log_past_the_updates_kept_in_memory() {
+    let mut s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let all = s.ms[0].node.fetch_settled_updates(&s.id).await;
+
+    s.net.relay = super::test_net::spawn_relay().await;
+    let judge = s.net.node(60).await;
+    judge.hold(&s.chain);
+    judge.keep_only_the_newest(&s.id);
+    let op = s.chain.updates[0].operator_id;
+    for u in all.iter().filter(|u| u.operator_id != op) {
+        s.publish(&judge, u).await;
+    }
+    let n = &judge.node;
+    assert!(n.fetch_settled_updates(&s.id).await.iter().all(|u| u.sequence_number != 0));
+    let ups = n.judge_updates(&s.id).await;
+    assert!(ups.iter().any(|u| u.sequence_number == 0), "no LedgerOpen");
+    let scope = deposits_core::rotation_order::dispute_scope_final(&ups, Some(h));
+    let grounds = n.grounds_verdicts(&scope).await;
+    super::confiscation_rebuild::rebuild_matching(
+        &*n.wallet.chain_backend(),
+        &s.chain.id,
+        &ups,
+        bitcoin::Network::Regtest,
+        &tx,
+        Some(h),
+        &grounds,
+    )
+    .unwrap();
 }
 
 /// `by`'s `DisputeEnter` beside member 0's, `past` its sequence, on a proof about a ledger nobody

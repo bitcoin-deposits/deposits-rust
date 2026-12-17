@@ -267,6 +267,16 @@ impl Receiver {
             .unwrap()
             .assume_checked()
             .script_pubkey();
+        // a member that asks for more than the usual time to answer
+        let mut asks = add(&chain, &kp(1), &kp(11), &seats[1].1, None);
+        if let LedgerOperation::QuorumAddMember {
+            service_response_blocks,
+            ..
+        } = &mut asks
+        {
+            *service_response_blocks = Some(76);
+        }
+        chain.push(&kp(1), asks, 90, &[&m.kp, &kp(11), &kp(12)]);
         let accept = LedgerOperation::DormancyAccept {
             premium_deposit: None,
             exit_address: spk.to_bytes(),
@@ -447,9 +457,14 @@ async fn a_receiver_that_credits_nothing_is_convicted_on_its_sources_chain() {
         } else {
             w.publish(&w.src).await;
         }
+        if carried {
+            // what governs the window is older than what memory holds of the ledger
+            w.m.keep_only_the_newest(&hex::encode(w.chain.id));
+        }
         // its window to answer runs from here, the first time this member could judge it
         assert!(!w.receives(&p).await, "its window is open");
         let window = deposits_core::fraud::answer_window(&p, &w.chain.updates);
+        assert_eq!(window, 76, "its own terms, not the usual 72");
         w.net.mine(window - 1, &[&w.m]);
         assert!(!w.driven(&p).await, "nor a block before it closes");
         // a member that restarts remembers when it was

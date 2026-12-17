@@ -5,6 +5,11 @@ use super::super::*;
 
 /// Least time between two relay reads of one ledger that consent requests cause (cl-deposits'
 /// `*consent-catchup-min-interval-ms*`).
+use crate::node::consent_bounds::ConsentVerdict;
+/// [`ConsentVerdict::Refuse`], to the asker.
+const TOO_MANY_JOINS: &str =
+    "not now: we joined as many new quorums as we do in a day; ask again in 144 blocks";
+
 const CONSENT_FETCH_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Node {
@@ -495,6 +500,19 @@ impl Node {
             Ok(pk) => pk,
             Err(e) => return (false, None, Some(format!("Invalid operator_pubkey: {}", e))),
         };
+        // The operator's word (DEP-04 §Who may ask): a consent puts a `QuorumJoin` on our ledger, and
+        // what we write for askers is bounded. Anyone's word would use that up in others' names.
+        let attestation = request
+            .subkey_account
+            .as_deref()
+            .zip(request.subkey_attestation.as_deref());
+        if !crate::node::request_auth::speaks_for(&operator_pubkey, &request.sender, attestation) {
+            return (
+                false,
+                None,
+                Some("consent_request is for the operator it names".to_string()),
+            );
+        }
 
         if operator_ledger_id.len() != 64
             || !operator_ledger_id.chars().all(|c| c.is_ascii_hexdigit())
@@ -611,6 +629,20 @@ impl Node {
             }
 
             let block_height = self.wallet.get_block_height().unwrap_or(0);
+            // Before we hold and store a ledger for an asker we would refuse.
+            if !self.handler.ledgers.lock().unwrap().contains_key(&operator_ledger_id) {
+                let (verdict, _) = self.consent_asked(
+                    &self.joining_ledger(&request.ledger_id),
+                    &operator_pubkey,
+                    &operator_ledger_id,
+                    &updates,
+                    block_height,
+                    block_height + 1000,
+                );
+                if verdict == ConsentVerdict::Refuse {
+                    return (false, None, Some(TOO_MANY_JOINS.to_string()));
+                }
+            }
             let export = LedgerExport::new(
                 computed_ledger_id,
                 genesis_block,
@@ -735,6 +767,25 @@ impl Node {
         };
 
         let our_ledger_id = self.joining_ledger(&request.ledger_id);
+        let current_block = self.wallet.get_block_height().unwrap_or(0);
+        let membership_expires = current_block + 1000; // ~1 week at 10 min/block
+        let (verdict, held) = self.consent_asked(
+            &our_ledger_id,
+            &operator_pubkey,
+            &operator_ledger_id,
+            &[],
+            current_block,
+            membership_expires,
+        );
+        if verdict == ConsentVerdict::Refuse {
+            tracing::warn!(
+                "consent refused to {}... for ledger {}...: {}",
+                &operator_pubkey_hex[..16.min(operator_pubkey_hex.len())],
+                &operator_ledger_id[..16],
+                TOO_MANY_JOINS
+            );
+            return (false, None, Some(TOO_MANY_JOINS.to_string()));
+        }
 
         // Q1: build + sign the canonical QuorumMemberResponse blob carrying
         // chosen ruleset and member terms. Operator-proposed terms are echoed
@@ -826,19 +877,20 @@ impl Node {
             }
         };
 
-        // Record QuorumJoin on our own ledger
-        let current_block = self.wallet.get_block_height().unwrap_or(0);
-        let membership_expires = current_block + 1000; // ~1 week at 10 min/block
-
-        match self
-            .record_quorum_join(
-                &our_ledger_id,
-                operator_pubkey,
-                &operator_ledger_id,
-                membership_expires,
-            )
-            .await
-        {
+        // Record QuorumJoin on our own ledger, unless the one there will do
+        let (membership_expires, recorded) = match (verdict, held) {
+            (ConsentVerdict::OnRecord, Some(h)) => (h, Ok(String::new())),
+            _ => {
+                let r = self.record_quorum_join(
+                    &our_ledger_id,
+                    operator_pubkey,
+                    &operator_ledger_id,
+                    membership_expires,
+                );
+                (membership_expires, r.await)
+            }
+        };
+        match recorded {
             Ok(_event_id) => {
                 // Subscribe to the operator's ledger so future cosign requests
                 // (kind 20101 with #l = operator_ledger_id) aren't dropped by
