@@ -112,7 +112,7 @@ pub fn print_usage(program: &str) {
     eprintln!("  transfer <alias> <amt>           Lock funds for conditional transfer (HTLC)");
     eprintln!("  transfer_complete <id>           Complete a locked transfer (--preimage hex | --scalar hex)");
     eprintln!("  withdraw <alias> <amt> --to <dst> On-chain withdrawal");
-    eprintln!("  route <from> <to> <amt>          Send across ledgers via a courier (add --ptlc for PTLC)");
+    eprintln!("  route <from> <to> <amt>          Send across ledgers via a courier");
     eprintln!();
     eprintln!("Swaps:");
     eprintln!("  swap-advertise <alias> <sats>    Publish an open swap offer");
@@ -144,6 +144,8 @@ pub fn print_usage(program: &str) {
     );
     eprintln!("  --max-fee <sats>    The most to pay a courier, a bridge, a swap's maker or for a");
     eprintln!("                      Lightning route (default: 5% of the payment, at least 10)");
+    eprintln!("  --again             Make another route, swap, withdrawal or exit like one that is under");
+    eprintln!("                      way; without it the same command goes on with that one");
     eprintln!("  --seed <hex>        Wallet seed (32 bytes hex)");
     eprintln!("  --alias <name>      Local alias for the deposit (for open command)");
     eprintln!("  --nsec-file <path>  Override Nostr identity. The file must contain an");
@@ -513,14 +515,19 @@ impl Bill<'_> {
         }
         let sats = |msats: u64| msats.div_ceil(1000);
         let asked: Vec<_> = (self.asked.iter()).map(|(who, fee)| format!("{} for {who}", sats(*fee))).collect();
+        // A price nobody would want is not one to be told how to pay.
+        let then = if cost <= self.payment / 4 {
+            format!("--max-fee {} allows it.", sats(cost))
+        } else {
+            let dear = (self.asked.iter()).max_by_key(|(_, fee)| *fee).map_or("what is asked", |(who, _)| who);
+            format!("That is far too much: {dear} asks for more than anybody should pay. Try another.")
+        };
         Err(format!(
-            "nothing sent: to pay {} sats would cost {} sats ({}), and the most allowed is {}. \
-             --max-fee {} allows it.",
+            "nothing sent: to pay {} sats would cost {} sats ({}), and the most allowed is {}. {then}",
             self.payment / 1000,
             sats(cost),
             asked.join(", "),
             most / 1000,
-            sats(cost)
         ))
     }
 
@@ -691,8 +698,8 @@ async fn operator_tip(
 }
 
 /// The ledger's advertisement: the newest its operator (as the verified chain names it) signed.
-/// Anyone can publish one under a ledger's tag, with any fees, delegate and block height. For
-/// an unverified ledger it is the newest anyone published, and the caller was warned.
+/// Anyone can publish one under a ledger's tag, with any fees, capabilities, delegate and block height,
+/// so for an unverified ledger there is none, and the caller was warned.
 pub async fn operator_ad(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
@@ -705,7 +712,27 @@ pub async fn operator_ad(
             .fetch_ledger_advertisement_by(ledger_id, keys[0])
             .await?
             .filter(|ad| ad.operator_pubkey.get(2..) == Some(keys[0].to_hex().as_str()))),
-        _ => transport.fetch_ledger_advertisement(ledger_id).await,
+        _ => Ok(None),
+    }
+}
+
+/// The ledger whose id begins with `prefix`, among those advertised. Anyone can advertise one that
+/// begins the same, so two are not chosen between.
+pub async fn ledger_named(
+    transport: &deposits_nostr::NostrTransport,
+    network: &str,
+    prefix: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if prefix.len() >= 64 {
+        return Ok(prefix.into());
+    }
+    let ads = transport.fetch_ledger_advertisements(network).await?;
+    let ids = ads.into_iter().map(|ad| ad.ledger_id).filter(|id| id.starts_with(prefix));
+    let ids: Vec<String> = ids.collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    match &ids[..] {
+        [] => Err(format!("No ledger found matching: {prefix}").into()),
+        [id] => Ok(id.clone()),
+        _ => Err(format!("{} ledgers begin with {prefix}; give more of the id: {}", ids.len(), ids.join(", ")).into()),
     }
 }
 
@@ -926,7 +953,11 @@ mod fee_tests {
             if let Err(why) = said {
                 let (cost, most) = (n("cost_sats").unwrap(), n("most_sats").unwrap());
                 let pays = n("payment_msats").unwrap() / 1000;
-                let says = format!("nothing sent: to pay {pays} sats would cost {cost} sats (1 for the bridge, 2 for the ledger), and the most allowed is {most}. --max-fee {cost} allows it.");
+                let then = match case["dear"].as_bool() {
+                    None => format!("--max-fee {cost} allows it."),
+                    Some(_) => "That is far too much: the ledger asks for more than anybody should pay. Try another.".into(),
+                };
+                let says = format!("nothing sent: to pay {pays} sats would cost {cost} sats (1 for the bridge, 2 for the ledger), and the most allowed is {most}. {then}");
                 assert_eq!(why, says);
             }
         }

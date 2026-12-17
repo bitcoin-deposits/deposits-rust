@@ -33,10 +33,10 @@ fn configure_swap_response_filter(
     transport.clear_response_subscription();
 }
 
-/// Submit a TransferLock via the operator. Returns the transfer_id. `bill`: what it may cost us, where
-/// another named the price.
-async fn submit_transfer_lock(
-    transport: &deposits_nostr::NostrTransport,
+/// Sign a TransferLock and keep it, with its request, as the payment of `pays`. `bill`: what it may cost
+/// us, where another named the price.
+#[allow(clippy::too_many_arguments)]
+fn sign_transfer_lock(
     ledger_id: &str,
     source_sk: &bitcoin::secp256k1::SecretKey,
     source_deposit_id: [u8; 16],
@@ -47,7 +47,9 @@ async fn submit_transfer_lock(
     timeout_height: u32,
     op_expiry: u32,
     bill: Option<&Bill<'_>>,
-) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    pays: &str,
+    plan: Option<super::sent::Plan>,
+) -> Result<super::sent::Sent, Box<dyn std::error::Error>> {
     use bitcoin::secp256k1::rand::rngs::OsRng;
     use bitcoin::secp256k1::rand::RngCore;
 
@@ -83,12 +85,6 @@ async fn submit_transfer_lock(
         _ => unreachable!("sign_op preserves variant"),
     };
 
-    super::sent::Sent::keep(
-        ledger_id,
-        &signed,
-        format!("swap leg of {amount_msats} msats"),
-        false,
-    )?;
     let params = serde_json::json!({
         "transfer_nonce": hex::encode(transfer_nonce),
         "source_deposit_id": hex::encode(source_deposit_id),
@@ -103,18 +99,8 @@ async fn submit_transfer_lock(
         "signature": hex::encode(&signature_bytes),
     });
 
-    let req_id = transport
-        .request(ledger_id, "transfer_lock", params)
-        .await?;
-    let resp = transport.wait_for_response(&req_id, 10_000).await?;
-    if !resp.success {
-        return Err(format!(
-            "transfer_lock rejected: {}",
-            resp.error.as_deref().unwrap_or("unknown")
-        )
-        .into());
-    }
-    Ok(transfer_id)
+    let what = format!("{pays}: {amount_msats} msats");
+    super::sent::Sent::keep_request(ledger_id, &signed, what, pays, "transfer_lock", params, plan)
 }
 
 async fn submit_transfer_complete(
@@ -581,6 +567,8 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     use bitcoin::secp256k1::rand::rngs::OsRng;
     use bitcoin::secp256k1::rand::RngCore;
 
+    let (again, args) = super::sent::take_again(args);
+    let args = &args[..];
     let mut ad_prefix: Option<String> = None;
     let mut amount_sats: Option<u64> = None;
     let mut from_alias: Option<String> = None;
@@ -741,6 +729,14 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let recv_descriptor = format!("pk({})", hex::encode(recv_pk.serialize()));
     let recv_deposit_id = compute_deposit_id(&recv_descriptor);
 
+    let pays = format!("swap of {amount_sats} sats, {from_alias} to {receive_alias}");
+    let turn = super::sent::Turn::take().await?;
+    let wait = std::time::Duration::from_secs(120);
+    if !again && super::sent::go_on(&transport, &pays, wait).await? {
+        println!("Swap complete.");
+        return Ok(());
+    }
+
     // Generate preimage + hash (taker keeps preimage).
     let mut preimage = [0u8; 32];
     OsRng.fill_bytes(&mut preimage);
@@ -847,17 +843,19 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         "[1/3] waiting for maker to lock on source ledger ({}...)",
         &ad.source_ledger[..12]
     );
+    // as agreed, less a dozen blocks for the time the maker took to lock
+    let open_until = super::clock(&transport, &ad.source_ledger, &recv_deposit_id)
+        .await?
+        .tip
+        .saturating_add(resp.timeout_left_blocks.saturating_sub(SWAP_TIMEOUT_SLACK));
+    let hash_hex = hex::encode(hash.as_byte_array());
     let left_transfer_id = watch_for_lock(
         &transport,
         &ad.source_ledger,
-        &hex::encode(hash.as_byte_array()),
+        &hash_hex,
         recv_deposit_id,
         amount_msats,
-        // as agreed, less a dozen blocks for the time the maker took to lock
-        super::clock(&transport, &ad.source_ledger, &recv_deposit_id)
-            .await?
-            .tip
-            .saturating_add(resp.timeout_left_blocks.saturating_sub(SWAP_TIMEOUT_SLACK)),
+        open_until,
         120,
     )
     .await?;
@@ -876,10 +874,14 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let clock = super::clock(&transport, &from_ledger, &from_deposit_id).await?;
     let right_timeout = clock.tip.saturating_add(resp.timeout_right_blocks);
 
-    let hash_hex = hex::encode(hash.as_byte_array());
     let completion_script = format!("sha256({})", hash_hex);
-    let right_transfer_id = submit_transfer_lock(
-        &transport,
+    let plan = super::sent::Plan {
+        ledger: ad.source_ledger.clone(),
+        lock: super::locks::AgreedLock::hashlock(recv_deposit_id, &hash_hex, amount_msats, open_until),
+        preimage,
+        made,
+    };
+    let sent = sign_transfer_lock(
         &from_ledger,
         &from_sk,
         from_deposit_id,
@@ -890,18 +892,14 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         right_timeout,
         clock.op_expiry,
         Some(&bill),
-    )
-    .await?;
-    println!("      locked: {}...", &hex::encode(right_transfer_id)[..16]);
+        &pays,
+        Some(plan),
+    )?;
+    drop(turn);
 
-    // ── 3/3: reveal preimage on source ledger, claiming maker's lock ──
-    println!(
-        "[3/3] revealing preimage on source ledger ({}...)",
-        &ad.source_ledger[..12]
-    );
-    let left = super::ledger_view(&transport, &ad.source_ledger).await;
-    super::may_reveal(&transport, &left, &left_transfer_id, Some(made)).await?;
-    submit_transfer_complete(&transport, &ad.source_ledger, left_transfer_id, preimage).await?;
+    // ── 3/3: our lock on the ledger, then the preimage for the maker's ──
+    println!("[3/3] revealing preimage on source ledger ({}...)", &ad.source_ledger[..12]);
+    super::sent::finish(&transport, sent, wait).await?;
 
     println!();
     println!(
@@ -1278,21 +1276,39 @@ async fn execute_maker_swap(
     let left_timeout = clock.tip.saturating_add(timeout_left_blocks);
     let left_operator_fee = ledger_fee(req.amount_msats);
 
-    let left_transfer_id = submit_transfer_lock(
-        transport,
-        &ad.source_ledger,
-        maker_source_sk,
-        maker_source_deposit_id,
-        taker_dest_deposit_id,
-        req.amount_msats,
-        left_operator_fee,
-        &completion_script,
-        left_timeout,
-        clock.op_expiry,
-        None,
-    )
-    .await
-    .map_err(|e| format!("lock left: {}", e))?;
+    // The hash is the taker's. Whoever gives one twice has two locks of ours for one preimage, and pays
+    // once for it.
+    let hash = req.hash_hex.to_ascii_lowercase();
+    let sent = {
+        let _turn = super::sent::Turn::take().await.map_err(|e| e.to_string())?;
+        let view = super::ledger_view(transport, &ad.source_ledger).await;
+        let used = super::sent::held_for(&view, &[hex::encode(maker_source_deposit_id)], &hash);
+        if used.is_some() || super::sent::Sent::all().iter().any(|s| s.pays.as_deref() == Some(&hash)) {
+            return Err("there was a lock behind this hash before; it wants a new one".into());
+        }
+        sign_transfer_lock(
+            &ad.source_ledger,
+            maker_source_sk,
+            maker_source_deposit_id,
+            taker_dest_deposit_id,
+            req.amount_msats,
+            left_operator_fee,
+            &completion_script,
+            left_timeout,
+            clock.op_expiry,
+            None,
+            &hash,
+            None,
+        )
+        .map_err(|e| format!("lock left: {}", e))?
+    };
+    let answer = sent.send(transport, 10_000).await.map_err(|e| format!("lock left: {}", e))?;
+    if !answer.success {
+        return Err(format!("lock left: {}", answer.error.unwrap_or_default()).into());
+    }
+    let left_transfer_id: [u8; 32] = (sent.request.as_ref())
+        .and_then(|(_, p)| hex::decode(p["transfer_id"].as_str()?).ok()?.try_into().ok())
+        .ok_or("the request names no transfer")?;
     println!(
         "  [{}...] maker locked left leg {} sats, tx {}...",
         &req.event_id[..16],

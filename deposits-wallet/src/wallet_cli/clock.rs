@@ -33,7 +33,12 @@ impl Clock {
         }
         let op_expiry = deposits_core::types::op_expiry_for(tip, window);
         if let Some(why) = quorum_ended(quorum_expiry, tip) {
-            return Err(format!("nothing signed: {why}"));
+            // The newest update is itself older than the term: more likely the rest is missing.
+            let old = match quorum_expiry.is_some_and(|end| seen < end) {
+                true => format!(" (Or the relay lacks part of its chain: what it gave stops at block {seen}.)"),
+                false => String::new(),
+            };
+            return Err(format!("nothing signed: {why}{old}"));
         }
         let op_expiry = op_expiry.min(quorum_expiry.unwrap_or(u32::MAX));
         Ok(Clock { tip, op_expiry })

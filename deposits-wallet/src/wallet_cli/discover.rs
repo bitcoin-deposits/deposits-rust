@@ -75,7 +75,8 @@ pub async fn discover(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         return Ok(());
     }
 
-    println!("Found {} ledger(s):", ads.len());
+    println!("Found {} advertisement(s) of ledgers. Anyone can publish one, with any figures:", ads.len());
+    println!("`info <ledger>` shows what a ledger's own operator asks.");
     println!();
 
     // Build a map of operator pubkey -> name for quorum member lookups
@@ -281,22 +282,10 @@ pub async fn ledger_info(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         _ => "unknown",
     };
 
-    // Try to find by prefix match
-    let full_ledger_id = if ledger_id.len() < 64 {
-        // Search for matching ledger
-        let ads = transport.fetch_ledger_advertisements(network_str).await?;
-        ads.into_iter()
-            .find(|a| a.ledger_id.starts_with(&ledger_id))
-            .map(|a| a.ledger_id)
-            .ok_or_else(|| format!("No ledger found matching: {}", ledger_id))?
-    } else {
-        ledger_id
-    };
-
-    let ad = transport
-        .fetch_ledger_advertisement(&full_ledger_id)
+    let full_ledger_id = super::ledger_named(&transport, network_str, &ledger_id).await?;
+    let ad = super::operator_ad(&transport, &full_ledger_id)
         .await?
-        .ok_or_else(|| format!("Ledger not found: {}", full_ledger_id))?;
+        .ok_or_else(|| format!("No advertisement of ledger {full_ledger_id} by its own operator"))?;
 
     println!("Ledger Information");
     println!("==================");
