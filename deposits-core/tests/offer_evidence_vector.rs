@@ -222,14 +222,14 @@ fn proofs_have_one_reading() {
         .map(|c| &c["name"])
         .collect();
     assert!(wrong.is_empty(), "read all the same: {wrong:?}");
-    assert_eq!((proofs.len(), refused.len()), (14, 30));
+    assert_eq!((proofs.len(), refused.len()), (18, 39));
     // what a fold takes as the evidence of an ObligationRecord
     let records = v["records"].as_array().unwrap();
     for c in records {
         let text = |k: &str| c[k].as_str().unwrap();
         let ledger: [u8; 32] = hex::decode(text("ledger_id")).unwrap().try_into().unwrap();
         let member = text("member").parse().unwrap();
-        let evidence = text("evidence").as_bytes();
+        let evidence = &hex::decode(text("evidence")).unwrap();
         let read = deposits_core::fraud::check_uncredited_record(&ledger, &[member], evidence);
         assert_eq!(
             read.is_ok(),
@@ -238,5 +238,15 @@ fn proofs_have_one_reading() {
             c["name"]
         );
     }
-    assert_eq!(records.len(), 6);
+    assert_eq!(records.len(), 13);
+    // what a ledger records
+    let operations = v["operations"].as_array().unwrap();
+    for c in operations {
+        use deposits_core::TlvDecode;
+        let message = hex::decode(c["message"].as_str().unwrap()).unwrap();
+        let read = deposits_core::messages::LedgerOperation::tlv_decode(&message);
+        let (name, expect) = (&c["name"], c["read"].as_bool().unwrap());
+        assert_eq!(read.is_ok(), expect, "{name}: {read:?}");
+    }
+    assert_eq!(operations.len(), 6);
 }

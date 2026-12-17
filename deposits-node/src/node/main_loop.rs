@@ -307,6 +307,12 @@ impl Node {
             }
         }
 
+        self.load_proof_visitors();
+        self.parked_fraud_proofs
+            .lock()
+            .unwrap()
+            .note_members(self.cosigned_replicas(), None);
+
         // Set up per-ledger filters for polling and interested ledger set
         if !ledger_ids.is_empty() {
             self.nostr
@@ -2494,6 +2500,15 @@ impl Node {
                                 metrics::record_gap_fill("from_store");
                                 continue; // Resolved — don't re-queue
                             }
+                            // One only a proof names, and no proof waits for any more.
+                            if self.replica_tip(stale_id).is_none()
+                                && !self.is_quorum_member_of_ledger(stale_id)
+                                && !self.parked_fraud_proofs.lock().unwrap().needs(stale_id)
+                            {
+                                relay_fetch_failures().lock().unwrap().remove(stale_id);
+                                self.last_relay_fetch_times.lock().unwrap().remove(stale_id);
+                                continue;
+                            }
 
                             // Event store empty (typical after restart). Try relay fetch
                             // — one per cycle to avoid blocking the run loop.
@@ -2571,6 +2586,9 @@ impl Node {
                                                     .insert(stale_id.clone());
                                             }
                                             Ok(Ok(())) => {
+                                                if local_seq == 0 {
+                                                    node.note_proof_visitor(&stale_id);
+                                                }
                                                 let new_seq = {
                                                     let ledgers =
                                                         node.handler.ledgers.lock().unwrap();

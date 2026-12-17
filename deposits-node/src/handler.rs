@@ -2917,6 +2917,20 @@ impl DepositsHandler {
         *entry = (*entry).max(next_seq);
     }
 
+    /// Hold `ledger_id` no more, in memory or on disk.
+    pub(crate) fn forget_ledger(&self, ledger_id: &str) {
+        self.ledgers.lock().unwrap().remove(ledger_id);
+        self.forget_persisted(ledger_id);
+        self.spend_answers.lock().unwrap().remove(ledger_id);
+        self.last_file_modtimes.lock().unwrap().remove(ledger_id);
+        self.appends_since_compaction.lock().unwrap().remove(ledger_id);
+        self.since_state_row.lock().unwrap().remove(ledger_id);
+        self.damaged_ledgers.lock().unwrap().remove(ledger_id);
+        let dir = self.data_dir.join("ledgers");
+        let _ = fs::remove_file(dir.join(format!("{ledger_id}.jsonl")));
+        let _ = fs::remove_file(Self::checkpoint_path(&dir, ledger_id));
+    }
+
     /// Forget what was written for `ledger_id`, so its next persist rewrites
     /// the whole file from memory: for a caller that replaced the chain (a
     /// promoted fork, a re-import from genesis) rather than extending it.

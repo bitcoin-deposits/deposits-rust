@@ -48,9 +48,12 @@ pub struct FraudProof {
     pub evidence: FraudEvidence,
 }
 
-/// A JSON value in which no object names a key twice: one reader would take the first of them and
-/// another the last. What is judged is read through it, and from objects only (a derived reader
-/// also takes a struct's fields as an array, which cl-deposits does not).
+/// A JSON value in which no object names a key twice, for one reader would take the first of them and
+/// another the last, and every number is a whole one from 0 to 2^64-1 in digits alone, for readers
+/// round, overflow and underflow the others each in their way. (`serde_json` itself refuses text
+/// that is not UTF-8, and more than 127 arrays and objects within one another.) What is judged is
+/// read through it, and from objects only (a derived reader also takes a struct's fields as an
+/// array, which cl-deposits does not).
 struct OneReading(serde_json::Value);
 
 impl<'de> Deserialize<'de> for OneReading {
@@ -66,13 +69,7 @@ impl<'de> Deserialize<'de> for OneReading {
             fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
                 Ok(v.into())
             }
-            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-                Ok(v.into())
-            }
             fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-                Ok(v.into())
-            }
-            fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
                 Ok(v.into())
             }
             fn visit_str<E>(self, v: &str) -> Result<Value, E> {
@@ -3767,6 +3764,10 @@ pub fn check_offer_signatures(proof: &FraudProof, on_record: bool) -> Result<u64
         _ => Err(format!("offer key {k}: expected a compressed public key")),
     };
     let operator = key(accused_operator_pubkey)?;
+    // its length is signed as one byte
+    if funding_address.len() > 255 {
+        return Err("funding_address: more than 255 bytes".into());
+    }
     let offer_id = parse_hex32(offer_id, "offer_id")?;
     let cosigner_ledger_hash = parse_hex32(cosigner_ledger_hash, "cosigner_ledger_hash")?;
     let deposit: [u8; 16] = hex::decode(deposit_id)

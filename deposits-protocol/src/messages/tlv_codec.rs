@@ -1065,11 +1065,13 @@ impl TlvDecode for LedgerOperation {
                 while loff < lids_bytes.len() {
                     let len = lids_bytes[loff] as usize;
                     loff += 1;
-                    if loff + len > lids_bytes.len() {
-                        break;
-                    }
-                    ledger_ids
-                        .push(String::from_utf8_lossy(&lids_bytes[loff..loff + len]).into_owned());
+                    let id = lids_bytes.get(loff..loff + len).ok_or_else(|| {
+                        TlvError::InvalidFieldValue {
+                            field_type: QUORUM_MEMBER_LEDGER_IDS,
+                            reason: "truncated ledger id list".into(),
+                        }
+                    })?;
+                    ledger_ids.push(crate::tlv::decode_string(id)?);
                     loff += len;
                 }
                 let quorum_members: Vec<QuorumMemberRef> = pubkeys
@@ -1481,15 +1483,18 @@ impl TlvDecode for LedgerOperation {
                             reason: "truncated inner-op body".into(),
                         });
                     }
-                    let inner = Self::tlv_decode(&blob[cursor..cursor + inner_len])?;
                     // Flat-Batch invariant — reject nested Batch at decode
                     // time so the apply path doesn't need a recursive guard.
-                    if matches!(inner, Self::Batch(_)) {
+                    // By its discriminant, before it is decoded: anyone can sign
+                    // an update thousands of batches deep.
+                    let inner = &blob[cursor..cursor + inner_len];
+                    if TlvReader::new(inner)?.read_u8(DISCRIMINANT)? == 90 {
                         return Err(TlvError::InvalidFieldValue {
                             field_type: BATCH_OPS,
                             reason: "nested Batch is forbidden".into(),
                         });
                     }
+                    let inner = Self::tlv_decode(inner)?;
                     cursor += inner_len;
                     ops.push(inner);
                 }
@@ -2437,6 +2442,43 @@ fn read_exit_outputs(raw: Option<&[u8]>, field_type: u64) -> Result<Vec<ExitOutp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `depth` batches one inside the other, about a plain operation: what a stranger can sign.
+    fn nested_batches(depth: usize) -> Vec<u8> {
+        let mut op = LedgerOperation::LedgerClose.tlv_encode();
+        for _ in 0..depth {
+            let mut blob = vec![0u8, 1];
+            blob.extend_from_slice(&(op.len() as u32).to_be_bytes());
+            blob.extend_from_slice(&op);
+            op = TlvBuilder::new()
+                .u8_field(ledger_op_tlv::DISCRIMINANT, 90)
+                .bytes_field(ledger_op_tlv::BATCH_OPS, &blob)
+                .build();
+        }
+        op
+    }
+
+    /// A batch inside a batch was refused only once the inner one was decoded, so each level cost
+    /// a stack frame: one event within a relay's size limit overflowed a worker's 2 MiB stack,
+    /// which aborts the process.
+    #[test]
+    fn a_batch_inside_a_batch_is_refused_at_any_depth() {
+        assert!(LedgerOperation::tlv_decode(&nested_batches(1)).is_ok());
+        for depth in [2, 3, 3_000] {
+            let bytes = nested_batches(depth);
+            assert!(bytes.len() < 48 * 1024, "{} bytes: fits a 64 KiB event", bytes.len());
+            let decoded = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || LedgerOperation::tlv_decode(&bytes))
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(
+                decoded.unwrap_err().to_string().contains("nested Batch"),
+                "depth {depth}"
+            );
+        }
+    }
 
     fn test_pubkey() -> PublicKey {
         let secp = bitcoin::secp256k1::Secp256k1::new();

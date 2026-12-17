@@ -1018,7 +1018,7 @@ impl crate::Node {
         use base64::Engine;
         let parties = self.parties_held(ledger_id);
         let mut map = self.handler.spend_answers.lock().unwrap();
-        let have = map.entry(ledger_id.to_string()).or_default();
+        let mut have = map.remove(ledger_id).unwrap_or_default();
         for (_, a) in answers {
             for b in a
                 .get("updates")
@@ -1043,10 +1043,14 @@ impl crate::Node {
                 }
             }
         }
-        keep_newest(have, 64, |u| {
+        keep_newest(&mut have, 64, |u| {
             let x = u.operator_id.x_only_public_key().0.serialize();
             parties.contains(&x).then_some(x)
         });
+        // Anybody can name a ledger: one nothing answered for takes no room.
+        if !have.is_empty() {
+            map.insert(ledger_id.to_string(), have);
+        }
     }
 
     /// DEP-06 §Spend challenge: record a `QuorumChallenge` of `theft`'s spend on a ledger we

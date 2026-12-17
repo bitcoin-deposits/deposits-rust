@@ -1751,7 +1751,9 @@ impl Node {
             if have {
                 continue;
             }
-            if let Err(e) = self.reimport_joined_ledger(lid).await {
+            let fetched = self.reimport_joined_ledger(lid).await;
+            self.note_proof_visitor(lid);
+            if let Err(e) = fetched {
                 tracing::warn!(
                     "Fraud-proof gap-fill failed for ledger {}: {} \
                      (verification will refuse if this ledger is referenced)",
@@ -2211,9 +2213,11 @@ impl Node {
                     &|l: &str| self.replica_tip(l),
                 );
                 {
+                    // One whose proof found no room is not waited for: anybody can name ledgers.
+                    let parked = outcome != super::parked_proofs::ParkOutcome::Full;
                     let mut stale = self.stale_joined_ledgers.lock().unwrap();
                     for (l, _) in &unmet {
-                        if l.len() == 64 {
+                        if l.len() == 64 && (parked || self.replica_tip(l).is_some()) {
                             stale.insert(l.clone());
                         }
                     }

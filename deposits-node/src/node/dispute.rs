@@ -3532,24 +3532,24 @@ impl Node {
         history: &[deposits_core::SignedLedgerUpdate],
     ) -> Vec<Vec<u8>> {
         use deposits_core::fraud::FraudEvidence;
-        let Ok(events) = self.nostr.fetch_fraud_proofs(ledger_id).await else {
-            return Vec::new();
-        };
+        let mut pages = self.nostr.fraud_proof_pages(ledger_id);
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut seen: Vec<(String, u32)> = Vec::new();
-        for b in events.into_iter().map(|e| e.broadcast) {
-            let FraudEvidence::UncreditedOnchain { txid, vout, .. } = &b.proof.evidence else {
-                continue;
-            };
-            if b.proof.ledger_id != ledger_id || seen.contains(&(txid.clone(), *vout)) {
-                continue;
-            }
-            if deposits_core::fraud::verify_uncredited_onchain(&b.proof, history, &*self.wallet)
-                .is_ok()
-            {
-                seen.push((txid.clone(), *vout));
-                if let Ok(j) = serde_json::to_vec(&b.proof) {
-                    out.push(j);
+        while let Ok(Some(page)) = pages.next().await {
+            for b in page.into_iter().map(|e| e.broadcast) {
+                let FraudEvidence::UncreditedOnchain { txid, vout, .. } = &b.proof.evidence else {
+                    continue;
+                };
+                if b.proof.ledger_id != ledger_id || seen.contains(&(txid.clone(), *vout)) {
+                    continue;
+                }
+                if deposits_core::fraud::verify_uncredited_onchain(&b.proof, history, &*self.wallet)
+                    .is_ok()
+                {
+                    seen.push((txid.clone(), *vout));
+                    if let Ok(j) = serde_json::to_vec(&b.proof) {
+                        out.push(j);
+                    }
                 }
             }
         }
@@ -3560,8 +3560,6 @@ impl Node {
         &self,
         ledger_id: &str,
     ) -> Option<deposits_core::fraud::FraudProofType> {
-        let events = self.nostr.fetch_fraud_proofs(ledger_id).await.ok()?;
-
         // A relay kind:9101 is only a SIGNAL — anyone can publish a
         // well-formed-looking FraudBroadcast with any proof_type. Independently
         // verify each before trusting it, or a bogus notice could drive an
@@ -3571,32 +3569,38 @@ impl Node {
         // evidence + on-chain steps, plus structural + embedding + causal
         // chain for embedding-required types: the same checks the inbound
         // receive path runs.
-        let mut candidates: Vec<_> = events.into_iter().map(|e| e.broadcast).collect();
         // Those that verified here before come first: behind a crowd of false ones a true one would
         // wait for each of them to be judged.
-        candidates.sort_by_key(|b| {
-            let known = super::inbound::known_broadcast_json(&b.proof.proof_hash());
-            known.is_none() || known != serde_json::to_string(b).ok()
-        });
+        let known = |b: &deposits_core::fraud::FraudBroadcast| {
+            super::inbound::known_broadcast_json(&b.proof.proof_hash())
+                .is_some_and(|k| Some(k) == serde_json::to_string(b).ok())
+        };
         // Once the ledger has changed hands, the proofs against whoever it was taken from ground
         // nothing of the custodian's (and their type would give its confiscation their shape).
         let custodian = self
             .get_ledger(ledger_id)
             .filter(|l| l.state.custody_fork_sequence.is_some())
             .map(|l| hex::encode(l.state.operator_key.serialize()));
-        candidates.retain(|b| {
-            custodian
-                .as_ref()
-                .is_none_or(|c| b.proof.accused.eq_ignore_ascii_case(c))
-        });
-        for broadcast in &candidates {
-            match self.verify_fraud_broadcast_locally(broadcast).await {
-                Ok(()) => return Some(broadcast.proof.proof_type.clone()),
-                Err(e) => tracing::debug!(
-                    "Ignoring unverifiable fraud broadcast for {}...: {}",
-                    &ledger_id[..16.min(ledger_id.len())],
-                    e
-                ),
+        for known_ones in [true, false] {
+            let mut pages = self.nostr.fraud_proof_pages(ledger_id);
+            while let Some(page) = pages.next().await.ok()? {
+                for broadcast in page.into_iter().map(|e| e.broadcast) {
+                    if custodian
+                        .as_ref()
+                        .is_some_and(|c| !broadcast.proof.accused.eq_ignore_ascii_case(c))
+                        || known(&broadcast) != known_ones
+                    {
+                        continue;
+                    }
+                    match self.verify_fraud_broadcast_locally(&broadcast).await {
+                        Ok(()) => return Some(broadcast.proof.proof_type),
+                        Err(e) => tracing::debug!(
+                            "Ignoring unverifiable fraud broadcast for {}...: {}",
+                            &ledger_id[..16.min(ledger_id.len())],
+                            e
+                        ),
+                    }
+                }
             }
         }
         None

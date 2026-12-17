@@ -26,8 +26,10 @@
 //! is judged every [`PROGRESS_REJUDGE`] until a verdict ([`ParkedProofs::settle`])
 //! or its expiry.
 //!
-//! Bounded: at most [`PARK_CAP_PER_LEDGER`] proofs per accused ledger (one per
-//! distinct proof, every term counted), each for at most [`PARK_TTL`]. When a ledger's set is full a new
+//! Bounded: at most [`PARK_CAP_PER_LEDGER`] proofs and [`PARK_BYTES_PER_LEDGER`] per accused
+//! ledger (one per distinct proof, every term counted), each for at most [`PARK_TTL`], and of
+//! ledgers we cosign only: anybody can name any number of others. When we come to cosign one,
+//! what the relays have about it is read ([`ParkedProofs::note_members`]). When a ledger's set is full a new
 //! proof displaces the parked one whose needs reach furthest past our replica
 //! (the least likely to become judgeable), or is dropped if it reaches further
 //! itself. Anyone can fill a set with false proofs that cannot be judged yet
@@ -35,13 +37,15 @@
 //! ledger's fraud proofs are read again ([`ParkedProofs::take_crowded`]), every
 //! [`PROGRESS_REJUDGE`] until they can be judged and none is parked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// How long a proof stays parked before it is dropped unjudged.
 pub(crate) const PARK_TTL: Duration = Duration::from_secs(60 * 60);
 /// Parked proofs per accused ledger.
 pub(crate) const PARK_CAP_PER_LEDGER: usize = 32;
+/// The same, in bytes of their broadcasts.
+pub(crate) const PARK_BYTES_PER_LEDGER: usize = 256 * 1024;
 
 pub(crate) use deposits_core::fraud::unmet_history_needs as unmet_needs;
 
@@ -76,6 +80,7 @@ pub(crate) struct Parked<E> {
     /// Our replica tips of the needed ledgers when last judged.
     tips: Vec<Option<u64>>,
     judged_at: Instant,
+    size: usize,
 }
 
 /// A parked proof is judged again on PROGRESS too, not only once its needs are
@@ -87,9 +92,16 @@ pub(crate) const PROGRESS_REJUDGE: Duration = Duration::from_secs(60);
 /// The parked set. Generic over the event so tests need no relay types.
 pub(crate) struct ParkedProofs<E> {
     by_ledger: HashMap<String, Vec<Parked<E>>>,
-    /// When a ledger's set last had no room for a proof.
-    crowded: HashMap<String, Instant>,
+    /// When a ledger's set last had no room for a proof; `None` for a ledger whose proofs on the
+    /// relays were never read.
+    crowded: HashMap<String, Option<Instant>>,
+    /// The ledgers we cosign, when last looked.
+    members: HashSet<String>,
+    looked_at: Option<Instant>,
+    /// What an event counts against [`PARK_BYTES_PER_LEDGER`].
+    pub(crate) size_of: fn(&E) -> usize,
     pub(crate) cap: usize,
+    pub(crate) cap_bytes: usize,
     pub(crate) ttl: Duration,
     pub(crate) progress_rejudge: Duration,
 }
@@ -99,7 +111,11 @@ impl<E> Default for ParkedProofs<E> {
         Self {
             by_ledger: HashMap::new(),
             crowded: HashMap::new(),
+            members: HashSet::new(),
+            looked_at: None,
+            size_of: |_| 0,
             cap: PARK_CAP_PER_LEDGER,
+            cap_bytes: PARK_BYTES_PER_LEDGER,
             ttl: PARK_TTL,
             progress_rejudge: PROGRESS_REJUDGE,
         }
@@ -111,6 +127,13 @@ fn tips_of(needs: &[(String, u64)], tip_of: &impl Fn(&str) -> Option<u64>) -> Ve
 }
 
 impl<E: Clone> ParkedProofs<E> {
+    pub(crate) fn sized(size_of: fn(&E) -> usize) -> Self {
+        Self {
+            size_of,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.by_ledger.values().map(Vec::len).sum()
     }
@@ -152,13 +175,14 @@ impl<E: Clone> ParkedProofs<E> {
         tip_of: &impl Fn(&str) -> Option<u64>,
     ) -> ParkOutcome {
         let ttl = self.ttl;
-        let cap = self.cap;
+        let (cap, cap_bytes) = (self.cap, self.cap_bytes);
         let set = self.by_ledger.entry(ledger.to_string()).or_default();
         set.retain(|p| now.duration_since(p.parked_at) < ttl);
         if set.iter().any(|p| p.hash == hash) {
             return ParkOutcome::AlreadyParked;
         }
-        let entry = Parked {
+        set.push(Parked {
+            size: (self.size_of)(&event),
             event,
             hash,
             tips: tips_of(&needs, tip_of),
@@ -166,31 +190,56 @@ impl<E: Clone> ParkedProofs<E> {
             parked_at: now,
             waits_on_chain,
             judged_at: now,
-        };
-        if set.len() < cap {
-            set.push(entry);
-            return ParkOutcome::Parked;
+        });
+        let mut outcome = ParkOutcome::Parked;
+        while set.len() > cap || set.iter().map(|p| p.size).sum::<usize>() > cap_bytes {
+            self.crowded.insert(ledger.to_string(), Some(now));
+            // the furthest-reaching goes; of equals the newest
+            let worst = (0..set.len())
+                .max_by_key(|&i| shortfall(&set[i].needs, tip_of))
+                .expect("a full set is not empty");
+            if set.remove(worst).hash == hash {
+                outcome = ParkOutcome::Full;
+            } else if outcome == ParkOutcome::Parked {
+                outcome = ParkOutcome::ParkedDisplacing;
+            }
         }
-        self.crowded.insert(ledger.to_string(), now);
-        let ours = shortfall(&entry.needs, tip_of);
-        let (worst, worst_reach) = set
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (i, shortfall(&p.needs, tip_of)))
-            .max_by_key(|&(_, r)| r)
-            .expect("a full set is not empty");
-        if worst_reach > ours {
-            set[worst] = entry;
-            ParkOutcome::ParkedDisplacing
-        } else {
-            ParkOutcome::Full
-        }
+        outcome
     }
 
-    /// The ledgers whose proofs on the relays are to be read again: their set was full.
+    /// The ledgers we cosign and hold are `now_ours`: those that are new have their proofs read
+    /// from the relays, for none was kept before ([`Self::take_crowded`]). `at` is `None` at the
+    /// start: what we load is not new.
+    pub(crate) fn note_members(&mut self, now_ours: HashSet<String>, at: Option<Instant>) {
+        if at.is_some() {
+            for new in now_ours.difference(&self.members) {
+                self.crowded.insert(new.clone(), None);
+            }
+        }
+        self.members = now_ours;
+        self.looked_at = at;
+    }
+
+    /// Whether it is time to look at which ledgers we cosign ([`Self::note_members`]).
+    fn look_due(&self, now: Instant) -> bool {
+        let every = self.progress_rejudge;
+        self.looked_at.is_none_or(|at| now.duration_since(at) >= every)
+    }
+
+    /// Whether a proof held here rests on `ledger`.
+    pub(crate) fn needs(&self, ledger: &str) -> bool {
+        let mut held = self.by_ledger.values().flatten();
+        held.any(|p| p.needs.iter().any(|(l, _)| l == ledger))
+    }
+
+    fn read_later(&mut self, ledger: String, now: Instant) {
+        self.crowded.insert(ledger, Some(now));
+    }
+
+    /// The ledgers whose proofs on the relays are to be read: their set was full, or they are new.
     pub(crate) fn take_crowded(&mut self, now: Instant) -> Vec<String> {
         let wait = self.progress_rejudge;
-        let due = |at: &Instant| now.duration_since(*at) >= wait;
+        let due = |at: &Option<Instant>| at.is_none_or(|at| now.duration_since(at) >= wait);
         let ledgers = self.crowded.iter().filter(|(_, at)| due(at));
         let ledgers: Vec<String> = ledgers.map(|(l, _)| l.clone()).collect();
         self.crowded.retain(|_, at| !due(at));
@@ -270,11 +319,22 @@ impl super::Node {
             .settle(ledger_id, hash);
     }
 
+    /// The ledgers we are to act on proofs about: those we joined and hold.
+    pub(crate) fn cosigned_replicas(&self) -> HashSet<String> {
+        let joined = self.get_joined_ledger_ids().into_iter();
+        joined.filter(|l| self.replica_tip(l).is_some()).collect()
+    }
+
     /// Judge again every parked fraud proof whose needs our replicas now meet;
     /// drop the expired ones. Called from the run loop after each batch of
     /// ledger updates, so a proof is judged within one pass of the update it
     /// was waiting for.
     pub(crate) async fn rejudge_parked_fraud_proofs(&self) {
+        let now = Instant::now();
+        if self.parked_fraud_proofs.lock().unwrap().look_due(now) {
+            let ours = self.cosigned_replicas();
+            self.parked_fraud_proofs.lock().unwrap().note_members(ours, Some(now));
+        }
         let (ready, expired, crowded) = {
             let mut parked = self.parked_fraud_proofs.lock().unwrap();
             let crowded = parked.take_crowded(Instant::now());
@@ -288,10 +348,12 @@ impl super::Node {
         for l in crowded {
             if self.replica_tip(&l).is_some() {
                 tracing::info!(
-                    "Reading the fraud proofs of {}... again: more came than could be kept",
+                    "Reading the fraud proofs of {}... on the relays",
                     &l[..16.min(l.len())]
                 );
-                self.nostr.receive_fraud_proofs_again(&l);
+                if !self.nostr.receive_fraud_proofs_again(&l) {
+                    self.parked_fraud_proofs.lock().unwrap().read_later(l, now);
+                }
             }
         }
         if expired > 0 {
@@ -408,6 +470,23 @@ mod tests {
             parked.park(&other, h(1), vec![(other.clone(), 3)], 1, now, &tip),
             ParkOutcome::Parked
         );
+    }
+
+    /// Bytes count as well as number.
+    #[test]
+    fn a_few_large_proofs_fill_a_set() {
+        let mut parked = ParkedProofs::<usize>::sized(|e| *e);
+        let now = Instant::now();
+        let tip = |_: &str| Some(4);
+        let mut park = |i: u8, size| {
+            parked.park(L, h(i), vec![(L.to_string(), 9)], size, now, &tip)
+        };
+        assert_eq!(park(1, PARK_BYTES_PER_LEDGER / 2), ParkOutcome::Parked);
+        assert_eq!(park(2, PARK_BYTES_PER_LEDGER / 2), ParkOutcome::Parked);
+        assert_eq!(park(3, 1), ParkOutcome::Full);
+        assert_eq!(parked.len(), 2);
+        let later = now + PROGRESS_REJUDGE;
+        assert_eq!(parked.take_crowded(later), vec![L.to_string()]);
     }
 
     /// A skip (fault at T+2 onto T) needs only T; the needs say T+1. A member

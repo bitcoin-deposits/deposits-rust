@@ -709,6 +709,8 @@ pub struct Node {
     /// they rest on is behind; re-judged once it catches up (see
     /// `parked_proofs`).
     parked_fraud_proofs: Mutex<parked_proofs::ParkedProofs<crate::nostr::FraudProofEvent>>,
+    /// Ledgers held only because a fraud proof named them, oldest first (see `proof_visitors`).
+    proof_visitors: Mutex<Vec<String>>,
     /// Received fraud broadcasts that verified here recently, by content hash: a re-sent copy
     /// skips the verification (see `inbound::RecentVerified`).
     recent_verified_proofs: Mutex<inbound::RecentVerified>,
@@ -909,6 +911,7 @@ pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;
 pub mod parked_proofs;
+pub mod proof_visitors;
 pub mod rearm;
 pub mod residue;
 pub mod replacement_collateral;
