@@ -737,7 +737,7 @@ async fn an_offer_paid_past_the_room_is_credited_what_the_room_holds() {
         .collect();
     assert_eq!(
         credits,
-        [9_000_000, 6_599_000, 1, 1],
+        [9_000_000, 5_600_000, 1, 1],
         "one in full, what the room had left, then 1 msat each from the slack"
     );
     for p in &paid {

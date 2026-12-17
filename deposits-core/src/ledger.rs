@@ -2177,6 +2177,19 @@ impl Ledger {
             .or_else(|| crate::fraud::onchain_credit_seq(&self.history, txid, vout))
     }
 
+    /// Whether an `OnchainCredit` on this ledger names `address`, however long ago.
+    pub fn credited_address(&self, address: &str) -> bool {
+        self.credits_dropped.keys().any(|(_, _, a)| a == address)
+            || self.history.iter().any(|u| {
+                <LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message).is_ok_and(|op| {
+                    op.leaves().iter().any(|leaf| {
+                        matches!(leaf, LedgerOperation::OnchainCredit { funding_address, .. }
+                            if funding_address == address)
+                    })
+                })
+            })
+    }
+
     /// Member policy, never judged (a repeated outpoint is no rule break: ledgers were seeded
     /// with hundreds of credits naming one): why we do not cosign `operation`, or `None`. An
     /// `OnchainCredit` that names a funding address is the credit of a payment to an offer

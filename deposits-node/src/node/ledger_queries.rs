@@ -2849,8 +2849,11 @@ impl Node {
         let credited_amount = sats.min(offer.max_amount_sats);
         // What the room holds; 1 msat of the slack when it holds nothing (promise_policy).
         let full_msat = credited_amount * 1000;
-        let credit_msat = match self.offer_credit_room(offer).map_err(Error::Protocol)? {
-            Some(room) if full_msat > room => room.max(1),
+        let room = self
+            .offer_credit_room(offer, &funding, sats)
+            .map_err(Error::Protocol)?;
+        let credit_msat = match room {
+            Some(r) if full_msat > r.room => r.room.max(1),
             _ => full_msat,
         };
         if credit_msat < full_msat {
@@ -2905,6 +2908,9 @@ impl Node {
                 offer.funding_address.clone(),
             )
             .await?;
+        if let Some(r) = room {
+            super::promise_policy::note_slack(&offer.ledger_id, r.free.saturating_sub(credit_msat));
+        }
         tracing::info!(
             "Completed deposit offer {}: credited {} msats to {} for {}:{}",
             hex::encode(&offer.offer_id[..8]),
