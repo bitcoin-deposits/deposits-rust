@@ -1362,7 +1362,7 @@ async fn settled(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> Opti
 
 /// Whether a lapsed challenge of `tx`, the confiscation confirmed at `h`, convicts `signer`: what
 /// any node makes of the proof that a lapse publishes against each of its signers.
-async fn convicts(
+pub(super) async fn convicts(
     s: &Spread,
     judge: &TestNode,
     tx: &Transaction,

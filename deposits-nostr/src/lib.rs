@@ -2433,9 +2433,18 @@ impl NostrTransport {
             builder = builder.custom_created_at(nostr_sdk::Timestamp::from(ts));
         }
 
-        let event = builder
-            .sign_with_keys(&self.keys)
-            .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
+        // Our own goes out under our operator key. Who entered a dispute, armed in it or changed a
+        // quorum is asked for by that key, or any stranger's flood could hide it
+        // ([`Self::fetch_dispute_acts`]), and whoever asks does not know our messaging key.
+        let own = self.operator_author_pubkey()?.to_bytes()
+            == update.operator_id.x_only_public_key().0.serialize();
+        let event = if own {
+            self.sign_as_operator(builder).await?
+        } else {
+            builder
+                .sign_with_keys(&self.keys)
+                .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?
+        };
 
         let event_id = event.id.to_hex();
         let used_created_at = event.created_at.as_u64();

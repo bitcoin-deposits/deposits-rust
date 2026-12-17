@@ -475,6 +475,17 @@ pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
     store.lock().unwrap().extend(events);
 }
 
+/// Relays, by url, that give no more than so many events to a filter ([`cap`]).
+fn capped() -> &'static Mutex<HashMap<String, usize>> {
+    static M: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` answer each filter with its newest `n` at most, whatever it asks for.
+pub(crate) fn cap(url: &str, n: usize) {
+    capped().lock().unwrap().insert(url.into(), n);
+}
+
 /// Relays, by url, that answer no request for now ([`mute`]).
 fn muted() -> &'static Mutex<std::collections::HashSet<String>> {
     static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -572,7 +583,8 @@ pub(crate) async fn spawn_relay_that(
                                         for f in &filters {
                                             let mut hits: Vec<&Event> = stored.iter()
                                                 .filter(|e| f.match_event(e)).collect();
-                                            if let Some(n) = f.limit {
+                                            let most = capped().lock().unwrap().get(&name).copied();
+                                            if let Some(n) = f.limit.into_iter().chain(most).min() {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
                                                 hits.truncate(n);
                                             }
