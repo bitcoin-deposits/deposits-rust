@@ -3146,7 +3146,15 @@ impl Node {
                             });
                             tx
                         });
-                        if let Err(e) = tx.send(request) {
+                        if request.action == "consent_request" {
+                            // Every winner asks us at a ledger of ours, so one worker's queue
+                            // held them all behind the first that had a deep ledger to read.
+                            let (node, tx) = (Arc::clone(self), tx.clone());
+                            tokio::spawn(async move {
+                                node.follow_asker(&request).await;
+                                let _ = tx.send(request);
+                            });
+                        } else if let Err(e) = tx.send(request) {
                             tracing::warn!(
                                 "Per-ledger worker channel closed for {}...: {}",
                                 &lid[..16.min(lid.len())],

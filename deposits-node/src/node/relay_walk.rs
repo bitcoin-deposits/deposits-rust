@@ -19,6 +19,8 @@ const KEPT_UPDATES: usize = 300_000;
 const SHALLOW_PAGES: u32 = 3;
 /// Deep walks at once, in the node.
 const DEEP_WALKS: usize = 3;
+/// Ledgers of those who ask for our consent, read at once.
+const ASKERS: usize = 8;
 /// Threads one page's signatures are checked on.
 const VERIFY_THREADS: usize = 8;
 
@@ -37,6 +39,8 @@ struct Read {
 pub(crate) struct Walks {
     kept: Mutex<HashMap<String, (Instant, Read)>>,
     deep: tokio::sync::Semaphore,
+    /// The walks of those who ask for our consent ([`crate::Node::follow_asker`]).
+    pub(crate) askers: tokio::sync::Semaphore,
     #[cfg(test)]
     pub(crate) pages_read: std::sync::atomic::AtomicU32,
 }
@@ -46,6 +50,7 @@ impl Default for Walks {
         Walks {
             kept: Default::default(),
             deep: tokio::sync::Semaphore::new(DEEP_WALKS),
+            askers: tokio::sync::Semaphore::new(ASKERS),
             #[cfg(test)]
             pages_read: Default::default(),
         }

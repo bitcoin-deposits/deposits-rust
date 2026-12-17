@@ -2463,3 +2463,53 @@ fn only_silence_or_the_wrong_ledger_sends_the_ask_elsewhere() {
     assert!(elsewhere("Member consent failed: we do not operate ledger abab: ask at a ledger we operate"));
     assert!(!elsewhere("Member consent failed: Refusing consent: our log of 181ac61d... holds seq 19 short"));
 }
+
+/// A winner asks for our seat while we still hold the deposed operator's chain: its custody is
+/// followed before the request takes its turn, so the worker has nothing left to read, and when the
+/// asker is nobody the relays are read once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_winners_custody_is_followed_before_its_request_takes_its_turn() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let mut deposed = w.chain.clone();
+    (deposed.updates).truncate(w.chain.ops().iter().position(enters).unwrap());
+    crate::node::verified_inbound_tests::publish_old(&w.net, &w.chain.updates).await;
+    let m = &w.ms[0];
+    m.hold(&deposed);
+    let own = hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id);
+    let history = {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use deposits_core::TlvEncode;
+        vec![STANDARD.encode(w.chain.updates[0].tlv_encode())]
+    };
+    let asks = |by: bitcoin::secp256k1::PublicKey, at: &str| {
+        let params = serde_json::json!({
+            "operator_pubkey": by.to_string(),
+            "operator_ledger_id": w.id,
+            "ledger_history": history,
+        });
+        request("consent_request", at, params)
+    };
+    let pages = || (m.node.relay_walks.pages_read).load(std::sync::atomic::Ordering::Relaxed);
+    let operator = || m.ledger(&w.id).state.operator_key;
+
+    // a request at a ledger that is not ours is somebody else's
+    m.node.follow_asker(&asks(w.w.pk(), &w.id)).await;
+    assert_eq!((pages(), operator()), (0, w.chain.opener));
+
+    m.node.follow_asker(&asks(w.w.pk(), &own)).await;
+    assert_eq!(operator(), w.w.pk());
+    let read = pages();
+    let (_, _, e) = m.node.process_consent_request(&asks(w.w.pk(), &own)).await;
+    assert!(!e.clone().is_some_and(|e| e.contains("not yet") || e.contains("mismatch")), "{e:?}");
+    assert_eq!(pages(), read, "the worker read nothing");
+
+    // a stranger: read once before its turn, and not again in it
+    m.node.consent_fetches.lock().unwrap().clear();
+    let stranger = asks(kp(77).public_key(), &own);
+    m.node.follow_asker(&stranger).await;
+    let read = pages();
+    let (ok, _, e) = m.node.process_consent_request(&stranger).await;
+    assert!(!ok && e.is_some_and(|e| e.contains("not yet")));
+    assert_eq!(pages(), read);
+}

@@ -408,6 +408,41 @@ impl Node {
         true
     }
 
+    /// Follow the custody of the ledger a consent request is about to who asks, before the request
+    /// takes its turn on our ledger's worker. Winners ask at about the same time, at the same
+    /// ledger of ours, and each may stand on a deep one: read in turn on that worker, the requests
+    /// behind the first few ran out of their askers' time. Nothing is answered or recorded here.
+    pub(crate) async fn follow_asker(&self, request: &crate::nostr::LedgerRequest) {
+        let param = |k| request.params.get(k).and_then(|v| v.as_str());
+        let (Some(theirs), Some(asker)) = (param("operator_ledger_id"), param("operator_pubkey"))
+        else {
+            return;
+        };
+        // One we do not hold arrives with the request itself.
+        let moved = || {
+            let held = self.handler.ledgers.lock().unwrap().get(theirs).cloned();
+            held.is_some_and(|l| l.read().unwrap().state.operator_key.to_string() != asker)
+        };
+        if !self.is_operator_of_ledger(&self.resolve_ledger_id(&request.ledger_id)) || !moved() {
+            return;
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let _turn = self.relay_walks.askers.acquire().await;
+            if !moved() || !self.admit_consent_fetch(theirs) {
+                return;
+            }
+            if let Err(e) = self.reimport_joined_ledger(theirs).await {
+                tracing::warn!("consent_request: following {theirs}: {e}");
+            }
+        })
+        .await;
+        // Where that did not find the asker, the worker does not read it all again.
+        let mut read = self.consent_fetches.lock().unwrap();
+        if let Some(at) = read.get_mut(theirs) {
+            *at = std::time::Instant::now();
+        }
+    }
+
     /// Handle a consent_request from an operator wanting us to join their quorum.
     ///
     /// Auto-consents: signs the consent content, records QuorumJoin on our ledger,
