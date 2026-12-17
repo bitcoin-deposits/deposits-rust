@@ -1523,6 +1523,51 @@ pub async fn nostr_validate(args: &[String]) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// Who disputes the ledger now, and who took it over if it has changed hands, as its own chain shows.
+/// Anybody can publish a `DisputeEnter` or a `DisputeAcquire` under its tag: a stranger's acquire
+/// turned a disputed ledger into one it is "safe" to deposit on. A dispute is a seated member's, of
+/// the vault in effect. `Err`: nothing read is proven to be the ledger's.
+pub(crate) fn dispute_standing(
+    updates: &[SignedLedgerUpdate],
+    ledger_id: &str,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let ledger = deposits_core::chain::verified_ledger(updates, ledger_id)?;
+    let state = &ledger.state;
+    let vault = ledger
+        .history
+        .iter()
+        .rfind(|u| {
+            matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::QuorumBegin { .. } | LedgerOperation::DisputeAcquire { .. })
+            )
+        })
+        .map_or(0, |u| u.sequence_number);
+    let mut disputers = Vec::new();
+    for u in updates {
+        let Ok(LedgerOperation::DisputeEnter {
+            last_valid_sequence,
+            ..
+        }) = LedgerOperation::tlv_decode(&u.message)
+        else {
+            continue;
+        };
+        let seated = state.quorum_members.iter().any(|m| m.pubkey == u.operator_id);
+        let who = hex::encode(u.operator_id.serialize());
+        if u.ledger_id == ledger.state.ledger_id
+            && seated
+            && last_valid_sequence >= vault
+            && !disputers.contains(&who)
+        {
+            disputers.push(who);
+        }
+    }
+    let custodian = state
+        .custody_fork_sequence
+        .map(|_| hex::encode(state.operator_key.serialize()));
+    Ok((disputers, custodian))
+}
+
 /// Check dispute status for a ledger - whether it's safe to deposit
 ///
 /// DisputeEnter is a LedgerOperation (published as KIND_LEDGER_UPDATE), not KIND_LEDGER_DISPUTE.
@@ -1589,40 +1634,22 @@ pub async fn nostr_dispute_status(args: &[String]) -> Result<(), Box<dyn std::er
         .await
         .map_err(|e| format!("Failed to fetch updates: {}", e))?;
 
-    let mut has_custody_dispute = false;
-    let mut has_custody_acquire = false;
-    let mut new_custodian: Option<String> = None;
-    let mut disputers: Vec<String> = Vec::new();
-
-    for event in update_events.iter() {
-        let Ok(tlv_bytes) = BASE64.decode(&event.content) else {
-            continue;
-        };
-        let Ok(update) = SignedLedgerUpdate::decode_authentic(&tlv_bytes) else {
-            continue;
-        };
-        let Ok(op) = LedgerOperation::tlv_decode(&update.message) else {
-            continue;
-        };
-        match op {
-            LedgerOperation::DisputeEnter { .. } => {
-                has_custody_dispute = true;
-                // The disputant is the update's operator_id (the fork-branch
-                // signer), not the Nostr event author (a delegate key).
-                let author = hex::encode(update.operator_id.serialize());
-                if !disputers.contains(&author) {
-                    disputers.push(author);
-                }
-            }
-            LedgerOperation::DisputeAcquire {
-                new_custodian: nc, ..
-            } => {
-                has_custody_acquire = true;
-                new_custodian = Some(hex::encode(nc.serialize()));
-            }
-            _ => {}
+    let updates: Vec<SignedLedgerUpdate> = update_events
+        .iter()
+        .filter_map(|e| BASE64.decode(&e.content).ok())
+        .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
+        .collect();
+    let (disputers, new_custodian) = match dispute_standing(&updates, &ledger_id) {
+        Ok(standing) => standing,
+        Err(why) => {
+            println!("DISPUTE_STATUS: UNKNOWN");
+            println!("  The ledger's chain could not be built from this relay: {why}.");
+            println!("  DO NOT DEPOSIT on what this relay says of it.");
+            return Ok(());
         }
-    }
+    };
+    let has_custody_dispute = !disputers.is_empty() || new_custodian.is_some();
+    let has_custody_acquire = disputers.is_empty();
 
     if !has_custody_dispute {
         println!("DISPUTE_STATUS: SAFE");
@@ -1632,10 +1659,9 @@ pub async fn nostr_dispute_status(args: &[String]) -> Result<(), Box<dyn std::er
     }
 
     // Found DisputeEnter - check if resolved
-    println!(
-        "  Found DisputeEnter from {} quorum member(s):",
-        disputers.len()
-    );
+    if !disputers.is_empty() {
+        println!("  Found DisputeEnter from {} quorum member(s):", disputers.len());
+    }
     for d in &disputers {
         println!("    - {}...", &d[..16.min(d.len())]);
     }
