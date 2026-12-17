@@ -173,3 +173,34 @@ async fn a_whole_read_cut_short_takes_nothing_from_what_was_read() {
     let got = m.node.fetch_lottery_updates(&hex::encode(w.chain.id)).await;
     assert!(got.iter().any(|u| u.sequence_number == 0), "the LedgerOpen was read and lost");
 }
+
+/// Between its entry and its arm a member's fork has had ten QuorumAddMembers. Where a read by
+/// operation leaves them out, the arm chains to nothing: they are asked for together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_lies_between_an_entry_and_its_arm_is_found() {
+    let (mut w, n) = (World::new().await, 12);
+    let mut fork = w.chain.clone();
+    let at = fork.updates.last().unwrap().sequence_number;
+    fork.push(&kp(11), enter(at), 190, &[]);
+    for i in 0..n {
+        let op = LedgerOperation::QuorumJoin {
+            operator_id: kp(1).public_key(),
+            ledger_id: format!("{i}"),
+            membership_expires: 5000,
+        };
+        fork.push(&kp(11), op, 190, &[]);
+    }
+    fork.push(&kp(11), arm(), 200, &[]);
+    let keys = Keys::generate();
+    // and a stranger's at each of those sequences
+    let beside = (0..n).flat_map(|i| off_nothing(&w.chain, 50, at + 1 + i, &[enter(at + 1 + i)]));
+    let held = (0u64..).zip(fork.updates.iter().cloned().chain(beside));
+    let held = held.map(|(i, u)| published(&u, &keys, 1_000 + i)).collect();
+    w.net.relay = spawn_small_relay(held, u64::MAX, 500).await;
+    let m = w.net.node(30).await;
+    let between = |u: &SignedLedgerUpdate| u.sequence_number > at + 1 && u.sequence_number < at + 2 + n;
+    let some: Vec<_> = fork.updates.iter().filter(|u| !between(u)).cloned().collect();
+    let found = m.node.fetch_missing_links(&hex::encode(fork.id), &some).await;
+    assert_eq!(found.len() as u64, n);
+    assert!(fork.updates.iter().filter(|u| between(u)).all(|u| found.contains(u)));
+}

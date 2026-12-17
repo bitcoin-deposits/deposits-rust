@@ -177,6 +177,8 @@ pub(crate) struct MissingLink {
     pub by: PublicKey,
     pub seq: u64,
     pub hash: [u8; 32],
+    /// What that one follows may be missing too, down to this sequence.
+    pub from: u64,
 }
 
 /// What each DisputeEnter of `updates` forked from, where that is not among them. Another at that
@@ -199,6 +201,7 @@ fn fork_gaps(updates: &[deposits_core::SignedLedgerUpdate]) -> Vec<MissingLink> 
                 by: u.operator_id,
                 seq: last_valid_sequence,
                 hash: u.previous_hash,
+                from: last_valid_sequence,
             }),
             _ => None,
         })
@@ -221,6 +224,10 @@ pub(crate) fn arm_gaps(updates: &[deposits_core::SignedLedgerUpdate]) -> Vec<Mis
     };
     let by_chain: HashMap<[u8; 32], &deposits_core::SignedLedgerUpdate> =
         updates.iter().map(|u| (u.chain_hash(), u)).collect();
+    let mut entries: HashMap<PublicKey, Vec<u64>> = HashMap::new();
+    for u in updates.iter().filter(|u| op_is(&u.message, 54)) {
+        entries.entry(u.operator_id).or_default().push(u.sequence_number);
+    }
     // Each update is walked over once, however many arms someone chains to each other.
     let mut walked = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -232,10 +239,15 @@ pub(crate) fn arm_gaps(updates: &[deposits_core::SignedLedgerUpdate]) -> Vec<Mis
         while walked.insert(cur.content_hash) {
             match by_chain.get(&cur.previous_hash).copied() {
                 None => {
+                    // Back to its entry: a fork has had ten QuorumAddMembers between the two.
+                    let seq = cur.sequence_number.saturating_sub(1);
+                    let entry = entries.get(&armed.operator_id).into_iter().flatten();
+                    let entry = entry.filter(|e| **e < seq).max();
                     out.push(MissingLink {
                         by: armed.operator_id,
-                        seq: cur.sequence_number.saturating_sub(1),
+                        seq,
                         hash: cur.previous_hash,
+                        from: entry.map_or(seq, |e| (e + 1).max(seq.saturating_sub(LINK_SPAN - 1))),
                     });
                     break;
                 }
@@ -280,7 +292,11 @@ pub(crate) fn missing_links(updates: &[deposits_core::SignedLedgerUpdate]) -> Ve
             *n <= LINKS_PER_SIGNER
         }
     });
-    all.truncate(LINKS_PER_PASS);
+    let mut seqs = 0;
+    all.retain(|m| {
+        seqs += m.seq - m.from + 1;
+        seqs <= LINKS_PER_PASS
+    });
     all
 }
 
@@ -297,8 +313,10 @@ pub(crate) fn add_updates(
 }
 
 const LINKS_PER_SIGNER: usize = 8;
-/// Asked for [`SEQS_PER_READ`] at a time: what a lottery pass asks the relays for is bounded.
-const LINKS_PER_PASS: usize = 1000;
+/// The most updates of a fork asked for below one missing.
+const LINK_SPAN: u64 = 64;
+/// How many sequences a lottery pass asks the relays for, [`SEQS_PER_READ`] at a time.
+const LINKS_PER_PASS: u64 = 1000;
 const SEQS_PER_READ: usize = 100;
 
 /// Whether `updates` hold what a lottery is rebuilt from: the LedgerOpen,
@@ -602,21 +620,24 @@ impl Node {
         let held: std::collections::HashSet<[u8; 32]> =
             found.iter().map(|u| u.chain_hash()).collect();
         missing.retain(|m| !held.contains(&m.hash));
-        let wanted: std::collections::HashSet<[u8; 32]> = missing.iter().map(|m| m.hash).collect();
+        let seqs: Vec<u64> = {
+            let mut asked = std::collections::HashSet::new();
+            let all = missing.iter().flat_map(|m| (m.from..=m.seq).rev());
+            all.filter(|s| asked.insert(*s)).collect()
+        };
+        let mut read_here: HashMap<[u8; 32], deposits_core::SignedLedgerUpdate> = HashMap::new();
         let client = self.nostr.fetch_client();
         // A pass has ten seconds for everything (`timed_periodic`).
         let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        for some in missing.chunks(SEQS_PER_READ) {
-            let seqs: std::collections::BTreeSet<String> =
-                some.iter().map(|m| m.seq.to_string()).collect();
+        for some in seqs.chunks(SEQS_PER_READ) {
             let filter = nostr_sdk::Filter::new()
                 .kind(nostr_sdk::Kind::Custom(KIND_LEDGER_UPDATE))
                 .custom_tag(TAG_LEDGER_ID, [crate::nostr::ledger_tag(ledger_id)])
-                .custom_tag(TAG_SEQUENCE, seqs);
+                .custom_tag(TAG_SEQUENCE, some.iter().map(|s| s.to_string()));
             let read = crate::nostr::read_whole(client, &filter, 5_000, 16 << 20);
             let why = match tokio::time::timeout_at(until, read).await {
                 Ok(Ok(read)) => {
-                    found.extend(
+                    read_here.extend(
                         read.events
                             .iter()
                             .filter_map(|e| BASE64.decode(&e.content).ok())
@@ -624,7 +645,7 @@ impl Node {
                                 deposits_core::SignedLedgerUpdate::decode_authentic(&b).ok()
                             })
                             .filter(|u| crate::nostr::update_is_of(u, ledger_id))
-                            .filter(|u| wanted.contains(&u.chain_hash())),
+                            .map(|u| (u.chain_hash(), u)),
                     );
                     if read.finished {
                         continue;
@@ -635,13 +656,25 @@ impl Node {
                 Err(_) => "no time left".to_string(),
             };
             tracing::warn!(
-                "lottery {}: what {} disputes forked from was not all read: {}",
+                "lottery {}: {} sequences its disputes rest on were not all read: {}",
                 &ledger_id[..16.min(ledger_id.len())],
                 some.len(),
                 why
             );
             if tokio::time::Instant::now() >= until {
                 break;
+            }
+        }
+        // Only what the disputes chain to: anyone publishes at any sequence.
+        for m in &missing {
+            let mut hash = m.hash;
+            while let Some(u) = read_here.remove(&hash) {
+                hash = u.previous_hash;
+                let on = u.sequence_number > m.from;
+                found.push(u);
+                if !on {
+                    break;
+                }
             }
         }
         found
