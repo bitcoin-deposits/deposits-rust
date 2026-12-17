@@ -2046,8 +2046,10 @@ mod tests {
                 "entry" => entries.push((
                     w[1],
                     w[2].parse::<u64>().unwrap(),
-                    w[3].parse::<u64>().ok().map(|m| (m, w[4] == "1")),
-                    w[5].split(',')
+                    // `<w>` is written only where some entry's case is not excused
+                    (w[3].parse::<u64>().ok()).map(|m| (m, w.len() == 5 || w[4] == "1")),
+                    w[w.len() - 1]
+                        .split(',')
                         .map(|u| SignedLedgerUpdate::tlv_decode(&hex::decode(u).unwrap()).unwrap())
                         .collect(),
                 )),
@@ -2083,31 +2085,33 @@ mod tests {
                 &grounds,
             );
             assert_eq!(v.is_ok(), excused, "{name}: {v:?}");
-            let judged = |updates: &[SignedLedgerUpdate],
-                          fork: Option<u64>,
-                          which: &str,
-                          excused: bool| {
-                let m = manifests.get(name).unwrap_or(&manifests["exact"]);
-                let d = NamedDispute::of(updates, m, Some(h), |u| vector_grounds(u, updates))
-                    .unwrap_or_else(|e| panic!("{name}, with {which}: {e}"));
-                if let Some(f) = fork {
-                    let view = dispute_view(&lid, &d[0].updates).unwrap();
-                    assert_eq!(
-                        dispute_last_valid_sequence(&view),
-                        Some(f),
-                        "the fork point of the manifest's dispute, with {which}"
+            let judged =
+                |updates: &[SignedLedgerUpdate], fork: Option<u64>, which: &str, excused: bool| {
+                    let m = manifests.get(name).unwrap_or(&manifests["exact"]);
+                    let d = NamedDispute::of(updates, m, Some(h), |u| vector_grounds(u, updates))
+                        .unwrap_or_else(|e| panic!("{name}, with {which}: {e}"));
+                    if let Some(f) = fork {
+                        let view = dispute_view(&lid, &d[0].updates).unwrap();
+                        assert_eq!(
+                            dispute_last_valid_sequence(&view),
+                            Some(f),
+                            "the fork point of the manifest's dispute, with {which}"
+                        );
+                    }
+                    let v = rebuild_matching_manifest(
+                        &chain,
+                        &lid,
+                        bitcoin::Network::Signet,
+                        &tx,
+                        Some(h),
+                        &d,
                     );
-                }
-                let v = rebuild_matching_manifest(
-                    &chain,
-                    &lid,
-                    bitcoin::Network::Signet,
-                    &tx,
-                    Some(h),
-                    &d,
-                );
-                assert_eq!(v.is_ok(), excused, "{name}, by its manifest, with {which}: {v:?}");
-            };
+                    assert_eq!(
+                        v.is_ok(),
+                        excused,
+                        "{name}, by its manifest, with {which}: {v:?}"
+                    );
+                };
             if !manifests.is_empty() {
                 judged(&updates, None, "nothing", excused);
             }

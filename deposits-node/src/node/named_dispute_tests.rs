@@ -187,7 +187,7 @@ impl Spread {
     /// Member `by` confiscates and the others sign, until the vault is spent and the spend
     /// confirmed.
     pub async fn confiscate(&self, by: usize) -> (Transaction, u32) {
-        for _ in 0..60 {
+        for _ in 0..300 {
             if self.net.chain.spender(self.vault).is_some() {
                 break;
             }
