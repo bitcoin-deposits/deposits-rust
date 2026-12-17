@@ -759,6 +759,7 @@ async fn the_credit_of_a_migration_from_a_long_ledger_is_cosigned() {
         if said.last() == Some(&Ok(())) {
             break;
         }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     }
     let Some((Ok(()), before)) = said.split_last() else {
         panic!("never cosigned: {said:?}")
@@ -837,15 +838,35 @@ async fn how_long_a_source_may_be() {
 /// which is as long as the receiver likes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_challenge_is_answered_while_a_watch_reads_a_long_ledger() {
+    answered_meanwhile(0, std::time::Duration::from_secs(20)).await;
+}
+
+/// The same with a ledger that is long: 50,000 updates, a minute's reading. By hand, optimised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn a_challenge_is_answered_while_fifty_thousand_updates_are_read() {
+    answered_meanwhile(50_000, std::time::Duration::ZERO).await;
+}
+
+/// The receiver's ledger goes on for `n` updates, and to read it takes `slow` more.
+async fn answered_meanwhile(n: usize, slow: std::time::Duration) {
     use std::time::{Duration, Instant};
     let mut w = Receiver::new().await;
     w.migrates();
-    w.publish(&w.chain).await;
+    for i in 0..n {
+        let op = LedgerOperation::QuorumJoin {
+            operator_id: kp(1).public_key(),
+            ledger_id: "x".into(),
+            membership_expires: 5000,
+        };
+        w.signs(op, 100 + (i * 60 / n) as u32);
+    }
+    w.relay_holds(&w.chain.updates).await;
     let mut sm = w.net.node(41).await;
     sm.hold(&w.src);
     sm.start().await;
     let node = sm.node.clone();
-    *node.slow_reads.lock().unwrap() = Some(Duration::from_secs(20));
+    *node.slow_reads.lock().unwrap() = Some(slow);
     let (id, begun) = (hex::encode(w.src.id), w.src.updates.last().unwrap());
     let op = LedgerOperation::tlv_decode(&begun.message).unwrap();
     let spend = hex::encode(deposits_core::vault_spend::quorum_begin_rungs(&op)[0]);
@@ -867,9 +888,12 @@ async fn a_challenge_is_answered_while_a_watch_reads_a_long_ledger() {
         assert!(began.elapsed() < Duration::from_secs(12), "the answer waits for the watch");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let answered = began.elapsed();
+    assert!(node.is_reading(&hex::encode(w.chain.id)), "the ledger is still being read");
     let began = Instant::now();
     node.drive_migration_watch().await;
     assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+    eprintln!("ANSWERED after {answered:?}, {n} updates being read");
 }
 
 /// The operator about to be disputed picked the ledger its accept names. An arm does not hold the

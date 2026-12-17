@@ -101,6 +101,12 @@ impl Node {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_reading(&self, source: &str) -> bool {
+        let readings = self.readings.lock().unwrap();
+        readings.0.get(source).is_some_and(|r| r.under_way.is_some())
+    }
+
     /// The history of `ledger_id`, ascending: our replica's if we hold one, else what the relays
     /// prove of it; or why it is not read yet.
     pub(crate) async fn history_soon(
