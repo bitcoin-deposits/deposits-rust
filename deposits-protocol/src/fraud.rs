@@ -879,6 +879,19 @@ pub fn credit_terms(terms: u32, depth: u32) -> u32 {
     terms.max(depth + CREDIT_MARGIN_BLOCKS)
 }
 
+/// The blocks the operator of the ledger `history` is has to credit a payment to `funding_address`,
+/// as a proof at `proof_sequence` is judged (DEP-06 §The payment).
+pub fn ledger_credit_terms(
+    history: &[crate::types::SignedLedgerUpdate],
+    proof_sequence: u64,
+    funding_address: &str,
+) -> u32 {
+    credit_terms(
+        governing_service_response_blocks(history, proof_sequence),
+        address_deposit_depth(funding_address),
+    )
+}
+
 /// The scriptPubKey of an offer's `funding_address`: a segwit address, as DEP-10 writes one.
 pub fn offer_address_script(address: &str) -> Result<Vec<u8>, String> {
     let segwit = ["bc1", "tb1", "bcrt1"]
@@ -908,8 +921,10 @@ fn cosigners_of_operator(
 )> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
-    let mut chain: Vec<&crate::types::SignedLedgerUpdate> =
-        history.iter().filter(|u| u.sequence_number <= seq).collect();
+    let mut chain: Vec<&crate::types::SignedLedgerUpdate> = history
+        .iter()
+        .filter(|u| u.sequence_number <= seq)
+        .collect();
     chain.sort_by_key(|u| u.sequence_number);
     let first = chain.first().filter(|u| u.sequence_number == 0)?;
     let mut operator = first.operator_id;
@@ -947,8 +962,10 @@ fn check_cosigner(
     if proof.ledger_id != hex::encode(pu.ledger_id) {
         return Err("the proof names another ledger".into());
     }
-    let (operator, seats) = cosigners_of_operator(history, pu.sequence_number, height)
-        .ok_or_else(|| Unproven::NoVerdict("the ledger's chain is not held from its start".into()))?;
+    let (operator, seats) =
+        cosigners_of_operator(history, pu.sequence_number, height).ok_or_else(|| {
+            Unproven::NoVerdict("the ledger's chain is not held from its start".into())
+        })?;
     if !proof
         .accused
         .eq_ignore_ascii_case(&hex::encode(operator.serialize()))
@@ -982,7 +999,8 @@ pub fn onchain_credit_seq(
     history
         .iter()
         .filter(|u| {
-            <crate::LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message).is_ok_and(|op| credits(&op, txid, vout))
+            <crate::LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message)
+                .is_ok_and(|op| credits(&op, txid, vout))
         })
         .map(|u| u.sequence_number)
         .min()
@@ -1686,12 +1704,14 @@ pub fn verify_quorum_expired(
 
     // (1) anchor block confirmed.
     let anchor_height = block_oracle.confirms_read(anchor_block_hash);
-    let anchor_height = anchor_height.map_err(|e| format!("{NO_VERDICT}{e}"))?.ok_or_else(|| {
-        format!(
-            "anchor_block_hash {} not in verifier's confirmed chain",
-            hex::encode(&anchor_block_hash[..8])
-        )
-    })?;
+    let anchor_height = anchor_height
+        .map_err(|e| format!("{NO_VERDICT}{e}"))?
+        .ok_or_else(|| {
+            format!(
+                "anchor_block_hash {} not in verifier's confirmed chain",
+                hex::encode(&anchor_block_hash[..8])
+            )
+        })?;
 
     // (2) anchor strictly after the claimed deadline.
     if anchor_height <= *claimed_expiry {
@@ -2597,6 +2617,14 @@ impl<'a> OperatorIndex<'a> {
         OperatorIndex { by_hash, by_seq }
     }
 
+    /// The sequences it holds updates at, in order. Never every number up to the highest: anyone
+    /// signs an update at 2^64 - 2.
+    fn seqs(&self) -> Vec<u64> {
+        let mut seqs: Vec<u64> = self.by_seq.keys().copied().collect();
+        seqs.sort_unstable();
+        seqs
+    }
+
     fn at_seq(&self, seq: u64) -> impl Iterator<Item = &'a crate::types::SignedLedgerUpdate> + '_ {
         self.by_seq.get(&seq).into_iter().flatten().copied()
     }
@@ -2654,8 +2682,7 @@ impl<'a> OperatorIndex<'a> {
         let mut bound = self.bound_hashes(ledger_id);
         if let Some(cp) = root {
             let mut from_cp = std::collections::HashSet::from([cp.chain_tip_hash]);
-            let max = self.by_seq.keys().copied().max().unwrap_or(0);
-            for seq in cp.sequence.saturating_add(1)..=max {
+            for seq in self.seqs().into_iter().filter(|s| *s > cp.sequence) {
                 for u in self.at_seq(seq) {
                     if from_cp.contains(&u.previous_hash) {
                         from_cp.insert(u.chain_hash());
@@ -2743,8 +2770,7 @@ impl<'a> OperatorIndex<'a> {
 
     fn bound_hashes(&self, ledger_id: &[u8; 32]) -> std::collections::HashSet<[u8; 32]> {
         let mut bound = std::collections::HashSet::new();
-        let max = self.by_seq.keys().copied().max().unwrap_or(0);
-        for seq in 0..=max {
+        for seq in self.seqs() {
             for u in self.at_seq(seq) {
                 let binds = if seq == 0 {
                     u.previous_hash == [0u8; 32] && update_opens_ledger(u, ledger_id)
@@ -3131,6 +3157,54 @@ fn first_rule_break<'a>(
     None
 }
 
+/// How far `chain` (a ledger's updates from its `LedgerOpen`, each following the one before, whoever
+/// operated it) stands: the last sequence up to which every update from sequence `from` on conforms
+/// to the rules a [`NonConformingUpdate`](FraudEvidence::NonConformingUpdate) proof judges, and
+/// passes `accepts` against the state before it. Below `from` when the one there fails, or the
+/// chain does not replay that far.
+pub fn conforming_through(
+    chain: &[crate::types::SignedLedgerUpdate],
+    from: u64,
+    authorizer: &impl crate::types::Authorizer,
+    accepts: impl Fn(
+        &crate::types::LedgerState,
+        &crate::messages::LedgerOperation,
+        &crate::types::SignedLedgerUpdate,
+    ) -> Result<(), String>,
+) -> u64 {
+    use crate::tlv::TlvDecode;
+    let below = from.saturating_sub(1);
+    let Some(open) = chain.first() else {
+        return below;
+    };
+    let Ok(mut state) = replay_canonical(&[open]) else {
+        return below;
+    };
+    let mut good = if from == 0 { 0 } else { below };
+    for w in chain.windows(2) {
+        let (pred, u) = (&w[0], &w[1]);
+        if u.sequence_number < from {
+            if state.apply_update_in_place(u).is_err() {
+                return good;
+            }
+            continue;
+        }
+        let Ok(op) = crate::messages::LedgerOperation::tlv_decode(&u.message) else {
+            return good;
+        };
+        if accepts(&state, &op, u).is_err()
+            || !matches!(
+                judge_in_place(&mut state, Some(pred), u, authorizer),
+                Ok(Judged::Conforms)
+            )
+        {
+            return good;
+        }
+        good = u.sequence_number;
+    }
+    good
+}
+
 /// Find a sequence at which `operator` signed two different updates of the
 /// ledger `history` belongs to (the one its genesis opens), both bound to it
 /// by what they sign: an `Equivocation` proof's grounds. One index and one
@@ -3147,9 +3221,7 @@ pub fn find_equivocation(
         .find(|g| update_opens_ledger(g, &g.ledger_id))?;
     let ledger_id = genesis.ledger_id;
     let bound = index.bound_hashes(&ledger_id);
-    let mut seqs: Vec<u64> = index.by_seq.keys().copied().collect();
-    seqs.sort_unstable();
-    for seq in seqs {
+    for seq in index.seqs() {
         let mut distinct: Vec<&crate::types::SignedLedgerUpdate> = Vec::new();
         for u in index.at_seq(seq) {
             if u.operator_id == *operator
@@ -3736,17 +3808,11 @@ pub fn judge_uncredited_onchain(
         .ok_or_else(|| format!("proof_sequence {} not in accused history", proof_sequence))?;
 
     // (2) who cosigned, before anything is asked of the chain.
-    check_cosigner(
-        accused_history,
-        proof,
-        &cosigner_pk,
-        proof_update,
-        None,
-    )?;
+    check_cosigner(accused_history, proof, &cosigner_pk, proof_update, None)?;
 
     // (3) no OnchainCredit for this (txid, vout) at seq <= proof_sequence, batched ones included.
-    if let Some(seq) = onchain_credit_seq(accused_history, &txid_bytes, *vout)
-        .filter(|seq| seq <= proof_sequence)
+    if let Some(seq) =
+        onchain_credit_seq(accused_history, &txid_bytes, *vout).filter(|seq| seq <= proof_sequence)
     {
         return Err(format!(
             "OnchainCredit found at seq {} — operator did credit, not fraud",
@@ -3758,10 +3824,7 @@ pub fn judge_uncredited_onchain(
     // (4) the payment, from our own chain, and the ledger's own terms (governing
     //     service_response_blocks at proof_sequence) after the block it confirmed in, or the
     //     time a credit takes when they are shorter.
-    let terms = credit_terms(
-        governing_service_response_blocks(accused_history, *proof_sequence),
-        address_deposit_depth(funding_address),
-    );
+    let terms = ledger_credit_terms(accused_history, *proof_sequence, funding_address);
     let (confirmed, paid_script, sats) = chain_payment(
         block_oracle,
         &txid_bytes,
@@ -3773,10 +3836,14 @@ pub fn judge_uncredited_onchain(
         return Err("the payment does not pay the offer's address".into());
     }
     if sats != *amount_sats {
-        return Err(format!("the payment is {sats} sats, not the {amount_sats} the proof states").into());
+        return Err(
+            format!("the payment is {sats} sats, not the {amount_sats} the proof states").into(),
+        );
     }
     if sats < least {
-        return Err(format!("the payment is {sats} sats, below the offer's minimum {least}").into());
+        return Err(
+            format!("the payment is {sats} sats, below the offer's minimum {least}").into(),
+        );
     }
     if confirmed > *deadline_block {
         return Err(format!(
@@ -4250,88 +4317,125 @@ pub fn acquirer_quorum_begin(
         .min_by_key(|u| u.sequence_number)
 }
 
-/// The uncredited payments on record for the custody change at `acquired`, as proof JSON
-/// (DEP-06 §Residue): on the custodian's own chain since the `QuorumBegin` whose vault was
-/// confiscated, then on `forks`, other forks of the ledger, each author's its own: a participant's
-/// in that dispute, which entered at a fork point since that `QuorumBegin` and armed above the
-/// record. A participant is one of the quorum that `QuorumBegin` seated, and each update carries its
-/// signature: anyone may publish a fork of any ledger, and a stranger's record would convict a
-/// winner on what it had no cause to read.
-pub fn recorded_payments(
+/// The payment an `ObligationRecord` carries, as proof JSON.
+fn recorded_payment(u: &crate::types::SignedLedgerUpdate) -> Option<Vec<u8>> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    match LedgerOperation::tlv_decode(&u.message) {
+        Ok(LedgerOperation::ObligationRecord {
+            uncredited_proof, ..
+        }) => uncredited_proof,
+        _ => None,
+    }
+}
+
+/// The `QuorumBegin` whose vault was confiscated before the custody change at `acquired`: its
+/// sequence and the quorum it seated.
+fn confiscated_quorum(
+    history: &[crate::types::SignedLedgerUpdate],
+    acquired: u64,
+) -> Option<(u64, Vec<bitcoin::secp256k1::PublicKey>)> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    history
+        .iter()
+        .filter(|u| u.sequence_number < acquired)
+        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) => Some((
+                u.sequence_number,
+                quorum_members.iter().map(|m| m.pubkey).collect(),
+            )),
+            _ => None,
+        })
+        .max_by_key(|(seq, _)| *seq)
+}
+
+/// The uncredited payments, as proof JSON, any member of the confiscated vault's quorum has
+/// recorded among `forks`, other forks of the ledger. One not among [`recorded_payments`] is no duty
+/// of the winner's: it is told of it.
+pub fn noted_payments(
     history: &[crate::types::SignedLedgerUpdate],
     acquired: u64,
     forks: &[crate::types::SignedLedgerUpdate],
 ) -> Vec<Vec<u8>> {
+    let members = confiscated_quorum(history, acquired).map_or(Vec::new(), |(_, m)| m);
+    forks
+        .iter()
+        .filter(|u| members.contains(&u.operator_id))
+        .filter_map(|u| recorded_payment(u).map(|json| (u, json)))
+        .filter(|(u, _)| u.verify_operator_signature().is_ok())
+        .map(|(_, json)| json)
+        .collect()
+}
+
+/// The uncredited payments on record for the custody change at `acquired`, as proof JSON
+/// (DEP-06 §Residue; ruled 2026-12-16): on the custodian's own chain since the `QuorumBegin` whose
+/// vault was confiscated, then beneath the arms the claimed lottery drew among, from `forks`, every
+/// update of the ledger's other forks, whole. `counted` is what the claim's leaf names
+/// (`tapscript_reserves::claim_members`), each key with its commitment.
+///
+/// A record is beneath an arm when `previous_hash` leads from the arm back to it, all in its
+/// author's signed updates, and on to a `DisputeEnter` of the dispute over that vault; an arm that
+/// leads to none has nothing beneath it. Where one key signed several arms of one commitment the
+/// chain cannot say which was drawn, and only what is beneath each of them counts: the signer alone
+/// can bring that about, and a second fork adds nothing to what the winner had to read.
+pub fn recorded_payments(
+    history: &[crate::types::SignedLedgerUpdate],
+    acquired: u64,
+    forks: &[crate::types::SignedLedgerUpdate],
+    counted: &[(bitcoin::XOnlyPublicKey, [u8; 20])],
+) -> Vec<Vec<u8>> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
-    let (vault, members) = history
-        .iter()
-        .filter(|u| u.sequence_number < acquired)
-        .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
-                Some((u.sequence_number, quorum_members))
-            }
-            _ => None,
-        })
-        .max_by_key(|(seq, _)| *seq)
-        .map_or((None, Vec::new()), |(seq, m)| (Some(seq), m));
-    let forks: Vec<_> = forks
-        .iter()
-        .filter(|u| members.iter().any(|m| m.pubkey == u.operator_id))
-        .filter(|u| {
-            matches!(
-                LedgerOperation::tlv_decode(&u.message),
-                Ok(LedgerOperation::DisputeEnter { .. }
-                    | LedgerOperation::ObligationRecord { .. }
-                    | LedgerOperation::DisputeArmed { .. })
-            ) && u.verify_operator_signature().is_ok()
-        })
-        .collect();
-    let since = |seq: u64| vault.is_none_or(|v| seq > v);
-    let record = |u: &crate::types::SignedLedgerUpdate| match LedgerOperation::tlv_decode(
-        &u.message,
-    ) {
-        Ok(LedgerOperation::ObligationRecord {
-            uncredited_proof: Some(json),
-            ..
-        }) => Some(json),
-        _ => None,
-    };
+    use crate::types::SignedLedgerUpdate;
+    let (vault, members) =
+        confiscated_quorum(history, acquired).map_or((None, Vec::new()), |(s, m)| (Some(s), m));
     let mut out: Vec<Vec<u8>> = history
         .iter()
-        .filter(|u| u.sequence_number < acquired && since(u.sequence_number))
-        .filter_map(record)
+        .filter(|u| u.sequence_number < acquired && vault.is_none_or(|v| u.sequence_number > v))
+        .filter_map(recorded_payment)
         .collect();
-    let mut others = std::collections::HashMap::new();
-    for u in &forks {
-        match LedgerOperation::tlv_decode(&u.message) {
-            Ok(LedgerOperation::DisputeEnter {
-                last_valid_sequence,
-                ..
-            }) => others
-                .entry(u.operator_id)
-                .or_insert_with(|| (Vec::new(), Vec::new()))
-                .0
-                .push((u.sequence_number, last_valid_sequence)),
-            Ok(LedgerOperation::DisputeArmed { .. }) => others
-                .entry(u.operator_id)
-                .or_insert_with(|| (Vec::new(), Vec::new()))
-                .1
-                .push(u.sequence_number),
-            _ => {}
+    for (key, commitment) in counted {
+        let own: std::collections::HashMap<[u8; 32], &SignedLedgerUpdate> = forks
+            .iter()
+            .filter(|u| members.contains(&u.operator_id))
+            .filter(|u| u.operator_id.x_only_public_key().0 == *key)
+            .map(|u| (u.chain_hash(), u))
+            .collect();
+        let mut beneath: Option<Vec<Vec<u8>>> = None;
+        for arm in own.values() {
+            match LedgerOperation::tlv_decode(&arm.message) {
+                Ok(LedgerOperation::DisputeArmed {
+                    commitment_hash, ..
+                }) if commitment_hash == *commitment && arm.verify_operator_signature().is_ok() => {
+                }
+                _ => continue,
+            }
+            let (mut at, mut chain, mut entered) = (Some(*arm), Vec::new(), None);
+            while let Some(u) = at.filter(|u| u.verify_operator_signature().is_ok()) {
+                if let Ok(LedgerOperation::DisputeEnter {
+                    last_valid_sequence,
+                    ..
+                }) = LedgerOperation::tlv_decode(&u.message)
+                {
+                    entered = Some(last_valid_sequence);
+                    break;
+                }
+                chain.extend(recorded_payment(u));
+                at = own.get(&u.previous_hash).copied();
+            }
+            match entered {
+                None => chain.clear(),
+                Some(at) if vault.is_none_or(|v| at >= v) && at < acquired => {}
+                // an arm of another dispute
+                Some(_) => continue,
+            }
+            beneath = Some(match beneath {
+                None => chain,
+                Some(b) => b.into_iter().filter(|j| chain.contains(j)).collect(),
+            });
         }
-    }
-    for u in &forks {
-        let Some((enters, arms)) = others.get(&u.operator_id) else {
-            continue;
-        };
-        let seq = u.sequence_number;
-        let entered = enters.iter().filter(|(s, _)| *s < seq).max();
-        if entered.is_some_and(|(_, at)| vault.is_none_or(|v| *at >= v) && *at < acquired)
-            && arms.iter().any(|s| *s > seq)
-        {
-            out.extend(record(u));
-        }
+        out.extend(beneath.unwrap_or_default());
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|j| seen.insert(j.clone()));
@@ -4341,7 +4445,7 @@ pub fn recorded_payments(
 /// DEP-06 producer: an `UnhonouredObligation` against the new operator (`acquire`'s custodian)
 /// whose `history` (ascending) has an update past the residue's deadline ([`residue_due`]) without
 /// crediting it — of a dangling migration (`notice`, `qb`) or a proven-uncredited payment
-/// (`uncredited_proof`, its JSON; on record, with `forks` as for [`recorded_payments`]) — that
+/// (`uncredited_proof`, its JSON; one of `records`, [`recorded_payments`]) — that
 /// `confiscation_tx` did not pay.
 /// Mirrors cl-deposits' `unhonoured-obligation-proof`.
 pub fn unhonoured_obligation_proof(
@@ -4351,7 +4455,7 @@ pub fn unhonoured_obligation_proof(
     notice: Option<&crate::types::SignedLedgerUpdate>,
     qb: Option<&crate::types::SignedLedgerUpdate>,
     uncredited_proof: Option<&str>,
-    forks: &[crate::types::SignedLedgerUpdate],
+    records: &[Vec<u8>],
 ) -> Option<FraudProof> {
     use crate::messages::LedgerOperation;
     use crate::tlv::{TlvDecode, TlvEncode};
@@ -4365,7 +4469,6 @@ pub fn unhonoured_obligation_proof(
         return None;
     }
     if owed.payment {
-        let records = recorded_payments(history, acquire.sequence_number, forks);
         // byte for byte, as in [`verify_unhonoured_obligation`]
         if !records.iter().any(|r| r == up.as_bytes()) {
             return None;
@@ -4404,12 +4507,12 @@ pub fn unhonoured_obligation_proof(
 /// (a DisputeAcquire naming the confiscation), a dangling migration's residue was not paid by
 /// that confiscation, and the accused began a quorum and signed `proof_update` past the residue's
 /// deadline ([`residue_due`]) without crediting it. A payment must be on record
-/// ([`recorded_payments`], with `forks`): one proven later is nothing the accused could have known
-/// of.
+/// ([`recorded_payments`], which `records` answers for the custody change, or why it cannot yet): one
+/// proven later is nothing the accused could have known of.
 pub fn verify_unhonoured_obligation(
     proof: &FraudProof,
     history: &[crate::types::SignedLedgerUpdate],
-    forks: &[crate::types::SignedLedgerUpdate],
+    records: &dyn Fn(&crate::types::SignedLedgerUpdate) -> Result<Vec<Vec<u8>>, String>,
     block_oracle: &dyn BlockOracle,
     ledgers: &dyn LedgerProvider,
 ) -> Result<(), String> {
@@ -4513,9 +4616,7 @@ pub fn verify_unhonoured_obligation(
     }
     let begun = acquirer_quorum_begin(history, au.sequence_number)
         .filter(|b| b.sequence_number < pu.sequence_number)
-        .ok_or(
-            "the accused has begun no quorum before the proof update: no residue is due yet",
-        )?;
+        .ok_or("the accused has begun no quorum before the proof update: no residue is due yet")?;
     if ph < residue_due(ah, srb, begun.block_height) {
         return Err(format!(
             "the proof update is fewer than {} blocks after the accused's QuorumBegin",
@@ -4525,10 +4626,10 @@ pub fn verify_unhonoured_obligation(
     if obligation_credited(history, &owed, au.sequence_number, pu.sequence_number) {
         return Err("the residue was credited: not fraud".into());
     }
+    let holds = |r: &[Vec<u8>]| r.iter().any(|r| r == uncredited_proof.as_bytes());
     if owed.payment
-        && !recorded_payments(history, au.sequence_number, forks)
-            .iter()
-            .any(|r| r == uncredited_proof.as_bytes())
+        && !holds(&recorded_payments(history, au.sequence_number, &[], &[]))
+        && !holds(&records(&au).map_err(|e| format!("{NO_VERDICT}{e}"))?)
     {
         // Byte for byte: the record is what the accused had to judge, and one of the same payment
         // under an offer nobody signed, or with another amount, showed it nothing owed. A fork that carries the record may yet reach us
@@ -4642,7 +4743,9 @@ pub fn migration_fault(
     let vault = vault_script(&ev.qb_update)?;
     let (height, script, sats) = read(ev.vout)?;
     if script != accept.spk {
-        return Err("the rotation's migration output does not pay the accept's exit_address".into());
+        return Err(
+            "the rotation's migration output does not pay the accept's exit_address".into(),
+        );
     }
     if sats != owed / 1000 {
         return Err(format!(
@@ -4654,9 +4757,7 @@ pub fn migration_fault(
     match read(ev.vault_vout) {
         Ok((_, script, _)) if script == vault => Ok(height),
         Err(Unproven::NoVerdict(e)) => Err(Unproven::NoVerdict(e)),
-        _ => {
-            Err("the transaction does not pay the vault the source's QuorumBegin declares".into())
-        }
+        _ => Err("the transaction does not pay the vault the source's QuorumBegin declares".into()),
     }
 }
 
@@ -4972,6 +5073,15 @@ pub trait LedgerProvider {
     fn ledger_forks(&self, _ledger_id: &str) -> Vec<crate::types::SignedLedgerUpdate> {
         Vec::new()
     }
+    /// The arms the lottery that `acquire`'s claim settled drew among, each key with its commitment
+    /// (`tapscript_reserves::claim_members`), from the claim on the verifier's chain; or why it
+    /// cannot say yet.
+    fn claimed_members(
+        &self,
+        _acquire: &crate::types::SignedLedgerUpdate,
+    ) -> Result<Vec<(bitcoin::XOnlyPublicKey, [u8; 20])>, String> {
+        Err("this verifier reads no claim".into())
+    }
     /// The verifier's own verified checkpoint of `ledger_id`: a state it replayed from genesis
     /// (never one a peer supplied), whose `chain_tip_hash` binds. The chain-binding verifiers
     /// (Equivocation, NonConformingUpdate, NonConformingCosignature, and a dereliction's
@@ -5091,12 +5201,10 @@ fn verify_embedding_and_causal_chain(
         })?;
         let link_ok = history.iter().any(|u| {
             u.sequence_number == link.sequence
-                && u.cosignatures
-                    .iter()
-                    .any(|c| {
-                        hex::encode(c.member_ledger_hash) == link.member_ledger_hash
-                            && u.cosignature_verifies(c)
-                    })
+                && u.cosignatures.iter().any(|c| {
+                    hex::encode(c.member_ledger_hash) == link.member_ledger_hash
+                        && u.cosignature_verifies(c)
+                })
         });
         if !link_ok {
             return Err(format!(
@@ -5218,8 +5326,15 @@ pub fn verify_fraud_evidence(
                     &proof.ledger_id[..16.min(proof.ledger_id.len())]
                 )
             })?;
-            let forks = ledgers.ledger_forks(&proof.ledger_id);
-            verify_unhonoured_obligation(proof, &accused_history, &forks, block_oracle, ledgers)?;
+            let records = |acquire: &crate::types::SignedLedgerUpdate| {
+                Ok(recorded_payments(
+                    &accused_history,
+                    acquire.sequence_number,
+                    &ledgers.ledger_forks(&proof.ledger_id),
+                    &ledgers.claimed_members(acquire)?,
+                ))
+            };
+            verify_unhonoured_obligation(proof, &accused_history, &records, block_oracle, ledgers)?;
         }
         FraudProofType::QuorumExpired => {
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {

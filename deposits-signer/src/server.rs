@@ -228,12 +228,33 @@ where
     }
 }
 
+/// What the log says of a refused signature: the daemon may show its user only a timeout.
+fn refusal_log(e: &crate::policy::PolicyError) -> String {
+    let why = match e {
+        crate::policy::PolicyError::SeqRegression {
+            role: "cosigner",
+            requested,
+            last_signed,
+            ..
+        } if requested == last_signed => {
+            " (we cosigned a draft at this sequence before. If its operator dropped that draft, it \
+             cannot have our cosignature for another one there)"
+        }
+        crate::policy::PolicyError::SeqRegression { .. } => {
+            " (one signature per sequence: is a second daemon using this key?)"
+        }
+        _ => "",
+    };
+    format!("REFUSED to sign: {e}{why}")
+}
+
 fn handle_request(signer: &dyn Signer, policy: &SeqPolicy, req: SignRequest) -> SignResponse {
     // Anti-equivocation gate. Only BIP-340 ops with a ledger-bound role
     // run through the policy; ECDSA sighashes and ECDH have no SeqContext,
     // PubkeyQuery is read-only.
     if matches!(&req.op, SignOp::Bip340 { .. }) {
         if let Err(e) = policy.check_and_record(&req.ctx.role) {
+            tracing::warn!("{}", refusal_log(&e));
             return SignResponse {
                 id: req.id,
                 result: SignResult::Error {

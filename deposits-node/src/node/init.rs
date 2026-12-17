@@ -178,10 +178,22 @@ impl Node {
 
         // Load existing deposit offers from disk
         let deposit_offers = Self::load_deposit_offers(&config.data_dir)?;
+        let kept_manifests = super::manifests::load(&config.data_dir);
         super::rearm::load_spend_unknown(&config.data_dir);
 
         // Load existing withdrawals from disk
         let withdrawals = Self::load_withdrawals(&config.data_dir)?;
+        for (id, (w, status)) in &withdrawals {
+            if matches!(status, OnChainWithdrawalStatus::Locked { unpaid: false, .. }) {
+                tracing::warn!(
+                    "withdrawal {} of {} sats to {}: an older build locked it and may have paid it. We \
+                     do not pay it; see `withdraw complete --never-paid`",
+                    hex::encode(id),
+                    w.amount_sats,
+                    w.destination_address
+                );
+            }
+        }
 
         // Set response filter for relay-side #l tag filtering (reduces fan-out ~75%)
         // Collect owned ledger IDs from already-loaded handler ledgers
@@ -275,6 +287,8 @@ impl Node {
             staging_locks: Mutex::new(HashMap::new()),
             rotating_ledgers: Arc::new(Mutex::new(std::collections::HashSet::new())),
             consent_fetches: Mutex::new(HashMap::new()),
+            stalled_joins: Mutex::new(HashMap::new()),
+            joins_under_way: Mutex::new(HashMap::new()),
             acquisition_asked: Mutex::new(HashMap::new()),
             residue_passes: Mutex::new(HashMap::new()),
             acquisition_answers: Mutex::new(HashMap::new()),
@@ -334,7 +348,13 @@ impl Node {
             joined_ledger_cache_total: Mutex::new(None),
             imported_joined_ledgers: Mutex::new(std::collections::HashSet::new()),
             pending_confiscations: Mutex::new(HashMap::new()),
+            arm_manifests_sent: Default::default(),
             confiscation_ladders: Mutex::new(HashMap::new()),
+            dispute_waits: Mutex::new(HashMap::new()),
+            missed_proofs_handled: Mutex::new(Default::default()),
+            kept_manifests: Mutex::new(kept_manifests),
+            manifests_mended: Mutex::new(None),
+            prepared_confiscations: Mutex::new(HashMap::new()),
             pending_subset_claims: Mutex::new(HashMap::new()),
             wallet_sync_running: std::sync::atomic::AtomicBool::new(false),
             height_sync_running: std::sync::atomic::AtomicBool::new(false),
@@ -354,8 +374,10 @@ impl Node {
             vault_watch_loaded: std::sync::atomic::AtomicBool::new(false),
             migrations_done: Mutex::new(std::collections::HashSet::new()),
             known_confiscation_txids: Mutex::new(std::collections::HashSet::new()),
+            relay_walks: Default::default(),
             seen_lottery_reveals: Mutex::new(HashMap::new()),
             last_relay_fetch_times: Mutex::new(HashMap::new()),
+            auto_dispute_grace_blocks: super::expiry_watch::auto_dispute_grace_blocks().into(),
             last_resync_requests: Mutex::new(HashMap::new()),
             conflicts_in_hand: Mutex::new(Default::default()),
             cosign_catchup_gates: Mutex::new(HashMap::new()),

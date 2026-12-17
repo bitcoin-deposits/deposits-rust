@@ -558,3 +558,216 @@ fn recorded_dispute_views() {
         );
     }
 }
+
+/// What DEP-03 §"Where a dispute starts" changes for the recorded disputes. For every recorded
+/// dispute, over every update this node holds of the ledger as it stood before custody left the
+/// custodian disputed (as a judge rewinds it): the reading a builder, a voter and a judge take first
+/// now, against the lowest sequence named, which was the only one. Where the
+/// fork point and the members that may win are the same in both, a confiscation is the same bytes.
+/// A judge also excuses by the old reading, so no verdict turns against a spend either way. Also
+/// the arms that do not lead back to a `DisputeEnter` of their author's, which no reading counts.
+/// `RECORDED=dir:dir cargo test -p deposits-node --lib recorded_fork_points -- --ignored --nocapture`
+#[test]
+#[ignore = "reads the ledger directories named by RECORDED"]
+fn recorded_fork_points() {
+    use deposits_core::fork_support::{dispute_readings, Reading};
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvDecode;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    let op = |u: &SignedLedgerUpdate| LedgerOperation::tlv_decode(&u.message).ok();
+    let is_enter =
+        |u: &SignedLedgerUpdate| matches!(op(u), Some(LedgerOperation::DisputeEnter { .. }));
+    let short = |h: &[u8]| hex::encode(&h[..4]);
+    for dir in std::env::var("RECORDED").unwrap().split(':') {
+        let mut by_ledger: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
+        for p in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()) {
+            if p.extension().is_some_and(|e| e == "jsonl") {
+                let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+                let id = stem.chars().take(64).collect();
+                by_ledger.entry(id).or_default().push(p);
+            }
+        }
+        let (mut disputed, mut same, mut none, mut arms) = (0, 0, 0, 0);
+        for (id, paths) in by_ledger.into_iter().filter(|(_, p)| p.len() > 1) {
+            let mut seen = HashSet::new();
+            let mut updates = Vec::new();
+            for p in &paths {
+                let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+                let l = DepositsHandler::load_ledger_log(&stem, p, false);
+                for u in l.map(|l| l.history).unwrap_or_default() {
+                    if seen.insert((u.operator_id.serialize(), u.chain_hash())) {
+                        updates.push(u);
+                    }
+                }
+            }
+            // as a judge: nothing whose signatures fail (DEP-06)
+            updates.retain(|u| u.verify_authentic().is_ok());
+            if !updates.iter().any(is_enter) {
+                continue;
+            }
+            let by_hash: HashMap<[u8; 32], &SignedLedgerUpdate> =
+                updates.iter().map(|u| (u.chain_hash(), u)).collect();
+            for arm in &updates {
+                if !matches!(op(arm), Some(LedgerOperation::DisputeArmed { .. })) {
+                    continue;
+                }
+                arms += 1;
+                let mut at = arm;
+                while !is_enter(at) {
+                    match by_hash.get(&at.previous_hash) {
+                        Some(p) if p.operator_id == arm.operator_id => at = p,
+                        p => {
+                            println!(
+                                "  {} arm of {} at {} stops at {} {:?}, before it {}",
+                                &id[..16],
+                                short(&arm.operator_id.serialize()),
+                                arm.sequence_number,
+                                at.sequence_number,
+                                op(at).map(|o| o.discriminant()),
+                                p.map_or("nothing held".into(), |p| format!(
+                                    "an update of {} at {}",
+                                    short(&p.operator_id.serialize()),
+                                    p.sequence_number
+                                )),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            let who = |r: &Reading| -> BTreeSet<String> {
+                let enters = r.updates.iter().filter(|u| is_enter(u));
+                enters.map(|u| short(&u.operator_id.serialize())).collect()
+            };
+            let mut judged = HashSet::new();
+            for enter in updates.iter().filter(|u| is_enter(u)) {
+                let then = deposits_core::custody::as_of_enter(&updates, enter);
+                let mut key: Vec<[u8; 32]> = then.iter().map(|u| u.chain_hash()).collect();
+                key.sort();
+                if !judged.insert(key) {
+                    continue;
+                }
+                disputed += 1;
+                // both readings start from here: what it drops would show in neither
+                let kept = deposits_core::custody::cosigned(&then, None);
+                if kept.len() != then.len() {
+                    let gone: Vec<String> = then
+                        .iter()
+                        .filter(|u| !kept.iter().any(|k| k.chain_hash() == u.chain_hash()))
+                        .map(|u| {
+                            format!(
+                                "{} at {} type {:?} by {} cosigned by {}",
+                                short(&u.chain_hash()),
+                                u.sequence_number,
+                                op(u).map(|o| o.discriminant()),
+                                short(&u.operator_id.serialize()),
+                                u.cosignatures.len()
+                            )
+                        })
+                        .collect();
+                    println!("  {} DROPPED {}: {:#?}", &id[..16], gone.len(), gone);
+                    let on = deposits_core::custody::Custody::of(&then).unwrap();
+                    let quorum = |u: &SignedLedgerUpdate| match op(u) {
+                        Some(LedgerOperation::QuorumBegin { quorum_members, quorum_expiry, .. }) => {
+                            println!("    QB {} expiry {quorum_expiry} members {:?}", u.sequence_number,
+                                quorum_members.iter().map(|m| short(&m.pubkey.serialize())).collect::<Vec<_>>());
+                        }
+                        _ => (),
+                    };
+                    then.iter().for_each(quorum);
+                    // what a judge of a spend of each QuorumBegin's vault keeps
+                    for u in then.iter() {
+                        let Some(o @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. }) = &op(u) else { continue };
+                        use bitcoin::hashes::Hash;
+                        let spend = bitcoin::Transaction {
+                            version: bitcoin::transaction::Version::TWO,
+                            lock_time: bitcoin::absolute::LockTime::ZERO,
+                            input: vec![bitcoin::TxIn {
+                                previous_output: bitcoin::OutPoint {
+                                    txid: bitcoin::Txid::from_byte_array(deposits_core::vault_spend::quorum_begin_rungs(o)[0]),
+                                    vout: *new_outpoint_vout,
+                                },
+                                ..Default::default()
+                            }],
+                            output: vec![],
+                        };
+                        let judged = deposits_core::custody::of_spent_vault(&then, &spend, None);
+                        let dispute = deposits_core::rotation_order::dispute_scope(&judged);
+                        let c = deposits_core::custody::Custody::of(&dispute).unwrap();
+                        println!("    SPENDS the vault of {} {}: kept {}, governing there {:?}, entries {:?}", u.sequence_number, hex::encode(spend.input[0].previous_output.txid.to_byte_array().iter().rev().copied().collect::<Vec<u8>>()),
+                            judged.iter().any(|k| k.chain_hash() == u.chain_hash()),
+                            c.quorum_begin_at(&dispute, u.sequence_number).map(|q| q.sequence_number),
+                            dispute.iter().filter(|u| is_enter(u)).map(|u| u.sequence_number).collect::<Vec<_>>());
+                    }
+                    for u in then.iter().filter(|u| !kept.iter().any(|k| k.chain_hash() == u.chain_hash()) && on.on_chain(u) || u.sequence_number == 8) {
+                        println!("    COS {} at {} prev {} by {:?} authentic {:?}", short(&u.chain_hash()), u.sequence_number, short(&u.previous_hash),
+                            u.cosignatures.iter().map(|c| short(&c.cosigner_pubkey.serialize())).collect::<Vec<_>>(), u.verify_authentic());
+                    }
+                    for u in then.iter().filter(|u| is_enter(u)) {
+                        println!("    ENTER {} at {} prev {}", short(&u.chain_hash()), u.sequence_number, short(&u.previous_hash));
+                    }
+                    for u in then.iter().filter(|u| is_enter(u) || on.on_chain(u)) {
+                        println!(
+                            "    {} at {} {} {:?} by {} cosigned by {} height {} {}",
+                            short(&u.chain_hash()),
+                            u.sequence_number,
+                            if on.on_chain(u) { "chain" } else { "fork" },
+                            op(u).map(|o| format!("{o:?}").chars().take(60).collect::<String>()),
+                            short(&u.operator_id.serialize()),
+                            u.cosignatures.len(),
+                            u.block_height,
+                            if kept.iter().any(|k| k.chain_hash() == u.chain_hash()) { "" } else { "DROPPED" },
+                        );
+                    }
+                }
+                let readings = match dispute_readings(&then, None, None, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        println!("  {} {e}", &id[..16]);
+                        Vec::new()
+                    }
+                };
+                let was = readings.iter().find(|r| !r.supported);
+                let (Some(now), Some(was)) = (readings.first(), was) else {
+                    none += 1;
+                    continue;
+                };
+                if now.fork == was.fork && who(now) == who(was) {
+                    same += 1;
+                    continue;
+                }
+                println!(
+                    "  {} was {} {} {:?}; now {} {} {:?} supported {} ({} readings)",
+                    &id[..16],
+                    was.fork.0,
+                    short(&was.fork.1),
+                    who(was),
+                    now.fork.0,
+                    short(&now.fork.1),
+                    who(now),
+                    now.supported,
+                    readings.len()
+                );
+            }
+        }
+        println!("{dir}: {disputed} disputed, {same} the same, {none} with no reading, {arms} arms");
+    }
+}
+
+/// How long a member takes to read a long log: whole, and its custody rows.
+/// `RECORDED_LOG=<dir>/ledgers/<id>.jsonl cargo test --release -p deposits-node --lib recorded_log_read -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn recorded_log_read() {
+    let path = std::path::PathBuf::from(std::env::var("RECORDED_LOG").unwrap());
+    let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let dir = path.parent().unwrap().parent().unwrap();
+    for round in 0..2 {
+        let t = std::time::Instant::now();
+        let rows = DepositsHandler::read_persisted_custody_rows_at(dir, &id, u64::MAX).unwrap();
+        println!("round {round}: {} custody rows in {:?}", rows.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        let all = DepositsHandler::read_persisted_history_prefix_at(dir, &id, u64::MAX).unwrap();
+        println!("round {round}: all {} rows in {:?}", all.len(), t.elapsed());
+    }
+}

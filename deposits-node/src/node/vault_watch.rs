@@ -86,44 +86,32 @@ pub(crate) fn recent_vaults(history: &[SignedLedgerUpdate]) -> Vec<(OutPoint, u6
         .collect()
 }
 
-/// The vaults the watch scans for: every replica's [`recent_vaults`], read under each ledger's
-/// read lock, nothing cloned.
+/// The vaults the watch scans for: each replica's [`recent_vaults`], `begins` its every
+/// `QuorumBegin`.
 pub(crate) fn watched_vaults(
-    ledgers: &HashMap<String, std::sync::Arc<std::sync::RwLock<deposits_core::Ledger>>>,
+    begins: &HashMap<String, Vec<SignedLedgerUpdate>>,
 ) -> HashSet<OutPoint> {
-    ledgers
+    begins
         .values()
-        .flat_map(|arc| {
-            recent_vaults(&arc.read().unwrap().history)
-                .into_iter()
-                .map(|(o, _)| o)
-        })
+        .flat_map(|b| recent_vaults(b).into_iter().map(|(o, _)| o))
         .collect()
 }
 
-/// The histories the judging of `spends` reads: those of the replicas one of whose
-/// [`recent_vaults`] a spend spends, cloned. Every other replica adds nothing to the known
-/// confiscations or to [`find_vault_thefts`] (each only looks at a spend of the replica's own
-/// recent vaults), and neither does a fork-branch replica (both skip them), so judging these
-/// gives what judging every history gave.
-pub(crate) fn spent_histories(
-    ledgers: &HashMap<String, std::sync::Arc<std::sync::RwLock<deposits_core::Ledger>>>,
+/// The ledgers whose replicas the judging of `spends` reads: those one of whose [`recent_vaults`]
+/// a spend spends. Every other replica adds nothing to the known confiscations or to
+/// [`find_vault_thefts`] (each only looks at a spend of the replica's own recent vaults), and
+/// neither does a fork-branch replica (both skip them), so judging these gives what judging every
+/// history gave.
+pub(crate) fn spent_ledgers(
+    begins: &HashMap<String, Vec<SignedLedgerUpdate>>,
     spends: &[ScannedSpend],
-) -> HashMap<String, Vec<SignedLedgerUpdate>> {
+) -> Vec<String> {
     let spent: HashSet<OutPoint> = spends.iter().map(|s| s.outpoint).collect();
-    if spent.is_empty() {
-        return HashMap::new();
-    }
-    ledgers
+    begins
         .iter()
         .filter(|(id, _)| crate::node::fork_publish::fork_key_last_valid_seq(id).is_none())
-        .filter_map(|(id, arc)| {
-            let l = arc.read().unwrap();
-            recent_vaults(&l.history)
-                .iter()
-                .any(|(o, _)| spent.contains(o))
-                .then(|| (id.clone(), l.history.clone()))
-        })
+        .filter(|(_, b)| recent_vaults(b).iter().any(|(o, _)| spent.contains(o)))
+        .map(|(id, _)| id.clone())
         .collect()
 }
 
@@ -437,6 +425,20 @@ fn keep_newest<T, K: std::hash::Hash + Eq>(have: &mut Vec<T>, cap: usize, owner:
 use super::confiscation_rebuild::Asker;
 
 impl crate::Node {
+    /// Every ledger we replicate (no fork) with all its `QuorumBegin`s, read off the async threads.
+    pub(crate) async fn all_quorum_begins(&self) -> Option<HashMap<String, Vec<SignedLedgerUpdate>>> {
+        let handler = std::sync::Arc::clone(&self.handler);
+        tokio::task::spawn_blocking(move || {
+            let mut ids: Vec<String> = handler.ledgers.lock().unwrap().keys().cloned().collect();
+            ids.retain(|id| crate::node::fork_publish::fork_key_last_valid_seq(id).is_none());
+            ids.into_iter()
+                .map(|id| (id.clone(), handler.quorum_begins_held(&id)))
+                .collect()
+        })
+        .await
+        .ok()
+    }
+
     /// Scan the blocks that are now `VAULT_SPEND_GRACE_BLOCKS` deep for spends
     /// of any replicated ledger's vault, and report each theft found.
     pub(crate) async fn drive_vault_watch(&self) {
@@ -459,6 +461,12 @@ impl crate::Node {
         // DEP-06 §Phase 4 (strict-lottery-v8): an acquire moves custody once its claim confirms
         // and spends the dispute's lottery outpoint. Judged here, off the co-sign path, which
         // only reads the verdicts.
+        let disputed: std::collections::BTreeSet<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let forks = ledgers.keys().filter(|k| k.len() > 64);
+            forks.map(|k| k[..64].to_string()).collect()
+        };
+        disputed.iter().for_each(|id| self.remember_deep_vault(id));
         let acquires = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             crate::node::cosign_policy::pending_acquires(&ledgers)
@@ -482,11 +490,12 @@ impl crate::Node {
         let to = to.min(from + VAULT_SCAN_CHUNK - 1);
         let mut hold: Option<u32> = None;
 
-        // Read under the lock, one ledger at a time; nothing is cloned unless a spend touches it.
-        let watched: HashSet<OutPoint> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            watched_vaults(&ledgers)
+        // A quorum can outlast the updates kept in memory: its vault is watched all the same. No
+        // history is cloned unless a spend touches it.
+        let Some(begins) = self.all_quorum_begins().await else {
+            return;
         };
+        let watched = watched_vaults(&begins);
         if !watched.is_empty() {
             let scan = {
                 let watched = watched.clone();
@@ -519,10 +528,11 @@ impl crate::Node {
             let spends = scan.spends;
             // Only the replicas whose vault a spend touches are judged: clone those, so the
             // judging below can await without the lock.
-            let histories: HashMap<String, Vec<SignedLedgerUpdate>> = {
-                let ledgers = self.handler.ledgers.lock().unwrap();
-                spent_histories(&ledgers, &spends)
-            };
+            let mut histories: HashMap<String, Vec<SignedLedgerUpdate>> = HashMap::new();
+            for id in spent_ledgers(&begins, &spends) {
+                let whole = self.whole_replica(&id).await;
+                histories.insert(id, whole);
+            }
             // DEP-06: a spend is a confiscation iff it is the one the rules build from public
             // state; never because we built, signed or saw it.
             let mut known: HashSet<[u8; 32]> = HashSet::new();
@@ -704,13 +714,7 @@ impl crate::Node {
                         .ok()
                         .and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
                 }) {
-                    let history = {
-                        let ledgers = self.handler.ledgers.lock().unwrap();
-                        ledgers
-                            .get(&theft.ledger_id)
-                            .map(|l| l.read().unwrap().history.clone())
-                            .unwrap_or_default()
-                    };
+                    let history = self.whole_replica(&theft.ledger_id).await;
                     let w = deposits_core::vault_spend::spend_window(&history, theft.governing_seq);
                     let end = cu.block_height.max(theft.spend.height) + w;
                     if tip >= end {
@@ -963,15 +967,28 @@ impl crate::Node {
                     }
                 }
             }
-            let forks = self.held_forks(&id);
-            for json in
-                deposits_core::fraud::recorded_payments(&history, acquire.sequence_number, &forks)
-            {
+            let mut forks = self.held_forks(&id);
+            let mut records = match self.payment_records(&history, &acquire, &forks) {
+                Ok((r, _)) => r,
+                Err(why) => {
+                    tracing::info!("obligation watch on {}: not yet: {why}", &id[..8]);
+                    Vec::new()
+                }
+            };
+            // A record of another's may stand on one of two forks it signed, and the relays have both.
+            if !records.is_empty() {
+                forks.extend(self.fetch_all_ledger_updates_paginated(&id).await);
+                match self.payment_records(&history, &acquire, &forks) {
+                    Ok((all, _)) => records.retain(|j| all.contains(j)),
+                    Err(_) => records.clear(),
+                }
+            }
+            for json in &records {
                 let key = format!(
                     "obligation:{id}:{}",
-                    hex::encode(bitcoin::hashes::sha256::Hash::hash(&json).to_byte_array())
+                    hex::encode(bitcoin::hashes::sha256::Hash::hash(json).to_byte_array())
                 );
-                owed.push((key, None, String::from_utf8(json).ok()));
+                owed.push((key, None, String::from_utf8(json.clone()).ok()));
             }
             // A payment's cosigner is looked up in the quorums since the chain's start.
             let history = if owed.iter().any(|(_, _, p)| p.is_some()) {
@@ -990,7 +1007,7 @@ impl crate::Node {
                     mig.as_ref().map(|(n, _)| n),
                     mig.as_ref().map(|(_, q)| q),
                     payment.as_deref(),
-                    &forks,
+                    &records,
                 );
                 let Some(proof) = proof else {
                     continue;
@@ -998,7 +1015,7 @@ impl crate::Node {
                 if let Err(e) = verify_unhonoured_obligation(
                     &proof,
                     &history,
-                    &forks,
+                    &|_| Ok(records.clone()),
                     &*self.wallet,
                     &super::request_handlers::dormancy::MigrationView(Vec::new()),
                 ) {
@@ -1043,7 +1060,7 @@ impl crate::Node {
     /// [`Self::spend_answered`], and whether we could read the places answers go: the relay holds
     /// the spent ledger and its published answers (Kind 9112) could be fetched. DEP-06: a lapse is
     /// judged only where answers are read.
-    async fn spend_answered_read(
+    pub(crate) async fn spend_answered_read(
         &self,
         theft: &VaultTheft,
         anchor: &[u8; 32],
@@ -1051,25 +1068,20 @@ impl crate::Node {
         asker: Asker,
     ) -> (bool, bool) {
         let mut readable = !relay.is_empty();
-        let history = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .get(&theft.ledger_id)
-                .map(|l| l.read().unwrap().history.clone())
-                .unwrap_or_default()
-        };
+        let history = self.whole_replica(&theft.ledger_id).await;
         let mut pool = history.clone();
         pool.extend(relay);
+        let parties = self.parties_known(&theft.ledger_id, &pool);
         match self
             .nostr
             .fetch_challenge_answers(
                 &theft.ledger_id,
-                &self.parties_held(&theft.ledger_id),
+                &parties,
                 Some(&hex::encode(theft.spend.tx.compute_txid().to_byte_array())),
             )
             .await
         {
-            Ok(answers) => self.keep_challenge_answers(&theft.ledger_id, &answers),
+            Ok(answers) => self.keep_challenge_answers(&theft.ledger_id, &answers, &parties),
             Err(_) => readable = false,
         }
         pool.extend(self.handler.spend_answers_for(&theft.ledger_id));
@@ -1103,28 +1115,54 @@ impl crate::Node {
 
     /// The keys of everyone seated on or operating `ledger_id`, as our replica has it.
     pub(crate) fn parties_held(&self, ledger_id: &str) -> Vec<[u8; 32]> {
-        let l = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
-        l.map(|l| {
-            // Memory keeps the newest updates only; who was seated before them may have answered.
-            let history = l.read().unwrap().history.clone();
-            super::confiscation_rebuild::ledger_parties(
-                &self.handler.complete_history(ledger_id, history),
-            )
-        })
-        .unwrap_or_default()
+        use deposits_core::TlvDecode;
+        let mut out: Vec<[u8; 32]> = Vec::new();
+        let mut add = |k: &bitcoin::secp256k1::PublicKey| {
+            let x = k.x_only_public_key().0.serialize();
+            if !out.contains(&x) {
+                out.push(x);
+            }
+        };
+        if let Some(l) = self.handler.ledgers.lock().unwrap().get(ledger_id) {
+            add(&l.read().unwrap().state.operator_key);
+        }
+        // Our replica is the ledger's chain: whoever one of its QuorumBegins names is a party.
+        for u in self.handler.quorum_begins_held(ledger_id) {
+            add(&u.operator_id);
+            if let Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) =
+                LedgerOperation::tlv_decode(&u.message)
+            {
+                quorum_members.iter().for_each(|m| add(&m.pubkey));
+            }
+        }
+        out
+    }
+
+    /// Those, and whom the chain that `read`, what a relay gave of it, proves has seated. A judge that
+    /// holds no replica of the spent ledger knew nobody to ask for by name, and the thief's 32 answers,
+    /// or anyone's, kept it from ever saying that nobody had answered (found 2026-12-17, on a recorded
+    /// spend).
+    pub(crate) fn parties_known(&self, ledger_id: &str, read: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
+        let mut out = self.parties_held(ledger_id);
+        for p in super::confiscation_rebuild::ledger_parties(read) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// Kind 9112 contents, each with who published it: keep the answering updates of `ledger_id`,
-    /// the last heard [`UPDATES_PER_PUBLISHER`] of each key seated on or operating it and as many
+    /// the last heard [`UPDATES_PER_PUBLISHER`] of each of `parties` ([`Self::parties_known`]) and as many
     /// of everyone else's together. By who published them, not who signed them: a stranger can
     /// publish an honest signer's own old updates, and those pushed its answer out.
     pub(crate) fn keep_challenge_answers(
         &self,
         ledger_id: &str,
         answers: &[(nostr_sdk::PublicKey, serde_json::Value)],
+        parties: &[[u8; 32]],
     ) {
         use base64::Engine;
-        let parties = self.parties_held(ledger_id);
         let mut map = self.handler.spend_answers.lock().unwrap();
         let have = map.entry(ledger_id.to_string()).or_default();
         for (by, a) in answers {
@@ -1222,15 +1260,7 @@ impl crate::Node {
             }
             *last = Some(std::time::Instant::now());
         }
-        let histories: Vec<(String, Vec<SignedLedgerUpdate>)> = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .iter()
-                .filter(|(k, _)| k.len() == 64)
-                .map(|(k, arc)| (k.clone(), arc.read().unwrap().history.clone()))
-                .collect()
-        };
-        for (id, history) in histories {
+        for (id, begins) in self.all_quorum_begins().await.unwrap_or_default() {
             let (since, mut open) = match self.handler.challenges_read.lock().unwrap().get(&id) {
                 Some((at, open)) => (Some(*at), open.clone()),
                 None => (None, Vec::new()),
@@ -1279,7 +1309,12 @@ impl crate::Node {
                 {
                     continue;
                 }
-                let answer = history.iter().find(|u| {
+                // Our own manifest first: after a later arm, not even we can rebuild the spend
+                // without it.
+                if let Some(e) = self.kept_manifest(&id, &hex::encode(&txid)) {
+                    let _ = self.nostr.send_kept_event(e).await;
+                }
+                let answer = begins.iter().find(|u| {
                     u.previous_hash[..] == anchor[..]
                         && LedgerOperation::tlv_decode(&u.message)
                             .map(|op| {
@@ -1332,7 +1367,12 @@ impl crate::Node {
     /// `DisputeEnter`, `DisputeArmed` and later update by an operator other than the ledger's
     /// origin, within the current dispute) as the Challenge Answer. Returns whether an answer
     /// was published.
-    async fn answer_confiscation_challenge(&self, id: &str, txid: &[u8], anchor: &[u8]) -> bool {
+    pub(crate) async fn answer_confiscation_challenge(
+        &self,
+        id: &str,
+        txid: &[u8],
+        anchor: &[u8],
+    ) -> bool {
         use base64::Engine;
         use bitcoin::hashes::Hash;
         use deposits_core::TlvEncode;
@@ -1359,7 +1399,7 @@ impl crate::Node {
         }
         // DEP-03 §Arm manifests: the arm set it rebuilds from answers too.
         self.publish_confiscation_manifest(id, &tx, height).await;
-        let updates = self.fetch_settled_updates(id).await;
+        let updates = self.judge_updates(id).await;
         // The dispute that spend ended, whatever custody change has followed.
         let updates = super::confiscation_rebuild::before_custody_left(&updates, &tx, height);
         let Some(custody) = deposits_core::custody::Custody::of(&updates) else {
@@ -1828,13 +1868,12 @@ mod tests {
 
     /// The watch's ledger reads: the vaults it scans for are every replica's recent vaults, as
     /// from cloned histories; and judging only the replicas a spend touches
-    /// (`spent_histories`) finds the same thefts as judging every history did, with replicas
+    /// (`spent_ledgers`) finds the same thefts as judging every history did, with replicas
     /// that are not spent, a fork replica, and an unrelated spend in the mix.
     #[test]
     fn judging_only_the_spent_replicas_finds_what_judging_all_did() {
         // fixtures that open with an update not deriving their ledger id (custody::SYNTHETIC_ORIGIN)
         deposits_core::custody::SYNTHETIC_ORIGIN.store(true, std::sync::atomic::Ordering::Relaxed);
-        use std::sync::{Arc, RwLock};
         let (_, spend) = cl_theft();
         let mut other = spend.clone();
         other.outpoint = OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 0);
@@ -1851,12 +1890,11 @@ mod tests {
         );
         all.insert("q".repeat(64), quiet);
         all.insert("e".repeat(64), Vec::new());
-        let ledgers: HashMap<String, Arc<RwLock<deposits_core::Ledger>>> = all
+        let begins: HashMap<String, Vec<SignedLedgerUpdate>> = all
             .iter()
             .map(|(k, h)| {
-                let mut l = deposits_core::Ledger::new_as_partner(pubkey(1), String::new(), 0);
-                l.history = h.clone();
-                (k.clone(), Arc::new(RwLock::new(l)))
+                let qbs = h.iter().filter(|u| op_is(&u.message, QUORUM_BEGIN));
+                (k.clone(), qbs.cloned().collect())
             })
             .collect();
 
@@ -1864,15 +1902,14 @@ mod tests {
             .values()
             .flat_map(|h| recent_vaults(h).into_iter().map(|(o, _)| o))
             .collect();
-        assert_eq!(watched_vaults(&ledgers), watched_before);
+        assert_eq!(watched_vaults(&begins), watched_before);
         assert_eq!(watched_before.len(), 3);
 
-        let subset = spent_histories(&ledgers, &spends);
-        assert_eq!(
-            subset.keys().collect::<Vec<_>>(),
-            vec![&theft_id],
-            "only the spent replica"
-        );
+        let subset: HashMap<String, Vec<SignedLedgerUpdate>> = spent_ledgers(&begins, &spends)
+            .into_iter()
+            .map(|id| (id.clone(), all[&id].clone()))
+            .collect();
+        assert_eq!(subset.keys().collect::<Vec<_>>(), vec![&theft_id], "only the spent replica");
         let show = |t: Vec<VaultTheft>| {
             let mut v: Vec<String> = t.iter().map(|t| format!("{t:?}")).collect();
             v.sort();
@@ -1893,17 +1930,8 @@ mod tests {
             let after = show(find_vault_thefts(&subset, &spends, &known, &reported));
             assert_eq!(before, after);
         }
-        assert_eq!(
-            show(find_vault_thefts(
-                &subset,
-                &spends,
-                &HashSet::new(),
-                &HashSet::new()
-            ))
-            .len(),
-            1
-        );
-        assert!(spent_histories(&ledgers, &[]).is_empty());
+        assert_eq!(show(find_vault_thefts(&subset, &spends, &HashSet::new(), &HashSet::new())).len(), 1);
+        assert!(spent_ledgers(&begins, &[]).is_empty());
     }
 
     #[test]

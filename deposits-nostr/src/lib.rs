@@ -1414,7 +1414,7 @@ fn default_version() -> u8 {
 /// Published by HTLC routing agents with per-ledger directional fees.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AgentAdvertisement {
-    /// Agent's Nostr pubkey (hex)
+    /// The courier's pubkey (hex): DEP-13's `courier_pubkey` ([`Self::read`]).
     pub agent_pubkey: String,
 
     /// Service type (e.g. "htlc_routing")
@@ -1433,6 +1433,20 @@ pub struct AgentAdvertisement {
     /// Timestamp when published
     #[serde(skip)]
     pub timestamp: u64,
+}
+
+impl AgentAdvertisement {
+    /// The advertisement in `content`, signed by `author` (x-only hex): its own, under DEP-13's
+    /// `courier_pubkey` or the `agent_pubkey` couriers wrote before. Anyone can publish one that
+    /// names someone else's key.
+    pub fn read(content: &str, author: &str) -> Option<Self> {
+        let mut ad: serde_json::Value = serde_json::from_str(content).ok()?;
+        if let Some(key) = ad.get("courier_pubkey").cloned() {
+            ad["agent_pubkey"] = key;
+        }
+        let ad: Self = serde_json::from_value(ad).ok()?;
+        (ad.agent_pubkey.len() >= 64 && ad.agent_pubkey.ends_with(author)).then_some(ad)
+    }
 }
 
 /// Per-ledger entry in an agent advertisement
@@ -1959,9 +1973,15 @@ impl NostrTransport {
         };
 
         let history_client = Client::builder().signer(keys.clone()).build();
+        // Whoever waits for something on a ledger is blind while this is down. The library tries
+        // again ever more rarely, up to every ten minutes.
+        let history_opts = RelayOptions::new()
+            .retry_interval(std::time::Duration::from_secs(5))
+            .adjust_retry_interval(false);
         for relay in relay_list.iter().chain(slow_relays.iter()) {
             history_client
-                .add_relay(relay)
+                .pool()
+                .add_relay(relay, history_opts.clone())
                 .await
                 .map_err(|e| Error::Nostr(format!("Failed to add relay {}: {}", relay, e)))?;
         }
@@ -2452,6 +2472,36 @@ impl NostrTransport {
         Ok(())
     }
 
+    /// Publish a fraud broadcast and say which relays took it and which did not, with why: for a
+    /// command that says it is published and exits. `Err` when none did.
+    pub async fn publish_fraud_proof_confirmed(
+        &self,
+        broadcast: &deposits_protocol::fraud::FraudBroadcast,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), Error> {
+        let content = serde_json::to_string(broadcast)
+            .map_err(|e| Error::Nostr(format!("serialize fraud broadcast: {e}")))?;
+        let event = EventBuilder::new(Kind::Custom(KIND_FRAUD_PROOF), &content)
+            .tag(Tag::custom(
+                TagKind::SingleLetter(TAG_LEDGER_ID),
+                [ledger_tag(&broadcast.proof.ledger_id).to_string()],
+            ))
+            .sign_with_keys(&self.keys)
+            .map_err(|e| Error::Nostr(format!("sign fraud proof: {e}")))?;
+        let sent = tokio::time::timeout(Self::SEND_TIMEOUT, self.client.send_event(event))
+            .await
+            .map_err(|_| Error::Nostr("no relay answered in time".to_string()))?
+            .map_err(|e| Error::Nostr(e.to_string()))?;
+        let failed: Vec<_> = sent
+            .failed
+            .iter()
+            .map(|(url, why)| (url.to_string(), format!("{why:?}")))
+            .collect();
+        if sent.success.is_empty() {
+            return Err(Error::Nostr(format!("no relay took it: {failed:?}")));
+        }
+        Ok((sent.success.iter().map(|u| u.to_string()).collect(), failed))
+    }
+
     /// [`Self::broadcast_ledger_update`], and read it back: for a command that says it is published
     /// and exits, as [`Self::send_event_confirmed`].
     pub async fn publish_ledger_update_confirmed(
@@ -2846,7 +2896,7 @@ impl NostrTransport {
         action: &str,
         params: serde_json::Value,
     ) -> Result<String, Error> {
-        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, |_| ())
+        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, None, |_| ())
             .await
     }
 
@@ -2858,6 +2908,7 @@ impl NostrTransport {
         ledger_id: &str,
         action: &str,
         params: serde_json::Value,
+        subkey_credential: Option<(&str, &str)>,
         note: impl FnOnce(&str),
     ) -> Result<String, Error> {
         let content = serde_json::to_string(&params)
@@ -2872,7 +2923,7 @@ impl NostrTransport {
             agent_pubkey.to_string()
         };
 
-        let event = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
+        let mut builder = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
             .tag(Tag::custom(
                 TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::P)),
                 [p_tag_value.as_str()],
@@ -2881,7 +2932,16 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_REQ),
                 [ledger_id],
             ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]))
+            .tag(Tag::custom(TagKind::custom("action"), [action]));
+        if let Some((account_xonly, attestation_sig)) = subkey_credential {
+            builder = builder
+                .tag(Tag::custom(
+                    TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::V)),
+                    [account_xonly],
+                ))
+                .tag(Tag::custom(TagKind::custom("va"), [attestation_sig]));
+        }
+        let event = builder
             .sign_with_keys(&self.keys)
             .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
 
@@ -4355,14 +4415,14 @@ impl NostrTransport {
     /// DEP-03 §Arm manifests: a Challenge Answer (Kind 9112) carrying the arm set (`round`, `arms`
     /// [{armer, seq, digest}]) the spend `txid_hex` was built from, and no updates. Signed by the
     /// operator key, as every answer.
-    pub async fn publish_arm_manifest_event(
+    pub async fn arm_manifest_event(
         &self,
         ledger_id: &str,
         txid_hex: &str,
         anchor_hex: &str,
         round: u32,
         arms: &[serde_json::Value],
-    ) -> Result<String, Error> {
+    ) -> Result<Event, Error> {
         let content = serde_json::json!({
             "challenged_ledger_id": ledger_id,
             "txid": txid_hex,
@@ -4381,12 +4441,12 @@ impl NostrTransport {
                 [ledger_tag(ledger_id)],
             ))
             .tag(Tag::custom(TagKind::SingleLetter(TAG_SPEND), [txid_hex]));
-        let event = self.sign_as_operator(builder).await?;
-        let event_id = event.id.to_hex();
-        self.send_event_with_timeout(event)
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to publish arm manifest: {}", e)))?;
-        Ok(event_id)
+        self.sign_as_operator(builder).await
+    }
+
+    /// Send an event we built before, as it is.
+    pub async fn send_kept_event(&self, event: Event) -> Result<(), Error> {
+        self.send_event_with_timeout(event).await
     }
 
     /// DEP-06 §Spend challenge: the challenges (Kind 9111) published since `since` for spends of
@@ -4661,7 +4721,7 @@ impl NostrTransport {
 
         let mut ads = Vec::new();
         for event in events.iter() {
-            if let Ok(mut ad) = serde_json::from_str::<AgentAdvertisement>(&event.content) {
+            if let Some(mut ad) = AgentAdvertisement::read(&event.content, &event.pubkey.to_hex()) {
                 // Filter by network client-side
                 if ad.network != network {
                     continue;
@@ -4734,7 +4794,8 @@ impl NostrTransport {
         let mut ads = Vec::new();
         for event in events.iter() {
             if let Ok(mut ad) = serde_json::from_str::<SwapAdvertisement>(&event.content) {
-                if ad.network != network {
+                // Signed by the maker it names, or it is someone else's word about them.
+                if ad.network != network || ad.maker_pubkey != event.pubkey.to_hex() {
                     continue;
                 }
                 if ad.expires_at != 0 && ad.expires_at < now {
@@ -4826,6 +4887,7 @@ impl NostrTransport {
     pub async fn wait_for_swap_response(
         &self,
         rx: &mut tokio::sync::broadcast::Receiver<RelayPoolNotification>,
+        maker_pubkey: &str,
         request_event_id: &str,
         timeout_ms: u64,
     ) -> Result<SwapResponse, Error> {
@@ -4844,7 +4906,10 @@ impl NostrTransport {
                 }
             };
             if let RelayPoolNotification::Event { event, .. } = notif {
-                if event.kind.as_u16() != KIND_SWAP_RESPONSE {
+                // The maker's own word: anyone can answer the request's public id.
+                if event.kind.as_u16() != KIND_SWAP_RESPONSE
+                    || event.pubkey.to_hex() != maker_pubkey
+                {
                     continue;
                 }
                 if let Ok(mut resp) = serde_json::from_str::<SwapResponse>(&event.content) {
@@ -5097,6 +5162,23 @@ impl NostrTransport {
     /// ledger-update chains means the genesis / QuorumBegin (oldest events)
     /// never come back. Mirrors the wallet's `fetch_all_events_paginated`.
     async fn fetch_events_paginated(&self, base_filter: Filter) -> Result<Vec<Event>, Error> {
+        self.fetch_history(base_filter).await.map(|(all, _)| all)
+    }
+
+    /// The connections history is read over that are up: each relay, and which connection to it.
+    async fn history_connections(&self) -> std::collections::HashSet<(String, usize)> {
+        let relays = self.history_client.relays().await;
+        let up = relays.iter().filter(|(_, r)| r.is_connected());
+        up.map(|(url, r)| (url.to_string(), r.stats().attempts()))
+            .collect()
+    }
+
+    /// Every event `base_filter` matches, and whether a relay answered it to the end: the library
+    /// returns what had come when its time was up, or the connection went, as if it were all.
+    async fn fetch_history(&self, base_filter: Filter) -> Result<(Vec<Event>, bool), Error> {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let connected = self.history_connections().await;
+        let mut in_time = true;
         // Requested limit per page. The relay caps each query at its own maximum
         // (often below this), which is exactly why termination must NOT depend on
         // page size — a short page is normal, not end-of-data. We stop on a stall
@@ -5118,11 +5200,13 @@ impl NostrTransport {
                 filter = filter.until(ts);
             }
 
+            let asked = std::time::Instant::now();
             let events = self
                 .history_client
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
+                .fetch_events(vec![filter], Some(TIMEOUT))
                 .await
                 .map_err(|e| Error::Nostr(format!("Failed to fetch events: {}", e)))?;
+            in_time &= asked.elapsed() < TIMEOUT;
 
             if events.is_empty() {
                 break;
@@ -5152,11 +5236,15 @@ impl NostrTransport {
             }
         }
 
-        Ok(all)
+        let still = self.history_connections().await;
+        let whole = in_time && !connected.is_disjoint(&still);
+        Ok((all, whole))
     }
 
     /// [`Self::fetch_ledger_updates`] from `since` (a `created_at`, inclusive) on, with the newest
-    /// `created_at` seen: what a reader that keeps the updates it has read asks for next.
+    /// `created_at` seen: what a reader that keeps the updates it has read asks for next. None of
+    /// a read that was cut short, since older ones may be missing from it; an error if nothing
+    /// came of it at all.
     pub async fn fetch_ledger_updates_since(
         &self,
         ledger_id: &str,
@@ -5174,8 +5262,12 @@ impl NostrTransport {
         if let Some(ts) = since {
             filter = filter.since(Timestamp::from(ts));
         }
-        let events = self.fetch_events_paginated(filter).await?;
+        let (events, whole) = self.fetch_history(filter).await?;
+        if events.is_empty() && !whole {
+            return Err(Error::Nostr("no relay answered".into()));
+        }
         let newest = events.iter().map(|e| e.created_at.as_u64()).max();
+        let newest = newest.filter(|_| whole);
         let mut updates: Vec<_> = events
             .iter()
             .filter_map(|e| authentic_update_of(e, ledger_id))
@@ -6561,7 +6653,7 @@ impl NostrTransport {
         Ok(dispute)
     }
 
-    fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
+    pub fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
         let broadcast: deposits_protocol::fraud::FraudBroadcast =
             serde_json::from_str(&event.content)
                 .map_err(|e| Error::Serialization(format!("Failed to parse fraud proof: {}", e)))?;

@@ -17,6 +17,43 @@ pub(crate) fn left_behind(key: &str, custody_start: u64) -> bool {
         && super::fork_publish::fork_key_last_valid_seq(key).is_some_and(|lvs| lvs < custody_start)
 }
 
+/// Whether a later entry of `me`'s stands for the fork `key` of its own: another fork of the same
+/// ledger, from a higher sequence, live and entered (DEP-03 §"The dispute": a disputant's latest
+/// `DisputeEnter` counts). An expiry dispute never stands for a punitive one.
+pub(crate) fn superseded(
+    ledgers: &std::collections::HashMap<
+        String,
+        std::sync::Arc<std::sync::RwLock<deposits_core::ledger::Ledger>>,
+    >,
+    key: &str,
+    me: &bitcoin::secp256k1::PublicKey,
+) -> bool {
+    use deposits_core::types::DisputeState;
+    let pk16 = &hex::encode(me.serialize())[..16];
+    let Some(lvs) = super::fork_publish::fork_key_last_valid_seq(key) else {
+        return false;
+    };
+    if !key.ends_with(pk16) {
+        return false;
+    }
+    let expiry = |k: &str| {
+        ledgers
+            .get(k)
+            .is_some_and(|l| crate::handler::fork_enters_on_expiry(&l.read().unwrap().history))
+    };
+    ledgers.iter().any(|(k, l)| {
+        k.len() > 64
+            && k[..64] == key[..64]
+            && k.ends_with(pk16)
+            && super::fork_publish::fork_key_last_valid_seq(k).is_some_and(|s| s > lvs)
+            && matches!(
+                l.read().unwrap().state.dispute_state,
+                DisputeState::Disputed | DisputeState::Armed
+            )
+            && (!expiry(k) || expiry(key))
+    })
+}
+
 /// The dispute a fork at `lvs` belongs to, `base` being the ledger's own chain, whose latest
 /// custodian acquired it at `custody_start`.
 pub(crate) fn era_at(base: &[SignedLedgerUpdate], custody_start: u64, lvs: u64) -> u64 {
@@ -105,6 +142,7 @@ impl super::Node {
             .filter(|(key, _)| {
                 !current || !left_behind(key, crate::handler::custody_start(&ledgers, &key[..64]))
             })
+            .filter(|(key, _)| !superseded(&ledgers, key, &self.node_id))
             .map(|(key, _)| key.clone())
             .collect()
     }
