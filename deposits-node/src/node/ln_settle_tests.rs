@@ -48,6 +48,12 @@ pub(super) struct Lnd {
     pub(super) down: bool,
     /// The `fee_limit.fixed_msat` of each pay call.
     pub(super) fee_limits: Vec<Option<String>>,
+    /// The `cltv_limit` of each pay call.
+    pub(super) cltv_limits: Vec<Option<u64>>,
+    /// `block_height` of `/v1/getinfo`.
+    pub(super) height: u32,
+    /// Hold invoices by hash: their state, and the `expiry_height` of the HTLC once one is held.
+    pub(super) holds: HashMap<String, (&'static str, u32)>,
 }
 
 /// The backend is chosen by the environment, which the whole test binary shares: one test
@@ -99,7 +105,47 @@ fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
                     return; // the connection is dropped unanswered
                 }
                 let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                let (code, body) = if line.starts_with("POST") {
+                let b64 = |v: &serde_json::Value| {
+                    use base64::{engine::general_purpose::STANDARD, Engine as _};
+                    STANDARD.decode(v.as_str().unwrap()).unwrap()
+                };
+                let (code, body) = if path == "/v1/getinfo" {
+                    let height = st.lock().unwrap().height;
+                    (
+                        200,
+                        serde_json::json!({"identity_pubkey": "02", "block_height": height})
+                            .to_string(),
+                    )
+                } else if path == "/v2/invoices/hodl" {
+                    let req: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                    let hash: [u8; 32] = b64(&req["hash"]).try_into().unwrap();
+                    let msats = req["value_msat"].as_str().unwrap().parse().unwrap();
+                    st.lock()
+                        .unwrap()
+                        .holds
+                        .insert(hex::encode(hash), ("OPEN", 0));
+                    (
+                        200,
+                        serde_json::json!({"payment_request": invoice_for(hash, msats)})
+                            .to_string(),
+                    )
+                } else if path == "/v2/invoices/settle" || path == "/v2/invoices/cancel" {
+                    let req: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                    let (hash, to) = if path.ends_with("settle") {
+                        let h = sha256::Hash::hash(&b64(&req["preimage"]));
+                        (h.to_string(), "SETTLED")
+                    } else {
+                        (hex::encode(b64(&req["payment_hash"])), "CANCELED")
+                    };
+                    let mut st = st.lock().unwrap();
+                    let hold = st.holds.get_mut(&hash).unwrap();
+                    if hold.0 == "ACCEPTED" || to == "CANCELED" {
+                        hold.0 = to;
+                        (200, "{}".to_string())
+                    } else {
+                        (500, "{}".to_string())
+                    }
+                } else if line.starts_with("POST") {
                     let req: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
                     let hash = req["payment_request"]
                         .as_str()
@@ -110,6 +156,7 @@ fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
                         let mut st = st.lock().unwrap();
                         st.fee_limits
                             .push(req["fee_limit"]["fixed_msat"].as_str().map(str::to_string));
+                        st.cltv_limits.push(req["cltv_limit"].as_u64());
                         let pay = st.pays.entry(hash.clone()).or_default();
                         if pay.becomes.is_some() {
                             pay.listed = pay.becomes;
@@ -125,7 +172,20 @@ fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
                 } else if let Some(hash) = path.strip_prefix("/v1/invoice/") {
                     use base64::{engine::general_purpose::STANDARD, Engine as _};
                     let pay = st.lock().unwrap().pays.get(hash).cloned();
+                    let hold = st.lock().unwrap().holds.get(hash).cloned();
                     match pay {
+                        _ if hold.is_some() => {
+                            let (state, expiry) = hold.unwrap();
+                            let htlcs = match expiry {
+                                0 => vec![],
+                                h => vec![serde_json::json!({"state": state, "expiry_height": h})],
+                            };
+                            (
+                                200,
+                                serde_json::json!({"state": state, "htlcs": htlcs, "r_preimage": ""})
+                                    .to_string(),
+                            )
+                        }
                         Some(p) if p.own_invoice.is_some() || p.invoice.is_some() => {
                             let (state, paid) = p.invoice.unwrap_or(("OPEN", 0));
                             (
@@ -167,6 +227,26 @@ fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
         }
     });
     state
+}
+
+/// An invoice of some node's for `hash`.
+pub(super) fn invoice_for(hash: [u8; 32], msats: u64) -> String {
+    let secp = Secp256k1::new();
+    let sk = SecretKey::from_slice(&[9; 32]).unwrap();
+    lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+        .description("held".into())
+        .payment_hash(sha256::Hash::from_byte_array(hash))
+        .payment_secret(lightning_invoice::PaymentSecret([1; 32]))
+        .duration_since_epoch(std::time::Duration::from_secs(now()))
+        .min_final_cltv_expiry_delta(18)
+        .amount_milli_satoshis(msats)
+        .expiry_time(std::time::Duration::from_secs(3600))
+        .build_signed(|m| {
+            let m = bitcoin::secp256k1::Message::from_digest(*AsRef::<[u8; 32]>::as_ref(m));
+            secp.sign_ecdsa_recoverable(&m, &sk)
+        })
+        .unwrap()
+        .to_string()
 }
 
 struct World {
@@ -229,21 +309,7 @@ impl World {
     async fn pay(&mut self, preimage: [u8; 32]) -> (bool, Option<String>, Option<String>) {
         let hash = sha256::Hash::hash(&preimage);
         let secp = Secp256k1::new();
-        let sk = SecretKey::from_slice(&[9; 32]).unwrap();
-        let invoice = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
-            .description("held".into())
-            .payment_hash(hash)
-            .payment_secret(lightning_invoice::PaymentSecret([1; 32]))
-            .duration_since_epoch(std::time::Duration::from_secs(now()))
-            .min_final_cltv_expiry_delta(18)
-            .amount_milli_satoshis(4_000_000)
-            .expiry_time(std::time::Duration::from_secs(3600))
-            .build_signed(|m| {
-                let m = bitcoin::secp256k1::Message::from_digest(*AsRef::<[u8; 32]>::as_ref(m));
-                secp.sign_ecdsa_recoverable(&m, &sk)
-            })
-            .unwrap()
-            .to_string();
+        let invoice = invoice_for(hash.to_byte_array(), 4_000_000);
         self.nonce += 1;
         let lock = LedgerOperation::InvoiceLock {
             deposit_id: self.deposit,
@@ -280,6 +346,18 @@ impl World {
 
     async fn sweep(&self) {
         self.op.node.auto_complete_outbound_payments().await;
+    }
+
+    /// The `timeout_height` of the newest `InvoiceLock` in the history.
+    fn timeout_of_last_lock(&self) -> u32 {
+        ops(&self.op.ledger(&self.id).history)
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                LedgerOperation::InvoiceLock { timeout_height, .. } => *timeout_height,
+                _ => None,
+            })
+            .unwrap()
     }
 
     fn timeout_of(&self, preimage: [u8; 32]) -> u32 {
@@ -482,6 +560,13 @@ async fn a_lock_is_released_only_on_a_definitive_failure() {
         Some("40000"),
         "routing is capped at the depositor's fee budget (DEP-10 step 3)"
     );
+    // And its timelock ends before the lock does: the invoice's hour is 6 blocks, the lock
+    // 6 + 432 from the tip, the route may carry 6 fewer.
+    assert_eq!(
+        w.lnd.lock().unwrap().cltv_limits.last().unwrap(),
+        &Some(432)
+    );
+    assert_eq!(w.timeout_of_last_lock(), w.net.chain.tip() + 438);
     assert_eq!(
         w.payer().1,
         0,
