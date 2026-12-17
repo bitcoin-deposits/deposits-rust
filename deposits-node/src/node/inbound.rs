@@ -4108,6 +4108,13 @@ pub(crate) fn remember_broadcast(b: &deposits_core::fraud::FraudBroadcast) {
     }
 }
 
+/// Those that verified here and name `ledger_id`.
+pub(crate) fn known_broadcasts_about(ledger_id: &str) -> Vec<deposits_core::fraud::FraudBroadcast> {
+    let known = known_broadcasts().lock().unwrap();
+    let about = known.values().filter(|j| j.contains(ledger_id));
+    about.filter_map(|j| serde_json::from_str(j).ok()).collect()
+}
+
 /// The broadcast whose proof hash is `h`, if one verified here.
 pub(crate) fn known_broadcast_json(h: &[u8; 32]) -> Option<String> {
     known_broadcasts().lock().unwrap().get(h).cloned()

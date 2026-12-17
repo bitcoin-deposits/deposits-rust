@@ -346,10 +346,12 @@ async fn false_proofs_crowd_no_true_one_out() {
         crowd.push(f);
     }
     let ledger_id = hex::encode(w.chain.id);
-    let owed = w.m.node.fetch_uncredited_payment_proofs(&ledger_id, &w.chain.updates).await;
+    let (owed, unread) =
+        w.m.node.fetch_uncredited_payment_proofs(&ledger_id, &w.chain.updates).await;
+    assert_eq!(unread, None);
     assert_eq!(owed.len(), 1, "what the confiscation owes is found behind them");
     let of = w.m.node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
-    assert!(matches!(of, Some(FraudProofType::UncreditedOnchainPayment)));
+    assert!(matches!(of, Ok(FraudProofType::UncreditedOnchainPayment)));
 
     // it has cosigned this ledger all along
     let ours = w.m.node.cosigned_replicas();
@@ -779,6 +781,49 @@ async fn all_come(
             missed.remove(&fp.event_id);
         }
     }
+}
+
+/// The judge of a confiscation reads so many proofs and no more, since it is waited for. Where
+/// there are more, or the relay does not finish, it has no verdict: never that there is no proof.
+/// One it verified before needs no relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confiscations_judge_that_has_not_read_every_proof_says_so() {
+    let mut w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    let crowded = hex::encode([0; 32]);
+    let quiet = hex::encode([1; 32]);
+    let crowd = proof_events(&p, 20_500, 1_800_000_000);
+    w.net = w.net.beside(crowd).await;
+    let m = w.net.node(10).await;
+    m.hold(&w.chain);
+    w.m = m;
+    w.net.mine(80, &[&w.m]);
+    let of = w.m.node.fetch_fraud_proof_type_for_ledger(&quiet).await;
+    assert!(matches!(of, Err(None)), "{of:?}");
+    let of = w.m.node.fetch_fraud_proof_type_for_ledger(&crowded).await;
+    assert!(matches!(&of, Err(Some(why)) if why.contains("more fraud proofs")), "{of:?}");
+    let (_, unread) = w.m.node.fetch_uncredited_payment_proofs(&crowded, &w.chain.updates).await;
+    assert!(unread.is_some());
+
+    // the relay, from now on, finishes no answer
+    let (url, keep_back) = super::test_net::unfinishing(&w.net.relay).await;
+    keep_back.store(1000, Ordering::SeqCst);
+    w.net.relay = url;
+    let cut_off = w.net.node(13).await;
+    let of = cut_off.node.fetch_fraud_proof_type_for_ledger(&quiet).await;
+    assert!(matches!(of, Err(Some(_))), "{of:?}");
+
+    // what it verified itself it knows without one
+    let ledger_id = hex::encode(w.chain.id);
+    let b = FraudBroadcast {
+        proof: p,
+        embedding: None,
+        causal_chain: vec![],
+    };
+    cut_off.hold(&w.chain);
+    cut_off.node.verify_fraud_broadcast_locally(&b).await.unwrap();
+    let of = cut_off.node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
+    assert!(matches!(of, Ok(FraudProofType::UncreditedOnchainPayment)), "{of:?}");
 }
 
 /// Nor does a crowd at one ledger hide a proof about it, when the ledger's are read again.

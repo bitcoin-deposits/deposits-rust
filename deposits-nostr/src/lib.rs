@@ -6930,6 +6930,11 @@ impl EventPages {
 pub struct FraudProofPages(EventPages);
 
 impl FraudProofPages {
+    /// Whether there are more, past the last page that is given.
+    pub fn is_cut(&self) -> bool {
+        self.0.more.is_some()
+    }
+
     fn new(client: Client, filter: Filter) -> Self {
         const FRAUD_PROOF_PAGES: u32 = 40;
         let filter = filter.kind(Kind::Custom(KIND_FRAUD_PROOF));
