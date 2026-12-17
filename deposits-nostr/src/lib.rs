@@ -4930,6 +4930,141 @@ impl NostrTransport {
         Ok(all)
     }
 
+    /// Every event of `filter` that carries one of the operations `by_op` (tag `t`; any, if empty),
+    /// newest first, each handed to `take` as its page comes: only ids are kept here. Whether all of it
+    /// was read: `false` when one second holds more events than the relay will hand out at once, of
+    /// one operation alone, so that what is missing cannot be asked for.
+    async fn walk_events(
+        &self,
+        filter: Filter,
+        by_op: &[u8],
+        mut take: impl FnMut(&Event),
+    ) -> Result<bool, Error> {
+        const PAGE: usize = 1000;
+        let wait = Some(std::time::Duration::from_secs(20));
+        let mut seen: std::collections::HashSet<EventId> = std::collections::HashSet::new();
+        let of = |ops: &[u8]| match ops {
+            [] => filter.clone(),
+            ops => filter.clone().custom_tag(
+                SingleLetterTag::lowercase(Alphabet::T),
+                ops.iter().map(u8::to_string),
+            ),
+        };
+        let mut until: Option<Timestamp> = None;
+        let mut largest = 100;
+        let mut whole = true;
+        loop {
+            let mut page = of(by_op).limit(PAGE);
+            if let Some(ts) = until {
+                page = page.until(ts);
+            }
+            let fetch = |f: Filter| async move {
+                (self.history_client.fetch_events(vec![f], wait).await)
+                    .map_err(|e| Error::Nostr(format!("Failed to fetch events: {e}")))
+            };
+            let events: Vec<Event> = fetch(page).await?.into_iter().collect();
+            let Some(oldest) = events.iter().map(|e| e.created_at).min() else {
+                return Ok(whole);
+            };
+            largest = largest.max(events.len());
+            let mut fresh = 0;
+            for e in &events {
+                if seen.insert(e.id) {
+                    fresh += 1;
+                    take(e);
+                }
+            }
+            if fresh > 0 {
+                until = Some(oldest);
+                continue;
+            }
+            // Nothing new at or before that second: the end, or a second that holds more than a
+            // page. Asked for by operation it gives up the rest, or shows that it will not.
+            for op in by_op.chunks(1).chain(by_op.is_empty().then_some(by_op)) {
+                let events = fetch(of(op).since(oldest).until(oldest).limit(PAGE)).await?;
+                whole &= events.len() < largest;
+                for e in events.into_iter() {
+                    if seen.insert(e.id) {
+                        take(&e);
+                    }
+                }
+            }
+            let Some(below) = oldest.as_u64().checked_sub(1) else {
+                return Ok(whole);
+            };
+            until = Some(Timestamp::from(below));
+        }
+    }
+
+    /// The updates published under `ledger_id` that `which` describes, each that is this ledger's and
+    /// that `want` keeps, checked ([`SignedLedgerUpdate::verify_authentic`]); and whether the relay
+    /// gave all. `want` sees an update before its signatures are checked, so that a flood of other
+    /// people's costs no more than its reading.
+    pub async fn fetch_ledger_updates_where(
+        &self,
+        ledger_id: &str,
+        which: &UpdatesWhere<'_>,
+        mut want: impl FnMut(&SentUpdate) -> bool,
+    ) -> Result<(Vec<SentUpdate>, bool), Error> {
+        use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use deposits_protocol::tlv::TlvDecode;
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
+        if !which.seqs.is_empty() {
+            let n = SingleLetterTag::lowercase(Alphabet::N);
+            filter = filter.custom_tag(n, which.seqs.iter().map(u64::to_string));
+        }
+        if let Some(deposit) = which.deposit {
+            let i = SingleLetterTag::lowercase(Alphabet::I);
+            filter = filter.custom_tag(i, [hex::encode(deposit)]);
+        }
+        if !which.senders.is_empty() {
+            filter = filter.authors(which.senders.iter().copied());
+        }
+        if let Some(ts) = which.since {
+            filter = filter.since(Timestamp::from(ts));
+        }
+        let mut out = Vec::new();
+        let mut take = |event: &Event| {
+            let Ok(bytes) = BASE64.decode(&event.content) else {
+                return;
+            };
+            let Ok(update) = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&bytes) else {
+                return;
+            };
+            let sent = SentUpdate {
+                update,
+                sender: event.pubkey,
+                at: event.created_at.as_u64(),
+            };
+            if sent.update.ledger_id_hex() == ledger_id
+                && want(&sent)
+                && sent.update.verify_authentic().is_ok()
+            {
+                out.push(sent);
+            }
+        };
+        let whole = match which.newest {
+            Some(n) => {
+                let wait = Some(std::time::Duration::from_secs(20));
+                if !which.ops.is_empty() {
+                    let t = SingleLetterTag::lowercase(Alphabet::T);
+                    filter = filter.custom_tag(t, which.ops.iter().map(u8::to_string));
+                }
+                let events = self
+                    .history_client
+                    .fetch_events(vec![filter.limit(n)], wait)
+                    .await
+                    .map_err(|e| Error::Nostr(format!("Failed to fetch events: {e}")))?;
+                events.iter().for_each(&mut take);
+                true
+            }
+            None => self.walk_events(filter, which.ops, &mut take).await?,
+        };
+        Ok((out, whole))
+    }
+
     /// [`Self::fetch_ledger_updates`] from `since` (a `created_at`, inclusive) on, with the newest
     /// `created_at` seen: what a reader that keeps the updates it has read asks for next.
     pub async fn fetch_ledger_updates_since(
@@ -6370,6 +6505,30 @@ impl NostrTransport {
             .collect();
         (connected, total, details)
     }
+}
+
+/// Which of a ledger's updates to ask a relay for; what is empty asks for any.
+#[derive(Debug, Clone, Default)]
+pub struct UpdatesWhere<'a> {
+    /// Operations, by discriminant (tag `t`).
+    pub ops: &'a [u8],
+    /// Sequences (tag `n`).
+    pub seqs: &'a [u64],
+    /// A deposit they name (tag `i`).
+    pub deposit: Option<[u8; 16]>,
+    /// The keys that published them, which need not be their operator's.
+    pub senders: &'a [nostr_sdk::PublicKey],
+    pub since: Option<u64>,
+    /// This many of the newest, and no more.
+    pub newest: Option<usize>,
+}
+
+/// An update as a relay returned it.
+#[derive(Debug, Clone)]
+pub struct SentUpdate {
+    pub update: deposits_protocol::types::SignedLedgerUpdate,
+    pub sender: nostr_sdk::PublicKey,
+    pub at: u64,
 }
 
 /// Builder for NostrTransport with configuration options

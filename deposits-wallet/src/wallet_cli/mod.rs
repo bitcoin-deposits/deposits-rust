@@ -133,6 +133,9 @@ pub fn print_usage(program: &str) {
     eprintln!("Options:");
     eprintln!("  --relay <url>       Nostr relay URL. Pass multiple for fallback.");
     eprintln!("                      Default: wss://relay.bitcoindeposits.net");
+    eprintln!("  --whole-chain       Check every update of a ledger from its start, and keep them. The");
+    eprintln!("                      wallet otherwise reads only those that decide who operates it and");
+    eprintln!("                      takes its payments as its quorum signed them. Slow the first time.");
     eprintln!(
         "  --network <net>     Network: bitcoin, testnet, signet, regtest (default: bitcoin)"
     );
@@ -234,6 +237,9 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
             "--nsec-file" if i + 1 < args.len() => {
                 nostr_nsec = Some(load_nsec_file(&args[i + 1])?);
                 i += 1;
+            }
+            "--whole-chain" => {
+                let _ = WHOLE_CHAIN.set(true);
             }
             "--subkey-of" if i + 1 < args.len() => {
                 subkey_account = Some(parse_xonly_arg(&args[i + 1])?);
@@ -461,6 +467,13 @@ pub fn save_deposit_key_index(
 /// Where the wallet keeps what it has read of each ledger's chain (`parse_config` sets it).
 pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// Whether `--whole-chain` (or `WALLET_WHOLE_CHAIN=1`) asked to check every update of a ledger from
+/// its start, where the wallet otherwise reads the ones that decide whose it is.
+static WHOLE_CHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn whole_chain() -> bool {
+    *WHOLE_CHAIN.get_or_init(|| std::env::var("WALLET_WHOLE_CHAIN").is_ok_and(|v| v == "1"))
+}
+
 /// Whether `ledger_id` was read over `transport` and could not be verified: what an operator
 /// said of it is then kept and shown as unverified.
 pub fn is_unverified(transport: &deposits_nostr::NostrTransport, ledger_id: &str) -> bool {
@@ -491,7 +504,23 @@ pub async fn ledger_view(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
 ) -> view::LedgerView {
-    let v = view::LedgerView::read(transport, ledger_id, DATA_DIR.get().map(|p| p.as_path())).await;
+    if whole_chain() {
+        return whole_ledger_view(transport, ledger_id).await;
+    }
+    said(view::LedgerView::read_custody(transport, ledger_id).await)
+}
+
+/// [`ledger_view`] off every update from the ledger's start, kept in the data directory for the next
+/// time. On a ledger with hundreds of thousands of them the first reading takes many minutes.
+pub async fn whole_ledger_view(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+) -> view::LedgerView {
+    said(view::LedgerView::read(transport, ledger_id, DATA_DIR.get().map(|p| p.as_path())).await)
+}
+
+fn said(v: view::LedgerView) -> view::LedgerView {
+    let ledger_id = &v.ledger_id;
     if v.verified().is_none() {
         eprintln!(
             "WARNING: ledger {}... {}",

@@ -69,6 +69,7 @@ pub use deposits_protocol::wire_messages;
 pub mod acceptance;
 pub mod chain;
 pub mod custody;
+pub mod custody_read;
 pub mod dep16;
 pub mod event_store;
 pub mod ledger;

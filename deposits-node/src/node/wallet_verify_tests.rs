@@ -66,7 +66,7 @@ fn open(seed: u8) -> LedgerOperation {
 }
 
 /// The payer's signed lock of `AMOUNT` to us behind our hash; `nonce` tells one from another.
-fn lock(nonce: u8) -> LedgerOperation {
+pub(super) fn lock(nonce: u8) -> LedgerOperation {
     let op = LedgerOperation::TransferLock {
         transfer_nonce: [nonce; 32],
         source_deposit_id: deposit(PAYER),
@@ -815,7 +815,7 @@ async fn a_strangers_enter_below_the_acquire_hides_it_from_nobody() {
 }
 
 /// `update_acceptance.json`'s `acquired`: a ledger a member disputed and acquired.
-fn acquired_chain() -> Vec<SignedLedgerUpdate> {
+pub(super) fn acquired_chain() -> Vec<SignedLedgerUpdate> {
     use deposits_core::TlvDecode;
     let ua: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/vectors/update_acceptance.json")).unwrap();
@@ -827,7 +827,7 @@ fn acquired_chain() -> Vec<SignedLedgerUpdate> {
 /// [`acquired_chain`] beside what its deposed operator goes on to write, longer and cosigned, and
 /// forged custody changes, one more than a reader used to step around: read first, so they win
 /// any tie. `(case, updates)`.
-fn forged_custody(net: &TestNet) -> Vec<(&'static str, Vec<SignedLedgerUpdate>)> {
+pub(super) fn forged_custody(net: &TestNet) -> Vec<(&'static str, Vec<SignedLedgerUpdate>)> {
     const N: u8 = 66;
     let acquired = acquired_chain();
     let ops = super::test_net::ops(&acquired);

@@ -175,6 +175,7 @@ pub async fn watch_for_lock(
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
     let mut view = super::ledger_view(transport, ledger_id).await;
+    view.watch(transport, super::view::Watch::To(dest_deposit_id)).await;
     loop {
         let lock = view.pending_lock(|t| agreed.accepts(t));
         if let Some(transfer_id) = lock {
@@ -203,6 +204,7 @@ pub async fn watch_for_reveal(
 ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
     let mut view = super::ledger_view(transport, ledger_id).await;
+    view.watch(transport, super::view::Watch::Settling(transfer_id)).await;
     loop {
         if let Some(preimage) = view.revealed(&transfer_id) {
             return Ok(preimage);

@@ -209,10 +209,27 @@ pub fn valid_chain_from_genesis(
     reserves_id: &str,
     genesis_block: u32,
 ) -> Vec<crate::SignedLedgerUpdate> {
-    valid_steps(updates, &banned, operator_id, reserves_id, genesis_block, false).0
+    let genesis = genesis_of(operator_id, reserves_id, genesis_block);
+    valid_steps(updates, &banned, genesis, None, false).0
 }
 
-/// Every branch is folded from genesis, each update judged once on the state below it: by whoever
+/// A ledger before its `LedgerOpen`.
+fn genesis_of(
+    operator_id: bitcoin::secp256k1::PublicKey,
+    reserves_id: &str,
+    genesis_block: u32,
+) -> Box<crate::ledger::Ledger> {
+    Box::new(crate::ledger::Ledger::new(
+        operator_id,
+        reserves_id.to_string(),
+        crate::ledger::LedgerRole::Partner,
+        Vec::new(),
+        genesis_block,
+    ))
+}
+
+/// The best branch on `last`, whose state is `base` (with `None`, on a ledger [`genesis_of`] made).
+/// Every branch is folded from there, each update judged once on the state below it: by whoever
 /// may write it there, cosigned at its tier ([`crate::acceptance`]), taken by its dispute state, and
 /// applying; with `rules`, breaking none. One refused is absent, with what stands on it, so it
 /// neither counts towards a branch's length nor lends it an acquire, and any number of them cost
@@ -223,20 +240,19 @@ pub fn valid_chain_from_genesis(
 fn valid_steps(
     updates: &[crate::SignedLedgerUpdate],
     banned: &std::collections::HashSet<[u8; 32]>,
-    operator_id: bitcoin::secp256k1::PublicKey,
-    reserves_id: &str,
-    genesis_block: u32,
+    base: Box<crate::ledger::Ledger>,
+    last: Option<&crate::SignedLedgerUpdate>,
     rules: bool,
 ) -> (
     Vec<crate::SignedLedgerUpdate>,
     Option<Box<crate::ledger::Ledger>>,
 ) {
-    use crate::ledger::{Ledger, LedgerRole};
+    use crate::ledger::Ledger;
     use crate::messages::LedgerOperation;
     use crate::TlvDecode;
     type U = crate::SignedLedgerUpdate;
     struct Step<'a> {
-        /// `None`: below the genesis.
+        /// The first step's is `last`.
         u: Option<&'a U>,
         below: usize,
         /// The state after `u`, until the last branch on it takes it over.
@@ -257,11 +273,8 @@ fn valid_steps(
             by_prev.entry(u.previous_hash).or_default().push((u, hash));
         }
     }
-    let id = hex::encode(crate::types::LedgerState::compute_ledger_id(
-        &operator_id,
-        reserves_id,
-        genesis_block,
-    ));
+    let operator_id = base.state.parent_pubkey;
+    let id = hex::encode(base.state.ledger_id);
     // How many updates stand on each, refused or not.  The branch with the most goes last and takes
     // the state over, so of n updates at most log2(n) states are kept at a time: a member can
     // enter a dispute at every update of a long ledger, and each would have kept one.
@@ -295,18 +308,12 @@ fn valid_steps(
         }
         took.into_iter()
     };
-    let genesis = Box::new(Ledger::new(
-        operator_id,
-        reserves_id.to_string(),
-        LedgerRole::Partner,
-        Vec::new(),
-        genesis_block,
-    ));
+    let from = last.map_or([0; 32], |u| u.chain_hash());
     let mut steps = vec![Step {
-        u: None,
+        u: last,
         below: 0,
-        todo: next(&genesis, None, &[0; 32]),
-        ledger: Some(genesis),
+        todo: next(&base, last, &from),
+        ledger: Some(base),
         acquires: false,
         best: None,
         place: 0,
@@ -406,10 +413,30 @@ fn take_step(
     u: &crate::SignedLedgerUpdate,
     rules: bool,
 ) -> Result<crate::messages::LedgerOperation, String> {
-    use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
+    let op = crate::messages::LedgerOperation::tlv_decode(&u.message)
+        .map_err(|e| format!("does not decode: {e:?}"))?;
+    fold(ledger, u, &op, rules)?;
+    Ok(op)
+}
+
+/// Fold `op`, all or part of `u`'s operation, onto `ledger` by the rules, as [`take_step`].
+pub(crate) fn take_step_of(
+    ledger: &mut crate::ledger::Ledger,
+    u: &crate::SignedLedgerUpdate,
+    op: &crate::messages::LedgerOperation,
+) -> Result<(), String> {
+    fold(ledger, u, op, true)
+}
+
+fn fold(
+    ledger: &mut crate::ledger::Ledger,
+    u: &crate::SignedLedgerUpdate,
+    op: &crate::messages::LedgerOperation,
+    rules: bool,
+) -> Result<(), String> {
+    use crate::messages::LedgerOperation;
     use deposits_protocol::types::{with_apply_ctx, ApplyCtx};
-    let op = LedgerOperation::tlv_decode(&u.message).map_err(|e| format!("does not decode: {e:?}"))?;
     let ctx = ApplyCtx {
         height: u.block_height,
         seq: u.sequence_number,
@@ -420,7 +447,7 @@ fn take_step(
         let (next, violations) = with_apply_ctx(ctx, || {
             ledger
                 .state
-                .apply_with_verifier(&op, &authorizer, u.block_height)
+                .apply_with_verifier(op, &authorizer, u.block_height)
         })
         .map_err(|e| e.to_string())?;
         if let Some(v) = violations
@@ -431,7 +458,7 @@ fn take_step(
         }
         ledger.state = next;
     } else {
-        with_apply_ctx(ctx, || ledger.apply_state_changes(&op)).map_err(|e| e.to_string())?;
+        with_apply_ctx(ctx, || ledger.apply_state_changes(op)).map_err(|e| e.to_string())?;
     }
     ledger.state.sequence = u.sequence_number;
     ledger.state.chain_tip_hash = u.chain_hash();
@@ -440,7 +467,7 @@ fn take_step(
             .state
             .note_quorum_begin(u.block_height, u.sequence_number, u.content_hash);
     }
-    Ok(op)
+    Ok(())
 }
 
 /// The update to exclude from a reimport's chain, given how its validation went: the one at the
@@ -500,12 +527,240 @@ pub fn ledger_of_authentic(
             )
         })?;
     let none = Default::default();
-    match valid_steps(&of_it, &none, operator, &reserves, genesis_block, true) {
+    let genesis = genesis_of(operator, &reserves, genesis_block);
+    match valid_steps(&of_it, &none, genesis, None, true) {
         (chain, Some(mut ledger)) => {
             ledger.history = chain;
             Ok(*ledger)
         }
         (chain, None) => Ok(conforming_until(operator, &reserves, genesis_block, &chain)?.0),
+    }
+}
+
+/// A ledger as [`verified_ledger`] reads it, kept, so that updates read later extend it: judged all
+/// over again, each new one cost as much as the whole ledger. It is always what [`verified_ledger`]
+/// makes of every update it was given; of two branches that rank the same, it keeps the one it had.
+pub struct Growing {
+    ledger_id: String,
+    ledger: Result<crate::ledger::Ledger, String>,
+    /// The chain's updates by hash: their sequence and author.
+    on: std::collections::HashMap<[u8; 32], (u64, bitcoin::secp256k1::PublicKey)>,
+    /// Every other update given.
+    off: Vec<crate::SignedLedgerUpdate>,
+    /// Those of them, by hash, that a judgement of the whole has passed over.
+    judged: std::collections::HashSet<[u8; 32]>,
+    /// Everyone the chain ever seated.
+    seated: std::collections::HashSet<bitcoin::secp256k1::PublicKey>,
+}
+
+impl Growing {
+    pub fn new(ledger_id: &str) -> Self {
+        Growing {
+            ledger_id: ledger_id.to_string(),
+            ledger: Err("nothing read".into()),
+            on: Default::default(),
+            off: Vec::new(),
+            judged: Default::default(),
+            seated: Default::default(),
+        }
+    }
+
+    /// What an earlier reading ended with: `state` after the one of `updates` that hashes to
+    /// `tip`. `None` unless they hold the whole chain below it. The caller kept both itself, where
+    /// no one else writes: nothing is checked again.
+    pub fn resume(
+        ledger_id: &str,
+        state: crate::types::LedgerState,
+        tip: &[u8; 32],
+        updates: Vec<crate::SignedLedgerUpdate>,
+    ) -> Option<Self> {
+        let mut at: std::collections::HashMap<[u8; 32], usize> = Default::default();
+        for (i, u) in updates.iter().enumerate() {
+            at.entry(u.chain_hash()).or_insert(i);
+        }
+        let mut below = *tip;
+        let mut chain = Vec::new();
+        while below != [0; 32] {
+            let i = at.get(&below)?;
+            chain.push(*i);
+            below = updates[*i].previous_hash;
+            if chain.len() > updates.len() {
+                return None;
+            }
+        }
+        let place: std::collections::HashMap<usize, usize> =
+            chain.iter().rev().enumerate().map(|(n, i)| (*i, n)).collect();
+        let mut history: Vec<Option<crate::SignedLedgerUpdate>> = vec![None; chain.len()];
+        let mut new = Self::new(ledger_id);
+        for (i, u) in updates.into_iter().enumerate() {
+            match place.get(&i) {
+                Some(n) => history[*n] = Some(u),
+                None => {
+                    new.judged.insert(u.chain_hash());
+                    new.off.push(u);
+                }
+            }
+        }
+        let history: Vec<crate::SignedLedgerUpdate> = history.into_iter().collect::<Option<_>>()?;
+        if state.chain_tip_hash != *tip || hex::encode(state.ledger_id) != ledger_id {
+            return None;
+        }
+        let mut ledger = *genesis_of(
+            state.operator_key,
+            &state.reserves_key,
+            state.genesis_block,
+        );
+        ledger.state = state;
+        new.put_on(&history);
+        ledger.history = history;
+        new.ledger = Ok(ledger);
+        Some(new)
+    }
+
+    pub fn ledger(&self) -> Result<&crate::ledger::Ledger, &String> {
+        self.ledger.as_ref()
+    }
+
+    /// Whether the update that hashes to `hash` is on the chain.
+    pub fn holds(&self, hash: &[u8; 32]) -> bool {
+        self.on.contains_key(hash)
+    }
+
+    /// Updates given that are not on the chain.
+    pub fn others(&self) -> &[crate::SignedLedgerUpdate] {
+        &self.off
+    }
+
+    /// Take `fresh` too: authentic updates, none given before. Whether all had to be judged again.
+    pub fn add(&mut self, fresh: Vec<crate::SignedLedgerUpdate>) -> bool {
+        self.off.extend(
+            fresh
+                .into_iter()
+                .filter(|u| hex::encode(u.ledger_id) == self.ledger_id),
+        );
+        if self.ledger.is_ok() {
+            self.grow();
+            if !self.outgrown() {
+                return false;
+            }
+        }
+        let mut all = match std::mem::replace(&mut self.ledger, Err(String::new())) {
+            Ok(l) => l.history,
+            Err(_) => Vec::new(),
+        };
+        all.append(&mut self.off);
+        self.on.clear();
+        self.seated.clear();
+        self.ledger = ledger_of_authentic(&all, &self.ledger_id);
+        let mut left: std::collections::HashMap<[u8; 32], crate::SignedLedgerUpdate> =
+            Default::default();
+        if let Ok(l) = &self.ledger {
+            let history = l.history.clone();
+            self.put_on(&history);
+            left = history.into_iter().map(|u| (u.chain_hash(), u)).collect();
+        }
+        all.retain(|u| left.get(&u.chain_hash()) != Some(u));
+        self.off = all;
+        self.judged = self.off.iter().map(|u| u.chain_hash()).collect();
+        true
+    }
+
+    fn put_on(&mut self, chain: &[crate::SignedLedgerUpdate]) {
+        use crate::messages::LedgerOperation;
+        use crate::tlv::TlvDecode;
+        for u in chain {
+            self.on
+                .insert(u.chain_hash(), (u.sequence_number, u.operator_id));
+            if let Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) =
+                LedgerOperation::tlv_decode(&u.message)
+            {
+                self.seated.extend(quorum_members.iter().map(|m| m.pubkey));
+            }
+        }
+    }
+
+    /// Go on from the tip, as far as what is off the chain goes.
+    fn grow(&mut self) {
+        let Ok(ledger) = &mut self.ledger else { return };
+        let mut history = std::mem::take(&mut ledger.history);
+        if let Some(last) = history.last() {
+            let tip = last.chain_hash();
+            if self.off.iter().any(|u| u.previous_hash == tip) {
+                let base = Box::new(ledger.clone());
+                let (chain, end) =
+                    valid_steps(&self.off, &Default::default(), base, Some(last), true);
+                match end {
+                    Some(end) => ledger.state = end.state,
+                    // one that does not apply was tried on its end
+                    None => {
+                        for u in &chain {
+                            take_step(ledger, u, true).expect("it applied");
+                        }
+                    }
+                }
+                let took: std::collections::HashSet<[u8; 32]> =
+                    chain.iter().map(|u| u.chain_hash()).collect();
+                let mut kept: Vec<crate::SignedLedgerUpdate> = chain.clone();
+                self.off.retain(|u| {
+                    !took.contains(&u.chain_hash())
+                        || match kept.iter().position(|k| k == u) {
+                            Some(i) => {
+                                kept.swap_remove(i);
+                                false
+                            }
+                            None => true,
+                        }
+                });
+                history.extend(chain.iter().cloned());
+                self.put_on(&chain);
+            }
+        }
+        if let Ok(ledger) = &mut self.ledger {
+            ledger.history = history;
+        }
+    }
+
+    /// Whether a branch off the chain, with something on it nobody judged, may now be the better:
+    /// it carries an acquire or reaches as high. Only whoever might write there counts: the author
+    /// of the update below, or one the ledger seated, with a `DisputeEnter`.
+    fn outgrown(&self) -> bool {
+        let Ok(ledger) = &self.ledger else {
+            return true;
+        };
+        let Some(tip) = ledger.history.last() else {
+            return true;
+        };
+        let is = |u: &crate::SignedLedgerUpdate, op: u8| u.message.get(2) == Some(&op);
+        let may = |u: &crate::SignedLedgerUpdate, (seq, by): (u64, bitcoin::secp256k1::PublicKey)| {
+            u.sequence_number == seq + 1
+                && (u.operator_id == by || is(u, 54) && self.seated.contains(&u.operator_id))
+        };
+        let mut by_prev: std::collections::HashMap<[u8; 32], Vec<&crate::SignedLedgerUpdate>> =
+            Default::default();
+        let mut todo = Vec::new();
+        for u in &self.off {
+            match self.on.get(&u.previous_hash) {
+                // what stands on the tip has been tried
+                Some((seq, _)) if *seq >= tip.sequence_number => {}
+                Some(below) if may(u, *below) => todo.push((u, false, false)),
+                Some(_) => {}
+                None => by_prev.entry(u.previous_hash).or_default().push(u),
+            }
+        }
+        while let Some((u, acquires, fresh)) = todo.pop() {
+            let hash = u.chain_hash();
+            let acquires = acquires || is(u, 55);
+            let fresh = fresh || !self.judged.contains(&hash);
+            if fresh && (acquires || u.sequence_number >= tip.sequence_number) {
+                return true;
+            }
+            for c in by_prev.get(&hash).into_iter().flatten() {
+                if may(c, (u.sequence_number, u.operator_id)) {
+                    todo.push((c, acquires, fresh));
+                }
+            }
+        }
+        false
     }
 }
 

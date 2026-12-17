@@ -1007,6 +1007,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     // Only a lock pending on the destination ledger's verified chain: we reveal against it.
     let mut to_view = super::ledger_view(&transport, to_ledger).await;
     to_view.require("reveal against a lock on it")?;
+    to_view.watch(&transport, super::view::Watch::To(to_deposit_id)).await;
     while tokio::time::Instant::now() < deadline {
         // What was agreed, all of it: the recipient, the amount the courier's fees leave, the
         // very script (the hash, or the unblinded point), and a timeout that leaves the
@@ -1708,7 +1709,7 @@ pub async fn show_history(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
     // History is the ledger's verified chain, and nothing else: a relay returns whatever anyone
     // published under the ledger's tag, whatever author filter it was asked to apply.
-    let view = super::ledger_view(&transport, &ledger_id).await;
+    let view = super::whole_ledger_view(&transport, &ledger_id).await;
     view.require("show a history of it")?;
     println!("Ledger {}...: {}", &ledger_id[..16], view.standing());
     let updates: Vec<&deposits_core::SignedLedgerUpdate> = view
@@ -2461,6 +2462,7 @@ pub async fn bridge_receive(args: &[String]) -> Result<(), Box<dyn std::error::E
     // upstream, whether or not anything was locked for us.
     let mut view = super::ledger_view(&transport, &ledger_id).await;
     view.require("reveal a preimage against a lock on it")?;
+    view.watch(&transport, super::view::Watch::To(deposit_id)).await;
     // The lock must outlast the reveal: the height is the operator's own advertisement's.
     let min_timeout = match super::operator_ad(&transport, &ledger_id).await {
         Ok(Some(ad)) if ad.current_block > 0 => ad.current_block + LEG2_MIN_BLOCKS_LEFT,
@@ -2733,6 +2735,7 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
     let mut proof: Option<[u8; 32]> = None;
     let mut view = super::ledger_view(&transport, &ledger_id).await;
+    view.watch(&transport, super::view::Watch::Settling(transfer_id)).await;
     while tokio::time::Instant::now() < deadline {
         proof = view.revealed(&transfer_id);
         if proof.is_some() {

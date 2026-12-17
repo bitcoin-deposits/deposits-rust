@@ -895,6 +895,8 @@ mod bridge_tests;
 #[cfg(test)]
 mod rung_finality_tests;
 #[cfg(test)]
+mod custody_view_tests;
+#[cfg(test)]
 mod ln_credit_tests;
 #[cfg(test)]
 pub(crate) mod test_net;
