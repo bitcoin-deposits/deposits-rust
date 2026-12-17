@@ -1825,9 +1825,15 @@ impl NostrTransport {
         };
 
         let history_client = Client::builder().signer(keys.clone()).build();
+        // Whoever waits for something on a ledger is blind while this is down. The library tries
+        // again ever more rarely, up to every ten minutes.
+        let history_opts = RelayOptions::new()
+            .retry_interval(std::time::Duration::from_secs(5))
+            .adjust_retry_interval(false);
         for relay in relay_list.iter().chain(slow_relays.iter()) {
             history_client
-                .add_relay(relay)
+                .pool()
+                .add_relay(relay, history_opts.clone())
                 .await
                 .map_err(|e| Error::Nostr(format!("Failed to add relay {}: {}", relay, e)))?;
         }
@@ -4881,6 +4887,23 @@ impl NostrTransport {
     /// ledger-update chains means the genesis / QuorumBegin (oldest events)
     /// never come back. Mirrors the wallet's `fetch_all_events_paginated`.
     async fn fetch_events_paginated(&self, base_filter: Filter) -> Result<Vec<Event>, Error> {
+        self.fetch_history(base_filter).await.map(|(all, _)| all)
+    }
+
+    /// The connections history is read over that are up: each relay, and which connection to it.
+    async fn history_connections(&self) -> std::collections::HashSet<(String, usize)> {
+        let relays = self.history_client.relays().await;
+        let up = relays.iter().filter(|(_, r)| r.is_connected());
+        up.map(|(url, r)| (url.to_string(), r.stats().attempts()))
+            .collect()
+    }
+
+    /// Every event `base_filter` matches, and whether a relay answered it to the end: the library
+    /// returns what had come when its time was up, or the connection went, as if it were all.
+    async fn fetch_history(&self, base_filter: Filter) -> Result<(Vec<Event>, bool), Error> {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let connected = self.history_connections().await;
+        let mut in_time = true;
         // Requested limit per page. The relay caps each query at its own maximum
         // (often below this), which is exactly why termination must NOT depend on
         // page size — a short page is normal, not end-of-data. We stop on a stall
@@ -4902,11 +4925,13 @@ impl NostrTransport {
                 filter = filter.until(ts);
             }
 
+            let asked = std::time::Instant::now();
             let events = self
                 .history_client
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
+                .fetch_events(vec![filter], Some(TIMEOUT))
                 .await
                 .map_err(|e| Error::Nostr(format!("Failed to fetch events: {}", e)))?;
+            in_time &= asked.elapsed() < TIMEOUT;
 
             if events.is_empty() {
                 break;
@@ -4936,11 +4961,15 @@ impl NostrTransport {
             }
         }
 
-        Ok(all)
+        let still = self.history_connections().await;
+        let whole = in_time && !connected.is_disjoint(&still);
+        Ok((all, whole))
     }
 
     /// [`Self::fetch_ledger_updates`] from `since` (a `created_at`, inclusive) on, with the newest
-    /// `created_at` seen: what a reader that keeps the updates it has read asks for next.
+    /// `created_at` seen: what a reader that keeps the updates it has read asks for next. None of
+    /// a read that was cut short, since older ones may be missing from it; an error if nothing
+    /// came of it at all.
     pub async fn fetch_ledger_updates_since(
         &self,
         ledger_id: &str,
@@ -4958,8 +4987,12 @@ impl NostrTransport {
         if let Some(ts) = since {
             filter = filter.since(Timestamp::from(ts));
         }
-        let events = self.fetch_events_paginated(filter).await?;
+        let (events, whole) = self.fetch_history(filter).await?;
+        if events.is_empty() && !whole {
+            return Err(Error::Nostr("no relay answered".into()));
+        }
         let newest = events.iter().map(|e| e.created_at.as_u64()).max();
+        let newest = newest.filter(|_| whole);
         let mut updates: Vec<_> = events
             .iter()
             .filter_map(|e| authentic_update_of(e, ledger_id))

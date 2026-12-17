@@ -33,6 +33,8 @@ pub struct LedgerView {
     /// When everything was last asked for again, and how long that holds.
     reread: Option<(Instant, Duration)>,
     cache: Option<PathBuf>,
+    /// Why the last read brought nothing, if it did not.
+    pub unanswered: Option<String>,
 }
 
 /// Between two times everything is asked for again because something seems to be missing; doubled
@@ -87,6 +89,7 @@ impl LedgerView {
             newest: None,
             reread: None,
             cache: None,
+            unanswered: None,
         }
     }
 
@@ -120,8 +123,10 @@ impl LedgerView {
             let hold = self
                 .reread
                 .map_or(REREAD_AFTER, |(_, h)| (h * 2).min(REREAD_AFTER * 16));
-            self.reread = Some((Instant::now(), hold));
             self.fetch(transport, None).await;
+            if self.unanswered.is_none() {
+                self.reread = Some((Instant::now(), hold));
+            }
         }
         let keys = match self.operator() {
             Some(operator) => {
@@ -165,6 +170,7 @@ impl LedgerView {
             .await
         {
             Ok((updates, newest)) => {
+                self.unanswered = None;
                 let taken = self.take(updates);
                 // No later than now: an event is dated by whoever signs it, and one dated next
                 // year would have us ask for nothing that comes before it.
@@ -176,6 +182,7 @@ impl LedgerView {
                 taken.reread
             }
             Err(e) => {
+                self.unanswered = Some(e.to_string());
                 if self.reader.judged == 0 {
                     self.reader
                         .set_unread(format!("the relays did not answer: {e}"));

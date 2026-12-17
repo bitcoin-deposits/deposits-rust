@@ -610,14 +610,20 @@ pub(super) async fn claim(
             }
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         }
+        if let Some(why) = &view.unanswered {
+            println!(
+                "  the ledger cannot be read ({why}): whether the claim is on it is not known"
+            );
+        }
     }
     let (kind, opening) = match opening {
         crate::forward::Opening::Preimage(p) => ("preimage", p),
         crate::forward::Opening::Scalar(s) => ("scalar", s),
     };
     Err(format!(
-        "the claim is not on the ledger yet. Claim again before the lock ends: deposits-wallet \
-         transfer_complete {} --{kind} {} --ledger {ledger_id}",
+        "the claim was sent and is not seen on the ledger. It may have gone through: do not pay \
+         again. Look at the ledger, and if the lock is still there claim again before it ends: \
+         deposits-wallet transfer_complete {} --{kind} {} --ledger {ledger_id}",
         hex::encode(transfer_id),
         hex::encode(opening)
     )

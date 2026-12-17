@@ -1081,3 +1081,68 @@ async fn a_running_node_has_no_second_reader_until_it_waits() {
     });
     heard.unwrap();
 }
+
+/// A relay connection that can be cut: a proxy before `relay`. Its URL, and what cuts every
+/// connection open through it (a new one may be made, once `open` says so).
+async fn cuttable(relay: &str) -> (String, tokio::sync::watch::Sender<bool>) {
+    let to = relay.trim_start_matches("ws://").to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (open, is_open) = tokio::sync::watch::channel(true);
+    tokio::spawn(async move {
+        while let Ok((mut a, _)) = listener.accept().await {
+            let (to, mut is_open) = (to.clone(), is_open.clone());
+            tokio::spawn(async move {
+                if !*is_open.borrow() {
+                    return;
+                }
+                let mut b = tokio::net::TcpStream::connect(to).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+                    _ = is_open.wait_for(|o| !o) => {}
+                }
+            });
+        }
+    });
+    (url, open)
+}
+
+/// Relays that cannot be reached have not answered. (The library gives an empty list, at once,
+/// and it was read as "nothing new": a wallet told its user that a payment which had gone through
+/// was not on the ledger.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_is_away_is_not_one_with_nothing_new() {
+    let net = TestNet::new(100).await;
+    let (url, open) = cuttable(&net.relay).await;
+    let c = ledger(&net, &members(), 2);
+    let next = c.updates.len() - 1;
+    publish_old(&net, &c.updates[..next]).await;
+    let t = crate::nostr::NostrTransport::new(kp(9).secret_key(), vec![url])
+        .await
+        .unwrap();
+    let mut view = LedgerView::read(&t, &id(&c), None).await;
+    assert_eq!(view.verified().unwrap().state.sequence, next as u64 - 1);
+    assert_eq!(view.unanswered, None);
+    view.refresh(&t).await;
+    assert_eq!(view.unanswered, None, "it answers, and has nothing new");
+
+    open.send(false).unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    publisher(&net)
+        .await
+        .broadcast_ledger_update(&c.updates[next])
+        .await
+        .unwrap();
+    view.refresh(&t).await;
+    assert!(view.unanswered.is_some(), "no answer passed for an empty one");
+    assert!(view.verified().is_some(), "what it had read stands");
+
+    open.send(true).unwrap();
+    let began = std::time::Instant::now();
+    while view.verified().unwrap().state.sequence < next as u64 {
+        assert!(began.elapsed().as_secs() < 60, "never read again");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        view.refresh(&t).await;
+    }
+    assert_eq!(view.unanswered, None);
+}

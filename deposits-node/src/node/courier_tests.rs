@@ -532,8 +532,9 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
             if routed.is_ok() {
                 break;
             }
-            let before_the_lock = w.balance(&w.a, w.wallet_deposit).1 == 0;
-            assert!(before_the_lock, "{routed:?}");
+            // Not once something was paid: it would be paid again.
+            let paid = w.balance(&w.a, w.wallet_deposit) != (START - sent, 0);
+            assert!(!paid, "{routed:?}");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         routed.unwrap();
@@ -548,8 +549,15 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
     // More than the fee it is told to pay, or for longer than it is told to wait: not locked.
     for limit in [["--max-fee-sats", "1"], ["--max-lock-blocks", "287"]] {
         let own = [&["a", "b", "4000"][..], &limit].concat();
-        let refused = route_transfer(&w.args(&customer, &own)).await;
-        let why = refused.unwrap_err().to_string();
+        let mut why = String::new();
+        for _ in 0..10 {
+            let refused = route_transfer(&w.args(&customer, &own)).await;
+            why = refused.unwrap_err().to_string();
+            // The courier answers once the route is on its disk.
+            if !why.contains("Timeout waiting") {
+                break;
+            }
+        }
         assert!(why.contains("nothing was locked"), "{why}");
         assert_eq!(w.balance(&w.a, w.wallet_deposit), (START - sent, 0));
     }
