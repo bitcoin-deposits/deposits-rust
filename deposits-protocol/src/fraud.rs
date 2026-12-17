@@ -34,7 +34,9 @@ use serde::{Deserialize, Serialize};
 ///
 /// This is the hashable part — `proof_hash()` produces the 32-byte value
 /// that gets embedded into a ledger chain.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Read from JSON strictly ([`OneReading`], DEP-06 §Broadcast).
+#[derive(Clone, Debug, Serialize)]
 pub struct FraudProof {
     /// Type of fraud being proven.
     pub proof_type: FraudProofType,
@@ -44,6 +46,93 @@ pub struct FraudProof {
     pub ledger_id: String,
     /// Evidence specific to the proof type.
     pub evidence: FraudEvidence,
+}
+
+/// A JSON value in which no object names a key twice: one reader would take the first of them and
+/// another the last. What is judged is read through it, and from objects only (a derived reader
+/// also takes a struct's fields as an array, which cl-deposits does not).
+struct OneReading(serde_json::Value);
+
+impl<'de> Deserialize<'de> for OneReading {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use serde_json::Value;
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Value;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut all = Vec::new();
+                while let Some(OneReading(v)) = a.next_element()? {
+                    all.push(v);
+                }
+                Ok(all.into())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut all = serde_json::Map::new();
+                while let Some((k, OneReading(v))) = a.next_entry::<String, _>()? {
+                    if all.contains_key(&k) {
+                        return Err(A::Error::custom(format!("the key {k:?} is there twice")));
+                    }
+                    all.insert(k, v);
+                }
+                Ok(all.into())
+            }
+        }
+        d.deserialize_any(V).map(OneReading)
+    }
+}
+
+impl<'de> Deserialize<'de> for FraudProof {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        #[derive(Deserialize)]
+        struct Form {
+            proof_type: FraudProofType,
+            accused: String,
+            ledger_id: String,
+            evidence: FraudEvidence,
+        }
+        let OneReading(v) = OneReading::deserialize(d)?;
+        let evidence = v
+            .as_object()
+            .and_then(|proof| proof.get("evidence"))
+            .and_then(|e| e.as_object())
+            .ok_or_else(|| D::Error::custom("a proof and its evidence are objects"))?;
+        if !evidence.values().all(|fields| fields.is_object()) {
+            return Err(D::Error::custom("evidence is an object"));
+        }
+        let form: Form = serde_json::from_value(v).map_err(D::Error::custom)?;
+        if !form.evidence.is_of(&form.proof_type) {
+            return Err(D::Error::custom("the evidence is of another type of proof"));
+        }
+        Ok(Self {
+            proof_type: form.proof_type,
+            accused: form.accused,
+            ledger_id: form.ledger_id,
+            evidence: form.evidence,
+        })
+    }
 }
 
 /// The five types of fraud from the protocol specification.
@@ -857,8 +946,10 @@ fn cosigners_of_operator(
 )> {
     use crate::messages::LedgerOperation;
     use crate::tlv::TlvDecode;
-    let mut chain: Vec<&crate::types::SignedLedgerUpdate> =
-        history.iter().filter(|u| u.sequence_number <= seq).collect();
+    let mut chain: Vec<&crate::types::SignedLedgerUpdate> = history
+        .iter()
+        .filter(|u| u.sequence_number <= seq)
+        .collect();
     chain.sort_by_key(|u| u.sequence_number);
     let first = chain.first().filter(|u| u.sequence_number == 0)?;
     let mut operator = first.operator_id;
@@ -896,8 +987,10 @@ fn check_cosigner(
     if proof.ledger_id != hex::encode(pu.ledger_id) {
         return Err("the proof names another ledger".into());
     }
-    let (operator, seats) = cosigners_of_operator(history, pu.sequence_number, height)
-        .ok_or_else(|| Unproven::NoVerdict("the ledger's chain is not held from its start".into()))?;
+    let (operator, seats) =
+        cosigners_of_operator(history, pu.sequence_number, height).ok_or_else(|| {
+            Unproven::NoVerdict("the ledger's chain is not held from its start".into())
+        })?;
     if !proof
         .accused
         .eq_ignore_ascii_case(&hex::encode(operator.serialize()))
@@ -1181,7 +1274,7 @@ fn payment_known_height(
 
 /// Verify an `UncreditedLightningPayment` claim.
 ///
-/// The accusation: operator cosigned a Lightning invoice, the preimage
+/// The accusation: operator signed a Lightning invoice, the preimage
 /// was revealed (so the payment definitively succeeded), and yet the
 /// operator never credited the deposit.
 ///
@@ -1256,12 +1349,8 @@ pub fn verify_uncredited_lightning(
             .ok()
             .filter(|sig: &[u8; 64]| sigs::schnorr_verifies(&operator, &terms, sig))
             .ok_or("the operator's signature on the invoice does not verify")?;
-        let digest = sigs::invoice_cosign_digest(
-            &terms,
-            &operator,
-            &signature,
-            &cosigner_ledger_hash_bytes,
-        );
+        let digest =
+            sigs::invoice_cosign_digest(&terms, &operator, &signature, &cosigner_ledger_hash_bytes);
         let cosignature = hex::decode(cosign_signature).unwrap_or_default();
         if !sigs::schnorr_verifies(&cosigner, &digest, &cosignature) {
             return Err("invoice cosignature does not verify".into());
@@ -3707,10 +3796,14 @@ pub fn judge_uncredited_onchain(
         return Err("the payment does not pay the offer's address".into());
     }
     if sats != *amount_sats {
-        return Err(format!("the payment is {sats} sats, not the {amount_sats} the proof states").into());
+        return Err(
+            format!("the payment is {sats} sats, not the {amount_sats} the proof states").into(),
+        );
     }
     if sats < least {
-        return Err(format!("the payment is {sats} sats, below the offer's minimum {least}").into());
+        return Err(
+            format!("the payment is {sats} sats, below the offer's minimum {least}").into(),
+        );
     }
     if confirmed > *deadline_block {
         return Err(format!(
@@ -4396,9 +4489,7 @@ pub fn verify_unhonoured_obligation(
     }
     let begun = acquirer_quorum_begin(history, au.sequence_number)
         .filter(|b| b.sequence_number < pu.sequence_number)
-        .ok_or(
-            "the accused has begun no quorum before the proof update: no residue is due yet",
-        )?;
+        .ok_or("the accused has begun no quorum before the proof update: no residue is due yet")?;
     if ph < residue_due(ah, srb, begun.block_height) {
         return Err(format!(
             "the proof update is fewer than {} blocks after the accused's QuorumBegin",
@@ -4599,7 +4690,9 @@ pub fn verify_uncredited_migration(
         .iter()
         .fold(0u64, |a, m| a.saturating_add(m.amount));
     if script != exit_address {
-        return Err("the rotation's migration output does not pay the accept's exit_address".into());
+        return Err(
+            "the rotation's migration output does not pay the accept's exit_address".into(),
+        );
     }
     if sats != owed.saturating_add(premium.unwrap_or(0)) / 1000 {
         return Err(format!(
@@ -4632,7 +4725,7 @@ pub fn verify_uncredited_migration(
 ///
 /// Broadcast as a Kind 9101 Nostr event. Verifiers walk the chain
 /// without needing to search for anything.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct FraudBroadcast {
     /// The fraud proof (hashable evidence).
     pub proof: FraudProof,
@@ -4649,8 +4742,23 @@ pub struct FraudBroadcast {
     /// on the operator's ledger that includes the member's hash).
     /// Multiple entries for longer paths through the web.
     /// Defaults to empty when absent (self-evident proofs have none).
-    #[serde(default)]
     pub causal_chain: Vec<CausalLink>,
+}
+
+/// An embedding or a causal chain that does not read is none: nothing is judged by them.
+impl<'de> Deserialize<'de> for FraudBroadcast {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let OneReading(mut v) = OneReading::deserialize(d)?;
+        let mut take = |k: &str| v.as_object_mut().and_then(|b| b.remove(k));
+        let proof = take("proof").ok_or_else(|| D::Error::custom("no proof"))?;
+        let read = |v: Option<serde_json::Value>| v.unwrap_or_default();
+        Ok(Self {
+            proof: serde_json::from_value(proof).map_err(D::Error::custom)?,
+            embedding: serde_json::from_value(read(take("embedding"))).unwrap_or_default(),
+            causal_chain: serde_json::from_value(read(take("causal_chain"))).unwrap_or_default(),
+        })
+    }
 }
 
 /// Where the proof hash was embedded in a ledger.
