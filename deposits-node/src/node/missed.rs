@@ -485,18 +485,40 @@ impl Node {
                 if !self.is_quorum_member_of_ledger(&p.broadcast.proof.ledger_id) {
                     continue;
                 }
-                let key = hex::encode(p.broadcast.proof.proof_hash());
-                if !self.missed_proofs_handled.lock().unwrap().insert(key) {
+                // by all it says: the proof's hash leaves the signatures out, and a spoiled copy of it,
+                // published first, must not stand for the good one
+                let key = {
+                    use bitcoin::hashes::{sha256, Hash};
+                    let json =
+                        serde_json::to_vec(&p.broadcast).expect("a broadcast has a JSON form");
+                    sha256::Hash::hash(&json).to_string()
+                };
+                if !self
+                    .missed_proofs_handled
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone())
+                {
                     continue;
                 }
-                let _ = tokio::time::timeout(
+                let judged = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     Box::pin(self.handle_fraud_proof(p)),
                 )
                 .await;
+                if judged.is_err() {
+                    // what it has read of a long ledger it keeps, and the next pass goes on from there
+                    self.missed_proofs_handled.lock().unwrap().remove(&key);
+                    whole = false;
+                }
             }
         }
-        if whole {
+        if whole && self.parked_fraud_proofs.lock().unwrap().len() > 0 {
+            // They wait in memory for a verdict. Down before there is one, we read them again.
+            tracing::debug!(
+                "fraud proofs wait for a verdict: what is read through stays at {mark:?}"
+            );
+        } else if whole {
             let _ = std::fs::write(&file, now.to_string());
         } else {
             tracing::warn!("the relays have not finished giving us the fraud proofs published since {:?}; asking again", mark);

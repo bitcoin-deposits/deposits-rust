@@ -37,6 +37,13 @@ pub(crate) struct ChainRead {
     /// The gaps in forks where the relays gave what they have: the update above, the first lacking.
     gaps: Gaps,
 }
+#[cfg(test)]
+impl ChainRead {
+    pub(super) fn read_so_far(&self) -> usize {
+        self.updates.len()
+    }
+}
+
 pub(crate) type ChainReads = Mutex<HashMap<String, ChainRead>>;
 
 /// What `updates` lack of the ledger's chain, from its start up to the fork point of its dispute.
@@ -136,6 +143,31 @@ pub(super) fn fork_gaps(updates: &[SignedLedgerUpdate]) -> Vec<(Vec<u64>, &Signe
     out
 }
 
+/// One call's reading of a ledger.
+struct Reading<'a> {
+    node: &'a Node,
+    ledger_id: &'a str,
+    relay: Vec<SignedLedgerUpdate>,
+    gaps: Gaps,
+}
+
+impl Reading<'_> {
+    fn keep(&mut self) -> Vec<SignedLedgerUpdate> {
+        let relay = std::mem::take(&mut self.relay);
+        let gaps = std::mem::take(&mut self.gaps);
+        self.node.keep_judge_chain(self.ledger_id, &relay, gaps);
+        relay
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        if !self.relay.is_empty() {
+            self.keep();
+        }
+    }
+}
+
 impl Node {
     /// What the relays have of the dispute on `ledger_id` and of its chain below, and whether that is
     /// all a judge needs: `false` is no verdict (a match still excuses), and the next call reads on.
@@ -149,11 +181,18 @@ impl Node {
         budget: Duration,
     ) -> (Vec<SignedLedgerUpdate>, bool) {
         let first = Instant::now();
-        let (mut relay, dispute) = match self.walk_dispute_ops(ledger_id).await {
+        let (relay, dispute) = match self.walk_dispute_ops(ledger_id).await {
             Ok(all) => (all, true),
             Err((part, _)) => (part, false),
         };
-        let mut seen: HashSet<[u8; 32]> = relay.iter().map(|u| u.chain_hash()).collect();
+        // kept however this ends: whoever waits for it may give up (the main loop gives a proof 5 s)
+        let mut so_far = Reading {
+            node: self,
+            ledger_id,
+            relay,
+            gaps: HashMap::new(),
+        };
+        let mut seen: HashSet<[u8; 32]> = so_far.relay.iter().map(|u| u.chain_hash()).collect();
         let kept = (self.judge_chains.lock().unwrap().get(ledger_id))
             .cloned()
             .unwrap_or(ChainRead {
@@ -161,20 +200,26 @@ impl Node {
                 updates: vec![],
                 gaps: HashMap::new(),
             });
-        let mut gaps = kept.gaps;
-        gaps.retain(|_, at| at.elapsed() < GAP_READ);
-        relay.extend((kept.updates.into_iter()).filter(|u| seen.insert(u.chain_hash())));
+        so_far.gaps = kept.gaps;
+        so_far.gaps.retain(|_, at| at.elapsed() < GAP_READ);
+        so_far
+            .relay
+            .extend((kept.updates.into_iter()).filter(|u| seen.insert(u.chain_hash())));
         let held = {
             let l = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
             l.map(|l| l.read().unwrap().history.clone())
         };
         let replica = held.is_some();
         let mut all: Vec<SignedLedgerUpdate> = held.unwrap_or_default();
-        if replica && !lacking(&[&relay[..], &all[..]].concat()).seqs.is_empty() {
+        if replica
+            && !lacking(&[&so_far.relay[..], &all[..]].concat())
+                .seqs
+                .is_empty()
+        {
             all = self.whole_replica(ledger_id).await; // memory keeps the newest only
         }
         all.retain(|u| !seen.contains(&u.chain_hash()));
-        all.extend(relay.iter().cloned());
+        all.extend(so_far.relay.iter().cloned());
 
         let began = Instant::now();
         let late = || began.elapsed() > budget;
@@ -197,7 +242,7 @@ impl Node {
                 for u in got {
                     if seen.insert(u.chain_hash()) {
                         all.push(u.clone());
-                        relay.push(u);
+                        so_far.relay.push(u);
                     }
                 }
                 if !all_read || late() {
@@ -225,7 +270,7 @@ impl Node {
                 for u in got {
                     if seen.insert(u.chain_hash()) {
                         all.push(u.clone());
-                        relay.push(u);
+                        so_far.relay.push(u);
                     }
                 }
                 // after one window at the least, or a slow relay would have us start over for good
@@ -242,7 +287,7 @@ impl Node {
                         let k = (u.chain_hash(), s[0]);
                         (s, u.operator_id, k)
                     })
-                    .filter(|(_, _, k)| !gaps.contains_key(k))
+                    .filter(|(_, _, k)| !so_far.gaps.contains_key(k))
                     .collect();
             if open.is_empty() {
                 // The relays finished, and do not have these. One below what we have is lost. So is one
@@ -271,7 +316,7 @@ impl Node {
                 for u in got {
                     if seen.insert(u.chain_hash()) {
                         all.push(u.clone());
-                        relay.push(u);
+                        so_far.relay.push(u);
                     }
                 }
                 if !all_read {
@@ -279,14 +324,14 @@ impl Node {
                 }
                 // a gap is read when its last sequence is, in order
                 for (_, _, k) in open.iter().filter(|(s, ..)| s[s.len() - 1] <= to) {
-                    gaps.insert(*k, Instant::now());
+                    so_far.gaps.insert(*k, Instant::now());
                 }
                 if late() {
                     break 'read false;
                 }
             }
         };
-        self.keep_judge_chain(ledger_id, &relay, gaps);
+        let relay = so_far.keep();
         tracing::debug!(
             "read {} for a judge: {} updates, whole {}; its dispute in {:?}, {} windows in {:?}, {:?} in all",
             &ledger_id[..16.min(ledger_id.len())],

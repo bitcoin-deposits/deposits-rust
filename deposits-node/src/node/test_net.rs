@@ -558,6 +558,32 @@ pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
     store.lock().unwrap().extend(events);
 }
 
+/// All the relay at `url` holds.
+pub(crate) fn stored(url: &str) -> Vec<nostr_sdk::Event> {
+    let store = stores().lock().unwrap().get(url).unwrap().clone();
+    let held = store.lock().unwrap().clone();
+    held
+}
+
+/// Have what the relay at `url` stores of `kind` be `secs` older: it was published that long before.
+pub(crate) fn older(url: &str, kind: u16, secs: u64) {
+    let store = stores().lock().unwrap().get(url).unwrap().clone();
+    for e in store
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|e| e.kind.as_u16() == kind)
+    {
+        let by = nostr_sdk::Keys::generate();
+        let tags = e.tags.iter().cloned();
+        *e = nostr_sdk::EventBuilder::new(e.kind, e.content.clone())
+            .tags(tags)
+            .custom_created_at(e.created_at - secs)
+            .sign_with_keys(&by)
+            .unwrap();
+    }
+}
+
 /// Relays, by url, that give no more than so many events to a filter ([`cap`]).
 fn capped() -> &'static Mutex<HashMap<String, usize>> {
     static M: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();

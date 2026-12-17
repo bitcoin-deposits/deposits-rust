@@ -91,57 +91,163 @@ async fn a_judge_reads_what_lies_between_an_entry_and_its_arm() {
     assert_eq!(verdict(&s, &judge, &tx, h).await, Some(true));
 }
 
+/// A node that holds no replica of `s`, whose vault `tx` spent at `h`, and is a member of a ledger that one
+/// of its signers operates; the proof is out that the spend was challenged and the challenge lapsed.
+async fn member_of_a_signer(
+    s: &Spread,
+    tx: &Transaction,
+    h: u32,
+) -> (TestNode, Chain, deposits_core::fraud::FraudBroadcast) {
+    use super::acquisition_tests::with_vault;
+    let mut m = s.net.node(78).await;
+    s.net.chain.fund(m.script(), 1_000_000_000);
+    let signer = &s.ms[0];
+    let own = |k: &TestNode| Chain::open(&k.kp, "bcrt1qown", 0, 0);
+    let quorum: Vec<_> = ([&m].into_iter().chain(&s.ms[1..]))
+        .map(|k| (k.kp, hex::encode(own(k).id)))
+        .collect();
+    let (res, col) = (20_000_000_000, 30_000_000_000);
+    let accused = with_vault(&s.net, &signer.kp, "bcrt1qsigner", &quorum, 9000, res, col);
+    m.hold(&accused);
+    let mut mine = own(&m);
+    let joined = LedgerOperation::QuorumJoin {
+        operator_id: accused.opener,
+        ledger_id: hex::encode(accused.id),
+        membership_expires: 9000,
+    };
+    mine.push(&m.kp, joined, 20, &[]);
+    m.hold(&mine);
+    m.start().await;
+    let p = super::verified_inbound_tests::publisher(&s.net).await;
+    for u in &accused.updates {
+        p.broadcast_ledger_update(u).await.unwrap();
+    }
+    let proof = lapse_proof(s, tx, h, signer, &hex::encode(accused.id));
+    p.broadcast_fraud_proof(&proof).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await; // until the relay has it
+    (m, accused, proof)
+}
+
+/// As its main loop does: what comes, what it missed, and what waits for a verdict, again and again.
+/// How many entries of `m`'s are then on `accused`.
+async fn lives(s: &Spread, m: &TestNode, accused: &Chain, passes: usize) -> usize {
+    for _ in 0..passes {
+        while let Some(fp) = m.node.nostr.try_recv_fraud_proof() {
+            m.node.handle_fraud_proof(fp).await;
+        }
+        m.node.read_missed_proofs().await;
+        outcomes_judged().await;
+        s.net.mine(1, &[m]);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    super::repeat_proof_tests::signed(&s.net, m, accused)
+        .await
+        .0
+}
+
+/// Confiscated honestly, or `stolen`.
+async fn spent(credits: u64, stolen: bool) -> (Spread, Transaction, u32) {
+    let (s, mut tx, h) = confiscated(credits).await;
+    if stolen {
+        let other = super::named_dispute_tests::resigned(&s, &tx);
+        s.net.chain.swap(&tx, &other);
+        tx = other;
+    }
+    (s, tx, h)
+}
+
 /// The whole consequence, on a live node: it holds no replica of a long ledger that was honestly
-/// confiscated, and is a member of a ledger one of the signers operates. A proof that the confiscation was
-/// challenged and the challenge lapsed is published against that signer. The member disputed its ledger.
+/// confiscated, and is a member of a ledger one of the signers operates. The member disputed its ledger.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_disputes_no_honest_signers_ledger() {
-    use super::acquisition_tests::with_vault;
-    use super::repeat_proof_tests::signed;
     for stolen in [false, true] {
-        let (s, mut tx, h) = confiscated(300).await;
-        if stolen {
-            let other = super::named_dispute_tests::resigned(&s, &tx);
-            s.net.chain.swap(&tx, &other);
-            tx = other;
-        }
-        let mut m = s.net.node(78).await;
-        s.net.chain.fund(m.script(), 1_000_000_000);
-        let (signer, others) = (&s.ms[0], &s.ms[1..]);
-        let seat = |k: &TestNode, name: &str| (k.kp, hex::encode(Chain::open(&k.kp, name, 0, 0).id));
-        let mut quorum = vec![seat(&m, "bcrt1qown")];
-        quorum.extend(others.iter().map(|o| seat(o, "bcrt1qown")));
-        let accused = with_vault(&s.net, &signer.kp, "bcrt1qsigner", &quorum, 9000, 20_000_000_000, 30_000_000_000);
-        m.hold(&accused);
-        let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
-        let joined = LedgerOperation::QuorumJoin {
-            operator_id: accused.opener,
-            ledger_id: hex::encode(accused.id),
-            membership_expires: 9000,
-        };
-        own.push(&m.kp, joined, 20, &[]);
-        m.hold(&own);
-        m.start().await;
-        let p = super::verified_inbound_tests::publisher(&s.net).await;
-        for u in &accused.updates {
-            p.broadcast_ledger_update(u).await.unwrap();
-        }
+        let (s, tx, h) = spent(300, stolen).await;
         published_again(&s, 3_000);
-        let proof = lapse_proof(&s, &tx, h, signer, &hex::encode(accused.id));
-        p.broadcast_fraud_proof(&proof).await.unwrap();
-        // as its main loop does: what comes, what it missed, and what waits for a verdict, again
-        for _ in 0..4 {
-            while let Some(fp) = m.node.nostr.try_recv_fraud_proof() {
-                m.node.handle_fraud_proof(fp).await;
-            }
-            m.node.read_missed_proofs().await;
-            outcomes_judged().await;
-            s.net.mine(1, &[&m]);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let entered = signed(&s.net, &m, &accused).await.0;
+        let (m, accused, _) = member_of_a_signer(&s, &tx, h).await;
+        let entered = lives(&s, &m, &accused, 4).await;
         assert_eq!(entered, usize::from(stolen), "stolen {stolen}");
     }
+}
+
+/// Down when it had read half of the ledger: it enters nothing on that half, the proof is not lost, and
+/// after the restart it reads the ledger again and judges it, an honest spend and a theft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_while_it_reads_loses_neither_the_proof_nor_the_verdict() {
+    for stolen in [false, true] {
+        let (s, tx, h) = spent(300, stolen).await;
+        // of the ledger one request by sequence is answered, and what the dispute is read by; no other
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let id = s.id.clone();
+        let most = move |f: &Filter| {
+            let of = |t: &nostr_sdk::SingleLetterTag, v: &str| {
+                f.generic_tags
+                    .get(t)
+                    .is_some_and(|vs| v.is_empty() || vs.contains(v))
+            };
+            f.kinds
+                .as_ref()
+                .is_some_and(|k| k.contains(&Kind::Custom(9100)))
+                && of(&deposits_nostr::TAG_LEDGER_ID, &id[..16])
+                && !of(&deposits_nostr::TAG_OP_TYPE, "")
+                && (!of_sequences(f)
+                    || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0)
+        };
+        refuse(&s.net.relay, Some(Box::new(most)), false);
+        let (m, accused, good) = member_of_a_signer(&s, &tx, h).await;
+        assert_eq!(lives(&s, &m, &accused, 1).await, 0, "on half a reading");
+        let mark = m.node.data_dir.join("read_through");
+        assert!(
+            !mark.exists(),
+            "what waits for a verdict is not read through"
+        );
+        drop(m);
+        refuse(&s.net.relay, None, false);
+        // the proof was published long before the node comes back
+        super::test_net::older(&s.net.relay, deposits_nostr::KIND_FRAUD_PROOF, 3_000);
+        // and, read first, a copy somebody spoiled: it is refused, and has the same hash
+        let mut copy = good.clone();
+        if let deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { prevouts, .. } =
+            &mut copy.proof.evidence
+        {
+            prevouts[0] = "1:00".into();
+        }
+        assert_eq!(copy.proof.proof_hash(), good.proof.proof_hash());
+        let p = super::verified_inbound_tests::publisher(&s.net).await;
+        p.broadcast_fraud_proof(&copy).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await; // until the relay has it
+        super::test_net::older(&s.net.relay, deposits_nostr::KIND_FRAUD_PROOF, 1_000);
+        let mut m = s.net.node(78).await;
+        m.start().await;
+        let entered = lives(&s, &m, &accused, 4).await;
+        assert_eq!(entered, usize::from(stolen), "stolen {stolen}");
+    }
+}
+
+/// Whoever waits for a judge's reading may give up (the main loop gives a proof 5 seconds): what was read
+/// is kept, and the next goes on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reading_nobody_waits_for_is_not_lost() {
+    let (s, tx, h) = confiscated(700).await;
+    let judge = s.net.node(77).await;
+    // long enough for a window, not for all
+    let mut ms = 200;
+    let mut tries = 0;
+    while !matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(ms),
+            judge.node.relay_for_judge(&s.id)
+        )
+        .await,
+        Ok((_, true))
+    ) {
+        tries += 1;
+        assert!(tries < 60, "it starts over each time");
+        ms += 20;
+    }
+    assert!(tries > 0);
+    let one = judge.node.judge_chains.lock().unwrap()[&s.id].read_so_far();
+    assert!(one > 700, "{one}");
+    assert_eq!(verdict(&s, &judge, &tx, h).await, Some(true));
 }
 
 /// Strangers publish under the ledger's tag with whatever numbers they like: thousands at one sequence, at
@@ -336,6 +442,57 @@ async fn how_long_a_long_ledger_takes() {
     }
     let rss = std::fs::read_to_string("/proc/self/status").unwrap();
     println!("LONG {long}: {}", rss.lines().find(|l| l.starts_with("VmHWM")).unwrap());
+}
+
+/// How long the verdict takes once a ledger of LONG updates is read: what rebuilds the confiscation
+/// replays them all. In a release build; DUMP=dir writes what `recorded_spends` reads, of either
+/// implementation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn how_long_the_verdict_on_a_long_ledger_takes() {
+    use std::fmt::Write as _;
+    let long: u64 = std::env::var("LONG").map_or(5_000, |l| l.parse().unwrap());
+    let began = std::time::Instant::now();
+    let (s, tx, h) = confiscated(long).await;
+    println!("LONG {long}: confiscated after {:?}", began.elapsed());
+    if let Ok(dir) = std::env::var("DUMP") {
+        use nostr_sdk::JsonUtil;
+        let held = super::test_net::stored(&s.net.relay);
+        let of: String = (held.iter())
+            .filter(|e| e.tags.iter().any(|t| t.as_slice() == ["d", &s.id[..16]]))
+            .map(|e| e.as_json() + "\n")
+            .collect();
+        std::fs::write(format!("{dir}/{}.jsonl", &s.id[..16]), of).unwrap();
+        std::fs::write(format!("{dir}/needs.txt"), format!("{}\n", &s.id[..16])).unwrap();
+        let mut chain = String::new();
+        for at in 0..=s.net.chain.tip() {
+            writeln!(
+                chain,
+                "block {at} {}",
+                hex::encode(super::test_net::FakeChain::hash_at(at))
+            )
+            .unwrap();
+        }
+        for (t, at) in s.net.chain.confirmed() {
+            writeln!(
+                chain,
+                "{at} {} {}",
+                t.compute_txid(),
+                bitcoin::consensus::encode::serialize_hex(&t)
+            )
+            .unwrap();
+        }
+        std::fs::write(format!("{dir}/txs.txt"), chain).unwrap();
+    }
+    let judge = s.net.node(77).await;
+    let began = std::time::Instant::now();
+    while !judge.node.relay_for_judge(&s.id).await.1 {}
+    println!("LONG {long}: read after {:?}", began.elapsed());
+    for (what, spend) in [("a theft", theft(&tx)), ("the confiscation", tx)] {
+        let began = std::time::Instant::now();
+        let said = verdict(&s, &judge, &spend, h).await;
+        println!("LONG {long}: {what}: {said:?} after {:?}", began.elapsed());
+    }
 }
 
 /// A relay that has lost one update of the ledger has finished, and what it lacks is missing all the same.
