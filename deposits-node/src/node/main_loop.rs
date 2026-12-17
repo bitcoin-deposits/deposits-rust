@@ -324,6 +324,50 @@ impl Node {
         }
     }
 
+    /// To the worker that does all that is asked about a ledger, one after the other; a consent request
+    /// goes beside it.
+    pub(crate) fn to_ledger_worker(self: &Arc<Self>, request: crate::nostr::LedgerRequest) {
+        let Some(request) = self.consent_beside(request) else {
+            return;
+        };
+        let lid = self.worker_key(&request.ledger_id);
+        let mut workers = self.ledger_workers.lock().unwrap();
+        let tx = workers.entry(lid.clone()).or_insert_with(|| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::nostr::LedgerRequest>();
+            let node = Arc::clone(self);
+            let lid_for_task = lid.clone();
+            tokio::spawn(async move {
+                while let Some(req) = rx.recv().await {
+                    let action = req.action.clone();
+                    let event_id = req.event_id.clone();
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        node.handle_ledger_request(req),
+                    ).await {
+                        Ok(()) => {},
+                        Err(_) => {
+                            tracing::warn!(
+                                "Request timed out after 30s: ledger={}... action={}, event={}...",
+                                &lid_for_task[..16.min(lid_for_task.len())],
+                                action, &event_id[..16.min(event_id.len())]
+                            );
+                        }
+                    }
+                }
+                tracing::info!("Per-ledger worker exiting for {}...", &lid_for_task[..16.min(lid_for_task.len())]);
+            });
+            tx
+        });
+        if let Err(e) = tx.send(request) {
+            tracing::warn!(
+                "Per-ledger worker channel closed for {}...: {}",
+                &lid[..16.min(lid.len())],
+                e
+            );
+            workers.remove(&lid);
+        }
+    }
+
     /// Start listening for messages
     pub async fn start(&self) -> Result<(), Error> {
         self.nostr.start_listening().await?;
@@ -969,6 +1013,11 @@ impl Node {
     /// Called when `handle_ledger_update` detects a gap between the local
     /// history and an incoming update sequence number.
     pub(crate) async fn reimport_joined_ledger(&self, ledger_id: &str) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            let slow = *self.slow_reads.lock().unwrap();
+            tokio::time::sleep(slow.unwrap_or_default()).await;
+        }
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use deposits_core::messages::LedgerOperation;
         use deposits_core::validation::LedgerExport;
@@ -1873,7 +1922,7 @@ impl Node {
                             tx
                         });
                         let _ = tx.send(req);
-                    } else {
+                    } else if let Some(req) = self.consent_beside(req) {
                         // Dispatch to ledger worker
                         let lid = req.ledger_id.clone();
                         let mut workers = self.ledger_workers.lock().unwrap();
@@ -3097,43 +3146,7 @@ impl Node {
                         let _ = tx.send(request);
                         cosign_count += 1;
                     } else {
-                        // Route to persistent per-ledger worker
-                        let lid = self.worker_key(&request.ledger_id);
-                        let mut workers = self.ledger_workers.lock().unwrap();
-                        let tx = workers.entry(lid.clone()).or_insert_with(|| {
-                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::nostr::LedgerRequest>();
-                            let node = Arc::clone(self);
-                            let lid_for_task = lid.clone();
-                            tokio::spawn(async move {
-                                while let Some(req) = rx.recv().await {
-                                    let action = req.action.clone();
-                                    let event_id = req.event_id.clone();
-                                    match tokio::time::timeout(
-                                        std::time::Duration::from_secs(30),
-                                        node.handle_ledger_request(req),
-                                    ).await {
-                                        Ok(()) => {},
-                                        Err(_) => {
-                                            tracing::warn!(
-                                                "Request timed out after 30s: ledger={}... action={}, event={}...",
-                                                &lid_for_task[..16.min(lid_for_task.len())],
-                                                action, &event_id[..16.min(event_id.len())]
-                                            );
-                                        }
-                                    }
-                                }
-                                tracing::info!("Per-ledger worker exiting for {}...", &lid_for_task[..16.min(lid_for_task.len())]);
-                            });
-                            tx
-                        });
-                        if let Err(e) = tx.send(request) {
-                            tracing::warn!(
-                                "Per-ledger worker channel closed for {}...: {}",
-                                &lid[..16.min(lid.len())],
-                                e
-                            );
-                            workers.remove(&lid);
-                        }
+                        self.to_ledger_worker(request);
                         total_drained += 1;
                     }
 

@@ -349,6 +349,7 @@ impl Node {
             aside: Mutex::new(Default::default()),
             readings: Mutex::new(Default::default()),
             watches_running: Default::default(),
+            consents: Default::default(),
             me: Default::default(),
             #[cfg(test)]
             slow_reads: Mutex::new(None),

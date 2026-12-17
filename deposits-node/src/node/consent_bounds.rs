@@ -179,10 +179,9 @@ mod tests {
         }
     }
 
-    /// `by` asks `m`, at its ledger `own`, to sit in the quorum of `c`; sent by `sender`.
-    async fn ask(m: &TestNode, own: &str, by: &bitcoin::key::Keypair, c: &Chain, sender: &bitcoin::key::Keypair) -> (bool, String) {
+    fn asks(own: &str, by: &bitcoin::key::Keypair, c: &Chain, sender: &bitcoin::key::Keypair) -> crate::nostr::LedgerRequest {
         let history: Vec<String> = c.updates.iter().map(|u| STANDARD.encode(u.tlv_encode())).collect();
-        let req = crate::nostr::LedgerRequest {
+        crate::nostr::LedgerRequest {
             action: "consent_request".into(),
             ledger_id: own.into(),
             params: serde_json::json!({
@@ -197,9 +196,41 @@ mod tests {
             subkey_account: None,
             subkey_attestation: None,
             addressee: None,
-        };
-        let (ok, _, e) = m.node.process_consent_request(&req).await;
+        }
+    }
+
+    /// `by` asks `m`, at its ledger `own`, to sit in the quorum of `c`; sent by `sender`.
+    async fn ask(m: &TestNode, own: &str, by: &bitcoin::key::Keypair, c: &Chain, sender: &bitcoin::key::Keypair) -> (bool, String) {
+        let (ok, _, e) = m.node.process_consent_request(&asks(own, by, c, sender)).await;
         (ok, e.unwrap_or_default())
+    }
+
+    /// Anyone can ask, as their operator, for our consent on ledgers somebody else opened, and each is
+    /// read as long as it is. Meanwhile an operator gets its consent, and our ledger's worker works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_that_name_long_ledgers_hold_up_no_other() {
+        use std::time::{Duration, Instant};
+        let net = TestNet::new(2000).await;
+        let mut m = net.node(10).await;
+        let own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+        m.hold(&own);
+        m.start().await;
+        let own = hex::encode(own.id);
+        *m.node.slow_reads.lock().unwrap() = Some(Duration::from_secs(8));
+        for i in 0..6 {
+            let c = Chain::open(&kp(70), &format!("bcrt1qlong{i}"), 0, 0);
+            m.node.to_ledger_worker(asks(&own, &kp(71), &c, &kp(71)));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for i in 0..3 {
+            let c = Chain::open(&kp(80 + i), "bcrt1qhonest", 0, 0);
+            let began = Instant::now();
+            m.node.to_ledger_worker(asks(&own, &kp(80 + i), &c, &kp(80 + i)));
+            while m.ledger(&own).history.iter().filter(|u| op_is(&u.message, QUORUM_JOIN)).count() <= i as usize {
+                assert!(began.elapsed() < Duration::from_secs(4), "request {i} waits for the others' ledgers");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
 
     /// Anyone can open ledgers without end and ask a member to sit in the quorum of each: every ask

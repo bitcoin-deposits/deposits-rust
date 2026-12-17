@@ -694,7 +694,10 @@ impl Node {
                         )),
                     );
                 }
-                if let Err(e) = self.reimport_joined_ledger(&operator_ledger_id).await {
+                if let Err(e) = self.follow_custody(&operator_ledger_id).await {
+                    if e.starts_with("not yet") {
+                        return (false, None, Some(e));
+                    }
                     tracing::warn!(
                         "consent_request for {}...: following its custody: {}",
                         &operator_ledger_id[..16],
@@ -717,6 +720,7 @@ impl Node {
             }
         }
 
+        let _one = self.consents.one.lock().await;
         // Member policy (ruled 2026-11-14): a seat on a quorum past its expiry is
         // offered, never owed. Declined with DEPOSITS_REFUSE_POST_EXPIRY_ROTATION=1.
         {

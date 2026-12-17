@@ -729,6 +729,7 @@ pub struct Node {
     aside: Mutex<judge_aside::Aside>,
     readings: Mutex<source_reading::Readings>,
     watches_running: [std::sync::atomic::AtomicBool; 3],
+    consents: consent_lane::Consents,
     /// This node, for work that goes on past whoever asked for it. Set once it is shared.
     me: std::sync::OnceLock<std::sync::Weak<Node>>,
     #[cfg(test)]
@@ -867,6 +868,7 @@ pub mod auto_tasks;
 pub(crate) mod chain_health;
 pub mod confiscation_rebuild;
 pub(crate) mod consent_bounds;
+mod consent_lane;
 pub mod coordination;
 pub mod cosign_policy;
 pub mod cosign_restage;
