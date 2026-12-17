@@ -56,3 +56,32 @@ test('signed_offer.json', () => {
     assert.equal(fault({ cosign_signature: undefined, cosigner_pubkey: undefined, cosign_required: false }), null);
   }
 });
+
+// The page's own caller, its collaborators stubbed: on false neither of its two callers shows the
+// address. Nothing is stored as evidence unless the offer is good.
+test('offerAddressUsable refuses, and stores nothing', async () => {
+  const usable = page.match(/async function offerAddressUsable\([\s\S]*?\n}\n/)[0];
+  const c = v.cases[0];
+  const answer = { ...c, cosigner_ledger_hash: c.member_ledger_hash, cosign_required: true };
+  const run = async (r, opener = c.operator_id) => {
+    const said = [], stored = [];
+    const env = {
+      ledgerResponders: async () => opener && { opener },
+      computeDepositIdFromDescriptor: () => bytes(c.deposit_id),
+      bytesToHex: b => Buffer.from(b).toString('hex'), hexToBytes: bytes, sha256: crypto.sha256, schnorr,
+      cachedBlockHeight: c.deadline_block - 1,
+      log: m => said.push(m), storeEvidence: (...a) => stored.push(a),
+    };
+    const f = new Function(...Object.keys(env), `${src}; ${usable}; return offerAddressUsable;`)(...Object.values(env));
+    const took = await f(r, { ledger_id: c.ledger_id, alias: 'a' }, { descriptor: 'd', min_sats: c.min_sats, max_sats: c.max_sats });
+    return { took, stored: stored.length, said: said.join(' ') };
+  };
+  const good = await run(answer);
+  assert.deepEqual([good.took, good.stored], [true, 1]);
+  const bad = 'f'.repeat(128);
+  for (const [r, opener] of [[{ ...answer, operator_signature: undefined }], [{ ...answer, operator_signature: bad }], [answer, null], [answer, c.cosigner_pubkey]]) {
+    const { took, stored, said } = await run(r, opener === undefined ? c.operator_id : opener);
+    assert.deepEqual([took, stored], [false, 0]);
+    assert.match(said, /NOT shown/);
+  }
+});
