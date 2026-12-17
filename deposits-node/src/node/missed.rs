@@ -25,8 +25,34 @@ pub(crate) enum Walk {
     Cut,
 }
 
+/// Where a walk stops, of one relay.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pages: u32,
+    events: usize,
+    bytes: usize,
+}
+
+impl From<u32> for Limits {
+    fn from(pages: u32) -> Self {
+        Self {
+            pages,
+            events: usize::MAX,
+            bytes: usize::MAX,
+        }
+    }
+}
+
 /// QuorumBegin, DisputeEnter, DisputeAcquire, DisputeYield, DisputeArmed: what a dispute is read from.
 const DISPUTE_OPS: [&str; 5] = ["12", "54", "55", "56", "57"];
+/// Read of one party to a dispute at most: events, and bytes of them. One that publishes more arms for
+/// nothing there, and holds nobody up: the largest on record is 1,130 events, 1.1 MB, of one key on one
+/// ledger (regtest, every copy counted).
+const MOST_OF_ONE: Limits = Limits {
+    pages: 400,
+    events: if cfg!(test) { 2_000 } else { 10_000 },
+    bytes: 32_000_000,
+};
 /// Read again from this long before the last finished read: clocks differ.
 const OVERLAP_SECS: u64 = 600;
 const PAGE: usize = 500;
@@ -42,17 +68,18 @@ const LEAST_CAP: usize = 100;
 pub(crate) async fn walk_events(
     client: &nostr_sdk::Client,
     base: &Filter,
-    max_pages: u32,
+    limits: impl Into<Limits>,
     page_timeout: std::time::Duration,
     mut take: impl FnMut(Event),
 ) -> Walk {
+    let limits = limits.into();
     let mut seen: HashSet<nostr_sdk::EventId> = HashSet::new();
     let mut end = None;
     for relay in client.relays().await.into_values() {
         if !relay.is_connected() {
             continue;
         }
-        let here = walk_relay(&relay, base, max_pages, page_timeout, |e| {
+        let here = walk_relay(&relay, base, limits, page_timeout, |e| {
             if seen.insert(e.id) {
                 take(e);
             }
@@ -70,7 +97,7 @@ pub(crate) async fn walk_events(
 pub(crate) async fn walk_relay(
     relay: &nostr_sdk::Relay,
     base: &Filter,
-    max_pages: u32,
+    limits: impl Into<Limits>,
     page_timeout: std::time::Duration,
     mut take: impl FnMut(Event),
 ) -> Walk {
@@ -79,7 +106,9 @@ pub(crate) async fn walk_relay(
     let mut end = Walk::Done;
     let (mut page, mut ceiling) = (FIRST_PAGE, PAGE);
     let mut growing = false;
-    for _ in 0..max_pages {
+    let mut bytes = 0;
+    let limits = limits.into();
+    for _ in 0..limits.pages {
         let asked = page;
         let mut f = base.clone().limit(asked);
         if let Some(t) = until {
@@ -121,8 +150,12 @@ pub(crate) async fn walk_relay(
         for e in events {
             if here.insert(e.id) {
                 fresh = true;
+                bytes += e.content.len();
                 take(e);
             }
+        }
+        if here.len() > limits.events || bytes > limits.bytes {
+            return Walk::More;
         }
         until = match (fresh, until) {
             (true, _) => Some(oldest),
@@ -150,7 +183,7 @@ impl Node {
         &self,
         ledger_id: &str,
         narrow: impl Fn(Filter) -> Filter,
-        pages: u32,
+        limits: impl Into<Limits>,
         into: &mut Vec<SignedLedgerUpdate>,
         seen: &mut HashSet<([u8; 33], [u8; 32])>,
     ) -> Walk {
@@ -166,7 +199,7 @@ impl Node {
         walk_events(
             self.nostr.fetch_client(),
             &base,
-            pages,
+            limits,
             Self::WHOLE_PAGE_TIMEOUT,
             |e| {
                 let Ok(tlv) = BASE64.decode(&e.content) else {
@@ -218,6 +251,7 @@ impl Node {
         ledger_id: &str,
     ) -> Result<Vec<SignedLedgerUpdate>, String> {
         let (mut all, mut seen) = (Vec::new(), HashSet::new());
+        let mut flooders: HashSet<nostr_sdk::PublicKey> = HashSet::new();
         let mut end = self
             .walk_updates(
                 ledger_id,
@@ -244,18 +278,36 @@ impl Node {
             if unseen(end) {
                 end = Walk::Done;
                 for k in self.seated_ever(ledger_id) {
-                    end = end.max(
-                        self.walk_updates(
+                    let one = self
+                        .walk_updates(
                             ledger_id,
                             |f| typed(f).author(k),
-                            Self::RELAY_FETCH_MAX_PAGES,
+                            MOST_OF_ONE,
                             &mut all,
                             &mut seen,
                         )
-                        .await,
-                    );
+                        .await;
+                    if one == Walk::More {
+                        flooders.insert(k);
+                    } else {
+                        end = end.max(one);
+                    }
                 }
             }
+        }
+        // Builder and voters stop at different points of a flood: neither counts its arm. Its entry
+        // still gives the dispute its shape.
+        if !flooders.is_empty() {
+            tracing::warn!(
+                "dispute {}: more than we read published by {:?}, whose arms count for nothing",
+                ledger_tag_of(ledger_id),
+                flooders
+            );
+            let flooded = |u: &SignedLedgerUpdate| {
+                let k = u.operator_id.x_only_public_key().0.serialize();
+                flooders.iter().any(|f| f.to_bytes() == k)
+            };
+            all.retain(|u| !(deposits_core::vault_spend::op_is(&u.message, 57) && flooded(u)));
         }
         // a member's own crowd hides only its own
         if end <= Walk::Crowded {
