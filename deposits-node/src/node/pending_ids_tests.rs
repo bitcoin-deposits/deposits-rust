@@ -255,10 +255,10 @@ async fn members_do_not_cosign_a_second_lock_of_a_pending_id() {
     }
 }
 
-/// We do not offer `pointlock`. An operator that does (cl's completes one with its scalar) has our
-/// cosignature, and one that is pending is completed on the ledger as any other.
+/// A `pointlock` is taken, cosigned, and completed with its scalar and nothing else. It is not
+/// advertised until a route over both implementations has been run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pointlock_is_cosigned_and_not_taken() {
+async fn a_pointlock_is_completed_with_its_scalar() {
     let l = ledger().await;
     let scalar = kp(0x42).secret_key();
     let of = |nonce, id| {
@@ -272,23 +272,18 @@ async fn a_pointlock_is_cosigned_and_not_taken() {
         *completion_script = format!("pointlock({})", kp(0x42).public_key());
         sign_op(o, &kp(ALICE).secret_key()).unwrap()
     };
-    let no = l.ask("transfer_lock", params(&of(1, [1; 32]))).await.unwrap_err();
-    assert!(no.contains("does not offer pointlock"), "{no}");
-    assert_eq!(l.locked(ALICE), 0);
-    for m in &l.ms {
-        l.hostile(m, of(1, [1; 32])).await.unwrap();
-    }
-    let node = &l.op.node;
-    node.commit_operation(&l.id, of(1, [1; 32])).await.unwrap();
-    let open = Op::TransferComplete {
-        transfer_id: [1; 32],
-        script_witness: DescriptorWitness {
-            stack: vec![scalar.secret_bytes().to_vec()],
-        },
-        commitment: None,
-        dest_commitment: None,
+    l.ask("transfer_lock", params(&of(1, [1; 32]))).await.unwrap();
+    let with = |key: &str, secret: [u8; 32]| {
+        serde_json::json!({"transfer_id": hex::encode([1; 32]), key: hex::encode(secret)})
     };
-    node.commit_operation(&l.id, open).await.unwrap();
+    let other = kp(0x43).secret_key().secret_bytes();
+    let no = l.ask("transfer_complete", with("scalar", other)).await.unwrap_err();
+    assert!(no.contains("does not match the point"), "{no}");
+    let no = l.ask("transfer_complete", with("preimage", PRE)).await.unwrap_err();
+    assert!(no.contains("does not match the point"), "{no}");
+    let right = with("scalar", scalar.secret_bytes());
+    l.ask("transfer_complete", right).await.unwrap();
+    assert_eq!(l.op.ledger(&l.id).state.deposits[&dep(BOB)].balance, 1_000_000);
     assert_eq!(l.locked(ALICE), 0);
     let caps = crate::operator_policy::default_advertised_capabilities();
     assert!(!caps.supports_obligation("pointlock") && caps.supports_obligation("hashlock"));

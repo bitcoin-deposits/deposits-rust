@@ -214,12 +214,6 @@ impl Node {
             Some(s) => s,
             None => return (false, None, Some("Missing completion_script".to_string())),
         };
-        // `transfer_complete` takes a preimage only: the recipient of such a lock gives its secret
-        // away and is not paid. We do not advertise it either (`NOT_OFFERED`).
-        if completion_script.contains("pointlock(") {
-            let why = "this operator does not offer pointlock: it could not be completed here";
-            return (false, None, Some(why.to_string()));
-        }
         let timeout_height = match request
             .params
             .get("timeout_height")
@@ -595,7 +589,8 @@ impl Node {
         )
     }
 
-    /// Process a transfer_complete request - complete a transfer by revealing preimage
+    /// Process a transfer_complete request: the recipient reveals the `preimage` of a `sha256(H)`
+    /// lock, or the `scalar` of a `pointlock(P)` (DEP-13).
     pub(crate) async fn process_transfer_complete_request(
         &self,
         request: &crate::nostr::LedgerRequest,
@@ -613,9 +608,10 @@ impl Node {
             Some(t) => t,
             None => return (false, None, Some("Missing transfer_id".to_string())),
         };
-        let preimage_hex = match request.params.get("preimage").and_then(|v| v.as_str()) {
+        let given = ["preimage", "scalar"].map(|k| request.params.get(k));
+        let preimage_hex = match given.into_iter().flatten().find_map(|v| v.as_str()) {
             Some(p) => p,
-            None => return (false, None, Some("Missing preimage".to_string())),
+            None => return (false, None, Some("Missing preimage or scalar".to_string())),
         };
 
         // Parse transfer_id
@@ -631,7 +627,7 @@ impl Node {
                 return (
                     false,
                     None,
-                    Some("Invalid preimage (must be 32 bytes)".to_string()),
+                    Some("Invalid preimage or scalar (must be 32 bytes)".to_string()),
                 )
             }
         };
@@ -682,11 +678,27 @@ impl Node {
                         Some("Preimage does not match hash".to_string()),
                     );
                 }
+            } else if pending.completion_script.starts_with("pointlock(") {
+                // the evaluator the members judge it with compares G·s with P
+                let op = LedgerOperation::TransferComplete {
+                    transfer_id,
+                    script_witness: DescriptorWitness {
+                        stack: vec![preimage.clone()],
+                    },
+                    commitment: None,
+                    dest_commitment: None,
+                };
+                let auth = deposits_core::dep16::Dep16Authorizer::new();
+                use deposits_core::types::Authorizer as _;
+                if !auth.authorize(&pending.completion_script, &op) {
+                    let why = "Scalar does not match the point";
+                    return (false, None, Some(why.to_string()));
+                }
             } else {
                 return (
                     false,
                     None,
-                    Some("Only sha256() completion scripts supported".to_string()),
+                    Some("Only sha256() and pointlock() completion scripts supported".to_string()),
                 );
             }
         }
