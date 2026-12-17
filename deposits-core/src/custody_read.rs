@@ -6,8 +6,8 @@
 //! and cosigned by the quorum in force before it. Two that are neighbours must link by hash. Between
 //! two that are not, the payments are the quorum's word: it cosigned the later one on top of them.
 //! A custody update nobody shows goes unseen, unless the ledger's newest updates carry the signatures
-//! of a quorum this reading does not know, or a member begins a quorum of its own with no acquire
-//! shown; then there is no reading at all. A change of custody that stands on an update nobody
+//! of a quorum this reading does not know, or a member begins a quorum of its own and how it won is
+//! not shown; then there is no reading at all. A change of custody that stands on an update nobody
 //! shows is left out, as the whole-chain reading leaves it out.
 //!
 //! A dispute that ends in no acquire is left out too. The whole-chain reading follows one when it is
@@ -170,8 +170,8 @@ pub fn custody_of(
     let read = best.ok_or_else(|| no("its LedgerOpen does not apply"))?.end?;
     if let Some(u) = reader.begun_without_acquire(&read, &operator) {
         return Err(Unread::Not(format!(
-            "{} of its quorum began a quorum of its own at seq {}, and the relays show no \
-             DisputeAcquire that let it",
+            "{} of its quorum began a quorum of its own at seq {}, and the relays do not show the \
+             whole of the dispute that let it",
             &u.operator_id.to_string()[..16],
             u.sequence_number
         )));
@@ -263,7 +263,8 @@ impl<'a> Reader<'a> {
     }
 
     /// A `QuorumBegin` by someone `read`'s ledger seated, neither its opener nor shown to have
-    /// acquired it before: the winner's, where the relays hide how it won.
+    /// acquired it before, or whose dispute stands on an update that is not shown: the winner's,
+    /// where the relays hide how it won.
     fn begun_without_acquire(
         &self,
         read: &CustodyRead,
@@ -278,7 +279,11 @@ impl<'a> Reader<'a> {
                 && seated.contains(&r.u.operator_id)
         });
         begins.map(|r| r.u).find(|u| {
-            !self.rows.iter().any(|r| {
+            let unplaced = (self.forks.iter())
+                .filter(|(below, _)| read.unplaced.contains(below) && **below < u.sequence_number)
+                .flat_map(|(_, f)| f)
+                .any(|i| self.rows[*i].u.operator_id == u.operator_id);
+            unplaced || !self.rows.iter().any(|r| {
                 matches!(r.op, LedgerOperation::DisputeAcquire { .. })
                     && r.u.operator_id == u.operator_id
                     && r.u.sequence_number < u.sequence_number
@@ -655,4 +660,44 @@ pub fn lock_of(
         }
     }
     found
+}
+
+/// What a case of `custody_read.json` expects of these functions.
+#[doc(hidden)]
+pub fn vector_result(case: &serde_json::Value) -> serde_json::Value {
+    let list = |k: &str| case[k].as_array().cloned().unwrap_or_default();
+    let updates: Vec<SignedLedgerUpdate> = list("updates")
+        .iter()
+        .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+        .filter(|u| u.verify_authentic().is_ok())
+        .collect();
+    let asked = list("asked").iter().map(|n| n.as_u64().unwrap()).collect();
+    match custody_of(&updates, case["ledger_id"].as_str().unwrap(), &asked) {
+        Ok(read) => {
+            let keys = read.state.quorum_members.iter().map(|m| m.pubkey.to_string());
+            let keys: BTreeSet<String> = keys.collect();
+            let mut v = serde_json::json!({
+                "operator": read.operator().to_string(),
+                "members": keys,
+                "expiry": read.state.quorum_expiry,
+                "sequence": read.state.sequence,
+            });
+            let locks = list("locks");
+            if !locks.is_empty() {
+                let is = |h: &serde_json::Value| {
+                    let id = hex::decode(h.as_str().unwrap()).unwrap().try_into().unwrap();
+                    match lock_of(&read, &updates, &id) {
+                        LockRead::Pending(_) => "pending",
+                        LockRead::Completed(_) => "completed",
+                        LockRead::Failed => "failed",
+                        LockRead::NotShown => "not shown",
+                    }
+                };
+                v["locks"] = locks.iter().map(is).collect();
+            }
+            v
+        }
+        Err(Unread::Wants(seqs)) => serde_json::json!({ "wants": seqs }),
+        Err(Unread::Not(_)) => serde_json::json!({ "unread": true }),
+    }
 }

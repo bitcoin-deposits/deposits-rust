@@ -252,7 +252,7 @@ async fn a_false_operator_is_not_read() {
     assert_eq!((v.operator(), members(&v)), (Some(winner), SECOND.to_vec()), "{}", v.standing());
     let without: Vec<_> = c.updates.iter().filter(|u| op(u) != 55).collect();
     let v = read(&[&relay(&without).await], &id).await;
-    assert!(why(&v).contains("no DisputeAcquire"), "{}", why(&v));
+    assert!(why(&v).contains("do not show the whole of the dispute"), "{}", why(&v));
 }
 
 /// Anyone can publish under a ledger's tag. Thousands of custody changes by strangers, all in one
@@ -340,4 +340,181 @@ async fn a_lock_counts_by_the_quorum_of_its_time() {
     past.push(&kp(OP), fail, 521, &[&second[0], &second[2]]);
     assert_eq!(pending(&past).await, None, "it was refunded");
     let _ = first;
+}
+
+/// Write `custody_read.json`, shared with cl-deposits and the spec: what is read of a ledger off some
+/// of its updates. `cargo test -p deposits-node --lib write_custody_read -- --ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "writes deposits-core/tests/vectors/custody_read.json"]
+async fn write_custody_read_vector() {
+    let net = TestNet::new(100).await;
+    let mut cases: Vec<serde_json::Value> = Vec::new();
+    let mut case = |name: &str, updates: Vec<&SignedLedgerUpdate>, asked: &[u64]| {
+        cases.push(serde_json::json!({
+            "name": name,
+            "ledger_id": hex::encode(updates[0].ledger_id),
+            "updates": updates.iter().map(|u| hex::encode(u.tlv_encode())).collect::<Vec<_>>(),
+            "asked": asked,
+        }));
+    };
+    let op = |u: &SignedLedgerUpdate| u.message[2];
+    // the updates a reader asks for, with the newest three
+    let few = |c: &Chain| -> Vec<SignedLedgerUpdate> {
+        let n = c.updates.len() as u64;
+        let custody = |u: &&SignedLedgerUpdate| {
+            deposits_core::custody_read::CUSTODY_OPS.contains(&u.message[2]) || u.sequence_number + 3 >= n
+        };
+        c.updates.iter().filter(custody).cloned().collect()
+    };
+    let (mut c, begun) = renewed(&net, SECOND);
+    opens(&mut c, 110..115, 510, SECOND);
+    let all = few(&c);
+    let hiding = |seq: u64| all.iter().filter(|u| u.sequence_number != seq).collect::<Vec<_>>();
+    case("two quorums, and the newest updates", all.iter().collect(), &[]);
+    case("without its LedgerOpen", hiding(0), &[]);
+    case("without its second QuorumBegin", hiding(begun), &[]);
+    case(
+        "with nothing since the second QuorumBegin, nor it",
+        all.iter().filter(|u| u.sequence_number < begun).collect(),
+        &[],
+    );
+    let (mut same, again) = renewed(&net, FIRST);
+    opens(&mut same, 110..115, 510, FIRST);
+    let shown = few(&same);
+    case(
+        "a renewal of the same members hidden, before the term it extends ends",
+        shown.iter().filter(|u| u.sequence_number != again).collect(),
+        &[],
+    );
+    opens(&mut same, 115..120, 1001, FIRST);
+    let shown = few(&same);
+    case(
+        "the same, once they sign past that term",
+        shown.iter().filter(|u| u.sequence_number != again).collect(),
+        &[],
+    );
+    let mut other = c.clone();
+    other.updates.truncate(begun as usize - 3);
+    renew(&net, &mut other, [30, 31, 32], 2000, 500, FIRST);
+    let two = few(&other);
+    let at = begun as usize - 3;
+    case(
+        "two second quorums at one sequence, the same quorum's signatures on both",
+        all.iter().chain(two.iter().filter(|u| u.sequence_number as usize >= at)).collect(),
+        &[],
+    );
+    let mut alone = c.clone();
+    let mut b = c.updates[begun as usize].clone();
+    b.cosignatures.truncate(1);
+    b.content_hash = b.compute_hash();
+    alone.updates[begun as usize] = resign(&b, &kp(OP));
+    let shown = few(&alone);
+    case(
+        "a second QuorumBegin one of three cosigned, and nothing after it",
+        shown.iter().filter(|u| u.sequence_number <= begun).collect(),
+        &[],
+    );
+    // A change of custody on an update that is no change of custody.
+    let mut won = with_vault(&net, &kp(OP), "bcrt1qwon", &seats(FIRST), 1000, 60_000_000, 40_000_000);
+    opens(&mut won, 100..110, 30, FIRST);
+    let fork = won.updates.len() as u64 - 4;
+    let mut taken = won.clone();
+    taken.updates.truncate(fork as usize);
+    let winner = kp(11);
+    let acquired = super::wallet_verify_tests::acquired_chain();
+    for mut step in super::test_net::ops(&acquired) {
+        match &mut step {
+            LedgerOperation::DisputeEnter { last_valid_sequence, .. } => *last_valid_sequence = fork - 1,
+            LedgerOperation::DisputeAcquire { new_custodian, .. } => *new_custodian = winner.public_key(),
+            LedgerOperation::DisputeArmed { .. } => {}
+            _ => continue,
+        }
+        taken.push(&winner, step, 1100, &[]);
+    }
+    let took = few(&taken);
+    let mut both = few(&won);
+    both.extend(took.iter().filter(|u| u.sequence_number >= fork).cloned());
+    let parent = won.updates[fork as usize - 1].clone();
+    case("a member acquired it, at an update that is not shown", both.iter().collect(), &[]);
+    case(
+        "the same, asked for and shown",
+        both.iter().chain([&parent]).collect(),
+        &[fork - 1],
+    );
+    case("the same, asked for and not shown", both.iter().collect(), &[fork - 1]);
+    let mut seated = taken.clone();
+    let height = 1101;
+    for (m, lid) in seats(SECOND) {
+        let a = add(&seated, &winner, &m, &lid, None);
+        seated.push(&winner, a, height, &[]);
+    }
+    let spec = VaultSpec {
+        members: SECOND.iter().map(|m| kp(*m).public_key().to_string()).collect(),
+        quorum_expiry: 2100,
+        ledger_hash: hex::encode(seated.tip()),
+        protocol_version: deposits_core::ruleset::CURRENT.into(),
+    };
+    let out = spec.output(&winner.public_key(), bitcoin::Network::Regtest).unwrap();
+    let vault = net.chain.fund(out.script_pubkey(), 100_000);
+    let refs = (seats(SECOND).into_iter())
+        .map(|(m, l)| QuorumMemberRef::new(m.public_key(), l))
+        .collect();
+    let b = begin(out.address.to_string(), vault, &spec, refs, 60_000_000, 40_000_000);
+    let s = SECOND.map(kp);
+    seated.push(&winner, b, height, &[&s[0], &s[1], &s[2]]);
+    let mut all_of = few(&won);
+    all_of.extend(few(&seated).into_iter().filter(|u| u.sequence_number >= fork));
+    case("the winner seated a quorum, and what its dispute stands on is not shown", all_of.iter().collect(), &[fork - 1]);
+    all_of.push(parent);
+    case("the winner seated a quorum", all_of.iter().collect(), &[]);
+    case(
+        "the winner's quorum, and its acquire hidden",
+        all_of.iter().filter(|u| op(u) != 55).collect(),
+        &[],
+    );
+    // locks, under the second quorum
+    let mut c = renewed(&net, SECOND).0;
+    let s = SECOND.map(kp);
+    let fail = |n: u8| LedgerOperation::TransferFail {
+        transfer_id: [n; 32],
+        block_hash: [1; 32],
+        reason: 1,
+        commitment: None,
+    };
+    let lock = super::wallet_verify_tests::lock;
+    for (what, by) in [
+        (lock(1), vec![&s[0], &s[1]]),
+        (lock(2), vec![&s[0], &s[1]]),
+        (fail(2), vec![&s[1], &s[2]]),
+        (lock(4), vec![&s[0]]),
+    ] {
+        c.push(&kp(OP), what, 520, &by);
+    }
+    c.push(&kp(66), fail(1), 521, &[]);
+    case("locks", c.updates.iter().collect(), &[]);
+    cases.last_mut().unwrap()["locks"] = serde_json::json!([1, 2, 3, 4, 5].map(|n| hex::encode([n; 32])));
+    for c in &mut cases {
+        c["expect"] = deposits_core::custody_read::vector_result(c);
+        println!("{}: {}", c["name"], c["expect"]);
+    }
+    let v = serde_json::json!({
+        "_doc": "DEP-04 \u{a7} Reading a long ledger (PROPOSED): what a reader makes of some of a ledger's updates. updates: those read, in any order; asked: the sequences it has asked for already. expect: the operator, the members (sorted), expiry and sequence read; or wants, the sequences it must ask for; or unread. locks: what it makes of those transfers.",
+        "cases": cases,
+    });
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../deposits-core/tests/vectors/custody_read.json");
+    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}
+
+/// `u`, altered, signed by `by` again.
+fn resign(u: &SignedLedgerUpdate, by: &Keypair) -> SignedLedgerUpdate {
+    let mut u = u.clone();
+    u.operator_signature = *bitcoin::secp256k1::Secp256k1::new()
+        .sign_schnorr_no_aux_rand(
+            &bitcoin::secp256k1::Message::from_digest(u.operator_digest()),
+            by,
+        )
+        .as_ref();
+    u.content_hash = u.compute_hash();
+    assert!(u.verify_authentic().is_ok());
+    u
 }
