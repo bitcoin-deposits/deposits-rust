@@ -264,6 +264,61 @@ async fn a_silent_quorum_is_not_paid_for_twice() {
     );
 }
 
+/// Every member answers, and the answer is no. However often it is asked, one payment, and no fulfilment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quorum_that_refuses_is_not_paid_for_twice() {
+    let p = Payer::new().await;
+    let noes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let mut refusing = Vec::new();
+    for m in &p.ms {
+        m.node.start().await.unwrap();
+        m.node.subscribe_to_ledger(&p.id).await.unwrap();
+        let (node, noes) = (m.node.clone(), noes.clone());
+        refusing.push(tokio::spawn(async move {
+            loop {
+                let _ = node.nostr.process_events_with_timeout(10).await;
+                while let Some(r) = node
+                    .nostr
+                    .try_recv_priority_request()
+                    .or_else(|| node.nostr.try_recv_request())
+                {
+                    if r.action != "cosign_update" {
+                        continue;
+                    }
+                    let no = Some("we do not cosign that".to_string());
+                    let (nostr, to) = (&node.nostr, r.gift_wrap_sender.as_deref());
+                    let sent = nostr.send_ledger_response(
+                        &r.event_id,
+                        &r.ledger_id,
+                        &r.action,
+                        false,
+                        None,
+                        no,
+                        to,
+                    );
+                    sent.await.unwrap();
+                    noes.fetch_add(1, Relaxed);
+                }
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(p.op.node.complete_withdrawal(&p.id, &ID).await.is_err());
+    assert!(noes.load(Relaxed) >= 3, "each of them answered");
+    assert!(matches!(p.status(), S::Signed { .. }));
+    let paid = p.payments();
+    assert_eq!(paid.len(), 1);
+    for _ in 0..3 {
+        pass(&p.op.node, 1500).await;
+    }
+    assert_eq!(p.payments(), paid);
+    assert!(matches!(p.status(), S::Signed { .. }));
+    assert!(p.fulfilled().is_empty());
+    for t in refusing {
+        t.abort();
+    }
+}
+
 /// Stopped between saving and broadcasting, or the broadcast fails, or the payment drops out of the pool:
 /// the same transaction goes out again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
