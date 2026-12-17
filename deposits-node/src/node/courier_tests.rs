@@ -27,6 +27,25 @@ const T1: u32 = 100 + 288;
 /// A courier process: its own runtime, so that killing it stops everything it had running.
 struct Courier(Option<tokio::runtime::Runtime>);
 
+impl Courier {
+    fn run<F: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>>(
+        program: impl FnOnce() -> F + Send + 'static,
+    ) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        std::thread::spawn(move || {
+            if let Err(e) = handle.block_on(program()) {
+                eprintln!("stopped: {e}");
+            }
+        });
+        Courier(Some(rt))
+    }
+}
+
 impl Drop for Courier {
     fn drop(&mut self) {
         if let Some(rt) = self.0.take() {
@@ -116,6 +135,7 @@ impl World {
                 net.relay.clone(),
                 "regtest".into(),
             );
+            ad.current_block = 100;
             ad.capabilities = crate::operator_policy::default_advertised_capabilities();
             let published = s.op.node.nostr.publish_ledger_advertisement(&ad).await;
             published.unwrap();
@@ -147,11 +167,6 @@ impl World {
     }
 
     fn courier(&self) -> Courier {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
         let args: Vec<String> = [
             "htlc-agent",
             "--relay",
@@ -169,13 +184,7 @@ impl World {
         ]
         .map(String::from)
         .to_vec();
-        let handle = rt.handle().clone();
-        std::thread::spawn(move || {
-            if let Err(e) = handle.block_on(courier::run(&args)) {
-                eprintln!("courier: {e}");
-            }
-        });
-        Courier(Some(rt))
+        Courier::run(move || async move { courier::run(&args).await })
     }
 
     /// (balance, locked).
@@ -258,14 +267,18 @@ impl World {
 
     /// Leg 1, signed by the wallet.
     fn leg1(&self, script: &str, n: u8) -> LedgerOperation {
+        self.leg1_of(script, n, X)
+    }
+
+    fn leg1_of(&self, script: &str, n: u8, amount: u64) -> LedgerOperation {
         let fee = self.a.op.ledger(&self.a.id).state.deposits[&self.wallet_deposit]
             .transfer_fees
-            .calculate_fee(X);
+            .calculate_fee(amount);
         let op = LedgerOperation::TransferLock {
             transfer_nonce: [n; 32],
             source_deposit_id: self.wallet_deposit,
             destination_deposit_id: self.courier_deposit,
-            amount: X,
+            amount,
             fee,
             completion_script: script.into(),
             timeout_height: T1,
@@ -390,6 +403,92 @@ async fn a_courier_is_paid_for_a_point_locked_route() {
     w.must(&w.b, "transfer_complete", reveal).await;
     until("leg 1 is claimed", 60, || {
         w.balance(&w.a, w.courier_deposit).0 == START + X
+    })
+    .await;
+}
+
+/// A swap maker (`deposits-wallet swap-listen`) sells its deposit on `b` for one on `a`. The taker
+/// holds the preimage, so it is the taker who locks first. (The maker did: whoever asked for a
+/// swap took the maker's lock with the preimage it had made up, and paid nothing.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_maker_is_paid_before_it_pays() {
+    use deposits_wallet::wallet_cli::swap::{swap_advertise, swap_listen};
+    let w = World::new().await;
+    let common = [
+        "--relay",
+        &w.net.relay,
+        "--network",
+        "regtest",
+        "--data-dir",
+        w.dir.to_str().unwrap(),
+    ]
+    .map(String::from);
+    let args = |own: &[&str]| -> Vec<String> {
+        let own = own.iter().map(|s| s.to_string());
+        own.chain(common.iter().cloned()).collect()
+    };
+    swap_advertise(&args(&["b", "10000", "--fee-fixed", "1000"]))
+        .await
+        .unwrap();
+    let listen = args(&[]);
+    let _maker = Courier::run(move || async move { swap_listen(&listen).await });
+
+    let t =
+        crate::nostr::NostrTransport::new(w.wallet.secret_key(), vec![w.net.relay.clone()])
+            .await
+            .unwrap();
+    let ad = t.fetch_swap_advertisements("regtest").await.unwrap().remove(0);
+    assert_eq!(ad.source_ledger, w.b.id);
+    let preimage = [7u8; 32];
+    let hash = sha256::Hash::hash(&preimage).to_string();
+    let req = crate::nostr::SwapRequest {
+        swap_ad_event_id: ad.event_id.clone(),
+        amount_msats: X,
+        hash_hex: hash.clone(),
+        taker_source_ledger: w.a.id.clone(),
+        taker_source_deposit_id: hex::encode(w.wallet_deposit),
+        taker_dest_deposit_id: hex::encode(w.wallet_deposit),
+        relay_url: w.net.relay.clone(),
+        event_id: String::new(),
+        taker_pubkey: String::new(),
+        timestamp: 0,
+    };
+    let mut rx = t.create_notification_receiver();
+    t.subscribe_swap_responses().await.unwrap();
+    let mut fee = None;
+    for _ in 0..10 {
+        let id = t.publish_swap_request(&ad.maker_pubkey, &req).await.unwrap();
+        if let Ok(r) = t.wait_for_swap_response(&mut rx, &id, 3000).await {
+            assert!(r.accepted, "{:?}", r.reason);
+            fee = Some(r.fee_msats);
+            break;
+        }
+    }
+    let fee = fee.expect("the maker answers");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    for (id, ..) in w.leg2s() {
+        let reveal = serde_json::json!({
+            "transfer_id": hex::encode(id), "preimage": hex::encode(preimage),
+        });
+        w.must(&w.b, "transfer_complete", reveal).await;
+    }
+    assert_eq!(
+        w.balance(&w.b, w.courier_deposit),
+        (START, 0),
+        "the maker paid a taker that had locked nothing; on the other ledger it holds {:?}",
+        w.balance(&w.a, w.courier_deposit),
+    );
+
+    w.lock_leg1(&w.leg1_of(&format!("sha256({hash})"), 1, X + fee)).await;
+    until("the maker locks", 30, || !w.leg2s().is_empty()).await;
+    let (id, to, amount, timeout, _) = w.leg2s().remove(0);
+    assert_eq!((to, amount, timeout), (w.wallet_deposit, X, T1 - 144));
+    let reveal = serde_json::json!({
+        "transfer_id": hex::encode(id), "preimage": hex::encode(preimage),
+    });
+    w.must(&w.b, "transfer_complete", reveal).await;
+    until("the maker is paid", 60, || {
+        w.balance(&w.a, w.courier_deposit).0 == START + X + fee
     })
     .await;
 }
