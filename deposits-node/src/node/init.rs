@@ -370,6 +370,7 @@ impl Node {
             vault_scanned: Mutex::new(None),
             accusations: Mutex::new(None),
             answer_by: Mutex::new(None),
+            dereliction_answered: Mutex::new(std::collections::HashMap::new()),
             reported_vault_spends: Mutex::new(std::collections::HashSet::new()),
             owed_vault_spends: Mutex::new(std::collections::HashMap::new()),
             vault_watch_loaded: std::sync::atomic::AtomicBool::new(false),

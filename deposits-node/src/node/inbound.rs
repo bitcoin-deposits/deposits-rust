@@ -1690,7 +1690,8 @@ impl Node {
         let Some(w) = self.verify_fraud_broadcast_as_it_is(broadcast, grounds_at).await? else {
             return Ok(());
         };
-        // That its challenge went unanswered is its challenger's word, at a date of its choosing.
+        // That its challenge went unanswered, or that a member was shown a dispute, is the accuser's
+        // word, at a date of its choosing.
         match self.may_still_answer(&broadcast.proof, w).await {
             None => Ok(()),
             Some(until) => Err(format!(
@@ -1701,8 +1702,8 @@ impl Node {
         }
     }
 
-    /// Whether the proof verifies by what it says: of a vault spend proven by a lapsed challenge, with
-    /// its signers' window (`w` blocks).
+    /// Whether the proof verifies by what it says: of a vault spend proven by a lapsed challenge, and of
+    /// a dereliction, with the blocks its accused have to answer.
     async fn verify_fraud_broadcast_as_it_is(
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
@@ -2163,6 +2164,7 @@ impl Node {
             )?;
         }
 
+        let mut window = None;
         // It stands on what we heard. The accused may have entered or armed while we were away: the
         // relays are asked, to the end, before it is convicted of sitting the dispute out.
         if let deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. } =
@@ -2191,9 +2193,10 @@ impl Node {
                 oracle,
                 &authorizer,
             )?;
+            let defrauded = provider.ledger_history(&original_proof.ledger_id).unwrap_or_default();
+            window = Some(deposits_core::fraud::dereliction_window(&broadcast.proof, &defrauded));
         }
 
-        let mut window = None;
         // WinnerCollateralDeviation's evidence is the on-chain claim TX,
         // which the pure verifier can't fetch. The type is self-evident, so
         // no embedding check stands in for it: both the receive path and the
@@ -2324,6 +2327,9 @@ impl Node {
                 {
                     self.answer_accusation(broadcast).await;
                 }
+                if broadcast.proof.accused == self.node_id_hex {
+                    Box::pin(self.answer_dereliction(broadcast)).await;
+                }
                 return Judged::Done;
             }
         }
@@ -2335,7 +2341,7 @@ impl Node {
         let recent_key = RecentVerified::key(broadcast);
         // One that can still be answered is judged afresh each time.
         let answerable = deposits_core::fraud::is_migration_proof(&broadcast.proof)
-            || super::accusations::lapsed_challenge(&broadcast.proof).is_some();
+            || super::accusations::rests_on_silence(&broadcast.proof).is_some();
         let recently_verified = !answerable && recent_key.is_some_and(|k| {
             self.recent_verified_proofs
                 .lock()
