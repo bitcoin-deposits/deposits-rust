@@ -355,7 +355,7 @@ impl Node {
             .filter(|u| u.sequence_number < acquire.sequence_number)
             .cloned()
             .collect();
-        let proven = self
+        let (proven, _) = self
             .fetch_uncredited_payment_proofs(ledger_id, &before)
             .await;
         let mut r = self.residue_of(

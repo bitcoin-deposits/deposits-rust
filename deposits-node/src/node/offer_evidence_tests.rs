@@ -100,7 +100,10 @@ pub(crate) struct World {
 
 impl World {
     pub(crate) async fn new() -> Self {
-        let net = TestNet::new(100).await;
+        Self::on(TestNet::new(100).await).await
+    }
+
+    pub(crate) async fn on(net: TestNet) -> Self {
         let m = net.node(10).await;
         let seats: Vec<(Keypair, String)> = [m.kp, kp(11), kp(12)]
             .iter()
@@ -259,6 +262,65 @@ async fn a_payment_never_credited_still_convicts() {
     assert!(w.receives(&w.proof(&kp(11), paid, 9000)).await);
 }
 
+/// What is not on a fork before its arm is not owed by the confiscation. A relay that did not answer
+/// was taken for one with no proofs, and the member armed at once without them. It waits now, and not
+/// past its window: a relay that stays silent, or a crowd of proofs, keeps nobody from arming.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_whose_relays_do_not_answer_waits_to_arm() {
+    for answers in [false, true] {
+        let mut net = TestNet::new(100).await;
+        let (relay, keep_back) = super::test_net::unfinishing(&net.relay).await;
+        net.relay = relay;
+        let w = World::on(net).await;
+        w.net.chain.fund(w.m.script(), 1_000_000_000);
+        let (first, second) = (w.pay(9000), w.pay(8000));
+        w.net.mine(80, &[&w.m]);
+        let told = FraudBroadcast {
+            proof: w.proof(&kp(11), second, 8000),
+            embedding: None,
+            causal_chain: vec![],
+        };
+        let stranger = w.net.node(77).await;
+        stranger.node.nostr.broadcast_fraud_proof(&told).await.unwrap();
+        let id = hex::encode(w.chain.id);
+        // our arms, and the payments on record before them
+        let fork = || {
+            let key = {
+                let ledgers = w.m.node.handler.ledgers.lock().unwrap();
+                ledgers.keys().find(|k| k.starts_with(&id) && **k != id).cloned()
+            };
+            let ops: Vec<_> = key
+                .map(|k| w.m.ledger(&k).history)
+                .unwrap_or_default()
+                .iter()
+                .filter(|u| u.operator_id == w.m.pk())
+                .map(|u| deposits_core::TlvDecode::tlv_decode(&u.message).unwrap())
+                .collect();
+            let count = |f: fn(&LedgerOperation) -> bool| ops.iter().filter(|o| f(o)).count();
+            (
+                count(|o| matches!(o, LedgerOperation::DisputeArmed { .. })),
+                count(|o| matches!(o, LedgerOperation::ObligationRecord { .. })),
+            )
+        };
+        keep_back.store(1_000_000, Ordering::SeqCst);
+        assert!(w.receives(&w.proof(&kp(11), first, 9000)).await);
+        assert_eq!(fork(), (0, 0), "nothing read: not armed");
+        if answers {
+            keep_back.store(0, Ordering::SeqCst);
+            w.m.node.auto_rearm_disputes().await;
+            assert_eq!(fork(), (1, 2), "read: armed, with what only the relay told of");
+            continue;
+        }
+        // entered at 180, a window of 6 blocks
+        w.net.mine(3, &[&w.m]);
+        w.m.node.auto_rearm_disputes().await;
+        assert_eq!(fork(), (0, 0), "three blocks before it closes");
+        w.net.mine(1, &[&w.m]);
+        w.m.node.auto_rearm_disputes().await;
+        assert_eq!(fork().0, 1, "two before: armed all the same");
+    }
+}
+
 /// While the chain cannot show the payment there is no verdict: the proof is kept, a lottery
 /// cosigner holds the disputant's grounds unknown, and once the chain answers both are judged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -346,7 +408,7 @@ async fn false_proofs_crowd_no_true_one_out() {
         crowd.push(f);
     }
     let ledger_id = hex::encode(w.chain.id);
-    let owed = w.m.node.fetch_uncredited_payment_proofs(&ledger_id, &w.chain.updates).await;
+    let (owed, _) = w.m.node.fetch_uncredited_payment_proofs(&ledger_id, &w.chain.updates).await;
     assert_eq!(owed.len(), 1, "what the confiscation owes is found behind them");
     let of = w.m.node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
     assert!(matches!(of, Some(FraudProofType::UncreditedOnchainPayment)));

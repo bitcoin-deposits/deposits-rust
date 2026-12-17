@@ -219,13 +219,13 @@ impl crate::Node {
             w.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
         for (faulted_ledger_id, watch) in watches {
-            let (members, chain, custody_start) = {
+            let (members, custody_start) = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 match ledgers.get(&faulted_ledger_id) {
                     Some(arc) => {
                         let l = arc.read().unwrap();
                         let start = l.state.custody_start();
-                        (l.state.quorum_members.clone(), l.history.clone(), start)
+                        (l.state.quorum_members.clone(), start)
                     }
                     None => continue,
                 }
@@ -233,6 +233,7 @@ impl crate::Node {
             if members.is_empty() {
                 continue;
             }
+            let chain = self.whole_replica(&faulted_ledger_id).await;
             let updates = self
                 .fetch_all_ledger_updates_paginated(&faulted_ledger_id)
                 .await;

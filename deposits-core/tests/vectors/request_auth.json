@@ -1,4 +1,5 @@
-{"operator": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", "cases": [
+{"asked_by_the_operator": ["cosign_invoice", "cosign_offer", "cosign_update"],
+ "operator": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", "cases": [
   {"name": "the operator's key", "sender": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", "v": null, "va": null, "operators": true},
   {"name": "a key alone", "sender": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", "v": null, "va": null, "operators": false},
   {"name": "a key the operator's attests", "sender": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", "v": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", "va": "0ac722485f6885dfe7cef194c00a69b02a6a90d185a0a8c791324938c1fd79b7c5353e9442f3e121d34989bc6aa52ca39b9080d29a28ee847cb1ec93eceaa9f8", "operators": true},

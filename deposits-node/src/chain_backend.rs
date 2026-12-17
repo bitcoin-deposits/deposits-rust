@@ -159,6 +159,16 @@ pub trait ChainBackend: Send + Sync {
         scan_from_height: u32,
     ) -> Result<Option<Transaction>, Error>;
 
+    /// The unconfirmed transaction that spends `outpoint`, if any: for backends whose
+    /// [`Self::find_spending_tx`] reads the mempool, that.
+    fn unconfirmed_spend(
+        &self,
+        outpoint: &OutPoint,
+        script: &Script,
+    ) -> Result<Option<Transaction>, Error> {
+        self.find_spending_tx(outpoint, script, self.get_tip_height()?)
+    }
+
     /// How far the chain behind this backend is, where it says: `None` from one that does not.
     fn chain_state(&self) -> Result<Option<ChainState>, Error> {
         self.get_tip_height().map(|_| None)
@@ -204,6 +214,16 @@ pub trait ChainBackend: Send + Sync {
             },
             None => Ok(ConfirmedSpend::SpentBefore(scan_from)),
         }
+    }
+
+    /// Whether a block holds a spend of `outpoint`, for a caller that does not need to know which:
+    /// [`Self::confirmed_spend`], where a backend that answers that by reading blocks reads none.
+    fn spent_in_a_block(
+        &self,
+        outpoint: &OutPoint,
+        script: &Script,
+    ) -> Result<ConfirmedSpend, Error> {
+        self.confirmed_spend(outpoint, script, self.get_tip_height()?.saturating_sub(1008))
     }
 
     /// The height of a confirmed spend of `outpoint` in blocks `from..=to`, or

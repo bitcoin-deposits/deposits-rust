@@ -149,8 +149,9 @@ pub(crate) fn refusal_for(
                 super::acquire_binding::acquires_in(
                     &fork.history,
                     usize::MAX,
-                    super::acquire_binding::vault_at(
-                        &base.history,
+                    super::acquire_binding::replica_vault_at(
+                        &ledger_id[..64.min(ledger_id.len())],
+                        base,
                         fork.state.dispute_fork_sequence,
                     ),
                 )
@@ -216,7 +217,11 @@ pub(crate) fn pending_acquires(
                 .flatten()
                 .and_then(|b| {
                     b.read().ok().and_then(|b| {
-                        super::acquire_binding::vault_at(&b.history, l.state.dispute_fork_sequence)
+                        super::acquire_binding::replica_vault_at(
+                            &k[..64],
+                            &b,
+                            l.state.dispute_fork_sequence,
+                        )
                     })
                 })
         };
