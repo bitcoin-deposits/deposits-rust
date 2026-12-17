@@ -29,7 +29,6 @@ pub fn standing(updates: &[SignedLedgerUpdate], ledger_id: &str) -> Result<Stand
         .cloned()
         .collect();
     let ledger = ledger_of_authentic(&of_it, ledger_id)?;
-    let x = |k: &PublicKey| k.x_only_public_key().0;
     let operator = x(&ledger.state.operator_key);
     // The last of the chain that is the operator's own: a member's fork longer than its operator's
     // branch is followed until somebody acquires, and what the operator signed is then not on it.
@@ -38,20 +37,42 @@ pub fn standing(updates: &[SignedLedgerUpdate], ledger_id: &str) -> Result<Stand
         .iter()
         .rfind(|u| x(&u.operator_id) == operator)
         .map_or(0, |u| u.sequence_number);
-    let by_operator = || of_it.iter().filter(|u| x(&u.operator_id) == operator);
-    let beyond = by_operator()
-        .filter(|u| u.sequence_number > last)
+    let beyond = of_it
+        .iter()
+        .filter(|u| x(&u.operator_id) == operator && u.sequence_number > last)
         .map(|u| u.sequence_number)
         .min()
         .map(|seq| {
             format!("its operator signed an update at seq {seq}, which is not on the chain read")
         });
+    let twice = signed_twice(&ledger, &of_it)
+        .map(|seq| format!("its operator signed two updates at seq {seq}"));
+    let custodian = taken_over(&ledger).map(|_| ledger.state.operator_key);
+    Ok(Standing {
+        open_end: twice.or(beyond),
+        disputers: disputers(&ledger, &of_it),
+        ledger,
+        custodian,
+    })
+}
+
+fn x(k: &PublicKey) -> bitcoin::secp256k1::XOnlyPublicKey {
+    k.x_only_public_key().0
+}
+
+fn op(u: &SignedLedgerUpdate) -> Option<LedgerOperation> {
+    LedgerOperation::tlv_decode(&u.message).ok()
+}
+
+/// Where on `ledger`'s chain its operator signed another update too, by `authentic`, the ones read.
+pub fn signed_twice(ledger: &Ledger, authentic: &[SignedLedgerUpdate]) -> Option<u64> {
+    let operator = x(&ledger.state.operator_key);
     // Once over each: anybody can make either long.
     let mut wrote: HashMap<(u64, [u8; 32]), Vec<&SignedLedgerUpdate>> = HashMap::new();
-    for u in by_operator() {
+    for u in authentic.iter().filter(|u| x(&u.operator_id) == operator) {
         wrote.entry((u.sequence_number, u.previous_hash)).or_default().push(u);
     }
-    let twice = ledger
+    ledger
         .history
         .iter()
         .filter(|u| x(&u.operator_id) == operator)
@@ -59,16 +80,23 @@ pub fn standing(updates: &[SignedLedgerUpdate], ledger_id: &str) -> Result<Stand
             let beside = wrote.get(&(u.sequence_number, u.previous_hash));
             beside.into_iter().flatten().any(|o| o.message != u.message)
         })
-        .map(|u| format!("its operator signed two updates at seq {}", u.sequence_number));
+        .map(|u| u.sequence_number)
+}
 
-    let op = |u: &SignedLedgerUpdate| LedgerOperation::tlv_decode(&u.message).ok();
-    let taken_over = ledger
+/// The sequence at which `ledger` last changed hands.
+fn taken_over(ledger: &Ledger) -> Option<u64> {
+    ledger
         .history
         .iter()
         .rfind(|u| matches!(op(u), Some(LedgerOperation::DisputeAcquire { .. })))
-        .map(|u| u.sequence_number);
+        .map(|u| u.sequence_number)
+}
+
+/// The seated members of `ledger` that dispute it, by `authentic`, the updates read of it.
+pub fn disputers(ledger: &Ledger, authentic: &[SignedLedgerUpdate]) -> Vec<PublicKey> {
+    let taken_over = taken_over(ledger);
     let mut disputers: Vec<PublicKey> = Vec::new();
-    for u in &of_it {
+    for u in authentic {
         let Some(LedgerOperation::DisputeEnter { last_valid_sequence, .. }) = op(u) else {
             continue;
         };
@@ -85,11 +113,5 @@ pub fn standing(updates: &[SignedLedgerUpdate], ledger_id: &str) -> Result<Stand
             }
         }
     }
-    let custodian = taken_over.map(|_| ledger.state.operator_key);
-    Ok(Standing {
-        open_end: twice.or(beyond),
-        ledger,
-        disputers,
-        custodian,
-    })
+    disputers
 }

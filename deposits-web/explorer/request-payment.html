@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-h1lze1MrnhJ7jULl0Xx4UWOCzIz5HC1+fZc1jh0NelE='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-p6JmIJ7j/cyzFUyyx/WyAQ8+69R+QM8Y3d5/0gZAuzY=' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Request to Pay · deposits</title>
   <style>
@@ -101,7 +101,7 @@
 
 <script type="module">
 import qrcode from './vendor/qrcode-generator.js';
-import { parseTlv, b64ToBytes, bytesToHex } from './shared.js';
+import { parseTlv, b64ToBytes, bytesToHex, nostrFetchWhole } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
 const qp = new URLSearchParams(location.hash.replace(/^#/, '') || location.search);
@@ -194,8 +194,13 @@ async function generate() {
   if (!Number.isInteger(amount) || amount <= 0) return showError('Enter an amount in sats.');
 
   const btn = $('gen');
-  btn.disabled = true; btn.textContent = 'Requesting invoice…';
+  btn.disabled = true;
   try {
+    // What is on the ledger before the invoice is made did not pay it: so its chain comes first.
+    btn.textContent = 'Reading the ledger…';
+    const chain = follow(toHexLedger(ledger));
+    const after = await Promise.race([chain.advance(), new Promise(r => setTimeout(r, CHAIN_WAIT_MS, null))]);
+    btn.textContent = 'Requesting invoice…';
     const params = new URLSearchParams({ ledger, deposit, amount_sats: String(amount) });
     if (message) params.set('message', message);
     if (relay) params.set('relay', relay);
@@ -205,7 +210,7 @@ async function generate() {
       throw new Error(data.reason || data.error || `request failed (${resp.status})`);
     }
     const ph = (data.attestations && data.attestations.payment_hash) || null;
-    showInvoice(data.pr, amount, message, deposit, ph);
+    showInvoice(data.pr, amount, message, deposit, ph, chain, after);
   } catch (e) {
     showError(e.message || String(e));
   } finally {
@@ -214,7 +219,7 @@ async function generate() {
 }
 
 let currentInvoice = '';
-function showInvoice(pr, amountSats, message, deposit, paymentHash) {
+function showInvoice(pr, amountSats, message, deposit, paymentHash, chain, after) {
   currentInvoice = pr;
   $('r-amt').textContent = '₿ ' + amountSats.toLocaleString() + ' sat';
   $('r-for').textContent = message ? '“' + message + '”' : '';
@@ -223,14 +228,65 @@ function showInvoice(pr, amountSats, message, deposit, paymentHash) {
   renderQR($('qr'), pr);
   $('form').style.display = 'none';
   $('result').classList.add('show');
-  watchPayment(deposit, paymentHash, amountSats * 1000);
+  watchPayment(deposit, paymentHash, amountSats * 1000, chain, after);
 }
 
 // ── Payment detection ──────────────────────────────────────────────
 // When the invoice is paid the operator commits an InvoiceCredit (op type 30)
 // on the ledger, tagged with our deposit id and carrying the payment_hash
-// (TLV tag 14). Watch the relay for it and say that one was published.
-let ws = null, watching = false, watchTimer = null;
+// (TLV tag 14). Anyone can publish one that looks like it, so "paid" is said only of a credit on the
+// ledger's own chain: verified by deposits-audit's wasm from its first update before the invoice was
+// made, and followed from that tip (deposits_audit::follow).
+let ws = null, watching = null, watchTimer = null;
+
+// How long an invoice waits for the chain. Without it the page never says "paid".
+const CHAIN_WAIT_MS = 8000;
+const HOW_TO_CHECK = 'Before you hand anything over, look at the balance in the wallet that holds this deposit.';
+
+let wasm = null;
+const loadWasm = () => wasm ||= import('./wasm/deposits_audit_wasm.js').then(async (m) => { await m.default(); return m; });
+
+const chains = new Map();  // one per ledger: the second invoice finds it verified
+function follow(ledger) {
+  if (!chains.has(ledger)) chains.set(ledger, newChain(ledger));
+  return chains.get(ledger);
+}
+function newChain(ledger) {
+  let verified = null, tip = null, why = null, running = Promise.resolve();
+  const read = async (more) => {
+    const { events, finished } = await nostrFetchWhole(RELAY_URL, { kinds: [9100], '#d': [ledger.slice(0, 16)], ...more });
+    // Every signature is checked: a few at a time, or the page stands still.
+    for (let i = 0; i < events.length; i += 10) {
+      verified.add(JSON.stringify(events.slice(i, i + 10).map(e => e.content)));
+      await new Promise(r => setTimeout(r));
+    }
+    return finished;
+  };
+  const step = async () => {
+    if (!ledger || why) return null;
+    try {
+      if (tip === null) {
+        verified ||= new (await loadWasm()).Follow(ledger);
+        if (!await read({})) return null;
+      }
+      for (let from; from === undefined || from !== tip;) {
+        if (tip !== null) await read({ '#n': Array.from({ length: 50 }, (_, i) => String(tip + 1 + i)) });
+        const r = JSON.parse(verified.tip());
+        // One whose operator signed twice, or that a member disputes, gets no other word later.
+        if (r.error) { if (tip !== null || /signed two|dispute/.test(r.error)) why = r.error; return null; }
+        from = tip; tip = r.tip;
+      }
+      return tip;
+    } catch { return null; }
+  };
+  return {
+    // The verified tip as far as the relay shows it now, or null.
+    advance: () => (running = running.then(step)),
+    paid: (deposit, hash, msats, after) => JSON.parse(verified.paid(deposit.toLowerCase(), hash, msats, after)).paid,
+    refused: () => why,
+  };
+}
+if (ctxLedger) follow(ctxLedger).advance();
 
 function decodeCredit(content) {
   try {
@@ -246,7 +302,7 @@ function decodeCredit(content) {
     return { ph, amt };
   } catch { return null; }
 }
-window.__rp = { decodeCredit, creditPublished, watchPayment };  // exposed for tests
+window.__rp = { decodeCredit, watchPayment, follow };  // exposed for tests
 
 function setWaiting() {
   $('status').className = 'status';
@@ -256,25 +312,48 @@ function setWaiting() {
 // Not "paid": anyone who has the invoice can publish such an event, the payer first of all, and this
 // page does not check who signed it. The invoice stays: it may yet be paid.
 function creditPublished() {
-  stopWatch();
   $('status').className = 'status';
-  $('status').textContent = 'A credit for this invoice was published. It is NOT verified here, and anyone can publish one. Look at the balance in the wallet that holds this deposit before you hand anything over.';
+  $('status').textContent = 'A credit for this invoice was published. It is NOT verified here, and anyone can publish one. ' + HOW_TO_CHECK;
+}
+
+function setPaid(seq) {
+  stopWatch();
+  $('status').className = 'status paid';
+  $('status').textContent = `Paid: the ledger's quorum signed for it, in update ${seq}.`;
+  $('qr-wrap').style.display = 'none'; $('r-invoice').style.display = 'none'; $('copy').style.display = 'none';
+}
+
+function setUnverifiable(why) {
+  $('status').className = 'status';
+  $('status').textContent = `This page cannot say whether the invoice gets paid: ${why}. ` + HOW_TO_CHECK;
 }
 
 function stopWatch() {
-  watching = false;
+  watching = null;
   if (watchTimer) { clearTimeout(watchTimer); watchTimer = null; }
   if (ws) { try { ws.close(); } catch {} ws = null; }
 }
 
-function watchPayment(deposit, paymentHash, amountMsats) {
+function watchPayment(deposit, paymentHash, amountMsats, chain = null, after = null) {
   stopWatch();
-  watching = true;
-  setWaiting();
+  const me = watching = {};
+  const verifiable = chain && after !== null && !!paymentHash;
+  const unverifiable = () => setUnverifiable(chain?.refused() || "the ledger's chain was not verified before it was made");
+  if (verifiable) setWaiting(); else unverifiable();
+  const check = async () => {
+    if (!verifiable || watching !== me) return;
+    await chain.advance();
+    if (watching !== me) return;
+    if (chain.refused()) { stopWatch(); return unverifiable(); }
+    const seq = chain.paid(deposit, paymentHash.toLowerCase(), amountMsats, after);
+    if (seq !== null) setPaid(seq);
+  };
+  const again = async () => { await check(); if (watching === me) setTimeout(again, 10_000); };
+  again();
   watchTimer = setTimeout(stopWatch, 20 * 60 * 1000);  // don't watch forever
   const sub = 'rp' + Math.random().toString(36).slice(2, 8);
   const connect = () => {
-    if (!watching) return;
+    if (watching !== me) return;
     try { ws = new WebSocket(RELAY_URL); } catch { return; }
     ws.onopen = () => {
       const since = Math.floor(Date.now() / 1000) - 60;
@@ -287,10 +366,10 @@ function watchPayment(deposit, paymentHash, amountMsats) {
         const c = decodeCredit(d[2].content);
         if (!c) return;
         // An equal amount says nothing: without a payment hash there is nothing to look for.
-        if (paymentHash && c.ph === paymentHash.toLowerCase()) creditPublished();
+        if (paymentHash && c.ph === paymentHash.toLowerCase() && watching === me) { creditPublished(); check(); }
       } catch {}
     };
-    ws.onclose = () => { if (watching) setTimeout(connect, 3000); };
+    ws.onclose = () => { if (watching === me) setTimeout(connect, 3000); };
     ws.onerror = () => { try { ws.close(); } catch {} };
   };
   connect();

@@ -1,4 +1,82 @@
 /**
+ * `deposits_audit::follow::Follow`: whether an invoice was paid, by the ledger's verified chain. What may
+ * fail is answered as JSON with an `error`.
+ */
+export class Follow {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        FollowFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_follow_free(ptr, 0);
+    }
+    /**
+     * A few at a time: each one's signatures are checked here.
+     * @param {string} updates_b64_json
+     */
+    add(updates_b64_json) {
+        const ptr0 = passStringToWasm0(updates_b64_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.follow_add(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {string} ledger_id
+     */
+    constructor(ledger_id) {
+        const ptr0 = passStringToWasm0(ledger_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.follow_new(ptr0, len0);
+        this.__wbg_ptr = ret >>> 0;
+        FollowFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * `{"tip": seq, "paid": seq or null}`: the credit after the update `after` that paid the invoice.
+     * @param {string} deposit_id
+     * @param {string} payment_hash
+     * @param {number} amount_msats
+     * @param {number} after
+     * @returns {string}
+     */
+    paid(deposit_id, payment_hash, amount_msats, after) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(deposit_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(payment_hash, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.follow_paid(this.__wbg_ptr, ptr0, len0, ptr1, len1, amount_msats, after);
+            deferred3_0 = ret[0];
+            deferred3_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * `{"tip": seq}` of the verified chain.
+     * @returns {string}
+     */
+    tip() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.follow_tip(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+}
+if (Symbol.dispose) Follow.prototype[Symbol.dispose] = Follow.prototype.free;
+
+/**
  * Audit the ledger `ledger_id` (hex) from its base64 TLV update blobs.
  *
  * `updates_b64_json` is a JSON array of base64 strings (the `content` field of
@@ -78,6 +156,9 @@ export function start() {
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
+        __wbg___wbindgen_throw_6ddd609b62940d55: function(arg0, arg1) {
+            throw new Error(getStringFromWasm0(arg0, arg1));
+        },
         __wbg_error_a5341831b794ff51: function(arg0, arg1) {
             console.error(getStringFromWasm0(arg0, arg1));
         },
@@ -96,6 +177,10 @@ function __wbg_get_imports() {
         "./deposits_audit_wasm_bg.js": import0,
     };
 }
+
+const FollowFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_follow_free(ptr >>> 0, 1));
 
 function getStringFromWasm0(ptr, len) {
     ptr = ptr >>> 0;

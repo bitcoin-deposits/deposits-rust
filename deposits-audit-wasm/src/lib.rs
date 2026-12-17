@@ -56,6 +56,49 @@ pub fn deposits(ledger_id: &str, updates_b64_json: &str) -> String {
     serde_json::to_string(&rows).unwrap_or_else(|e| format!("{{\"error\":\"{}\"}}", e))
 }
 
+/// `deposits_audit::follow::Follow`: whether an invoice was paid, by the ledger's verified chain. What may
+/// fail is answered as JSON with an `error`.
+#[wasm_bindgen]
+pub struct Follow(deposits_audit::follow::Follow);
+
+#[wasm_bindgen]
+impl Follow {
+    #[wasm_bindgen(constructor)]
+    pub fn new(ledger_id: &str) -> Follow {
+        Follow(deposits_audit::follow::Follow::new(ledger_id))
+    }
+
+    /// A few at a time: each one's signatures are checked here.
+    pub fn add(&mut self, updates_b64_json: &str) {
+        if let Ok(blobs) = serde_json::from_str::<Vec<String>>(updates_b64_json) {
+            self.0.add_base64(&blobs);
+        }
+    }
+
+    /// `{"tip": seq}` of the verified chain.
+    pub fn tip(&mut self) -> String {
+        match self.0.tip() {
+            Ok(tip) => serde_json::json!({ "tip": tip }).to_string(),
+            Err(why) => serde_json::json!({ "error": why }).to_string(),
+        }
+    }
+
+    /// `{"tip": seq, "paid": seq or null}`: the credit after the update `after` that paid the invoice.
+    pub fn paid(&mut self, deposit_id: &str, payment_hash: &str, amount_msats: f64, after: f64) -> String {
+        let invoice = deposits_audit::follow::Invoice {
+            deposit_id,
+            payment_hash,
+            amount_msats: amount_msats as u64,
+            after: after as u64,
+        };
+        let paid = self.0.paid(&invoice);
+        match paid.and_then(|paid| Ok((paid, self.0.tip()?))) {
+            Ok((paid, tip)) => serde_json::json!({ "tip": tip, "paid": paid }).to_string(),
+            Err(why) => serde_json::json!({ "error": why }).to_string(),
+        }
+    }
+}
+
 /// Version marker so the explorer can confirm the wasm module loaded.
 #[wasm_bindgen]
 pub fn audit_version() -> String {

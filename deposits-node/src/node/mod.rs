@@ -905,6 +905,8 @@ mod ln_settle_tests;
 #[cfg(test)]
 mod bridge_tests;
 #[cfg(test)]
+mod invoice_chain_tests;
+#[cfg(test)]
 mod rung_finality_tests;
 #[cfg(test)]
 mod ln_credit_tests;

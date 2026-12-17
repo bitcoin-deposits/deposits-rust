@@ -354,9 +354,6 @@ fn conforming_until(
     chain: &[crate::SignedLedgerUpdate],
 ) -> Result<(crate::ledger::Ledger, Option<Broke>), String> {
     use crate::ledger::{Ledger, LedgerRole};
-    use crate::messages::LedgerOperation;
-    use crate::tlv::TlvDecode;
-    let authorizer = crate::dep16::Dep16Authorizer::new();
     let mut ledger = Ledger::new(
         operator,
         reserves.to_string(),
@@ -365,39 +362,79 @@ fn conforming_until(
         genesis_block,
     );
     for update in chain {
-        let seq = update.sequence_number;
-        let op = LedgerOperation::tlv_decode(&update.message)
-            .map_err(|e| format!("seq {seq}: does not decode: {e:?}"))?;
-        let ctx = deposits_protocol::types::ApplyCtx {
-            height: update.block_height,
-            seq,
-            hash: update.chain_hash(),
-        };
-        let (next, violations) = deposits_protocol::types::with_apply_ctx(ctx, || {
-            ledger
-                .state
-                .apply_with_verifier(&op, &authorizer, update.block_height)
-        })
-        .map_err(|e| format!("seq {seq}: the chain does not replay: {e}"))?;
-        if let Some(v) = violations
-            .iter()
-            .find(|v| deposits_protocol::fraud::proves_non_conformance(v))
-        {
-            tracing::warn!(
-                "ledger {}...: seq {seq} breaks a rule ({v}); it and what follows are not read",
-                &hex::encode(update.ledger_id)[..16]
-            );
-            return Ok((ledger, Some((update.chain_hash(), seq, v.to_string()))));
+        if let Some(rule) = apply_next(&mut ledger, update)? {
+            return Ok((ledger, Some((update.chain_hash(), update.sequence_number, rule))));
         }
-        ledger.state = next;
-        ledger.state.sequence = seq;
-        ledger.state.chain_tip_hash = update.chain_hash();
-        if matches!(op, LedgerOperation::QuorumBegin { .. }) {
-            ledger
-                .state
-                .note_quorum_begin(update.block_height, seq, update.content_hash);
-        }
-        ledger.history.push(update.clone());
     }
     Ok((ledger, None))
+}
+
+/// `ledger` with `update`, which follows its last, applied; or, unchanged, the rule that breaks.
+fn apply_next(
+    ledger: &mut crate::ledger::Ledger,
+    update: &crate::SignedLedgerUpdate,
+) -> Result<Option<String>, String> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    let seq = update.sequence_number;
+    let op = LedgerOperation::tlv_decode(&update.message)
+        .map_err(|e| format!("seq {seq}: does not decode: {e:?}"))?;
+    let ctx = deposits_protocol::types::ApplyCtx {
+        height: update.block_height,
+        seq,
+        hash: update.chain_hash(),
+    };
+    let authorizer = crate::dep16::Dep16Authorizer::new();
+    let (next, violations) = deposits_protocol::types::with_apply_ctx(ctx, || {
+        ledger.state.apply_with_verifier(&op, &authorizer, update.block_height)
+    })
+    .map_err(|e| format!("seq {seq}: the chain does not replay: {e}"))?;
+    if let Some(v) = violations
+        .iter()
+        .find(|v| deposits_protocol::fraud::proves_non_conformance(v))
+    {
+        tracing::warn!(
+            "ledger {}...: seq {seq} breaks a rule ({v}); it and what follows are not read",
+            &hex::encode(update.ledger_id)[..16]
+        );
+        return Ok(Some(v.to_string()));
+    }
+    ledger.state = next;
+    ledger.state.sequence = seq;
+    ledger.state.chain_tip_hash = update.chain_hash();
+    if matches!(op, LedgerOperation::QuorumBegin { .. }) {
+        ledger.state.note_quorum_begin(update.block_height, seq, update.content_hash);
+    }
+    ledger.history.push(update.clone());
+    Ok(None)
+}
+
+/// `ledger`, a verified chain, followed from its tip as far as `authentic`, the updates read of it
+/// since, carries it: each asked what a replica asks before it takes one, and judged by the rules. A
+/// member's dispute is not followed ([`crate::standing::disputers`]).
+pub fn follow(ledger: &mut crate::ledger::Ledger, authentic: &[crate::SignedLedgerUpdate]) {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    let mut after: std::collections::HashMap<[u8; 32], Vec<&crate::SignedLedgerUpdate>> =
+        std::collections::HashMap::new();
+    for u in authentic {
+        after.entry(u.previous_hash).or_default().push(u);
+    }
+    while let Some(last) = ledger.history.last() {
+        let (tip, seq, by) = (last.chain_hash(), last.sequence_number + 1, last.operator_id);
+        let next = after.remove(&tip).into_iter().flatten().find(|u| {
+            let enters = matches!(
+                LedgerOperation::tlv_decode(&u.message),
+                Ok(LedgerOperation::DisputeEnter { .. })
+            );
+            !enters
+                && u.sequence_number == seq
+                && u.ledger_id == ledger.history[0].ledger_id
+                && crate::acceptance::may_follow(&ledger.state, Some(by), u).is_ok()
+        });
+        match next.map(|u| apply_next(ledger, u)) {
+            Some(Ok(None)) => {}
+            _ => return,
+        }
+    }
 }

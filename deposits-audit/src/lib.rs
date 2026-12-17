@@ -9,6 +9,8 @@
 //! The balance arithmetic is NOT reimplemented here; it lives in `deposits-core`'s `LedgerState`,
 //! so the CLI and the browser (via `deposits-audit-wasm`) produce identical numbers.
 
+pub mod follow;
+
 use deposits_core::messages::LedgerOperation;
 use deposits_core::standing::standing;
 use deposits_core::{LedgerState, SignedLedgerUpdate, TlvDecode};

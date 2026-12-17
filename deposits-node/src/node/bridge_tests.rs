@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const RES: u64 = 200_000_000;
-const START: u64 = 50_000_000;
+pub(super) const START: u64 = 50_000_000;
 const X: u64 = 4_000_000;
 
 /// A bridge process: its own runtime, so that killing it stops everything it had running.
@@ -91,7 +91,7 @@ async fn until(what: &str, secs: u64, f: impl Fn() -> bool) {
 }
 
 /// `c` with a deposit of `owner`'s that holds `START`, as its quorum cosigned it.
-fn funded(c: &mut Chain, by: &Keypair, owner: &Keypair, all: &[&Keypair]) -> [u8; 16] {
+pub(super) fn funded(c: &mut Chain, by: &Keypair, owner: &Keypair, all: &[&Keypair]) -> [u8; 16] {
     let descriptor = format!("pk({})", owner.public_key());
     let deposit_id = deposits_core::compute_deposit_id(&descriptor);
     let after = |balance_after| {
