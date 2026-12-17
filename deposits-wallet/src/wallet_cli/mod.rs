@@ -103,6 +103,7 @@ pub fn print_usage(program: &str) {
     eprintln!("  offer <alias> <sats>             Request an on-chain funding address");
     eprintln!("  make_invoice <alias> <sats>      Get a BOLT11 invoice to fund via Lightning");
     eprintln!("  spread <total> [--count N]       Open + offer across N discovered operators");
+    eprintln!("                                   (different ledgers can belong to one person)");
     eprintln!();
     eprintln!("Outgoing payments:");
     eprintln!("  pay_invoice <alias> <bolt11>     Pay a BOLT11 from a deposit");
