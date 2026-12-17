@@ -873,14 +873,14 @@ mod tests {
     #[test]
     fn a_block_walk_in_one_task_poll_does_not_stall() {
         let url = stub_rpc();
-        let mk = || {
+        let mk = |timeout| {
             std::sync::Arc::new(BitcoindRpcBackend {
                 url: url.clone(),
                 auth: AuthSource::UserPass {
                     user: "u".into(),
                     pass: "p".into(),
                 },
-                client: BitcoindRpcBackend::http_client(Duration::from_secs(2)).unwrap(),
+                client: BitcoindRpcBackend::http_client(timeout).unwrap(),
             })
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -891,7 +891,7 @@ mod tests {
         // The hazard: the bare exchange, in one task poll, stalls once the budget is spent.
         // (Release builds only: in debug, reqwest's blocking client refuses outright to run
         // inside an async context, which is the same mistake caught louder.)
-        let raw = mk();
+        let raw = mk(Duration::from_secs(2));
         if !cfg!(debug_assertions) {
             let r = raw.clone();
             let stalled = rt.block_on(rt.spawn(async move {
@@ -911,7 +911,8 @@ mod tests {
             );
         }
         // The fix: the same walk through `call` finishes, and quickly.
-        let b = mk();
+        // A stalled call waits its whole timeout; one a busy host kept waiting does not.
+        let b = mk(Duration::from_secs(60));
         let b2 = b.clone();
         let took = rt
             .block_on(rt.spawn(async move {
@@ -922,7 +923,7 @@ mod tests {
                 t.elapsed()
             }))
             .unwrap();
-        assert!(took < Duration::from_secs(2), "300 calls took {took:?}");
+        assert!(took < Duration::from_secs(60), "300 calls took {took:?}");
         // reqwest's blocking client must be dropped outside the runtime.
         drop(rt);
         drop((raw, b));

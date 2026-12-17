@@ -40,6 +40,8 @@ pub(crate) struct FakeChain {
     pub hidden: Mutex<std::collections::HashSet<Txid>>,
     /// Transactions it fails to look up: an error, where a hidden one is unknown.
     pub unread: Mutex<std::collections::HashSet<Txid>>,
+    /// Which of several equal worlds it is the chain of: its coins are its own.
+    pub world: std::sync::atomic::AtomicU32,
     /// How many of its lookups in a hundred fail, as they happen to come.
     pub flaky: std::sync::atomic::AtomicU32,
     /// How many headers it holds of blocks it has not got: it is syncing.
@@ -104,6 +106,9 @@ impl FakeChain {
             lock_time: bitcoin::absolute::LockTime::from_consensus(n),
             input: vec![bitcoin::TxIn {
                 previous_output: OutPoint::new(Txid::from_byte_array([0xee; 32]), n),
+                sequence: bitcoin::Sequence(
+                    u32::MAX - self.world.load(std::sync::atomic::Ordering::Relaxed),
+                ),
                 ..Default::default()
             }],
             output: vec![TxOut {
@@ -562,6 +567,7 @@ impl TestNet {
             block_reads: Default::default(),
             script_scans: Default::default(),
             broadcasts: Default::default(),
+            world: Default::default(),
             flaky: Default::default(),
             ahead: Default::default(),
             missing: Default::default(),

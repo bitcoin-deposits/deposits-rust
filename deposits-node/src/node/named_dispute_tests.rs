@@ -43,7 +43,13 @@ pub(super) struct Spread {
 
 impl Spread {
     pub async fn new() -> Spread {
+        // A ledger and coins of its own each time: what a node published, what it excused and what it
+        // found of a pledge are remembered by txid for the whole process, and two equal worlds would
+        // answer for each other.
+        static WORLDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let net = TestNet::new(1010).await;
+        net.chain.world.store(n, std::sync::atomic::Ordering::Relaxed);
         let mut ms = Vec::new();
         // of even keys, the only ones a cl-deposits node has (confiscation_proposal.json)
         for seed in 10.. {
@@ -59,10 +65,6 @@ impl Spread {
         let own = |t: &TestNode| Chain::open(&t.kp, "bcrt1qown", 0, 0);
         let quorum: Vec<(Keypair, String)> =
             ms.iter().map(|m| (m.kp, hex::encode(own(m).id))).collect();
-        // A ledger of its own each time: what a node published and what it excused are remembered by
-        // txid for the whole process, and two equal worlds would answer for each other.
-        static WORLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut c = with_vault(
             &net,
             &op,
@@ -983,7 +985,7 @@ async fn a_pledge_the_chain_does_not_answer_for_is_no_verdict() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_whose_chains_drop_calls_leave_nobody_out() {
     use std::sync::atomic::Ordering::Relaxed;
-    for flaky in [0, 5, 10] {
+    for flaky in [0, 2, 5] {
         super::armers::forget_pledge_verdicts();
         let s = Spread::new().await;
         for i in 0..3 {

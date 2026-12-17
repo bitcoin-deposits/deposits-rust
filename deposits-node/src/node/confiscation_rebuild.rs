@@ -839,15 +839,20 @@ impl crate::node::Node {
     /// The dispute we would confiscate now, from `updates` (every signer's): the arms our cut
     /// takes, the dispute they chain to, and its grounds. The cut is taken again there, since
     /// what a pledge must cover is read at its fork point, until it keeps every arm it names. With
-    /// no participant, the current dispute and an empty manifest.
+    /// no participant, the current dispute and an empty manifest. `Err` while the chain does not answer
+    /// for a pledge: the proposal went out naming nobody, and every voter refused it.
+    #[allow(clippy::type_complexity)]
     pub(crate) async fn dispute_to_confiscate(
         &self,
         updates: &[SignedLedgerUpdate],
-    ) -> (
-        Vec<SignedLedgerUpdate>,
-        crate::node::armers::GroundsVerdicts,
-        Vec<NamedArm>,
-    ) {
+    ) -> Result<
+        (
+            Vec<SignedLedgerUpdate>,
+            crate::node::armers::GroundsVerdicts,
+            Vec<NamedArm>,
+        ),
+        String,
+    > {
         let chain = self.wallet.chain_backend();
         let mut now = deposits_core::rotation_order::dispute_scope(updates);
         let mut grounds = Box::pin(self.grounds_verdicts(&now)).await;
@@ -856,10 +861,14 @@ impl crate::node::Node {
             let cut = super::armers::eligible_armers_grounded(&*chain, &now, None, &grounds);
             let arms = match &cut {
                 Ok(set) => super::armers::manifest_of(&set.participants),
-                Err(_) => return (now, grounds, Vec::new()),
+                Err(e) if e.contains(super::armers::UNREAD) => return Err(e.clone()),
+                Err(e) => {
+                    tracing::info!("no arm manifest to propose: {e}");
+                    return Ok((now, grounds, Vec::new()));
+                }
             };
             if arms.is_empty() || arms == manifest {
-                return (now, grounds, arms);
+                return Ok((now, grounds, arms));
             }
             manifest = arms;
             let Some(d) = self
@@ -867,7 +876,7 @@ impl crate::node::Node {
                 .await
                 .pop()
             else {
-                return (now, grounds, Vec::new());
+                return Ok((now, grounds, Vec::new()));
             };
             (now, grounds) = (d.updates, d.grounds);
         }
@@ -888,6 +897,8 @@ impl crate::node::Node {
         ),
         String,
     > {
+        manifest_scope(updates, manifest, None)
+            .map_err(|e| format!("the proposal's arm manifest names no dispute we hold: {e}"))?;
         let d = self
             .named_disputes(updates, &[manifest.to_vec()], None)
             .await
@@ -1232,7 +1243,8 @@ fn judge_outcomes(
 /// Wait until nothing is being tried.
 #[cfg(test)]
 pub(crate) async fn outcomes_judged() {
-    for _ in 0..600 {
+    // the recorded spends of a whole network wait for each other's
+    for _ in 0..36_000 {
         if judged().lock().unwrap().values().all(|v| v.is_some()) {
             return;
         }

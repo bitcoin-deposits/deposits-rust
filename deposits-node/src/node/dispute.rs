@@ -4297,7 +4297,13 @@ impl Node {
             // Of those, the ones our own arm set chains to give the fork point (§Arm manifests): what
             // every voter checks and every judge rebuilds from the manifest we send.
             let (paginated_updates, grounds, manifest) =
-                self.dispute_to_confiscate(&paginated_updates).await;
+                match self.dispute_to_confiscate(&paginated_updates).await {
+                    Ok(dispute) => dispute,
+                    Err(e) => {
+                        tracing::warn!("not confiscating {ledger_prefix} yet: {e}");
+                        continue;
+                    }
+                };
 
             // Extract DisputeArmed participants, quorum members, and reserves info.
             //
