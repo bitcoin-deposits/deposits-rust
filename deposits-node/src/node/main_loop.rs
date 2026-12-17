@@ -631,7 +631,7 @@ impl Node {
             // continuity; genesis by the LedgerOpen's operator), over the updates whose operator
             // signature verifies. This was a copy of that walk with neither check, so a deeper
             // forged or stranger-signed branch was imported on first join.
-            let (updates, dropped) = drop_unverified(updates);
+            let (updates, dropped) = drop_unverified_off(updates).await;
             if dropped > 0 {
                 tracing::warn!(
                     "auto_import_joined_ledgers {}...: dropped {} update(s) whose operator \
@@ -907,6 +907,48 @@ impl Node {
             .any(|(v, c)| super::acquire_binding::binds(v, c))
     }
 
+    /// Whether a backward walk that has come `down_to` (created_at) is below anything new to us.
+    /// The operator made the update after our tip, anchored at `tip_height`, once that block was
+    /// mined; with no such update on the relay, a member that was up to date read a deep ledger's
+    /// 50 pages to the end.
+    ///
+    /// `None`: no page can tell. Once the governing vault is spent, custody may have moved to a
+    /// winner whose branch forks off below our tip, and only `walk_reached_winner` ends the walk. So
+    /// it goes on unless our chain shows an output of our latest `QuorumBegin` unspent: a recorded
+    /// rotation that is not on the chain, a vault we do not know and a chain source that does not
+    /// answer all count as spent. Asked after the pages were read: an acquire follows its claim.
+    pub(crate) async fn walk_passed_our_tip(
+        &self,
+        ledger_id: &str,
+        tip_height: u32,
+        down_to: u64,
+        behind: bool,
+    ) -> Option<bool> {
+        /// A block's time may be two hours ahead of its miner's clock, and the operator's clock slow.
+        const MARGIN: u64 = 3 * 3600;
+        /// The same where the relay shows later updates than the one we lack, so it exists.
+        const MARGIN_BEHIND: u64 = 24 * 3600;
+        self.remember_deep_vault(ledger_id);
+        let vault = {
+            let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+            let l = arc.read().unwrap();
+            super::acquire_binding::replica_vault_at(ledger_id, &l, u64::MAX)?
+        };
+        let chain = self.wallet.chain_backend();
+        let margin = if behind { MARGIN_BEHIND } else { MARGIN };
+        tokio::task::spawn_blocking(move || {
+            if down_to.saturating_add(margin) >= chain.block_time(tip_height).ok()?? {
+                return Some(false);
+            }
+            vault
+                .iter()
+                .any(|o| matches!(chain.is_output_unspent(&o.txid, o.vout), Ok(Some(true))))
+                .then_some(true)
+        })
+        .await
+        .ok()?
+    }
+
     /// Whether `fetched` moves custody of `ledger_id` away from `operator`, its operator as our
     /// replica `ledger_arc` has it. Under strict-lottery-v8 that asks our chain about the claims
     /// not yet judged.
@@ -963,6 +1005,12 @@ impl Node {
     /// Called when `handle_ledger_update` detects a gap between the local
     /// history and an incoming update sequence number.
     pub(crate) async fn reimport_joined_ledger(&self, ledger_id: &str) -> Result<(), Error> {
+        self.catch_up_joined_ledger(ledger_id, false).await
+    }
+
+    /// [`Self::reimport_joined_ledger`]; with `in_turn`, a deep walk waits its turn (the background
+    /// catch-up: someone waits for every other caller's).
+    async fn catch_up_joined_ledger(&self, ledger_id: &str, in_turn: bool) -> Result<(), Error> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use deposits_core::messages::LedgerOperation;
         use deposits_core::validation::LedgerExport;
@@ -996,15 +1044,16 @@ impl Node {
             }
         }
 
-        let (local_tip_seq, local_operator) = {
+        let (local_tip_seq, local_operator, local_tip_height) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
                 .get(ledger_id)
                 .map(|arc| {
                     let l = arc.read().unwrap();
-                    (l.next_sequence(), Some(l.state.operator_key))
+                    let height = l.history.last().map(|u| u.block_height);
+                    (l.next_sequence(), Some(l.state.operator_key), height)
                 })
-                .unwrap_or((0, None))
+                .unwrap_or((0, None, None))
         };
 
         // Paginate the FULL chain by walking created_at BACKWARDS. The relay
@@ -1022,14 +1071,9 @@ impl Node {
         // exactly how joined ledgers wedged. Terminate on a stall (no new
         // events), NOT on page size, so we don't depend on knowing the cap.
         let mut until_ts: Option<u64> = None;
-        let mut seen_ids: std::collections::HashSet<nostr_sdk::EventId> =
-            std::collections::HashSet::new();
-
-        let mut all_fetched: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
-        // Fetched updates whose operator signature does not verify, dropped as each page
-        // arrives (`drop_unverified`).
-        let mut dropped_unverified = 0usize;
-        let mut pages = 0u32;
+        // Its pages outlive it when it is cut short, checked: anyone can publish under the tag.
+        let mut walk = self.relay_walks.begin(ledger_id);
+        let began = std::time::Instant::now();
         let mut stalls = 0u32;
         let max_pages = Self::RELAY_FETCH_MAX_PAGES;
 
@@ -1038,7 +1082,12 @@ impl Node {
         // a 140k-update ledger, signet soak 2026-10-24); a member far behind
         // still reaches its tip in a few pages.
         let mut page_limit = Self::RELAY_FETCH_FIRST_PAGE;
+        // Until the chain has said that nothing below can matter, or that it cannot say.
+        let mut ends_at_our_tip = local_tip_height;
         loop {
+            if in_turn {
+                walk.pace().await;
+            }
             let mut filter = Filter::new()
                 .kind(Kind::Custom(crate::nostr::KIND_LEDGER_UPDATE))
                 .custom_tag(
@@ -1066,6 +1115,7 @@ impl Node {
             let mut page_count = 0usize;
             let mut fresh = 0usize;
             let mut page_updates: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
+            let mut page_ids = Vec::new();
             for event in events.iter() {
                 let event_ts = event.created_at.as_u64();
                 if page_min_ts.is_none() || event_ts < page_min_ts.unwrap() {
@@ -1074,7 +1124,8 @@ impl Node {
                 page_count += 1;
                 // Dedup across pages: the oldest-timestamp boundary events
                 // reappear on the next (inclusive `until`) query.
-                if !seen_ids.insert(event.id) {
+                page_ids.push(event.id);
+                if !walk.is_new(&event.id) {
                     continue;
                 }
                 if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
@@ -1087,11 +1138,9 @@ impl Node {
             // Before anything reads them: the tip check below, the custody-transfer detection,
             // the fast path (`apply_updates_to_ledger` checks only the chain link and the state
             // transition) and the slow path's walk all take the relay's updates as given.
-            let (verified, dropped) = drop_unverified(page_updates);
-            dropped_unverified += dropped;
-            all_fetched.extend(verified);
+            let resumed_at = walk.add(page_ids, page_updates).await;
+            let pages = walk.pages();
 
-            pages += 1;
             page_limit = (page_limit * 4).min(Self::RELAY_FETCH_PAGE_LIMIT);
             tracing::debug!(
                 "reimport_joined_ledger {}...: page {} fetched {} events ({} new, until_ts={:?}, min_ts={:?})",
@@ -1104,26 +1153,51 @@ impl Node {
             // "Reaches" means the operator's update at our next sequence, not
             // any lower one (see `reimport_reached_tip`).
             if local_operator
-                .map(|op| reimport_reached_tip(&all_fetched, local_tip_seq, &op))
+                .map(|op| reimport_reached_tip(walk.updates(), local_tip_seq, &op))
                 .unwrap_or(false)
             {
                 break;
             }
 
             // Nor does the walk go on once it holds the branch of the winner custody moved to.
-            if local_operator.is_some_and(|op| self.walk_reached_winner(ledger_id, &op, &all_fetched))
+            if local_operator.is_some_and(|op| self.walk_reached_winner(ledger_id, &op, walk.updates()))
             {
                 break;
+            }
+
+            // Nor below where the update after our tip can lie.
+            if let (Some(height), Some(down_to)) = (ends_at_our_tip, resumed_at.or(page_min_ts)) {
+                let behind = local_operator.is_some_and(|op| {
+                    (walk.updates().iter())
+                        .any(|u| u.operator_id == op && u.sequence_number > local_tip_seq)
+                });
+                match self.walk_passed_our_tip(ledger_id, height, down_to, behind).await {
+                    Some(true) => break,
+                    Some(false) => {}
+                    None => ends_at_our_tip = None,
+                }
+            }
+
+            // Down to the pages an earlier walk left: go on from where it stopped.
+            if let Some(next) = resumed_at.filter(|_| pages < max_pages) {
+                until_ts = Some(next);
+                page_limit = Self::RELAY_FETCH_PAGE_LIMIT;
+                continue;
             }
 
             // A page with no new events means we've walked the whole chain (or
             // the relay is re-serving the boundary); bail after a few stalls.
             match plan_reimport_page(fresh, page_min_ts, pages, max_pages, &mut stalls) {
                 ReimportPage::Stop => break,
-                ReimportPage::Continue { until_ts: next } => until_ts = Some(next),
+                ReimportPage::Continue { until_ts: next } => {
+                    walk.next(next);
+                    until_ts = Some(next);
+                }
             }
             tokio::task::yield_now().await;
         }
+        let pages = walk.pages();
+        let (mut all_fetched, dropped_unverified) = walk.finish();
 
         if dropped_unverified > 0 {
             tracing::warn!(
@@ -1149,11 +1223,12 @@ impl Node {
         }
 
         tracing::info!(
-            "reimport_joined_ledger {}...: fetched {} updates in {} pages (local_tip_seq={})",
+            "reimport_joined_ledger {}...: fetched {} updates in {} pages (local_tip_seq={}) in {:?}",
             &ledger_id[..16.min(ledger_id.len())],
             all_fetched.len(),
             pages,
             local_tip_seq,
+            began.elapsed(),
         );
 
         // For existing ledgers (the common case — stale set only contains known
@@ -2218,6 +2293,9 @@ impl Node {
                         node.reconcile_published_yields().await;
                         // Write-ahead: what was saved and never published goes out, as saved.
                         node.publish_pending_updates().await;
+                        if let Err(e) = node.republish_under_our_operator_key().await {
+                            tracing::warn!("our old updates under our operator key: {e}; trying again");
+                        }
                         node.stand_down_reestablished_expiry_disputes().await;
                         node.expiry_stand_down_running
                             .store(false, std::sync::atomic::Ordering::Release);
@@ -2328,10 +2406,25 @@ impl Node {
                             }
                         }
                         timed_periodic!("retry_fork_publications", node.retry_fork_publications());
-                        timed_periodic!(
-                            "auto_report_derelict_members",
-                            node.auto_report_derelict_members()
-                        );
+                        // Untimed and one pass at a time: it reads who acted to the end.
+                        {
+                            static DERELICT_RUNNING: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !DERELICT_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                let node = Arc::clone(&node);
+                                tokio::spawn(async move {
+                                    struct Done;
+                                    impl Drop for Done {
+                                        fn drop(&mut self) {
+                                            DERELICT_RUNNING
+                                                .store(false, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                    let _done = Done;
+                                    node.auto_report_derelict_members().await;
+                                });
+                            }
+                        }
                         // Untimed and one pass at a time: it reads blocks.
                         {
                             static VAULT_WATCH_RUNNING: std::sync::atomic::AtomicBool =
@@ -2589,6 +2682,7 @@ impl Node {
                         }
                     }
                     reload_step!("auto_import");
+                    self.relay_walks.expire();
 
                     // Subscribe with compacted global filters (5 filters instead of 36+ per-ledger).
                     // Per-ledger filtering happens in-process via interested_ledgers.
@@ -2739,12 +2833,15 @@ impl Node {
                                         let _done = Done(stale_id.clone());
                                         match tokio::time::timeout(
                                             std::time::Duration::from_secs(120),
-                                            node.reimport_joined_ledger(&stale_id),
+                                            node.catch_up_joined_ledger(&stale_id, true),
                                         )
                                         .await
                                         {
                                             Err(_) => {
-                                                note_relay_fetch_failure(&stale_id);
+                                                // The next goes on from the pages it left.
+                                                if !node.relay_walks.unfinished(&stale_id) {
+                                                    note_relay_fetch_failure(&stale_id);
+                                                }
                                                 tracing::error!(
                                                     "reimport_joined_ledger timed out for {}...",
                                                     &stale_id[..16.min(stale_id.len())]
@@ -3112,7 +3209,15 @@ impl Node {
                             });
                             tx
                         });
-                        if let Err(e) = tx.send(request) {
+                        if request.action == "consent_request" {
+                            // Every winner asks us at a ledger of ours, so one worker's queue
+                            // held them all behind the first that had a deep ledger to read.
+                            let (node, tx) = (Arc::clone(self), tx.clone());
+                            tokio::spawn(async move {
+                                node.follow_asker(&request).await;
+                                let _ = tx.send(request);
+                            });
+                        } else if let Err(e) = tx.send(request) {
                             tracing::warn!(
                                 "Per-ledger worker channel closed for {}...: {}",
                                 &lid[..16.min(lid.len())],
@@ -3450,27 +3555,7 @@ impl Held {
     }
 }
 
-/// `updates` less every one that is not authentic (`SignedLedgerUpdate::verify_authentic`), and
-/// how many that dropped. A reimport takes updates from the relay, where anyone can publish under
-/// a ledger's tag, and [`best_chain_from_genesis`] links on `previous_hash` and prefers the deeper
-/// branch. Fork updates signed by a disputant verify against the disputant's key, so they pass.
-///
-/// A branch validly self-signed by a stranger key (`operator_id` = the stranger) passes here too.
-/// Who may write the ledger and how many must cosign depend on its state: the walk's candidate is
-/// judged by `LedgerConformanceValidator` (`deposits_core::acceptance`), and an update it refuses
-/// is excluded and the walk re-run.
-pub(crate) fn drop_unverified(
-    updates: Vec<deposits_core::SignedLedgerUpdate>,
-) -> (Vec<deposits_core::SignedLedgerUpdate>, usize) {
-    let before = updates.len();
-    let kept: Vec<_> = updates
-        .into_iter()
-        .filter(|u| u.verify_authentic().is_ok())
-        .collect();
-    let dropped = before - kept.len();
-    (kept, dropped)
-}
-
+pub(crate) use super::relay_walk::drop_unverified_off;
 pub(crate) use deposits_core::chain::{
     best_chain_from_genesis, invalid_update_to_exclude, ledger_open_of, valid_chain_from_genesis,
 };
@@ -4027,7 +4112,7 @@ mod reimport_branch_tests {
     /// valid chain.
     #[test]
     fn a_deeper_branch_with_forged_operator_signatures_is_not_adopted() {
-        use super::drop_unverified;
+        use crate::node::relay_walk::drop_unverified;
         let g = signed_child(None, 1);
         let a = signed_child(Some(&g), 2);
         let b = signed_child(Some(&a), 3);

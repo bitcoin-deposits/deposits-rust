@@ -246,24 +246,6 @@ impl EventStore {
         self.validated_tips.get(&key).copied()
     }
 
-    /// Find missing sequence numbers in [0, target_seq] for (ledger, operator).
-    pub fn find_gaps(
-        &self,
-        ledger_id: &[u8; 32],
-        operator_id: &PublicKey,
-        target_seq: u64,
-    ) -> Vec<u64> {
-        let op_bytes = operator_id.serialize();
-        let mut gaps = Vec::new();
-        for seq in 0..=target_seq {
-            let key = (*ledger_id, op_bytes, seq);
-            if !self.by_seq.contains_key(&key) {
-                gaps.push(seq);
-            }
-        }
-        gaps
-    }
-
     /// Check whether we have a complete Valid chain from seq 0 to `seq`.
     pub fn has_valid_chain_to(
         &self,
@@ -779,23 +761,6 @@ mod tests {
             store.get(&bad_child.content_hash).unwrap().validity,
             Validity::Invalid
         );
-    }
-
-    #[test]
-    fn test_find_gaps() {
-        let (_, pk) = test_keypair();
-        let lid = [0x22; 32];
-        let chain = make_chain(lid, pk, 6);
-
-        let mut store = EventStore::new();
-        // Insert seq 0, 1, 3, 5 (missing 2, 4)
-        store.insert(chain[0].clone());
-        store.insert(chain[1].clone());
-        store.insert(chain[3].clone());
-        store.insert(chain[5].clone());
-
-        let gaps = store.find_gaps(&lid, &pk, 5);
-        assert_eq!(gaps, vec![2, 4]);
     }
 
     #[test]

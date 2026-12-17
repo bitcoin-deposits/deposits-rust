@@ -267,6 +267,16 @@ impl Receiver {
             .unwrap()
             .assume_checked()
             .script_pubkey();
+        // a member that asks for more than the usual time to answer
+        let mut asks = add(&chain, &kp(1), &kp(11), &seats[1].1, None);
+        if let LedgerOperation::QuorumAddMember {
+            service_response_blocks,
+            ..
+        } = &mut asks
+        {
+            *service_response_blocks = Some(76);
+        }
+        chain.push(&kp(1), asks, 90, &[&m.kp, &kp(11), &kp(12)]);
         let accept = LedgerOperation::DormancyAccept {
             premium_deposit: None,
             exit_address: spk.to_bytes(),
@@ -447,9 +457,14 @@ async fn a_receiver_that_credits_nothing_is_convicted_on_its_sources_chain() {
         } else {
             w.publish(&w.src).await;
         }
+        if carried {
+            // what governs the window is older than what memory holds of the ledger
+            w.m.keep_only_the_newest(&hex::encode(w.chain.id));
+        }
         // its window to answer runs from here, the first time this member could judge it
         assert!(!w.receives(&p).await, "its window is open");
         let window = deposits_core::fraud::answer_window(&p, &w.chain.updates);
+        assert_eq!(window, 76, "its own terms, not the usual 72");
         w.net.mine(window - 1, &[&w.m]);
         assert!(!w.driven(&p).await, "nor a block before it closes");
         // a member that restarts remembers when it was
@@ -457,6 +472,57 @@ async fn a_receiver_that_credits_nothing_is_convicted_on_its_sources_chain() {
         w.net.mine(1, &[&w.m]);
         assert!(w.driven(&p).await, "carried: {carried}");
     }
+}
+
+/// One unpaid migration is accused once, however many updates the accused signs after it, and its window
+/// is the first one's. An entry that an older build filed by proof is found again. And where the proof held
+/// brings no source chain and the source cannot be read when the window closes, that refuses nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_migration_is_accused_once() {
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.goes_on();
+    let bare = w.proof(pair(&w.src));
+    let whole = bare.clone().with_source_chain(&w.src.updates);
+    assert!(!w.receives(&whole).await);
+    let until = |w: &Receiver| {
+        w.m.node.with_accusations(|held| {
+            assert_eq!(held.len(), 1);
+            (held.values().next().unwrap().until, false)
+        })
+    };
+    let first = until(&w);
+    w.net.mine(5, &[&w.m]);
+    let joins = LedgerOperation::QuorumJoin {
+        operator_id: kp(2).public_key(),
+        ledger_id: "y".into(),
+        membership_expires: 5000,
+    };
+    w.signs(joins, 200);
+    w.m.hold(&w.chain);
+    let later = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+    assert_ne!(later.proof_hash(), whole.proof_hash());
+    assert!(!w.receives(&later).await);
+    assert_eq!(until(&w), first);
+
+    // as an older build left it: two entries, by proof, the later first
+    let path = w.m.node.data_dir.join("accusations.json");
+    let held: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut a = held.as_object().unwrap().values().next().unwrap().clone();
+    a["broadcast"]["proof"] = serde_json::to_value(&bare).unwrap();
+    let mut b = a.clone();
+    b["until"] = (first + 20).into();
+    let old = serde_json::json!({ hex::encode(later.proof_hash()): b, hex::encode(bare.proof_hash()): a });
+    std::fs::write(&path, old.to_string()).unwrap();
+    *w.m.node.accusations.lock().unwrap() = None;
+    assert_eq!(until(&w), first);
+
+    w.net.mine(first, &[&w.m]);
+    assert!(!w.driven(&bare).await, "the source cannot be read: held");
+    assert_eq!(until(&w), first);
+    w.publish(&w.src).await;
+    w.net.mine(1, &[&w.m]);
+    assert!(w.driven(&bare).await, "it can, and the proof stands");
 }
 
 /// A `MigrationCredit` recorded after the proof update, and after the proof was judged, answers it.
@@ -563,4 +629,60 @@ async fn an_operator_signs_no_strangers_ad_for_its_ledger() {
     assert_ne!(signed.reserves_address, "bcrt1qstranger");
     assert_ne!(signed.deposit_fee_bps, 9_999);
     assert_eq!(signed.description, None);
+}
+
+/// Nothing that comes while an accused has its window to answer ends the accusation: not a copy of
+/// the proof with anything spoiled that its hash leaves out, whether it came before or after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spoiled_copy_ends_no_accusation() {
+    let mut lost = Vec::new();
+    let mut tried = 0;
+    for n in 0.. {
+        let mut w = Receiver::new().await;
+        w.migrates();
+        w.goes_on();
+        let p = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+        let b = FraudBroadcast {
+            embedding: None,
+            causal_chain: vec![],
+            proof: p.clone(),
+        };
+        let copies = super::offer_evidence_tests::spoiled(&b);
+        let Some((field, copy)) = copies.get(n / 2) else {
+            break;
+        };
+        tried += 1;
+        let order = if n % 2 == 0 { [&b, copy] } else { [copy, &b] };
+        for b in order {
+            let fp = crate::nostr::FraudProofEvent {
+                broadcast: b.clone(),
+                event_id: String::new(),
+                sender: String::new(),
+            };
+            w.m.node.handle_fraud_proof(fp).await;
+        }
+        w.net.mine(200, &[&w.m]);
+        if !w.driven(&p).await {
+            lost.push(format!("{field}, {}", ["after", "before"][n % 2]));
+        }
+    }
+    assert!(tried >= 8, "{tried}");
+    assert!(lost.is_empty(), "{tried} tried, lost: {lost:#?}");
+}
+
+/// A member that was down, or whose chain did not answer, long past the window still judges the
+/// accusation it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accusation_is_held_until_it_is_judged() {
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.goes_on();
+    let p = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+    assert!(!w.receives(&p).await);
+    w.net.mine(500, &[&w.m]);
+    w.net.chain.blind.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!w.driven(&p).await, "the chain does not answer");
+    w.net.mine(1, &[&w.m]);
+    w.net.chain.blind.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(w.driven(&p).await);
 }

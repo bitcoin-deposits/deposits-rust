@@ -402,17 +402,19 @@ impl Node {
     }
 
     /// Round `round`'s lottery from a published arm manifest: one valid in a window of the round
-    /// (opening at `o`) that closed at or before `spend_height`, whose lottery pays `spk`.
+    /// (opening at `o`) that closed at or before `spend_height`, whose lottery pays `spk`: the
+    /// output of `spend`.
     pub(crate) async fn manifest_round_lottery(
         &self,
         ledger_id: &str,
         view: &RearmView,
         round: u32,
         o: u32,
+        spend: bitcoin::Txid,
         spend_height: u32,
         spk: &bitcoin::ScriptBuf,
     ) -> Option<(LotteryOutput, Vec<LotteryParticipant>)> {
-        let manifests = self.arm_manifests(ledger_id, round, &view.every_fork).await;
+        let manifests = self.arm_manifests(ledger_id, round, &view.every_fork, Some(spend)).await.unwrap_or_default();
         for m in &manifests {
             for j in 0.. {
                 let (opens, closes) =
@@ -488,9 +490,14 @@ impl Node {
         // range to the tip longer than that, so a dispute armed at 582 failed every pass and
         // every lottery_rearm_sign at tip 19166 (regtest rearm-rust 1119-013201).
         let settled = self.acquisition_confs().max(1);
+        // Nor can it precede the vault it spends: an arm's height is its signer's word, and anybody's
+        // arm at 0 kept a bitcoind scan short of the confiscation until the chunked search found it.
         let landed = super::lottery_recovery::confiscation_height(&*chain, &view.updates, settled)
-            .or_else(|| super::armers::first_arm_height(&view.updates))
-            .unwrap_or(0);
+            .unwrap_or_else(|| {
+                let arm = super::armers::first_arm_height(&view.updates).unwrap_or(0);
+                let made = chain.get_tx_block_height(&vault.txid).ok().flatten();
+                arm.max(made.unwrap_or(0))
+            });
         let confiscation = match round1_confiscation(&*chain, ledger_id, &vault, landed)? {
             Round1::NotYet(why) => return Ok(RoundState::Unconfiscated(why)),
             Round1::Found(tx) => tx,
@@ -605,6 +612,7 @@ impl Node {
                     view,
                     round + 1,
                     rearm_round_opens(height, revealed),
+                    spend.compute_txid(),
                     spend_height,
                     &spend.output[0].script_pubkey,
                 )

@@ -60,8 +60,14 @@ pub(crate) struct FakeChain {
     /// How many whole blocks were read, and how many scans by script were asked.
     pub block_reads: std::sync::atomic::AtomicU32,
     pub script_scans: std::sync::atomic::AtomicU32,
+    /// The times of the blocks it has a header for.
+    pub block_times: Mutex<HashMap<u32, u64>>,
     /// How many transactions it was handed to broadcast: known already, taken or refused.
     pub broadcasts: std::sync::atomic::AtomicU32,
+    /// Which those were, in order.
+    pub handed: Mutex<Vec<Txid>>,
+    /// Whoever broadcasts next dies there: 1 before it is handed over, 2 right after.
+    pub dies: std::sync::atomic::AtomicU8,
 }
 
 impl FakeChain {
@@ -74,8 +80,13 @@ impl FakeChain {
         self.state.lock().unwrap().txs[&o.txid].0.output[o.vout as usize].clone()
     }
 
-    /// Fails as often as `flaky` says.
+    /// Fails as often as `flaky` says, asked again as [`BitcoindRpcBackend`] asks.
+    ///
+    /// [`BitcoindRpcBackend`]: crate::bitcoind_backend::BitcoindRpcBackend
     fn answers(&self) -> Result<(), Error> {
+        crate::chain_backend::asked_again(|| self.answers_once())
+    }
+    fn answers_once(&self) -> Result<(), Error> {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static ASKED: AtomicU64 = AtomicU64::new(1);
         let mut x = ASKED
@@ -95,6 +106,11 @@ impl FakeChain {
             h.get_or_insert(at);
         }
         s.tip += n;
+    }
+    /// An unconfirmed transaction falls out of the mempool.
+    pub fn evict(&self, txid: Txid) {
+        let gone = self.state.lock().unwrap().txs.remove(&txid);
+        assert!(gone.is_some_and(|(_, at)| at.is_none()));
     }
     /// Advance without confirming what is waiting.
     pub fn skip(&self, n: u32) {
@@ -227,6 +243,9 @@ impl ChainBackend for FakeChain {
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
         self.answers()?;
         Ok(BlockHash::from_byte_array(self.hash_now(height)))
+    }
+    fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
+        Ok(self.block_times.lock().unwrap().get(&height).copied())
     }
     fn get_block_height_if_in_best_chain(&self, hash: &BlockHash) -> Result<Option<u32>, Error> {
         self.answers()?;
@@ -390,8 +409,17 @@ impl ChainBackend for FakeChain {
     /// As a mempool: every input exists and is unspent, or spent only by unconfirmed
     /// transactions of a lower fee, which this one replaces; the locktime has passed.
     fn broadcast_tx(&self, tx: &Transaction) -> Result<Txid, Error> {
+        match self.dies.swap(0, std::sync::atomic::Ordering::Relaxed) {
+            0 => {}
+            1 => panic!("died before its broadcast"),
+            _ => {
+                self.broadcast_tx(tx).unwrap();
+                panic!("died after its broadcast");
+            }
+        }
         self.broadcasts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.handed.lock().unwrap().push(tx.compute_txid());
         let no = |m: &str| Err(Error::Wallet(m.to_string()));
         let mut s = self.state.lock().unwrap();
         let id = tx.compute_txid();
@@ -495,6 +523,12 @@ pub(crate) fn cap(url: &str, n: usize) {
     capped().lock().unwrap().insert(url.into(), n);
 }
 
+/// Have the relay at `url` give whatever it is asked for at once, as no real one does: for a test that
+/// compares what is judged of a whole ledger, not how much of it a reader gets.
+pub(crate) fn uncap(url: &str) {
+    cap(url, usize::MAX);
+}
+
 /// Relays, by url, that answer no request for now ([`mute`]).
 fn muted() -> &'static Mutex<std::collections::HashSet<String>> {
     static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -534,6 +568,19 @@ pub(crate) fn stall(url: &str, withheld: Option<Withheld>, after_request: bool) 
 /// Also what it stores.
 pub(crate) async fn spawn_relay_that(
     events: Vec<nostr_sdk::Event>,
+    answers: impl Fn(usize, &[nostr_sdk::Filter]) -> bool + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<nostr_sdk::Event>>>) {
+    spawn_relay_full(events, u64::MAX, answers).await
+}
+
+/// One that holds `events` and sends `rate` bytes a second on each connection.
+pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -> String {
+    spawn_relay_full(events, rate, |_, _| true).await.0
+}
+
+async fn spawn_relay_full(
+    events: Vec<nostr_sdk::Event>,
+    rate: u64,
     answers: impl Fn(usize, &[nostr_sdk::Filter]) -> bool + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<nostr_sdk::Event>>>) {
     use futures_util::{SinkExt, StreamExt};
@@ -595,7 +642,8 @@ pub(crate) async fn spawn_relay_that(
                                             let most = capped().lock().unwrap().get(&name).copied();
                                             if let Some(n) = f.limit.into_iter().chain(most).min() {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
-                                                hits.truncate(n);
+                                                // and none gives more, but one that gives whatever it is asked for ([`uncap`])
+                                                hits.truncate(if most == Some(usize::MAX) { n } else { n.min(500) });
                                             }
                                             take.extend(hits.into_iter().map(|e| e.id));
                                         }
@@ -607,6 +655,10 @@ pub(crate) async fn spawn_relay_that(
                                             continue;
                                         }
                                         let m = RelayMessage::event(subscription_id.clone(), e);
+                                        let wait = m.as_json().len() as u64 * 1000 / rate;
+                                        if wait > 0 {
+                                            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                                        }
                                         if out.send(Ws::Text(m.as_json().into())).await.is_err() { return }
                                     }
                                     let eose = RelayMessage::eose(subscription_id.clone());
@@ -672,7 +724,10 @@ impl TestNet {
             spends: Default::default(),
             block_reads: Default::default(),
             script_scans: Default::default(),
+            block_times: Default::default(),
             broadcasts: Default::default(),
+            handed: Default::default(),
+            dies: Default::default(),
             world: Default::default(),
             flaky: Default::default(),
             ahead: Default::default(),

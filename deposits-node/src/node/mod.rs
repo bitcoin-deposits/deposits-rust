@@ -518,6 +518,10 @@ pub struct Node {
 
     /// When a consent request last had us read the relays for a ledger, by ledger.
     pub(crate) consent_fetches: Mutex<HashMap<String, std::time::Instant>>,
+    /// When a ledger of ours last failed to take a `QuorumJoin` (`record_join_on_one_of_ours`).
+    pub(crate) stalled_joins: Mutex<HashMap<String, std::time::Instant>>,
+    /// The ledgers we are recording a `QuorumJoin` for, or stopped waiting to, by when we began.
+    pub(crate) joins_under_way: Mutex<HashMap<String, std::time::Instant>>,
     /// DEP-06 §Phase 4: who was asked into an acquired ledger's quorum since we started, by
     /// ledger; each is asked once before we settle for fewer.
     pub(crate) acquisition_asked:
@@ -739,6 +743,10 @@ pub struct Node {
     /// retried every periodic (see `fork_publish`).
     pending_fork_publications: Mutex<std::collections::HashSet<String>>,
 
+    /// Of those, the ones a start queued: what the relay already holds of them under our key is not
+    /// sent again.
+    forks_to_look_for: Mutex<std::collections::HashSet<String>>,
+
     /// Punitive fraud proofs we verified and disputed, awaiting a
     /// dereliction scan of the faulted ledger's OTHER quorum members once
     /// their response window elapses (DEP-19 §6, see `node::dereliction`).
@@ -767,6 +775,9 @@ pub struct Node {
     /// Txids of confiscations we built, which spend a vault legitimately
     /// before any `QuorumBegin` records them.
     pub(crate) known_confiscation_txids: Mutex<std::collections::HashSet<[u8; 32]>>,
+
+    /// Relay walks (`reimport_joined_ledger`): the pages of unfinished ones, and how many run.
+    pub(crate) relay_walks: relay_walk::Walks,
 
     /// Preimages from `lottery_reveal` requests received live, by ledger id.
     /// The request kind is ephemeral: the relay does not keep it to fetch
@@ -862,6 +873,11 @@ impl Node {
 pub mod acquire_binding;
 pub mod acquire_rotation;
 pub(crate) mod acquisition_checks;
+#[cfg(test)]
+mod amount_overflow_tests;
+mod withdraw_once;
+#[cfg(test)]
+mod withdraw_once_tests;
 pub(crate) mod acquisition_rules;
 pub mod armers;
 pub mod auto_tasks;
@@ -879,6 +895,8 @@ pub(crate) mod second_dispute_tests;
 mod acquisition_tests;
 #[cfg(test)]
 mod expiry_wait_tests;
+#[cfg(test)]
+mod huge_sequence_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
@@ -900,9 +918,13 @@ mod batch_rules_tests;
 #[cfg(test)]
 mod sign_once_tests;
 #[cfg(test)]
+mod wallet_proof_tests;
+#[cfg(test)]
 mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
+#[cfg(test)]
+mod whole_read_tests;
 #[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]
@@ -923,6 +945,8 @@ mod promise_policy_tests;
 mod ln_settle_tests;
 #[cfg(test)]
 mod bridge_tests;
+#[cfg(test)]
+mod courier_tests;
 #[cfg(test)]
 mod rung_finality_tests;
 #[cfg(test)]
@@ -954,6 +978,7 @@ pub(crate) mod accusations;
 pub mod parked_proofs;
 pub mod rearm;
 pub mod residue;
+pub(crate) mod relay_walk;
 pub mod replacement_collateral;
 pub(crate) mod request_auth;
 pub mod request_handlers;

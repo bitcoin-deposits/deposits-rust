@@ -148,7 +148,7 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
     judge.hold(&s.chain);
     let whole = judge.node.fetch_dispute_whole(&s.id).await.unwrap();
     let ups = judge.node.with_held(&s.id, whole);
-    let manifests = judge.node.arm_manifests(&s.id, 1, &ups).await;
+    let manifests = judge.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     assert!(!manifests.is_empty(), "the spend's manifest is published");
     let named = judge.node.named_disputes(&ups, &manifests, Some(h)).await;
     super::confiscation_rebuild::rebuild_matching_manifest(
@@ -326,7 +326,7 @@ async fn a_member_that_was_down_confiscates_with_everyone() {
     for m in &s.ms {
         assert!(s.excused(m, &tx, h).await);
     }
-    let named = s.ms[0].node.arm_manifests(&s.id, 1, &ups).await;
+    let named = s.ms[0].node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     assert!(named.iter().all(|m| m.len() == 3), "{named:?}");
     assert!(!named.is_empty());
 }
@@ -506,6 +506,18 @@ async fn a_dropped_connection_that_comes_back_misses_nobody() {
     for i in [1, 2] {
         s.dispute(i, s.tip).await;
     }
+    // a send does not wait for the relay to have it
+    let armed = |u: &deposits_core::SignedLedgerUpdate| {
+        deposits_core::vault_spend::op_is(&u.message, 57)
+    };
+    for n in 0.. {
+        let ups = s.ms[1].node.fetch_dispute_whole(&s.id).await.unwrap();
+        if ups.into_iter().filter(armed).count() == 3 {
+            break;
+        }
+        assert!(n < 100, "the relay never had the three arms");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     s.mine(1);
     assert!(m.node.fetch_dispute_whole(&s.id).await.is_err());
     assert!(!m.node.read_missed_proofs().await);
@@ -519,7 +531,7 @@ async fn a_dropped_connection_that_comes_back_misses_nobody() {
     assert_ne!(mark(), "1700000000");
     let (tx, h) = s.confiscate(0).await;
     let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
-    let named = m.node.arm_manifests(&s.id, 1, &ups).await;
+    let named = m.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     assert!(
         !named.is_empty() && named.iter().all(|a| a.len() == 3),
         "{named:?}"

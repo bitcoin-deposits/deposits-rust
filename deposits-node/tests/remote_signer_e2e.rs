@@ -71,8 +71,9 @@ fn spawn_signer(
         .spawn()
         .expect("spawn deposits-signer run");
 
-    // Wait up to ~3 s for the socket to come up.
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // It binds in well under a second, but its first start reads it off the disk, which took more
+    // than 3 s on a busy one. One that exits is noticed at once.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if socket.exists() {
             std::thread::sleep(Duration::from_millis(50));
@@ -96,11 +97,14 @@ fn spawn_signer(
 
 fn signer_binary() -> PathBuf {
     // Location of the just-built `deposits-signer` binary. Cargo's CARGO_BIN_*
-    // doesn't help us across crates, so we walk the workspace target dir.
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // doesn't help us across crates: it is beside `deps/`, where this test runs from. (Under the
+    // workspace's `target` it was an older one whenever CARGO_TARGET_DIR named another place.)
+    if let Ok(p) = std::env::var("DEPOSITS_SIGNER_BIN") {
+        return p.into();
+    }
+    let mut p = std::env::current_exe().expect("this test's path");
     p.pop();
-    p.push("target");
-    p.push("debug");
+    p.pop();
     p.push("deposits-signer");
     assert!(
         p.exists(),
@@ -168,6 +172,66 @@ fn remote_signer_bip340_matches_local_signer() {
     let msg = Message::from_digest(digest);
     secp.verify_schnorr(&sig, &msg, &expected_xonly)
         .expect("remote signer's sig must verify against operator xonly");
+}
+
+/// A node behind a remote signer publishes its own updates in events the operator key signs
+/// (`NostrTransport::sign_as_operator`): the signer signs an event id, and the event verifies.
+#[test]
+fn remote_signer_signs_an_event_under_the_operator_key() {
+    let node_transport = TransportKey::random();
+    let (proc, signer_transport_pubkey) = spawn_signer([0x44u8; 32], node_transport.public);
+    let remote = RemoteSigner::connect(
+        &proc.socket,
+        node_transport.secret,
+        signer_transport_pubkey,
+        Network::Bitcoin,
+    )
+    .unwrap();
+    let author = nostr_sdk::PublicKey::from_slice(&remote.xonly_pubkey().serialize()).unwrap();
+    let unsigned =
+        nostr_sdk::EventBuilder::new(nostr_sdk::Kind::Custom(9100), "an update").build(author);
+    let ctx = SignContext::no_ledger(SigPurpose::NostrEvent);
+    let sig = remote.bip340_sign(&ctx, &unsigned.id.unwrap().to_bytes()).unwrap();
+    let sig = bitcoin::secp256k1::schnorr::Signature::from_slice(&sig).unwrap();
+    unsigned.add_signature(sig).unwrap().verify().unwrap();
+}
+
+/// What one update of ours costs at the signer: its own signature, and the event's.
+/// `DEPOSITS_SIGNER_BIN=.../release/deposits-signer cargo test --release --test remote_signer_e2e signer_time -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn signer_time_per_update() {
+    let node_transport = TransportKey::random();
+    let (proc, signer_transport_pubkey) = spawn_signer([0x45u8; 32], node_transport.public);
+    let remote = RemoteSigner::connect(
+        &proc.socket,
+        node_transport.secret,
+        signer_transport_pubkey,
+        Network::Bitcoin,
+    )
+    .unwrap();
+    let event = SignContext::no_ledger(SigPurpose::NostrEvent);
+    let (mut own, mut outer) = (Vec::new(), Vec::new());
+    for seq in 0..2_000u64 {
+        let digest = sha256::Hash::hash(&seq.to_be_bytes()).to_byte_array();
+        let t = Instant::now();
+        remote.bip340_sign(&SignContext::operator_update([0xAB; 32], seq), &digest).unwrap();
+        own.push(t.elapsed());
+        let t = Instant::now();
+        remote.bip340_sign(&event, &digest).unwrap();
+        outer.push(t.elapsed());
+    }
+    for (what, mut t) in [("the update", own), ("its event", outer)] {
+        t.sort();
+        println!(
+            "{what}: median {:?}, 99% {:?}, most {:?}, mean {:?} (data dir {})",
+            t[1_000],
+            t[1_980],
+            t[1_999],
+            t.iter().sum::<Duration>() / 2_000,
+            proc.data_dir.display()
+        );
+    }
 }
 
 #[test]

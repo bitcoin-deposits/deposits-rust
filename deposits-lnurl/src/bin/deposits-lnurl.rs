@@ -56,11 +56,9 @@ struct AppState {
     /// operator and its delegate) and the oneshot sender. The id is public, so anyone can
     /// publish a 20102 that quotes it; theirs would be the invoice the payer pays.
     pending: Mutex<HashMap<String, Pending>>,
-    /// Cache of discovered ledger metadata (from Kind 39100 ads).
-    /// Used to gift-wrap requests (operator_pubkey) and to clamp
-    /// `maxSendable` on the LNURL metadata response
-    /// (max_deposit_balance_msats).
-    ledger_info: Mutex<HashMap<String, LedgerInfo>>,
+    /// The ledgers we were asked about. Used to gift-wrap requests (operator_pubkey) and to
+    /// clamp `maxSendable` on the LNURL metadata response (max_deposit_balance_msats).
+    ledger_info: Mutex<HashMap<String, Arc<Mutex<Option<Known>>>>>,
     /// NIP-57 zap-request lifecycle: payment_hash (hex) → recorded
     /// pending zap. When the matching `InvoiceCredit` is observed on
     /// the operator's ledger, we publish a Kind 9735 receipt
@@ -72,8 +70,19 @@ struct AppState {
 
 type Pending = (Vec<PublicKey>, tokio::sync::oneshot::Sender<serde_json::Value>);
 
-/// What we learned about a ledger from its Kind 39100 advertisement.
-/// Cached per ledger_id so we don't re-query relays on every callback.
+/// A ledger as last read. Its chain is followed, not kept as first seen: a dispute can give the
+/// ledger another operator, and the one it took it from would go on being sent the requests and
+/// believed about the invoices for as long as the gateway ran.
+struct Known {
+    view: deposits_wallet::wallet_cli::view::LedgerView,
+    info: Option<LedgerInfo>,
+    at: std::time::Instant,
+}
+
+/// How old what we know of a ledger may be.
+const LEDGER_INFO_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What we learned about a ledger from its chain and its operator's Kind 39100 advertisement.
 #[derive(Clone)]
 struct LedgerInfo {
     /// Operator's nostr pubkey — recipient of gift-wrapped requests.
@@ -491,51 +500,86 @@ async fn lnurlp_metadata(
 /// authoritative operator identity. The per-deposit balance cap rides on
 /// the ad's JSON content (`max_deposit_balance_msats`); 0 means unlimited.
 async fn discover_ledger_info(state: &AppState, ledger_id: &str) -> Option<LedgerInfo> {
-    if let Some(info) = state.ledger_info.lock().await.get(ledger_id).cloned() {
-        return Some(info);
-    }
+    let slot = {
+        let mut known = state.ledger_info.lock().await;
+        known.entry(ledger_id.to_string()).or_default().clone()
+    };
+    // Held while we read: callers about one ledger wait for one read of it.
+    let mut slot = slot.lock().await;
     // Who operates the ledger is its chain's to say: anyone can publish an advertisement under
     // a ledger's tag, naming itself operator and delegate, and would then be sent the request
     // and believed about the invoice.
     use deposits_wallet::wallet_cli::view::{nostr_key, LedgerView};
-    let view = LedgerView::read(&state.reader, ledger_id, None).await;
-    let Some(operator) = view.operator() else {
-        log::warn!(
-            "ledger {}…: {}",
-            &ledger_id[..16.min(ledger_id.len())],
-            view.standing()
-        );
-        return None;
+    let (view, before) = match slot.take() {
+        Some(k) if k.info.is_some() && k.at.elapsed() < LEDGER_INFO_AGE => {
+            let info = k.info.clone();
+            *slot = Some(k);
+            return info;
+        }
+        Some(mut k) => {
+            k.view.refresh(&state.reader).await;
+            (k.view, k.info)
+        }
+        None => (
+            LedgerView::read(&state.reader, ledger_id, None).await,
+            None,
+        ),
     };
-    let key = nostr_key(&operator);
-    // The delegate and the limits are the operator's to state, in an advertisement it signed
-    // (DEP-04 §Operator → Delegate Delegation).
-    let ad = state
-        .reader
-        .fetch_ledger_advertisement_by(ledger_id, key)
-        .await
-        .ok()
-        .flatten()
-        .filter(|ad| ad.operator_pubkey == hex::encode(operator.serialize()));
+    let info = match view.operator() {
+        None => {
+            log::warn!(
+                "ledger {}…: {}",
+                &ledger_id[..16.min(ledger_id.len())],
+                view.standing()
+            );
+            None
+        }
+        Some(operator) => {
+            // The delegate and the limits are the operator's to state, in an advertisement it
+            // signed (DEP-04 §Operator → Delegate Delegation).
+            let ad = state
+                .reader
+                .fetch_ledger_advertisement_by(ledger_id, nostr_key(&operator))
+                .await
+                .ok()
+                .flatten()
+                .filter(|ad| ad.operator_pubkey == hex::encode(operator.serialize()));
+            Some(info_of(nostr_key(&operator), ad, before))
+        }
+    };
+    *slot = Some(Known {
+        view,
+        info: info.clone(),
+        at: std::time::Instant::now(),
+    });
+    info
+}
+
+/// What `operator`, the ledger's as its chain stands now, states in its advertisement `ad`. With
+/// no advertisement to be had, what was known `before` stands if it was this operator's.
+fn info_of(
+    operator: PublicKey,
+    ad: Option<deposits_nostr::LedgerAdvertisement>,
+    before: Option<LedgerInfo>,
+) -> LedgerInfo {
+    if ad.is_none() {
+        if let Some(b) = before.filter(|b| b.responders.first() == Some(&operator)) {
+            return b;
+        }
+    }
     let messaging_pubkey = ad
         .as_ref()
         .and_then(|ad| ad.expected_responder())
-        .unwrap_or(key);
-    let mut responders = vec![key];
-    if messaging_pubkey != key {
+        .unwrap_or(operator);
+    let mut responders = vec![operator];
+    if messaging_pubkey != operator {
         responders.push(messaging_pubkey);
     }
-    let info = LedgerInfo {
+    LedgerInfo {
         operator_pubkey: messaging_pubkey,
         responders,
         max_deposit_balance_msats: ad.map_or(0, |ad| ad.max_deposit_balance_msats),
-    };
-    state
-        .ledger_info
-        .lock()
-        .await
-        .insert(ledger_id.to_string(), info.clone());
-    Some(info)
+    }
 }
 
 /// Build a NIP-59-shaped gift-wrap (rumor → seal → wrap) for a Kind 20101
@@ -1179,6 +1223,27 @@ mod verified_tests {
             .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
             .collect();
         LedgerView::of(c["ledger_id"].as_str().unwrap(), &updates)
+    }
+
+    /// A ledger that changed hands: neither its old operator nor that one's delegate is heard.
+    #[test]
+    fn an_ousted_operator_is_not_heard() {
+        let key = || Keys::generate().public_key();
+        let (old, delegate, new) = (key(), key(), key());
+        let before = LedgerInfo {
+            operator_pubkey: delegate,
+            responders: vec![old, delegate],
+            max_deposit_balance_msats: 7,
+        };
+        // The same operator, its advertisement not to be had just now: as before.
+        let info = info_of(old, None, Some(before.clone()));
+        assert!(answers_for(&info.responders, &delegate));
+        assert_eq!(info.max_deposit_balance_msats, 7);
+        let info = info_of(new, None, Some(before));
+        assert_eq!(info.operator_pubkey, new);
+        for gone in [old, delegate] {
+            assert!(!answers_for(&info.responders, &gone));
+        }
     }
 
     /// A zap receipt says an invoice was paid and credited. The vector's chain credits the
