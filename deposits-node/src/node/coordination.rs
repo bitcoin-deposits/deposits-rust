@@ -972,6 +972,7 @@ impl Node {
             ledger_id: our_ledger_id.to_string(),
             tx,
         };
+        let attested = self.operator_attestation()?;
         let request_id = self
             .nostr
             .send_agent_request_noted(
@@ -979,6 +980,7 @@ impl Node {
                 member_ledger_id,
                 "consent_request",
                 params,
+                Some((&attested.0, &attested.1)),
                 |id| {
                     let mut pending = self.pending_consent_requests.lock().unwrap();
                     // what a failed publish, or an asker that gave up, left behind

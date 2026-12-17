@@ -837,6 +837,7 @@ pub(crate) mod acquisition_rules;
 pub mod armers;
 pub mod auto_tasks;
 pub mod confiscation_rebuild;
+pub(crate) mod consent_bounds;
 pub mod coordination;
 pub mod cosign_policy;
 pub mod cosign_restage;

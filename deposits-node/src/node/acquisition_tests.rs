@@ -1888,7 +1888,7 @@ async fn consent_requests_do_not_each_read_the_relays() {
     };
     let mut said = Vec::new();
     for _ in 0..3 {
-        let req = request(
+        let mut req = request(
             "consent_request",
             &own,
             serde_json::json!({
@@ -1897,6 +1897,7 @@ async fn consent_requests_do_not_each_read_the_relays() {
                 "ledger_history": history,
             }),
         );
+        req.sender = kp(77).x_only_public_key().0.to_string();
         let (_, _, e) = m.node.process_consent_request(&req).await;
         said.push(e.unwrap_or_default());
     }

@@ -467,7 +467,7 @@ pub(crate) fn min_round_for<'a>(
 /// 0 first. Rung 0 names it.
 pub(crate) type Vault = Vec<OutPoint>;
 
-fn qb_vault(op: &deposits_core::messages::LedgerOperation) -> Option<Vault> {
+pub(crate) fn qb_vault(op: &deposits_core::messages::LedgerOperation) -> Option<Vault> {
     use bitcoin::hashes::Hash;
     match op {
         deposits_core::messages::LedgerOperation::QuorumBegin {
