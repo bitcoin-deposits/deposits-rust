@@ -6390,6 +6390,21 @@ impl NostrTransport {
         self.dispute_rx.lock().unwrap().try_recv().ok()
     }
 
+    /// Receive `proof`, which came another way than as an event of its own: in its turn with those
+    /// that are read again, for the queue may be full of a stranger's. One of a sender's waits for a
+    /// ledger, and what it sends of that ledger meanwhile is dropped.
+    pub fn receive_fraud_proof(&self, proof: FraudProofEvent) {
+        let key = format!("{} {}", proof.broadcast.proof.ledger_id, proof.sender);
+        if !self.fraud_again.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        let (tx, busy) = (self.fraud_again_tx.clone(), self.fraud_again.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(proof).await;
+            busy.lock().unwrap().remove(&key);
+        });
+    }
+
     pub fn try_recv_fraud_proof(&self) -> Option<FraudProofEvent> {
         // In turn: whoever keeps the queue full would keep out what is read again.
         let turn = std::sync::atomic::Ordering::Relaxed;

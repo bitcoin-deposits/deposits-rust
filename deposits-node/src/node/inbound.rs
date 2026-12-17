@@ -1146,6 +1146,15 @@ impl Node {
                         inbound.update.operator_id,
                     )
                     .await;
+                } else if let Some(broadcast) = carried_proof(&inbound) {
+                    self.nostr
+                        .receive_fraud_proof(crate::nostr::FraudProofEvent {
+                            broadcast,
+                            event_id: hex::encode(inbound.update.chain_hash()),
+                            sender: hex::encode(
+                                inbound.update.operator_id.x_only_public_key().0.serialize(),
+                            ),
+                        });
                 } else {
                     tracing::info!(
                         "Fork DisputeEnter (no anchor evidence) on ledger {}... from {}... — not applying",
@@ -3031,6 +3040,22 @@ pub(crate) fn contagion_proof_on_its_fault_ledger(
 
 /// Why this node must not dispute a ledger on a proof, or `None` when it may.
 ///
+/// The proof a member's `DisputeEnter` entered on (DEP-02 TLV 345). Anyone can bury a proof on the
+/// relays under false ones; what a member signed on its own fork is not buried so, and tells whoever
+/// missed the proof what it is (DEP-06 §Enter). None if it is about another ledger.
+fn carried_proof(
+    inbound: &crate::nostr::InboundLedgerUpdate,
+) -> Option<deposits_core::fraud::FraudBroadcast> {
+    use deposits_core::tlv::TlvDecode;
+    let op = deposits_core::messages::LedgerOperation::tlv_decode(&inbound.update.message).ok()?;
+    let deposits_core::messages::LedgerOperation::DisputeEnter { fraud_proof, .. } = op else {
+        return None;
+    };
+    let broadcast: deposits_core::fraud::FraudBroadcast =
+        serde_json::from_str(&fraud_proof?).ok()?;
+    (broadcast.proof.ledger_id == inbound.ledger_id).then_some(broadcast)
+}
+
 /// DEP-06 §Enter: the accused operator never signs a `DisputeEnter` on its own
 /// ledger. A node refuses when the proof accuses its own key, or when it is the
 /// ledger's current operator (`parent_pubkey` of its copy) whoever the proof

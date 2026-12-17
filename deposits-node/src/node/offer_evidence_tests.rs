@@ -519,7 +519,9 @@ async fn a_true_proof_among_more_than_wait_is_found() {
         waiting.extend(w.m.node.nostr.try_recv_fraud_proof());
     }
     assert!(waiting.len() >= 128, "{}", waiting.len());
-    for _ in 0..2000 {
+    // The first reading holds up to 400. If it began before the true one was published, the second
+    // finds it, behind all that came during the first: some 4800 turns at worst.
+    for _ in 0..8000 {
         // The crowd goes on faster than we judge, but slower than a relay's page a second: of one
         // second a relay gives its newest page and no more.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -536,6 +538,59 @@ async fn a_true_proof_among_more_than_wait_is_found() {
         }
     }
     panic!("not found");
+}
+
+/// A proof that one member heard is judged by another, off the `DisputeEnter` it entered on: there is
+/// no event of the proof itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proof_a_member_entered_on_is_judged_by_the_others() {
+    let w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    w.net.mine(80, &[&w.m]);
+    let broadcast = FraudBroadcast {
+        proof: p.clone(),
+        embedding: None,
+        causal_chain: vec![],
+    };
+    let last = w.chain.updates.last().unwrap();
+    let enter = |by: &Keypair, fraud_proof: Option<String>| {
+        let mut fork = w.chain.clone();
+        let op = LedgerOperation::DisputeEnter {
+            last_valid_sequence: last.sequence_number,
+            reason: "uncredited_onchain_payment".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: Some(p.proof_hash()),
+            fraud_proof,
+        };
+        fork.push(by, op, last.block_height, &[]);
+        fork.updates.pop().unwrap()
+    };
+    let proof = serde_json::to_string(&broadcast).unwrap();
+    let judged = |update: deposits_core::SignedLedgerUpdate| {
+        let w = &w;
+        async move {
+            let update = super::verified_inbound_tests::arrived(&update);
+            w.m.node.handle_ledger_update(update).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            while let Some(fp) = w.m.node.nostr.try_recv_fraud_proof() {
+                w.m.node.handle_fraud_proof(fp).await;
+            }
+            w.disputing()
+        }
+    };
+    assert!(
+        !judged(enter(&kp(66), Some(proof.clone()))).await,
+        "a stranger's is nothing to us"
+    );
+    assert!(!judged(enter(&kp(12), None)).await, "no proof, no dispute");
+    let mut other = broadcast.clone();
+    other.proof.ledger_id = "ab".repeat(32);
+    let other = serde_json::to_string(&other).unwrap();
+    w.m.node.handle_ledger_update(super::verified_inbound_tests::arrived(&enter(&kp(12), Some(other)))).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(w.m.node.nostr.try_recv_fraud_proof().is_none(), "of another ledger");
+    assert!(judged(enter(&kp(12), Some(proof))).await);
 }
 
 /// The winner of the ledger owes what its confiscation left unpaid: a payment its own chain shows,
