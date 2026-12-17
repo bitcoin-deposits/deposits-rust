@@ -387,3 +387,41 @@ async fn a_bounded_read_says_so() {
         assert!(!got.finished && got.events.len() >= n.min(500), "{} of {n}", got.events.len());
     }
 }
+
+/// A node's own updates are published under its operator key, whatever signer holds it, and its live
+/// forks again at a start: a member's are asked for by that key, and those an older build published
+/// are under its messaging key. Another's, passed on, says nothing by who sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_own_updates_are_published_under_our_operator_key() {
+    use deposits_core::messages::LedgerOperation;
+    let net = TestNet::new(100).await;
+    let (n, other) = (net.node(10).await, net.node(12).await.kp);
+    let mut c = Chain::open(&n.kp, "bcrt1qown", 0, 0);
+    c.push(&n.kp, LedgerOperation::LedgerClose, 100, &[]);
+    c.push(&other, LedgerOperation::LedgerClose, 100, &[]);
+    let signer = deposits_signer_api::LocalSigner::new(n.kp.secret_key());
+    let messaging = bitcoin::secp256k1::SecretKey::from_slice(&[0x5a; 32]).unwrap();
+    let nostr = crate::nostr::NostrTransportBuilder::new(messaging)
+        .relay(&net.relay)
+        .build()
+        .await
+        .unwrap();
+    nostr.set_signer(std::sync::Arc::new(signer));
+    for u in &c.updates {
+        nostr.broadcast_ledger_update(u).await.unwrap();
+    }
+    let own = Keys::new(n.kp.secret_key().into()).public_key();
+    let got = |f: Filter| async {
+        let wait = Some(std::time::Duration::from_secs(5));
+        n.node.nostr.fetch_client().fetch_events(vec![f], wait).await.unwrap().len()
+    };
+    let all = Filter::new().kind(Kind::Custom(9100));
+    for _ in 0..50 {
+        if got(all.clone()).await == 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(got(all.clone()).await, 3);
+    assert_eq!(got(all.author(own)).await, 2, "ours, and not the other's");
+}

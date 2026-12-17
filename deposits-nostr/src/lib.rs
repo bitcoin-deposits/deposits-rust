@@ -2581,12 +2581,12 @@ impl NostrTransport {
             builder = builder.custom_created_at(nostr_sdk::Timestamp::from(ts));
         }
 
-        // Who entered a dispute is asked for by its own key, the operator's, or any stranger's
-        // flood could hide it ([`Self::fetch_dispute_acts`]). Our messaging key is not known to
-        // whoever asks.
-        let acts = deposits_protocol::messages::LedgerOperation::tlv_decode(&update.message)
-            .is_ok_and(|op| DISPUTE_ACTS.contains(&op.discriminant()));
-        let event = if acts {
+        // Our own goes out under our operator key. Who entered a dispute, armed in it or changed a
+        // quorum is asked for by that key, or any stranger's flood could hide it
+        // ([`Self::fetch_dispute_acts`]), and whoever asks does not know our messaging key.
+        let own = self.operator_author_pubkey()?.to_bytes()
+            == update.operator_id.x_only_public_key().0.serialize();
+        let event = if own {
             self.sign_as_operator(builder).await?
         } else {
             builder
