@@ -396,6 +396,7 @@ impl Node {
             let manifests: Vec<Vec<(bitcoin::secp256k1::PublicKey, LotteryParticipant)>> = self
                 .arm_manifests(ledger_id, 1, &every_fork, None)
                 .await
+                .unwrap_or_default()
                 .iter()
                 .filter_map(|m| {
                     super::armers::collect_manifest_armers(&every_fork, m, 1, -1, u32::MAX).ok()

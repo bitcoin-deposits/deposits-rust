@@ -413,7 +413,7 @@ impl Node {
         spend_height: u32,
         spk: &bitcoin::ScriptBuf,
     ) -> Option<(LotteryOutput, Vec<LotteryParticipant>)> {
-        let manifests = self.arm_manifests(ledger_id, round, &view.every_fork, Some(spend)).await;
+        let manifests = self.arm_manifests(ledger_id, round, &view.every_fork, Some(spend)).await.unwrap_or_default();
         for m in &manifests {
             for j in 0.. {
                 let (opens, closes) =

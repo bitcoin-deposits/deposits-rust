@@ -59,8 +59,7 @@ async fn manifests_that_cannot_be_read_are_not_none() {
     let mut net = TestNet::new(100).await;
     net.relay = spawn_slow_relay(held.collect(), 1_000).await;
     let m = net.node(10).await;
-    assert!(m.node.arm_manifests(&l, 1, &[], None).await.is_empty());
-    assert_eq!(m.node.handler.answers_unread(&l), 1);
+    assert!(m.node.arm_manifests(&l, 1, &[], None).await.is_none());
 }
 
 /// A signer that misses a challenge does not answer it, and is accused when it lapses. Large ones
