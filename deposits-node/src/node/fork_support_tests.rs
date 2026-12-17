@@ -105,6 +105,27 @@ impl Book {
         self.forks.extend(f.updates[lvs + 1..].to_vec());
     }
 
+    /// `who` signs another `DisputeEnter`, naming `lvs`, and another arm on the fork it has: as
+    /// both implementations re-entered until 2026-12-16.
+    fn append(&mut self, who: &Keypair, lvs: u64) {
+        let mut f = Chain::open(&self.op, &self.chain.reserves, 20_000_000_000, 30_000_000_000);
+        let mine = self.forks.iter().filter(|u| u.operator_id == who.public_key());
+        f.updates = mine.cloned().collect();
+        let had = f.updates.len();
+        for op in [0, 1].map(|i| f.updates[i].message.clone()) {
+            let mut op = LedgerOperation::tlv_decode(&op).unwrap();
+            if let LedgerOperation::DisputeEnter {
+                last_valid_sequence,
+                ..
+            } = &mut op
+            {
+                *last_valid_sequence = lvs;
+            }
+            f.push(who, op, EXPIRY + 6, &[]);
+        }
+        self.forks.extend(f.updates[had..].to_vec());
+    }
+
     fn all(&self, beside: &[&Chain]) -> Vec<SignedLedgerUpdate> {
         let mut out = self.chain.updates.clone();
         for c in beside {
@@ -351,6 +372,29 @@ async fn cases() -> Vec<(&'static str, Vec<SignedLedgerUpdate>, Want)> {
         8,
         false,
     );
+
+    // the same, appended to the fork it had: that names the fork point, but its ledger owes what
+    // was owed where the fork starts, so it cannot win from there
+    let mut b = fresh();
+    b.enter(&m[2], &c, 6);
+    b.append(&m[2], 8);
+    want("appended_past_a_deposit", b.all(&[]), &[(8, &[], 8_000)], 8, false);
+    b.enter(&m[0], &c, 8);
+    want("appended_beside_one_at_the_tip", b.all(&[]), &[(8, &[0], 8_000)], 8, false);
+
+    // appended past updates that moved nobody's money, it wins as one entered there
+    let mut b = fresh();
+    b.enter(&m[0], &c, 8);
+    b.append(&m[0], 9);
+    b.push(
+        LedgerOperation::QuorumRemoveMember {
+            quorum_member: m[2].public_key(),
+            operator_signature: [0; 64],
+        },
+        EXPIRY + 1,
+        &[0, 1],
+    );
+    want("appended_past_establishment", b.all(&[]), &[(9, &[0], 8_000)], 9, false);
 
     // a stranger names the tip: a member's entry decides, and a stranger may win only there
     let mut b = fresh();

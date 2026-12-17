@@ -560,8 +560,9 @@ fn recorded_dispute_views() {
 }
 
 /// What DEP-03 §"Where a dispute starts" changes for the recorded disputes. For every recorded
-/// ledger with a dispute, over every update this node holds of it: the reading a builder, a voter
-/// and a judge take first now, against the lowest sequence named, which was the only one. Where the
+/// dispute, over every update this node holds of the ledger as it stood before custody left the
+/// custodian disputed (as a judge rewinds it): the reading a builder, a voter and a judge take first
+/// now, against the lowest sequence named, which was the only one. Where the
 /// fork point and the members that may win are the same in both, a confiscation is the same bytes.
 /// A judge also excuses by the old reading, so no verdict turns against a spend either way. Also
 /// the arms that do not lead back to a `DisputeEnter` of their author's, which no reading counts.
@@ -602,7 +603,6 @@ fn recorded_fork_points() {
             if !updates.iter().any(is_enter) {
                 continue;
             }
-            disputed += 1;
             let by_hash: HashMap<[u8; 32], &SignedLedgerUpdate> =
                 updates.iter().map(|u| (u.chain_hash(), u)).collect();
             for arm in &updates {
@@ -633,34 +633,48 @@ fn recorded_fork_points() {
                     }
                 }
             }
-            let readings = dispute_readings(&updates, None, None).unwrap_or_default();
-            let (Some(now), Some(was)) =
-                (readings.first(), readings.iter().find(|r| !r.supported))
-            else {
-                none += 1;
-                println!("  {} no reading", &id[..16]);
-                continue;
-            };
             let who = |r: &Reading| -> BTreeSet<String> {
                 let enters = r.updates.iter().filter(|u| is_enter(u));
                 enters.map(|u| short(&u.operator_id.serialize())).collect()
             };
-            if now.fork == was.fork && who(now) == who(was) {
-                same += 1;
-                continue;
+            let mut judged = HashSet::new();
+            for enter in updates.iter().filter(|u| is_enter(u)) {
+                let then = deposits_core::custody::as_of_enter(&updates, enter);
+                let mut key: Vec<[u8; 32]> = then.iter().map(|u| u.chain_hash()).collect();
+                key.sort();
+                if !judged.insert(key) {
+                    continue;
+                }
+                disputed += 1;
+                let readings = match dispute_readings(&then, None, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        println!("  {} {e}", &id[..16]);
+                        Vec::new()
+                    }
+                };
+                let was = readings.iter().find(|r| !r.supported);
+                let (Some(now), Some(was)) = (readings.first(), was) else {
+                    none += 1;
+                    continue;
+                };
+                if now.fork == was.fork && who(now) == who(was) {
+                    same += 1;
+                    continue;
+                }
+                println!(
+                    "  {} was {} {} {:?}; now {} {} {:?} supported {} ({} readings)",
+                    &id[..16],
+                    was.fork.0,
+                    short(&was.fork.1),
+                    who(was),
+                    now.fork.0,
+                    short(&now.fork.1),
+                    who(now),
+                    now.supported,
+                    readings.len()
+                );
             }
-            println!(
-                "  {} was {} {} {:?}; now {} {} {:?} supported {} ({} readings)",
-                &id[..16],
-                was.fork.0,
-                short(&was.fork.1),
-                who(was),
-                now.fork.0,
-                short(&now.fork.1),
-                who(now),
-                now.supported,
-                readings.len()
-            );
         }
         println!("{dir}: {disputed} disputed, {same} the same, {none} with no reading, {arms} arms");
     }

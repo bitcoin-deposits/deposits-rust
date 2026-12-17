@@ -182,15 +182,19 @@ pub fn dispute_readings(
                 .any(|u| op_of(u).is_none_or(|op| !establishment(&op)))
         };
         // An entry wins only where its author's fork owes what the ledger owes at the fork point.
+        let root = roots(&custody, updates);
         let mut may_win: HashSet<[u8; 32]> = HashSet::new();
         let mut counts = false;
         for u in &mine {
             let Some(lvs) = enter_lvs(u).filter(|_| custody.disputant(u)) else {
                 continue;
             };
-            if lvs <= fork.seq && hashes.contains(&u.previous_hash) && !moved(lvs) {
+            let Some((from, _)) = root(u).filter(|(_, h)| hashes.contains(h)) else {
+                continue;
+            };
+            counts |= lvs == fork.seq;
+            if lvs <= fork.seq && !moved(from) {
                 may_win.insert(u.chain_hash());
-                counts |= lvs == fork.seq;
             }
         }
         if !counts {
@@ -254,6 +258,28 @@ fn entries_of(updates: &[SignedLedgerUpdate]) -> HashMap<[u8; 32], [u8; 32]> {
         .collect()
 }
 
+/// The operator's update a disputant's fork starts from, by hash links back through the disputant's
+/// own updates: what its ledger owes is what was owed there. For an entry that opens its fork that
+/// is the update it names; one appended to the fork (as both implementations did until 2026-12-16)
+/// may name a later sequence.
+fn roots<'a>(
+    custody: &'a Custody,
+    updates: &'a [SignedLedgerUpdate],
+) -> impl Fn(&SignedLedgerUpdate) -> Option<(u64, [u8; 32])> + 'a {
+    let by_hash: HashMap<[u8; 32], &SignedLedgerUpdate> =
+        updates.iter().map(|u| (u.chain_hash(), u)).collect();
+    move |u| {
+        let mut at = *by_hash.get(&u.previous_hash)?;
+        while !custody.on_chain(at) {
+            if at.operator_id != u.operator_id {
+                return None;
+            }
+            at = by_hash.get(&at.previous_hash)?;
+        }
+        Some((at.sequence_number, at.chain_hash()))
+    }
+}
+
 struct Fork {
     seq: u64,
     hash: [u8; 32],
@@ -273,16 +299,27 @@ fn supported_forks(
         .filter(|u| custody.on_chain(u))
         .map(|u| (u.chain_hash(), u))
         .collect();
-    let mut entries: Vec<(u64, [u8; 32], PublicKey)> = entered
-        .iter()
-        .filter(|u| custody.disputant(u))
-        .filter_map(|u| Some((enter_lvs(u)?, u.previous_hash, u.operator_id)))
-        .filter(|(lvs, ..)| *lvs >= custody.start())
-        .collect();
+    let root = roots(custody, updates);
+    let mut entries: Vec<(u64, [u8; 32], PublicKey, (u64, [u8; 32]))> = Vec::new();
+    for u in entered.iter().filter(|u| custody.disputant(u)) {
+        let (Some(lvs), Some(root)) = (enter_lvs(u), root(u)) else {
+            continue;
+        };
+        if lvs < custody.start() || root.0 > lvs {
+            continue;
+        }
+        // An appended entry gives the sequence and not which update: any there, past its root.
+        let at = by_hash.values().filter(|c| c.sequence_number == lvs);
+        for hash in at.map(|c| c.chain_hash()) {
+            if root.0 < lvs || root.1 == hash {
+                entries.push((lvs, hash, u.operator_id, root));
+            }
+        }
+    }
     entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut branches: Vec<Branch> = Vec::new();
     let mut forks: Vec<(bool, usize, u64, [u8; 32])> = Vec::new();
-    for (lvs, hash, who) in entries {
+    for (lvs, hash, who, root) in entries {
         let i = match branches.iter().position(|b| b.holds(lvs, &hash)) {
             Some(i) => i,
             None => match Branch::to(custody, &by_hash, lvs, hash) {
@@ -295,7 +332,7 @@ fn supported_forks(
         };
         let b = &branches[i];
         // Below the branch's governing QuorumBegin the entry is an older quorum's.
-        if lvs > b.good || lvs < b.governing {
+        if lvs > b.good || lvs < b.governing || !b.holds(root.0, &root.1) {
             continue;
         }
         let seated = b.chain[b.governing as usize..]
