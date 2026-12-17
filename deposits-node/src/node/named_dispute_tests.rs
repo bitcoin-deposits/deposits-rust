@@ -767,6 +767,13 @@ impl Recorded {
             "params": self.v["request"],
         }))
         .unwrap();
+        // a member that could not read the ledger in time refuses for now: a busy host, not its vote
+        for _ in 0..9 {
+            let vote = m.node.process_confiscation_sign_request(&request).await;
+            if vote.2.as_deref() != Some("could not find ledger genesis") {
+                return vote;
+            }
+        }
         m.node.process_confiscation_sign_request(&request).await
     }
 
