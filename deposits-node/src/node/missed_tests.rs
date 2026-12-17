@@ -3,7 +3,7 @@
 use super::missed::{walk_events, Walk};
 use super::named_dispute_tests::Spread;
 use super::repeat_proof_tests::{proof, signed};
-use super::test_net::{mute, spawn_relay_that, spawn_relay_with, Chain, TestNet};
+use super::test_net::{mute, spawn_relay_that, spawn_relay_with, stall, Chain, TestNet};
 use super::verified_inbound_tests::{kp as vkp, ledger, publisher};
 use super::*;
 use deposits_core::messages::LedgerOperation;
@@ -138,25 +138,47 @@ async fn a_read_the_relay_did_not_finish_confiscates_nothing() {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     s.mine(1);
-    mute(&s.net.relay, true);
+    // what it gives leaves out the arms the others signed: half a dispute passed for the whole
+    stall(
+        &s.net.relay,
+        Some(|e| e.tags.iter().any(|t| t.as_slice() == ["t", "57"])),
+        false,
+    );
     let why = s.ms[0].node.fetch_dispute_whole(&s.id).await.unwrap_err();
     assert!(why.contains("waiting since 20"), "{why}");
-    assert!(s.ms[0]
-        .node
-        .dispute_waits
-        .lock()
-        .unwrap()
-        .contains_key(&s.id));
+    let waits = |i: usize| {
+        let w = s.ms[i].node.dispute_waits.lock().unwrap();
+        w.contains_key(&s.id)
+    };
+    assert!(waits(0));
+    let pending = || s.ms[0].node.pending_confiscations.lock().unwrap().len();
+    // nor one that gives everything and never says so
+    for withheld in [
+        (|e| e.tags.iter().any(|t| t.as_slice() == ["t", "57"])) as fn(&nostr_sdk::Event) -> bool,
+        |_| false,
+    ] {
+        stall(&s.net.relay, Some(withheld), false);
+        s.ms[0].node.initiate_confiscations().await;
+        assert_eq!(pending(), 0);
+    }
+    // the builder read it whole; the voters it asks can not
+    stall(&s.net.relay, Some(|_| false), true);
     s.ms[0].node.initiate_confiscations().await;
-    assert!(s.ms[0]
-        .node
-        .pending_confiscations
-        .lock()
-        .unwrap()
-        .is_empty());
-    mute(&s.net.relay, false);
+    assert_eq!(pending(), 1);
+    for _ in 0..60 {
+        if waits(1) && waits(2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(waits(1) && waits(2), "both were asked");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    s.ms[0].node.collect_confiscation_signatures().await;
+    assert!(s.net.chain.spender(s.vault).is_none(), "nobody signed");
+    stall(&s.net.relay, None, false);
+    s.ms[0].node.pending_confiscations.lock().unwrap().clear();
     assert!(s.ms[0].node.fetch_dispute_whole(&s.id).await.is_ok());
-    assert!(s.ms[0].node.dispute_waits.lock().unwrap().is_empty());
+    assert!(!waits(0));
     let (tx, h) = s.confiscate(0).await;
     assert!(s.excused(&s.ms[1], &tx, h).await);
 }
@@ -198,4 +220,109 @@ async fn a_proof_sent_while_it_was_down_has_a_member_enter() {
     assert_eq!(signed(&net, &m, &c).await.0, 1);
     assert!(m.node.read_missed_proofs().await);
     assert_eq!(signed(&net, &m, &c).await.0, 1);
+}
+
+/// What stands between a node and its relay: cut, it drops the connections and takes no new one.
+struct Wire {
+    url: String,
+    cut: tokio::sync::watch::Sender<bool>,
+}
+
+async fn wire(relay: &str) -> Wire {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let to = relay.trim_start_matches("ws://").to_string();
+    let (cut, is_cut) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            let (to, mut is_cut) = (to.clone(), is_cut.clone());
+            tokio::spawn(async move {
+                if *is_cut.borrow() {
+                    return;
+                }
+                let Ok(mut far) = tokio::net::TcpStream::connect(to).await else {
+                    return;
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                    _ = is_cut.wait_for(|c| *c) => {}
+                }
+            });
+        }
+    });
+    Wire { url, cut }
+}
+
+impl Wire {
+    /// Every client of `m` reaches its relay over this wire.
+    async fn carry(&self, m: &super::test_net::TestNode, relay: &str) {
+        for c in [m.node.nostr.client(), m.node.nostr.fetch_client()] {
+            c.remove_relay(relay).await.unwrap();
+            c.add_relay(self.url.as_str()).await.unwrap();
+            c.connect_with_timeout(Duration::from_secs(5)).await;
+        }
+        m.node.nostr.refresh_global_subscription().await.unwrap();
+    }
+
+    /// Wait until `m`'s clients are connected, or not; nothing here connects them.
+    async fn settled(&self, m: &super::test_net::TestNode, up: bool) {
+        for _ in 0..1200 {
+            let mut now = Vec::new();
+            for c in [m.node.nostr.client(), m.node.nostr.fetch_client()] {
+                now.push(c.relays().await.values().all(|r| r.is_connected()));
+            }
+            if now.iter().all(|n| *n == up) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("its relay is not {}", if up { "back" } else { "gone" });
+    }
+}
+
+/// A member's connection drops while the others enter and arm, and comes back by itself, with no
+/// restart: cut off it does nothing, and then it confiscates with everyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_connection_that_comes_back_misses_nobody() {
+    let s = Spread::new().await;
+    let m = &s.ms[0];
+    for _ in 0..50 {
+        if s.ms[1].node.fetch_dispute_whole(&s.id).await.unwrap().len() == s.chain.updates.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let w = wire(&s.net.relay).await;
+    w.carry(m, &s.net.relay).await;
+    s.dispute(0, s.tip).await;
+    assert!(m.node.read_missed_proofs().await);
+    let mark = || std::fs::read_to_string(m.node.data_dir.join("read_through")).unwrap();
+    std::fs::write(m.node.data_dir.join("read_through"), "1700000000").unwrap();
+
+    w.cut.send(true).unwrap();
+    w.settled(m, false).await;
+    for i in [1, 2] {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    assert!(m.node.fetch_dispute_whole(&s.id).await.is_err());
+    assert!(!m.node.read_missed_proofs().await);
+    assert_eq!(mark(), "1700000000", "the mark waits");
+    m.node.initiate_confiscations().await;
+    assert!(m.node.pending_confiscations.lock().unwrap().is_empty());
+
+    w.cut.send(false).unwrap();
+    w.settled(m, true).await;
+    assert!(m.node.read_missed_proofs().await);
+    assert_ne!(mark(), "1700000000");
+    let (tx, h) = s.confiscate(0).await;
+    let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
+    let named = m.node.arm_manifests(&s.id, 1, &ups).await;
+    assert!(
+        !named.is_empty() && named.iter().all(|a| a.len() == 3),
+        "{named:?}"
+    );
+    for j in &s.ms {
+        assert!(s.excused(j, &tx, h).await);
+    }
 }
