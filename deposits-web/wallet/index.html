@@ -1963,6 +1963,9 @@ function handleLedgerUpdate(event) {
   } catch {}
 }
 
+// Said once per ledger in the log, and on the page of each of its deposits.
+const IN_CLEAR = "Requests to this ledger's operator are NOT encrypted: it names no key to encrypt to. Every relay they pass can read what this wallet asks and pays.";
+
 async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
   const nostrKey = deriveSecretKey(state.seed, 0);
   const content = JSON.stringify(params);
@@ -1983,6 +1986,9 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
   // The operator's own advertisement; for an unverified ledger, whatever one was discovered.
   const ad = who ? who.ad : (window._discoveredAds || {})[ledgerId];
   const messagingPubkey = ad?.delegate_pubkey || null;
+  const clear = (window._ledgerInClear ||= {});
+  if (!messagingPubkey && !clear[ledgerId]) log(IN_CLEAR, 'warning');
+  clear[ledgerId] = !messagingPubkey;
   let event;
   if (messagingPubkey) {
     event = await giftWrap(nostrKey, messagingPubkey, 20101, content, tags);
@@ -3859,6 +3865,7 @@ window.selectDeposit = function(alias) {
   document.getElementById('detail-balance').style.color = hasBal && bal > 0 ? 'var(--balance)' : 'var(--muted)';
 
   let info = `Ledger: <a href="${ledgerExternalUrl(d.ledger_id)}" target="_blank" rel="noopener noreferrer">${d.ledger_id}</a>`;
+  if (window._ledgerInClear?.[d.ledger_id]) info += `<br><span style="color:var(--fg)">${esc(IN_CLEAR)}</span>`;
   const lnAddr = lnurlAddressFor(d);
   if (lnAddr) {
     info += `<br>Lightning address: <span style="color:var(--fg); word-break:break-all;">${esc(lnAddr)}</span>` +
