@@ -1824,6 +1824,10 @@ impl Node {
                 .and_then(|b| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b).ok())
             {
                 if deposits_core::tapscript_reserves::anchor_of(&tx).is_some() {
+                    let relay = self
+                        .fetch_ledger_updates_paginated_filtered(spent_ledger_id, &[])
+                        .await;
+                    let parties = self.parties_known(spent_ledger_id, &relay);
                     // DEP-06: a lapse is judged over every answer published (re-read now, not only
                     // what our subscription delivered), and only where answers can be read.
                     if challenge_update.is_some() {
@@ -1831,12 +1835,14 @@ impl Node {
                             .nostr
                             .fetch_challenge_answers(
                                 spent_ledger_id,
-                                &self.parties_held(spent_ledger_id),
+                                &parties,
                                 Some(&hex::encode(tx.compute_txid().to_byte_array())),
                             )
                             .await
                         {
-                            Ok(answers) => self.keep_challenge_answers(spent_ledger_id, &answers),
+                            Ok(answers) => {
+                                self.keep_challenge_answers(spent_ledger_id, &answers, &parties)
+                            }
                             Err(_) => answers_readable = false,
                         }
                     }
@@ -1865,9 +1871,6 @@ impl Node {
                     }
                     spend_read = Some((txid, *spend_block_hash, read));
                     answer_pool = self.whole_replica(spent_ledger_id).await;
-                    let relay = self
-                        .fetch_ledger_updates_paginated_filtered(spent_ledger_id, &[])
-                        .await;
                     if relay.is_empty() {
                         answers_readable = false;
                     }
