@@ -404,7 +404,7 @@ fn a_ledger_over_its_reserves_completes_a_transfer() {
         before.reserves_amount = reserves;
         after.reserves_amount = reserves;
         assert!(
-            !short(after.check_conformance(&complete, Some(&before), &AllowAll, 100)),
+            !short(after.check_conformance(&complete, &before.before(&complete), &AllowAll, 100)),
             "reserves {reserves} against {} owed",
             owed(&after)
         );
