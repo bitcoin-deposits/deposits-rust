@@ -12,6 +12,9 @@ enum Form {
     Bool,
     /// A count, then that many length-prefixed elements, and nothing after them.
     Witness,
+    /// Records back to back, at least one: a list of none is said by leaving the field out, so an
+    /// operation has one encoding.
+    List,
     /// Checked where it is read.
     Other,
 }
@@ -45,19 +48,19 @@ fn fields(discriminant: u8) -> Option<&'static [Field]> {
             (42, true, Fixed(32)), // ledger-hash
             (6, true, Other), // quorum-members
             (88, true, Fixed(8)), // collateral-amount
-            (276, false, Other), // quorum-member-ledger-ids
+            (276, false, List), // quorum-member-ledger-ids
             (286, false, Other), // protocol-version
             (278, false, Fixed(4)), // exit-cutoff-height
-            (280, false, Other), // exit-outputs
+            (280, false, List), // exit-outputs
             (282, false, Other), // splice-in-outpoint
             (284, false, Fixed(8)), // splice-in-amount
             (292, false, Fixed(4)), // reference-feerate
-            (336, false, Other), // dormancy-outputs
-            (316, false, Other), // migration-manifest
+            (336, false, List), // dormancy-outputs
+            (316, false, List), // migration-manifest
             (288, false, Fixed(33)), // migration-receiver
             (290, false, Fixed(4)), // migration-vout
             (344, false, Fixed(32)), // consumed-notice
-            (358, false, Other), // rotation-rungs
+            (358, false, List), // rotation-rungs
             (375, false, Fixed(4)), // max-op-expiry-blocks
         ],
         // deposit-open
@@ -326,7 +329,7 @@ fn fields(discriminant: u8) -> Option<&'static [Field]> {
             (306, true, Fixed(4)), // rotation-height
             (288, false, Fixed(33)), // migration-receiver
             (308, false, Fixed(32)), // manifest-hash
-            (316, false, Other), // migration-manifest
+            (316, false, List), // migration-manifest
             (338, false, Other), // dormancy-accept
             (340, false, Fixed(8)), // premium
             (342, false, Other), // receiver-quorum-begin
@@ -385,6 +388,7 @@ pub(super) fn check(discriminant: u8, reader: &TlvReader) -> TlvResult<()> {
         };
         match form {
             Fixed(n) if b.len() != *n => return bad(*t, &format!("{} bytes, not {n}", b.len())),
+            List if b.is_empty() => return bad(*t, "a list of none"),
             Bool if !matches!(b, [0] | [1]) => return bad(*t, "neither 0 nor 1"),
             Witness if !whole_witness(b) => return bad(*t, "a witness cut short or with more after it"),
             _ => {}
@@ -402,6 +406,16 @@ pub(super) fn check(discriminant: u8, reader: &TlvReader) -> TlvResult<()> {
         }
     }
     Ok(())
+}
+
+/// The records of types operation `discriminant` does not have: odd ones, once checked.
+pub(super) fn skipped(discriminant: u8, reader: &TlvReader) -> Vec<(u64, Vec<u8>)> {
+    let known = fields(discriminant).unwrap_or(&[]);
+    reader
+        .types()
+        .filter(|t| *t != 0 && !known.iter().any(|f| f.0 == *t))
+        .filter_map(|t| Some((t, reader.read_raw_opt(t)?.to_vec())))
+        .collect()
 }
 
 fn whole_witness(b: &[u8]) -> bool {

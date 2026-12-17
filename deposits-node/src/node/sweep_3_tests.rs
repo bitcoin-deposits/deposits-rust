@@ -138,6 +138,7 @@ pub(super) fn migrates(
         dormancy_accept: Some(accept.tlv_encode()),
         premium: None,
         receiver_quorum_begin: Some(rqb.tlv_encode()),
+        skipped: Vec::new(),
     };
     src.push(op, notice, tip - 3, &signers);
     let noticed = sha256::Hash::hash(&src.updates.last().unwrap().message).to_byte_array();
@@ -204,6 +205,7 @@ pub(super) fn forged(
         dormancy_accept: Some(accept.tlv_encode()),
         premium: None,
         receiver_quorum_begin: None,
+        skipped: Vec::new(),
     };
     c.push(&liar, notice, 1, &[]);
     let (spec, address, _, refs) = vault(&c, &liar);

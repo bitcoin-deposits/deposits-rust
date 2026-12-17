@@ -2884,6 +2884,7 @@ pub async fn exit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 nonce,
                 expiry,
                 witness,
+                skipped: Vec::new(),
             },
         )
     };

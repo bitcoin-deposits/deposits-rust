@@ -330,6 +330,7 @@ pub fn sign_op(
             nonce,
             expiry,
             witness: _,
+            skipped,
         } => LedgerOperation::ExitRequest {
             deposit_id,
             amount,
@@ -338,6 +339,7 @@ pub fn sign_op(
             nonce,
             expiry,
             witness,
+            skipped,
         },
         LedgerOperation::ExitCancel {
             deposit_id,

@@ -395,6 +395,9 @@ pub enum LedgerOperation {
         nonce: u64,
         expiry: u32,
         witness: DescriptorWitness,
+        /// Its unknown odd records. Skipped in reading, but the operation's id is the hash of its
+        /// bytes (DEP-20 §3, §8.3), and these are among them.
+        skipped: Vec<(u64, Vec<u8>)>,
     },
     /// DEP-20 §8.1: a dormancy bucket settles at the first rotation at or after `rotation_height`.
     DormancyNotice {
@@ -409,6 +412,9 @@ pub enum LedgerOperation {
         premium: Option<u64>,
         /// DEP-20 §8.3 (TLV 342, L4): the receiver's signed QuorumBegin governing the accept.
         receiver_quorum_begin: Option<Vec<u8>>,
+        /// Its unknown odd records. Skipped in reading, but the operation's id is the hash of its
+        /// bytes (DEP-20 §3, §8.3), and these are among them.
+        skipped: Vec<(u64, Vec<u8>)>,
     },
     /// DEP-20 §8.3: the receiver resolves its accept with positive evidence — the source's
     /// signed notice and the QuorumBegin that consumed it; the fold credits exactly what migrated.

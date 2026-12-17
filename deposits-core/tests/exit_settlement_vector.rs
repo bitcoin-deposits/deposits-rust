@@ -215,6 +215,7 @@ fn exit_fold_semantics() {
         nonce,
         expiry: 9999,
         witness: DescriptorWitness::new(),
+        skipped: Vec::new(),
     };
     apply(&mut st, ctx(101, 3, 3), req(1_000_000, None, 1)).unwrap();
     apply(&mut st, ctx(101, 4, 4), req(500_000, None, 2)).unwrap();

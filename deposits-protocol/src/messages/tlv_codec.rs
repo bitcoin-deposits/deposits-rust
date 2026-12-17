@@ -490,6 +490,7 @@ impl TlvEncode for LedgerOperation {
                 nonce,
                 expiry,
                 witness,
+                skipped,
             } => {
                 builder = builder
                     .deposit_id_field(DEPOSIT_ID, deposit_id)
@@ -502,6 +503,9 @@ impl TlvEncode for LedgerOperation {
                     .u64_field(NONCE, *nonce)
                     .u32_field(EXPIRY, *expiry)
                     .witness_field(WITNESS, witness);
+                for (t, b) in skipped {
+                    builder = builder.bytes_field(*t, b);
+                }
             }
             Self::DormancyNotice {
                 rotation_height,
@@ -511,6 +515,7 @@ impl TlvEncode for LedgerOperation {
                 dormancy_accept,
                 premium,
                 receiver_quorum_begin,
+                skipped,
             } => {
                 builder = builder.u32_field(ROTATION_HEIGHT, *rotation_height);
                 if let Some(r) = migration_receiver {
@@ -531,6 +536,9 @@ impl TlvEncode for LedgerOperation {
                 }
                 if let Some(q) = receiver_quorum_begin {
                     builder = builder.bytes_field(RECEIVER_QUORUM_BEGIN, q);
+                }
+                for (t, b) in skipped {
+                    builder = builder.bytes_field(*t, b);
                 }
             }
             Self::MigrationCredit {
@@ -1180,6 +1188,7 @@ impl TlvDecode for LedgerOperation {
                 nonce: reader.read_u64(NONCE)?,
                 expiry: reader.read_u32(EXPIRY)?,
                 witness: reader.read_witness(WITNESS)?,
+                skipped: super::op_shapes::skipped(discriminant, &reader),
             }),
             102 => Ok(Self::DormancyNotice {
                 rotation_height: reader.read_u32(ROTATION_HEIGHT)?,
@@ -1194,6 +1203,7 @@ impl TlvDecode for LedgerOperation {
                 receiver_quorum_begin: reader
                     .read_raw_opt(RECEIVER_QUORUM_BEGIN)
                     .map(|b| b.to_vec()),
+                skipped: super::op_shapes::skipped(discriminant, &reader),
             }),
             105 => Ok(Self::MigrationCredit {
                 source_notice_update: reader.read_raw(SOURCE_NOTICE_UPDATE)?.to_vec(),
