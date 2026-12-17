@@ -158,7 +158,7 @@ impl Node {
             .and_then(|v| v.as_u64())
         {
             let _ = self
-                .cosign_catch_up_from_relay(&request.ledger_id, want + 1)
+                .cosign_catch_up_from_relay(&request.ledger_id, want.saturating_add(1))
                 .await;
         }
         let short = &request.ledger_id[..16.min(request.ledger_id.len())];
