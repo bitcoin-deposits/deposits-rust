@@ -4474,7 +4474,8 @@ impl NostrTransport {
         for event in events.iter() {
             if let Ok(mut ad) = serde_json::from_str::<AgentAdvertisement>(&event.content) {
                 // Filter by network client-side
-                if ad.network != network {
+                // Nobody sets another agent's fees.
+                if ad.network != network || ad.agent_pubkey != event.pubkey.to_hex() {
                     continue;
                 }
                 ad.event_id = event.id.to_hex();
@@ -4545,7 +4546,7 @@ impl NostrTransport {
         let mut ads = Vec::new();
         for event in events.iter() {
             if let Ok(mut ad) = serde_json::from_str::<SwapAdvertisement>(&event.content) {
-                if ad.network != network {
+                if ad.network != network || ad.maker_pubkey != event.pubkey.to_hex() {
                     continue;
                 }
                 if ad.expires_at != 0 && ad.expires_at < now {

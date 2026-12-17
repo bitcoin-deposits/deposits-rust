@@ -22,8 +22,12 @@ const US: u8 = 41;
 
 /// The hash our preimage opens, in hex.
 fn hash() -> String {
+    hex::encode(hash_bytes())
+}
+
+fn hash_bytes() -> [u8; 32] {
     use bitcoin::hashes::{sha256, Hash};
-    hex::encode(sha256::Hash::hash(&PREIMAGE).to_byte_array())
+    sha256::Hash::hash(&PREIMAGE).to_byte_array()
 }
 
 fn members() -> [Keypair; 3] {
@@ -1463,6 +1467,9 @@ async fn what_became_of_a_payment() {
         what: String::new(),
         held_until: Some(900),
         secret,
+        pays: None,
+        request: None,
+        plan: None,
     };
     let says = |c: &Chain| {
         let view = LedgerView::of(&id(c), &c.updates);
@@ -1500,6 +1507,53 @@ async fn what_became_of_a_payment() {
     assert!(matches!(says(&strangers), (Open(_), NotPaid(_))));
     push(&mut c, complete, 33);
     assert_eq!(says(&c), (Paid, Paid));
+    // An invoice ends by the number its operator gave the end, not the lock's.
+    for paid in [true, false] {
+        let mut c = base.clone();
+        let invoice = LedgerOperation::InvoiceLock {
+            deposit_id: deposit(PAYER),
+            amount: AMOUNT,
+            payment_id: hash_bytes(),
+            sequence_number: 0,
+            nonce: 1,
+            expiry: 100,
+            fee: Some(0),
+            witness: DescriptorWitness::new(),
+            timeout_height: None,
+            commitment: None,
+        };
+        let mut op = deposits_core::signing::sign_op(invoice, &kp(PAYER).secret_key()).unwrap();
+        let signed = match &mut op {
+            LedgerOperation::InvoiceLock { commitment, witness, .. } => {
+                *commitment = after(1_000_000, AMOUNT);
+                witness.clone()
+            }
+            _ => unreachable!(),
+        };
+        push(&mut c, op, 32);
+        assert!(matches!(says(&c), (Open(_), _)), "{:?}", says(&c));
+        let sequence_number = c.updates.len() as u64;
+        let end = match paid {
+            true => LedgerOperation::InvoiceFulfill {
+                deposit_id: deposit(PAYER),
+                amount: AMOUNT,
+                payment_id: hash_bytes(),
+                preimage: PREIMAGE,
+                sequence_number,
+                witness: signed,
+                commitment: after(1_000_000 - AMOUNT, 0),
+            },
+            false => LedgerOperation::InvoiceFail {
+                deposit_id: deposit(PAYER),
+                payment_id: hash_bytes(),
+                sequence_number,
+                commitment: after(1_000_000, 0),
+            },
+        };
+        push(&mut c, end, 33);
+        let (said, _) = says(&c);
+        assert!(if paid { said == Paid } else { matches!(said, NotPaid(_)) }, "{said:?}");
+    }
     // Nothing is said of a chain that could not be read.
     let unread = LedgerView::of(&id(&base), &base.updates[1..]);
     assert!(matches!(sent(true).outcome(&unread), Open(_)));
@@ -1539,4 +1593,136 @@ async fn another_directory_of_a_seed_uses_no_key_again() {
     // The number of a directory from before networks had keys of their own.
     assert_eq!(next(Some(3)).await, first + 5);
     assert_eq!(next(Some(first + 70)).await, first + 70);
+}
+
+/// One invoice was paid twice: the bridge said nothing, the user tried again, and the wallet signed a
+/// second lock behind the same hash, which the same preimage opens. Now the second try sends the first
+/// request again, until the ledger has returned the money.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_payment_hash_is_signed_for_once() {
+    use deposits_wallet::wallet_cli::{sent, WalletConfig};
+    let net = TestNet::new(100).await;
+    let dir = tempfile::tempdir().unwrap();
+    let _ = sent::KEPT_IN.set(dir.path().to_path_buf());
+    let w = wallet(&net).await;
+    let config = WalletConfig {
+        seed: [0; 32],
+        network: bitcoin::Network::Regtest,
+        data_dir: dir.path().to_path_buf(),
+        relays: vec![net.relay.clone()],
+        nostr_nsec: None,
+        subkey_account: None,
+        subkey_attestation: None,
+    };
+    let m = members();
+    let mut c = funded(&net);
+    publish_old(&net, &c.updates).await;
+    let (lid, hash) = (id(&c), hash());
+    let earlier = || sent::earlier(&w, &config, &lid, &hash, "transfer_lock");
+    let params = serde_json::json!({ "transfer_id": hex::encode([1u8; 32]), "amount": AMOUNT,
+        "destination_deposit_id": hex::encode(deposit(US)) });
+
+    let turn = sent::Turn::take().await.unwrap();
+    assert!(earlier().await.unwrap().is_none());
+    // Another command that pays waits until this one has kept what it signed.
+    let other = tokio::spawn(async { sent::Turn::take().await.map(drop).is_ok() });
+    pause(600).await;
+    assert!(!other.is_finished(), "two commands at once both looked before either signed");
+    sent::Sent::keep_request(&lid, &lock_until(1, 40), "x".into(), &hash, "transfer_lock", params.clone(), None).unwrap();
+    drop(turn);
+    assert!(other.await.unwrap());
+
+    // Nobody answered: not on the ledger, and it may be yet.
+    let again = earlier().await.unwrap().expect("signed before");
+    assert_eq!((again.nonce, &again.request), (1, &Some(("transfer_lock".into(), params))));
+    assert_eq!(again.locks(&deposit(US), AMOUNT), Ok([1; 32]));
+    assert!(again.locks(&deposit(US), AMOUNT + 1).is_err() && again.locks(&deposit(PAYER), AMOUNT).is_err());
+    // Nor by another way of paying the same invoice.
+    let why = sent::earlier(&w, &config, &lid, &hash, "pay_invoice").await.unwrap_err().to_string();
+    assert!(why.contains("not settled"), "{why}");
+
+    // Held by the ledger: still the same one.
+    let push = |c: &mut Chain, op, at| {
+        c.push(&kp(OP), op, at, &[&m[0], &m[1]]);
+        c.updates.last().unwrap().clone()
+    };
+    publish_old(&net, &[push(&mut c, lock_until(1, 40), 32)]).await;
+    assert_eq!(earlier().await.unwrap().unwrap().nonce, 1);
+    // A wallet that was restored has no list. The ledger has.
+    let file = dir.path().join("sent.jsonl");
+    let kept = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let record = serde_json::json!([{ "ledger_id": lid, "descriptor": descriptor(PAYER) }]);
+    std::fs::write(dir.path().join("deposits.json"), record.to_string()).unwrap();
+    let why = earlier().await.unwrap_err().to_string();
+    assert!(why.contains("holds money of ours") && why.contains("block 40"), "{why}");
+    // Returned: it may be signed anew, with a list or without.
+    let back = LedgerOperation::TransferFail {
+        transfer_id: [1; 32],
+        block_hash: [0; 32],
+        reason: 1,
+        commitment: after(1_000_000, 0),
+    };
+    let mut returned = c.clone();
+    let view = |c: &Chain| LedgerView::of(&lid, &c.updates);
+    let ours = [hex::encode(deposit(PAYER))];
+    push(&mut returned, back, 41);
+    assert_eq!(sent::held_for(&view(&returned), &ours, &hash), None);
+    assert!(matches!(again.settled(&view(&returned)), Some(sent::Outcome::NotPaid(_))));
+    assert_eq!(again.settled(&view(&c)), None);
+    // Paid: never again, with a list or without.
+    let complete = LedgerOperation::TransferComplete {
+        transfer_id: [1; 32],
+        script_witness: DescriptorWitness { stack: vec![PREIMAGE.to_vec()] },
+        commitment: after(1_000_000 - AMOUNT, 0),
+        dest_commitment: after(AMOUNT, 0),
+    };
+    publish_old(&net, &[push(&mut c, complete, 33)]).await;
+    for list in [false, true] {
+        if list {
+            std::fs::write(&file, &kept).unwrap();
+        }
+        let why = earlier().await.unwrap_err().to_string();
+        assert!(why.contains("paid already"), "{why}");
+    }
+}
+
+/// Anyone can publish an advertisement under a ledger's tag. One that says the ledger can do what it
+/// cannot had a wallet choose a lock its operator does not open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_operators_own_advertisement_counts() {
+    use deposits_wallet::wallet_cli::{ledger_named, operator_ad};
+    let net = TestNet::new(100).await;
+    let c = funded(&net);
+    let lid = id(&c);
+    let ad = |by: &Keypair, fee: u32, lock: &str| -> crate::nostr::LedgerAdvertisement {
+        serde_json::from_value(serde_json::json!({
+            "ledger_id": lid, "operator_pubkey": by.public_key().to_string(), "network": "regtest",
+            "reserves_address": "", "annual_fee_bps": fee, "deposit_fee_bps": 0, "withdrawal_fee_bps": 0,
+            "invoice_fee_bps": 0, "fee_period_blocks": 0, "min_deposit_msats": 0, "max_deposit_msats": 0,
+            "reserves_amount_msats": 0, "capabilities": { "obligations": [lock] },
+        }))
+        .unwrap()
+    };
+    let w = wallet(&net).await;
+    let (stranger, operator) = (kp(66), kp(OP));
+    transport(&net, &stranger).await.publish_ledger_advertisement(&ad(&stranger, 9, "pointlock")).await.unwrap();
+    // Unverified: nobody is known to be its operator.
+    assert!(operator_ad(&w, &lid).await.unwrap().is_none());
+    publish_old(&net, &c.updates).await;
+    let w = wallet(&net).await;
+    assert!(operator_ad(&w, &lid).await.unwrap().is_none());
+    transport(&net, &operator).await.publish_ledger_advertisement(&ad(&operator, 1, "hashlock")).await.unwrap();
+    pause(1100).await;
+    transport(&net, &stranger).await.publish_ledger_advertisement(&ad(&stranger, 8, "pointlock")).await.unwrap();
+    let w = wallet(&net).await;
+    let theirs = operator_ad(&w, &lid).await.unwrap().unwrap();
+    assert_eq!((theirs.annual_fee_bps, theirs.capabilities.supports_obligation("pointlock")), (1, false));
+    // Nor is a beginning of an id settled by whoever advertises one that begins the same.
+    assert_eq!(ledger_named(&w, "regtest", &lid[..8]).await.unwrap(), lid);
+    let mut twin = ad(&stranger, 0, "");
+    twin.ledger_id = format!("{}{}", &lid[..8], "0".repeat(56));
+    transport(&net, &stranger).await.publish_ledger_advertisement(&twin).await.unwrap();
+    let why = ledger_named(&w, "regtest", &lid[..8]).await.unwrap_err().to_string();
+    assert!(why.contains("2 ledgers begin with"), "{why}");
 }

@@ -121,19 +121,8 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         _ => "unknown",
     };
 
-    let (ledger_id, advertisement) = if ledger_id.len() < 64 {
-        let ads = transport.fetch_ledger_advertisements(network_str).await?;
-        let ad = ads
-            .into_iter()
-            .find(|a| a.ledger_id.starts_with(&ledger_id))
-            .ok_or_else(|| format!("No ledger found matching: {}", ledger_id))?;
-        let lid = ad.ledger_id.clone();
-        (lid, Some(ad))
-    } else {
-        // Fetch the advertisement for the full ledger ID
-        let ad = super::operator_ad(&transport, &ledger_id).await?;
-        (ledger_id, ad)
-    };
+    let ledger_id = super::ledger_named(&transport, network_str, &ledger_id).await?;
+    let advertisement = super::operator_ad(&transport, &ledger_id).await?;
 
     println!("Opening deposit account...");
     println!("  Ledger: {}...", &ledger_id[..16.min(ledger_id.len())]);

@@ -9,7 +9,7 @@
 use deposits_core::types::PendingTransfer;
 
 /// The terms agreed for a lock.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgreedLock {
     /// The deposit it pays.
     pub to: [u8; 16],
