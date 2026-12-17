@@ -77,7 +77,7 @@ async fn an_answer_a_relay_refuses_for_its_size_is_sent_in_pieces() {
 /// of every chain goes first, and an answer never takes more events than a judge reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disputants_flood_cuts_only_its_own_end_of_an_answer() {
-    use super::test_net::{kp, Chain};
+    use super::{acquisition_tests::kp, test_net::Chain};
     use deposits_core::{messages::LedgerOperation, TlvEncode};
     let mut c = Chain::open(&kp(1), "bcrt1qflood", 0, 0);
     let mut by = |k: u8, n: usize| -> Vec<deposits_core::SignedLedgerUpdate> {
