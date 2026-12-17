@@ -752,9 +752,7 @@ impl crate::Node {
                     Some(_) => Asker::Lapse,
                     None => Asker::Watch,
                 };
-                let relay = self
-                    .fetch_ledger_updates_paginated_filtered(&theft.ledger_id, &[])
-                    .await;
+                let relay = self.relay_for_judge(&theft.ledger_id).await;
                 let (answered, readable) = self
                     .spend_answered_read(&theft, &anchor, relay, asker)
                     .await;
@@ -1063,22 +1061,23 @@ impl crate::Node {
         anchor: &[u8; 32],
         relay: Vec<SignedLedgerUpdate>,
     ) -> bool {
-        self.spend_answered_read(theft, anchor, relay, Asker::Watch)
+        self.spend_answered_read(theft, anchor, (relay, true), Asker::Watch)
             .await
             .0
     }
 
     /// [`Self::spend_answered`], and whether we could read the places answers go: the relay holds
-    /// the spent ledger and its published answers (Kind 9112) could be fetched. DEP-06: a lapse is
+    /// the spent ledger, gave all of its disputes and rotations, and its published answers (Kind
+    /// 9112) could be fetched. DEP-06: a lapse is
     /// judged only where answers are read.
     async fn spend_answered_read(
         &self,
         theft: &VaultTheft,
         anchor: &[u8; 32],
-        relay: Vec<SignedLedgerUpdate>,
+        (relay, whole): (Vec<SignedLedgerUpdate>, bool),
         asker: Asker,
     ) -> (bool, bool) {
-        let mut readable = !relay.is_empty();
+        let mut readable = whole && !relay.is_empty();
         let history = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers

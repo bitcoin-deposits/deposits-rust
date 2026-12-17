@@ -53,6 +53,9 @@ const MOST_OF_ONE: Limits = Limits {
     events: if cfg!(test) { 2_000 } else { 10_000 },
     bytes: 32_000_000,
 };
+/// Members asked by name whom only a QuorumBegin read in a flood seats. Any member can sign one that
+/// names as many as it likes; those our replica knows are asked first.
+const MOST_LEARNED: usize = 64;
 /// Read again from this long before the last finished read: clocks differ.
 const OVERLAP_SECS: u64 = 600;
 const PAGE: usize = 500;
@@ -176,6 +179,21 @@ pub(crate) async fn walk_relay(
     Walk::More
 }
 
+fn nostr_key(k: &bitcoin::secp256k1::PublicKey) -> Option<nostr_sdk::PublicKey> {
+    nostr_sdk::PublicKey::from_slice(&k.x_only_public_key().0.serialize()).ok()
+}
+
+/// The quorum a `QuorumBegin` seats.
+fn seated_by(u: &SignedLedgerUpdate) -> Vec<nostr_sdk::PublicKey> {
+    match LedgerOperation::tlv_decode(&u.message) {
+        Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) => quorum_members
+            .iter()
+            .filter_map(|m| nostr_key(&m.pubkey))
+            .collect(),
+        _ => vec![],
+    }
+}
+
 impl Node {
     pub(crate) const WHOLE_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -220,24 +238,9 @@ impl Node {
 
     /// Who our replica says `ledger_id` has seated or been operated by.
     fn seated_ever(&self, ledger_id: &str) -> HashSet<nostr_sdk::PublicKey> {
-        let ledgers = self.handler.ledgers.lock().unwrap();
-        let Some(l) = ledgers.get(ledger_id) else {
-            return HashSet::new();
-        };
-        let l = l.read().unwrap();
-        let mut keys: HashSet<bitcoin::secp256k1::PublicKey> = HashSet::new();
-        for u in &l.history {
-            keys.insert(u.operator_id);
-            if let Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) =
-                LedgerOperation::tlv_decode(&u.message)
-            {
-                keys.extend(quorum_members.iter().map(|m| m.pubkey));
-            }
-        }
-        keys.into_iter()
-            .filter_map(|k| {
-                nostr_sdk::PublicKey::from_slice(&k.x_only_public_key().0.serialize()).ok()
-            })
+        self.parties_held(ledger_id)
+            .iter()
+            .filter_map(|k| nostr_sdk::PublicKey::from_slice(k).ok())
             .collect()
     }
 
@@ -247,6 +250,15 @@ impl Node {
     /// reads it by this: built from part of a dispute, an honest confiscation leaves armers out,
     /// and its builder is accused (regtest 466c0c31, deec8c47).
     pub(crate) async fn fetch_dispute_whole(
+        &self,
+        ledger_id: &str,
+    ) -> Result<Vec<SignedLedgerUpdate>, String> {
+        let all = self.walk_dispute(ledger_id).await?;
+        Ok(self.settled_updates(ledger_id, all).await)
+    }
+
+    /// [`Self::fetch_dispute_whole`], custody not yet settled.
+    pub(crate) async fn walk_dispute(
         &self,
         ledger_id: &str,
     ) -> Result<Vec<SignedLedgerUpdate>, String> {
@@ -276,8 +288,22 @@ impl Node {
                 .await;
             // Anyone may publish as many of those as it likes: then its members' by name.
             if unseen(end) {
-                end = Walk::Done;
-                for k in self.seated_ever(ledger_id) {
+                // Whom our replica, or a QuorumBegin of one of those read here, seats. None known,
+                // nothing was read.
+                let mut asked = HashSet::new();
+                let mut ask: std::collections::VecDeque<_> =
+                    self.seated_ever(ledger_id).into_iter().collect();
+                let most = ask.len() + MOST_LEARNED;
+                end = if ask.is_empty() {
+                    Walk::Cut
+                } else {
+                    Walk::Done
+                };
+                while let Some(k) = ask.pop_front() {
+                    if asked.len() >= most || !asked.insert(k) {
+                        continue;
+                    }
+                    let from = all.len();
                     let one = self
                         .walk_updates(
                             ledger_id,
@@ -292,6 +318,8 @@ impl Node {
                     } else {
                         end = end.max(one);
                     }
+                    let by_k = |u: &&SignedLedgerUpdate| nostr_key(&u.operator_id) == Some(k);
+                    ask.extend(all[from..].iter().filter(by_k).flat_map(seated_by));
                 }
             }
         }
@@ -319,7 +347,7 @@ impl Node {
                     Timestamp::from(since).to_human_datetime()
                 );
             }
-            return Ok(self.settled_updates(ledger_id, all).await);
+            return Ok(all);
         }
         let since = *self
             .dispute_waits

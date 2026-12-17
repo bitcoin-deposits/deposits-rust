@@ -72,7 +72,7 @@ async fn recorded_spends() {
             let here = net.beside(events).await;
             let judge = here.node(77).await;
             let mut vaults: HashSet<OutPoint> = HashSet::new();
-            let updates = judge.node.judge_updates(&id).await;
+            let updates = judge.node.judge_updates(&id).await.0;
             for u in &updates {
                 if let Ok(o @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. }) =
                     &LedgerOperation::tlv_decode(&u.message)

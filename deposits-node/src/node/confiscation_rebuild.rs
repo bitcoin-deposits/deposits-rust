@@ -1145,7 +1145,7 @@ impl crate::node::Node {
         else {
             return Some(false);
         };
-        let updates = self.judge_updates(ledger_id).await;
+        let (updates, whole) = self.judge_updates(ledger_id).await;
         // nothing to judge it by is not a judgement
         if updates.is_empty() {
             return None;
@@ -1186,17 +1186,29 @@ impl crate::node::Node {
                 matched.lock().unwrap().insert(txid);
                 Some(true)
             }
-            // the manifest it rebuilds from may be among those we could not read
-            Judged::No if unread => None,
+            // what it rebuilds from may be among what we could not read
+            Judged::No if unread || !whole => None,
             Judged::No => Some(false),
             Judged::Unknown(_) => None,
         }
     }
 
+    /// What the relays have of a dispute on `ledger_id`, or of a rotation of it, and whether they
+    /// gave all of it.
+    pub(crate) async fn relay_for_judge(&self, ledger_id: &str) -> (Vec<SignedLedgerUpdate>, bool) {
+        match self.walk_dispute(ledger_id).await {
+            Ok(all) => (all, true),
+            // it can still excuse
+            Err(_) => (self.fetch_all_ledger_updates_paginated(ledger_id).await, false),
+        }
+    }
+
     /// Every update a judge reads of `ledger_id`: the relay's, our replica's, and those published
-    /// as Challenge Answers.
-    pub(crate) async fn judge_updates(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
-        let mut updates = self.fetch_all_ledger_updates_paginated(ledger_id).await;
+    /// as Challenge Answers. And whether the relays gave all of a dispute's: where they did not
+    /// finish, what is missing is not missing from the dispute, and "no confiscation" is no verdict
+    /// (DEP-06 "A read cut short found nothing out").
+    pub(crate) async fn judge_updates(&self, ledger_id: &str) -> (Vec<SignedLedgerUpdate>, bool) {
+        let (mut updates, whole) = self.relay_for_judge(ledger_id).await;
         // Our own replica of the base chain too: an answer carries only the dispute's updates, so
         // a judge whose relay lacks the ledger rebuilt from them alone, with no LedgerOpen, and
         // could never accept it (regtest confiscation-answer, 2026-11-04).
@@ -1222,7 +1234,7 @@ impl crate::node::Node {
                 updates.push(u);
             }
         }
-        self.settled_updates(ledger_id, updates).await
+        (self.settled_updates(ledger_id, updates).await, whole)
     }
 
     /// Queue a spend whose manifest we owe (a request handler answers first; the periodic loop
@@ -1257,7 +1269,7 @@ impl crate::node::Node {
         else {
             return;
         };
-        let updates = self.judge_updates(ledger_id).await;
+        let (updates, _) = self.judge_updates(ledger_id).await;
         let updates = before_custody_left(&updates, spend, height).into_owned();
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
         let published = self.arm_manifests(ledger_id, 1, &updates, Some(spend.compute_txid())).await;

@@ -1086,7 +1086,7 @@ async fn a_challenge_brings_an_old_manifest_back_by_digest() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
         let judge = r.net.node(77).await;
-        let heard = judge.node.judge_updates(&id).await;
+        let heard = judge.node.judge_updates(&id).await.0;
         let is_late = |u: &SignedLedgerUpdate| u.chain_hash() == late.chain_hash();
         assert!(heard.iter().any(is_late));
         // a relay returns the two arms in either order; with no digest the verdict hangs on it

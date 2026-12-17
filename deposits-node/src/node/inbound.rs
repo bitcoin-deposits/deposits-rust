@@ -1870,10 +1870,8 @@ impl Node {
                             .map(|l| l.read().unwrap().history.clone())
                             .unwrap_or_default()
                     };
-                    let relay = self
-                        .fetch_ledger_updates_paginated_filtered(spent_ledger_id, &[])
-                        .await;
-                    if relay.is_empty() {
+                    let (relay, whole) = self.relay_for_judge(spent_ledger_id).await;
+                    if relay.is_empty() || !whole {
                         answers_readable = false;
                     }
                     if relay.is_empty() && answer_pool.is_empty() {

@@ -188,6 +188,17 @@ async fn copies_a_stranger_publishes_count_against_nobody() {
 /// "a flood that hides the dispute from a judge convicts nobody who answered".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flood_that_hides_the_dispute_convicts_nobody_who_answered() {
+    flooded_judge(true).await;
+}
+
+/// Nor one whose answer nobody published: the judge reads the members' updates by their own keys,
+/// to the end. And where the relay does not finish those, there is no verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_that_hides_the_dispute_convicts_nobody_unanswered() {
+    flooded_judge(false).await;
+}
+
+async fn flooded_judge(answered: bool) {
     let s = Spread::new().await;
     for i in 0..3 {
         s.dispute(i, s.tip).await;
@@ -199,21 +210,23 @@ async fn a_flood_that_hides_the_dispute_convicts_nobody_who_answered() {
     judge.hold(&s.chain);
     use bitcoin::hashes::Hash;
     let anchor = deposits_core::tapscript_reserves::anchor_of(&tx).unwrap();
-    judge
-        .node
-        .nostr
-        .publish_spend_challenge_event(
-            deposits_nostr::KIND_SPEND_CHALLENGE,
-            &s.id,
-            &hex::encode(tx.compute_txid().to_byte_array()),
-            &hex::encode(anchor),
-            &[],
-        )
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    s.ms[1].node.answer_spend_challenges().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    if answered {
+        judge
+            .node
+            .nostr
+            .publish_spend_challenge_event(
+                deposits_nostr::KIND_SPEND_CHALLENGE,
+                &s.id,
+                &hex::encode(tx.compute_txid().to_byte_array()),
+                &hex::encode(anchor),
+                &[],
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        s.ms[1].node.answer_spend_challenges().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let member = Keys::new(s.ms[2].kp.secret_key().into());
     let (stranger, now) = (Keys::generate(), Timestamp::now().as_u64());
     let junk = |kind: u16, n: u64, by: &Keys| {
@@ -229,7 +242,9 @@ async fn a_flood_that_hides_the_dispute_convicts_nobody_who_answered() {
         (0..3_000)
             .flat_map(|n| {
                 let by = if n % 2 == 0 { &member } else { &stranger };
-                [junk(9100, n, &member), junk(9112, n, by)]
+                // a member's own crowd hides its own arm, which its answer still shows
+                let of = if answered { &member } else { &stranger };
+                [junk(9100, n, of), junk(9112, n, by)]
             })
             .collect(),
     );
@@ -254,7 +269,25 @@ async fn a_flood_that_hides_the_dispute_convicts_nobody_who_answered() {
     let read = judge.node.fetch_all_ledger_updates_paginated(&s.id).await;
     assert_eq!(read.len(), 1, "the flood hides the rest");
     let convicted = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
-    assert!(!convicted, "an honest signer that answered");
+    assert!(!convicted, "an honest signer");
+    let verdict = |tx: bitcoin::Transaction| {
+        let (n, id) = (judge.node.clone(), s.id.clone());
+        async move {
+            n.confiscation_verdict(&id, &tx, Some(h), super::confiscation_rebuild::Asker::Watch)
+                .await
+        }
+    };
+    // a spend that is no confiscation of it, so that nothing excuses it
+    let mut other = tx.clone();
+    other.output[0].value = bitcoin::Amount::from_sat(1_000);
+    assert_eq!(verdict(other.clone()).await, Some(false), "read to the end");
+    super::test_net::mute(&s.net.relay, true);
+    assert_eq!(
+        verdict(other).await,
+        None,
+        "a relay that does not finish found nothing out"
+    );
+    super::test_net::mute(&s.net.relay, false);
 }
 
 /// A member that restarts after the others armed holds none of their entries: it reads them before it
@@ -305,7 +338,11 @@ async fn a_member_that_was_down_confiscates_with_everyone() {
     for m in &s.ms {
         assert!(s.excused(m, &tx, h).await);
     }
-    let named = s.ms[0].node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
+    let named = s.ms[0]
+        .node
+        .arm_manifests(&s.id, 1, &ups, None)
+        .await
+        .unwrap();
     assert!(named.iter().all(|m| m.len() == 3), "{named:?}");
     assert!(!named.is_empty());
 }
