@@ -284,7 +284,7 @@ impl Node {
                 );
                 let advertisement = match self
                     .nostr
-                    .fetch_ledger_advertisement(&request.ledger_id)
+                    .fetch_own_ledger_advertisement(&request.ledger_id)
                     .await
                 {
                     Ok(Some(ad)) => ad,
@@ -525,7 +525,7 @@ impl Node {
         // Fetch the advertisement to get fee minimums
         let advertisement = match self
             .nostr
-            .fetch_ledger_advertisement(&resolved_ledger_id)
+            .fetch_own_ledger_advertisement(&resolved_ledger_id)
             .await
         {
             Ok(Some(ad)) => ad,

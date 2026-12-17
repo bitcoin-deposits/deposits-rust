@@ -2059,8 +2059,20 @@ async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
         })
         .unwrap()
         .clone();
+    let source = "ab".repeat(32);
+    let accept = LedgerOperation::DormancyAccept {
+        premium_deposit: None,
+        exit_address: Vec::new(),
+        expires_at_height: 2400,
+        manifest_hash: [0; 32],
+        offer_event_id: [0; 32],
+        accepted_total: 1,
+        source_ledger_id: Some([0xab; 32]),
+    };
+    c.push(&op, accept, 2000, &[&quorum[0].0, &quorum[1].0]);
+    m.hold(&c);
     let accept = c.updates.last().unwrap().clone();
-    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb, &source).await, Ok(()));
     {
         let l = m.node.handler.ledgers.lock().unwrap()[&id].clone();
         let mut l = l.write().unwrap();
@@ -2068,7 +2080,7 @@ async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
         assert!(!l.history.is_empty());
     }
     m.node.handler.latest_quorum_begins.lock().unwrap().clear();
-    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb, &source).await, Ok(()));
     let whole = m.node.receiver_history(&id).await;
     assert_eq!(whole.len(), c.updates.len());
 }
