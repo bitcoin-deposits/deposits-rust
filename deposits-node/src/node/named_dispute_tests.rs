@@ -188,6 +188,8 @@ impl Spread {
     /// confirmed. On a starved host a member signs half a minute after it is asked, and a proposal
     /// made before the third arm was read is refused, and made again two minutes later.
     pub async fn confiscate(&self, by: usize) -> (Transaction, u32) {
+        // once the arm window has closed, six blocks after the first entry
+        self.mine(5);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while self.net.chain.spender(self.vault).is_none() && std::time::Instant::now() < until {
             self.ms[by].node.initiate_confiscations().await;
@@ -1238,6 +1240,7 @@ async fn write_proposal(file: &str, unproved: bool) {
         s.ms[0].node.auto_rearm_disputes().await;
     }
     s.settle().await;
+    s.mine(6);
     let ear = s.net.node(78).await;
     let client = ear.node.nostr.client();
     let requests = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_LEDGER_REQUEST));
@@ -1846,7 +1849,7 @@ async fn members_whose_chains_drop_calls_leave_nobody_out() {
         for i in 0..3 {
             s.dispute(i, s.tip).await;
         }
-        s.mine(1);
+        s.mine(6); // the arm window closes
         s.net.chain.flaky.store(flaky, Relaxed);
         for pass in 0..300 {
             if s.net.chain.spender(s.vault).is_some() {
@@ -1934,7 +1937,7 @@ async fn a_node_whose_chain_is_syncing_holds_back() {
     for i in 0..3 {
         s.dispute(i, s.tip).await;
     }
-    s.mine(1);
+    s.mine(6); // the arm window closes: only the syncing holds it back
     sync(50);
     for _ in 0..5 {
         s.ms[0].node.initiate_confiscations().await;

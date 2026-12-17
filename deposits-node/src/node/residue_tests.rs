@@ -456,9 +456,11 @@ async fn a_deposed_operator_that_goes_on_sells_nothing_of_the_winners() {
         let key = format!("{id}:{}", bad.pk());
         let l = std::sync::Arc::new(std::sync::RwLock::new(l));
         n.node.handler.ledgers.lock().unwrap().insert(key, l);
-        let on_record =
-            fraud::recorded_payments(&w.chain.updates, acquired, &n.node.held_forks(&id));
-        assert_eq!(on_record.len(), proofs.len(), "the member's word is read");
+        let (duty, noted) = n
+            .node
+            .payment_records(&w.chain.updates, w.chain.updates.last().unwrap(), &n.node.held_forks(&id))
+            .unwrap();
+        assert_eq!(duty.len() + noted.len(), proofs.len(), "the member's word is read");
     }
 
     let begun = w.settle(6).await.unwrap();
@@ -483,7 +485,11 @@ async fn a_deposed_operator_that_goes_on_sells_nothing_of_the_winners() {
     w.publish(&w.w, later).await;
     for n in [&w.w, &w.ms[0], &w.ms[1]] {
         n.hold(&on);
-        let forks = n.node.held_forks(&id);
+        // all of it, counted by the claim or not: none is the winner's debt
+        let (mut records, noted) =
+            n.node.payment_records(&on.updates, acquire, &n.node.held_forks(&id)).unwrap();
+        records.extend(noted);
+        assert_eq!(records.len(), proofs.len());
         for p in proofs
             .iter()
             .cloned()
@@ -498,7 +504,7 @@ async fn a_deposed_operator_that_goes_on_sells_nothing_of_the_winners() {
             let why = n.node.verify_fraud_grounds(&body, later.sequence_number).await.expect_err("not owed");
             assert!(!why.is_empty());
             let eleven = fraud::unhonoured_obligation_proof(
-                &on.updates, acquire, &conf, None, None, Some(&json), &forks,
+                &on.updates, acquire, &conf, None, None, Some(&json), &records,
             );
             let Some(eleven) = eleven else { continue };
             let body = FraudBroadcast {

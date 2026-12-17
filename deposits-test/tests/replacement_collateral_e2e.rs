@@ -146,7 +146,9 @@ fn replacement_collateral_round_trips_through_dispute_pipeline() {
     // update, since the verifier only checks the block_hash is in
     // its confirmed chain (not that the ledger references it).
     let chain_tip = current_block_height();
-    let target = quorum_expiry + 10;
+    // and past the wait every member gives the operator (DEP-05: 144 blocks), whoever
+    // publishes the proof
+    let target = quorum_expiry + 144 + 10;
     if chain_tip < target {
         let to_mine = target - chain_tip;
         eprintln!(

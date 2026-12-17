@@ -232,7 +232,9 @@ fn cooperative_refund_drains_and_anchors_lottery() {
     // (the verifier requires strict >). Tiny budget vs the +720+80 the
     // auto-detect path needs.
     let chain_tip = current_block_height();
-    let target = quorum_expiry + 10;
+    // and past the wait every member gives the operator (DEP-05: 144 blocks), whoever
+    // publishes the proof
+    let target = quorum_expiry + 144 + 10;
     if chain_tip < target {
         let to_mine = target - chain_tip;
         eprintln!(
