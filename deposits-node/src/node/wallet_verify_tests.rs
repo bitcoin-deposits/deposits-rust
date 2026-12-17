@@ -606,53 +606,101 @@ async fn write_verified_chain_vector() {
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
 
-/// A funding address is shown only for an offer a seated member cosigned (DEP-10): whoever
-/// answers `make_offer`, the operator's delegate included, cannot put its own address there.
+/// A funding address is shown only for an offer the ledger's operator signed and a seated member
+/// cosigned (DEP-10): whoever answers `make_offer`, the operator's delegate included, cannot put
+/// its own address there, and neither can a member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_funding_address_needs_the_offers_cosignature() {
+async fn a_funding_address_needs_the_offers_signatures() {
     use bitcoin::secp256k1::{Message, Secp256k1};
     use deposits_wallet::wallet_cli::offer_vouched;
     let net = TestNet::new(100).await;
     let c = funded(&net);
     let view = LedgerView::of(&id(&c), &c.updates);
-    let offer = |by: &Keypair, signed_address: &str, shown_address: &str, operator: u8| {
-        let digest = deposits_core::signature_utils::offer_cosign_signing_message(
-            &id(&c),
-            &[5; 32],
-            &deposit(US),
-            &kp(OP).public_key(),
-            signed_address,
-            400,
-            &[6; 32],
-        );
+    use deposits_core::signature_utils as sigs;
+    let sign = |digest: [u8; 32], by: &Keypair| {
         let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(digest), by);
+        sig.serialize()
+    };
+    // `op` signs the offer with its range and deadline, `by` cosigns it.
+    let offer = |op: &Keypair, by: &Keypair, (min, max): (u64, u64), deadline: u32| {
+        let (lid, address) = (id(&c), "bcrt1qfund");
+        let terms =
+            sigs::offer_digest(&lid, &[5; 32], &deposit(US), address, deadline, min, max);
+        let sig = sign(terms, op);
+        let operator = kp(OP).public_key();
+        let digest = sigs::signed_offer_cosign_digest(&terms, &operator, &sig, &[6; 32]);
         serde_json::json!({
             "offer_id": hex::encode([5u8; 32]),
-            "operator_id": hex::encode(kp(operator).public_key().serialize()),
-            "funding_address": shown_address,
-            "deadline_block": 400,
-            "cosigner_pubkey": hex::encode(by.public_key().serialize()),
+            "operator_id": operator.to_string(),
+            "deposit_id": hex::encode(deposit(US)),
+            "funding_address": address,
+            "deadline_block": deadline,
+            "min_sats": min,
+            "max_sats": max,
+            "operator_signature": hex::encode(sig),
+            "cosigner_pubkey": by.public_key().to_string(),
             "cosigner_ledger_hash": hex::encode([6u8; 32]),
-            "cosign_signature": hex::encode(sig.serialize()),
+            "cosign_signature": hex::encode(sign(digest, by)),
         })
     };
-    let vouched = |o: serde_json::Value| offer_vouched(&view, Some(&o), &deposit(US));
-    assert!(vouched(offer(&kp(11), "bcrt1qfund", "bcrt1qfund", OP)).unwrap());
-    // the address swapped after the member signed; a cosigner that is no member; another operator
-    assert!(vouched(offer(&kp(11), "bcrt1qfund", "bcrt1qthief", OP)).is_err());
-    assert!(vouched(offer(&kp(66), "bcrt1qthief", "bcrt1qthief", OP)).is_err());
-    assert!(vouched(offer(&kp(11), "bcrt1qfund", "bcrt1qfund", 66)).is_err());
-    let mut bare = offer(&kp(11), "bcrt1qfund", "bcrt1qfund", OP);
-    bare.as_object_mut().unwrap().remove("cosign_signature");
-    assert!(vouched(bare).is_err());
+    let (op, member, range) = (kp(OP), kp(11), (1000, 5000));
+    let good = offer(&op, &member, range, 400);
+    let judge = |o: &serde_json::Value| offer_vouched(&view, Some(o), &deposit(US), 1000, 5000);
+    assert!(judge(&good).unwrap());
+    let refused = |o: serde_json::Value, why: &str| {
+        let e = judge(&o).expect_err(why).to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    };
+    let with = |k: &str, v: serde_json::Value| {
+        let mut o = good.clone();
+        o[k] = v;
+        o
+    };
+    // an offer the operator did not sign, however well cosigned: by nobody, by another key (its
+    // messaging delegate's, a member's), or for other terms
+    let mut unsigned = good.clone();
+    unsigned
+        .as_object_mut()
+        .unwrap()
+        .remove("operator_signature");
+    let digest = sigs::offer_cosign_signing_message(
+        &id(&c),
+        &[5; 32],
+        &deposit(US),
+        &op.public_key(),
+        "bcrt1qfund",
+        400,
+        &[6; 32],
+    );
+    unsigned["cosign_signature"] = hex::encode(sign(digest, &member)).into();
+    refused(unsigned, "operator's signature");
+    refused(offer(&member, &member, range, 400), "operator's signature");
+    refused(offer(&kp(66), &member, range, 400), "operator's signature");
+    refused(
+        with("funding_address", "bcrt1qthief".into()),
+        "operator's signature",
+    );
+    refused(with("max_sats", 6000.into()), "operator's signature");
+    refused(with("deadline_block", 401.into()), "operator's signature");
+    // signed, and not what we asked for
+    refused(offer(&op, &member, (1000, 4999), 400), "asked for");
+    refused(offer(&op, &member, (1001, 5000), 400), "asked for");
+    refused(offer(&op, &member, range, 1), "ended at block");
+    refused(with("deposit_id", "99".repeat(16).into()), "another deposit");
+    refused(
+        with("operator_id", kp(66).public_key().to_string().into()),
+        "name this ledger's operator",
+    );
+    // the cosignature
+    refused(offer(&op, &kp(66), range, 400), "not in the ledger's quorum");
+    refused(with("cosign_signature", "".into()), "malformed");
+    refused(
+        with("cosign_signature", "11".repeat(64).into()),
+        "cosignature does not verify",
+    );
     // an unverified ledger vouches for nothing
     let unverified = LedgerView::of(&id(&c), &c.updates[1..]);
-    assert!(offer_vouched(
-        &unverified,
-        Some(&offer(&kp(11), "a", "a", OP)),
-        &deposit(US)
-    )
-    .is_err());
+    assert!(offer_vouched(&unverified, Some(&good), &deposit(US), 1000, 5000).is_err());
 }
 
 /// A node's own answers carry the word: signed with its operator key, for the delegate key its
@@ -908,4 +956,128 @@ async fn a_wallet_takes_a_running_nodes_answer_about_a_ledger_it_never_advertise
     );
     assert!(heard.delegation.is_some(), "carrying the operator's word");
     assert!(heard.success, "{:?}", heard.error);
+}
+
+/// One wallet, the ledger's operator, and answers sent as the test says.
+struct Answering {
+    net: TestNet,
+    w: std::sync::Arc<crate::nostr::NostrTransport>,
+    operator: crate::nostr::NostrTransport,
+    lid: String,
+}
+
+impl Answering {
+    async fn new() -> Self {
+        let net = TestNet::new(100).await;
+        let c = funded(&net);
+        publish_old(&net, &c.updates).await;
+        let operator =
+            crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()])
+                .await
+                .unwrap();
+        let w = std::sync::Arc::new(wallet(&net).await);
+        let r = Answering {
+            net,
+            w,
+            operator,
+            lid: id(&c),
+        };
+        let first = r.ask(0).await;
+        r.answer(&first, 0).await;
+        r.w.wait_for_response(&first, 20_000).await.unwrap();
+        r
+    }
+
+    /// `n` makes each request an event of its own.
+    async fn ask(&self, n: u64) -> String {
+        let n = serde_json::json!({ "n": n });
+        self.w.request(&self.lid, "balance_query", n).await.unwrap()
+    }
+
+    async fn answer(&self, asked: &str, n: u64) {
+        let n = Some(serde_json::json!({ "n": n }));
+        self.operator
+            .send_ledger_response(asked, &self.lid, "balance_query", true, n, None, None)
+            .await
+            .unwrap();
+    }
+}
+
+async fn pause(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+/// Two waits at once, answered at once, and nothing after to wake either: one round in 60 lost an
+/// answer when each wait read the relay for itself and whichever came first took both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_waits_at_once_each_hear_their_answer() {
+    let r = Answering::new().await;
+    let mut lost = 0;
+    for n in 0..60 {
+        let (a, b) = (r.ask(1000 + 2 * n).await, r.ask(1001 + 2 * n).await);
+        let wait = |asked: &str| {
+            let (w, asked) = (r.w.clone(), asked.to_string());
+            tokio::spawn(async move { w.wait_for_response(&asked, 5000).await.is_ok() })
+        };
+        let (wa, wb) = (wait(&a), wait(&b));
+        pause(30).await;
+        tokio::join!(r.answer(&a, 1), r.answer(&b, 2));
+        lost += usize::from(!(wa.await.unwrap() && wb.await.unwrap()));
+    }
+    assert_eq!(lost, 0, "rounds of 60 that lost an answer");
+}
+
+/// A wait dropped midway (a `select!`, a timeout around it) costs the next one nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_dropped_midway_loses_no_later_answer() {
+    let r = Answering::new().await;
+    let a = r.ask(1).await;
+    let cut = std::time::Duration::from_millis(300);
+    let dropped = tokio::time::timeout(cut, r.w.wait_for_response(&a, 20_000)).await;
+    assert!(dropped.is_err());
+    let b = r.ask(2).await;
+    r.answer(&b, 2).await;
+    r.answer(&a, 1).await;
+    pause(1500).await;
+    r.w.wait_for_response(&b, 3000).await.unwrap();
+    // the one it was dropped from, asked for again
+    r.w.wait_for_response(&a, 3000).await.unwrap();
+}
+
+/// However many answers to others' requests a relay carries, ours stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn others_answers_push_out_none_of_ours() {
+    let r = Answering::new().await;
+    let (a, b) = (r.ask(1).await, r.ask(2).await);
+    r.answer(&b, 2).await;
+    for n in 0..300 {
+        r.answer(&format!("{:064x}", n + 7), n).await;
+    }
+    pause(1500).await;
+    r.answer(&a, 1).await;
+    r.w.wait_for_response(&a, 20_000).await.unwrap();
+    r.w.wait_for_response(&b, 3000).await.unwrap();
+}
+
+/// A node asks others all day and its own loop reads the answers: nothing else may hold on to what
+/// the relay sends (a receiver made for waits and never read kept 65,536 notifications in memory).
+/// Should it wait all the same, it hears the answer, whichever of the two read it, early or late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_node_has_no_second_reader_until_it_waits() {
+    let r = Answering::new().await;
+    let mut n = r.net.node(1).await;
+    n.start().await;
+    let nostr = &n.node.nostr;
+    let ask = |k: u64| nostr.send_ledger_request(&r.lid, "balance_query", serde_json::json!({ "k": k }));
+    let early = ask(1).await.unwrap();
+    assert!(!nostr.reads_answers());
+    r.answer(&early, 1).await;
+    pause(1500).await;
+    nostr.wait_for_response(&early, 3000).await.unwrap();
+    let late = ask(2).await.unwrap();
+    let (heard, ()) = tokio::join!(nostr.wait_for_response(&late, 5000), async {
+        pause(300).await;
+        r.answer(&late, 2).await;
+    });
+    heard.unwrap();
 }

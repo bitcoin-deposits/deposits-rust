@@ -137,19 +137,33 @@ fn fraud_proof_uncredited_onchain_triggers_confiscation() {
     let accused_operator_pubkey = accused_history[0].operator_id;
     let accused_operator_pubkey_hex = hex::encode(accused_operator_pubkey.serialize());
 
-    let msg_hash = deposits_protocol::signature_utils::offer_cosign_signing_message(
+    // DEP-10: the operator signs its offer, the member that signature too.
+    let operator_keypair =
+        bitcoin::secp256k1::Keypair::from_secret_key(&secp, &derive_operator_secret_for_op(0));
+    let sign = |digest: [u8; 32], by: &bitcoin::secp256k1::Keypair| {
+        let msg = bitcoin::secp256k1::Message::from_digest(digest);
+        secp.sign_schnorr_no_aux_rand(&msg, by).serialize()
+    };
+    let (min_sats, max_sats) = (1_000, 100_000);
+    let terms = deposits_protocol::signature_utils::offer_digest(
         &accused_ledger,
         &offer_id,
         &deposits_protocol::types::compute_deposit_id("test-descriptor"),
-        &accused_operator_pubkey,
         &funding_address,
         deadline_block,
-        &cosigner_ledger_hash,
+        min_sats,
+        max_sats,
     );
-    let msg = bitcoin::secp256k1::Message::from_digest(msg_hash);
-    let cosign_signature = secp
-        .sign_schnorr_no_aux_rand(&msg, &cosigner_keypair)
-        .serialize();
+    let operator_signature = sign(terms, &operator_keypair);
+    let cosign_signature = sign(
+        deposits_protocol::signature_utils::signed_offer_cosign_digest(
+            &terms,
+            &accused_operator_pubkey,
+            &operator_signature,
+            &cosigner_ledger_hash,
+        ),
+        &cosigner_keypair,
+    );
     eprintln!(
         "[cosig]    cosigner={}…  sig={}…",
         &hex::encode(cosigner_pubkey.serialize())[..16],
@@ -179,6 +193,9 @@ fn fraud_proof_uncredited_onchain_triggers_confiscation() {
             confirmed_at_block_hash,
             required_confirmations,
             proof_sequence,
+            min_sats: Some(min_sats),
+            max_sats: Some(max_sats),
+            operator_signature: Some(hex::encode(operator_signature)),
         },
     };
     let proof_hash = proof.proof_hash();
