@@ -1081,6 +1081,9 @@ impl Node {
         memo: Option<String>,
     ) -> Result<WithdrawalLockResult, Error> {
         let current_block = self.wallet.get_block_height()?;
+        if Self::load_withdrawals(&self.data_dir)?.contains_key(&withdrawal_id) {
+            return Err(Error::Protocol("withdrawal_id was used before".to_string()));
+        }
 
         // Phase 5d: withdrawal_id and op_nonce / op_expiry come from the wallet's
         // signed request. The dep-17 operation preimage binds all three, so the
@@ -1158,14 +1161,14 @@ impl Node {
         // Store the withdrawal as locked
         let status = OnChainWithdrawalStatus::Locked {
             locked_at_block: current_block,
+            unpaid: true,
         };
-
-        {
-            let mut withdrawals = self.withdrawals.lock().unwrap();
-            withdrawals.insert(withdrawal_id, (withdrawal.clone(), status));
-        }
-
-        self.save_withdrawals()?;
+        // never over one we may have paid
+        self.update_withdrawals(|all| {
+            all.entry(withdrawal_id)
+                .or_insert_with(|| (withdrawal.clone(), status));
+            Ok(())
+        })?;
 
         let total_debit_msats = withdrawal.total_debit() * 1000;
 
@@ -1184,102 +1187,6 @@ impl Node {
             previous_balance_msats: previous_balance,
             new_balance_msats: new_balance,
             locked_amount_msats: total_debit_msats,
-        })
-    }
-
-    /// Complete a withdrawal with co-signing and broadcast.
-    pub async fn complete_withdrawal(
-        &self,
-        ledger_id: &str,
-        withdrawal_id: &[u8; 32],
-    ) -> Result<WithdrawalCompleteResult, Error> {
-        let current_block = self.wallet.get_block_height()?;
-
-        // Get the withdrawal
-        let withdrawal = {
-            let withdrawals = self.withdrawals.lock().unwrap();
-            match withdrawals.get(withdrawal_id) {
-                Some((w, OnChainWithdrawalStatus::Locked { .. })) => w.clone(),
-                Some((_, status)) => {
-                    return Err(Error::Protocol(format!(
-                        "Withdrawal not in Locked state: {:?}",
-                        status
-                    )));
-                }
-                None => return Err(Error::OfferNotFound),
-            }
-        };
-
-        // Build and broadcast the transaction
-        let txid = self
-            .wallet
-            .send_withdrawal(&*self.handler.signer, &withdrawal)?;
-
-        // Convert txid string to bytes for the ledger operation
-        let txid_bytes: [u8; 32] = hex::decode(&txid)
-            .ok()
-            .and_then(|v| {
-                let mut arr = [0u8; 32];
-                if v.len() == 32 {
-                    arr.copy_from_slice(&v);
-                    Some(arr)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or([0u8; 32]);
-
-        let operation = LedgerOperation::OnchainFulfill {
-            deposit_id: withdrawal.deposit_id,
-            withdrawal_id: *withdrawal_id,
-            amount: withdrawal.amount_sats * 1000,
-            txid: txid_bytes,
-            destination_address: withdrawal.destination_address.clone(),
-            commitment: None,
-        };
-
-        self.commit_operation(ledger_id, operation).await?;
-
-        let final_balance = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            let arc = ledgers.get(ledger_id).unwrap();
-            let ledger = arc.read().unwrap();
-            ledger
-                .state
-                .deposits
-                .get(&withdrawal.deposit_id)
-                .map(|d| d.balance)
-                .unwrap_or(0)
-        };
-
-        // Update status
-        let new_status = OnChainWithdrawalStatus::Broadcast {
-            txid: txid.clone(),
-            broadcast_at_block: current_block,
-        };
-
-        {
-            let mut withdrawals = self.withdrawals.lock().unwrap();
-            if let Some((_, status)) = withdrawals.get_mut(withdrawal_id) {
-                *status = new_status;
-            }
-        }
-
-        self.save_withdrawals()?;
-
-        tracing::info!(
-            "Completed withdrawal {}: txid={}, final balance={} msats",
-            hex::encode(&withdrawal_id[..8]),
-            txid,
-            final_balance
-        );
-
-        Ok(WithdrawalCompleteResult {
-            withdrawal_id: *withdrawal_id,
-            txid,
-            amount_sats: withdrawal.amount_sats,
-            fee_sats: withdrawal.fee_sats,
-            final_balance_msats: final_balance,
         })
     }
 }

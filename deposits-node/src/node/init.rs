@@ -182,6 +182,17 @@ impl Node {
 
         // Load existing withdrawals from disk
         let withdrawals = Self::load_withdrawals(&config.data_dir)?;
+        for (id, (w, status)) in &withdrawals {
+            if matches!(status, OnChainWithdrawalStatus::Locked { unpaid: false, .. }) {
+                tracing::warn!(
+                    "withdrawal {} of {} sats to {}: an older build locked it and may have paid it. We \
+                     do not pay it; see `withdraw complete --never-paid`",
+                    hex::encode(id),
+                    w.amount_sats,
+                    w.destination_address
+                );
+            }
+        }
 
         // Set response filter for relay-side #l tag filtering (reduces fan-out ~75%)
         // Collect owned ledger IDs from already-loaded handler ledgers
