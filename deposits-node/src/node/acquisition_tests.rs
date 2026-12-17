@@ -2048,6 +2048,18 @@ async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
         let a = add(&c, &op, k, lid, Some(9500));
         c.push(&op, a, 1999, &[&quorum[0].0, &quorum[1].0]);
     }
+    let source = [0x5a; 32];
+    let accept = LedgerOperation::DormancyAccept {
+        premium_deposit: None,
+        exit_address: [vec![0x51, 0x20], vec![1; 32]].concat(),
+        expires_at_height: 2100,
+        manifest_hash: [0; 32],
+        offer_event_id: [0; 32],
+        accepted_total: 1000,
+        source_ledger_id: Some(source),
+    };
+    c.push(&op, accept, 1999, &[&quorum[0].0, &quorum[1].0]);
+    let source = hex::encode(source);
     let id = hex::encode(c.id);
     m.hold(&c);
     let qb = c
@@ -2062,7 +2074,7 @@ async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
         .unwrap()
         .clone();
     let accept = c.updates.last().unwrap().clone();
-    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb, &source).await, Ok(()));
     {
         let l = m.node.handler.ledgers.lock().unwrap()[&id].clone();
         let mut l = l.write().unwrap();
@@ -2070,7 +2082,7 @@ async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
         assert!(!l.history.is_empty());
     }
     m.node.handler.latest_quorum_begins.lock().unwrap().clear();
-    assert_eq!(m.node.check_migration_receiver(&accept, &qb).await, Ok(()));
+    assert_eq!(m.node.check_migration_receiver(&accept, &qb, &source).await, Ok(()));
     let whole = m.node.receiver_history(&id).await;
     assert_eq!(whole.len(), c.updates.len());
 }

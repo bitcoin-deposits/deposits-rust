@@ -213,7 +213,7 @@ async fn a_theft_is_seen_past_the_updates_kept_in_memory() {
     w.net.chain.confirm(tx.clone());
     let at = w.net.chain.tip();
     w.m.node
-        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at))
+        .verify_fraud_grounds(&proof(&w, &tx, &prevouts, seq, at), u64::MAX)
         .await
         .unwrap();
 
@@ -349,7 +349,7 @@ async fn a_lapse_proof_against_an_old_rotation_is_refused() {
         *challenge_update = Some(hex::encode(own.updates.last().unwrap().tlv_encode()));
         *lapse_block_hash = Some(FakeChain::hash_at(at + 190));
     }
-    let e = w.m.node.verify_fraud_grounds(&b).await.unwrap_err();
+    let e = w.m.node.verify_fraud_grounds(&b, u64::MAX).await.unwrap_err();
     assert!(e.contains("the spend is answered"), "{e}");
 }
 

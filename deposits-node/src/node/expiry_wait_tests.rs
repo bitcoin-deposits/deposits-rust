@@ -277,7 +277,7 @@ async fn an_operator_alone_at_720_finds_the_vault_confiscated() {
         s.mine(1);
         // proven at once, on any other ledger of the operator's
         let judge = &s.ms[0].node;
-        judge.verify_fraud_grounds(&operators_proof(&s, &theft, s.net.chain.tip())).await.unwrap();
+        judge.verify_fraud_grounds(&operators_proof(&s, &theft, s.net.chain.tip()), u64::MAX).await.unwrap();
         assert!(!s.excused(&s.ms[0], &theft, s.net.chain.tip()).await);
     }
 }
