@@ -88,6 +88,8 @@ pub enum Error {
 /// no-ops so wallet-side consumers don't pay anything. The daemon
 /// registers a `metrics-exporter-prometheus` recorder and these get
 /// picked up automatically.
+mod answers;
+
 mod metrics {
     use std::time::Duration;
 
@@ -583,14 +585,12 @@ pub struct NostrTransport {
     daemon_notification_rx:
         std::sync::Mutex<Option<tokio::sync::broadcast::Receiver<RelayPoolNotification>>>,
 
-    /// The receiver responses are waited for on, made before the response subscription and kept
-    /// between waits: a receiver sees only what comes after it was made, so an answer that came
-    /// before the caller began to wait was lost, and read as a timeout.
-    response_notification_rx:
-        std::sync::Mutex<Option<tokio::sync::broadcast::Receiver<RelayPoolNotification>>>,
-
-    /// Responses a wait for another request took off the channel, for the wait they answer.
-    held_responses: std::sync::Mutex<std::collections::VecDeque<LedgerResponse>>,
+    /// The answers to our requests, for whoever waits for them ([`answers::Answers`]), and the task
+    /// that files them there while no loop reads this transport's events ([`Self::read_answers`]).
+    answers: std::sync::Arc<answers::Answers>,
+    answer_reader: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Set by `start_listening`: the caller's own loop reads this transport's events.
+    loop_owned: std::sync::atomic::AtomicBool,
 
     /// Two-generation dedup set for notification event IDs.
     /// Checked before any parsing to avoid expensive tag extraction / JSON decode
@@ -1897,8 +1897,9 @@ impl NostrTransport {
             delegations: std::sync::Mutex::new(HashMap::new()),
             request_ledger_filter: RwLock::new(Vec::new()),
             daemon_notification_rx: std::sync::Mutex::new(None),
-            response_notification_rx: std::sync::Mutex::new(None),
-            held_responses: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            answers: Default::default(),
+            answer_reader: std::sync::Mutex::new(None),
+            loop_owned: std::sync::atomic::AtomicBool::new(false),
             seen_events: std::sync::Mutex::new(std::collections::HashSet::new()),
             seen_events_prev: std::sync::Mutex::new(std::collections::HashSet::new()),
             interested_ledgers: RwLock::new(std::collections::HashSet::new()),
@@ -5238,7 +5239,15 @@ impl NostrTransport {
     /// If response_ledger_filter is set, uses relay-side #l tag filtering
     /// to only receive responses for specific ledgers (reduces fan-out ~75%).
     /// Otherwise falls back to global subscription.
-    pub async fn subscribe_to_response(&self, _request_id: &str) -> Result<(), Error> {
+    pub async fn subscribe_to_response(&self, request_id: &str) -> Result<(), Error> {
+        // Before the subscription, and (by every caller that sends) before the request: an answer
+        // can come within milliseconds.
+        if !request_id.is_empty() {
+            self.answers.expect(request_id);
+        }
+        if !self.loop_owned.load(std::sync::atomic::Ordering::Acquire) {
+            self.read_answers();
+        }
         let sub_key = "responses:all".to_string();
         {
             let subs = self.active_subscriptions.read().unwrap();
@@ -5264,10 +5273,6 @@ impl NostrTransport {
         };
 
         let filter_count = filters.len();
-        self.response_notification_rx
-            .lock()
-            .unwrap()
-            .get_or_insert_with(|| self.client.notifications());
         self.client
             .subscribe(filters, None)
             .await
@@ -5339,36 +5344,41 @@ impl NostrTransport {
         Ok(None)
     }
 
-    /// The response to `request_id` that `validator` accepts, if one is at hand. Responses to other
-    /// requests are held for the waits they answer.
-    fn take_response<F>(&self, request_id: &str, validator: &mut F) -> Option<LedgerResponse>
-    where
-        F: FnMut(&LedgerResponse) -> bool,
-    {
-        const HELD: usize = 256;
-        let mut held = self.held_responses.lock().unwrap();
-        while let Some(response) = self.try_recv_response() {
-            held.push_back(response);
+    /// Have a task file the answers to our requests as they come. It holds nothing else and keeps up
+    /// with the relay whether or not anyone waits: a receiver nobody reads keeps the channel's last
+    /// 65,536 notifications in memory. Not started by a request on a transport its owner's loop reads:
+    /// that loop files them (`handle_notification`).
+    fn read_answers(&self) {
+        let mut reader = self.answer_reader.lock().unwrap();
+        // ended with the runtime it was started on
+        if reader.as_ref().is_some_and(|r| !r.is_finished()) {
+            return;
         }
-        let mut found = None;
-        held.retain(|r| {
-            if found.is_some() || r.request_id != request_id {
-                return true;
+        use tokio::sync::broadcast::error::RecvError;
+        let (mut rx, answers) = (self.client.notifications(), self.answers.clone());
+        *reader = Some(tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(RelayPoolNotification::Event { event, .. }) => answers.file(&event),
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(n)) => {
+                        tracing::warn!("Answer reader lagged by {} events", n);
+                    }
+                    Err(RecvError::Closed) => break,
+                }
             }
-            if validator(r) {
-                found = Some(r.clone());
-            }
-            false
-        });
-        while held.len() > HELD {
-            held.pop_front();
-        }
-        found
+        }));
+    }
+
+    /// Whether this transport has a reader of its own for answers (not one its owner's loop reads).
+    pub fn reads_answers(&self) -> bool {
+        self.answer_reader.lock().unwrap().is_some()
     }
 
     /// Stream responses for a request until timeout, allowing caller to accept/reject each one
     /// Returns responses one at a time via the callback. Return true to accept, false to keep waiting.
-    /// An answer that came before this was called, or while another request's was waited for, counts.
+    /// An answer that came before this was called, or while another request's was waited for, counts,
+    /// and any number of waits can run at once or be dropped midway.
     pub async fn wait_for_valid_response<F>(
         &self,
         request_id: &str,
@@ -5378,76 +5388,29 @@ impl NostrTransport {
     where
         F: FnMut(&LedgerResponse) -> bool,
     {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let _waiting = self.answers.waiting(request_id);
         // Subscribe to responses if not already
         self.subscribe_to_response(request_id).await?;
-
-        // Taken for this wait and put back after it; a second wait at the same time makes its own.
-        let mut notification_rx = self
-            .response_notification_rx
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap_or_else(|| self.client.notifications());
-        let heard = self
-            .wait_on(&mut notification_rx, request_id, timeout_ms, &mut validator)
-            .await;
-        *self.response_notification_rx.lock().unwrap() = Some(notification_rx);
-        heard
-    }
-
-    async fn wait_on<F>(
-        &self,
-        notification_rx: &mut tokio::sync::broadcast::Receiver<RelayPoolNotification>,
-        request_id: &str,
-        timeout_ms: u64,
-        validator: &mut F,
-    ) -> Result<LedgerResponse, Error>
-    where
-        F: FnMut(&LedgerResponse) -> bool,
-    {
-        use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-
-        // What came since the last wait: the answers among it, nothing else.
+        self.read_answers();
         loop {
-            match notification_rx.try_recv() {
-                Ok(notification) => {
-                    if matches!(&notification, RelayPoolNotification::Event { event, .. }
-                        if event.kind.as_u16() == KIND_LEDGER_RESPONSE)
-                    {
-                        self.handle_notification(notification);
+            // Listening before looking: an answer filed in between wakes us.
+            let filed = self.answers.filed.notified();
+            tokio::pin!(filed);
+            filed.as_mut().enable();
+            let late = tokio::time::Instant::now() >= deadline;
+            while let Some(event) = self.answers.take(request_id) {
+                // an Err is a stranger's, or not a response: noted there, and not ours to return
+                if let Ok(response) = self.process_ledger_response(&event) {
+                    if validator(&response) {
+                        return Ok(response);
                     }
                 }
-                Err(TryRecvError::Lagged(_)) => {}
-                Err(_) => break,
             }
-        }
-
-        loop {
-            if let Some(response) = self.take_response(request_id, validator) {
-                return Ok(response);
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
+            if late {
                 return Err(self.no_answer(request_id));
             }
-            match tokio::time::timeout(remaining, notification_rx.recv()).await {
-                Ok(Ok(notification)) => {
-                    self.handle_notification(notification);
-                    while let Ok(notification) = notification_rx.try_recv() {
-                        self.handle_notification(notification);
-                    }
-                }
-                Ok(Err(RecvError::Lagged(n))) => {
-                    tracing::warn!("Notification receiver lagged by {} events", n);
-                }
-                Ok(Err(_)) => {
-                    return Err(Error::Nostr("Notification channel closed".to_string()));
-                }
-                Err(_) => {
-                    return Err(self.no_answer(request_id));
-                }
-            }
+            let _ = tokio::time::timeout_at(deadline, filed).await;
         }
     }
 
@@ -5529,6 +5492,8 @@ impl NostrTransport {
         // Create persistent notification receiver for the daemon run loop.
         // Must be created AFTER subscriptions are set up, BEFORE any events arrive.
         *self.daemon_notification_rx.lock().unwrap() = Some(self.client.notifications());
+        self.loop_owned
+            .store(true, std::sync::atomic::Ordering::Release);
 
         Ok(())
     }
@@ -5845,6 +5810,7 @@ impl NostrTransport {
                     }
                 }
             } else if kind_num == KIND_LEDGER_RESPONSE {
+                self.answers.file(&event);
                 if let Ok(response) = self.process_ledger_response(&event) {
                     let _ = self.response_tx.send(response);
                 }
