@@ -936,6 +936,18 @@ fn chain_payment(
     }
 }
 
+/// DEP-06 §The payment: how long past the depth a credit waits for an operator always has: the
+/// blocks a member's tip may be behind or ahead of its own (DEP-02).
+pub const CREDIT_MARGIN_BLOCKS: u32 = 6;
+
+/// DEP-06 §The payment: the blocks after a payment confirmed by which its credit must be on the
+/// ledger: the ledger's own `terms`, never fewer than its `depth` and [`CREDIT_MARGIN_BLOCKS`].
+/// Terms shorter than that would convict an operator for waiting as DEP-10 §Depth has it wait.
+/// Mirrors cl-deposits' `credit-terms`.
+pub fn credit_terms(terms: u32, depth: u32) -> u32 {
+    terms.max(depth + CREDIT_MARGIN_BLOCKS)
+}
+
 /// The scriptPubKey of an offer's `funding_address`: a segwit address, as DEP-10 writes one.
 pub fn offer_address_script(address: &str) -> Result<Vec<u8>, String> {
     let segwit = ["bc1", "tb1", "bcrt1"]
@@ -1252,10 +1264,6 @@ pub fn verify_stale_cosignature(
     Ok(())
 }
 
-/// DEP-06 §Uncredited Lightning payments: blocks an operator has at least to credit a payment that is
-/// known, whatever terms a member declared: as many as a cosigner's tip may be from its own (DEP-02).
-const LEAST_LIGHTNING_TERMS: u32 = 6;
-
 /// DEP-06 §Uncredited Lightning payments: the height by which the payment of the type-2 `proof` is
 /// shown to have been made: the lowest signed height of an update below `proof_update` that the
 /// accused signed on this ledger and that holds the proof's hash, which the preimage is part of
@@ -1301,7 +1309,7 @@ fn payment_known_height(
 ///   4. The accused signed the invoice, and a member of a quorum it had on the ledger cosigned that
 ///      ([`check_cosigner`]): anyone can make a preimage, its hash, and a key to sign with.
 ///   5. The update at `proof_sequence` is at least the ledger's `service_response_blocks`, and
-///      `LEAST_LIGHTNING_TERMS`, above
+///      [`CREDIT_MARGIN_BLOCKS`], above
 ///      [`payment_known_height`]: who pays an invoice can cite any update before the credit.
 pub fn verify_uncredited_lightning(
     proof: &FraudProof,
@@ -1382,8 +1390,11 @@ pub fn verify_uncredited_lightning(
     // (2b) a window after the payment was known, as an on-chain payment's after its block; signed,
     // as there.
     let known = payment_known_height(proof, accused_history, proof_update)?;
-    let terms = governing_service_response_blocks(accused_history, *proof_sequence)
-        .max(LEAST_LIGHTNING_TERMS);
+    // Nothing to wait for before the credit: a preimage settles the payment.
+    let terms = credit_terms(
+        governing_service_response_blocks(accused_history, *proof_sequence),
+        0,
+    );
     if i64::from(proof_update.block_height) - i64::from(known) < i64::from(terms) {
         return Err(format!(
             "the proof update is fewer than {terms} blocks (the ledger's terms) after the payment was known"
