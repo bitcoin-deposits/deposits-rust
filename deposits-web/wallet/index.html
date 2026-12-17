@@ -4701,6 +4701,7 @@ window.doRoutedTransfer = async function() {
   }
 
   try {
+    refuseUncheckedLock('Paying through a courier');
     const fromAlias = document.getElementById('routed-from').value;
     const toAlias = document.getElementById('routed-to').value;
     const amountSats = parseInt(document.getElementById('routed-amount').value);
@@ -4830,6 +4831,14 @@ window.doRoutedTransfer = async function() {
     btn.disabled = false;
   }
 };
+
+// A payment through a courier, or received through a bridge, ends with our secret given up for a lock
+// the other side made to us. This page cannot check that lock (waitForTransferLock takes anyone's word
+// for it), and whoever publishes a made-up one gets the secret, and with it the money. So neither is
+// begun.
+function refuseUncheckedLock(what) {
+  throw new Error(`${what} is switched off: this page cannot yet check the other side's lock on the ledger, and a forged one would cost you the money. Nothing was sent. The command-line wallet can do it.`);
+}
 
 /// Watch for a TransferLock arriving on a ledger targeting a specific deposit with a specific hash.
 /// Returns {transfer_id} or null on timeout.
@@ -4980,6 +4989,7 @@ async function waitForTransferComplete(ledgerId, transferIdHex, timeoutMs) {
 
 /// DEP-10 §Receive via bridge: r is OURS; the BOLT-11 commits to sha256(r).
 async function bridgeRecvLightning(deposit, amountSats, bridge) {
+  refuseUncheckedLock('Receiving through a bridge');
   const amountMsats = amountSats * 1000;
   const preimage = new Uint8Array(32);
   crypto.getRandomValues(preimage);
