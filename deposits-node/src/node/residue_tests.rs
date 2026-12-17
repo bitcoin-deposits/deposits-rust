@@ -355,3 +355,160 @@ async fn a_migration_whose_output_is_not_read_is_undecided() {
     w.net.chain.forget(made.txid);
     assert_eq!(owed(&conf), (vec![], 0), "never made: nothing");
 }
+
+/// An operator that lost its ledger and goes on as if it had not (signet F, regtest 0d3cffdf), with
+/// a former member that still cosigns for it: what is paid to an address it sells is not the
+/// winner's debt, however it is put on record. (As cl-deposits' `inspect/acquire-test.lisp`, "a
+/// deposed operator that goes on"; what a wallet makes of it: `wallet_verify_tests`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposed_operator_that_goes_on_sells_nothing_of_the_winners() {
+    use deposits_core::fraud::{self, FraudBroadcast};
+    const ACQUIRED: u32 = 1990;
+    let w = World::new(4, OWED, 49_000_000).await;
+    let (deposed, bad) = (kp(1), &w.ms[2]);
+    let (id, net) = (w.id.clone(), &w.net);
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap() - 1;
+    let open = |seed: u8| {
+        let descriptor = format!("pk({})", kp(seed).public_key());
+        LedgerOperation::DepositOpen {
+            deposit_id: deposits_core::compute_deposit_id(&descriptor),
+            descriptor,
+            fees: None,
+            transfer_fees: None,
+            payment_hash: None,
+            invoice: None,
+            cosigner_guarantee_signature: None,
+            receive_requires_sig: false,
+            fee_change_after_blocks: None,
+            fee_change_notice_blocks: None,
+            fee_change_limit_bps: None,
+            commitment: None,
+        }
+    };
+
+    // Its branch outgrows the winner's.
+    let mut dead = w.chain.clone();
+    dead.updates.truncate(lvs + 1);
+    for i in 0..40 {
+        let by: &[&Keypair] = if i % 2 == 0 { &[&bad.kp] } else { &[] };
+        dead.push(&deposed, open(150 + i), 2000, by);
+        w.publish(bad, dead.updates.last().unwrap()).await;
+    }
+    // It sells an address after the acquire, the member cosigns the offer, and somebody pays.
+    let at = ACQUIRED + 5;
+    let paid = net.chain.fund_at(at, offered().script_pubkey(), 3000);
+    let accuse = |whom: &Keypair, seq: u64| {
+        let mut p = offer_proof_of(&w.chain, &deposed, &bad.kp, *paid.txid.as_ref(), seq, 95, 3000);
+        if let FraudEvidence::UncreditedOnchain {
+            deadline_block,
+            confirmed_at_block_hash,
+            ..
+        } = &mut p.evidence
+        {
+            *deadline_block = 2100;
+            *confirmed_at_block_hash = test_net::FakeChain::hash_at(at);
+        }
+        super::super::offer_evidence_tests::sign_offer_evidence(&mut p, &deposed, &bad.kp, true);
+        p.accused = whom.public_key().to_string();
+        p
+    };
+    let acquired = w.chain.updates.len() as u64 - 1;
+    let proofs = [
+        accuse(&deposed, lvs as u64),
+        accuse(&deposed, acquired - 1),
+        accuse(&deposed, acquired),
+        accuse(&deposed, acquired + 4),
+        accuse(&w.w.kp, acquired + 4),
+    ];
+    for (n, p) in proofs.iter().enumerate() {
+        let said = FraudBroadcast {
+            embedding: None,
+            causal_chain: vec![],
+            proof: p.clone(),
+        };
+        spread(bad, &said, n + 1).await;
+    }
+    // The member has it on record as well, on a fork of the dispute dated before the acquire.
+    let mut fork = w.chain.clone();
+    fork.updates.truncate(lvs + 1);
+    let mut steps = vec![w.chain.ops()[lvs + 1].clone()];
+    steps.extend(proofs.iter().map(|p| LedgerOperation::ObligationRecord {
+        source_notice_update: None,
+        source_qb_update: None,
+        uncredited_proof: Some(serde_json::to_vec(p).unwrap()),
+    }));
+    let arms = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeArmed { .. });
+    steps.push(w.chain.ops().into_iter().find(arms).unwrap());
+    for op in steps {
+        fork.push(&bad.kp, op, 1800, &[]);
+    }
+    for n in [&w.w, &w.ms[0], &w.ms[1]] {
+        let l = deposits_core::Ledger::from_export(deposits_core::validation::LedgerExport::new(
+            fork.id,
+            0,
+            fork.opener,
+            fork.reserves.clone(),
+            fork.updates.clone(),
+            1800,
+        ))
+        .unwrap();
+        let key = format!("{id}:{}", bad.pk());
+        let l = std::sync::Arc::new(std::sync::RwLock::new(l));
+        n.node.handler.ledgers.lock().unwrap().insert(key, l);
+        let on_record =
+            fraud::recorded_payments(&w.chain.updates, acquired, &n.node.held_forks(&id));
+        assert_eq!(on_record.len(), proofs.len(), "the member's word is read");
+    }
+
+    let begun = w.settle(6).await.unwrap();
+    in_step(&w).await;
+    let (owed, conf) = w.w.node.residue_owed(&id).await.unwrap().unwrap();
+    assert!(owed.items.is_empty() && owed.undecided.is_empty(), "{owed:?}");
+    w.drive(6).await;
+    assert_eq!(w.credits().0, [0u64; 0]);
+
+    // Long past every deadline, the payment uncredited: nobody convicts the winner.
+    w.mine(120);
+    let mut on = w.chain.clone();
+    on.updates = w.w.ledger(&id).history;
+    let LedgerOperation::QuorumBegin { quorum_members, .. } = &begun else {
+        panic!("not a quorum")
+    };
+    assert!(quorum_members.iter().any(|m| m.pubkey == bad.pk()), "it is seated still");
+    let seated = |m: &&TestNode| quorum_members.iter().any(|q| q.pubkey == m.pk());
+    let all: Vec<&Keypair> = w.ms.iter().filter(seated).map(|m| &m.kp).collect();
+    on.push(&w.w.kp, open(94), w.net.chain.tip(), &all);
+    let (later, acquire) = (on.updates.last().unwrap(), &w.chain.updates[acquired as usize]);
+    w.publish(&w.w, later).await;
+    for n in [&w.w, &w.ms[0], &w.ms[1]] {
+        n.hold(&on);
+        let forks = n.node.held_forks(&id);
+        for p in proofs
+            .iter()
+            .cloned()
+            .chain([accuse(&deposed, later.sequence_number), accuse(&w.w.kp, later.sequence_number)])
+        {
+            let json = serde_json::to_string(&p).unwrap();
+            let body = FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof: p,
+            };
+            let why = n.node.verify_fraud_grounds(&body).await.expect_err("not owed");
+            assert!(!why.is_empty());
+            let eleven = fraud::unhonoured_obligation_proof(
+                &on.updates, acquire, &conf, None, None, Some(&json), &forks,
+            );
+            let Some(eleven) = eleven else { continue };
+            let body = FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof: eleven,
+            };
+            let why = n.node.verify_fraud_grounds(&body).await.expect_err("no debt of the winner's");
+            assert!(why.contains("does not verify before the custody change"), "{why}");
+        }
+        assert_eq!(n.ledger(&id).state.operator_key, w.w.pk());
+    }
+}

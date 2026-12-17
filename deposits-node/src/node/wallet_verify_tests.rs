@@ -562,6 +562,35 @@ async fn write_verified_chain_vector() {
         rev(&acquired),
     );
 
+    // Its deposed operator went on, cosigned; and anybody's DisputeEnter stands on the member's own
+    // below the acquire, read before what the member wrote there.
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let fork = super::test_net::ops(&acquired).iter().position(enters).unwrap();
+    let mut went_on = c.clone();
+    went_on.id = acquired[0].ledger_id;
+    went_on.updates = acquired[..fork].to_vec();
+    for seed in 50..56 {
+        went_on.push(&kp(OP), open(seed), 400, &[&m[0], &m[1]]);
+    }
+    let mut hidden = went_on.clone();
+    hidden.updates = acquired[..=fork].to_vec();
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: fork as u64,
+        reason: "quorum_expired".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: None,
+        fraud_proof: None,
+    };
+    hidden.push(&kp(66), enter, 400, &[]);
+    let mut all = vec![hidden.updates.pop().unwrap()];
+    all.extend(went_on.updates[fork..].iter().chain(&acquired).cloned());
+    case(
+        "the same, its deposed operator's longer branch cosigned, a stranger's DisputeEnter below the acquire",
+        &acquired_id,
+        all,
+    );
+
     let v = serde_json::json!({
         "_doc": "DEP-02 §Co-signing (What a replica takes; A reader without a replica): which of the updates published under a ledger's tag are the ledger. Shared cl-deposits / deposits-rust vector. Each case gives `updates` (TLV hex, in no particular order: everything a relay returned under the tag) and `ledger_id`. `verified` says whether a chain can be built from the LedgerOpen the id derives from; if so `chain` is the chain hashes of the best valid chain, oldest first, and `operator` who operates the ledger at its end. Every update on the chain is authentic, written by whoever could write it, cosigned at its tier's threshold, and applies; anything else under the tag is absent.",
         "cases": cases,
@@ -668,6 +697,145 @@ async fn a_funding_address_needs_the_offers_signatures() {
     // an unverified ledger vouches for nothing
     let unverified = LedgerView::of(&id(&c), &c.updates[1..]);
     assert!(offer_vouched(&unverified, Some(&good), &deposit(US), 1000, 5000).is_err());
+}
+
+/// An operator that lost its ledger and goes on as if it had not (signet F, regtest 0d3cffdf), a
+/// former member cosigning for it: a wallet takes no word and no funding address from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposed_operator_that_goes_on_is_nobodys_operator() {
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    use deposits_core::{signature_utils as sigs, TlvDecode};
+    use deposits_wallet::wallet_cli::offer_vouched;
+    let net = TestNet::new(100).await;
+    let ua: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/update_acceptance.json")).unwrap();
+    let acquired: Vec<SignedLedgerUpdate> = ua["chains"]["acquired"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+        .collect();
+    let ops = super::test_net::ops(&acquired);
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let fork = ops.iter().position(enters).unwrap();
+    let (lid, deposed) = (acquired[0].ledger_id_hex(), kp(OP));
+    let winner = acquired.last().unwrap().operator_id;
+    assert_eq!(acquired[0].operator_id, deposed.public_key());
+    let by = (1..=255).map(kp).find(|k| k.public_key() == winner).unwrap();
+    // its branch, longer than the winner's
+    let mut dead = funded(&net);
+    dead.updates = acquired[..fork].to_vec();
+    dead.id = acquired[0].ledger_id;
+    for seed in 100..140 {
+        dead.push(&deposed, open(seed), 400, &[&by]);
+    }
+    assert!(dead.updates.len() > acquired.len());
+    publish_old(&net, &acquired).await;
+    publish_old(&net, &dead.updates[fork..]).await;
+    let (w, liar) = (wallet(&net).await, transport(&net, &deposed).await);
+    let ad = crate::nostr::LedgerAdvertisement::new(
+        lid.clone(),
+        deposed.public_key().to_string(),
+        String::new(),
+        "regtest".into(),
+    );
+    liar.publish_ledger_advertisement(&ad).await.unwrap();
+
+    // a wallet that knew the ledger before, and one that comes late
+    let mut old = LedgerView::of(&lid, &acquired[..fork]);
+    assert_eq!(old.operator(), Some(deposed.public_key()), "as it stood");
+    old.refresh(&w).await;
+    let sign = |digest: [u8; 32], by: &Keypair| {
+        let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(digest), by);
+        sig.serialize()
+    };
+    let terms = sigs::offer_digest(&lid, &[5; 32], &deposit(US), "bcrt1qfund", 9000, 1000, 5000);
+    let sig = sign(terms, &deposed);
+    let digest = sigs::signed_offer_cosign_digest(&terms, &deposed.public_key(), &sig, &[6; 32]);
+    let offer = serde_json::json!({
+        "offer_id": hex::encode([5u8; 32]),
+        "operator_id": deposed.public_key().to_string(),
+        "deposit_id": hex::encode(deposit(US)),
+        "funding_address": "bcrt1qfund",
+        "deadline_block": 9000,
+        "min_sats": 1000,
+        "max_sats": 5000,
+        "operator_signature": hex::encode(sig),
+        "cosigner_pubkey": winner.to_string(),
+        "cosigner_ledger_hash": hex::encode([6u8; 32]),
+        "cosign_signature": hex::encode(sign(digest, &by)),
+    });
+    for view in [old, LedgerView::read(&w, &lid, None).await] {
+        assert_eq!(view.operator(), Some(winner), "{}", view.standing());
+        let e = offer_vouched(&view, Some(&offer), &deposit(US), 1000, 5000).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("does not name this ledger's operator"), "{e}");
+    }
+    let honest = transport(&net, &by).await;
+    let said = |by: &str| Some(serde_json::json!({ "from": by }));
+    for action in ["balance_query", "make_offer"] {
+        let asked = w.request(&lid, action, serde_json::json!({})).await.unwrap();
+        let lie = liar.send_ledger_response(&asked, &lid, action, true, said("deposed"), None, None);
+        let took = heard(&w, &asked, 3000, lie).await;
+        assert!(took.is_err(), "{action}: took {:?}", took.map(|r| r.result));
+        let word = honest.send_ledger_response(&asked, &lid, action, true, said("winner"), None, None);
+        assert_eq!(heard(&w, &asked, 20_000, word).await.unwrap().result, said("winner"));
+    }
+}
+
+/// At a fork the branch with a `DisputeAcquire` is the ledger. Anybody's `DisputeEnter` on one of
+/// its updates below the acquire is another branch of it, and hides no acquire from a reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strangers_enter_below_the_acquire_hides_it_from_nobody() {
+    use deposits_core::TlvDecode;
+    let net = TestNet::new(100).await;
+    let ua: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/update_acceptance.json")).unwrap();
+    let acquired: Vec<SignedLedgerUpdate> = ua["chains"]["acquired"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+        .collect();
+    let ops = super::test_net::ops(&acquired);
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let acquires = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeAcquire { .. });
+    let fork = ops.iter().position(enters).unwrap();
+    let won = ops.iter().position(acquires).unwrap();
+    let (lid, winner) = (acquired[0].ledger_id_hex(), acquired.last().unwrap().operator_id);
+    let mut c = funded(&net);
+    c.id = acquired[0].ledger_id;
+    for by in [&[kp(10)][..], &members()[..]] {
+        c.updates = acquired[..fork].to_vec();
+        let by: Vec<&Keypair> = by.iter().collect();
+        for seed in 100..140 {
+            c.push(&kp(OP), open(seed), 400, &by);
+        }
+        let dead = c.updates[fork..].to_vec();
+        for on in fork..won {
+            for seed in [66, 11] {
+                c.updates = acquired[..=on].to_vec();
+                let enter = LedgerOperation::DisputeEnter {
+                    last_valid_sequence: on as u64,
+                    reason: "quorum_expired".into(),
+                    anchor_block_hash: None,
+                    anchor_block_height: None,
+                    fraud_proof_hash: None,
+                    fraud_proof: None,
+                };
+                c.push(&kp(seed), enter, 400, &[]);
+                let mut all = vec![c.updates.pop().unwrap()];
+                all.extend(dead.iter().chain(&acquired).cloned());
+                let l = deposits_core::chain::verified_ledger(&all, &lid).unwrap();
+                let who = l.state.parent_pubkey;
+                assert_eq!(who, winner, "{} cosigners, on seq {on}, by {seed}", by.len());
+            }
+        }
+    }
+}
+
+async fn transport(net: &TestNet, by: &Keypair) -> crate::nostr::NostrTransport {
+    crate::nostr::NostrTransport::new(by.secret_key(), vec![net.relay.clone()]).await.unwrap()
 }
 
 /// A node's own answers carry the word: signed with its operator key, for the delegate key its

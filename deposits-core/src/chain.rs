@@ -122,6 +122,34 @@ pub fn best_chain_from_genesis(
             .unwrap_or(false)
     };
 
+    // What the branch from `child` holds: whether a `DisputeAcquire` lies anywhere on it, and how
+    // far it goes, by every continuing update on it. The acquire sits several updates past the
+    // fork point. Followed by the first child alone, one `DisputeEnter` that anyone can publish on
+    // the winner's chain below its acquire hid that acquire, and a reader with no replica went on
+    // with the deposed operator's branch.
+    let mut known: std::collections::HashMap<*const U, (bool, usize)> =
+        std::collections::HashMap::new();
+    let mut reach = |child: &U| -> (bool, usize) {
+        let mut todo = vec![(child as *const U, child, false)];
+        while let Some((key, u, below_known)) = todo.pop() {
+            if known.contains_key(&key) {
+                continue;
+            }
+            let next = children_of(Some(u));
+            if below_known {
+                let below = next
+                    .iter()
+                    .filter_map(|c| known.get(&(*c as *const U)).copied())
+                    .fold((false, 0), |a, b| (a.0 || b.0, a.1.max(b.1)));
+                known.insert(key, (is_acquire(u) || below.0, below.1 + 1));
+            } else {
+                todo.push((key, u, true));
+                todo.extend(next.into_iter().map(|c| (c as *const U, c, false)));
+            }
+        }
+        known[&(child as *const U)]
+    };
+
     // Walk links parent→child on the parent's `chain_hash()`
     // (= SHA256(content_hash || operator_signature)) — the value
     // held in each `previous_hash` and keyed in `by_prev`. Stepping
@@ -135,38 +163,15 @@ pub fn best_chain_from_genesis(
             0 => break,
             1 => children[0],
             _ => {
-                let mut best_child: Option<&U> = None;
-                let mut best_has_acquire = false;
-                let mut best_depth = 0usize;
+                let mut best: Option<(&U, (bool, usize))> = None;
                 for &child in &children {
-                    // Walk this branch to its end, recording BOTH its depth AND whether a
-                    // DisputeAcquire appears ANYWHERE on it — not just as the immediate child.
-                    // The DisputeAcquire sits several ops past the fork point (after the
-                    // rotation QuorumAddMembers + DisputeArmed), so an immediate-child-only
-                    // check never sees it and the resolved branch loses the tiebreak to the
-                    // stale disputed branch. Only continuing children are followed, so a
-                    // stranger's run off this branch adds no depth.
-                    let mut has_acquire = is_acquire(child);
-                    let mut depth = 1usize;
-                    let mut cur = child;
-                    while let Some(&first) = children_of(Some(cur)).first() {
-                        if is_acquire(first) {
-                            has_acquire = true;
-                        }
-                        cur = first;
-                        depth += 1;
-                    }
-                    let is_better = best_child.is_none()
-                        || (has_acquire && !best_has_acquire)
-                        || (has_acquire == best_has_acquire && depth > best_depth);
-                    if is_better {
-                        best_child = Some(child);
-                        best_has_acquire = has_acquire;
-                        best_depth = depth;
+                    let reach = reach(child);
+                    if best.is_none_or(|(_, b)| reach > b) {
+                        best = Some((child, reach));
                     }
                 }
-                match best_child {
-                    Some(c) => c,
+                match best {
+                    Some((c, _)) => c,
                     None => break,
                 }
             }

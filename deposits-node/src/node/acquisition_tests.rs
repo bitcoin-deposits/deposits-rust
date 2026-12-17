@@ -1556,6 +1556,68 @@ async fn a_longer_replica_follows_the_winner_and_the_rest_is_set_aside() {
     assert!(names.any(|n| n.to_string_lossy().starts_with(&cut)));
 }
 
+/// A member's `DisputeEnter` on the winner's own chain, at its acquire and again at its
+/// `QuorumBegin`, stops nobody: the winner seats its quorum, the others cosign it, and one that held
+/// only the deposed operator's chain follows. (On regtest 0d3cffdf an old build's winner entered a
+/// dispute on its own fork, and never took the ledger it had won.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_dispute_on_the_winners_chain_stops_nobody_following_it() {
+    let mut w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let late = w.ms.pop().unwrap();
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    let mut deposed = w.chain.clone();
+    deposed.updates.truncate(lvs);
+    late.hold(&deposed);
+    let attack = |on: &[deposits_core::SignedLedgerUpdate], reason: &str, height: u32| {
+        let mut c = w.chain.clone();
+        c.updates = on.to_vec();
+        let op = LedgerOperation::DisputeEnter {
+            last_valid_sequence: on.last().unwrap().sequence_number,
+            reason: reason.into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        };
+        c.push(&w.ms[2].kp, op, height, &[]);
+        c.updates.pop().unwrap()
+    };
+    let won = w.chain.updates.len();
+    for (on, reason) in [
+        (won, "quorum_expired"),
+        (won, "fraud"),
+        (won - 1, "quorum_expired"),
+        (lvs + 1, "quorum_expired"),
+    ] {
+        let u = attack(&w.chain.updates[..on], reason, 1996);
+        w.publish(&w.ms[2], &u).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    w.settle(6).await.unwrap();
+    let chain = w.w.ledger(&w.id).history;
+    for reason in ["quorum_expired", "fraud"] {
+        w.publish(&w.ms[2], &attack(&chain, reason, 2010)).await;
+    }
+    let quorum = chain.last().unwrap();
+    for _ in 0..40 {
+        let _ = late.node.reimport_joined_ledger(&w.id).await;
+        if late.ledger(&w.id).history.iter().any(|u| u.chain_hash() == quorum.chain_hash()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    for m in w.ms[..2].iter().chain([&late, &w.w]) {
+        let l = m.ledger(&w.id);
+        assert_eq!(l.state.operator_key, w.w.pk());
+        assert_eq!(l.state.dispute_state, deposits_core::types::DisputeState::Normal);
+        assert_eq!(l.history.last().unwrap().chain_hash(), quorum.chain_hash());
+    }
+    // and what the winner does next is cosigned
+    let next = add(&w.chain, &w.w.kp, &kp(99), &"ef".repeat(32), None);
+    assert_eq!(cosign_refusal(&w, &next).await, None);
+}
+
 /// What may replace a replica: one that goes on from it, one that custody moved to by an acquire
 /// binding on the vault WE hold, or, custody not moved, one that reaches as far.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
