@@ -1,0 +1,250 @@
+//! DEP-10 §Offers: an offer is the operator's when the operator signed it. Until 2026-12-16 the
+//! evidence showed only that a seated member had cosigned it, so one member convicted an honest
+//! operator with an address somebody else had happened to pay, and was paid for it out of the vault.
+//! (As cl-deposits' `inspect/signed-offer-test.lisp`; the verdicts: `offer_evidence_vector`, and
+//! `offer_confiscation.json`, where a member's fork has such an offer on record.)
+
+use bitcoin::hashes::Hash;
+use bitcoin::secp256k1::{Keypair, Secp256k1};
+use bitcoin::{Address, Network, OutPoint, Transaction};
+use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof};
+use deposits_core::messages::LedgerOperation;
+use deposits_core::types::DepositOfferStatus;
+
+use super::acquisition_tests::kp;
+use super::armers::Verdict;
+use super::offer_evidence_tests::{sign_offer_evidence, World};
+use super::request_auth::tests::Quorum;
+
+/// The member that lies; it is seated.
+fn liar() -> Keypair {
+    kp(11)
+}
+
+/// The address of the key of seed `of`.
+fn address_of(of: u8) -> Address {
+    let key = kp(of).x_only_public_key().0;
+    Address::p2tr(&Secp256k1::new(), key, None, Network::Regtest)
+}
+
+/// Every form of signature a member can put on an offer its operator never made.
+fn forms(w: &World, paid: OutPoint, sats: u64) -> Vec<(&'static str, FraudProof)> {
+    let mut unsigned = w.proof(&liar(), paid, sats);
+    sign_offer_evidence(&mut unsigned, &kp(1), &liar(), false);
+    let mut own = w.proof(&liar(), paid, sats);
+    sign_offer_evidence(&mut own, &liar(), &liar(), true);
+    // an offer the operator did make, its signature put on this one
+    let genuine = w.proof(&liar(), paid, sats);
+    let mut moved = genuine.clone();
+    if let FraudEvidence::UncreditedOnchain {
+        funding_address, ..
+    } = &mut moved.evidence
+    {
+        *funding_address = address_of(41).to_string();
+    }
+    sign_offer_evidence(&mut moved, &kp(1), &liar(), true);
+    let FraudEvidence::UncreditedOnchain {
+        operator_signature: elsewhere,
+        ..
+    } = moved.evidence
+    else {
+        unreachable!()
+    };
+    let mut replayed = genuine.clone();
+    if let FraudEvidence::UncreditedOnchain {
+        operator_signature, ..
+    } = &mut replayed.evidence
+    {
+        *operator_signature = elsewhere;
+    }
+    let mut emptied = genuine;
+    if let FraudEvidence::UncreditedOnchain {
+        operator_signature, ..
+    } = &mut emptied.evidence
+    {
+        *operator_signature = Some(String::new());
+    }
+    vec![
+        ("unsigned", unsigned),
+        ("signed by the member", own),
+        (
+            "under the operator's signature on another address",
+            replayed,
+        ),
+        ("its signature emptied", emptied),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_member_convicts_its_operator_with_an_offer_it_did_not_make() {
+    for (whose, payee) in [("its own payment", 40), ("a payment between strangers", 88)] {
+        let mut w = World::new().await;
+        w.address = address_of(payee);
+        let paid = w.pay(9000);
+        w.net.mine(80, &[&w.m]);
+        for (what, lie) in forms(&w, paid, 9000) {
+            assert!(!w.receives(&lie).await, "{whose}, {what}");
+            assert_eq!(w.parked(), 0, "{whose}, {what}: refused, not kept");
+            // the member enters on it all the same: its arm has no grounds
+            let mut fork = w.chain.clone();
+            let body = FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof: lie.clone(),
+            };
+            fork.push(
+                &liar(),
+                LedgerOperation::DisputeEnter {
+                    last_valid_sequence: fork.updates.last().unwrap().sequence_number,
+                    reason: "uncredited_onchain_payment".into(),
+                    anchor_block_hash: None,
+                    anchor_block_height: None,
+                    fraud_proof_hash: Some(lie.proof_hash()),
+                    fraud_proof: Some(serde_json::to_string(&body).unwrap()),
+                },
+                180,
+                &[],
+            );
+            let g = w.m.node.grounds_verdicts(&fork.updates).await;
+            let verdict = &g.by_key[&liar().public_key()];
+            assert_eq!(verdict.0, Verdict::Ungrounded, "{whose}, {what}: {g:?}");
+        }
+        // the same payment, under an offer the operator made
+        assert!(w.receives(&w.proof(&liar(), paid, 9000)).await, "{whose}");
+    }
+}
+
+/// The fold reads such a record, as forks recorded before 2026-12-16 hold some; its winner owes
+/// nothing for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_of_an_offer_the_operator_did_not_sign_adds_no_residue() {
+    let mut w = World::new().await;
+    let paid = w.pay(3000);
+    let real = w.proof(&liar(), paid, 3000);
+    w.address = address_of(88);
+    let strangers = w.pay(9000);
+    let mut lie = w.proof(&liar(), strangers, 9000);
+    sign_offer_evidence(&mut lie, &kp(1), &liar(), false);
+    w.net.mine(80, &[&w.m]);
+    let conf = w.net.chain.confirm(Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1000),
+            script_pubkey: w.m.script(),
+        }],
+    });
+    let mut won = w.chain.clone();
+    let record = |p: FraudProof| LedgerOperation::ObligationRecord {
+        source_notice_update: None,
+        source_qb_update: None,
+        uncredited_proof: Some(serde_json::to_vec(&p).unwrap()),
+    };
+    for op in [
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: won.updates.last().unwrap().sequence_number,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        record(lie),
+        record(real),
+        LedgerOperation::DisputeArmed {
+            armed_block: 180,
+            commitment_hash: [1; 20],
+            target_reserves: "t".into(),
+            replacement_collateral: None,
+            rearm_round: None,
+        },
+        LedgerOperation::DisputeAcquire {
+            new_custodian: w.m.pk(),
+            claim_txid: [3; 32],
+            new_reserves_address: "bcrt1qclaim".into(),
+            confiscation_txid: Some(conf.to_byte_array()),
+        },
+    ] {
+        won.push(&w.m.kp, op, 180, &[]);
+    }
+    w.m.hold(&won);
+    let held = w.m.ledger(&hex::encode(won.id)).history.len();
+    assert_eq!(held, won.updates.len(), "the record is read");
+    let id = hex::encode(won.id);
+    let (owed, _) = w.m.node.residue_owed(&id).await.unwrap().unwrap();
+    let msats: Vec<u64> = owed.items.iter().map(|i| i.msats).collect();
+    assert_eq!(msats, [3_000_000], "{owed:?}");
+}
+
+/// The operator's signature leaves it with the request to cosign: whoever it seats can cosign that
+/// offer later, answered or not, and a payment to it is then owed. So the operator holds the offer,
+/// on disk too, from the moment it signs, and credits what is paid to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_no_member_answered_for_is_still_credited() {
+    let q = Quorum::new().await;
+    let descriptor = format!("pk({})", kp(99).public_key());
+    let offer =
+        q.op.node
+            .create_deposit_offer(&q.id, &descriptor, 4000, 1000, 144, None)
+            .unwrap();
+    // a member of another ledger is asked: nobody answers
+    let nowhere = "ab".repeat(32);
+    q.op.node
+        .request_offer_cosign(&nowhere, &offer)
+        .await
+        .expect_err("nobody cosigns");
+    assert!(deposits_core::signature_utils::schnorr_verifies(
+        &q.op.pk(),
+        &offer.digest(),
+        &offer.operator_signature
+    ));
+    let (held, status) = q.op.node.get_deposit_offer(&offer.offer_id).unwrap();
+    assert_eq!((held, status), (offer.clone(), DepositOfferStatus::Pending));
+    let address: Address = offer
+        .funding_address
+        .parse::<Address<_>>()
+        .unwrap()
+        .assume_checked();
+    let before = q.balance();
+    q.net.chain.fund(address.script_pubkey(), 3000);
+    q.op.node.auto_complete_deposits().await;
+    assert_eq!(q.balance(), before + 3_000_000);
+}
+
+/// An offer made before 2026-12-16 and open at the upgrade: stored with its hash for an id and a
+/// signature nothing reads. It is evidence of nothing ("unsigned", above), and the operator still
+/// credits what it is paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsigned_offer_open_at_the_upgrade_is_credited() {
+    let q = Quorum::new().await;
+    let node = &q.op.node;
+    let descriptor = format!("pk({})", kp(99).public_key());
+    let made = node
+        .create_deposit_offer(&q.id, &descriptor, 4000, 1000, 144, None)
+        .unwrap();
+    let file = node.data_dir.join("wallet").join("deposit_offers.json");
+    let mut stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    stored[0][0]["offer_id"] = serde_json::json!(vec![7u8; 32]);
+    stored[0][0]["operator_signature"] = serde_json::json!(vec![9u8; 64]);
+    std::fs::write(&file, stored.to_string()).unwrap();
+    // as a start does
+    *node.deposit_offers.lock().unwrap() =
+        super::Node::load_deposit_offers(&node.data_dir).unwrap();
+
+    let (held, status) = node.get_deposit_offer(&[7; 32]).unwrap();
+    assert_eq!(status, DepositOfferStatus::Pending);
+    assert!(!deposits_core::signature_utils::schnorr_verifies(
+        &q.op.pk(),
+        &held.digest(),
+        &held.operator_signature
+    ));
+    let address = made.funding_address.parse::<Address<_>>().unwrap();
+    let before = q.balance();
+    q.net
+        .chain
+        .fund(address.assume_checked().script_pubkey(), 3000);
+    node.auto_complete_deposits().await;
+    assert_eq!(q.balance(), before + 3_000_000);
+}

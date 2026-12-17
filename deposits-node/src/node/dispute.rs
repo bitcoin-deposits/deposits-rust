@@ -1359,7 +1359,7 @@ impl Node {
             let _ = self.nostr.broadcast_ledger_update_at(u, None).await;
         }
         updates.extend(unpublished);
-        let Some((seq, hash)) = dispute_readings(&updates, None, None)
+        let Some((seq, hash)) = dispute_readings(&updates, None, None, self.tip())
             .ok()
             .and_then(|r| r.into_iter().next())
             .filter(|r| r.supported && r.fork.0 > lvs)
@@ -3799,7 +3799,7 @@ impl Node {
         //    (disputant-authored). Paginated; bloated forks
         //    overflow a single 500-event window.
         let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id).await;
+            self.fetch_evidence_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
@@ -3892,7 +3892,7 @@ impl Node {
         use deposits_core::SignedLedgerUpdate;
 
         let updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id).await;
+            self.fetch_evidence_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
@@ -3934,7 +3934,7 @@ impl Node {
         use deposits_core::SignedLedgerUpdate;
 
         let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id).await;
+            self.fetch_evidence_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }
@@ -3979,7 +3979,7 @@ impl Node {
         use deposits_core::SignedLedgerUpdate;
 
         let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_settled_updates(ledger_id).await;
+            self.fetch_evidence_updates(ledger_id).await;
         if updates.is_empty() {
             return None;
         }

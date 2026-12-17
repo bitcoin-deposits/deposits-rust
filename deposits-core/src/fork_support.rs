@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use bitcoin::secp256k1::PublicKey;
 
-use crate::custody::Custody;
+use crate::custody::{cosigned, cosigned_on, Custody};
 use crate::dep16::Dep16Authorizer;
 use crate::manifest_scope::{manifest_scope, NamedArm};
 use crate::messages::LedgerOperation;
@@ -78,22 +78,23 @@ impl Branch {
         by_hash: &HashMap<[u8; 32], &SignedLedgerUpdate>,
         seq: u64,
         hash: [u8; 32],
+        tip: Option<u32>,
     ) -> Option<Branch> {
         let mut chain = vec![(*by_hash.get(&hash)?).clone()];
         if chain[0].sequence_number != seq {
             return None;
         }
         while chain.last()?.sequence_number > 0 {
-            let tip = chain.last()?;
-            let prev = by_hash.get(&tip.previous_hash)?;
-            if prev.sequence_number + 1 != tip.sequence_number {
+            let last = chain.last()?;
+            let prev = by_hash.get(&last.previous_hash)?;
+            if prev.sequence_number + 1 != last.sequence_number {
                 return None;
             }
             chain.push((*prev).clone());
         }
         chain.reverse();
         let governing = custody.quorum_begin_at(&chain, seq)?.sequence_number;
-        let good = stands_through(&chain, hash, governing);
+        let good = stands_through(&chain, hash, governing, tip);
         Some(Branch {
             chain,
             good,
@@ -108,27 +109,60 @@ impl Branch {
     }
 }
 
-/// How far `chain`, whose tip hashes to `tip`, stands from its `QuorumBegin` at `governing`. A chain
-/// hash covers the cosignatures and everything before it, so the answer never changes: kept, since
-/// a soaked ledger's chain is long and every pass asks.
-fn stands_through(chain: &[SignedLedgerUpdate], tip: [u8; 32], governing: u64) -> u64 {
-    type Kept = std::sync::Mutex<HashMap<([u8; 32], u64), u64>>;
+/// How far `chain`, whose last update hashes to `hash`, stands from its `QuorumBegin` at `governing`:
+/// every update conforms and is cosigned ([`cosigned_on`], as of the block `tip`). A chain hash
+/// covers the cosignatures and everything before it, so only an update dated past `tip` can change
+/// the answer: kept, since a soaked ledger's chain is long and every pass asks.
+fn stands_through(
+    chain: &[SignedLedgerUpdate],
+    hash: [u8; 32],
+    governing: u64,
+    tip: Option<u32>,
+) -> u64 {
+    type Kept = std::sync::Mutex<HashMap<([u8; 32], u64, Option<u32>), u64>>;
     static KEPT: std::sync::OnceLock<Kept> = std::sync::OnceLock::new();
     let kept = KEPT.get_or_init(Default::default);
-    if let Some(good) = kept.lock().unwrap().get(&(tip, governing)) {
+    let early = tip.filter(|t| {
+        chain[governing as usize..]
+            .iter()
+            .any(|u| u.block_height > *t)
+    });
+    let key = (hash, governing, early);
+    if let Some(good) = kept.lock().unwrap().get(&key) {
         return *good;
     }
+    // a new custodian's first QuorumBegin follows none
+    let before = chain[..governing as usize].iter().rposition(|u| {
+        matches!(
+            op_of(u),
+            Some(LedgerOperation::QuorumBegin { .. } | LedgerOperation::DisputeAcquire { .. })
+        )
+    });
+    let quorum = std::cell::Cell::new(before.filter(|i| {
+        matches!(
+            op_of(&chain[*i]),
+            Some(LedgerOperation::QuorumBegin { .. })
+        )
+    }));
     let good = crate::fraud::conforming_through(
         chain,
         governing,
         &Dep16Authorizer::new(),
-        crate::acceptance::cosigned,
+        |_, op, u| {
+            if !cosigned_on(u, quorum.get().map(|i| &chain[i]), tip) {
+                return Err(format!("seq {}: not cosigned", u.sequence_number));
+            }
+            if matches!(op, LedgerOperation::QuorumBegin { .. }) {
+                quorum.set(Some(u.sequence_number as usize));
+            }
+            Ok(())
+        },
     );
     let mut kept = kept.lock().unwrap();
     if kept.len() >= 256 {
         kept.clear();
     }
-    kept.insert((tip, governing), good);
+    kept.insert(key, good);
     good
 }
 
@@ -136,12 +170,16 @@ fn stands_through(chain: &[SignedLedgerUpdate], tip: [u8; 32], governing: u64) -
 /// `closes` its confiscation confirmed in: the rule's first, then, where entries chain to more than
 /// one branch their quorums stand behind, each other branch's. With `manifest`, the dispute its arms
 /// name ([`manifest_scope`]). Last, unsupported, the reading before the rule: the lowest sequence a
-/// counted entry names. A builder and a voter take the first; a judge excuses by any.
+/// counted entry names. A builder and a voter take the first; a judge excuses by any. No update is
+/// taken to be signed later than `closes`, or `tip` while there is no spend.
 pub fn dispute_readings(
     updates: &[SignedLedgerUpdate],
     manifest: Option<&[NamedArm]>,
     closes: Option<u32>,
+    tip: Option<u32>,
 ) -> Result<Vec<Reading>, String> {
+    let tip = closes.or(tip);
+    let updates = &*cosigned(updates, tip); // with it, a QuorumBegin its quorum passed by
     let custody = Custody::of(updates).ok_or("no LedgerOpen for this ledger")?;
     let timely = without_enters_above(updates, closes);
     let (named, counted) = match manifest {
@@ -158,7 +196,7 @@ pub fn dispute_readings(
     // Every entry that may count, not only the old scope's: an entry naming a later sequence
     // nobody stands behind must not move the dispute to another QuorumBegin.
     let entered = if manifest.is_some() { &named } else { &timely };
-    for b in supported_forks(&custody, updates, entered) {
+    for b in supported_forks(&custody, updates, entered, tip) {
         let (chain, fork) = b;
         let governing = fork.governing;
         // The chain ends at the fork point; what the operator signed beside or past it is gone.
@@ -293,6 +331,7 @@ fn supported_forks(
     custody: &Custody,
     updates: &[SignedLedgerUpdate],
     entered: &[SignedLedgerUpdate],
+    tip: Option<u32>,
 ) -> Vec<(Vec<SignedLedgerUpdate>, Fork)> {
     let by_hash: HashMap<[u8; 32], &SignedLedgerUpdate> = updates
         .iter()
@@ -322,7 +361,7 @@ fn supported_forks(
     for (lvs, hash, who, root) in entries {
         let i = match branches.iter().position(|b| b.holds(lvs, &hash)) {
             Some(i) => i,
-            None => match Branch::to(custody, &by_hash, lvs, hash) {
+            None => match Branch::to(custody, &by_hash, lvs, hash, tip) {
                 Some(b) => {
                     branches.push(b);
                     branches.len() - 1
@@ -395,8 +434,9 @@ fn lowest_reading(
 pub fn dispute_in_force(
     updates: &[SignedLedgerUpdate],
     closes: Option<u32>,
+    tip: Option<u32>,
 ) -> Vec<SignedLedgerUpdate> {
-    dispute_readings(updates, None, closes)
+    dispute_readings(updates, None, closes, tip)
         .ok()
         .and_then(|r| r.into_iter().next())
         .map(|r| r.updates)
@@ -413,8 +453,11 @@ pub fn lowest_of_every_entry(updates: &[SignedLedgerUpdate]) -> Option<Vec<Signe
 
 /// The highest supported entry of `updates`: the fork point a voter holds a proposal to (seq, chain
 /// hash), `None` where the rule finds none.
-pub fn supported_fork(updates: &[SignedLedgerUpdate]) -> Option<(u64, [u8; 32])> {
-    dispute_readings(updates, None, None)
+pub fn supported_fork(
+    updates: &[SignedLedgerUpdate],
+    tip: Option<u32>,
+) -> Option<(u64, [u8; 32])> {
+    dispute_readings(updates, None, None, tip)
         .ok()?
         .into_iter()
         .find(|r| r.supported)
@@ -427,6 +470,7 @@ pub fn supported_fork(updates: &[SignedLedgerUpdate]) -> Option<(u64, [u8; 32])>
 pub fn named_below_own_promise(
     updates: &[SignedLedgerUpdate],
     reading: &Reading,
+    tip: Option<u32>,
 ) -> Option<String> {
     let custody = Custody::of(updates)?;
     let by_hash: HashMap<[u8; 32], &SignedLedgerUpdate> = updates
@@ -452,7 +496,7 @@ pub fn named_below_own_promise(
         .collect();
     past.sort_by_key(|u| u.sequence_number);
     past.into_iter().find_map(|u| {
-        let b = Branch::to(&custody, &by_hash, u.sequence_number, u.chain_hash())?;
+        let b = Branch::to(&custody, &by_hash, u.sequence_number, u.chain_hash(), tip)?;
         (b.good >= u.sequence_number && b.holds(reading.fork.0, &reading.fork.1)).then(|| {
             format!(
                 "who entered at {} cosigned the update at {}, which its quorum stands behind",
@@ -460,4 +504,41 @@ pub fn named_below_own_promise(
             )
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A custodian's first `QuorumBegin` is cosigned by those it seats, not by the quorum of the
+    /// operator it won the ledger from (second_dispute.json, its second dispute's chain).
+    #[test]
+    fn a_custodians_first_quorum_is_judged_by_its_own_members() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/second_dispute.json")).unwrap();
+        let updates: Vec<SignedLedgerUpdate> = v["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| {
+                SignedLedgerUpdate::tlv_decode(&hex::decode(u.as_str().unwrap()).unwrap()).unwrap()
+            })
+            .collect();
+        let by_hash: HashMap<_, _> = updates.iter().map(|u| (u.chain_hash(), u)).collect();
+        let entry = updates.iter().find(|u| enter_lvs(u) == Some(17)).unwrap();
+        let mut chain = vec![(*by_hash[&entry.previous_hash]).clone()];
+        while chain.last().unwrap().sequence_number > 0 {
+            chain.push((*by_hash[&chain.last().unwrap().previous_hash]).clone());
+        }
+        chain.reverse();
+        let begins: Vec<u64> = chain
+            .iter()
+            .filter(|u| matches!(op_of(u), Some(LedgerOperation::QuorumBegin { .. })))
+            .map(|u| u.sequence_number)
+            .collect();
+        assert_eq!(begins, [4, 13, 17]);
+        for from in [13, 17] {
+            assert_eq!(stands_through(&chain, entry.previous_hash, from, None), 17, "{from}");
+        }
+    }
 }

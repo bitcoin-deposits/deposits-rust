@@ -366,7 +366,7 @@ impl Node {
         let confiscation = self.wallet.get_transaction(confiscation_txid);
         let updates = match &confiscation {
             Ok(Some(t)) => {
-                crate::node::confiscation_rebuild::before_custody_left(&updates, t).into_owned()
+                crate::node::confiscation_rebuild::before_custody_left(&updates, t, None).into_owned()
             }
             _ => updates,
         };
@@ -1116,7 +1116,7 @@ impl Node {
             return Err("failed to fetch ledger updates from relay".to_string());
         }
         // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
-        updates = deposits_core::fork_support::dispute_in_force(&updates, None);
+        updates = deposits_core::fork_support::dispute_in_force(&updates, None, self.tip());
         updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
 
         // DEP-03: the participant set is the eligibility cut. A failing
@@ -1276,7 +1276,7 @@ impl Node {
             }
             None => {
                 // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
-                updates = deposits_core::fork_support::dispute_in_force(&updates, None);
+                updates = deposits_core::fork_support::dispute_in_force(&updates, None, self.tip());
                 grounds = Box::pin(self.grounds_verdicts(&updates)).await;
             }
         }

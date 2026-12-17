@@ -222,9 +222,8 @@ pub use operation_validation::{
     MAX_FEE_RATE_BPS,
 };
 pub use signing::{
-    create_deposit_guarantee_signature, create_deposit_offer_signature,
-    create_payment_authorization_signature, create_payment_signature,
-    verify_deposit_guarantee_signature, verify_deposit_offer_signature, verify_payment_signature,
+    create_deposit_guarantee_signature, create_payment_authorization_signature,
+    create_payment_signature, verify_deposit_guarantee_signature, verify_payment_signature,
 };
 pub use tlv::{TlvBuilder, TlvDecode, TlvEncode, TlvError, TlvReader, TlvResult, TlvStream};
 pub use wire_messages::{

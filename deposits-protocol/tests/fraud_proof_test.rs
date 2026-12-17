@@ -103,6 +103,40 @@ fn make_ledger_id() -> String {
     "aa".repeat(32)
 }
 
+/// An offer of the operator of seed `op` for the deposit of "test-descriptor", crediting 1000 to
+/// 200 000 sats: its signature (hex), and the cosignature of the member of seed `by`.
+fn sign_offer(
+    op: u8,
+    by: u8,
+    ledger_id: &str,
+    offer_id: &[u8; 32],
+    funding_address: &str,
+    deadline_block: u32,
+    cosigner_ledger_hash: &[u8; 32],
+) -> (String, [u8; 64], bitcoin::secp256k1::PublicKey) {
+    use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
+    let secp = Secp256k1::new();
+    let sign = |seed: u8, digest: [u8; 32]| {
+        let key = Keypair::from_seckey_slice(&secp, &[seed; 32]).unwrap();
+        let sig = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &key);
+        (sig.serialize(), key.public_key())
+    };
+    let terms = deposits_protocol::offer_digest(
+        ledger_id,
+        offer_id,
+        &deposits_protocol::types::compute_deposit_id("test-descriptor"),
+        funding_address,
+        deadline_block,
+        1000,
+        200_000,
+    );
+    let (op_sig, op_key) = sign(op, terms);
+    let digest =
+        deposits_protocol::signed_offer_cosign_digest(&terms, &op_key, &op_sig, cosigner_ledger_hash);
+    let (cosig, cosigner) = sign(by, digest);
+    (hex::encode(op_sig), cosig, cosigner)
+}
+
 fn make_onchain_proof() -> FraudProof {
     FraudProof {
         proof_type: FraudProofType::UncreditedOnchainPayment,
@@ -126,6 +160,9 @@ fn make_onchain_proof() -> FraudProof {
             confirmed_at_block_hash: [0xAA; 32],
             required_confirmations: 6,
             proof_sequence: 42,
+            min_sats: None,
+            max_sats: None,
+            operator_signature: None,
         },
     }
 }
@@ -830,33 +867,6 @@ mod dispatch {
         (sig.serialize(), keypair.public_key())
     }
 
-    fn sign_offer_cosig(
-        cosigner_seed: u8,
-        ledger_id: &str,
-        offer_id: &[u8; 32],
-        accused_op: &bitcoin::secp256k1::PublicKey,
-        funding_address: &str,
-        deadline_block: u32,
-        cosigner_ledger_hash: &[u8; 32],
-    ) -> ([u8; 64], bitcoin::secp256k1::PublicKey) {
-        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
-        let secp = Secp256k1::new();
-        let secret = SecretKey::from_slice(&[cosigner_seed; 32]).unwrap();
-        let keypair = Keypair::from_secret_key(&secp, &secret);
-        let msg_hash = deposits_protocol::offer_cosign_signing_message(
-            ledger_id,
-            offer_id,
-            &deposits_protocol::types::compute_deposit_id("test-descriptor"),
-            accused_op,
-            funding_address,
-            deadline_block,
-            cosigner_ledger_hash,
-        );
-        let msg = Message::from_digest(msg_hash);
-        let sig = secp.sign_schnorr_no_aux_rand(&msg, &keypair);
-        (sig.serialize(), keypair.public_key())
-    }
-
     /// LedgerProvider backed by a HashMap<String, Vec<SignedLedgerUpdate>>.
     fn provider_from(m: HashMap<String, Vec<SignedLedgerUpdate>>) -> impl LedgerProvider {
         move |id: &str| m.get(id).cloned()
@@ -1237,11 +1247,11 @@ mod dispatch {
         let accused_op = pk_from_seed(0xAB);
         let cosigner_ledger_hash = [0x44; 32];
         let ledger_id_hex = hex::encode(accused_ledger);
-        let (sig, cosigner_pk) = sign_offer_cosig(
+        let (operator_signature, sig, cosigner_pk) = super::sign_offer(
+            0xAB,
             0xAA,
             &ledger_id_hex,
             &offer_id,
-            &accused_op,
             funding_address,
             deadline_block,
             &cosigner_ledger_hash,
@@ -1269,6 +1279,9 @@ mod dispatch {
                 confirmed_at_block_hash: funding_block,
                 required_confirmations: required,
                 proof_sequence: 50,
+                min_sats: Some(1000),
+                max_sats: Some(200_000),
+                operator_signature: Some(operator_signature),
             },
         };
         let proof_hash = proof_template.proof_hash();
@@ -1349,7 +1362,7 @@ mod dispatch {
         )
         .unwrap_err();
         assert!(
-            err.contains("offer cosignature failed BIP-340"),
+            err.contains("the operator's signature on the offer does not verify"),
             "wrong error: {}",
             err
         );
@@ -1978,44 +1991,9 @@ mod uncredited_onchain {
         (pk, hex::encode(pk.serialize()))
     }
 
-    /// Sign an offer cosig with a deterministic cosigner key. Returns
-    /// (cosigner_pubkey_hex, sig_hex, cosigner_ledger_hash).
-    fn cosign_offer(
-        ledger_id: &str,
-        offer_id: &[u8; 32],
-        accused_pk: &bitcoin::secp256k1::PublicKey,
-        funding_address: &str,
-        deadline_block: u32,
-    ) -> (String, String, [u8; 32]) {
-        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
-        let cosigner_ledger_hash = [0xDD; 32];
-        let secp = Secp256k1::new();
-        let secret = SecretKey::from_slice(&[0xCD; 32]).unwrap();
-        let keypair = Keypair::from_secret_key(&secp, &secret);
-        let cosigner_pk = keypair.public_key();
-        let msg_hash = deposits_protocol::offer_cosign_signing_message(
-            ledger_id,
-            offer_id,
-            &deposits_protocol::types::compute_deposit_id("test-descriptor"),
-            accused_pk,
-            funding_address,
-            deadline_block,
-            &cosigner_ledger_hash,
-        );
-        let msg = Message::from_digest(msg_hash);
-        let sig = secp.sign_schnorr_no_aux_rand(&msg, &keypair);
-        (
-            hex::encode(cosigner_pk.serialize()),
-            hex::encode(sig.serialize()),
-            cosigner_ledger_hash,
-        )
-    }
-
-    /// The accused's ledger, with the cosigner of `cosign_offer` in its quorum, then `updates`.
+    /// The accused's ledger, with the member of seed 0xCD in its quorum, then `updates`.
     fn history(updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
-        use std::str::FromStr;
-        let cosigner = cosign_offer("", &[0; 32], &accused_op().0, "", 0).0;
-        let cosigner = bitcoin::secp256k1::PublicKey::from_str(&cosigner).unwrap();
+        let cosigner = super::sign_offer(0xAB, 0xCD, "", &[0; 32], "", 0, &[0; 32]).2;
         let mut h = super::seated(accused_op().0, [0xAA; 32], &[cosigner]);
         h.extend(updates);
         h
@@ -2043,14 +2021,17 @@ mod uncredited_onchain {
             dummy_op(),
         )]);
 
-        let (accused_pk, accused_hex) = accused_op();
+        let (_, accused_hex) = accused_op();
         let ledger_id = hex::encode([0xAA; 32]);
-        let (cosigner_pk_hex, sig_hex, cosigner_ledger_hash) = cosign_offer(
+        let cosigner_ledger_hash = [0xDD; 32];
+        let (operator_signature, cosig, cosigner) = super::sign_offer(
+            0xAB,
+            0xCD,
             &ledger_id,
             &offer_id,
-            &accused_pk,
             funding_address,
             deadline_block,
+            &cosigner_ledger_hash,
         );
 
         let proof = FraudProof {
@@ -2066,15 +2047,18 @@ mod uncredited_onchain {
                 funding_address: funding_address.to_string(),
                 accused_operator_pubkey: accused_hex,
                 deadline_block,
-                cosigner_pubkey: cosigner_pk_hex,
+                cosigner_pubkey: hex::encode(cosigner.serialize()),
                 cosigner_ledger_hash: hex::encode(cosigner_ledger_hash),
-                cosign_signature: sig_hex,
+                cosign_signature: hex::encode(cosig),
                 txid: hex::encode(txid_bytes),
                 vout: 0,
                 amount_sats: 100_000,
                 confirmed_at_block_hash: funding_block_hash,
                 required_confirmations: required_confs,
                 proof_sequence: 50,
+                min_sats: Some(1000),
+                max_sats: Some(200_000),
+                operator_signature: Some(operator_signature),
             },
         };
 
@@ -2223,7 +2207,7 @@ mod uncredited_onchain {
         }
         let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
         assert!(
-            err.contains("offer cosignature failed BIP-340 verification"),
+            err.contains("the operator's signature on the offer does not verify"),
             "wrong error: {}",
             err
         );
@@ -2240,7 +2224,7 @@ mod uncredited_onchain {
         }
         let err = verify_uncredited_onchain(&proof, &history, &oracle).unwrap_err();
         assert!(
-            err.contains("offer cosignature failed BIP-340 verification"),
+            err.contains("the operator's signature on the offer does not verify"),
             "wrong error: {}",
             err
         );

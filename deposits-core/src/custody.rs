@@ -16,16 +16,20 @@
 //! `src/custody.lisp`; vector `tests/vectors/second_dispute.json`.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bitcoin::hashes::Hash;
-use bitcoin::secp256k1::PublicKey;
-use bitcoin::{OutPoint, Txid};
+use bitcoin::secp256k1::{PublicKey, Secp256k1, XOnlyPublicKey};
+use bitcoin::taproot::ControlBlock;
+use bitcoin::{OutPoint, Transaction, Txid};
 use deposits_protocol::messages::LedgerOperation;
 use deposits_protocol::tlv::TlvDecode;
 use deposits_protocol::types::SignedLedgerUpdate;
 
-use crate::vault_spend::{op_is, quorum_begin_rungs, DISPUTE_ACQUIRE, DISPUTE_ENTER, QUORUM_BEGIN};
+use crate::vault_spend::{
+    op_is, quorum_begin_rungs, quorum_begin_vault_script, DISPUTE_ACQUIRE, DISPUTE_ENTER,
+    QUORUM_BEGIN,
+};
 
 /// One custodian's part of the chain.
 #[derive(Clone, Debug)]
@@ -246,24 +250,15 @@ impl Custody {
     /// The `QuorumBegin` governing at `seq`: the chain's latest at or below it, never one from
     /// before the custodian of `seq` acquired the ledger (the confiscation spent that vault).
     /// `None` between a `DisputeAcquire` and the custodian's first `QuorumBegin`: there is no
-    /// quorum-gated vault, so nothing to confiscate and no one to vote on it.
+    /// quorum-gated vault, so nothing to confiscate and no one to vote on it. `updates` may be any
+    /// list: every signer's, a fetch by type, one branch walked back from an entry.
     pub fn quorum_begin_at<'a>(
         &self,
         updates: &'a [SignedLedgerUpdate],
         seq: u64,
     ) -> Option<&'a SignedLedgerUpdate> {
-        let span = self.span_at(seq);
-        updates
-            .iter()
-            .filter(|u| {
-                u.sequence_number <= seq
-                    && span.acquired.is_none_or(|a| u.sequence_number > a)
-                    && span.holds(u)
-                    && op_is(&u.message, QUORUM_BEGIN)
-                    && decode(u).is_some()
-            })
-            // the last of equals, as a scan that keeps the latest reads it
-            .max_by_key(|u| u.sequence_number)
+        let (begins, _) = quorum_begins(self.span_at(seq), updates, None);
+        begins.into_iter().rfind(|u| u.sequence_number <= seq)
     }
 
     fn span_at(&self, seq: u64) -> &Span {
@@ -530,6 +525,470 @@ pub fn as_of_vault<'a>(
         Some(k) => custody.as_of(updates, k),
         None => updates.into(),
     }
+}
+
+// Which QuorumBegin governs. It was the operator's latest by signer and sequence, so one the accused
+// signed afterwards, cosigned by nobody and seating keys of its own, governed the dispute: a key of its
+// own entered on it, the honest confiscation no longer rebuilt, and a lapsed challenge convicted its
+// signers (found 2026-12-16; cl-deposits inspect/reader-poison-test.lisp). Past a QuorumBegin an update
+// of the operator's is on the ledger's chain if the quorum in force cosigned it, as every replica asks;
+// the first of a custodian's, if the members it seats did. As cl-deposits' custody.lisp; vector
+// `confiscation_strange_quorum.txt`.
+
+fn x_only(k: &PublicKey) -> XOnlyPublicKey {
+    k.x_only_public_key().0
+}
+
+/// The x-only keys `qb` seats: the parity byte of a key on an update is under no signature, so a copy
+/// of one with it flipped verifies, and has its hashes.
+fn members(qb: &SignedLedgerUpdate) -> Vec<XOnlyPublicKey> {
+    match decode(qb) {
+        Some(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
+            quorum_members.iter().map(|m| x_only(&m.pubkey)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn majority(n: usize) -> usize {
+    n / 2 + 1
+}
+
+/// Whether `u` is authentic, remembered: a ledger's history is read more than once. By its whole
+/// encoding, since a copy altered in a cosignature keeps its content hash.
+fn authentic(u: &SignedLedgerUpdate) -> bool {
+    use deposits_protocol::tlv::TlvEncode;
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<[u8; 32]>>> =
+        std::sync::OnceLock::new();
+    let key = bitcoin::hashes::sha256::Hash::hash(&u.tlv_encode()).to_byte_array();
+    let seen = SEEN.get_or_init(Default::default);
+    if seen.lock().unwrap().contains(&key) {
+        return true;
+    }
+    let ok = u.verify_authentic().is_ok();
+    if ok {
+        let mut seen = seen.lock().unwrap();
+        if seen.len() > 200_000 {
+            seen.clear();
+        }
+        seen.insert(key);
+    }
+    ok
+}
+
+/// How many of `members` cosigned `u`.
+fn cosigned_by(u: &SignedLedgerUpdate, members: &[XOnlyPublicKey]) -> usize {
+    let by: HashSet<XOnlyPublicKey> = u
+        .cosignatures
+        .iter()
+        .map(|c| x_only(&c.cosigner_pubkey))
+        .filter(|k| members.contains(k))
+        .collect();
+    if by.is_empty() || !authentic(u) {
+        0
+    } else {
+        by.len()
+    }
+}
+
+/// No one but a member of `members` cosigned `u`: a replica refuses one that a stranger cosigned as
+/// well, so a judge that took it would put every honest member on a chain it cannot enter on. (Where
+/// no signature is asked for, at the last tier, a replica looks at none, and so does a judge.)
+fn by_members_only(u: &SignedLedgerUpdate, members: &[XOnlyPublicKey]) -> bool {
+    u.cosignatures
+        .iter()
+        .all(|c| members.contains(&x_only(&c.cosigner_pubkey)))
+}
+
+/// The quorum of the `QuorumBegin` `qb` cosigned `u`, an update past it: as many of its members as
+/// DEP-05 asks for that operation at its height ([`cosignatures_asked`]), which is no later than
+/// `tip` whatever `u` says of itself: the count falls as it rises, to none, and it is `u`'s
+/// signer's own word.
+///
+/// [`cosignatures_asked`]: deposits_protocol::cosign_threshold::cosignatures_asked
+fn follows(u: &SignedLedgerUpdate, qb: &SignedLedgerUpdate, tip: Option<u32>) -> bool {
+    let Some(LedgerOperation::QuorumBegin {
+        quorum_expiry,
+        protocol_version,
+        ..
+    }) = decode(qb)
+    else {
+        return false;
+    };
+    let Some(op) = decode(u) else { return false };
+    let members = members(qb);
+    let asked = deposits_protocol::cosign_threshold::cosignatures_asked(
+        &op,
+        members.len(),
+        Some(quorum_expiry),
+        protocol_version.as_deref().unwrap_or_default(),
+        u.block_height.min(tip.unwrap_or(u32::MAX)),
+    );
+    asked.is_some_and(|n| {
+        n == 0 || by_members_only(u, &members) && cosigned_by(u, &members) >= n
+    })
+}
+
+/// `u` is the chain's, cosigned: by the quorum of `qb`, the `QuorumBegin` in force before it; with
+/// none, a `QuorumBegin` by a majority of the members it seats, and nothing else needs one.
+pub fn cosigned_on(
+    u: &SignedLedgerUpdate,
+    qb: Option<&SignedLedgerUpdate>,
+    tip: Option<u32>,
+) -> bool {
+    match qb {
+        Some(qb) => follows(u, qb, tip),
+        None if op_is(&u.message, QUORUM_BEGIN) => {
+            let own = members(u);
+            by_members_only(u, &own) && cosigned_by(u, &own) >= majority(own.len())
+        }
+        None => true,
+    }
+}
+
+fn by_chain_hash(updates: &[SignedLedgerUpdate]) -> HashMap<[u8; 32], &SignedLedgerUpdate> {
+    updates.iter().map(|u| (u.chain_hash(), u)).collect()
+}
+
+/// A `DisputeEnter`'s links: who signed it, its fork point, the lowest sequence they reach, and the
+/// `QuorumBegin`s they pass (chain hashes).
+struct EntryPath {
+    by: XOnlyPublicKey,
+    lvs: u64,
+    floor: u64,
+    passes: HashSet<[u8; 32]>,
+}
+
+fn entry_paths(
+    updates: &[SignedLedgerUpdate],
+    by: &HashMap<[u8; 32], &SignedLedgerUpdate>,
+    begins: &[&SignedLedgerUpdate],
+) -> Vec<EntryPath> {
+    let low = begins.iter().map(|u| u.sequence_number).min().unwrap_or(0);
+    let begins: HashSet<[u8; 32]> = begins.iter().map(|u| u.chain_hash()).collect();
+    updates
+        .iter()
+        .filter_map(|e| {
+            let mut path = EntryPath {
+                by: x_only(&e.operator_id),
+                // One that does not chain to the update it names (appended to its signer's own fork,
+                // as both implementations did until 2026-12-16) says nothing of which chain that is:
+                // it was read as beside the very QuorumBegin it named, and a recorded confiscation
+                // no longer rebuilt.
+                lvs: enter_lvs(e).filter(|l| e.sequence_number == l + 1)?,
+                floor: e.sequence_number,
+                passes: HashSet::new(),
+            };
+            let mut prev = e.previous_hash;
+            while let Some(at) = by
+                .get(&prev)
+                .filter(|at| at.sequence_number < path.floor && at.sequence_number >= low)
+            {
+                path.floor = at.sequence_number;
+                if begins.contains(&prev) {
+                    path.passes.insert(prev);
+                }
+                prev = at.previous_hash;
+            }
+            Some(path)
+        })
+        .collect()
+}
+
+fn members_in(
+    qb: &SignedLedgerUpdate,
+    paths: &[EntryPath],
+    on: impl Fn(&EntryPath) -> bool,
+) -> usize {
+    let members = members(qb);
+    paths
+        .iter()
+        .filter(|p| members.contains(&p.by) && on(p))
+        .map(|p| p.by)
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// How many members of `qb`'s quorum entered on a chain that holds `qb`.
+fn entered_onto(qb: &SignedLedgerUpdate, paths: &[EntryPath]) -> usize {
+    let h = qb.chain_hash();
+    members_in(qb, paths, |p| p.passes.contains(&h))
+}
+
+/// Whether more of `quorum`'s members entered past `u`'s sequence on a chain that does not hold `u`
+/// than on one that does.
+fn beside(u: &SignedLedgerUpdate, quorum: &SignedLedgerUpdate, paths: &[EntryPath]) -> bool {
+    let (h, seq) = (u.chain_hash(), u.sequence_number);
+    let off = |p: &EntryPath| p.lvs >= seq && p.floor < seq && !p.passes.contains(&h);
+    members_in(quorum, paths, off) > members_in(quorum, paths, |p| p.passes.contains(&h))
+}
+
+/// `updates` without those whose chain hashes `gone` holds, nor the disputes entered on them.
+fn without<'a>(
+    updates: &'a [SignedLedgerUpdate],
+    mut gone: HashSet<[u8; 32]>,
+    custody: Option<&Custody>,
+) -> Cow<'a, [SignedLedgerUpdate]> {
+    if gone.is_empty() {
+        return updates.into();
+    }
+    let mut ordered: Vec<&SignedLedgerUpdate> = updates.iter().collect();
+    ordered.sort_by_key(|u| u.sequence_number);
+    for u in ordered {
+        if gone.contains(&u.previous_hash) && !custody.is_some_and(|c| c.on_chain(u)) {
+            gone.insert(u.chain_hash());
+        }
+    }
+    let kept = updates.iter().filter(|u| !gone.contains(&u.chain_hash()));
+    kept.cloned().collect::<Vec<_>>().into()
+}
+
+/// The `QuorumBegin`s of `span`'s chain among `updates`, oldest first, and `true`. With none that its
+/// quorum cosigned (a list made by hand), every one its custodian signed, and `false`. One that more
+/// members of the quorum in force entered beside than on is not of the chain in dispute, whoever
+/// cosigned it. An operator can
+/// sign two whole chains before its first quorum: the one most of its own members entered on, then the
+/// one whose first is the later, then the lower chain hash; a spend or a replica settles it before
+/// ([`of_spent_vault`], [`of_held_vault`]).
+fn quorum_begins<'a>(
+    span: &Span,
+    updates: &'a [SignedLedgerUpdate],
+    tip: Option<u32>,
+) -> (Vec<&'a SignedLedgerUpdate>, bool) {
+    let mut seen = HashSet::new();
+    let mut all: Vec<&SignedLedgerUpdate> = updates
+        .iter()
+        .filter(|u| {
+            op_is(&u.message, QUORUM_BEGIN)
+                && span.acquired.is_none_or(|a| u.sequence_number > a)
+                && span.holds(u)
+                && decode(u).is_some()
+                // once each, copies with a parity byte flipped too (a list made by hand has no hashes)
+                && seen.insert((u.sequence_number, u.chain_hash(), &u.message))
+        })
+        .collect();
+    all.sort_by_key(|u| u.sequence_number);
+    let by = if all.len() > 1 {
+        by_chain_hash(updates)
+    } else {
+        HashMap::new()
+    };
+    let paths = if all.len() > 1 {
+        entry_paths(updates, &by, &all)
+    } else {
+        Vec::new()
+    };
+    let index: HashMap<[u8; 32], usize> = all
+        .iter()
+        .enumerate()
+        .map(|(i, u)| (u.chain_hash(), i))
+        .collect();
+    // The QuorumBegin a link comes to: `Some(None)` when it passes the span's start, `None` when one
+    // is missing.
+    let before = |u: &SignedLedgerUpdate| -> Option<Option<usize>> {
+        let (mut prev, mut seq) = (u.previous_hash, u.sequence_number);
+        loop {
+            let at = by.get(&prev).filter(|at| at.sequence_number < seq)?;
+            if let Some(i) = index.get(&prev) {
+                return Some(Some(*i));
+            }
+            if at.sequence_number <= span.start() {
+                return Some(None);
+            }
+            (prev, seq) = (at.previous_hash, at.sequence_number);
+        }
+    };
+    // the first QuorumBegin of the chain each one is on
+    let mut onto: Vec<Option<usize>> = vec![None; all.len()];
+    let mut firsts: Vec<usize> = Vec::new();
+    for (i, u) in all.iter().enumerate() {
+        let prior: Vec<usize> = match before(u) {
+            Some(None) => Vec::new(),
+            Some(Some(b)) => vec![b],
+            None => (0..i)
+                .filter(|v| onto[*v].is_some() && all[*v].sequence_number < u.sequence_number)
+                .collect(),
+        };
+        if prior.is_empty() {
+            if cosigned_on(u, None, tip) {
+                onto[i] = Some(i);
+                firsts.push(i);
+            }
+        } else if let Some(v) = prior
+            .iter()
+            .rev()
+            .find(|v| {
+                onto[**v].is_some() && follows(u, all[**v], tip) && !beside(u, all[**v], &paths)
+            })
+        {
+            onto[i] = onto[*v];
+        }
+    }
+    let Some(first) = firsts.into_iter().max_by_key(|i| {
+        (
+            entered_onto(all[*i], &paths),
+            all[*i].sequence_number,
+            std::cmp::Reverse(all[*i].chain_hash()),
+        )
+    }) else {
+        return (all, false);
+    };
+    let on = all
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| onto[*i] == Some(first))
+        .map(|(_, u)| *u)
+        .collect();
+    (on, true)
+}
+
+/// `updates` without what a custodian signed beside the ledger's chain (its `QuorumBegin`s that are
+/// not of it, and past one that is, what that quorum did not cosign), nor the disputes entered on
+/// that. Untouched when there is none.
+pub fn cosigned(updates: &[SignedLedgerUpdate], tip: Option<u32>) -> Cow<'_, [SignedLedgerUpdate]> {
+    let Some(custody) = Custody::of(updates) else {
+        return updates.into();
+    };
+    let mut gone: HashSet<[u8; 32]> = HashSet::new();
+    for span in &custody.spans {
+        let (begins, true) = quorum_begins(span, updates, tip) else {
+            continue;
+        };
+        for u in updates
+            .iter()
+            .filter(|u| span.holds(u) && u.sequence_number > span.start())
+        {
+            let h = u.chain_hash();
+            if begins.iter().any(|b| b.chain_hash() == h) {
+                continue;
+            }
+            let quorum = begins
+                .iter()
+                .rfind(|b| b.sequence_number < u.sequence_number);
+            if op_is(&u.message, QUORUM_BEGIN) || quorum.is_some_and(|b| !follows(u, b, tip)) {
+                gone.insert(h);
+            }
+        }
+    }
+    without(updates, gone, Some(&custody))
+}
+
+/// Whether the witness of `spend`'s first input opens the vault the `QuorumBegin` `u` declares. Of a
+/// spend not signed yet, the outpoint is all there is to go by.
+fn opens(spend: &Transaction, u: &SignedLedgerUpdate) -> bool {
+    let opened = || {
+        let input = spend.input.first()?;
+        let vaults = decode(u).and_then(|op| vault_outpoints(&op))?;
+        if !vaults.contains(&input.previous_output) {
+            return None;
+        }
+        if input.witness.is_empty() {
+            return Some(true);
+        }
+        let leaf = input.witness.taproot_leaf_script()?.script;
+        let control = ControlBlock::decode(input.witness.taproot_control_block()?).ok()?;
+        let script = quorum_begin_vault_script(u)?;
+        let key = XOnlyPublicKey::from_slice(script.as_bytes().get(2..34)?).ok()?;
+        let secp = Secp256k1::verification_only();
+        Some(control.verify_taproot_commitment(&secp, key, leaf))
+    };
+    opened().unwrap_or(false)
+}
+
+/// `updates` without the `QuorumBegin`s its signer signed beside `qb`: at its sequence or past it, any
+/// the quorum in force did not cosign; with `replica`, the ledger's chain as we hold it, any other in
+/// its span.
+fn under_vault<'a>(
+    updates: &'a [SignedLedgerUpdate],
+    qb: &SignedLedgerUpdate,
+    replica: &[SignedLedgerUpdate],
+    tip: Option<u32>,
+) -> Cow<'a, [SignedLedgerUpdate]> {
+    let known: HashSet<[u8; 32]> = replica.iter().map(|u| u.chain_hash()).collect();
+    let from = replica.iter().map(|u| u.sequence_number).min();
+    let mut begins: Vec<&SignedLedgerUpdate> = updates
+        .iter()
+        .filter(|u| op_is(&u.message, QUORUM_BEGIN) && u.operator_id == qb.operator_id)
+        .collect();
+    begins.sort_by_key(|u| u.sequence_number);
+    let mut governing = qb;
+    let mut gone: HashSet<[u8; 32]> = HashSet::new();
+    for u in begins {
+        let (h, seq) = (u.chain_hash(), u.sequence_number);
+        let on = if h == qb.chain_hash() || known.contains(&h) {
+            true
+        } else if seq < qb.sequence_number {
+            from.is_none_or(|f| seq < f)
+        } else {
+            seq > governing.sequence_number && follows(u, governing, tip)
+        };
+        if !on {
+            gone.insert(h);
+        } else if seq > governing.sequence_number {
+            governing = u;
+        }
+    }
+    without(updates, gone, Custody::of(updates).as_ref())
+}
+
+/// What a judge of `spend` reads, `tip` the height it confirmed at: `updates` as they stood before
+/// custody left the vault it spends ([`as_of_vault`]), on the chain that vault is on. Its signer can
+/// sign another `QuorumBegin` that declares the same vault: the one most of the vault's own members
+/// cosigned, then entered on.
+pub fn of_spent_vault<'a>(
+    updates: &'a [SignedLedgerUpdate],
+    spend: &Transaction,
+    tip: Option<u32>,
+) -> Cow<'a, [SignedLedgerUpdate]> {
+    let then = match spend.input.first() {
+        Some(i) => as_of_vault(updates, &i.previous_output),
+        None => updates.into(),
+    };
+    let mut begins: Vec<&SignedLedgerUpdate> = then
+        .iter()
+        .filter(|u| op_is(&u.message, QUORUM_BEGIN) && opens(spend, u))
+        .collect();
+    if begins.len() > 1 {
+        let paths = entry_paths(&then, &by_chain_hash(&then), &begins);
+        begins.sort_by_key(|u| {
+            let own = cosigned_by(u, &members(u));
+            (std::cmp::Reverse((own, entered_onto(u, &paths))), u.chain_hash())
+        });
+    }
+    let under = match begins.first() {
+        Some(qb) => match under_vault(&then, qb, &[], tip) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(v) => Some(v),
+        },
+        None => None,
+    };
+    on_chain_of(under.map_or(then, Cow::Owned), tip)
+}
+
+/// What a node that holds the ledger as `replica` (its own chain) reads: `updates` on that chain, and
+/// past it what its quorum cosigned.
+pub fn of_held_vault<'a>(
+    updates: &'a [SignedLedgerUpdate],
+    replica: &[SignedLedgerUpdate],
+    tip: Option<u32>,
+) -> Cow<'a, [SignedLedgerUpdate]> {
+    let newest = replica
+        .iter()
+        .filter(|u| op_is(&u.message, QUORUM_BEGIN))
+        .max_by_key(|u| u.sequence_number);
+    let under = match newest {
+        Some(qb) => under_vault(updates, qb, replica, tip),
+        None => updates.into(),
+    };
+    on_chain_of(under, tip)
+}
+
+fn on_chain_of(updates: Cow<'_, [SignedLedgerUpdate]>, tip: Option<u32>) -> Cow<'_, [SignedLedgerUpdate]> {
+    let kept = match cosigned(&updates, tip) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(v) => Some(v),
+    };
+    kept.map_or(updates, Cow::Owned)
 }
 
 /// [`as_of_vault`] for the dispute `enter` (a `DisputeEnter`) opened: the updates as they stood

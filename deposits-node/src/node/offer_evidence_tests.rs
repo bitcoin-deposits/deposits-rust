@@ -18,13 +18,84 @@ use super::second_dispute_tests::Fixture;
 use super::test_net::{Chain, FakeChain, TestNet, TestNode};
 use crate::chain_backend::ChainOracle;
 
+/// The terms every offer of these tests is signed with, sats.
+const RANGE: (u64, u64) = (1, 10_000_000);
+
+/// Evidence against `op` of an offer it signed (`signed`) and `by` cosigned, everything but its
+/// signatures as `evidence` has it.
+pub(crate) fn sign_offer_evidence(
+    proof: &mut FraudProof,
+    op: &Keypair,
+    by: &Keypair,
+    signed: bool,
+) {
+    use deposits_core::signature_utils as sigs;
+    let ledger_id = proof.ledger_id.clone();
+    let FraudEvidence::UncreditedOnchain {
+        offer_id,
+        deposit_id,
+        funding_address,
+        deadline_block,
+        cosigner_pubkey,
+        cosigner_ledger_hash,
+        cosign_signature,
+        min_sats,
+        max_sats,
+        operator_signature,
+        ..
+    } = &mut proof.evidence
+    else {
+        panic!("not offer evidence")
+    };
+    fn bytes<const N: usize>(h: &str) -> [u8; N] {
+        hex::decode(h).unwrap().try_into().unwrap()
+    }
+    let sign = |digest: [u8; 32], by: &Keypair| {
+        let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(digest), by);
+        sig.serialize()
+    };
+    let (offer, deposit, tip) = (
+        bytes(offer_id),
+        bytes(deposit_id),
+        bytes(cosigner_ledger_hash),
+    );
+    let digest = if signed {
+        let terms = sigs::offer_digest(
+            &ledger_id,
+            &offer,
+            &deposit,
+            funding_address,
+            *deadline_block,
+            RANGE.0,
+            RANGE.1,
+        );
+        let sig = sign(terms, op);
+        (*min_sats, *max_sats) = (Some(RANGE.0), Some(RANGE.1));
+        *operator_signature = Some(hex::encode(sig));
+        sigs::signed_offer_cosign_digest(&terms, &op.public_key(), &sig, &tip)
+    } else {
+        (*min_sats, *max_sats, *operator_signature) = (None, None, None);
+        sigs::offer_cosign_signing_message(
+            &ledger_id,
+            &offer,
+            &deposit,
+            &op.public_key(),
+            funding_address,
+            *deadline_block,
+            &tip,
+        )
+    };
+    *cosigner_pubkey = by.public_key().to_string();
+    *cosign_signature = hex::encode(sign(digest, by));
+}
+
 /// An honest operator's ledger, member `m` (and two who run no node) in its quorum, its last update
 /// 80 blocks after the tip at which `pay` pays.
 pub(crate) struct World {
     pub(crate) net: TestNet,
     pub(crate) m: TestNode,
     pub(crate) chain: Chain,
-    address: Address,
+    pub(crate) address: Address,
 }
 
 impl World {
@@ -79,27 +150,17 @@ impl World {
     }
 
     /// `sats` to the address the offers name, confirmed in the tip's block.
-    fn pay(&self, sats: u64) -> OutPoint {
+    pub(crate) fn pay(&self, sats: u64) -> OutPoint {
         self.net.chain.fund(self.address.script_pubkey(), sats)
     }
 
-    /// The evidence that the operator never credited `paid`, with an offer `by` cosigned.
-    fn proof(&self, by: &Keypair, paid: OutPoint, sats: u64) -> FraudProof {
+    /// The evidence that the operator never credited `paid`, with an offer it made and `by` cosigned.
+    pub(crate) fn proof(&self, by: &Keypair, paid: OutPoint, sats: u64) -> FraudProof {
         let (op, ledger_id) = (kp(1).public_key(), hex::encode(self.chain.id));
         let descriptor = format!("pk({})", kp(99).public_key());
         let deposit_id = deposits_core::compute_deposit_id(&descriptor);
         let funding_address = self.address.to_string();
-        let digest = deposits_core::signature_utils::offer_cosign_signing_message(
-            &ledger_id,
-            &[5; 32],
-            &deposit_id,
-            &op,
-            &funding_address,
-            500,
-            &[6; 32],
-        );
-        let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(digest), by);
-        FraudProof {
+        let mut proof = FraudProof {
             proof_type: FraudProofType::UncreditedOnchainPayment,
             accused: op.to_string(),
             ledger_id,
@@ -110,21 +171,26 @@ impl World {
                 funding_address,
                 accused_operator_pubkey: op.to_string(),
                 deadline_block: 500,
-                cosigner_pubkey: by.public_key().to_string(),
+                cosigner_pubkey: String::new(),
                 cosigner_ledger_hash: hex::encode([6; 32]),
-                cosign_signature: hex::encode(sig.serialize()),
+                cosign_signature: String::new(),
                 txid: hex::encode(paid.txid.to_byte_array()),
                 vout: paid.vout,
                 amount_sats: sats,
                 confirmed_at_block_hash: FakeChain::hash_at(100),
                 required_confirmations: 6,
                 proof_sequence: self.chain.updates.last().unwrap().sequence_number,
+                min_sats: None,
+                max_sats: None,
+                operator_signature: None,
             },
-        }
+        };
+        sign_offer_evidence(&mut proof, &kp(1), by, true);
+        proof
     }
 
     /// The member receives `proof`; whether it then disputes the ledger.
-    async fn receives(&self, proof: &FraudProof) -> bool {
+    pub(crate) async fn receives(&self, proof: &FraudProof) -> bool {
         self.m
             .node
             .handle_fraud_proof(crate::nostr::FraudProofEvent {
@@ -140,7 +206,7 @@ impl World {
         self.disputing()
     }
 
-    fn disputing(&self) -> bool {
+    pub(crate) fn disputing(&self) -> bool {
         let id = hex::encode(self.chain.id);
         let ledgers = self.m.node.handler.ledgers.lock().unwrap();
         ledgers.keys().any(|k| k.starts_with(&id) && *k != id)
@@ -169,6 +235,20 @@ async fn an_honest_operator_is_not_framed() {
         assert!(!w.receives(&p).await, "{what}");
         assert_eq!(w.parked(), 0, "{what}: refused, not kept");
     }
+}
+
+/// A seated member cosigns an offer its operator never made, naming an address somebody else was paid
+/// at. Nobody paid the operator, and its signature is not on the offer (DEP-10): no evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_is_not_convicted_of_a_payment_between_strangers() {
+    let mut w = World::new().await;
+    let payee = kp(88).x_only_public_key().0;
+    w.address = Address::p2tr(&Secp256k1::new(), payee, None, Network::Regtest);
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    let mut p = w.proof(&kp(11), paid, 9000);
+    sign_offer_evidence(&mut p, &kp(1), &kp(11), false);
+    assert!(!w.receives(&p).await, "a payment between strangers");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

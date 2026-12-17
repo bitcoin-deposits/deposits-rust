@@ -1944,10 +1944,42 @@ impl Node {
             }
         }
 
+        // A migration proof rests on its source's ledger too: our replica's, what the relays prove,
+        // and what the proof brought of it.
+        let mut sources: Vec<Vec<deposits_core::types::SignedLedgerUpdate>> = Vec::new();
+        let migration = match &broadcast.proof.evidence {
+            deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. } => {
+                &original_proof.evidence
+            }
+            e => e,
+        };
+        if let deposits_core::fraud::FraudEvidence::UncreditedMigration {
+            source_qb_update,
+            source_chain,
+            ..
+        } = migration
+        {
+            use deposits_core::TlvDecode;
+            let dec = |h: &String| {
+                deposits_core::types::SignedLedgerUpdate::tlv_decode(&hex::decode(h).ok()?).ok()
+            };
+            if let Some(qb) = dec(source_qb_update) {
+                let carried = if source_chain.len() <= deposits_core::fraud::MAX_SOURCE_CHAIN {
+                    source_chain.iter().filter_map(dec).collect()
+                } else {
+                    Vec::new()
+                };
+                sources = self
+                    .source_chains(&hex::encode(qb.ledger_id), carried)
+                    .await;
+            }
+        }
+
         // Structural + embedding + causal chain + per-type evidence — all in
         // the protocol-layer verifier so unit tests exercise the same path.
         struct DaemonLedgers<'a> {
             fork_pool: &'a [deposits_core::types::SignedLedgerUpdate],
+            sources: &'a [Vec<deposits_core::types::SignedLedgerUpdate>],
             handler: &'a Arc<crate::handler::DepositsHandler>,
             overrides: &'a std::collections::HashMap<
                 String,
@@ -1955,6 +1987,19 @@ impl Node {
             >,
         }
         impl<'a> deposits_core::fraud::LedgerProvider for DaemonLedgers<'a> {
+            fn source_chains(
+                &self,
+                _: &[u8; 32],
+                _: &[deposits_core::types::SignedLedgerUpdate],
+            ) -> Vec<Vec<deposits_core::types::SignedLedgerUpdate>> {
+                self.sources.to_vec()
+            }
+            fn vault_script(
+                &self,
+                qb: &deposits_core::types::SignedLedgerUpdate,
+            ) -> Result<Vec<u8>, deposits_core::fraud::Unproven> {
+                deposits_core::vault_spend::vault_script(qb)
+            }
             fn ledger_history(
                 &self,
                 ledger_id: &str,
@@ -2011,6 +2056,7 @@ impl Node {
         // the confiscation driver.
         let provider = DaemonLedgers {
             fork_pool: &fork_pool,
+            sources: &sources,
             handler: &self.handler,
             overrides: &overrides,
         };
@@ -3323,6 +3369,9 @@ mod fraud_proof_base_tests {
                     confirmed_at_block_hash: [0; 32],
                     required_confirmations: 0,
                     proof_sequence: 40,
+                    min_sats: None,
+                    max_sats: None,
+                    operator_signature: None,
                 }),
                 // the other types carry no fault sequence; they fork from the tip
                 _ => None,

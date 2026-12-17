@@ -7,7 +7,7 @@
 
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction};
-use deposits_core::custody::{as_of_vault, Custody};
+use deposits_core::custody::{of_spent_vault, Custody};
 use deposits_core::fork_support::{
     dispute_in_force, dispute_readings, lowest_of_every_entry, named_below_own_promise,
     supported_fork, Reading,
@@ -202,7 +202,7 @@ pub fn rebuild_matching(
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
 ) -> Result<(), String> {
-    let updates = &*before_custody_left(updates, spend);
+    let updates = &*before_custody_left(updates, spend, spend_height);
     let judge = |updates: &[SignedLedgerUpdate]| {
         rebuild_matching_in(
             chain,
@@ -234,7 +234,7 @@ fn first_reading<T>(
     judge: impl Fn(&Reading) -> Result<T, String>,
 ) -> Result<T, String> {
     let mut why = Vec::new();
-    for r in dispute_readings(updates, None, spend_height)? {
+    for r in dispute_readings(updates, None, spend_height, None)? {
         match judge(&r) {
             Ok(t) => return Ok(t),
             Err(e) => why.push(format!("from {}: {e}", r.fork.0)),
@@ -252,11 +252,9 @@ fn first_reading<T>(
 pub(crate) fn before_custody_left<'a>(
     updates: &'a [SignedLedgerUpdate],
     spend: &Transaction,
+    height: Option<u32>,
 ) -> std::borrow::Cow<'a, [SignedLedgerUpdate]> {
-    match spend.input.first() {
-        Some(i) => as_of_vault(updates, &i.previous_output),
-        None => updates.into(),
-    }
+    of_spent_vault(updates, spend, height)
 }
 
 fn custody_changed(updates: &[SignedLedgerUpdate]) -> bool {
@@ -296,7 +294,7 @@ pub fn rebuild_arm_set(
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
 ) -> Result<Vec<NamedArm>, String> {
-    let updates = &*before_custody_left(updates, spend);
+    let updates = &*before_custody_left(updates, spend, spend_height);
     first_reading(updates, spend_height, |r| {
         rebuild_set_in(
             chain,
@@ -620,7 +618,7 @@ impl NamedDispute {
         closes: Option<u32>,
         mut grounds_of: impl FnMut(&[SignedLedgerUpdate]) -> crate::node::armers::GroundsVerdicts,
     ) -> Result<Vec<Self>, String> {
-        Ok(dispute_readings(updates, Some(manifest), closes)?
+        Ok(dispute_readings(updates, Some(manifest), closes, None)?
             .into_iter()
             .map(|r| {
                 let all = grounds_of(&r.counted);
@@ -863,7 +861,7 @@ impl crate::node::Node {
     ) -> Vec<NamedDispute> {
         let mut out = Vec::new();
         for m in manifests {
-            let readings = match dispute_readings(updates, Some(m), closes) {
+            let readings = match dispute_readings(updates, Some(m), closes, self.tip()) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::debug!("an arm manifest names no dispute we hold: {e}");
@@ -900,7 +898,7 @@ impl crate::node::Node {
         Vec<NamedArm>,
     ) {
         let chain = self.wallet.chain_backend();
-        let mut now = dispute_in_force(updates, None);
+        let mut now = dispute_in_force(updates, None, self.tip());
         let mut grounds = Box::pin(self.grounds_verdicts(&now)).await;
         let mut manifest: Vec<NamedArm> = Vec::new();
         loop {
@@ -921,7 +919,7 @@ impl crate::node::Node {
             else {
                 return (now, grounds, Vec::new());
             };
-            if let Some(why) = named_below_own_promise(updates, &d.reading) {
+            if let Some(why) = named_below_own_promise(updates, &d.reading, self.tip()) {
                 tracing::warn!("not confiscating: {why}");
                 return (Vec::new(), d.grounds, Vec::new());
             }
@@ -967,7 +965,7 @@ impl crate::node::Node {
     /// alone by our own signatures. [`outrun_until`] bounds it. Mirrors cl's `outrun-hold`.
     fn outrun_hold(&self, updates: &[SignedLedgerUpdate]) -> Option<String> {
         // over every entry, armed or not: a manifest names only those that armed
-        let reading = &dispute_readings(updates, None, None)
+        let reading = &dispute_readings(updates, None, None, self.tip())
             .ok()?
             .into_iter()
             .next()?;
@@ -1043,7 +1041,7 @@ impl crate::node::Node {
             .into_iter()
             .next()
             .ok_or("the proposal's arm manifest names an arm we do not hold, or no dispute")?;
-        if let Some((seq, hash)) = supported_fork(updates) {
+        if let Some((seq, hash)) = supported_fork(updates, self.tip()) {
             if d.reading.fork != (seq, hash) {
                 return Err(format!(
                     "the proposal forks from {}; an entry we hold names {seq}, on a chain its \
@@ -1055,7 +1053,7 @@ impl crate::node::Node {
         if let Some(why) = self.outrun_hold(updates) {
             return Err(why);
         }
-        if let Some(why) = named_below_own_promise(updates, &d.reading) {
+        if let Some(why) = named_below_own_promise(updates, &d.reading, self.tip()) {
             return Err(why);
         }
         let chain = self.wallet.chain_backend();
@@ -1068,7 +1066,7 @@ impl crate::node::Node {
                 taken.participants.len()
             ));
         }
-        let ours = dispute_in_force(updates, None);
+        let ours = dispute_in_force(updates, None, self.tip());
         let grounds = Box::pin(self.grounds_verdicts(&ours)).await;
         let ours = super::armers::eligible_armers_grounded(&*chain, &ours, None, &grounds)?;
         if let Some(a) = ours
@@ -1181,7 +1179,7 @@ impl crate::node::Node {
             return;
         };
         let updates = self.judge_updates(ledger_id).await;
-        let updates = before_custody_left(&updates, spend).into_owned();
+        let updates = before_custody_left(&updates, spend, height).into_owned();
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
         let published = self.arm_manifests(ledger_id, 1, &updates).await;
         let named = self.named_disputes(&updates, &published, height).await;
@@ -1237,7 +1235,7 @@ impl crate::node::Node {
         // DEP-03 §When the set is final: a DisputeEnter signed above the spend's block takes no
         // part (its grounds are not judged, so they convict nobody).
         // And the spend's own dispute, whatever custody change has followed it (DEP-06 §Phase 4).
-        let updates = before_custody_left(&updates, &tx);
+        let updates = before_custody_left(&updates, &tx, height);
         let updates = deposits_core::rotation_order::without_enters_above(&updates, height);
         // DEP-03 §Grounded arms: each disputant's grounds, judged here before the rebuild.
         // Boxed: judging a carried vault-spend proof can ask this again for the spend it cites.
@@ -1393,7 +1391,7 @@ mod tests {
             }
         }
         // what a confiscation built now pays, and what one built by the lowest entry paid
-        let owed: Vec<_> = dispute_readings(&updates, None, None)
+        let owed: Vec<_> = dispute_readings(&updates, None, None, None)
             .unwrap()
             .iter()
             .map(|r| (r.supported, obligations_at_fork_point(&lid, &r.updates)))
@@ -1407,6 +1405,61 @@ mod tests {
         let text = include_str!("../../tests/vectors/confiscation_sibling.txt");
         assert_eq!(text.lines().filter(|l| l.starts_with("sibling ")).count(), 9);
         authorised_confiscation_cases(text, 6);
+    }
+
+    /// A `QuorumBegin` the accused signs beside its chain governs nothing, whoever enters on it.
+    /// Every case is run, so one run says which fail.
+    #[test]
+    fn confiscation_strange_quorum_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_strange_quorum.txt");
+        let (siblings, rest): (Vec<&str>, Vec<&str>) =
+            text.lines().partition(|l| l.starts_with("sibling "));
+        assert_eq!(siblings.len(), 19);
+        let fails = |s: &&&str| {
+            let text = format!("{}\n{s}\n", rest.join("\n"));
+            std::panic::catch_unwind(|| authorised_confiscation_cases(&text, 6)).is_err()
+        };
+        let failed: Vec<&str> = siblings
+            .iter()
+            .filter(fails)
+            .map(|s| s.split(' ').nth(1).unwrap())
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// The governing `QuorumBegin` itself, with no spend to read: of every update, and by our replica.
+    /// Only a second whole chain, entered on by as many, needs the spend or a replica.
+    #[test]
+    fn a_quorum_begin_beside_the_chain_governs_nothing() {
+        use deposits_core::custody::of_held_vault;
+        let text = include_str!("../../tests/vectors/confiscation_strange_quorum.txt");
+        let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
+        let ups: Vec<_> = text.lines().filter_map(|l| l.strip_prefix("update ")).map(dec).collect();
+        let is_qb = |u: &&SignedLedgerUpdate| {
+            matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::QuorumBegin { .. }))
+        };
+        let real = ups.iter().find(is_qb).unwrap();
+        let chain: Vec<_> =
+            ups.iter().filter(|u| u.operator_id == real.operator_id).cloned().collect();
+        let governs = |us: &[SignedLedgerUpdate], at: u64| {
+            let c = Custody::of(us).unwrap();
+            c.quorum_begin_at(us, at).map(|u| u.chain_hash())
+        };
+        let want = Some(real.chain_hash());
+        for l in text.lines().filter_map(|l| l.strip_prefix("sibling ")) {
+            let (name, late) = l.split_once(' ').unwrap();
+            let late: Vec<_> = late.split(',').map(dec).collect();
+            let with = [[&ups[..], &late].concat(), [&late[..], &ups].concat()];
+            for us in &with {
+                if name != "second_chain" {
+                    assert_eq!(governs(us, 6), want, "{name}: at the fork point");
+                    assert_eq!(governs(us, 9), want, "{name}: past it");
+                }
+                let held = of_held_vault(us, &chain, Some(1010));
+                assert_eq!(governs(&held, 9), want, "{name}: by our replica");
+            }
+        }
+        assert_eq!(governs(&chain, 6), want, "one branch");
     }
 
     /// DEP-06 "Authorised confiscation", against the vector cl-deposits generates
@@ -1617,7 +1670,7 @@ mod tests {
         let mut pledges = HashMap::new();
         let mut cases = Vec::new();
         // updates the accused signed beside its chain: every case again with each one added
-        let mut siblings: Vec<(&str, SignedLedgerUpdate)> = Vec::new();
+        let mut siblings: Vec<(&str, Vec<SignedLedgerUpdate>)> = Vec::new();
         // the manifest each case was built from
         let mut manifests: HashMap<&str, Vec<NamedArm>> = HashMap::new();
         // what a member signs after the spend: the fork point of the manifest's dispute, the one
@@ -1667,7 +1720,9 @@ mod tests {
                 )),
                 "sibling" => siblings.push((
                     w[1],
-                    SignedLedgerUpdate::tlv_decode(&hex::decode(w[2]).unwrap()).unwrap(),
+                    w[2].split(',')
+                        .map(|u| SignedLedgerUpdate::tlv_decode(&hex::decode(u).unwrap()).unwrap())
+                        .collect(),
                 )),
                 k => {
                     kv.insert(k, w[1]);
@@ -1737,7 +1792,7 @@ mod tests {
                     let Some((every, bare)) = fork_every else {
                         continue;
                     };
-                    let scoped = dispute_in_force(&with, Some(h));
+                    let scoped = dispute_in_force(&with, Some(h), None);
                     let view = dispute_view(&lid, &scoped).unwrap();
                     assert_eq!(
                         dispute_last_valid_sequence(&view),
@@ -1761,10 +1816,12 @@ mod tests {
                 }
             }
             for (which, sibling) in &siblings {
-                assert!(sibling.verify_authentic().is_ok() && sibling.operator_id == origin);
+                assert!(sibling[0].operator_id == origin || which.starts_with("parity"));
+                assert!(sibling.iter().all(|u| u.verify_authentic().is_ok()));
                 for first in [true, false] {
                     let mut with = updates.clone();
-                    with.insert(if first { 0 } else { with.len() }, sibling.clone());
+                    let at = if first { 0 } else { with.len() };
+                    with.splice(at..at, sibling.iter().cloned());
                     let p = rebuild_matching(
                         &chain,
                         &lid,
@@ -1871,7 +1928,7 @@ mod tests {
         let mut with = updates.clone();
         with.push(z);
         // and a ledger not held is read as its chain, not as the set under its tag
-        let chain = crate::node::request_handlers::dormancy::relay_chain(with.clone());
+        let chain = crate::node::request_handlers::dormancy::proved_chain(&with, &hex::encode(with[0].ledger_id));
         assert!(!chain.is_empty() && chain.iter().all(|u| u.operator_id != kp.public_key()));
         assert!(chain.windows(2).all(|w| w[0].sequence_number <= w[1].sequence_number));
         let headless: Vec<SignedLedgerUpdate> = with
@@ -1879,7 +1936,7 @@ mod tests {
             .filter(|u| u.sequence_number != 0)
             .cloned()
             .collect();
-        assert!(crate::node::request_handlers::dormancy::relay_chain(headless).is_empty());
+        assert!(crate::node::request_handlers::dormancy::proved_chain(&headless, &hex::encode(headless[0].ledger_id)).is_empty());
         assert_eq!(crate::node::vault_watch::current_vault(&with), Some(vault));
         assert_eq!(crate::node::rearm::rearm_feerate(&with), feerate);
         assert_ne!(feerate, 999);

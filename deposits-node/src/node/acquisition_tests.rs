@@ -1112,8 +1112,14 @@ async fn a_custodian_rotates_again_like_any_operator() {
 async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
     let w = World::new(4, 2_000_000_000, 49_000_000).await;
     let qb = rotates_again(&w).await;
+    cheats_and_is_confiscated(&w, &qb).await;
+}
+
+/// The custodian signs two updates of one sequence; its members dispute it and confiscate the vault
+/// of `qb`: that confiscation, once any judge has rebuilt it with all three armed.
+async fn cheats_and_is_confiscated(w: &World, qb: &LedgerOperation) -> bitcoin::Transaction {
     let held = w.w.ledger(&w.id);
-    let seated = w.vault_of(&qb).3;
+    let seated = w.vault_of(qb).3;
     let members: Vec<&TestNode> = w.ms.iter().filter(|m| seated.contains(&m.pk())).collect();
     for m in &members {
         let key = m.pk().x_only_public_key().0;
@@ -1147,7 +1153,7 @@ async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
-    let vault = w.vault_of(&qb).0;
+    let vault = w.vault_of(qb).0;
     for m in &members {
         let key = crate::handler::DepositsHandler::fork_tracking_key(&w.id, fork_point, &m.pk());
         let mut seen = None;
@@ -1227,6 +1233,7 @@ async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
         &grounds,
     );
     assert_eq!(arms.map(|a| a.len()), Ok(3));
+    tx
 }
 
 /// A loser of the lottery that names the winner's claim (and pays a vault out of it, as it could
@@ -1745,20 +1752,7 @@ fn offer_proof_of(
     let descriptor = format!("pk({})", kp(to).public_key());
     let deposit_id = deposits_core::compute_deposit_id(&descriptor);
     let ledger_id = hex::encode(c.id);
-    let digest = deposits_core::signature_utils::offer_cosign_signing_message(
-        &ledger_id,
-        &[3; 32],
-        &deposit_id,
-        &accused.public_key(),
-        &offered().to_string(),
-        600,
-        &[0xdd; 32],
-    );
-    let sig = bitcoin::secp256k1::Secp256k1::new().sign_schnorr_no_aux_rand(
-        &bitcoin::secp256k1::Message::from_digest(digest),
-        cosigner,
-    );
-    FraudProof {
+    let mut proof = FraudProof {
         proof_type: FraudProofType::UncreditedOnchainPayment,
         accused: accused.public_key().to_string(),
         ledger_id,
@@ -1769,17 +1763,22 @@ fn offer_proof_of(
             funding_address: offered().to_string(),
             accused_operator_pubkey: accused.public_key().to_string(),
             deadline_block: 600,
-            cosigner_pubkey: cosigner.public_key().to_string(),
+            cosigner_pubkey: String::new(),
             cosigner_ledger_hash: hex::encode([0xdd; 32]),
-            cosign_signature: hex::encode(sig.serialize()),
+            cosign_signature: String::new(),
             txid: hex::encode(txid),
             vout: 0,
             amount_sats: sats,
             confirmed_at_block_hash: super::test_net::FakeChain::hash_at(40),
             required_confirmations: 6,
             proof_sequence,
+            min_sats: None,
+            max_sats: None,
+            operator_signature: None,
         },
-    }
+    };
+    super::offer_evidence_tests::sign_offer_evidence(&mut proof, accused, cosigner, true);
+    proof
 }
 
 /// Publish `said`, until the relay holds `n` proofs.

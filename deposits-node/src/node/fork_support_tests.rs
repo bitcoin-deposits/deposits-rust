@@ -19,6 +19,8 @@ pub(super) struct Book {
     pub ms: Vec<Keypair>,
     pub chain: Chain,
     pub forks: Vec<SignedLedgerUpdate>,
+    /// The block its members enter at.
+    pub entered_at: u32,
 }
 
 impl Book {
@@ -44,6 +46,7 @@ impl Book {
             ms,
             chain,
             forks: Vec::new(),
+            entered_at: EXPIRY + 5,
         }
     }
 
@@ -87,19 +90,19 @@ impl Book {
                 fraud_proof_hash: None,
                 fraud_proof: None,
             },
-            EXPIRY + 5,
+            self.entered_at,
             &[],
         );
         f.push(
             who,
             LedgerOperation::DisputeArmed {
-                armed_block: EXPIRY + 5,
+                armed_block: self.entered_at,
                 commitment_hash: [7; 20],
                 target_reserves: "t".into(),
                 replacement_collateral: None,
                 rearm_round: None,
             },
-            EXPIRY + 5,
+            self.entered_at,
             &[],
         );
         self.forks.extend(f.updates[lvs + 1..].to_vec());
@@ -176,6 +179,8 @@ struct Want {
     supported: Vec<(u64, Vec<usize>, u64)>,
     lowest: u64,
     below_promise: bool,
+    /// The block of the spend, or the chain's height without one: no update is signed later.
+    tip: Option<u32>,
 }
 
 async fn cases() -> Vec<(&'static str, Vec<SignedLedgerUpdate>, Want)> {
@@ -191,6 +196,7 @@ async fn cases() -> Vec<(&'static str, Vec<SignedLedgerUpdate>, Want)> {
                     .collect(),
                 lowest,
                 below_promise,
+                tip: None,
             },
         ))
     };
@@ -203,6 +209,7 @@ async fn cases() -> Vec<(&'static str, Vec<SignedLedgerUpdate>, Want)> {
         ms: base.ms.clone(),
         chain: base.branch(9),
         forks: Vec::new(),
+        entered_at: EXPIRY + 5,
     };
     let tip = |b: &Book| b.branch(b.chain.updates.len());
 
@@ -236,7 +243,8 @@ async fn cases() -> Vec<(&'static str, Vec<SignedLedgerUpdate>, Want)> {
     b.enter(&m[2], &c, 6);
     want("alone_behind", b.all(&[]), &[(6, &[2], 2_000)], 6, false);
 
-    // the operator signs a second update 7 that nobody cosigned, and a member enters on it
+    // the operator signs a second update 7 that nobody cosigned, and a member enters on it: it is
+    // not on the ledger's chain, so the entry names nothing, in the reading before the rule either
     let mut b = fresh();
     let mut sib = b.branch(7);
     let op = state(&sib).fill_balance_commitments_at(credit(97, 1)[0].clone(), 300);
@@ -248,7 +256,7 @@ async fn cases() -> Vec<(&'static str, Vec<SignedLedgerUpdate>, Want)> {
         "uncosigned_sibling",
         b.all(&[&sib]),
         &[(8, &[1, 2], 8_000)],
-        7,
+        8,
         false,
     );
 
@@ -396,6 +404,53 @@ async fn cases() -> Vec<(&'static str, Vec<SignedLedgerUpdate>, Want)> {
     );
     want("appended_past_establishment", b.all(&[]), &[(9, &[0], 8_000)], 9, false);
 
+    // the operator signs two QuorumBegins of its own keys that nobody cosigned, one beside the
+    // ledger's and one past its tip, and those keys enter on them: they take no part, not even for
+    // the shape
+    let mut b = fresh();
+    b.enter(&m[0], &c, 8);
+    b.enter(&m[1], &c, 8);
+    let mut beside = Vec::new();
+    for n in [4, 9] {
+        let mut strange = b.branch(n);
+        let mut qb = LedgerOperation::tlv_decode(&b.chain.updates[4].message).unwrap();
+        let LedgerOperation::QuorumBegin { quorum_members, .. } = &mut qb else {
+            unreachable!()
+        };
+        for (i, q) in quorum_members.iter_mut().enumerate() {
+            q.pubkey = kp(201 + i as u8).public_key();
+        }
+        strange.push(&b.op, qb, 301, &[]);
+        b.enter(&kp(201 + (n == 9) as u8), &strange, n);
+        beside.push(strange);
+    }
+    want(
+        "a_strange_quorum",
+        b.all(&beside.iter().collect::<Vec<_>>()),
+        &[(8, &[0, 1], 8_000)],
+        8,
+        false,
+    );
+
+    // a member entered before the quorum began again, and appends to its fork when it has: the
+    // QuorumBegin it names is the ledger's, not one it entered beside
+    let mut b = fresh();
+    b.enter(&m[0], &c, 8);
+    let mut again = LedgerOperation::tlv_decode(&b.chain.updates[4].message).unwrap();
+    let LedgerOperation::QuorumBegin { quorum_expiry, .. } = &mut again else {
+        unreachable!()
+    };
+    *quorum_expiry += 1000;
+    b.push(again, 301, &[0, 1]);
+    b.append(&m[0], 9);
+    want(
+        "appended_past_a_quorum_begin",
+        b.all(&[]),
+        &[(9, &[0], 8_000)],
+        9,
+        false,
+    );
+
     // a stranger names the tip: a member's entry decides, and a stranger may win only there
     let mut b = fresh();
     b.enter(&kp(50), &c, 8);
@@ -407,7 +462,59 @@ async fn cases() -> Vec<(&'static str, Vec<SignedLedgerUpdate>, Want)> {
         6,
         false,
     );
+
+    // What "cosigned" means past the expiry (DEP-05 §Lifecycle): each case a member at the tip, 8,
+    // and another past what the operator signed after it, as of `tip`.
+    let unseat = || LedgerOperation::QuorumRemoveMember {
+        quorum_member: m[2].public_key(),
+        operator_signature: [0; 64],
+    };
+    let mut past = |name, op: LedgerOperation, h: u32, by: &[&Keypair], tip: u32, stands: bool| {
+        let mut b = fresh();
+        b.entered_at = tip;
+        let op = state(&b.chain).fill_balance_commitments_at(op, h);
+        let operator = b.op;
+        b.chain.push(&operator, op, h, by);
+        let s = b.branch(10);
+        b.enter(&m[0], &c, 8);
+        b.enter(&m[1], &s, 9);
+        let (seq, win): (u64, Vec<usize>) = if stands { (9, vec![0, 1]) } else { (8, vec![0]) };
+        out.push((
+            name,
+            b.all(&[]),
+            Want {
+                supported: vec![(seq, win, 8_000)],
+                lowest: 8,
+                below_promise: false,
+                tip: Some(tip),
+            },
+        ));
+    };
+    let (one, two, stranger) = (&m[0], &m[1], kp(50));
+    past("seated_by_the_minority", unseat(), EXPIRY + 720, &[one], EXPIRY + 730, true);
+    past("the_minority_too_early", unseat(), EXPIRY + 719, &[one], EXPIRY + 730, false);
+    past("alone_after_the_last_tier", unseat(), EXPIRY + 8064, &[], EXPIRY + 8070, true);
+    past("dated_past_every_tier", unseat(), EXPIRY + 8064, &[], EXPIRY + 5, false);
+    let [open, _] = credit(97, 1_000);
+    past("value_moved_past_expiry", open, EXPIRY + 1, &[one, two], EXPIRY + 5, false);
+    past(
+        "a_stranger_cosigned_as_well",
+        unseat(),
+        EXPIRY + 1,
+        &[one, two, &stranger],
+        EXPIRY + 5,
+        false,
+    );
     out
+}
+
+fn is(u: &SignedLedgerUpdate, what: impl Fn(&LedgerOperation) -> bool) -> bool {
+    LedgerOperation::tlv_decode(&u.message).is_ok_and(|o| what(&o))
+}
+
+fn enters(updates: &[SignedLedgerUpdate]) -> usize {
+    let enter = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    updates.iter().filter(|u| is(u, enter)).count()
 }
 
 fn key(i: usize) -> PublicKey {
@@ -419,10 +526,11 @@ async fn the_highest_supported_entry_names_the_fork_point() {
     let cases = cases().await;
     let mut recorded = Vec::new();
     for (name, updates, want) in &cases {
+        let mut counted = 0;
         let mut sets = vec![updates.clone()];
         sets.push(updates.iter().rev().cloned().collect());
         for us in sets {
-            let got = dispute_readings(&us, None, None).unwrap();
+            let got = dispute_readings(&us, None, None, want.tip).unwrap();
             let supported: Vec<(u64, Vec<PublicKey>, u64)> = got
                 .iter()
                 .filter(|r| r.supported)
@@ -455,6 +563,7 @@ async fn the_highest_supported_entry_names_the_fork_point() {
                         .map(|u| u.operator_id)
                         .collect();
                     w.sort();
+                    w.dedup(); // an entry appended to its fork leaves its signer two arms
                     (r.fork.0, w, st.total_deposit_balance() / 1000)
                 })
                 .collect();
@@ -468,6 +577,30 @@ async fn the_highest_supported_entry_names_the_fork_point() {
                 })
                 .collect();
             assert_eq!(supported, wanted, "{name}");
+            // the same dispute by a manifest of those who may win there, and the same entries count
+            let latest: std::collections::BTreeMap<PublicKey, &SignedLedgerUpdate> = us
+                .iter()
+                .filter(|u| got[0].updates.iter().any(|g| g.chain_hash() == u.chain_hash()))
+                .filter(|u| is(u, |o| matches!(o, LedgerOperation::DisputeArmed { .. })))
+                .fold(Default::default(), |mut by, u| {
+                    let at = by.entry(u.operator_id).or_insert(u);
+                    if u.sequence_number > at.sequence_number {
+                        *at = u;
+                    }
+                    by
+                });
+            let arms: Vec<_> = latest
+                .values()
+                .map(|u| (u.operator_id, u.sequence_number, Some(u.operator_digest())))
+                .collect();
+            counted = enters(&got[0].counted);
+            if !arms.is_empty() {
+                let named = dispute_readings(&us, Some(&arms), None, want.tip).unwrap();
+                assert!(named[0].supported, "{name}, by its manifest");
+                assert_eq!(named[0].fork, got[0].fork, "{name}, by its manifest");
+                assert_eq!(enters(&named[0].counted), counted, "{name}, by its manifest");
+                assert_eq!(enters(&named[0].updates), arms.len(), "{name}, by its manifest");
+            }
             let low = got.last().unwrap();
             assert!(
                 !low.supported,
@@ -475,12 +608,15 @@ async fn the_highest_supported_entry_names_the_fork_point() {
             );
             assert_eq!(low.fork.0, want.lowest, "{name}: the lowest named");
             assert_eq!(
-                named_below_own_promise(&us, &got[0]).is_some(),
+                named_below_own_promise(&us, &got[0], want.tip).is_some(),
                 want.below_promise,
                 "{name}: entered below its own promise"
             );
         }
-        recorded.push(serde_json::json!({
+        if *name == "a_strange_quorum" {
+            assert_eq!(counted, 2, "the members' entries and no others");
+        }
+        let mut case = serde_json::json!({
             "name": name,
             "updates": updates.iter().map(|u| hex::encode(u.tlv_encode())).collect::<Vec<_>>(),
             "supported": want.supported.iter().map(|(s, w, o)| serde_json::json!({
@@ -489,16 +625,23 @@ async fn the_highest_supported_entry_names_the_fork_point() {
                 "owed_sats": o,
             })).collect::<Vec<_>>(),
             "lowest": want.lowest,
+            "counted": counted,
             "below_own_promise": want.below_promise,
-        }));
+        });
+        if let Some(t) = want.tip {
+            case["tip"] = t.into();
+        }
+        recorded.push(case);
     }
     let v = serde_json::json!({
         "description": "DEP-03 \"Where a dispute starts\" (shared cl-deposits / deposits-rust; \
             written by deposits-rust fork_support_tests.rs): for the updates of one ledger, each \
             reading its quorum stands behind, the one that decides first: the fork point, who may \
             win there, and what the ledger owes there. `lowest`: the fork point before the rule, \
-            which a judge still excuses by. `below_own_promise`: who named the first fork point had \
-            cosigned a deposit past it, and nobody builds from there.",
+            which a judge still excuses by. `counted`: how many entries \
+            give the shape and the accused, read so or by a manifest of those who may win. `below_own_promise`: who named the first fork point had \
+            cosigned a deposit past it, and nobody builds from there. `tip`: the block no update is \
+            taken to be signed after.",
         "cases": recorded,
     });
     let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
@@ -511,4 +654,116 @@ async fn the_highest_supported_entry_names_the_fork_point() {
         include_str!("../../tests/vectors/fork_support.json"),
         "the recorded vector is this one"
     );
+}
+
+/// What a quorum cosigned, by the kind of update, its block, who signed and the block it is read at:
+/// every combination, judged as a judge does (by the `QuorumBegin`) and as a replica does (by its
+/// state), against the vector shared with cl-deposits (tests/vectors/cosigned.json;
+/// `WRITE_COSIGNED=<file>` records it).
+#[tokio::test]
+async fn cosigned_means_what_dep_05_asks_for_that_operation_at_that_height() {
+    use deposits_core::custody::cosigned_on;
+    let b = Book::new().await;
+    let qb = b.chain.updates[4].clone();
+    let begun = LedgerOperation::tlv_decode(&qb.message).unwrap();
+    assert!(matches!(begun, LedgerOperation::QuorumBegin { .. }));
+    let [open, _] = credit(99, 2_000);
+    let unseat = LedgerOperation::QuorumRemoveMember {
+        quorum_member: b.ms[2].public_key(),
+        operator_signature: [0; 64],
+    };
+    let seat = LedgerOperation::tlv_decode(&b.chain.updates[1].message).unwrap();
+    assert!(matches!(seat, LedgerOperation::QuorumAddMember { .. }));
+    // of the three members, at and past the expiry: nothing can be enough, or how many are
+    let needs: [(u32, Option<usize>, usize); 8] = [
+        (EXPIRY - 1, Some(2), 2),
+        (EXPIRY, None, 2),
+        (EXPIRY + 719, None, 2),
+        (EXPIRY + 720, None, 1),
+        (EXPIRY + 4031, None, 1),
+        (EXPIRY + 4032, None, 1),
+        (EXPIRY + 8063, None, 1),
+        (EXPIRY + 8064, None, 0),
+    ];
+    let stranger = kp(50);
+    let sign = |op: &LedgerOperation, h: u32, by: &[&Keypair]| {
+        let mut c = b.branch(5);
+        c.push(&b.op, op.clone(), h, by);
+        c.updates.pop().unwrap()
+    };
+    let mut rows = Vec::new();
+    let mut judged = |name: String, u: SignedLedgerUpdate, tip: Option<u32>, want: bool| {
+        assert_eq!(cosigned_on(&u, Some(&qb), tip), want, "{name}");
+        rows.push(serde_json::json!({
+            "name": name,
+            "update": hex::encode(u.tlv_encode()),
+            "tip": tip,
+            "cosigned": want,
+        }));
+        u
+    };
+    let replica = state(&b.branch(5));
+    for (kind, op, moves) in [
+        ("value", &open, true),
+        ("seat", &seat, false),
+        ("unseat", &unseat, false),
+        ("begin", &begun, false),
+    ] {
+        for (h, value, establish) in needs {
+            let need = if moves { value } else { Some(establish) };
+            for n in 0..=3 {
+                let by: Vec<&Keypair> = b.ms[..n].iter().collect();
+                let want = need.is_some_and(|k| n >= k);
+                let u = judged(format!("{kind} at {h} by {n}"), sign(op, h, &by), None, want);
+                let ours = deposits_core::acceptance::cosigned(&replica, op, &u);
+                assert_eq!(ours.is_ok(), want, "a replica: {kind} at {h} by {n}");
+            }
+            // enough of them, and one who is no member
+            let mut by: Vec<&Keypair> = b.ms.iter().collect();
+            by.push(&stranger);
+            let name = format!("{kind} at {h} by 3 and a stranger");
+            let want = need == Some(0); // where none is asked for, nobody looks
+            let u = judged(name.clone(), sign(op, h, &by), None, want);
+            let ours = deposits_core::acceptance::cosigned(&replica, op, &u);
+            assert_eq!(ours.is_ok(), want, "a replica: {name}");
+            // the same member twice, its key's parity flipped, is one
+            if need == Some(2) {
+                let mut u = sign(op, h, &[&b.ms[0]]);
+                let mut again = u.cosignatures[0].clone();
+                let mut k = again.cosigner_pubkey.serialize();
+                k[0] ^= 1;
+                again.cosigner_pubkey = PublicKey::from_slice(&k).unwrap();
+                u.cosignatures.push(again);
+                judged(format!("{kind} at {h} by 1 twice"), u, None, false);
+            }
+        }
+        // dated past every tier, by nobody or by one, and read before: its signer's own word
+        for (tip, n, want) in [
+            (EXPIRY - 1, 1, false),
+            (EXPIRY - 1, 2, true),
+            (EXPIRY + 5, 1, false),
+            (EXPIRY + 5, 2, !moves),
+            (EXPIRY + 720, 0, false),
+            (EXPIRY + 720, 1, !moves),
+            (EXPIRY + 8063, 0, false),
+            (EXPIRY + 8064, 0, !moves),
+        ] {
+            let by: Vec<&Keypair> = b.ms[..n].iter().collect();
+            let u = sign(op, EXPIRY + 900_000, &by);
+            judged(format!("{kind} dated far ahead by {n}, read at {tip}"), u, Some(tip), want);
+        }
+    }
+    let v = serde_json::json!({
+        "description": "DEP-05 \"Lifecycle\" (shared cl-deposits / deposits-rust; written by \
+            deposits-rust fork_support_tests.rs): whether the quorum of `quorum_begin` (three \
+            members, until block 1000) cosigned each update, read no later than the block `tip`.",
+        "quorum_begin": hex::encode(qb.tlv_encode()),
+        "cases": rows,
+    });
+    let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
+    if let Ok(f) = std::env::var("WRITE_COSIGNED") {
+        std::fs::write(f, &text).unwrap();
+        return;
+    }
+    assert_eq!(text, include_str!("../../tests/vectors/cosigned.json"), "the recorded vector");
 }

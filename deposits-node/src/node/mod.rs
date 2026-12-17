@@ -856,6 +856,8 @@ mod named_dispute_tests;
 #[cfg(test)]
 mod offer_evidence_tests;
 #[cfg(test)]
+mod signed_offer_tests;
+#[cfg(test)]
 mod vault_spend_tests;
 #[cfg(test)]
 mod verified_inbound_tests;
@@ -871,6 +873,8 @@ mod rule_break_tests;
 mod reader_poison_tests;
 #[cfg(test)]
 mod repeat_proof_tests;
+#[cfg(test)]
+mod sweep_3_tests;
 #[cfg(test)]
 mod reserve_rules_tests;
 #[cfg(test)]

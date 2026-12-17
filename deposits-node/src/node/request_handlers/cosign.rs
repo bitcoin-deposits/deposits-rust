@@ -1053,6 +1053,51 @@ impl Node {
                             return (false, None, Some(msg));
                         }
                     }
+                    // DEP-20 §8.3: a MigrationCredit is one its members stand behind only when the
+                    // accept, our chain and its source's own ledger bear it out.
+                    let credits = match &operation {
+                        LedgerOperation::Batch(ops) => ops.iter().collect::<Vec<_>>(),
+                        op => vec![op],
+                    };
+                    for op in credits {
+                        let LedgerOperation::MigrationCredit {
+                            source_notice_update,
+                            source_qb_update,
+                            confiscation_tx,
+                        } = op
+                        else {
+                            continue;
+                        };
+                        let state = {
+                            let ledgers = self.handler.ledgers.lock().unwrap();
+                            ledgers
+                                .get(&request.ledger_id)
+                                .map(|arc| arc.read().unwrap().state.clone())
+                        };
+                        let Some(state) = state else {
+                            return (false, None, Some("ledger not locally held".into()));
+                        };
+                        // Of an accept it took over with custody, the confiscation may have swept it.
+                        let conf: Option<bitcoin::Transaction> = confiscation_tx
+                            .as_ref()
+                            .filter(|_| state.accept_taken_over().is_some())
+                            .and_then(|b| bitcoin::consensus::deserialize(b).ok());
+                        let source = state.dormancy_accept.as_ref().and_then(|a| a.source);
+                        let chains = match source {
+                            Some(s) => self.source_chains(&hex::encode(s), Vec::new()).await,
+                            None => Vec::new(),
+                        };
+                        if let Err(msg) = self.check_migration_credit(
+                            &state,
+                            source_notice_update,
+                            source_qb_update,
+                            conf.as_ref(),
+                            &chains,
+                        ) {
+                            tracing::warn!("Refusing cosign: {}", msg);
+                            return (false, None, Some(msg));
+                        }
+                    }
                     // DEP-20 §8.3: a receiver's DormancyAccept carries the manifest; it must hash
                     // to the accept's, and every deposit's fees must meet each member's floor.
                     if let LedgerOperation::DormancyAccept {
@@ -1471,12 +1516,15 @@ impl Node {
     /// - operator_id: hex-encoded compressed public key of the operator
     /// - funding_address: the Bitcoin address for the deposit
     /// - deadline_block: block height when offer expires
+    /// - min_sats, max_sats: the range the operator credits
+    /// - operator_signature: hex-encoded, the operator's on the offer ([`offer_digest`]); without it
+    ///   a member's cosignature alone would be evidence of an offer the operator never made
+    ///
+    /// [`offer_digest`]: deposits_core::signature_utils::offer_digest
     pub(crate) async fn process_cosign_offer_request(
         &self,
         request: &crate::nostr::LedgerRequest,
     ) -> (bool, Option<String>, Option<String>) {
-        use bitcoin::hashes::{sha256, Hash};
-        use bitcoin::secp256k1::Message;
         use std::str::FromStr;
 
         tracing::info!(
@@ -1564,8 +1612,8 @@ impl Node {
             .get("deadline_block")
             .and_then(|v| v.as_u64())
         {
-            Some(b) => b as u32,
-            None => {
+            Some(b) if b <= u64::from(u32::MAX) => b as u32,
+            _ => {
                 return (
                     false,
                     None,
@@ -1622,8 +1670,6 @@ impl Node {
             }
         };
 
-        // Canonical signing message lives in
-        // `deposits_protocol::offer_cosign_signing_message`.
         let Some(deposit_id) = request
             .params
             .get("deposit_id")
@@ -1637,13 +1683,50 @@ impl Node {
                 Some("an offer names its deposit_id (DEP-10)".to_string()),
             );
         };
-        let msg_hash = deposits_core::signature_utils::offer_cosign_signing_message(
+        // `operator_id` is the ledger's operator: `check_asked_by_operator` refuses another.
+        use deposits_core::signature_utils as sigs;
+        let sats = |k: &str| request.params.get(k).and_then(|v| v.as_u64());
+        let (Some(min_sats), Some(max_sats)) = (sats("min_sats"), sats("max_sats")) else {
+            return (
+                false,
+                None,
+                Some("an offer names its min_sats and max_sats (DEP-10)".to_string()),
+            );
+        };
+        let offer_digest = sigs::offer_digest(
             &request.ledger_id,
             &offer_id,
             &deposit_id,
-            &operator_id,
             &funding_address,
             deadline_block,
+            min_sats,
+            max_sats,
+        );
+        let operator_signature = request
+            .params
+            .get("operator_signature")
+            .and_then(|v| v.as_str())
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| <[u8; 64]>::try_from(b).ok())
+            .filter(|sig| sigs::schnorr_verifies(&operator_id, &offer_digest, sig));
+        let Some(operator_signature) = operator_signature else {
+            return (
+                false,
+                None,
+                Some("the operator's signature on the offer does not verify (DEP-10)".to_string()),
+            );
+        };
+        if min_sats > max_sats || !(1..=255).contains(&funding_address.len()) {
+            return (
+                false,
+                None,
+                Some("the offer's range or address is out of bounds".to_string()),
+            );
+        }
+        let msg_hash = sigs::signed_offer_cosign_digest(
+            &offer_digest,
+            &operator_id,
+            &operator_signature,
             &member_ledger_hash,
         );
 
