@@ -377,6 +377,98 @@ async fn false_proofs_crowd_no_true_one_out() {
     assert!(w.disputing());
 }
 
+/// Anybody can make a key, open a ledger and publish a proof that names it. Neither the proofs nor the
+/// ledgers they have us fetch take more room than a few do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_of_strangers_ledgers_takes_bounded_room() {
+    let w = World::new().await;
+    let ours = w.m.node.handler.ledgers.lock().unwrap().len();
+    let names = |ledger: String, later: u64| FraudProof {
+        proof_type: FraudProofType::StaleCosignature,
+        accused: kp(1).public_key().to_string(),
+        ledger_id: hex::encode(w.chain.id),
+        evidence: FraudEvidence::StaleCosign {
+            stale_update_sequence: 1,
+            stale_update_hash: "11".repeat(32),
+            declared_member_hash: "22".repeat(32),
+            member_later_sequence: later,
+            member_later_hash: "33".repeat(32),
+            member_ledger_id: ledger,
+        },
+    };
+    // each on the relay, by its own key
+    let stranger = w.net.node(77).await;
+    let mut opened = Vec::new();
+    for i in 100..112u8 {
+        let chain = Chain::open(&kp(i), &format!("strange {i}"), 1000, 0);
+        for u in &chain.updates {
+            stranger.node.nostr.broadcast_ledger_update(u).await.unwrap();
+        }
+        opened.push(hex::encode(chain.id));
+    }
+    let held = || {
+        let ledgers = w.m.node.handler.ledgers.lock().unwrap();
+        opened.iter().filter(|id| ledgers.contains_key(*id)).count()
+    };
+    let files = || {
+        let dir = w.m.node.handler.data_dir.join("ledgers");
+        let file = |id: &&String| dir.join(format!("{id}.jsonl")).exists();
+        opened.iter().filter(file).count()
+    };
+    for id in &opened {
+        assert!(!w.receives(&names(id.clone(), 0)).await);
+        assert!(w.m.node.handler.ledgers.lock().unwrap().contains_key(id), "fetched to judge by");
+    }
+    use super::proof_visitors::MAX;
+    assert_eq!((held(), files()), (MAX, MAX));
+    assert_eq!(w.m.node.handler.ledgers.lock().unwrap().len(), ours + MAX);
+    // one dropped is fetched again
+    assert!(!w.receives(&names(opened[0].clone(), 0)).await);
+    assert!(w.m.node.handler.ledgers.lock().unwrap().contains_key(&opened[0]));
+    assert_eq!(held(), MAX);
+
+    for i in 0..300u32 {
+        assert!(!w.receives(&names(format!("{i:064x}"), 7)).await);
+    }
+    let cap = super::parked_proofs::PARK_CAP_PER_LEDGER;
+    assert_eq!(w.parked(), cap);
+    assert!(w.m.node.stale_joined_ledgers.lock().unwrap().len() <= cap + 1);
+}
+
+/// A proof about a ledger we do not cosign is not kept, and found when we come to cosign it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_proofs_of_a_ledger_we_come_to_cosign_are_read() {
+    let w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    w.net.mine(80, &[&w.m]);
+    let stranger = w.net.node(77).await;
+    let b = FraudBroadcast {
+        proof: p.clone(),
+        embedding: None,
+        causal_chain: vec![],
+    };
+    stranger.node.nostr.broadcast_fraud_proof(&b).await.unwrap();
+    let id = hex::encode(w.chain.id);
+    let take = |w: &World| w.m.node.handler.ledgers.lock().unwrap().remove(&id).unwrap();
+    let replica = take(&w);
+    w.m.node.parked_fraud_proofs.lock().unwrap().progress_rejudge = std::time::Duration::ZERO;
+    w.m.node.rejudge_parked_fraud_proofs().await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(w.m.node.nostr.try_recv_fraud_proof().is_none(), "not ours yet");
+    w.m.node.handler.ledgers.lock().unwrap().insert(id.clone(), replica);
+    w.m.node.rejudge_parked_fraud_proofs().await;
+    for _ in 0..100 {
+        while let Some(fp) = w.m.node.nostr.try_recv_fraud_proof() {
+            w.m.node.handle_fraud_proof(fp).await;
+        }
+        if w.disputing() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("not found");
+}
+
 /// The winner of the ledger owes what its confiscation left unpaid: a payment its own chain shows,
 /// and nothing on a fork's record alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -340,7 +340,10 @@ impl Node {
             height_sync_running: std::sync::atomic::AtomicBool::new(false),
             stale_joined_ledgers: Mutex::new(std::collections::HashSet::new()),
             early_updates: Mutex::new(Default::default()),
-            parked_fraud_proofs: Mutex::new(Default::default()),
+            parked_fraud_proofs: Mutex::new(parked_proofs::ParkedProofs::sized(|fp| {
+                serde_json::to_vec(&fp.broadcast).map_or(0, |j| j.len())
+            })),
+            proof_visitors: Mutex::new(Vec::new()),
             recent_verified_proofs: Mutex::new(Default::default()),
             pending_fork_publications: Mutex::new(std::collections::HashSet::new()),
             pending_dereliction_watches: Mutex::new(HashMap::new()),
