@@ -86,6 +86,10 @@ fn a_strangers_sequence_0_does_not_say_whose_ledger_it_is() {
     assert!(Custody::of(&[copied]).is_none());
 }
 
+fn changed_hands(us: &[U]) -> bool {
+    us.iter().any(|u| deposits_core::vault_spend::op_is(&u.message, deposits_core::vault_spend::DISPUTE_ACQUIRE))
+}
+
 /// Every copy of `u` that differs only in parity bytes and still verifies, as it comes off the
 /// wire.
 fn copies(u: &U) -> Vec<U> {
@@ -119,7 +123,9 @@ fn a_copy_with_a_parity_byte_flipped_hides_no_update() {
         let (id, us) = chain(name);
         let tip = us.last().unwrap().sequence_number;
         let operator = LedgerView::of(&id, &us).operator();
-        assert!(operator.is_some());
+        // after a custody change, a wallet with no explorer is told of none
+        let tip = (!changed_hands(&us)).then_some(tip);
+        assert_eq!(operator.is_some(), tip.is_some());
         let mut every = Vec::new();
         for u in &us {
             let all = copies(u);
@@ -135,7 +141,7 @@ fn a_copy_with_a_parity_byte_flipped_hides_no_update() {
                     let l = deposits_core::chain::verified_ledger(set, &id).unwrap();
                     assert_eq!(l.history, us, "{what}");
                     let v = LedgerView::of(&id, set);
-                    assert_eq!(v.verified().map(|l| l.state.sequence), Some(tip), "{what}");
+                    assert_eq!(v.verified().map(|l| l.state.sequence), tip, "{what}");
                     assert_eq!(v.operator(), operator, "{what}");
                 }
                 // The store keeps one update a content hash: the one that came last.
@@ -152,7 +158,7 @@ fn a_copy_with_a_parity_byte_flipped_hides_no_update() {
         let l = deposits_core::chain::verified_ledger(&every, &id).unwrap();
         assert_eq!(l.history, us, "{name}: every copy at once");
         let v = LedgerView::of(&id, &every);
-        assert_eq!(v.verified().map(|l| l.state.sequence), Some(tip));
+        assert_eq!(v.verified().map(|l| l.state.sequence), tip);
         assert_eq!(v.operator(), operator);
     }
     assert!(cosigner_copies > 0, "no cosigner's copy was tried");
@@ -193,7 +199,7 @@ fn reader_poison_vector() {
             let view = LedgerView::of(id, &set);
             assert_eq!(
                 view.operator().map(|k| hex::encode(k.serialize())).as_deref(),
-                c["operator"].as_str(),
+                c["operator"].as_str().filter(|_| !changed_hands(&l.history)),
                 "{name}, {order}: the wallet"
             );
             assert_eq!(

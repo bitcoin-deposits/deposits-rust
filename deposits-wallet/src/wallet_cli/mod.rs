@@ -132,6 +132,11 @@ pub fn print_usage(program: &str) {
     eprintln!();
     eprintln!("Options:");
     eprintln!("  --relay <url>       Nostr relay URL. Pass multiple for fallback.");
+    eprintln!("  --explorer <url>    Block explorer (an esplora API) that says whether a ledger's change of");
+    eprintln!("                      hands holds. Without one, such a ledger is unverified and is sent");
+    eprintln!("                      nothing that moves value. Use your own, or one you trust: it can make");
+    eprintln!("                      the wallet refuse a ledger, and together with a member of that");
+    eprintln!("                      ledger's quorum it can pass that member off as its new operator.");
     eprintln!("                      Default: wss://relay.bitcoindeposits.net");
     eprintln!(
         "  --network <net>     Network: bitcoin, testnet, signet, regtest (default: bitcoin)"
@@ -150,6 +155,7 @@ pub fn print_usage(program: &str) {
     eprintln!("  WALLET_NETWORK       bitcoin / testnet / signet / regtest");
     eprintln!("  WALLET_DATA_DIR      Directory for seed + deposits.json");
     eprintln!("  WALLET_RELAY         Single relay URL (use --relay for multiple)");
+    eprintln!("  WALLET_EXPLORER      As --explorer: your own, or one you trust");
     eprintln!("  BITCOIN_RPC_{{HOST,PORT,USER,PASS,WALLET}}  regtest-faucet RPC target");
     eprintln!();
     eprintln!("Examples:");
