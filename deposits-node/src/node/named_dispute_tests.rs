@@ -977,7 +977,7 @@ async fn a_claim_that_never_landed_seats_nobody_a_builder_counts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn confiscation_proposal_vector() {
     if let Ok(file) = std::env::var("WRITE_PROPOSAL") {
-        return write_proposal(&file, false).await;
+        return write_proposal(&file, Entries::OneAgain).await;
     }
     for text in [PROPOSAL, PROPOSAL_CL] {
         let r = Recorded::read(text).await;
@@ -1163,7 +1163,7 @@ async fn enter_unproved(s: &Spread, i: usize, lvs: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unproved_lower_entry_moves_neither_the_anchor_nor_the_sum() {
     if let Ok(file) = std::env::var("WRITE_UNPROVED") {
-        return write_proposal(&file, true).await;
+        return write_proposal(&file, Entries::OneUnproved).await;
     }
     let r = Recorded::read(PROPOSAL_UNPROVED).await;
     assert_eq!(r.v["request"]["arms"].as_array().unwrap().len(), 2);
@@ -1218,20 +1218,29 @@ async fn an_unproved_lower_entry_moves_neither_the_anchor_nor_the_sum() {
     assert!(s.excused(&judge, &tx, h).await);
 }
 
-async fn write_proposal(file: &str, unproved: bool) {
+async fn write_proposal(file: &str, entries: Entries) {
     use nostr_sdk::{Filter, Kind, RelayPoolNotification};
     let s = Spread::new().await;
-    if unproved {
-        enter_unproved(&s, 0, s.low).await;
-    } else {
-        s.dispute(0, s.low).await;
+    match entries {
+        Entries::OneUnproved => enter_unproved(&s, 0, s.low).await,
+        _ => s.dispute(0, s.low).await,
     }
-    for i in [1, 2] {
-        s.dispute(i, s.tip).await;
+    if entries == Entries::OneBackdated {
+        s.dispute(1, s.low).await;
+        enter_backdated(&s, 2).await;
+    } else {
+        for i in [1, 2] {
+            s.dispute(i, s.tip).await;
+        }
     }
     s.settle().await;
-    if !unproved {
-        s.ms[0].node.auto_rearm_disputes().await;
+    let again: &[usize] = match entries {
+        Entries::OneUnproved => &[],
+        Entries::OneAgain => &[0],
+        Entries::OneBackdated => &[0, 1],
+    };
+    for i in again {
+        s.ms[*i].node.auto_rearm_disputes().await;
     }
     s.settle().await;
     s.mine(6);
@@ -1269,7 +1278,12 @@ async fn write_proposal(file: &str, unproved: bool) {
         s.ms.iter()
             .map(|m| hex::encode(m.kp.secret_bytes()))
             .collect();
-    let note = if unproved {
+    let note = if entries == Entries::OneBackdated {
+        "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): of a lapsed \
+         quorum of three two entered at 6, and the third at 8 on an entry dated below the update it \
+         follows, which a replica may refuse and a judge counts. The two entered again at 8; proposed \
+         by the second."
+    } else if entries == Entries::OneUnproved {
         "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): of a lapsed \
          quorum of three the first entered naming 6 on a fault it gives no proof of, and armed; the \
          others entered at 8. Proposed by the second. Its anchor and its sum are both 8's."
@@ -1284,6 +1298,67 @@ async fn write_proposal(file: &str, unproved: bool) {
         "fork_point": s.tip, "transactions": txs, "updates": hexes, "request": params,
     });
     std::fs::write(file, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}
+
+/// How the three members of a recorded dispute entered.
+#[derive(PartialEq, Clone, Copy)]
+enum Entries {
+    OneAgain,
+    OneUnproved,
+    OneBackdated,
+}
+
+/// Member `i`'s `DisputeEnter` at the chain's last update, dated below that update.
+async fn enter_backdated(s: &Spread, i: usize) {
+    let mut c = s.chain.clone();
+    let below = c.updates[s.tip as usize].block_height - 1;
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: s.tip,
+        reason: "quorum_expired".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: None,
+        fraud_proof: None,
+    };
+    c.push(&s.ms[i].kp, enter, below, &[]);
+    s.publish(&s.ms[i], c.updates.last().unwrap()).await;
+}
+
+/// An entry dated below the update it follows is in a judge's reading, so it is in a builder's and a
+/// voter's, whatever a replica makes of it: cl-deposits' refused it, and its members started the
+/// dispute at 6 where ours started at 8 (found 2026-12-17). Our request over it, cl-deposits' of the
+/// same state, and a vote on each; `WRITE_BACKDATED=<file>` records ours, and cl-deposits' gate reads both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_dated_below_what_it_follows_counts_for_everybody() {
+    if let Ok(file) = std::env::var("WRITE_BACKDATED") {
+        return write_proposal(&file, Entries::OneBackdated).await;
+    }
+    for text in [
+        include_str!("../../tests/vectors/confiscation_backdated_entry.json"),
+        include_str!("../../tests/vectors/confiscation_backdated_entry_cl.json"),
+    ] {
+        let r = Recorded::read(text).await;
+        // before the others enter again, it alone says where the dispute starts
+        let colluder = r.ups.iter().find(|u| {
+            let before = |p: &&SignedLedgerUpdate| p.chain_hash() == u.previous_hash;
+            (r.ups.iter().find(before)).is_some_and(|p| p.block_height > u.block_height)
+        });
+        let colluder = colluder.unwrap().operator_id;
+        let opener = r.ups.iter().find(|u| u.sequence_number == 0);
+        let opener = opener.unwrap().operator_id;
+        let first: Vec<_> = (r.ups.iter())
+            .filter(|u| {
+                u.operator_id == colluder || u.operator_id == opener || u.sequence_number <= 8
+            })
+            .cloned()
+            .collect();
+        let starts =
+            deposits_core::fork_support::dispute_readings(&first, None, Some(r.height), None);
+        assert_eq!(starts.unwrap()[0].fork.0, 8);
+        assert!(r.excused(false).await);
+        let (ok, _, e) = r.vote(0).await;
+        assert!(ok, "{e:?}");
+    }
 }
 
 /// A judge of a ledger longer than its in-memory history, on a relay that gives it the dispute and
@@ -1310,7 +1385,11 @@ async fn a_judge_reads_its_log_past_the_updates_kept_in_memory() {
         s.publish(&judge, u).await;
     }
     let n = &judge.node;
-    assert!(n.fetch_settled_updates(&s.id).await.iter().all(|u| u.sequence_number != 0));
+    assert!(n
+        .fetch_settled_updates(&s.id)
+        .await
+        .iter()
+        .all(|u| u.sequence_number != 0));
     let ups = n.judge_updates(&s.id).await;
     assert!(ups.iter().any(|u| u.sequence_number == 0), "no LedgerOpen");
     let scope = deposits_core::rotation_order::dispute_scope_final(&ups, Some(h));
