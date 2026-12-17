@@ -6,6 +6,7 @@ pub mod escalate;
 pub mod ledger;
 pub mod locks;
 pub mod payments;
+pub mod proof;
 pub mod regtest;
 pub mod swap;
 pub mod view;
@@ -101,6 +102,7 @@ pub fn print_usage(program: &str) {
     eprintln!();
     eprintln!("Funding (pick one; combine freely):");
     eprintln!("  offer <alias> <sats>             Request an on-chain funding address");
+    eprintln!("  prove-payment <alias> <txid>     Prove a payment to an offer that was never credited");
     eprintln!("  make_invoice <alias> <sats>      Get a BOLT11 invoice to fund via Lightning");
     eprintln!("  spread <total> [--count N]       Open + offer across N discovered operators");
     eprintln!();

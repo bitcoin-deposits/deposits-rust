@@ -2472,6 +2472,36 @@ impl NostrTransport {
         Ok(())
     }
 
+    /// Publish a fraud broadcast and say which relays took it and which did not, with why: for a
+    /// command that says it is published and exits. `Err` when none did.
+    pub async fn publish_fraud_proof_confirmed(
+        &self,
+        broadcast: &deposits_protocol::fraud::FraudBroadcast,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), Error> {
+        let content = serde_json::to_string(broadcast)
+            .map_err(|e| Error::Nostr(format!("serialize fraud broadcast: {e}")))?;
+        let event = EventBuilder::new(Kind::Custom(KIND_FRAUD_PROOF), &content)
+            .tag(Tag::custom(
+                TagKind::SingleLetter(TAG_LEDGER_ID),
+                [ledger_tag(&broadcast.proof.ledger_id).to_string()],
+            ))
+            .sign_with_keys(&self.keys)
+            .map_err(|e| Error::Nostr(format!("sign fraud proof: {e}")))?;
+        let sent = tokio::time::timeout(Self::SEND_TIMEOUT, self.client.send_event(event))
+            .await
+            .map_err(|_| Error::Nostr("no relay answered in time".to_string()))?
+            .map_err(|e| Error::Nostr(e.to_string()))?;
+        let failed: Vec<_> = sent
+            .failed
+            .iter()
+            .map(|(url, why)| (url.to_string(), format!("{why:?}")))
+            .collect();
+        if sent.success.is_empty() {
+            return Err(Error::Nostr(format!("no relay took it: {failed:?}")));
+        }
+        Ok((sent.success.iter().map(|u| u.to_string()).collect(), failed))
+    }
+
     /// [`Self::broadcast_ledger_update`], and read it back: for a command that says it is published
     /// and exits, as [`Self::send_event_confirmed`].
     pub async fn publish_ledger_update_confirmed(

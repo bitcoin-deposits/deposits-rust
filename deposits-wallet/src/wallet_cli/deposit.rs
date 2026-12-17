@@ -789,7 +789,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                             }
                             // Whole, signatures included: the evidence if it is never credited.
                             if let Some(offer) = &parsed {
-                                obj.insert("offer".to_string(), offer.clone());
+                                super::proof::keep_offer(obj, offer);
                             }
                             obj.insert(
                                 "min_sats".to_string(),
