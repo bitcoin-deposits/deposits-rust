@@ -2825,6 +2825,7 @@ impl NostrTransport {
     ) -> Result<(), Error> {
         let event = self.ledger_update_event(update, None).await?;
         self.outbox.replaced(url, &update.ledger_id_hex(), update.sequence_number);
+        self.slow_outbox.replaced(url, &update.ledger_id_hex(), update.sequence_number);
         let mut relay = self.client.relay(url).await;
         if let (Err(_), Some(slow)) = (&relay, &self.slow_client) {
             relay = slow.relay(url).await;
