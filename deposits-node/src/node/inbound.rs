@@ -2158,7 +2158,7 @@ impl Node {
             {
                 let outcome = self.parked_fraud_proofs.lock().unwrap().park(
                     ledger_id,
-                    broadcast.proof.proof_hash(),
+                    parked_key(&broadcast.proof),
                     needs,
                     fp.clone(),
                     std::time::Instant::now(),
@@ -2189,7 +2189,7 @@ impl Node {
             if deposits_core::fraud::is_no_verdict(&e) {
                 let outcome = self.parked_fraud_proofs.lock().unwrap().park_for_chain(
                     ledger_id,
-                    broadcast.proof.proof_hash(),
+                    parked_key(&broadcast.proof),
                     fp.clone(),
                     std::time::Instant::now(),
                 );
@@ -2201,11 +2201,11 @@ impl Node {
                 );
                 return;
             }
-            self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
+            self.settle_parked_proof(ledger_id, &parked_key(&broadcast.proof));
             tracing::warn!("Fraud proof rejected ({}...): {}", &proof_hash_hex[..16], e);
             return;
         }
-        self.settle_parked_proof(ledger_id, &broadcast.proof.proof_hash());
+        self.settle_parked_proof(ledger_id, &parked_key(&broadcast.proof));
 
         tracing::warn!(
             "Fraud proof VERIFIED: {}, evidence type {:?}",
@@ -3886,6 +3886,15 @@ pub(crate) struct RecentVerified {
     at: std::collections::HashMap<[u8; 32], std::time::Instant>,
     /// Verifications skipped, for logs and tests.
     pub skipped: u64,
+}
+
+/// What tells two parked proofs apart: every term. A proof's hash does not cover the signatures, the
+/// block or the proof update, so anyone can make a copy that is refused and has the hash of one
+/// that waits.
+fn parked_key(proof: &deposits_core::fraud::FraudProof) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash};
+    let terms = serde_json::to_vec(proof).expect("a proof has a JSON form");
+    sha256::Hash::hash(&terms).to_byte_array()
 }
 
 pub(crate) const RECENT_VERIFIED_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);

@@ -27,7 +27,7 @@
 //! or its expiry.
 //!
 //! Bounded: at most [`PARK_CAP_PER_LEDGER`] proofs per accused ledger (one per
-//! proof hash), each for at most [`PARK_TTL`]. When a ledger's set is full a new
+//! distinct proof, every term counted), each for at most [`PARK_TTL`]. When a ledger's set is full a new
 //! proof displaces the parked one whose needs reach furthest past our replica
 //! (the least likely to become judgeable), or is dropped if it reaches further
 //! itself.
@@ -55,7 +55,7 @@ fn shortfall(needs: &[(String, u64)], tip_of: &impl Fn(&str) -> Option<u64>) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParkOutcome {
     Parked,
-    /// The same proof (by hash) is already parked.
+    /// The same proof, term for term, is already parked.
     AlreadyParked,
     /// The ledger's set was full: this one displaced a further-reaching proof.
     ParkedDisplacing,
@@ -109,7 +109,7 @@ impl<E: Clone> ParkedProofs<E> {
         self.by_ledger.values().map(Vec::len).sum()
     }
 
-    /// Park `event` (its proof hash `hash`, accused ledger `ledger`) until
+    /// Park `event` (known by `hash`, of every term; accused ledger `ledger`) until
     /// every one of `needs` is met.
     pub(crate) fn park(
         &mut self,

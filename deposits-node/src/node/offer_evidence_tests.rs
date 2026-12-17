@@ -278,6 +278,18 @@ async fn what_the_chain_cannot_show_yet_is_judged_again() {
     w.net.chain.blind.store(true, Ordering::Relaxed);
     assert!(!w.receives(&p).await);
     assert_eq!(w.parked(), 1);
+    // anyone can copy it with a term its hash does not cover spoiled: refused, without it
+    let mut spoiled = p.clone();
+    let FraudEvidence::UncreditedOnchain {
+        cosign_signature, ..
+    } = &mut spoiled.evidence
+    else {
+        unreachable!()
+    };
+    *cosign_signature = "11".repeat(64);
+    assert_eq!(spoiled.proof_hash(), p.proof_hash());
+    assert!(!w.receives(&spoiled).await);
+    assert_eq!(w.parked(), 1);
     let g = w.m.node.grounds_verdicts(&fork.updates).await;
     assert_eq!(g.by_key[&entered].0, Verdict::Unknown, "{g:?}");
 
