@@ -2060,3 +2060,77 @@ async fn serve_recorded(
         });
     }
 }
+
+/// Every copy of `u` with the parity bytes of some of its cosigners' keys flipped that verifies.
+fn cosigner_copies(u: &SignedLedgerUpdate) -> Vec<SignedLedgerUpdate> {
+    let flipped = (1..1u32 << u.cosignatures.len()).map(|which| {
+        let mut c = u.clone();
+        for (i, s) in c.cosignatures.iter_mut().enumerate() {
+            if which & (1 << i) != 0 {
+                let mut k = s.cosigner_pubkey.serialize();
+                k[0] ^= 1;
+                s.cosigner_pubkey = bitcoin::secp256k1::PublicKey::from_slice(&k).unwrap();
+            }
+        }
+        c
+    });
+    flipped
+        .filter(|c| c.verify_authentic().is_ok() && c.chain_hash() == u.chain_hash())
+        .collect()
+}
+
+/// Anybody can copy a ledger's updates with cosigners' parity bytes flipped: the copies have their
+/// updates' hashes and verify. They are no branches: a walk judges each update once however many
+/// there are, and a reader that has the update neither walks again for a copy, nor gives up what it
+/// kept, nor keeps the copy, nor takes one for the update when it comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_of_a_ledgers_updates_cost_a_reader_nothing() {
+    use deposits_core::chain::Reader;
+    let net = TestNet::new(100).await;
+    // keys of one prefix keep their order when all are flipped
+    let of_one = (10..200).map(kp).filter(|k| k.public_key().serialize()[0] == 2);
+    let m: Vec<Keypair> = of_one.take(3).collect();
+    let mut c = ledger(&net, &[m[0], m[1], m[2]], 1);
+    for n in 0..140 {
+        c.push(&kp(OP), open(100 + n), 31, &m.iter().collect::<Vec<_>>());
+    }
+    let copies: Vec<_> = c.updates.iter().flat_map(cosigner_copies).collect();
+    assert!(copies.len() >= 140, "{}", copies.len());
+    let whole = deposits_core::chain::verified_ledger(&c.updates, &id(&c)).unwrap();
+    let same = |r: &Reader| {
+        let l = r.ledger().as_ref().unwrap();
+        assert_eq!(l.state, whole.state);
+        let kept = &c.updates[r.settled()..];
+        assert_eq!(hexes(&l.history), hexes(kept));
+    };
+    let timed = |all: Vec<SignedLedgerUpdate>| {
+        let (mut r, began) = (Reader::new(&id(&c)), std::time::Instant::now());
+        r.take(all);
+        same(&r);
+        (began.elapsed(), r.judged)
+    };
+    let alone = timed(c.updates.clone());
+    let with = timed([copies.clone(), c.updates.clone()].concat());
+    println!("{} updates: {alone:?}; with {} copies before them: {with:?}", c.updates.len(), copies.len());
+    assert!(with.0 < alone.0 * 10 + std::time::Duration::from_secs(2));
+    // one by one, each copy before its update
+    let mut r = Reader::new(&id(&c)).keep_newest(10);
+    for u in &c.updates {
+        for u in cosigner_copies(u).into_iter().chain([u.clone()]) {
+            assert!(!r.take(vec![u]).whole);
+        }
+    }
+    same(&r);
+    assert!(r.settled() > 100 && r.judged <= 1, "{}", r.judged);
+    // and against what is kept, from below it to its tip
+    let hashes = c.updates[..r.settled()].iter().map(|u| u.chain_hash()).collect();
+    let mut r = Reader::resume(&id(&c), 10, r.kept().unwrap(), hashes).unwrap();
+    let judged = r.judged;
+    for copy in copies {
+        let taken = r.take(vec![copy]);
+        assert!(!taken.whole && !taken.reread);
+        assert_eq!(taken.keep.len(), 0, "the log would grow with every copy");
+    }
+    assert_eq!((r.judged, r.goes_on()), (judged, None));
+    same(&r);
+}
