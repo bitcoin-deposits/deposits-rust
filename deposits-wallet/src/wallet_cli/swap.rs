@@ -948,6 +948,10 @@ pub async fn swap_listen(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     let deposits_file = config.data_dir.join("deposits.json");
     let data = std::fs::read_to_string(&deposits_file).map_err(|_| "No deposits found.")?;
     let deposits: Vec<serde_json::Value> = serde_json::from_str(&data)?;
+    super::keys::warn_of_shared(deposits.iter().filter_map(|d| {
+        let (_, id) = super::deposit_record_identity(d)?;
+        Some((d.get("ledger_id")?.as_str()?.to_string(), id))
+    }));
 
     let nostr_key = config.nostr_key()?;
     let secp = bitcoin::secp256k1::Secp256k1::new();

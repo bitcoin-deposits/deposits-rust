@@ -1504,3 +1504,39 @@ async fn what_became_of_a_payment() {
     let unread = LedgerView::of(&id(&base), &base.updates[1..]);
     assert!(matches!(sent(true).outcome(&unread), Open(_)));
 }
+
+/// The seed of one directory is opened in a second: no key the first one used is handed out again. The
+/// relay is asked, since the second directory cannot know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_directory_of_a_seed_uses_no_key_again() {
+    use deposits_wallet::wallet_cli::{derive_secret_key_at_index, keys, parse_config};
+    let net = TestNet::new(100).await;
+    let mut c = funded(&net);
+    let m = members();
+    let dir = tempfile::tempdir().unwrap();
+    let args: Vec<String> = ["--seed", &"07".repeat(32), "--network", "regtest", "--data-dir", dir.path().to_str().unwrap()]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let config = parse_config(&args).unwrap();
+    let first = keys::first_of(config.network);
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    for n in [0, 1, 4] {
+        let key = derive_secret_key_at_index(&config.seed, config.network, first + n).unwrap();
+        let mut op = open(1);
+        let LedgerOperation::DepositOpen { deposit_id, descriptor, .. } = &mut op else { panic!() };
+        *descriptor = format!("pk({})", key.public_key(&secp));
+        *deposit_id = deposits_core::types::compute_deposit_id(descriptor);
+        c.push(&kp(OP), op, 31, &[&m[0], &m[1]]);
+    }
+    publish_old(&net, &c.updates).await;
+    let w = wallet(&net).await;
+    let next = async |known| keys::for_a_new_deposit(&w, &config, known).await.unwrap();
+    // It went on where it was; another directory used 4 meanwhile.
+    assert_eq!(next(Some(first + 2)).await, first + 5);
+    // Nothing kept, as after restoring: past all that was seen, and some for what was not.
+    assert_eq!(next(None).await, first + 5 + keys::UNSEEN);
+    // The number of a directory from before networks had keys of their own.
+    assert_eq!(next(Some(3)).await, first + 5);
+    assert_eq!(next(Some(first + 70)).await, first + 70);
+}

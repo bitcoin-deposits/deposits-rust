@@ -5056,6 +5056,30 @@ impl NostrTransport {
         Ok(updates)
     }
 
+    /// Which of these deposit ids have a DepositOpen under their tag, on any ledger. Nothing is verified:
+    /// an id is the hash of a key, and nobody can name one before it was used.
+    pub async fn deposits_seen(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, Error> {
+        const DEPOSIT_OPEN: &str = "20";
+        let mut seen = std::collections::HashSet::new();
+        for ids in ids.chunks(100) {
+            let filter = Filter::new()
+                .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+                .custom_tag(TAG_OP_TYPE, [DEPOSIT_OPEN])
+                .custom_tag(TAG_DEPOSIT_ID, ids.to_vec());
+            for event in self.fetch_events_paginated(filter).await? {
+                for tag in event.tags.iter() {
+                    if tag.single_letter_tag() == Some(TAG_DEPOSIT_ID) {
+                        seen.extend(tag.content().map(str::to_string));
+                    }
+                }
+            }
+        }
+        Ok(seen)
+    }
+
     /// Fetch a single ledger update by sequence number from the relay.
     /// Filters by `#d` (ledger prefix) relay-side, then by seq client-side.
     pub async fn fetch_ledger_update_by_seq(

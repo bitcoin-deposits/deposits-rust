@@ -104,12 +104,6 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         }
     }
 
-    // Get next available key index for this deposit
-    let key_index = load_deposit_key_index(&config.data_dir);
-    let secret_key = derive_secret_key_at_index(&config.seed, config.network, key_index)?;
-    let secp = Secp256k1::new();
-    let our_pubkey = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &secret_key);
-
     // Also derive the nostr identity key at index 0 for signing requests
     let nostr_key = config.nostr_key()?;
 
@@ -210,6 +204,15 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         (0, 0, 2016)
     };
     println!();
+
+    // A key no deposit of this seed has had. It is used up once an operator was told it, whatever
+    // becomes of the request: the next one may go to another ledger.
+    let known = load_deposit_key_index(&config.data_dir)?;
+    let key_index = super::keys::for_a_new_deposit(&transport, &config, known).await?;
+    save_deposit_key_index(&config.data_dir, key_index + 1)?;
+    let secret_key = derive_secret_key_at_index(&config.seed, config.network, key_index)?;
+    let secp = Secp256k1::new();
+    let our_pubkey = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &secret_key);
 
     // Send deposit_open request to create the deposit account. Identity
     // is the deposit's miniscript descriptor; deposit_id is its hash.
@@ -363,8 +366,6 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         "created_at": Utc::now().to_rfc3339(),
     }));
     std::fs::write(&deposits_file, serde_json::to_string_pretty(&deposits)?)?;
-
-    save_deposit_key_index(&config.data_dir, key_index + 1)?;
 
     println!();
     println!("Deposit account '{}' created.", final_alias);

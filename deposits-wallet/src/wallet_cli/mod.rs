@@ -4,6 +4,7 @@ pub mod clock;
 pub mod deposit;
 pub mod discover;
 pub mod escalate;
+pub mod keys;
 pub mod ledger;
 pub mod locks;
 pub mod payments;
@@ -144,7 +145,9 @@ pub fn print_usage(program: &str) {
     );
     eprintln!("  --max-fee <sats>    The most to pay a courier, a bridge, a swap's maker or for a");
     eprintln!("                      Lightning route (default: 5% of the payment, at least 10)");
-    eprintln!("  --seed <hex>        Wallet seed (32 bytes hex)");
+    eprintln!("  --seed <hex>        Wallet seed (32 bytes hex). One seed for each network: what a");
+    eprintln!("                      deposit signs does not say which ledger it is for, so a key used");
+    eprintln!("                      on two lets a payment on one be taken on the other");
     eprintln!("  --alias <name>      Local alias for the deposit (for open command)");
     eprintln!("  --nsec-file <path>  Override Nostr identity. The file must contain an");
     eprintln!("                      nsec1… bech32 or 64-char hex secret key. Use this to");
@@ -324,7 +327,8 @@ pub fn parse_config(args: &[String]) -> Result<WalletConfig, Box<dyn std::error:
             let mut rng = OsRng;
             let mut arr = [0u8; 32];
             rng.fill_bytes(&mut arr);
-            std::fs::write(&seed_file, hex::encode(arr))?;
+            write_private(&seed_file, &hex::encode(arr))?;
+            save_deposit_key_index(&data_dir, keys::first_of(network))?;
             eprintln!("Generated new wallet seed: {}", seed_file.display());
             arr
         }
@@ -460,16 +464,26 @@ pub fn derive_secret_key_at_index(
     Ok(derived.private_key)
 }
 
-/// Load the next available deposit key index from disk
-pub fn load_deposit_key_index(data_dir: &std::path::PathBuf) -> u32 {
+/// Write a file only its owner can read.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    file.open(path)?.write_all(text.as_bytes())
+}
+
+/// The next deposit's key number as this directory kept it, `None` if it has none. One that cannot be
+/// read is no 0: key 0 has been used.
+pub fn load_deposit_key_index(data_dir: &std::path::PathBuf) -> Result<Option<u32>, String> {
     let index_file = data_dir.join("deposit_key_index.txt");
     if !index_file.exists() {
-        return 0;
+        return Ok(None);
     }
-    std::fs::read_to_string(&index_file)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+    let kept = std::fs::read_to_string(&index_file).map_err(|e| format!("{}: {e}", index_file.display()))?;
+    let next = kept.trim().parse();
+    next.map(Some).map_err(|_| format!("{}: not a number", index_file.display()))
 }
 
 /// Save the deposit key index to disk
