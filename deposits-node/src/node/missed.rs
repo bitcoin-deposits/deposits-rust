@@ -385,20 +385,18 @@ impl Node {
                     continue;
                 }
                 let key = hex::encode(p.broadcast.proof.proof_hash());
-                if !self.missed_proofs_handled.lock().unwrap().insert(key) {
-                    continue;
+                let new = self.missed_proofs_handled.lock().unwrap().insert(key);
+                if new {
+                    Box::pin(self.judge_in_time(p.clone())).await;
                 }
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    Box::pin(self.handle_fraud_proof(p)),
-                )
-                .await;
+                // one that takes long is judged beside the loop: until then a restart reads it again
+                whole &= !self.awaits_judgement(&p.broadcast);
             }
         }
         if whole {
             let _ = std::fs::write(&file, now.to_string());
         } else {
-            tracing::warn!("the relays have not finished giving us the fraud proofs published since {:?}; asking again", mark);
+            tracing::warn!("the fraud proofs published since {mark:?} are not all read and judged yet; asking again");
         }
         whole
     }

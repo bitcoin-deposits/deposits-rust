@@ -149,6 +149,17 @@ impl Node {
         waits || aside.now == Some(key)
     }
 
+    /// Whether `broadcast` was left to be judged beside the loop and the loop has not acted on it yet.
+    pub(crate) fn awaits_judgement(
+        &self,
+        broadcast: &deposits_core::fraud::FraudBroadcast,
+    ) -> bool {
+        let is = |fp: &FraudProofEvent| {
+            RecentVerified::key(&fp.broadcast) == RecentVerified::key(broadcast)
+        };
+        self.is_aside(broadcast) || self.aside.lock().unwrap().next.iter().any(is)
+    }
+
     /// What one proof may hold the loop.
     pub(crate) fn in_loop(&self) -> Duration {
         self.aside.lock().unwrap().in_loop.unwrap_or(IN_LOOP)

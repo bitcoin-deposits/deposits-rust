@@ -685,6 +685,43 @@ async fn a_proof_that_takes_long_is_judged_beside_the_loop() {
     }
 }
 
+/// One read on the relays after a restart, the same: until it is judged the mark of what was read
+/// stays, so that the next restart reads it again. It had 30 seconds, and was lost when they ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missed_proof_that_takes_long_is_read_again_until_it_is_judged() {
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.goes_on();
+    let p = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+    let node = &w.m.node;
+    let broadcast = FraudBroadcast {
+        embedding: None,
+        causal_chain: vec![],
+        proof: p,
+    };
+    node.nostr.broadcast_fraud_proof(&broadcast).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let mark = node.data_dir.join("read_through");
+    let _ = std::fs::remove_file(&mark);
+    node.missed_proofs_handled.lock().unwrap().clear();
+    node.aside.lock().unwrap().in_loop = Some(std::time::Duration::ZERO);
+    for _ in 0..2 {
+        assert!(!node.read_missed_proofs().await);
+        assert_eq!(node.beside_the_loop(), 1);
+        assert!(!mark.exists());
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while node.is_aside(&broadcast) {
+        assert!(std::time::Instant::now() < until);
+        node.drive_aside();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!node.read_missed_proofs().await, "verified, and not acted on");
+    node.judge_in_time(node.next_fraud_proof().unwrap()).await;
+    assert!(node.read_missed_proofs().await);
+    assert!(mark.exists());
+}
+
 /// However many proofs come, the loop has three quarters of its time for all else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn judging_proofs_takes_a_quarter_of_the_loop() {
