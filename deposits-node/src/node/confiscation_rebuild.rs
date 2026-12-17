@@ -7,7 +7,7 @@
 
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction};
-use deposits_core::custody::{as_of_vault, Custody};
+use deposits_core::custody::{of_spent_vault, Custody};
 use deposits_core::manifest_scope::{manifest_scope, NamedArm};
 use deposits_core::messages::LedgerOperation;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
@@ -198,7 +198,7 @@ pub fn rebuild_matching(
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
 ) -> Result<(), String> {
-    let updates = &*before_custody_left(updates, spend);
+    let updates = &*before_custody_left(updates, spend, spend_height);
     let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
     match rebuild_matching_in(
         chain,
@@ -233,11 +233,9 @@ pub fn rebuild_matching(
 pub(crate) fn before_custody_left<'a>(
     updates: &'a [SignedLedgerUpdate],
     spend: &Transaction,
+    height: Option<u32>,
 ) -> std::borrow::Cow<'a, [SignedLedgerUpdate]> {
-    match spend.input.first() {
-        Some(i) => as_of_vault(updates, &i.previous_output),
-        None => updates.into(),
-    }
+    of_spent_vault(updates, spend, height)
 }
 
 fn custody_changed(updates: &[SignedLedgerUpdate]) -> bool {
@@ -277,7 +275,7 @@ pub fn rebuild_arm_set(
     spend_height: Option<u32>,
     grounds: &crate::node::armers::GroundsVerdicts,
 ) -> Result<Vec<NamedArm>, String> {
-    let updates = &*before_custody_left(updates, spend);
+    let updates = &*before_custody_left(updates, spend, spend_height);
     let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
     rebuild_set_in(
         chain,
@@ -1012,7 +1010,7 @@ impl crate::node::Node {
             return;
         };
         let updates = self.judge_updates(ledger_id).await;
-        let updates = before_custody_left(&updates, spend).into_owned();
+        let updates = before_custody_left(&updates, spend, height).into_owned();
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
         let published = self.arm_manifests(ledger_id, 1, &updates).await;
         let named = self.named_disputes(&updates, &published, height).await;
@@ -1068,7 +1066,7 @@ impl crate::node::Node {
         // DEP-03 §When the set is final: a DisputeEnter signed above the spend's block takes no
         // part (its grounds are not judged, so they convict nobody).
         // And the spend's own dispute, whatever custody change has followed it (DEP-06 §Phase 4).
-        let updates = before_custody_left(&updates, &tx);
+        let updates = before_custody_left(&updates, &tx, height);
         let updates = deposits_core::rotation_order::without_enters_above(&updates, height);
         // DEP-03 §Grounded arms: each disputant's grounds, judged here before the rebuild.
         // Boxed: judging a carried vault-spend proof can ask this again for the spend it cites.
@@ -1233,6 +1231,61 @@ mod tests {
         let text = include_str!("../../tests/vectors/confiscation_sibling.txt");
         assert_eq!(text.lines().filter(|l| l.starts_with("sibling ")).count(), 9);
         authorised_confiscation_cases(text, 6);
+    }
+
+    /// A `QuorumBegin` the accused signs beside its chain governs nothing, whoever enters on it.
+    /// Every case is run, so one run says which fail.
+    #[test]
+    fn confiscation_strange_quorum_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_strange_quorum.txt");
+        let (siblings, rest): (Vec<&str>, Vec<&str>) =
+            text.lines().partition(|l| l.starts_with("sibling "));
+        assert_eq!(siblings.len(), 17);
+        let fails = |s: &&&str| {
+            let text = format!("{}\n{s}\n", rest.join("\n"));
+            std::panic::catch_unwind(|| authorised_confiscation_cases(&text, 6)).is_err()
+        };
+        let failed: Vec<&str> = siblings
+            .iter()
+            .filter(fails)
+            .map(|s| s.split(' ').nth(1).unwrap())
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// The governing `QuorumBegin` itself, with no spend to read: of every update, and by our replica.
+    /// Only a second whole chain, entered on by as many, needs the spend or a replica.
+    #[test]
+    fn a_quorum_begin_beside_the_chain_governs_nothing() {
+        use deposits_core::custody::of_held_vault;
+        let text = include_str!("../../tests/vectors/confiscation_strange_quorum.txt");
+        let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
+        let ups: Vec<_> = text.lines().filter_map(|l| l.strip_prefix("update ")).map(dec).collect();
+        let is_qb = |u: &&SignedLedgerUpdate| {
+            matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::QuorumBegin { .. }))
+        };
+        let real = ups.iter().find(is_qb).unwrap();
+        let chain: Vec<_> =
+            ups.iter().filter(|u| u.operator_id == real.operator_id).cloned().collect();
+        let governs = |us: &[SignedLedgerUpdate], at: u64| {
+            let c = Custody::of(us).unwrap();
+            c.quorum_begin_at(us, at).map(|u| u.chain_hash())
+        };
+        let want = Some(real.chain_hash());
+        for l in text.lines().filter_map(|l| l.strip_prefix("sibling ")) {
+            let (name, late) = l.split_once(' ').unwrap();
+            let late: Vec<_> = late.split(',').map(dec).collect();
+            let with = [[&ups[..], &late].concat(), [&late[..], &ups].concat()];
+            for us in &with {
+                if name != "second_chain" {
+                    assert_eq!(governs(us, 6), want, "{name}: at the fork point");
+                    assert_eq!(governs(us, 9), want, "{name}: past it");
+                }
+                let held = of_held_vault(us, &chain, Some(1010));
+                assert_eq!(governs(&held, 9), want, "{name}: by our replica");
+            }
+        }
+        assert_eq!(governs(&chain, 6), want, "one branch");
     }
 
     /// DEP-06 "Authorised confiscation", against the vector cl-deposits generates
@@ -1443,7 +1496,7 @@ mod tests {
         let mut pledges = HashMap::new();
         let mut cases = Vec::new();
         // updates the accused signed beside its chain: every case again with each one added
-        let mut siblings: Vec<(&str, SignedLedgerUpdate)> = Vec::new();
+        let mut siblings: Vec<(&str, Vec<SignedLedgerUpdate>)> = Vec::new();
         // the manifest each case was built from
         let mut manifests: HashMap<&str, Vec<NamedArm>> = HashMap::new();
         // what a member signs after the spend: the fork point of the manifest's dispute, the one
@@ -1492,7 +1545,9 @@ mod tests {
                 )),
                 "sibling" => siblings.push((
                     w[1],
-                    SignedLedgerUpdate::tlv_decode(&hex::decode(w[2]).unwrap()).unwrap(),
+                    w[2].split(',')
+                        .map(|u| SignedLedgerUpdate::tlv_decode(&hex::decode(u).unwrap()).unwrap())
+                        .collect(),
                 )),
                 k => {
                     kv.insert(k, w[1]);
@@ -1584,10 +1639,12 @@ mod tests {
                 }
             }
             for (which, sibling) in &siblings {
-                assert!(sibling.verify_authentic().is_ok() && sibling.operator_id == origin);
+                assert!(sibling[0].operator_id == origin);
+                assert!(sibling.iter().all(|u| u.verify_authentic().is_ok()));
                 for first in [true, false] {
                     let mut with = updates.clone();
-                    with.insert(if first { 0 } else { with.len() }, sibling.clone());
+                    let at = if first { 0 } else { with.len() };
+                    with.splice(at..at, sibling.iter().cloned());
                     let p = rebuild_matching(
                         &chain,
                         &lid,

@@ -736,6 +736,7 @@ pub fn dispute_scope_governed(updates: &[SignedLedgerUpdate], q: u64) -> Vec<Sig
 }
 
 fn dispute_scope_of(updates: &[SignedLedgerUpdate], of: Option<u64>) -> Vec<SignedLedgerUpdate> {
+    let updates = &*crate::custody::cosigned(updates, None);
     let Some(custody) = Custody::of(updates) else {
         return updates.to_vec();
     };

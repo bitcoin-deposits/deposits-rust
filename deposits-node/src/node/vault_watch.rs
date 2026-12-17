@@ -1239,7 +1239,7 @@ impl crate::Node {
         self.publish_confiscation_manifest(id, &tx, height).await;
         let updates = self.fetch_settled_updates(id).await;
         // The dispute that spend ended, whatever custody change has followed.
-        let updates = super::confiscation_rebuild::before_custody_left(&updates, &tx);
+        let updates = super::confiscation_rebuild::before_custody_left(&updates, &tx, height);
         let Some(custody) = deposits_core::custody::Custody::of(&updates) else {
             return false;
         };
