@@ -202,6 +202,30 @@ impl FraudProofType {
     }
 }
 
+impl FraudEvidence {
+    /// Whether this is a form of evidence that DEP-06 gives proofs of type `t`.
+    fn is_of(&self, t: &FraudProofType) -> bool {
+        use FraudProofType as T;
+        match self {
+            Self::UncreditedOnchain { .. } | Self::UncreditedMigration { .. } => {
+                matches!(t, T::UncreditedOnchainPayment)
+            }
+            Self::UnhonouredObligation { .. } => matches!(t, T::UnhonouredObligation),
+            Self::UncreditedLightning { .. } => matches!(t, T::UncreditedLightningPayment),
+            Self::StaleCosign { .. } => matches!(t, T::StaleCosignature),
+            Self::DisputeDereliction { .. } => matches!(t, T::DisputeDereliction),
+            // an earlier form of NonConformingUpdate's, which no verifier accepts
+            Self::NonConforming { .. } => false,
+            Self::WinnerCollateralDeviation { .. } => matches!(t, T::WinnerCollateralDeviation),
+            Self::QuorumExpired { .. } => matches!(t, T::QuorumExpired),
+            Self::Equivocation { .. } => matches!(t, T::Equivocation),
+            Self::NonConformingCosignature { .. } => matches!(t, T::NonConformingCosignature),
+            Self::UnauthorizedVaultSpend { .. } => matches!(t, T::UnauthorizedVaultSpend),
+            Self::NonConformingUpdate { .. } => matches!(t, T::NonConformingUpdate),
+        }
+    }
+}
+
 /// Evidence specific to each proof type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FraudEvidence {
@@ -907,7 +931,8 @@ pub fn onchain_credit_seq(
     history
         .iter()
         .filter(|u| {
-            <crate::LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message).is_ok_and(|op| credits(&op, txid, vout))
+            <crate::LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message)
+                .is_ok_and(|op| credits(&op, txid, vout))
         })
         .map(|u| u.sequence_number)
         .min()
@@ -1120,6 +1145,10 @@ pub fn verify_stale_cosignature(
     Ok(())
 }
 
+/// DEP-06 §Uncredited Lightning payments: blocks an operator has at least to credit a payment that is
+/// known, whatever terms a member declared: as many as a cosigner's tip may be from its own (DEP-02).
+const LEAST_LIGHTNING_TERMS: u32 = 6;
+
 /// DEP-06 §Uncredited Lightning payments: the height by which the payment of the type-2 `proof` is
 /// shown to have been made: the lowest signed height of an update below `proof_update` that the
 /// accused signed on this ledger and that holds the proof's hash, which the preimage is part of
@@ -1160,13 +1189,12 @@ fn payment_known_height(
 ///   1. `sha256(preimage) == payment_hash` — proof of payment.
 ///   2. The accused's ledger has a SignedLedgerUpdate at `proof_sequence`
 ///      (operator was alive after the preimage was knowable).
-///   3. No `InvoiceCredit` or `InvoiceFulfill` for `payment_hash` in
-///      accused history at sequence ≤ `proof_sequence` (operator did
-///      not credit).
-///
+///   3. No `InvoiceCredit` of `payment_hash` to the signed deposit, for the signed amount or
+///      more, in accused history at sequence ≤ `proof_sequence`.
 ///   4. The accused signed the invoice, and a member of a quorum it had on the ledger cosigned that
 ///      ([`check_cosigner`]): anyone can make a preimage, its hash, and a key to sign with.
-///   5. The update at `proof_sequence` is at least the ledger's `service_response_blocks` above
+///   5. The update at `proof_sequence` is at least the ledger's `service_response_blocks`, and
+///      `LEAST_LIGHTNING_TERMS`, above
 ///      [`payment_known_height`]: who pays an invoice can cite any update before the credit.
 pub fn verify_uncredited_lightning(
     proof: &FraudProof,
@@ -1251,46 +1279,21 @@ pub fn verify_uncredited_lightning(
     // (2b) a window after the payment was known, as an on-chain payment's after its block; signed,
     // as there.
     let known = payment_known_height(proof, accused_history, proof_update)?;
-    let terms = governing_service_response_blocks(accused_history, *proof_sequence);
+    let terms = governing_service_response_blocks(accused_history, *proof_sequence)
+        .max(LEAST_LIGHTNING_TERMS);
     if i64::from(proof_update.block_height) - i64::from(known) < i64::from(terms) {
         return Err(format!(
             "the proof update is fewer than {terms} blocks (the ledger's terms) after the payment was known"
         ));
     }
 
-    // (3) no InvoiceCredit / InvoiceFulfill for this payment_hash
-    //     anywhere at seq ≤ proof_sequence. Recurses into Batch contents
-    //     so a batched credit isn't hidden from the scanner.
-    fn check_op(
-        op: &LedgerOperation,
-        seq: u64,
-        payment_hash_bytes: [u8; 32],
-    ) -> Result<(), String> {
-        match op {
-            LedgerOperation::InvoiceCredit {
-                payment_hash: ph, ..
-            } if *ph == payment_hash_bytes => Err(format!(
-                "InvoiceCredit found at seq {} — operator did credit, not fraud",
-                seq
-            )),
-            LedgerOperation::InvoiceFulfill {
-                preimage: ff_preimage,
-                ..
-            } if sha256::Hash::hash(ff_preimage).to_byte_array() == payment_hash_bytes => {
-                Err(format!(
-                    "InvoiceFulfill found at seq {} — operator fulfilled, not fraud",
-                    seq
-                ))
-            }
-            LedgerOperation::Batch(inner_ops) => {
-                for inner in inner_ops {
-                    check_op(inner, seq, payment_hash_bytes)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
+    // (3) the credit that was promised, of the signed deposit for the signed amount or more, is in
+    // no update at seq ≤ proof_sequence, nor in a Batch there. An InvoiceFulfill is no answer: it
+    // debits who pays, and its payee is credited beside it or not at all.
+    let credits = |op: &LedgerOperation| {
+        matches!(op, LedgerOperation::InvoiceCredit { payment_hash: ph, deposit_id: to, amount, .. }
+            if *ph == payment_hash_bytes && to == deposit_id && amount >= amount_msat)
+    };
     for u in accused_history
         .iter()
         .filter(|u| u.sequence_number <= *proof_sequence)
@@ -1298,7 +1301,12 @@ pub fn verify_uncredited_lightning(
         let Ok(op) = LedgerOperation::tlv_decode(&u.message) else {
             continue;
         };
-        check_op(&op, u.sequence_number, payment_hash_bytes)?;
+        if op.leaves().into_iter().any(|op| credits(op)) {
+            return Err(format!(
+                "InvoiceCredit found at seq {} — operator did credit, not fraud",
+                u.sequence_number
+            ));
+        }
     }
 
     Ok(())
@@ -3672,17 +3680,11 @@ pub fn judge_uncredited_onchain(
         .ok_or_else(|| format!("proof_sequence {} not in accused history", proof_sequence))?;
 
     // (2) who cosigned, before anything is asked of the chain.
-    check_cosigner(
-        accused_history,
-        proof,
-        &cosigner_pk,
-        proof_update,
-        None,
-    )?;
+    check_cosigner(accused_history, proof, &cosigner_pk, proof_update, None)?;
 
     // (3) no OnchainCredit for this (txid, vout) at seq <= proof_sequence, batched ones included.
-    if let Some(seq) = onchain_credit_seq(accused_history, &txid_bytes, *vout)
-        .filter(|seq| seq <= proof_sequence)
+    if let Some(seq) =
+        onchain_credit_seq(accused_history, &txid_bytes, *vout).filter(|seq| seq <= proof_sequence)
     {
         return Err(format!(
             "OnchainCredit found at seq {} — operator did credit, not fraud",
@@ -4171,15 +4173,14 @@ pub fn recorded_payments(
         })
         .collect();
     let since = |seq: u64| vault.is_none_or(|v| seq > v);
-    let record = |u: &crate::types::SignedLedgerUpdate| match LedgerOperation::tlv_decode(
-        &u.message,
-    ) {
-        Ok(LedgerOperation::ObligationRecord {
-            uncredited_proof: Some(json),
-            ..
-        }) => Some(json),
-        _ => None,
-    };
+    let record =
+        |u: &crate::types::SignedLedgerUpdate| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::ObligationRecord {
+                uncredited_proof: Some(json),
+                ..
+            }) => Some(json),
+            _ => None,
+        };
     let mut out: Vec<Vec<u8>> = history
         .iter()
         .filter(|u| u.sequence_number < acquired && since(u.sequence_number))

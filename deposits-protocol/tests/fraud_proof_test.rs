@@ -435,7 +435,7 @@ fn no_proof_is_refused_for_want_of_an_embedding() {
     let empty =
         |_: &str| -> Option<Vec<deposits_protocol::types::SignedLedgerUpdate>> { Some(vec![]) };
     let oracle = |_: &[u8; 32]| -> Option<u32> { None };
-    for proof in [make_lightning_proof(), make_onchain_proof(), make_inactive_proof()] {
+    for proof in [make_lightning_proof(), make_onchain_proof(), make_quorum_expired_proof()] {
         let bare = serde_json::json!({ "proof": proof }).to_string();
         let bare: FraudBroadcast = serde_json::from_str(&bare).unwrap();
         let mut named = bare.clone();
@@ -932,7 +932,7 @@ mod dispatch {
         let credit_op = LedgerOperation::InvoiceCredit {
             payment_hash: payment_hash_bytes,
             deposit_id: deposits_protocol::DepositId::default(),
-            amount: 1000,
+            amount: 1_000_000,
             invoice_id: "x".into(),
             sequence_number: 30,
             wallet_authorization: None,
@@ -1503,7 +1503,7 @@ mod uncredited_lightning {
         let credit_op = LedgerOperation::InvoiceCredit {
             payment_hash,
             deposit_id: deposits_protocol::DepositId::default(),
-            amount: 1000,
+            amount: 1_000_000,
             invoice_id: "test".to_string(),
             sequence_number: 30,
             wallet_authorization: None,
@@ -1515,28 +1515,6 @@ mod uncredited_lightning {
         ]);
         let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
         assert!(err.contains("InvoiceCredit found"), "wrong error: {}", err);
-    }
-
-    #[test]
-    fn rejects_when_invoice_fulfill_present() {
-        let preimage = [0xBE; 32];
-        let proof = proof_for(preimage, 50);
-        // Accused fulfilled the invoice (preimage in InvoiceFulfill).
-        let fulfill_op = LedgerOperation::InvoiceFulfill {
-            deposit_id: deposits_protocol::DepositId::default(),
-            amount: 1000,
-            payment_id: [0u8; 32],
-            sequence_number: 30,
-            witness: Default::default(),
-            preimage,
-            commitment: None,
-        };
-        let history = history(&proof, vec![
-            fixture_update(30, fulfill_op),
-            fixture_update(50, dummy_op()),
-        ]);
-        let err = verify_uncredited_lightning(&proof, &history).unwrap_err();
-        assert!(err.contains("InvoiceFulfill found"), "wrong error: {}", err);
     }
 
     #[test]
@@ -1566,7 +1544,7 @@ mod uncredited_lightning {
         let credit_op = LedgerOperation::InvoiceCredit {
             payment_hash,
             deposit_id: deposits_protocol::DepositId::default(),
-            amount: 1000,
+            amount: 1_000_000,
             invoice_id: "test".to_string(),
             sequence_number: 60,
             wallet_authorization: None,
