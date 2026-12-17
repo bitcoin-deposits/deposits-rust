@@ -1091,11 +1091,17 @@ impl crate::node::Node {
         let manifests = self.arm_manifests(ledger_id, 1, &updates).await;
         let manifests = self.named_disputes(&updates, &manifests, height).await;
         let id_log = ledger_id.to_string();
+        let evidence = {
+            // the chain until the spend is six deep, which is as far as a rebuild reads it
+            let tip = self.wallet.get_block_height().unwrap_or(0);
+            let tip = height.map_or(tip, |h| tip.min(h + 6));
+            (txid, evidence_digest(&updates, &grounds, &manifests, tip))
+        };
         let verdict = tokio::task::spawn_blocking(move || {
-            // Where the chain did not answer, nothing is known of the pledge or output asked for.
-            let mut unread = false;
             // DEP-03 §Arm manifests: a published arm set first, then (a judge without one) the
             // subsets of the latest arms, whose match is a valid set too.
+            // Where the chain did not answer, nothing is known of the pledge or output asked for.
+            let mut unread = false;
             if !manifests.is_empty() {
                 match rebuild_matching_manifest(&*chain, &lid, network, &tx, height, &manifests) {
                     Ok(i) => {
@@ -1105,7 +1111,7 @@ impl crate::node::Node {
                             &tx.compute_txid().to_string()[..16],
                             manifests[i].manifest.len()
                         );
-                        return Ok(());
+                        return (Some(true), String::new());
                     }
                     Err(e) => {
                         unread |= e.contains(UNREAD);
@@ -1115,62 +1121,145 @@ impl crate::node::Node {
             }
             let why =
                 match rebuild_matching(&*chain, &lid, &updates, network, &tx, height, &grounds) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return (Some(true), String::new()),
                     Err(e) => e,
                 };
             if unread || why.contains(UNREAD) {
-                return Err((true, why));
+                return (None, why);
             }
             // A ground we cannot judge decides it only if the spend is the confiscation one way or
             // the other: no entry keeps a spend no rule builds from being proven.
-            let tried = |r: Result<(), String>| match r {
-                Ok(()) => true,
-                Err(e) => e.contains(UNREAD),
-            };
-            let turns = grounds.readings(&updates, None).iter().any(|g| {
-                tried(rebuild_matching(
-                    &*chain, &lid, &updates, network, &tx, height, g,
-                ))
-            }) || manifests.iter().any(|d| {
-                let named: Vec<_> = d.manifest.iter().map(|a| a.0).collect();
-                (d.grounds.readings(&d.updates, Some(&named)).into_iter()).any(|grounds| {
-                    let d = NamedDispute {
+            let readings = grounds.readings(&updates, None);
+            let named: Vec<NamedDispute> = (manifests.iter())
+                .flat_map(|d| {
+                    let named: Vec<_> = d.manifest.iter().map(|a| a.0).collect();
+                    let of = |grounds| NamedDispute {
                         grounds,
                         ..d.clone()
                     };
-                    let r = rebuild_matching_manifest(&*chain, &lid, network, &tx, height, &[d]);
-                    tried(r.map(|_| ()))
+                    let readings = d.grounds.readings(&d.updates, Some(&named));
+                    readings.into_iter().map(of).collect::<Vec<_>>()
                 })
+                .collect();
+            if readings.is_empty() && named.is_empty() {
+                return (Some(false), why);
+            }
+            let verdict = judge_outcomes(evidence, move || {
+                for r in readings
+                    .iter()
+                    .map(|g| rebuild_matching(&*chain, &lid, &updates, network, &tx, height, g))
+                    .chain(named.iter().map(|d| {
+                        let d = std::slice::from_ref(d);
+                        rebuild_matching_manifest(&*chain, &lid, network, &tx, height, d).map(|_| ())
+                    }))
+                {
+                    match r {
+                        Ok(()) => return Some(None),
+                        Err(e) if e.contains(UNREAD) => return None,
+                        Err(_) => {}
+                    }
+                }
+                Some(Some(false))
             });
-            Err((turns, why))
+            (verdict, why)
         })
         .await;
-        match verdict {
-            Ok(Ok(())) => {
-                matched.lock().unwrap().insert(txid);
-                Some(true)
-            }
-            Ok(Err((true, why))) => {
-                tracing::info!(
-                    "spend {} of {}'s vault: no verdict yet ({})",
-                    &txid.to_string()[..16],
-                    &ledger_id[..16.min(ledger_id.len())],
-                    why
-                );
-                None
-            }
-            Ok(Err((false, why))) => {
-                tracing::info!(
-                    "spend {} of {}'s vault is not its confiscation rebuilt from public state: {}",
-                    &txid.to_string()[..16],
-                    &ledger_id[..16.min(ledger_id.len())],
-                    why
-                );
-                Some(false)
-            }
-            Err(_) => None,
+        let (verdict, why) = verdict.unwrap_or((None, "the judging task failed".into()));
+        if verdict == Some(true) {
+            matched.lock().unwrap().insert(txid);
+        } else {
+            tracing::info!(
+                "spend {} of {}'s vault: {} ({})",
+                &txid.to_string()[..16],
+                &ledger_id[..16.min(ledger_id.len())],
+                match verdict {
+                    None => "no verdict yet",
+                    Some(_) => "not its confiscation rebuilt from public state",
+                },
+                why
+            );
         }
+        verdict
     }
+}
+
+/// A spend and what it is judged by.
+type Evidence = (bitcoin::Txid, [u8; 32]);
+
+/// What trying every outcome of the unjudged grounds came to; `None` while it is being tried.
+fn judged() -> &'static std::sync::Mutex<std::collections::HashMap<Evidence, Option<Option<bool>>>> {
+    static JUDGED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<Evidence, Option<Option<bool>>>>,
+    > = std::sync::OnceLock::new();
+    JUDGED.get_or_init(Default::default)
+}
+
+/// The verdict `outcomes` came to for `evidence`, once for all who ask. They are tried on a thread of
+/// their own, one spend at a time: up to 256 rebuilds belong neither in the vault watch nor before an
+/// answer, and until they are done no verdict is a true one. `outcomes` is `None` where the chain did
+/// not answer, and then, or if it fails, the next who asks starts it again.
+fn judge_outcomes(
+    evidence: Evidence,
+    outcomes: impl FnOnce() -> Option<Option<bool>> + Send + 'static,
+) -> Option<bool> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let mut known = judged().lock().unwrap();
+    if let Some(v) = known.get(&evidence) {
+        return v.flatten();
+    }
+    let trying = known.values().filter(|v| v.is_none()).count();
+    if trying >= 64 {
+        return None;
+    }
+    if known.len() > 4096 {
+        known.retain(|_, v| v.is_none());
+    }
+    known.insert(evidence, None);
+    std::thread::spawn(move || {
+        let tried = {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(outcomes))
+        };
+        let mut known = judged().lock().unwrap();
+        match tried {
+            Ok(Some(v)) => known.insert(evidence, Some(v)),
+            _ => known.remove(&evidence),
+        };
+    });
+    None
+}
+
+/// Wait until nothing is being tried.
+#[cfg(test)]
+pub(crate) async fn outcomes_judged() {
+    for _ in 0..600 {
+        if judged().lock().unwrap().values().all(|v| v.is_some()) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("still trying");
+}
+
+fn evidence_digest(
+    updates: &[SignedLedgerUpdate],
+    grounds: &crate::node::armers::GroundsVerdicts,
+    manifests: &[NamedDispute],
+    tip: u32,
+) -> [u8; 32] {
+    let of_grounds = |g: &crate::node::armers::GroundsVerdicts| {
+        let mut judged: Vec<String> = g.by_key.iter().map(|v| format!("{v:?}")).collect();
+        judged.sort();
+        format!("{} {judged:?} {:?}", g.ruleset, g.others)
+    };
+    let mut hashes: Vec<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
+    hashes.sort();
+    let mut all = hashes.concat();
+    all.extend(format!("{tip} {}", of_grounds(grounds)).bytes());
+    for d in manifests {
+        all.extend(format!("{:?} {}", d.manifest, of_grounds(&d.grounds)).bytes());
+    }
+    bitcoin::hashes::sha256::Hash::hash(&all).to_byte_array()
 }
 
 #[cfg(test)]

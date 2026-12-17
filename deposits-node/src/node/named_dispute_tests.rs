@@ -577,6 +577,15 @@ async fn unjudgeable_entry(s: &Spread, by: &Keypair, past: u64) {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 }
 
+/// `judge`'s verdict on `tx` once it has tried what the grounds it cannot judge can come to.
+async fn settled(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> Option<bool> {
+    let verdict = judge.node.confiscation_verdict(&s.id, tx, Some(h)).await;
+    super::confiscation_rebuild::outcomes_judged().await;
+    let again = judge.node.confiscation_verdict(&s.id, tx, Some(h)).await;
+    assert!(verdict == again || verdict.is_none());
+    again
+}
+
 /// Whether a lapsed challenge of `tx`, the confiscation confirmed at `h`, convicts `signer`: what
 /// any node makes of the proof that a lapse publishes against each of its signers.
 async fn convicts(
@@ -677,7 +686,7 @@ async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
     let (tx, h) = s.confiscate(0).await;
     unjudgeable_entry(&s, &s.ms[2].kp, 10).await;
     let judge = s.net.node(77).await;
-    let verdict = judge.node.confiscation_verdict(&s.id, &tx, Some(h)).await;
+    let verdict = settled(&s, &judge, &tx, h).await;
     let convicted = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
     assert_eq!(
         (verdict, convicted),
@@ -686,10 +695,7 @@ async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
     );
     let mut theft = tx.clone();
     theft.output[0].value -= bitcoin::Amount::from_sat(1);
-    let verdict = judge
-        .node
-        .confiscation_verdict(&s.id, &theft, Some(h))
-        .await;
+    let verdict = settled(&s, &judge, &theft, h).await;
     assert_eq!(verdict, Some(false), "a spend no reading builds");
     // nor do nine entries of one member hide it
     for past in 11..19 {
@@ -697,7 +703,7 @@ async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
     }
     let judge = s.net.node(78).await;
     for (spend, want) in [(&tx, None), (&theft, Some(false))] {
-        let verdict = judge.node.confiscation_verdict(&s.id, spend, Some(h)).await;
+        let verdict = settled(&s, &judge, spend, h).await;
         assert_eq!(verdict, want, "under nine entries");
     }
     let ups = judge.node.fetch_settled_updates(&s.id).await;
@@ -833,9 +839,10 @@ async fn the_vault_watch_accuses_nobody_of_a_spend_it_cannot_judge() {
         };
         let key = super::vault_watch::vault_spend_key(&s.id, &tx);
         let mut challenged = false;
-        for blocks in [10, 100, 100] {
+        for blocks in [10, 100, 1, 100] {
             s.net.mine(blocks, &nodes);
             w.node.drive_vault_watch().await;
+            super::confiscation_rebuild::outcomes_judged().await;
             let owed = w.node.owed_vault_spends.lock().unwrap().get(&key).cloned();
             challenged |= owed.is_some_and(|o| o.challenge_update.is_some());
         }
@@ -927,7 +934,7 @@ async fn a_strangers_arm_the_judge_cannot_judge_is_no_verdict() {
     };
     assert_eq!(set(&s.ms[0]).await, Ok(4), "the signers drew among four");
     let judge = s.net.node(77).await;
-    let verdict = judge.node.confiscation_verdict(&s.id, &tx, Some(h)).await;
+    let verdict = settled(&s, &judge, &tx, h).await;
     let convicted = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
     assert_eq!(
         (verdict, convicted),
@@ -935,9 +942,7 @@ async fn a_strangers_arm_the_judge_cannot_judge_is_no_verdict() {
         "(excused, a signer convicted)"
     );
     let theft = resigned(&s, &tx);
-    let verdict = (judge.node)
-        .confiscation_verdict(&s.id, &theft, Some(h))
-        .await;
+    let verdict = settled(&s, &judge, &theft, h).await;
     assert_eq!(verdict, Some(false), "a spend no reading builds");
 }
 
@@ -965,9 +970,116 @@ async fn a_pledge_the_chain_does_not_answer_for_is_no_verdict() {
         .collect();
     let judge = s.net.node(77).await;
     s.net.chain.unread.lock().unwrap().extend(&pledges);
-    let verdict = judge.node.confiscation_verdict(&s.id, &tx, Some(h)).await;
+    super::armers::forget_pledge_verdicts();
+    let verdict = settled(&s, &judge, &tx, h).await;
     s.net.chain.unread.lock().unwrap().clear();
     assert_eq!(verdict, None, "unread");
-    let verdict = judge.node.confiscation_verdict(&s.id, &tx, Some(h)).await;
+    let verdict = settled(&s, &judge, &tx, h).await;
     assert_eq!(verdict, Some(true), "read again");
+}
+
+/// What judging a theft costs under the most outcomes entries can have, with `arms` that count in all of
+/// them: run it with --release --ignored --nocapture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn the_cost_of_the_most_outcomes() {
+    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+    let net = TestNet::new(1010).await;
+    let members: Vec<(Keypair, String)> = (10..17).map(|i| (kp(i), "cd".repeat(32))).collect();
+    let c = with_vault(&net, &kp(1), "bcrt1qcost", &members, 1000, RES, COL);
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let lvs = c.updates.len() as u64 - 1;
+    let enters = |by: &Keypair, accused: Option<&Keypair>| {
+        let proof = accused.map(|a| FraudProof {
+            proof_type: FraudProofType::UncreditedOnchainPayment,
+            accused: a.public_key().to_string(),
+            ledger_id: hex::encode([0x0b; 32]),
+            evidence: FraudEvidence::UncreditedMigration {
+                source_notice_update: String::new(),
+                source_qb_update: "00".into(),
+                proof_update: String::new(),
+                confirmed_at_block_hash: [1; 32],
+                source_chain: Vec::new(),
+            },
+        });
+        let reason = match accused {
+            Some(_) => "uncredited_onchain_payment",
+            None => "quorum_expired",
+        };
+        let mut f = c.clone();
+        let enter = LedgerOperation::DisputeEnter {
+            last_valid_sequence: lvs,
+            reason: reason.into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: proof.as_ref().map(|p| p.proof_hash()),
+            fraud_proof: proof.map(|proof| {
+                let (embedding, causal_chain) = (None, vec![]);
+                let b = FraudBroadcast {
+                    proof,
+                    embedding,
+                    causal_chain,
+                };
+                serde_json::to_string(&b).unwrap()
+            }),
+        };
+        f.push(by, enter, 1001, &[]);
+        let own = bitcoin::ScriptBuf::new_p2tr(&secp, by.x_only_public_key().0, None);
+        let coin = net.chain.fund_at(900, own, 50_000_000);
+        let arm = LedgerOperation::DisputeArmed {
+            armed_block: 1002,
+            commitment_hash: [by.public_key().serialize()[5]; 20],
+            target_reserves: "t".into(),
+            replacement_collateral: Some(deposits_core::messages::ReplacementCollateral {
+                txid: coin.txid.to_byte_array(),
+                vout: coin.vout,
+                amount: 50_000_000,
+            }),
+            rearm_round: None,
+        };
+        f.push(by, arm, 1002, &[]);
+        f.updates.split_off(c.updates.len())
+    };
+    let config = deposits_core::ruleset::lookup(deposits_core::ruleset::CURRENT).unwrap();
+    let mut theft = net.chain.confirmed().pop().unwrap().0;
+    theft.input[0].previous_output = (c.ops().iter())
+        .find_map(|o| match o {
+            LedgerOperation::QuorumBegin {
+                new_outpoint_txid,
+                new_outpoint_vout,
+                ..
+            } => Some(OutPoint::new(
+                bitcoin::Txid::from_byte_array(*new_outpoint_txid),
+                *new_outpoint_vout,
+            )),
+            _ => None,
+        })
+        .unwrap();
+    let tier = (config.tier_config_factory)(8, 1000).tiers[0].timelock_blocks;
+    theft.lock_time = bitcoin::absolute::LockTime::from_consensus(tier);
+    for strangers in 0..=8u8 {
+        let mut ups = c.updates.clone();
+        for i in 0..7 {
+            ups.extend(enters(&members[i].0, Some(&members[(i + 1) % 7].0)));
+        }
+        for i in 0..strangers {
+            ups.extend(enters(&kp(150 + i), None));
+        }
+        let grounds = super::armers::GroundsVerdicts::pure(&ups);
+        let readings = grounds.readings(&ups, None);
+        let t = std::time::Instant::now();
+        let mut last = String::new();
+        for g in &readings {
+            use super::confiscation_rebuild::rebuild_matching;
+            let net_ = bitcoin::Network::Regtest;
+            last = rebuild_matching(&*net.chain, &c.id, &ups, net_, &theft, Some(1010), g)
+                .unwrap_err();
+        }
+        eprintln!(
+            "COST {strangers} strangers: {} readings in {:?}; {}",
+            readings.len(),
+            t.elapsed(),
+            &last[..last.len().min(120)]
+        );
+    }
 }

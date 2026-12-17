@@ -809,6 +809,12 @@ fn cache() -> &'static Mutex<HashMap<VerdictKey, Option<String>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Ask the chain of every pledge again.
+#[cfg(test)]
+pub(crate) fn forget_pledge_verdicts() {
+    cache().lock().unwrap().clear();
+}
+
 /// Split `armers` by the cut against `required` sats.
 pub fn split(
     chain: &dyn ChainBackend,
