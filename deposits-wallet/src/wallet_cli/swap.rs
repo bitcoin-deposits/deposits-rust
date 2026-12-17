@@ -9,19 +9,14 @@
 use super::WalletRequests;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::tlv::TlvDecode;
-use deposits_core::types::{compute_deposit_id, TransferFeeSchedule};
+use deposits_core::types::compute_deposit_id;
 use deposits_nostr::{SwapAdvertisement, SwapRequest, SwapResponse};
 
-use super::{derive_secret_key, derive_secret_key_at_index, parse_config, NostrTransportBuilder};
+use super::{
+    derive_secret_key, derive_secret_key_at_index, ledger_fee, parse_config, Bill, NostrTransportBuilder,
+};
 
 // ────────────────────────── HTLC execution helpers ──────────────────────────
-
-fn default_operator_fee(amount_msats: u64) -> u64 {
-    let sched = TransferFeeSchedule::default();
-    sched
-        .fixed_msats
-        .saturating_add(amount_msats.saturating_mul(sched.rate_bps as u64) / 10_000)
-}
 
 /// Configure the transport's response filter to cover both swap legs.
 /// Must be called BEFORE any send_ledger_request on either ledger — the
@@ -38,7 +33,8 @@ fn configure_swap_response_filter(
     transport.clear_response_subscription();
 }
 
-/// Submit a TransferLock via the operator. Returns the transfer_id.
+/// Submit a TransferLock via the operator. Returns the transfer_id. `bill`: what it may cost us, where
+/// another named the price.
 async fn submit_transfer_lock(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
@@ -50,6 +46,7 @@ async fn submit_transfer_lock(
     completion_script: &str,
     timeout_height: u32,
     op_expiry: u32,
+    bill: Option<&Bill<'_>>,
 ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     use bitcoin::secp256k1::rand::rngs::OsRng;
     use bitcoin::secp256k1::rand::RngCore;
@@ -74,8 +71,11 @@ async fn submit_transfer_lock(
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, source_sk)
-        .ok_or("sign_op failed: unsignable variant")?;
+    let signed = match bill {
+        Some(bill) => bill.sign(proto, source_sk)?,
+        None => deposits_core::signing::sign_op(proto, source_sk)
+            .ok_or("sign_op failed: unsignable variant")?,
+    };
     let signature_bytes = match &signed {
         deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
             witness.stack[0].clone()
@@ -807,7 +807,11 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         "  Fee: {} msats, timeouts: left +{} / right +{} blocks",
         resp.fee_msats, resp.timeout_left_blocks, resp.timeout_right_blocks
     );
-    super::fee_allowed("the maker", resp.fee_msats, amount_msats)?;
+    let right_amount = amount_msats.saturating_add(resp.fee_msats);
+    let right_operator_fee = ledger_fee(right_amount);
+    let asked = [("the maker", resp.fee_msats), ("the ledger", right_operator_fee)];
+    let bill = Bill { payment: amount_msats, arrives: amount_msats, asked: &asked };
+    bill.allowed(right_amount.saturating_add(right_operator_fee))?;
     super::lock_allowed("the maker", resp.timeout_right_blocks.into())?;
     let maker_dest_hex = resp
         .maker_dest_deposit_id
@@ -849,11 +853,9 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     // ── 2/3: lock on our source ledger ──
     println!(
         "[2/3] locking {} sats on our source ledger ({}...)",
-        (amount_msats + resp.fee_msats) / 1000,
+        right_amount / 1000,
         &from_ledger[..12]
     );
-    let right_amount = amount_msats.saturating_add(resp.fee_msats);
-    let right_operator_fee = default_operator_fee(right_amount);
     let clock = super::clock(&transport, &from_ledger, &from_deposit_id).await?;
     let right_timeout = clock.tip.saturating_add(resp.timeout_right_blocks);
 
@@ -870,6 +872,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         &completion_script,
         right_timeout,
         clock.op_expiry,
+        Some(&bill),
     )
     .await?;
     println!("      locked: {}...", &hex::encode(right_transfer_id)[..16]);
@@ -1256,7 +1259,7 @@ async fn execute_maker_swap(
         .await
         .map_err(|e| format!("left leg: {}", e))?;
     let left_timeout = clock.tip.saturating_add(timeout_left_blocks);
-    let left_operator_fee = default_operator_fee(req.amount_msats);
+    let left_operator_fee = ledger_fee(req.amount_msats);
 
     let left_transfer_id = submit_transfer_lock(
         transport,
@@ -1269,6 +1272,7 @@ async fn execute_maker_swap(
         &completion_script,
         left_timeout,
         clock.op_expiry,
+        None,
     )
     .await
     .map_err(|e| format!("lock left: {}", e))?;

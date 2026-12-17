@@ -809,8 +809,11 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let fee_in = fee(src_entry.fee_in_fixed_msats, src_entry.fee_in_rate_bps);
     let fee_out = fee(dst_entry.fee_out_fixed_msats, dst_entry.fee_out_rate_bps);
     let route_fee = fee_in.saturating_add(fee_out);
-    super::fee_allowed("the courier", route_fee, amount_msats)?;
     let forward = amount_msats.saturating_sub(route_fee);
+    let operator_fee = super::ledger_fee(amount_msats);
+    let asked = [("the courier", route_fee), ("the ledger", operator_fee)];
+    let bill = super::Bill { payment: amount_msats, arrives: forward, asked: &asked };
+    bill.allowed(amount_msats.saturating_add(operator_fee))?;
 
     println!("  Courier: {}...", &courier.agent_pubkey[..16]);
     println!(
@@ -945,16 +948,6 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let block_height = clock.tip;
     let timeout = block_height + 288;
 
-    // Operator's per-transfer fee matches the default schedule stored on the
-    // deposit at make_offer time. Advertisements don't always carry it, so
-    // compute it the same way `send` does.
-    let operator_fee = {
-        let default = deposits_core::types::TransferFeeSchedule::default();
-        default
-            .fixed_msats
-            .saturating_add(amount_msats.saturating_mul(default.rate_bps as u64) / 10_000)
-    };
-
     // Leg 1 lock: HTLC uses sha256(H) against the hash both legs commit to;
     // PTLC uses pointlock(P_b) where P_b = P + T is the wallet-computed
     // blinded point.
@@ -984,8 +977,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &from_secret)
-        .ok_or("sign_op failed: unsignable variant")?;
+    let signed = bill.sign(proto, &from_secret)?;
     let signature_bytes = match &signed {
         deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
             witness.stack[0].clone()
@@ -1563,7 +1555,6 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     let fee_msats = match quoted_total {
         Some(total) => {
             let buffered = total.saturating_add(total / 5);
-            super::fee_allowed("the operator's estimate of the Lightning route", buffered, amount_msats)?;
             println!(
                 "  Quote: ~{} msats routing+margin (+20% buffer = {})",
                 total, buffered
@@ -1595,8 +1586,9 @@ pub async fn pay_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &keypair.secret_key())
-        .ok_or("InvoiceLock failed to sign — translation returned None")?;
+    let asked = [("the Lightning route, as the operator estimates it", fee_msats)];
+    let bill = super::Bill { payment: amount_msats, arrives: amount_msats, asked: &asked };
+    let signed = bill.sign(proto, &keypair.secret_key())?;
     let witness = match &signed {
         deposits_core::messages::LedgerOperation::InvoiceLock { witness, .. } => witness.clone(),
         _ => unreachable!("sign_op preserved the variant"),
@@ -2701,7 +2693,6 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .ok_or("Missing bridge_deposit_id")?
         .to_string();
     let service_fee = result["service_fee_msats"].as_u64().unwrap_or(0);
-    super::fee_allowed("the bridge", service_fee, invoice_msats)?;
     let min_lock_window = result["min_lock_window_blocks"].as_u64().unwrap_or(18);
     let min_lock_window = super::lock_allowed("the bridge", min_lock_window)?;
 
@@ -2712,19 +2703,17 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
             .map_err(|_| "bridge_deposit_id must be 16 bytes (32 hex chars)")?
     };
 
-    let amount_msats = invoice_msats + service_fee;
+    let amount_msats = invoice_msats.saturating_add(service_fee);
     println!(
         "  invoice {} msats + bridge service fee {} = lock {} msats",
         invoice_msats, service_fee, amount_msats
     );
 
     // Operator transfer fee (separate from the bridge's service fee).
-    let fee_msats = {
-        let default = deposits_core::types::TransferFeeSchedule::default();
-        default
-            .fixed_msats
-            .saturating_add(amount_msats.saturating_mul(default.rate_bps as u64) / 10_000)
-    };
+    let fee_msats = super::ledger_fee(amount_msats);
+    let asked = [("the bridge", service_fee), ("the ledger", fee_msats)];
+    let bill = super::Bill { payment: invoice_msats, arrives: invoice_msats, asked: &asked };
+    bill.allowed(amount_msats.saturating_add(fee_msats))?;
 
     // Timeout: the bridge refuses locks closing sooner than its minimum
     // window past the LN tip; pad a little so propagation can't undercut it.
@@ -2754,8 +2743,7 @@ pub async fn bridge_pay(args: &[String]) -> Result<(), Box<dyn std::error::Error
         witness: deposits_core::types::DescriptorWitness::new(),
         commitment: None,
     };
-    let signed = deposits_core::signing::sign_op(proto, &src_sk)
-        .ok_or("sign_op failed: unsignable variant")?;
+    let signed = bill.sign(proto, &src_sk)?;
     let signature_bytes = match &signed {
         deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
             witness.stack[0].clone()

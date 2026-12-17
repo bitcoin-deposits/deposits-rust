@@ -485,33 +485,72 @@ pub fn save_deposit_key_index(
 pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// See [`explorer_tip`].
 static ESPLORA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-/// `--max-fee`, in sats. See [`fee_within`].
+/// `--max-fee`, in sats. See [`Bill`].
 static MAX_FEE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
-/// What somebody else asks for carrying `amount_msats` (a courier, a bridge, a swap's maker, an
-/// operator's estimate of a Lightning route), or why it is not paid. Each names its own fee, and some
-/// are found by an advertisement anyone can publish: past 5% (or 10 sats, for a small payment) the user
-/// has to allow it with `--max-fee`.
-pub fn fee_within(whose: &str, fee_msats: u64, amount_msats: u64, max_sats: Option<u64>) -> Result<(), String> {
-    let most = match max_sats {
-        Some(sats) => sats.saturating_mul(1000),
-        None => (amount_msats / 20).max(10_000),
-    };
-    if fee_msats <= most {
-        return Ok(());
-    }
-    let sats = fee_msats.div_ceil(1000);
-    Err(format!(
-        "nothing sent: {whose} asks {sats} sats for {} sats, and the most allowed is {}. \
-         --max-fee {sats} allows it.",
-        amount_msats / 1000,
-        most / 1000
-    ))
+/// What a payment through others costs, to be held against what the user allowed. A courier, a bridge, a
+/// swap's maker and an operator's estimate of a Lightning route each name their own fee, and some are
+/// found by an advertisement anyone can publish.
+pub struct Bill<'a> {
+    /// What the user said to pay, and what of it reaches whom it is for, in msats.
+    pub payment: u64,
+    pub arrives: u64,
+    /// Who asks what, for the user to read.
+    pub asked: &'a [(&'a str, u64)],
 }
 
-/// [`fee_within`], going by the `--max-fee` this run was given.
-pub fn fee_allowed(whose: &str, fee_msats: u64, amount_msats: u64) -> Result<(), String> {
-    fee_within(whose, fee_msats, amount_msats, MAX_FEE.get().copied())
+impl Bill<'_> {
+    /// Whether `leaves`, all that is taken from our deposit, is within bounds: past what arrives it may
+    /// be 5% of the payment (or 10 sats, for a small one), or `max_sats` in all.
+    pub fn within(&self, leaves: u64, max_sats: Option<u64>) -> Result<(), String> {
+        let cost = leaves.saturating_sub(self.arrives);
+        let most = match max_sats {
+            Some(sats) => sats.saturating_mul(1000),
+            None => (self.payment / 20).max(10_000),
+        };
+        if cost <= most {
+            return Ok(());
+        }
+        let sats = |msats: u64| msats.div_ceil(1000);
+        let asked: Vec<_> = (self.asked.iter()).map(|(who, fee)| format!("{} for {who}", sats(*fee))).collect();
+        Err(format!(
+            "nothing sent: to pay {} sats would cost {} sats ({}), and the most allowed is {}. \
+             --max-fee {} allows it.",
+            self.payment / 1000,
+            sats(cost),
+            asked.join(", "),
+            most / 1000,
+            sats(cost)
+        ))
+    }
+
+    /// [`Bill::within`], by the `--max-fee` this run was given.
+    pub fn allowed(&self, leaves: u64) -> Result<(), String> {
+        self.within(leaves, MAX_FEE.get().copied())
+    }
+
+    /// Sign `op` if what it takes from our deposit is allowed. What is signed is what counts: a quote is
+    /// only words.
+    pub fn sign(
+        &self,
+        op: deposits_core::messages::LedgerOperation,
+        key: &SecretKey,
+    ) -> Result<deposits_core::messages::LedgerOperation, String> {
+        use deposits_core::messages::LedgerOperation as Op;
+        let leaves = match &op {
+            Op::TransferLock { amount, fee, .. } => amount.saturating_add(*fee),
+            Op::InvoiceLock { amount, fee, .. } => amount.saturating_add(fee.unwrap_or(0)),
+            _ => return Err("no payment through others".into()),
+        };
+        self.allowed(leaves)?;
+        deposits_core::signing::sign_op(op, key).ok_or_else(|| "sign_op failed: unsignable variant".into())
+    }
+}
+
+/// The ledger's own fee for a transfer of `msats`, by the schedule deposits are opened under.
+pub fn ledger_fee(msats: u64) -> u64 {
+    let fee = deposits_core::types::TransferFeeSchedule::default();
+    (fee.fixed_msats).saturating_add(msats.saturating_mul(fee.rate_bps as u64) / 10_000)
 }
 
 /// The longest another party may have our money locked for a payment: a week of blocks.
@@ -866,19 +905,43 @@ pub fn verify_quorum_membership(view: &view::LedgerView, cosigner_pubkey: &Publi
 
 #[cfg(test)]
 mod fee_tests {
-    use super::{fee_within, lock_allowed};
+    use super::{ledger_fee, lock_allowed, Bill};
 
     #[test]
     fn no_one_names_a_fee_the_user_did_not_allow() {
         // what a stranger's bridge asked of the web wallet: 981,000 sats to pay 1,000
-        let why = fee_within("the bridge", 980_000_000, 1_000_000, None).unwrap_err();
-        assert!(why.contains("--max-fee 980000") && why.contains("nothing sent"), "{why}");
-        assert!(fee_within("x", 50_000_000, 1_000_000_000, None).is_ok());
-        assert!(fee_within("x", 50_000_001, 1_000_000_000, None).is_err());
-        assert!(fee_within("x", 10_000, 1_000, None).is_ok() && fee_within("x", 10_001, 1_000, None).is_err());
-        assert!(fee_within("x", 980_000_000, 1_000_000, Some(980_000)).is_ok());
-        assert!(fee_within("x", 1, 1_000_000_000, Some(0)).is_err());
-        assert!(fee_within("x", u64::MAX, u64::MAX, None).is_err());
+        let bill = |payment, arrives| Bill { payment, arrives, asked: &[("the bridge", 980_000_000), ("the ledger", 1_962_002)] };
+        let why = bill(1_000_000, 1_000_000).within(982_962_002, None).unwrap_err();
+        assert!(why.contains("980000 for the bridge, 1963 for the ledger") && why.contains("--max-fee 981963"), "{why}");
+        assert!(bill(1_000_000, 1_000_000).within(982_962_002, Some(981_963)).is_ok());
+        assert!(bill(1_000_000, 1_000_000).within(982_962_002, Some(981_961)).is_err());
+        // 5% in all, however it is split
+        let all = |leaves| bill(1_000_000_000, 1_000_000_000).within(leaves, None).is_ok();
+        assert!(all(1_050_000_000) && !all(1_050_000_001));
+        // a courier takes its fee out of the payment: less arrives
+        assert!(bill(1_000_000_000, 950_000_000).within(1_000_000_000, None).is_ok());
+        assert!(bill(1_000_000_000, 950_000_000).within(1_000_000_000 + ledger_fee(1_000_000_000), None).is_err());
+        assert!(bill(1_000, 1_000).within(11_000, None).is_ok() && bill(1_000, 1_000).within(11_001, None).is_err());
+        assert!(bill(1_000, 0).within(u64::MAX, None).is_err() && bill(1_000, 1_000).within(1_001, Some(0)).is_err());
+    }
+
+    /// What is signed decides, whatever was quoted.
+    #[test]
+    fn nothing_dearer_is_signed() {
+        use deposits_core::messages::LedgerOperation as Op;
+        let key = super::SecretKey::from_slice(&[7; 32]).unwrap();
+        let lock = |amount, fee| Op::TransferLock {
+            transfer_nonce: [0; 32], source_deposit_id: [0; 16], destination_deposit_id: [1; 16], amount, fee,
+            completion_script: format!("sha256({})", "ab".repeat(32)), timeout_height: 9, transfer_id: [0; 32], nonce: 1,
+            expiry: 9, witness: deposits_core::types::DescriptorWitness::new(), commitment: None,
+        };
+        let bill = Bill { payment: 1_000_000, arrives: 1_000_000, asked: &[] };
+        assert!(bill.sign(lock(1_040_000, 10_000), &key).is_ok());
+        assert!(bill.sign(lock(1_040_000, 10_001), &key).is_err());
+    }
+
+    #[test]
+    fn no_one_has_our_money_locked_for_months() {
         assert_eq!(lock_allowed("x", 1008), Ok(1008));
         assert!(lock_allowed("x", 1009).is_err() && lock_allowed("x", 1 << 32).is_err());
     }
