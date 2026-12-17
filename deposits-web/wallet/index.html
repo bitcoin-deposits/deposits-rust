@@ -648,6 +648,7 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from './vendor/noble-hashes-utils
 import * as secp from './vendor/noble-secp256k1.js';
 import { schnorr } from './vendor/noble-curves-secp256k1.js';
 import * as dep17 from './vendor/dep17.js';
+import { readCustody } from './vendor/custody.js';
 import qrcode from './vendor/qrcode-generator.js';
 import jsQR from './vendor/jsqr.js';
 import { WORDLIST } from './vendor/bip39-english.js';
@@ -1124,6 +1125,9 @@ if (typeof window !== 'undefined' &&
     // Live-drill surface (tests/browser/bridge-live.spec.mjs): drive the
     // DEP-10 bridge flows against a real cluster + bridge daemon.
     connect: () => connect(),
+    // Whose a ledger is (tests/browser/custody.spec.mjs).
+    ledgerResponders: (id) => ledgerResponders(id),
+    ledgerUnverified: (id) => window._ledgerUnverified[id],
     socketsConnected: () => sockets.filter((s) => s.connected).length,
     syncAll: () => syncAll(),
     discoverBridges: (l) => discoverBridges(l),
@@ -1535,7 +1539,7 @@ async function verifyCosignature(tag, signingData, memberLedgerHash, signature, 
 // delegate cannot make, and the cosignature must be over the same terms and that signature.
 // A range the operator did not sign for, or an ended offer (`height`, 0 when unknown), is refused.
 // `crypto` is { sha256, verify(signature, hash, xOnlyKey), bytes(hex) }.
-function offerFault(r, { ledgerId, depositIdHex, operator, minSats, maxSats, height }, crypto) {
+function offerFault(r, { ledgerId, depositIdHex, operator, members, minSats, maxSats, height }, crypto) {
   const { sha256, verify, bytes } = crypto;
   const text = s => new TextEncoder().encode(s);
   const le = (n, size) => { const b = new Uint8Array(size); let v = BigInt(n); for (let i = 0; i < size; i++) { b[i] = Number(v & 255n); v >>= 8n; } return b; };
@@ -1554,8 +1558,9 @@ function offerFault(r, { ledgerId, depositIdHex, operator, minSats, maxSats, hei
   if (!hex('operator_signature', 64) || !signed(r.operator_signature, digest, operator)) return "its operator's signature is missing or does not verify";
   if (r.min_sats > minSats || r.max_sats < maxSats) return `its operator signed for ${r.min_sats} to ${r.max_sats} sats, not what was asked for`;
   if (height && r.deadline_block <= height) return `it ended at block ${r.deadline_block}`;
-  if (r.cosign_signature === undefined && r.cosigner_pubkey === undefined && !r.cosign_required) return null;
+  if (r.cosign_signature === undefined && r.cosigner_pubkey === undefined && !r.cosign_required && !(members && members.length)) return null;
   if (!hex('cosign_signature', 64) || !hex('cosigner_pubkey', 33) || !hex('cosigner_ledger_hash', 32)) return 'its cosignature is malformed';
+  if (members && !members.includes(r.cosigner_pubkey.toLowerCase())) return "its cosigner is not in the ledger's quorum";
   const cosigned = tagged('deposits/offer_cosign/v2', [digest, bytes(operator).slice(1), bytes(r.operator_signature), bytes(r.cosigner_ledger_hash)]);
   return signed(r.cosign_signature, cosigned, r.cosigner_pubkey) ? null : 'its cosignature does not verify';
 }
@@ -1779,12 +1784,11 @@ function handleRelayMessage(data, sock) {
 // sees; and an advertisement is whatever anyone published under a ledger's tag. So an answer
 // counts only from the ledger's operator, and this wallet has to know who that is.
 //
-// What it can prove without the ledger's chain: who OPENED the ledger. The ledger id is
-// SHA256(operator key || reserves id || genesis block), so a LedgerOpen whose three fields hash
-// to the id names the opener, whoever published it. It does NOT check the chain after that
-// (hashes, cosignatures, a later custody change): balances and history shown here are the
-// operator's word, and an update seen on a relay is marked unverified. A ledger whose
-// LedgerOpen the relays do not return is UNVERIFIED and is sent no request that moves value.
+// It reads that off the updates that decide whose the ledger is (vendor/custody.js, DEP-04 "Reading
+// a long ledger", PROPOSED): each signed by its operator and cosigned by the quorum in force before
+// it, from the LedgerOpen that derives the ledger's id. Payments are not checked: balances and
+// history shown here are the operator's word, and an update seen on a relay is marked unverified.
+// A ledger that cannot be read so is UNVERIFIED and is sent no request that moves value.
 
 function verifyNostrEvent(ev) {
   try {
@@ -1793,34 +1797,9 @@ function verifyNostrEvent(ev) {
   } catch { return false; }
 }
 
-window._ledgerOpeners = {};    // ledgerId -> the opener's 33-byte key (hex), once proven
+window._ledgerCustody = {};    // ledgerId -> what readCustody returned last
 window._ledgerResponders = {}; // ledgerId -> { at, who }
 window._ledgerUnverified = {}; // ledgerId -> why `who` is null
-
-async function ledgerOpener(ledgerId) {
-  if (window._ledgerOpeners[ledgerId]) return window._ledgerOpeners[ledgerId];
-  let events = [];
-  try { events = await fetchEvents({ kinds: [9100], '#d': [ledgerTag(ledgerId)], '#n': ['0'] }, 5000); } catch {}
-  for (const ev of events) {
-    try {
-      const raw = Uint8Array.from(atob(ev.content), c => c.charCodeAt(0));
-      const msg = parseTlv(raw).find(r => r.type === 8)?.value;      // MESSAGE
-      if (!msg) continue;
-      const fields = parseTlv(msg);
-      const get = (t) => fields.find(r => r.type === t)?.value;
-      const op = get(56), reserves = get(58), genesis = get(96);     // LedgerOpen's operator_id, reserves_id, genesis_block
-      if (!op || op.length !== 33 || !reserves || !genesis || genesis.length !== 4) continue;
-      const pre = new Uint8Array(33 + reserves.length + 4);
-      pre.set(op, 0); pre.set(reserves, 33);
-      pre.set([genesis[3], genesis[2], genesis[1], genesis[0]], 33 + reserves.length); // big-endian on the wire, little-endian in the id
-      if (bytesToHex(sha256(pre)) === ledgerId) {
-        window._ledgerOpeners[ledgerId] = bytesToHex(op);
-        return window._ledgerOpeners[ledgerId];
-      }
-    } catch {}
-  }
-  return null;
-}
 
 // DEP-04 Delegated responders: whether `delegation` (carried in a response) is the operator's
 // signed statement (a Nostr event, kind 9115, tags d = the ledger id, p = the delegate's
@@ -1840,34 +1819,31 @@ function delegationNames(delegation, operatorX, ledgerId, delegateX, now) {
   } catch { return false; }
 }
 
-// The x-only keys whose answer about `ledgerId` counts (its opener's, and the delegate named by
-// an advertisement the opener signed), with that advertisement; or null when unverified.
+// The x-only keys whose answer about `ledgerId` counts (its operator's, and the delegate named by
+// an advertisement the operator signed), with that advertisement, the operator and the members of the
+// quorum; or null when unverified.
 async function ledgerResponders(ledgerId) {
   const cached = window._ledgerResponders[ledgerId];
   if (cached && Date.now() - cached.at < 60000) return cached.who;
-  let opener = await ledgerOpener(ledgerId);
+  // Two callers at once share one reading.
+  const reading = (window._ledgerReading ||= {});
+  return reading[ledgerId] ||= readResponders(ledgerId).finally(() => { delete reading[ledgerId]; });
+}
+
+async function readResponders(ledgerId) {
+  const custody = await readCustody(ledgerId, f => fetchEvents(f, 20000), window._ledgerCustody[ledgerId]);
+  window._ledgerCustody[ledgerId] = custody;
+  window._ledgerUnverified[ledgerId] = custody.why;
   let who = null;
-  window._ledgerUnverified[ledgerId] = opener ? null : 'no LedgerOpen that derives its id is on the relays, so its operator is not known';
-  if (opener) {
-    // A DisputeAcquire (tag t = 55) moves a ledger to the member that won it, and this wallet does
-    // not read the chain that would prove to whom. The opener is then not taken for the operator.
-    // Anyone can publish one, so anyone can make a ledger unusable here; none is trusted for it.
-    const moved = await fetchEvents({ kinds: [9100], '#d': [ledgerTag(ledgerId)], '#t': ['55'], limit: 1 }, 5000);
-    if (moved.length || !moved.whole) {
-      window._ledgerUnverified[ledgerId] = moved.length
-        ? 'the relays show a DisputeAcquire on it: it may have passed from its opener to a member of its quorum, and this wallet cannot tell to whom'
-        : 'the relays did not say whether it has changed hands';
-      opener = null;
-    }
-  }
-  if (opener) {
-    const x = opener.slice(2);
-    who = { opener, keys: [x], ad: null };
+  if (custody.read) {
+    const { operator, members } = custody.read;
+    const x = operator.slice(2);
+    who = { operator, members, keys: [x], ad: null };
     try {
       const evs = await fetchEvents({ kinds: [39100], authors: [x], '#d': [ledgerId, ledgerTag(ledgerId)] }, 5000);
       const own = evs.filter(e => e.pubkey === x && verifyNostrEvent(e)).sort((a, b) => b.created_at - a.created_at)[0];
       const ad = own ? JSON.parse(own.content) : null;
-      if (ad && ad.operator_pubkey === opener && ad.ledger_id === ledgerId) {
+      if (ad && ad.operator_pubkey === operator && ad.ledger_id === ledgerId) {
         who.ad = ad;
         if (ad.delegate_pubkey && ad.delegate_pubkey.length === 66 && !who.keys.includes(ad.delegate_pubkey.slice(2))) {
           who.keys.push(ad.delegate_pubkey.slice(2));
@@ -1875,7 +1851,7 @@ async function ledgerResponders(ledgerId) {
       }
     } catch {}
   }
-  window._ledgerResponders[ledgerId] = { at: Date.now(), who };
+  if (who) window._ledgerResponders[ledgerId] = { at: Date.now(), who };
   return who;
 }
 
@@ -1999,7 +1975,7 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
   if (!who) log(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED (${window._ledgerUnverified[ledgerId]}): the answer to ${action} is whoever's that sends one`, 'error');
   // The operator's own advertisement; for an unverified ledger, whatever one was discovered.
   const ad = who ? who.ad : (window._discoveredAds || {})[ledgerId];
-  const operatorPubkey = who ? who.opener : ad?.operator_pubkey;
+  const operatorPubkey = who ? who.operator : ad?.operator_pubkey;
   const messagingPubkey = (ad?.delegate_pubkey && ad.delegate_pubkey.length > 0)
     ? ad.delegate_pubkey
     : operatorPubkey;
@@ -3611,21 +3587,19 @@ function logCreditDepth(r) {
 // DEP-10: the operator signs an offer and a member of the ledger's quorum cosigns it; the answer
 // that carries it is only the word of whoever holds the operator's messaging key. An address is
 // not shown unless the operator signed it for this deposit and this range, and the cosignature,
-// when there is one, verifies. The operator is the ledger's opener, proven from its LedgerOpen:
-// this wallet does not read the chain, so for a ledger that has changed hands it takes no offer,
-// and it CANNOT check that the cosigner sits in the ledger's quorum: that is said, not hidden.
+// of a member of the ledger's quorum, verifies. Only a ledger with no quorum needs no cosignature.
 async function offerAddressUsable(r, deposit, params) {
   const who = await ledgerResponders(deposit.ledger_id);
   const fault = !who ? `the ledger's operator is not known: ${window._ledgerUnverified[deposit.ledger_id]}` : offerFault(r, {
     ledgerId: deposit.ledger_id, depositIdHex: bytesToHex(computeDepositIdFromDescriptor(params.descriptor)),
-    operator: who.opener, minSats: params.min_sats, maxSats: params.max_sats, height: cachedBlockHeight || 0,
+    operator: who.operator, members: who.members, minSats: params.min_sats, maxSats: params.max_sats, height: cachedBlockHeight || 0,
   }, { sha256, verify: (sig, hash, key) => schnorr.verify(sig, hash, key), bytes: hexToBytes });
   if (fault) {
     log(`Offer refused (${fault}): its funding address is NOT shown. Do not pay an address from this answer.`, 'error');
     return false;
   }
   if (r.cosign_signature) {
-    log(`Offer signed by its operator and cosigned by ${r.cosigner_pubkey.slice(0, 12)}...; UNVERIFIED that this key is in the ledger's quorum (this wallet does not read the chain)`, 'error');
+    log(`Offer signed by its operator and cosigned by ${r.cosigner_pubkey.slice(0, 12)}..., a member of the ledger's quorum`);
   } else {
     log('This offer carries NO cosignature: its operator signed it, and nobody else answers for it', 'error');
   }

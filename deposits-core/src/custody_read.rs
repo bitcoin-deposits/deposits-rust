@@ -662,6 +662,38 @@ pub fn lock_of(
     found
 }
 
+/// Whether `u` is the `LedgerOpen` that derives `ledger_id`.
+pub fn opens(u: &SignedLedgerUpdate, ledger_id: &str) -> bool {
+    u.sequence_number == 0
+        && crate::chain::ledger_open_of(std::slice::from_ref(u), ledger_id).is_some()
+}
+
+/// The keys that may have written custody updates of the ledger, as `read` (authentic updates) names
+/// them: its opener and everyone any of them seated.
+pub fn seated_by<'a>(
+    read: impl Iterator<Item = &'a SignedLedgerUpdate>,
+    ledger_id: &str,
+) -> std::collections::HashSet<PublicKey> {
+    let mut keys = std::collections::HashSet::new();
+    for u in read {
+        if opens(u, ledger_id) {
+            keys.insert(u.operator_id);
+        }
+        match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::QuorumAddMember { quorum_member, .. }) => {
+                keys.insert(quorum_member);
+            }
+            Ok(LedgerOperation::QuorumBegin {
+                quorum_members, ..
+            }) => {
+                keys.extend(quorum_members.iter().map(|m| m.pubkey));
+            }
+            _ => {}
+        }
+    }
+    keys
+}
+
 /// What a case of `custody_read.json` expects of these functions.
 #[doc(hidden)]
 pub fn vector_result(case: &serde_json::Value) -> serde_json::Value {

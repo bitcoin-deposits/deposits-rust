@@ -751,8 +751,7 @@ impl Custody {
 }
 
 fn opens(s: &SentUpdate, ledger_id: &str) -> bool {
-    s.update.sequence_number == 0
-        && deposits_core::chain::ledger_open_of(std::slice::from_ref(&s.update), ledger_id).is_some()
+    deposits_core::custody_read::opens(&s.update, ledger_id)
 }
 
 /// All that `which` describes and `want` keeps. Where one second holds more than a relay hands out,
@@ -802,23 +801,7 @@ fn senders_of(read: &[SentUpdate], author: &PublicKey) -> Vec<nostr_sdk::PublicK
     senders.into_iter().take(SENDERS).map(|(key, _)| key).collect()
 }
 
-/// The keys that may have written custody updates of the ledger, as `read` names them: its opener and
-/// everyone any of them seated.
+/// Who may have written custody updates of the ledger, as `read` names them.
 fn seated_by(read: &[SentUpdate], ledger_id: &str) -> HashSet<PublicKey> {
-    let mut keys = HashSet::new();
-    for s in read {
-        if opens(s, ledger_id) {
-            keys.insert(s.update.operator_id);
-        }
-        match LedgerOperation::tlv_decode(&s.update.message) {
-            Ok(LedgerOperation::QuorumAddMember { quorum_member, .. }) => {
-                keys.insert(quorum_member);
-            }
-            Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
-                keys.extend(quorum_members.iter().map(|m| m.pubkey));
-            }
-            _ => {}
-        }
-    }
-    keys
+    deposits_core::custody_read::seated_by(read.iter().map(|s| &s.update), ledger_id)
 }

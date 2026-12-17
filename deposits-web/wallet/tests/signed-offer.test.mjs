@@ -37,6 +37,10 @@ test('signed_offer.json', () => {
     assert.match(fault({ operator_signature: c.cosign_signature }), /operator's signature/);
     assert.match(fault({ operator_id: c.cosigner_pubkey }), /does not name/);
     assert.match(fault({}, { operator: c.cosigner_pubkey }), /does not name/);
+    // cosigned by a key the ledger's quorum does not seat, or by nobody where there is a quorum
+    assert.equal(fault({}, { members: [c.cosigner_pubkey] }), null);
+    assert.match(fault({}, { members: [c.operator_id] }), /not in the ledger's quorum/);
+    assert.match(fault({ cosign_required: undefined, cosign_signature: undefined, cosigner_pubkey: undefined }, { members: [c.cosigner_pubkey] }), /malformed/);
     // any term changed after it was signed
     for (const change of [{ funding_address: 'bcrt1qthief' }, { deadline_block: c.deadline_block + 1 }, { max_sats: c.max_sats + 1 },
       { min_sats: c.min_sats - 1 }, { offer_id: flip(c.offer_id) }]) {
@@ -63,10 +67,11 @@ test('offerAddressUsable refuses, and stores nothing', async () => {
   const usable = page.match(/async function offerAddressUsable\([\s\S]*?\n}\n/)[0];
   const c = v.cases[0];
   const answer = { ...c, cosigner_ledger_hash: c.member_ledger_hash, cosign_required: true };
-  const run = async (r, opener = c.operator_id) => {
+  const run = async (r, operator = c.operator_id) => {
     const said = [], stored = [];
     const env = {
-      ledgerResponders: async () => opener && { opener },
+      ledgerResponders: async () => operator && { operator, members: [c.cosigner_pubkey] },
+      window: { _ledgerUnverified: {} },
       computeDepositIdFromDescriptor: () => bytes(c.deposit_id),
       bytesToHex: b => Buffer.from(b).toString('hex'), hexToBytes: bytes, sha256: crypto.sha256, schnorr,
       cachedBlockHeight: c.deadline_block - 1,
@@ -79,8 +84,8 @@ test('offerAddressUsable refuses, and stores nothing', async () => {
   const good = await run(answer);
   assert.deepEqual([good.took, good.stored], [true, 1]);
   const bad = 'f'.repeat(128);
-  for (const [r, opener] of [[{ ...answer, operator_signature: undefined }], [{ ...answer, operator_signature: bad }], [answer, null], [answer, c.cosigner_pubkey]]) {
-    const { took, stored, said } = await run(r, opener === undefined ? c.operator_id : opener);
+  for (const [r, operator] of [[{ ...answer, operator_signature: undefined }], [{ ...answer, operator_signature: bad }], [answer, null], [answer, c.cosigner_pubkey]]) {
+    const { took, stored, said } = await run(r, operator === undefined ? c.operator_id : operator);
     assert.deepEqual([took, stored], [false, 0]);
     assert.match(said, /NOT shown/);
   }
