@@ -70,7 +70,8 @@ async fn recorded_spends() {
             });
             let Some(id) = id else { return Vec::new() };
             let here = net.beside(events).await;
-            super::test_net::uncap(&here.relay);
+            // as real relays do: with all at once, a judge that accused honest signers of six of ten passed
+            super::test_net::cap(&here.relay, 500);
             let judge = here.node(77).await;
             let mut vaults: HashSet<OutPoint> = HashSet::new();
             let updates = judge.node.judge_updates(&id).await.0;

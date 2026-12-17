@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 /// Sequences asked for at once.
 const WINDOW: usize = 200;
+/// A relay whose windows come this fast is asked for whole pages from the start.
+const QUICK: Duration = Duration::from_secs(2);
 /// How long one call reads. The chain of 32,000 events takes some 160 requests.
 const BUDGET: Duration = Duration::from_secs(30);
 /// Ledgers whose chain is kept between calls, the last judged, and how many updates of them together.
@@ -190,7 +192,7 @@ impl Node {
             if !bases.is_empty() {
                 let some: Vec<u64> = bases.into_iter().take(WINDOW).collect();
                 let who = lack.custodians.union(&lack.entrants).copied().collect();
-                let (got, all_read) = self.read_window(ledger_id, &some, &who, late).await;
+                let (got, all_read) = self.read_window(ledger_id, &some, &who, false, late).await;
                 based.extend(some);
                 for u in got {
                     if seen.insert(u.chain_hash()) {
@@ -211,7 +213,10 @@ impl Node {
                     break;
                 }
                 let asked = Instant::now();
-                let (got, all_read) = self.read_window(ledger_id, some, &lack.custodians, late).await;
+                let quick = windows > 0 && asking / windows < QUICK;
+                let (got, all_read) = self
+                    .read_window(ledger_id, some, &lack.custodians, quick, late)
+                    .await;
                 (windows, asking) = (windows + 1, asking + asked.elapsed());
                 if some[0] > lack.last && !got.iter().any(|u| lack.custodians.contains(&u.operator_id)) {
                     nothing_from = some[0];
@@ -262,7 +267,7 @@ impl Node {
                 let (from, to) = (some[0], some[some.len() - 1]);
                 let here = |s: &Vec<u64>| s[0] <= to && s[s.len() - 1] >= from;
                 let who = (open.iter()).filter(|(s, ..)| here(s)).map(|o| o.1).collect();
-                let (got, all_read) = self.read_window(ledger_id, some, &who, late).await;
+                let (got, all_read) = self.read_window(ledger_id, some, &who, false, late).await;
                 for u in got {
                     if seen.insert(u.chain_hash()) {
                         all.push(u.clone());
@@ -305,6 +310,7 @@ impl Node {
         ledger_id: &str,
         some: &[u64],
         who: &HashSet<bitcoin::secp256k1::PublicKey>,
+        quick: bool,
         late: impl Fn() -> bool,
     ) -> (Vec<SignedLedgerUpdate>, bool) {
         let at = |f: nostr_sdk::Filter, seqs: &[u64]| {
@@ -315,6 +321,7 @@ impl Node {
         if !names.is_empty() {
             let by = |f| at(f, some).authors(names.clone());
             let most = super::missed::MOST_OF_ONE;
+            let most = if quick { most.at_once() } else { most };
             if self.walk_updates(ledger_id, by, most, &mut read).await == Walk::Cut {
                 return (read.updates, false);
             }

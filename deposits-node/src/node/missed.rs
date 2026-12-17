@@ -31,6 +31,18 @@ pub(crate) struct Limits {
     pages: u32,
     events: usize,
     bytes: usize,
+    /// How many are asked for first.
+    first: usize,
+}
+
+impl Limits {
+    /// The same, beginning with a whole page: for who has just had one of that relay quickly.
+    pub(super) fn at_once(self) -> Self {
+        Self {
+            first: PAGE,
+            ..self
+        }
+    }
 }
 
 impl From<u32> for Limits {
@@ -39,6 +51,7 @@ impl From<u32> for Limits {
             pages,
             events: usize::MAX,
             bytes: usize::MAX,
+            first: FIRST_PAGE,
         }
     }
 }
@@ -53,6 +66,7 @@ pub(super) const MOST_OF_ONE: Limits = Limits {
     pages: 400,
     events: if cfg!(test) { 2_000 } else { 10_000 },
     bytes: 32_000_000,
+    first: FIRST_PAGE,
 };
 /// Members asked by name whom only a QuorumBegin read in a flood seats. Any member can sign one that
 /// names as many as it likes; those our replica knows are asked first.
@@ -105,10 +119,10 @@ pub(crate) async fn walk_relay(
     let mut here: HashSet<nostr_sdk::EventId> = HashSet::new();
     let mut until: Option<u64> = None;
     let mut end = Walk::Done;
-    let (mut page, mut ceiling) = (FIRST_PAGE, PAGE);
     let mut growing = false;
     let mut bytes = 0;
     let limits = limits.into();
+    let (mut page, mut ceiling) = (limits.first, PAGE);
     for _ in 0..limits.pages {
         let asked = page;
         let mut f = base.clone().limit(asked);
