@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 const KEPT_FOR: Duration = Duration::from_secs(600);
 /// How many updates unfinished walks keep between them: about one of the deepest ledgers.
 const KEPT_UPDATES: usize = 300_000;
+/// A message longer than this is a large one. The longest of 9.3 million on record is 12,944 bytes.
+const LARGE: usize = 16 << 10;
+/// How many bytes of large updates one walk holds, and unfinished walks between them.
+const LARGE_BYTES: usize = 256 << 20;
 /// Pages a walk reads before it counts as deep.
 const SHALLOW_PAGES: u32 = 3;
 /// Deep walks at once, in the node.
@@ -36,10 +40,51 @@ const VERIFY_THREADS: usize = 8;
 struct Read {
     seen: HashSet<EventId>,
     updates: Vec<SignedLedgerUpdate>,
+    /// What the large ones among them take ([`large`]).
+    large: usize,
     dropped: usize,
     pages: u32,
     /// The `until` the next page is asked with.
     next: Option<u64>,
+}
+
+/// The bytes of `u` that count against [`LARGE_BYTES`]: its message's, if it is a large one.
+fn large(u: &SignedLedgerUpdate) -> usize {
+    Some(u.message.len()).filter(|n| *n > LARGE).unwrap_or(0)
+}
+
+/// Leave out of `updates` the largest, until the large ones take `most` bytes or less; and what
+/// they take then.
+///
+/// Anyone can publish under a ledger's tag updates they sign themselves, each up to what a relay
+/// accepts (4 MB), and a walk holds all it reads: the node's memory was theirs to fill. There is no
+/// rule on how large an update may be, so each is read, and only what is held of them is bounded.
+/// The small ones are not: the heaviest ledger on record takes 1.8 GiB of them.
+fn hold_at_most(updates: &mut Vec<SignedLedgerUpdate>, most: usize) -> usize {
+    let mut held: usize = updates.iter().map(large).sum();
+    if held <= most {
+        return held;
+    }
+    let mut by_size: Vec<usize> = (0..updates.len()).collect();
+    by_size.sort_by_key(|i| std::cmp::Reverse(large(&updates[*i])));
+    let mut out = std::collections::HashSet::new();
+    for i in by_size {
+        if held <= most {
+            break;
+        }
+        held -= large(&updates[i]);
+        out.insert(i);
+    }
+    tracing::warn!(
+        "a ledger's large updates on the relay are more than we hold: {} left out",
+        out.len()
+    );
+    let mut at = 0;
+    updates.retain(|_| {
+        at += 1;
+        !out.contains(&(at - 1))
+    });
+    held
 }
 
 pub(crate) struct Walks {
@@ -100,7 +145,8 @@ impl Walks {
         kept.insert(ledger_id.to_string(), (Instant::now(), read));
         kept.retain(|_, (at, _)| at.elapsed() < KEPT_FOR);
         while kept.len() > 1
-            && kept.values().map(|(_, r)| r.updates.len()).sum::<usize>() > KEPT_UPDATES
+            && (kept.values().map(|(_, r)| r.updates.len()).sum::<usize>() > KEPT_UPDATES
+                || kept.values().map(|(_, r)| r.large).sum::<usize>() > LARGE_BYTES)
         {
             let oldest = kept.iter().min_by_key(|(_, (at, _))| *at);
             let Some(oldest) = oldest.map(|(id, _)| id.clone()) else {
@@ -157,8 +203,10 @@ impl Walk<'_> {
         let (verified, dropped) = drop_unverified_off(updates).await;
         let met = (self.below.as_ref()).is_some_and(|b| ids.iter().any(|id| b.seen.contains(id)));
         self.read.seen.extend(ids);
+        self.read.large += verified.iter().map(large).sum::<usize>();
         self.read.updates.extend(verified);
         self.read.dropped += dropped;
+        self.hold_at_most(LARGE_BYTES);
         self.read.pages += 1;
         #[cfg(test)]
         (self.walks.pages_read).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -168,10 +216,20 @@ impl Walk<'_> {
         let below = self.below.take()?;
         self.read.seen.extend(below.seen);
         self.read.updates.extend(below.updates);
+        self.read.large += below.large;
+        self.hold_at_most(LARGE_BYTES);
         self.read.dropped += below.dropped;
         self.read.pages += below.pages;
         self.read.next = below.next;
         self.read.next
+    }
+
+    fn hold_at_most(&mut self, most: usize) {
+        if self.read.large > most {
+            let before = self.read.updates.len();
+            self.read.large = hold_at_most(&mut self.read.updates, most);
+            self.read.dropped += before - self.read.updates.len();
+        }
     }
 
     /// The next page is asked with `until`.
@@ -413,6 +471,25 @@ mod tests {
     }
 
     /// What unfinished walks keep is bounded in size.
+    /// Large updates, a stranger's, leave a walk before any other; the ledger's own stay.
+    #[tokio::test]
+    async fn large_updates_are_held_to_a_bound() {
+        let chain = updates(50);
+        let mut all = chain.clone();
+        for (i, n) in [60_000, 90_000, 70_000, 90_000].into_iter().enumerate() {
+            let mut u = chain[i].clone();
+            u.message = vec![7; n];
+            all.insert(i * 10, u);
+        }
+        let mut held = all.clone();
+        assert_eq!(hold_at_most(&mut held, 310_000), 310_000, "all of them fit");
+        assert_eq!(held, all);
+        assert_eq!(hold_at_most(&mut held, 130_000), 130_000);
+        assert_eq!(held.len(), 52, "the two largest are left out, though equal");
+        assert_eq!(hold_at_most(&mut held, 10), 0);
+        assert_eq!(held, chain, "nothing else is, whatever it takes, and the order stays");
+    }
+
     #[test]
     fn unfinished_walks_keep_a_bounded_number_of_updates() {
         let walks = Walks::default();
