@@ -1143,6 +1143,83 @@ impl Node {
             .is_some_and(|l| l.read().unwrap().state.awaits_custodian_begin())
     }
 
+    /// Our un-armed expiry dispute at the base a punitive one is about to be entered at, taken out
+    /// of its place: one key holds one fork per base, and the punitive `DisputeEnter` stands at its
+    /// sequence. (It was refused there, so whoever had first disputed the lapsed quorum could act on
+    /// no proof, a vault theft included.) An armed one keeps its place and carries the new ground:
+    /// it has a pledge, and nothing supersedes it (DEP-06 "What a yield must say", 4). Put back
+    /// when dropped, unless [`SetAside::fork`] is taken: nothing was entered in its place.
+    fn set_expiry_dispute_aside(&self, ledger_id: &str, base: u64) -> Option<SetAside<'_>> {
+        use deposits_core::types::DisputeState;
+        let key = crate::handler::DepositsHandler::fork_tracking_key(ledger_id, base, &self.node_id);
+        let expiry = |(k, kind): &(String, OwnForkKind)| {
+            *k == key && matches!(kind, OwnForkKind::ExpiryUnarmed | OwnForkKind::ExpiryAnswered)
+        };
+        if !self.our_fork_kinds(ledger_id).iter().any(expiry) {
+            return None;
+        }
+        let fork = self.handler.ledgers.lock().unwrap().get(&key).cloned()?;
+        {
+            // An arm pass may hold it: it signs nothing on it from here on.
+            let mut f = fork.write().unwrap();
+            if f.state.dispute_state != DisputeState::Disputed {
+                return None;
+            }
+            f.state.dispute_state = DisputeState::Tombstoned;
+        }
+        // Its log stays where it is until the punitive one is written in its place: at no moment is
+        // there neither on disk.
+        self.handler.ledgers.lock().unwrap().remove(&key);
+        self.ledger_actors.lock().unwrap().remove(&key);
+        let unsent = self.pending_fork_publications.lock().unwrap().remove(&key);
+        Some(SetAside {
+            node: self,
+            log: self.handler.set_log_aside(&key),
+            key,
+            fork: Some(fork),
+            unsent,
+        })
+    }
+
+    /// Yield our expiry dispute `fork`, of the key `fork_key` has passed from, naming `enter`, our
+    /// punitive `DisputeEnter` in its place (DEP-06 "What a yield must say", reason 4).
+    async fn yield_superseded(
+        &self,
+        fork_key: &str,
+        fork: &Arc<std::sync::RwLock<deposits_core::ledger::Ledger>>,
+        enter: &deposits_core::SignedLedgerUpdate,
+    ) -> Result<(), Error> {
+        let reason = deposits_core::messages::LedgerOperation::DisputeYield {
+            lost_to: None,
+            reestablished: None,
+            excluded_by: None,
+            superseded_by: Some(enter.content_hash),
+        };
+        let height = self.wallet.get_block_height().unwrap_or(0);
+        let history = fork.read().unwrap().history.clone();
+        let tip = history.last().ok_or_else(|| Error::Protocol("an empty fork".into()))?;
+        let ledger_id = &fork_key[..64];
+        self.yield_self_check_or_hold(ledger_id, &history, &self.node_id, tip, &reason, height)?;
+        let block_hash = self.wallet.get_block_hash().unwrap_or([0u8; 32]);
+        let update = {
+            let mut f = fork.write().unwrap();
+            f.state.dispute_state = deposits_core::types::DisputeState::Disputed;
+            f.append_operation_with_block(reason, height, block_hash)
+                .map_err(|e| Error::Protocol(format!("DisputeYield refused: {e:?}")))?;
+            if let Some(u) = f.history.last_mut() {
+                u.operator_id = self.node_id;
+            }
+            self.sign_last_update_held(&mut f, fork_key)?;
+            f.history.last().cloned()
+        };
+        let update = update.ok_or_else(|| Error::Protocol("nothing appended".into()))?;
+        let pending = self.write_ahead(fork_key, &update, true)?;
+        let sent = self.nostr.broadcast_ledger_update(&update).await;
+        sent.map_err(|e| Error::Protocol(format!("{e:?}")))?;
+        self.published(&pending);
+        Ok(())
+    }
+
     /// Our un-armed `quorum_expired` forks of a custodian's chain entered before that custodian
     /// began a quorum: no `quorum_expiry` was in force at their fork point (DEP-06 §Phase 4), so
     /// they are ungrounded and can never arm. An earlier build entered them on the expiry the
@@ -1421,6 +1498,10 @@ impl Node {
         // Punitive: not on a lapsed quorum (an expiry dispute carries its anchor). Joining
         // another member's punitive dispute on cited grounds is punitive too.
         let punitive = anchor.is_none() && reason.is_none_or(|r| r != "quorum_expired");
+        let mut superseded = match fraud_proof_hash {
+            Some(_) if punitive => self.set_expiry_dispute_aside(ledger_id, last_valid_seq),
+            _ => None,
+        };
         let fork_key = self.create_dispute_fork(ledger_id, last_valid_seq, punitive)?;
 
         // Get the fork ledger's arc
@@ -1531,8 +1612,18 @@ impl Node {
         if added_new_operations {
             // Write-ahead: durable, or not published at all.
             self.write_ahead_fork(&fork_key)?;
+            let gone = superseded.as_mut().and_then(|s| s.fork.take());
             let _ = self.publish_fork(&fork_key).await;
             added_new_operations = false;
+            if let Some(expiry) = gone {
+                let enter = fork_arc.read().unwrap().history.last().cloned();
+                if let Some(enter) = enter {
+                    if let Err(e) = self.yield_superseded(&fork_key, &expiry, &enter).await {
+                        // Our later DisputeEnter supersedes the fork, yielded or not (DEP-06).
+                        tracing::warn!("{ledger_id:.16}: yield of our expiry dispute: {e}");
+                    }
+                }
+            }
         }
 
         if over {
@@ -5593,6 +5684,34 @@ pub(crate) fn dispute_base(requested: u64, first_non_conforming: Option<u64>) ->
     match first_non_conforming {
         Some(fault) if fault <= requested => fault.saturating_sub(1),
         _ => requested,
+    }
+}
+
+/// A dispute fork of ours taken out of its place ([`Node::set_expiry_dispute_aside`]).
+struct SetAside<'a> {
+    node: &'a Node,
+    key: String,
+    fork: Option<Arc<std::sync::RwLock<deposits_core::ledger::Ledger>>>,
+    /// How far its log was written, if it was.
+    log: Option<u64>,
+    /// It was still waiting to be published.
+    unsent: bool,
+}
+
+impl Drop for SetAside<'_> {
+    fn drop(&mut self) {
+        let Some(fork) = self.fork.take() else {
+            return;
+        };
+        fork.write().unwrap().state.dispute_state = deposits_core::types::DisputeState::Disputed;
+        let mut ledgers = self.node.handler.ledgers.lock().unwrap();
+        ledgers.insert(self.key.clone(), fork);
+        drop(ledgers);
+        self.node.handler.put_log_back(&self.key, self.log);
+        if self.unsent {
+            let mut unsent = self.node.pending_fork_publications.lock().unwrap();
+            unsent.insert(self.key.clone());
+        }
     }
 }
 

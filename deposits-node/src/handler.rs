@@ -2968,6 +2968,31 @@ impl DepositsHandler {
         crate::node::acquire_binding::forget_deep_vaults(ledger_id);
     }
 
+    /// Another chain takes the place of `key`'s in memory: its next persist rewrites the log. The
+    /// log as it is stays there until then, and beside it as `.jsonl.void`. Returns how far it was
+    /// written, for [`Self::put_log_back`].
+    pub(crate) fn set_log_aside(&self, key: &str) -> Option<u64> {
+        let log = self.data_dir.join("ledgers").join(format!("{key}.jsonl"));
+        if let Err(e) = fs::copy(&log, log.with_extension("jsonl.void")) {
+            tracing::warn!("{key}: no copy of its log kept: {e}");
+        }
+        let written = self.persisted_next_seq.lock().unwrap().get(key).copied();
+        self.forget_persisted(key);
+        written
+    }
+
+    /// Undo [`Self::set_log_aside`]; `written` is what it returned.
+    pub(crate) fn put_log_back(&self, key: &str, written: Option<u64>) {
+        self.forget_persisted(key);
+        let Some(written) = written else { return };
+        let log = self.data_dir.join("ledgers").join(format!("{key}.jsonl"));
+        match fs::rename(log.with_extension("jsonl.void"), &log) {
+            Ok(()) => self.mark_persisted(key, written),
+            // the next persist writes it whole, from memory
+            Err(e) => tracing::warn!("{key}: its log not put back: {e}"),
+        }
+    }
+
     /// A `State` row is a snapshot of the whole ledger state (6.4 MB on a soaked signet ledger)
     /// that a load uses only without seq 0. One every 100 appends cost ~64 KB of log per
     /// update: 90% of a 13.7 GB log (signet, 2026-11-18). Write one by volume instead, after
