@@ -58,6 +58,36 @@ fn shortfall(needs: &[(String, u64)], tip_of: &impl Fn(&str) -> Option<u64>) -> 
         .unwrap_or(0)
 }
 
+/// At most this many copies of one proof, equal in what its hash covers, wait at a time.
+pub(crate) const PARK_VARIANTS: usize = 4;
+
+/// Which proof: its hash, and `whole`, the digest of every field of it. The hash leaves out
+/// things a proof is judged by (signatures, the proof's sequence, the chain it carries), so anyone
+/// can make a copy that is refused and has the hash of one that waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProofId {
+    pub hash: [u8; 32],
+    whole: [u8; 32],
+}
+
+impl ProofId {
+    pub(crate) fn of(b: &deposits_core::fraud::FraudBroadcast) -> Self {
+        use bitcoin::hashes::{sha256, Hash};
+        let json = serde_json::to_vec(&b.proof).expect("a proof has a JSON form");
+        Self {
+            hash: b.proof.proof_hash(),
+            whole: sha256::Hash::hash(&json).to_byte_array(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<[u8; 32]> for ProofId {
+    fn from(hash: [u8; 32]) -> Self {
+        Self { hash, whole: hash }
+    }
+}
+
 /// What `park` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParkOutcome {
@@ -72,7 +102,7 @@ pub(crate) enum ParkOutcome {
 
 pub(crate) struct Parked<E> {
     pub event: E,
-    pub hash: [u8; 32],
+    pub id: ProofId,
     pub needs: Vec<(String, u64)>,
     pub parked_at: Instant,
     /// Waits for our chain, not for an update.
@@ -141,36 +171,40 @@ impl<E: Clone> ParkedProofs<E> {
         self.by_ledger.values().map(Vec::len).sum()
     }
 
-    /// Park `event` (known by `hash`, of every term; accused ledger `ledger`) until
-    /// every one of `needs` is met.
+    /// Park `event` (`id`, accused ledger `ledger`) until every one of `needs` is met. Proofs of
+    /// one hash take one place together, [`PARK_VARIANTS`] at most, and leave it together: anybody
+    /// can make any number of copies of a proof, so a copy puts nothing out, its own kind or
+    /// another.
     pub(crate) fn park(
         &mut self,
         ledger: &str,
-        hash: [u8; 32],
+        id: impl Into<ProofId>,
         needs: Vec<(String, u64)>,
         event: E,
         now: Instant,
         tip_of: &impl Fn(&str) -> Option<u64>,
     ) -> ParkOutcome {
-        self.hold(ledger, hash, needs, false, event, now, tip_of)
+        self.hold(ledger, id.into(), needs, false, event, now, tip_of)
     }
 
     /// Park `event` until our chain can judge it.
     pub(crate) fn park_for_chain(
         &mut self,
         ledger: &str,
-        hash: [u8; 32],
+        id: impl Into<ProofId>,
         event: E,
         now: Instant,
     ) -> ParkOutcome {
-        self.hold(ledger, hash, Vec::new(), true, event, now, &|_: &str| None)
+        self.hold(ledger, id.into(), Vec::new(), true, event, now, &|_: &str| {
+            None
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn hold(
         &mut self,
         ledger: &str,
-        hash: [u8; 32],
+        id: ProofId,
         needs: Vec<(String, u64)>,
         waits_on_chain: bool,
         event: E,
@@ -178,14 +212,22 @@ impl<E: Clone> ParkedProofs<E> {
         tip_of: &impl Fn(&str) -> Option<u64>,
     ) -> ParkOutcome {
         let (cap, cap_bytes) = (self.cap, self.cap_bytes);
+        // expired ones too: `take_ready` drops them, says so, and waits out a chain fault
         let set = self.by_ledger.entry(ledger.to_string()).or_default();
-        if set.iter().any(|p| p.hash == hash) {
+        if set.iter().any(|p| p.id == id) {
             return ParkOutcome::AlreadyParked;
         }
+        let size = (self.size_of)(&event);
+        let bytes = |set: &[Parked<E>]| set.iter().map(|p| p.size).sum::<usize>();
+        let copies = set.iter().filter(|p| p.id.hash == id.hash).count();
+        if copies >= PARK_VARIANTS || copies > 0 && bytes(set) + size > cap_bytes {
+            self.crowded.insert(ledger.to_string(), Some(now));
+            return ParkOutcome::Full;
+        }
         set.push(Parked {
-            size: (self.size_of)(&event),
+            size,
             event,
-            hash,
+            id,
             tips: tips_of(&needs, tip_of),
             needs,
             parked_at: now,
@@ -193,21 +235,31 @@ impl<E: Clone> ParkedProofs<E> {
             judged_at: now,
         });
         let mut outcome = ParkOutcome::Parked;
-        while set.len() > cap || set.iter().map(|p| p.size).sum::<usize>() > cap_bytes {
+        loop {
+            // Each kind where its oldest is, and as far as the copy reaches that reaches least far:
+            // or a copy that reaches further would put the kind out.
+            let mut kinds: Vec<([u8; 32], u64)> = Vec::new();
+            for p in set.iter() {
+                let reach = shortfall(&p.needs, tip_of);
+                match kinds.iter_mut().find(|k| k.0 == p.id.hash) {
+                    Some(kind) => kind.1 = kind.1.min(reach),
+                    None => kinds.push((p.id.hash, reach)),
+                }
+            }
+            if copies > 0 || kinds.len() <= cap && bytes(set) <= cap_bytes {
+                return outcome;
+            }
             self.crowded.insert(ledger.to_string(), Some(now));
             // the furthest-reaching goes; of equals the newest
-            let worst = (0..set.len())
-                .max_by_key(|&i| shortfall(&set[i].needs, tip_of))
-                .expect("a full set is not empty");
-            let gone = set.remove(worst).hash;
-            self.displaced.push((ledger.to_string(), gone));
-            if gone == hash {
+            let worst = kinds.iter().max_by_key(|k| k.1).expect("a full set is not empty").0;
+            set.retain(|p| p.id.hash != worst);
+            self.displaced.push((ledger.to_string(), worst));
+            if worst == id.hash {
                 outcome = ParkOutcome::Full;
             } else if outcome == ParkOutcome::Parked {
                 outcome = ParkOutcome::ParkedDisplacing;
             }
         }
-        outcome
     }
 
     /// The ledgers we cosign and hold are `now_ours`: those that are new have their proofs read
@@ -249,11 +301,14 @@ impl<E: Clone> ParkedProofs<E> {
         ledgers
     }
 
-    /// The proof reached a verdict: it waits for nothing.
-    pub(crate) fn settle(&mut self, ledger: &str, hash: &[u8; 32]) {
-        if let Some(set) = self.by_ledger.get_mut(ledger) {
-            set.retain(|p| p.hash != *hash);
-        }
+    /// The proof reached a verdict: it waits for nothing. Whether a copy with its hash still does.
+    pub(crate) fn settle(&mut self, ledger: &str, id: impl Into<ProofId>) -> bool {
+        let id = id.into();
+        let Some(set) = self.by_ledger.get_mut(ledger) else {
+            return false;
+        };
+        set.retain(|p| p.id != id);
+        set.iter().any(|p| p.id.hash == id.hash)
     }
 
     /// Drop expired proofs; return every parked proof to judge again, with
@@ -276,7 +331,7 @@ impl<E: Clone> ParkedProofs<E> {
             for mut p in set.drain(..) {
                 // while our chain cannot say, it is not the proof that is late
                 if now.duration_since(p.parked_at) >= ttl && !(p.waits_on_chain && chain_fault) {
-                    expired.push((ledger.clone(), p.hash));
+                    expired.push((ledger.clone(), p.id.hash));
                 } else if p.waits_on_chain {
                     if now.duration_since(p.judged_at) >= every {
                         ready.push(p.event.clone());
@@ -303,8 +358,7 @@ impl<E: Clone> ParkedProofs<E> {
     }
 }
 
-/// What a parked proof, known by `hash` as [`ParkedProofs::park`] does, is called among what
-/// awaits a verdict.
+/// What a parked proof is called among what awaits a verdict.
 pub(crate) fn parked_name(ledger_id: &str, hash: &[u8; 32]) -> String {
     let ledger = &ledger_id[..8.min(ledger_id.len())];
     format!("fraud proof {} against {ledger}", hex::encode(&hash[..8]))
@@ -333,12 +387,12 @@ impl super::Node {
         }
     }
 
-    pub(crate) fn settle_parked_proof(&self, ledger_id: &str, hash: &[u8; 32]) {
-        self.verdict_reached(&parked_name(ledger_id, hash));
-        self.parked_fraud_proofs
-            .lock()
-            .unwrap()
-            .settle(ledger_id, hash);
+    pub(crate) fn settle_parked_proof(&self, broadcast: &deposits_core::fraud::FraudBroadcast) {
+        let (ledger, id) = (&broadcast.proof.ledger_id, ProofId::of(broadcast));
+        let copy_waits = self.parked_fraud_proofs.lock().unwrap().settle(ledger, id);
+        if !copy_waits {
+            self.verdict_reached(&parked_name(ledger, &id.hash));
+        }
     }
 
     /// The ledgers we are to act on proofs about: those we joined and hold.
@@ -510,6 +564,34 @@ mod tests {
         assert_eq!(parked.len(), 2);
         let later = now + PROGRESS_REJUDGE;
         assert_eq!(parked.take_crowded(later), vec![L.to_string()]);
+    }
+
+    /// Copies of a proof have one place together, and put nothing out.
+    #[test]
+    fn copies_of_a_proof_put_nothing_out() {
+        let mut parked = ParkedProofs::<u8> {
+            cap: 2,
+            ..Default::default()
+        };
+        let (now, tip) = (Instant::now(), |_: &str| Some(4));
+        let mut park = |hash: u8, copy: u8, seq| {
+            let id = ProofId {
+                hash: h(hash),
+                whole: h(copy),
+            };
+            parked.park(L, id, vec![(L.to_string(), seq)], copy, now, &tip)
+        };
+        assert_eq!(park(1, 1, 50), ParkOutcome::Parked);
+        assert_eq!(park(2, 10, 40), ParkOutcome::Parked);
+        for copy in 11..14 {
+            assert_eq!(park(2, copy, 1000), ParkOutcome::Parked);
+        }
+        assert_eq!(park(2, 14, 5), ParkOutcome::Full, "nearer, and a copy all the same");
+        // the first reaches furthest: the copies that reach further do not count against theirs
+        assert_eq!(park(3, 20, 45), ParkOutcome::ParkedDisplacing);
+        let mut waits: Vec<u8> = parked.by_ledger[L].iter().map(|p| p.event).collect();
+        waits.sort();
+        assert_eq!(waits, vec![10, 11, 12, 13, 20]);
     }
 
     /// A proof that waits for our chain is not late while the chain cannot say.

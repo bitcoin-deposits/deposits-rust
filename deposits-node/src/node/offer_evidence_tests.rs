@@ -434,9 +434,20 @@ async fn a_flood_of_strangers_ledgers_takes_bounded_room() {
     assert_eq!(held(), MAX);
 
     for i in 0..300u32 {
-        assert!(!w.receives(&names(format!("{i:064x}"), 7)).await);
+        let copy = names(format!("{i:064x}"), 7);
+        assert!(!w.receives(&copy).await);
     }
-    let cap = super::parked_proofs::PARK_CAP_PER_LEDGER;
+    // these differ in what their hash leaves out: copies of one
+    assert_eq!(w.parked(), super::parked_proofs::PARK_VARIANTS);
+    for i in 0..300u32 {
+        let mut other = names(format!("{i:064x}"), 7);
+        let FraudEvidence::StaleCosign { stale_update_hash, .. } = &mut other.evidence else {
+            unreachable!()
+        };
+        *stale_update_hash = format!("{i:064x}");
+        assert!(!w.receives(&other).await);
+    }
+    let cap = super::parked_proofs::PARK_CAP_PER_LEDGER - 1 + super::parked_proofs::PARK_VARIANTS;
     assert_eq!(w.parked(), cap);
     assert!(w.m.node.stale_joined_ledgers.lock().unwrap().len() <= cap + 1);
 }
@@ -675,6 +686,91 @@ async fn a_proof_a_member_entered_on_is_judged_by_the_others() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(w.m.node.nostr.try_recv_fraud_proof().is_none(), "of another ledger");
     assert!(judged(enter(&kp(12), Some(proof))).await);
+}
+
+/// Copies of `b` that anybody can make, each with one thing its proof hash leaves out spoiled.
+pub(crate) fn spoiled(b: &FraudBroadcast) -> Vec<(String, FraudBroadcast)> {
+    use serde_json::{json, Value};
+    let whole = serde_json::to_value(b).unwrap();
+    let kind = whole["proof"]["evidence"].as_object().unwrap().keys().next().unwrap().clone();
+    let mut at: Vec<(String, Value)> = whole["proof"]["evidence"][&kind]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| {
+            let other = match v {
+                Value::String(_) => json!("00"),
+                Value::Number(n) => json!(n.as_u64().unwrap() + 1),
+                _ => json!(["zz"]),
+            };
+            (format!("/proof/evidence/{kind}/{k}"), other)
+        })
+        .collect();
+    // left out of the JSON when there is none
+    if kind == "UncreditedMigration" {
+        let path = format!("/proof/evidence/{kind}/source_chain");
+        at.retain(|(p, _)| *p != path);
+        at.extend([json!(["zz"]), json!(["00"])].map(|v| (path.clone(), v)));
+    }
+    let id = &b.proof.ledger_id;
+    at.push((
+        "/embedding".into(),
+        json!({"ledger_id": id, "sequence": 0, "update_hash": "00", "field": "x"}),
+    ));
+    at.push((
+        "/causal_chain".into(),
+        json!([{"ledger_id": id, "sequence": 0, "update_hash": "00", "member_ledger_hash": "00",
+                "source_ledger_id": "00"}]),
+    ));
+    let made = at.into_iter().filter_map(|(path, v)| {
+        let mut copy = whole.clone();
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        copy.pointer_mut(parent).unwrap()[field] = v;
+        let copy: FraudBroadcast = serde_json::from_value(copy).ok()?;
+        (copy.proof.proof_hash() == b.proof.proof_hash()).then_some((field.to_string(), copy))
+    });
+    made.collect()
+}
+
+/// A proof's hash does not cover all it is judged by. A copy with the same hash, and any of the rest
+/// spoiled, neither keeps a true proof that cannot be judged yet from waiting nor ends its wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spoiled_copy_ends_no_proofs_wait() {
+    let mut lost = Vec::new();
+    let mut tried = 0;
+    for n in 0.. {
+        let w = World::new().await;
+        let p = w.proof(&kp(11), w.pay(9000), 9000);
+        w.net.mine(80, &[&w.m]);
+        let b = FraudBroadcast {
+            embedding: None,
+            causal_chain: vec![],
+            proof: p,
+        };
+        let copies = spoiled(&b);
+        let Some((field, copy)) = copies.get(n / 2) else {
+            break;
+        };
+        tried += 1;
+        let order = if n % 2 == 0 { [&b, copy] } else { [copy, &b] };
+        w.net.chain.blind.store(true, Ordering::Relaxed);
+        for b in order {
+            let fp = crate::nostr::FraudProofEvent {
+                broadcast: b.clone(),
+                event_id: String::new(),
+                sender: String::new(),
+            };
+            w.m.node.handle_fraud_proof(fp).await;
+        }
+        w.net.chain.blind.store(false, Ordering::Relaxed);
+        w.m.node.parked_fraud_proofs.lock().unwrap().progress_rejudge = std::time::Duration::ZERO;
+        w.m.node.rejudge_parked_fraud_proofs().await;
+        if !w.disputing() {
+            lost.push(format!("{field}, {}", ["after", "before"][n % 2]));
+        }
+    }
+    assert!(tried >= 16, "{tried}");
+    assert!(lost.is_empty(), "{tried} tried, lost: {lost:#?}");
 }
 
 /// The winner of the ledger owes what its confiscation left unpaid: a payment its own chain shows,
