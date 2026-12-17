@@ -536,6 +536,22 @@ pub(crate) fn uncap(url: &str) {
     cap(url, usize::MAX);
 }
 
+type Balks = (fn(&nostr_sdk::Event) -> bool, std::collections::HashSet<nostr_sdk::EventId>);
+/// Relays, by url, that refuse the first time some events come ([`balk`]).
+fn balking() -> &'static Mutex<HashMap<String, Balks>> {
+    static M: OnceLock<Mutex<HashMap<String, Balks>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` refuse each event `at` says so of, the first time it comes.
+pub(crate) fn balk(url: &str, at: fn(&nostr_sdk::Event) -> bool) {
+    balking().lock().unwrap().insert(url.into(), (at, Default::default()));
+}
+/// How many it has refused so.
+pub(crate) fn balked(url: &str) -> usize {
+    balking().lock().unwrap().get(url).map_or(0, |b| b.1.len())
+}
+
 /// Relays, by url, that answer no request for now ([`mute`]).
 fn muted() -> &'static Mutex<std::collections::HashSet<String>> {
     static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -624,7 +640,10 @@ async fn spawn_relay_full(
                             let Ws::Text(text) = m else { continue };
                             match ClientMessage::from_json(text.as_str()) {
                                 Ok(ClientMessage::Event(e)) => {
+                                    let first = balking().lock().unwrap().get_mut(&name)
+                                        .is_some_and(|b| (b.0)(&e) && b.1.insert(e.id));
                                     let refused = match rule(&e) {
+                                        _ if first => true,
                                         Rule::Take => false,
                                         Rule::Lose => continue,
                                         Rule::Refuse => true,
@@ -838,7 +857,7 @@ impl TestNet {
         self.node_of(self.config(seed)).await
     }
 
-    async fn node_of(&self, config: NodeConfig) -> TestNode {
+    pub(crate) async fn node_of(&self, config: NodeConfig) -> TestNode {
         std::fs::create_dir_all(&config.data_dir).unwrap();
         let secret = crate::node_cli::derive_operator_secret(&config.seed, config.network).unwrap();
         let node = Arc::new(Node::new(config).await.unwrap());

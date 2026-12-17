@@ -2430,6 +2430,8 @@ impl Node {
                                     let _done = Done;
                                     // First: the watch may wait long on a chain that does not answer.
                                     node.answer_spend_challenges().await;
+                                    node.note_relays_gone().await;
+                                    node.weed_outbox().await;
                                     // Neither asks anything of the chain.
                                     node.read_missed_proofs().await;
                                     node.mend_manifests(false).await;

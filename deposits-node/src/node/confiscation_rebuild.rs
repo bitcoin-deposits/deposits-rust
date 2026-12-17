@@ -868,7 +868,7 @@ impl crate::node::Node {
                 .inspect(|e| self.keep_manifest(ledger_id, &id, e)),
         };
         let sent_now = match event {
-            Ok(e) => self.nostr.send_kept_event(e).await,
+            Ok(e) => self.nostr.send_kept_event(ledger_id, e, None).await,
             Err(e) => Err(e),
         };
         match sent_now {
