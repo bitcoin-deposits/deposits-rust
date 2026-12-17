@@ -1360,7 +1360,7 @@ pub async fn recovery_prepare(args: &[String]) -> Result<(), Box<dyn std::error:
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
@@ -1584,7 +1584,7 @@ pub async fn recovery_release(args: &[String]) -> Result<(), Box<dyn std::error:
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
@@ -1855,7 +1855,7 @@ pub async fn recovery_dispute(args: &[String]) -> Result<(), Box<dyn std::error:
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
@@ -2548,7 +2548,7 @@ pub async fn recovery_arm(args: &[String]) -> Result<(), Box<dyn std::error::Err
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     let entropy_block = current_block_height + 6;
@@ -2818,7 +2818,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             .await?;
 
         publish_transport
-            .broadcast_ledger_update(&signed_update)
+            .publish_ledger_update_confirmed(&signed_update)
             .await?;
 
         println!();
@@ -2894,7 +2894,7 @@ pub async fn recovery_claim_new(args: &[String]) -> Result<(), Box<dyn std::erro
             .await?;
 
         publish_transport
-            .broadcast_ledger_update(&signed_update)
+            .publish_ledger_update_confirmed(&signed_update)
             .await?;
 
         println!();
@@ -3101,7 +3101,7 @@ pub async fn recovery_continue(args: &[String]) -> Result<(), Box<dyn std::error
         sign_once_record(&config, &signed_update)?;
 
         publish_transport
-            .broadcast_ledger_update(&signed_update)
+            .publish_ledger_update_confirmed(&signed_update)
             .await?;
 
         println!(
@@ -5316,7 +5316,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
@@ -5714,7 +5714,7 @@ pub async fn recovery_rotate_to_quorum(args: &[String]) -> Result<(), Box<dyn st
         .await?;
 
     publish_transport
-        .broadcast_ledger_update(&signed_update)
+        .publish_ledger_update_confirmed(&signed_update)
         .await?;
 
     println!();
