@@ -205,7 +205,7 @@ fn unhonoured_obligation_matches_cl() {
             "late-on-a-forged-fork" => forks["forged"].clone(),
             "late-unsigned-on-a-fork" => forks["unsigned"].clone(),
             "late-other-amount-on-a-fork" => forks["other-amount"].clone(),
-            "late-backdated-on-a-fork" => forks["6"].clone(),
+            "late-backdated-on-a-fork" => forks["backdated"].clone(),
             "late-beneath-an-uncounted-arm" => forks["uncounted"].clone(),
             "late-on-a-gapped-fork" => forks["gapped"].clone(),
             "late-on-a-second-fork" => forks["second"].clone(),
