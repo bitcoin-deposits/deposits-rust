@@ -77,6 +77,7 @@ pub mod legacy_builders;
 pub mod signing;
 #[macro_use]
 pub mod logging;
+pub mod fork_support;
 pub mod message_handlers;
 pub mod message_validation;
 pub mod operation_validation;

@@ -8,6 +8,10 @@
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction};
 use deposits_core::custody::{of_spent_vault, Custody};
+use deposits_core::fork_support::{
+    dispute_in_force, dispute_readings, lowest_of_every_entry, named_below_own_promise,
+    supported_fork, Reading,
+};
 use deposits_core::manifest_scope::{manifest_scope, NamedArm};
 use deposits_core::messages::LedgerOperation;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
@@ -188,12 +192,12 @@ pub fn is_authorised_confiscation(
     .is_ok()
 }
 
-/// The verdict with its reason (for logs and tests): `Ok(())` when `spend` is a rebuild of the
-/// current dispute (DEP-03 §"The dispute", [`dispute_scope`]). A confiscation built before that
-/// rule, over every DisputeEnter a disputant ever made, is also excused: the reading only ever
-/// excuses more, never convicts more, so it holds under every ruleset (DEP-18).
-///
-/// [`dispute_scope`]: deposits_core::rotation_order::dispute_scope
+/// The verdict with its reason (for logs and tests): `Ok(())` when `spend` is a rebuild of some
+/// reading of the current dispute ([`dispute_readings`]): from the highest sequence an entry names
+/// on a chain its quorum stands behind, or, as before 2026-12-16, the lowest any names. A
+/// confiscation built before DEP-03 §"The dispute", over every DisputeEnter a disputant ever made,
+/// is also excused. The older readings only ever excuse more, never convict more, so they hold
+/// under every ruleset (DEP-18).
 pub fn rebuild_matching(
     chain: &dyn ChainBackend,
     ledger_id: &[u8; 32],
@@ -204,34 +208,47 @@ pub fn rebuild_matching(
     grounds: &crate::node::armers::GroundsVerdicts,
 ) -> Result<(), String> {
     let updates = &*before_custody_left(updates, spend, spend_height);
-    let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
-    match rebuild_matching_in(
-        chain,
-        ledger_id,
-        &scoped,
-        network,
-        spend,
-        spend_height,
-        grounds,
-        None,
-    ) {
-        Ok(()) => Ok(()),
-        // No confiscation of an acquired ledger was ever built under that reading.
-        Err(e) if scoped.len() != updates.len() && !custody_changed(updates) => {
-            rebuild_matching_in(
-                chain,
-                ledger_id,
-                updates,
-                network,
-                spend,
-                spend_height,
-                grounds,
-                None,
-            )
-            .map_err(|e2| format!("{}; and under every DisputeEnter: {}", e, e2))
-        }
-        Err(e) => Err(e),
+    let judge = |updates: &[SignedLedgerUpdate]| {
+        rebuild_matching_in(
+            chain,
+            ledger_id,
+            updates,
+            network,
+            spend,
+            spend_height,
+            grounds,
+            None,
+        )
+    };
+    let e = match first_reading(updates, spend_height, |r| judge(&r.updates)) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    // No confiscation of an acquired ledger was ever built under that reading.
+    if custody_changed(updates) {
+        return Err(e);
     }
+    let every = lowest_of_every_entry(updates).ok_or("no DisputeEnter")?;
+    judge(&every).map_err(|e2| format!("{}; and under every DisputeEnter: {}", e, e2))
+}
+
+/// What the first reading of the dispute that `judge` accepts gives, or why none does.
+fn first_reading<T>(
+    updates: &[SignedLedgerUpdate],
+    spend_height: Option<u32>,
+    judge: impl Fn(&Reading) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut why = Vec::new();
+    for r in dispute_readings(updates, None, spend_height, None)? {
+        match judge(&r) {
+            Ok(t) => return Ok(t),
+            Err(e) => why.push(format!("from {}: {e}", r.fork.0)),
+        }
+    }
+    if why.is_empty() {
+        return Err("no DisputeEnter".into());
+    }
+    Err(why.join("; "))
 }
 
 /// The updates a spend is judged from: those of the custody its vault belongs to. A judge that
@@ -283,17 +300,18 @@ pub fn rebuild_arm_set(
     grounds: &crate::node::armers::GroundsVerdicts,
 ) -> Result<Vec<NamedArm>, String> {
     let updates = &*before_custody_left(updates, spend, spend_height);
-    let scoped = deposits_core::rotation_order::dispute_scope_final(updates, spend_height);
-    rebuild_set_in(
-        chain,
-        ledger_id,
-        &scoped,
-        network,
-        spend,
-        spend_height,
-        grounds,
-        None,
-    )
+    first_reading(updates, spend_height, |r| {
+        rebuild_set_in(
+            chain,
+            ledger_id,
+            &r.updates,
+            network,
+            spend,
+            spend_height,
+            grounds,
+            None,
+        )
+    })
 }
 
 /// What the ledger owes its depositors (sats) at the dispute's fork point (DEP-06 §Authorised
@@ -334,7 +352,7 @@ fn replayed_obligations(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rebuild_set_in(
+pub(super) fn rebuild_set_in(
     chain: &dyn ChainBackend,
     ledger_id: &[u8; 32],
     updates: &[SignedLedgerUpdate],
@@ -587,12 +605,13 @@ fn rebuild_set_in(
     ))
 }
 
-/// The dispute a published manifest names, and the grounds it is judged by.
+/// One reading of the dispute a published manifest names, and the grounds it is judged by.
 #[derive(Clone, Debug)]
 pub struct NamedDispute {
     pub manifest: Vec<NamedArm>,
     pub updates: Vec<SignedLedgerUpdate>,
     pub grounds: crate::node::armers::GroundsVerdicts,
+    pub reading: Reading,
 }
 
 impl NamedDispute {
@@ -602,20 +621,25 @@ impl NamedDispute {
         manifest: &[NamedArm],
         closes: Option<u32>,
         mut grounds_of: impl FnMut(&[SignedLedgerUpdate]) -> crate::node::armers::GroundsVerdicts,
-    ) -> Result<Self, String> {
-        let scope = manifest_scope(updates, manifest, closes)?;
-        let all = grounds_of(&scope.counted);
-        Ok(Self {
-            manifest: manifest.to_vec(),
-            grounds: grounds_of(&scope.named).with_counted(&scope.counted, &all),
-            updates: scope.named,
-        })
+    ) -> Result<Vec<Self>, String> {
+        Ok(dispute_readings(updates, Some(manifest), closes, None)?
+            .into_iter()
+            .map(|r| {
+                let all = grounds_of(&r.counted);
+                Self {
+                    manifest: manifest.to_vec(),
+                    grounds: grounds_of(&r.entered).with_counted(&r.counted, &all),
+                    updates: r.updates.clone(),
+                    reading: r,
+                }
+            })
+            .collect())
     }
 }
 
 /// DEP-03 §Arm manifests: `spend` is the confiscation some published arm manifest rebuilds
 /// (`Ok(index)` of the first that does). The judge is existential, and each manifest is judged in
-/// the dispute its own arms chain to ([`manifest_scope`]): an arm it does not name, or an entry
+/// the dispute its own arms chain to ([`dispute_readings`]): an arm it does not name, or an entry
 /// none of its arms chains to, plays no part, whenever it was signed. Under every ruleset: this
 /// reading only ever excuses more (DEP-18).
 pub fn rebuild_matching_manifest(
@@ -673,6 +697,35 @@ pub(crate) fn ledger_parties(updates: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
         }
     }
     out
+}
+
+/// What `outrun_waits.json` holds: for each dispute (ledger and governing `QuorumBegin`), the fork
+/// points that left our entry behind and the height we first saw each at.
+type OutrunWaits = std::collections::BTreeMap<String, Vec<(String, u32)>>;
+
+/// How many times one member waits in one dispute to enter again. Each finished update that its
+/// operator can hold back needs a cosigner that holds the one before it, so while colluders are
+/// short of the threshold the honest members together are at most one behind: a member is outrun
+/// once by the furthest of them and once by the update held back. Further ones are no reason to
+/// wait, or an operator releasing them one by one would stall the dispute for as long as it liked.
+pub(crate) const OUTRUN_WAITS: usize = 2;
+
+/// The height until which a member whose entry `fork` leaves behind does not sign, having seen the
+/// forks in `seen` (it is noted there); `None` once it has waited [`OUTRUN_WAITS`] times.
+pub(crate) fn outrun_until(
+    seen: &mut Vec<(String, u32)>,
+    fork: &str,
+    height: u32,
+    window: u32,
+) -> Option<u32> {
+    if let Some((_, since)) = seen.iter().find(|(f, _)| f == fork) {
+        return Some(since + window);
+    }
+    if seen.len() >= OUTRUN_WAITS {
+        return None;
+    }
+    seen.push((fork.to_string(), height));
+    Some(height + window)
 }
 
 fn manifest_queue() -> &'static std::sync::Mutex<Vec<(String, Transaction)>> {
@@ -774,31 +827,29 @@ impl crate::node::Node {
         round: u32,
         armers: &[NamedArm],
     ) {
-        use std::sync::{Mutex, OnceLock};
-        type Sent = Mutex<std::collections::HashSet<(String, bitcoin::Txid)>>;
-        static SENT: OnceLock<Sent> = OnceLock::new();
-        let sent = SENT.get_or_init(Default::default);
+        let sent = &self.arm_manifests_sent;
         let txid = spend.compute_txid();
-        // by data dir: tests run many nodes of one key in one process
-        let key = (self.data_dir.display().to_string(), txid);
-        if armers.is_empty() || !sent.lock().unwrap().insert(key.clone()) {
+        if armers.is_empty() || !sent.lock().unwrap().insert(txid) {
             return;
         }
         let arms = super::armers::manifest_json(armers);
         let anchor = deposits_core::tapscript_reserves::anchor_of(spend)
             .map(hex::encode)
             .unwrap_or_default();
-        match self
-            .nostr
-            .publish_arm_manifest_event(
-                ledger_id,
-                &hex::encode(txid.to_byte_array()),
-                &anchor,
-                round,
-                &arms,
-            )
-            .await
-        {
+        let id = hex::encode(txid.to_byte_array());
+        let event = match self.kept_manifest(ledger_id, &id) {
+            Some(e) => Ok(e),
+            None => self
+                .nostr
+                .arm_manifest_event(ledger_id, &id, &anchor, round, &arms)
+                .await
+                .inspect(|e| self.keep_manifest(ledger_id, &id, e)),
+        };
+        let sent_now = match event {
+            Ok(e) => self.nostr.send_kept_event(e).await,
+            Err(e) => Err(e),
+        };
+        match sent_now {
             Ok(_) => tracing::info!(
                 "published the arm manifest of {}'s {} (round {}): {} arms",
                 &ledger_id[..8.min(ledger_id.len())],
@@ -809,14 +860,14 @@ impl crate::node::Node {
             Err(e) => {
                 // Tried again at the next chance: without it an honest confiscation may not be
                 // the rebuild.
-                sent.lock().unwrap().remove(&key);
+                sent.lock().unwrap().remove(&txid);
                 tracing::warn!("arm manifest of {}: {:?}", &ledger_id[..8], e)
             }
         }
     }
 
-    /// The dispute each of `manifests` names among `updates` ([`NamedDispute`]), judged with this
-    /// node's grounds. One that names an arm we do not hold is left out.
+    /// The readings of the dispute each of `manifests` names among `updates` ([`NamedDispute`]),
+    /// judged with this node's grounds. One that names an arm we do not hold is left out.
     pub(crate) async fn named_disputes(
         &self,
         updates: &[SignedLedgerUpdate],
@@ -825,22 +876,25 @@ impl crate::node::Node {
     ) -> Vec<NamedDispute> {
         let mut out = Vec::new();
         for m in manifests {
-            let scope = match manifest_scope(updates, m, closes) {
-                Ok(s) => s,
+            let readings = match dispute_readings(updates, Some(m), closes, self.tip()) {
+                Ok(r) => r,
                 Err(e) => {
                     tracing::debug!("an arm manifest names no dispute we hold: {e}");
                     continue;
                 }
             };
-            let all = Box::pin(self.grounds_verdicts(&scope.counted)).await;
-            let grounds = Box::pin(self.grounds_verdicts(&scope.named))
-                .await
-                .with_counted(&scope.counted, &all);
-            out.push(NamedDispute {
-                manifest: m.clone(),
-                updates: scope.named,
-                grounds,
-            });
+            for r in readings {
+                let all = Box::pin(self.grounds_verdicts(&r.counted)).await;
+                let grounds = Box::pin(self.grounds_verdicts(&r.entered))
+                    .await
+                    .with_counted(&r.counted, &all);
+                out.push(NamedDispute {
+                    manifest: m.clone(),
+                    updates: r.updates.clone(),
+                    grounds,
+                    reading: r,
+                });
+            }
         }
         out
     }
@@ -848,8 +902,10 @@ impl crate::node::Node {
     /// The dispute we would confiscate now, from `updates` (every signer's): the arms our cut
     /// takes, the dispute they chain to, and its grounds. The cut is taken again there, since
     /// what a pledge must cover is read at its fork point, until it keeps every arm it names. With
-    /// no participant, the current dispute and an empty manifest. `Err` while the chain does not answer
-    /// for a pledge: the proposal went out naming nobody, and every voter refused it.
+    /// no participant, an empty manifest; with a fork point below a deposit that one who named it
+    /// cosigned, `Err`.
+    /// `Err` while the chain does not answer for a pledge: the proposal went out naming nobody, and every
+    /// voter refused it.
     #[allow(clippy::type_complexity)]
     pub(crate) async fn dispute_to_confiscate(
         &self,
@@ -863,7 +919,7 @@ impl crate::node::Node {
         String,
     > {
         let chain = self.wallet.chain_backend();
-        let mut now = deposits_core::rotation_order::dispute_scope(updates);
+        let mut now = dispute_in_force(updates, None, self.tip());
         let mut grounds = Box::pin(self.grounds_verdicts(&now)).await;
         let mut manifest: Vec<NamedArm> = Vec::new();
         loop {
@@ -883,18 +939,115 @@ impl crate::node::Node {
             let Some(d) = self
                 .named_disputes(updates, std::slice::from_ref(&manifest), None)
                 .await
-                .pop()
+                .into_iter()
+                .next()
             else {
                 return Ok((now, grounds, Vec::new()));
             };
+            if let Some(why) = named_below_own_promise(updates, &d.reading, self.tip()) {
+                return Err(why);
+            }
             (now, grounds) = (d.updates, d.grounds);
         }
+    }
+
+    /// `fetched` (a dispute's updates from the relays) with what our own replica holds of the
+    /// ledger's chain besides: an entry may name an update whose operator never published it.
+    pub(crate) fn with_held(
+        &self,
+        ledger_id: &str,
+        mut fetched: Vec<SignedLedgerUpdate>,
+    ) -> Vec<SignedLedgerUpdate> {
+        let missing = self.held_beyond(ledger_id, &fetched);
+        fetched.extend(missing);
+        fetched
+    }
+
+    /// What our replica holds of `ledger_id`'s chain that `fetched` does not, oldest first.
+    pub(crate) fn held_beyond(
+        &self,
+        ledger_id: &str,
+        fetched: &[SignedLedgerUpdate],
+    ) -> Vec<SignedLedgerUpdate> {
+        let Some(l) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return Vec::new();
+        };
+        let have: std::collections::HashSet<[u8; 32]> =
+            fetched.iter().map(|u| u.chain_hash()).collect();
+        let l = l.read().unwrap();
+        l.history
+            .iter()
+            .filter(|u| !have.contains(&u.chain_hash()))
+            .cloned()
+            .collect()
+    }
+
+    /// Why we do not sign yet, or `None`: `reading` leaves our own entry behind, and
+    /// `dispute_arm_blocks` have not passed since we first saw that, the time to enter again. By what
+    /// we saw, not by any entry's date, which its signer chooses: an operator that held a finished
+    /// update back until the arm window closed, with one member to enter there, would otherwise win
+    /// alone by our own signatures. [`outrun_until`] bounds it. Mirrors cl's `outrun-hold`.
+    fn outrun_hold(&self, updates: &[SignedLedgerUpdate]) -> Option<String> {
+        // over every entry, armed or not: a manifest names only those that armed
+        let reading = &dispute_readings(updates, None, None, self.tip())
+            .ok()?
+            .into_iter()
+            .next()?;
+        let begun = reading.governing?;
+        let custody = Custody::of(updates)?;
+        let ours = |us: &[SignedLedgerUpdate]| {
+            us.iter()
+                .any(|u| u.operator_id == self.node_id && custody.dispute_enter(u).is_some())
+        };
+        if !ours(updates) || ours(&reading.updates) {
+            return None;
+        }
+        let ledger_id = hex::encode(updates.first()?.ledger_id);
+        let window = super::rearm::arm_window_of({
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let l = ledgers.get(&ledger_id)?.read().unwrap();
+            l.state
+                .quorum_members
+                .iter()
+                .map(|m| m.dispute_arm_blocks)
+                .collect::<Vec<_>>()
+        });
+        let h = self.wallet.get_block_height().ok()?;
+        static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = FILE.lock().unwrap();
+        let path = self.data_dir.join("outrun_waits.json");
+        let mut kept: OutrunWaits = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let seen = kept
+            .entry(format!("{ledger_id}:{}", hex::encode(begun)))
+            .or_default();
+        let n = seen.len();
+        let until = outrun_until(seen, &hex::encode(reading.fork.1), h, window);
+        if seen.len() != n {
+            let wrote = serde_json::to_vec(&kept)
+                .map_err(|e| e.to_string())
+                .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
+            if let Err(e) = wrote {
+                tracing::warn!("{}: {e}", path.display());
+            }
+        }
+        let until = until?;
+        (h < until).then(|| {
+            format!(
+                "the dispute forks from {} now, past our entry; not signing before {until}, so that \
+                 we can enter again",
+                reading.fork.0
+            )
+        })
     }
 
     /// What a voter signs a confiscation from: the dispute the proposer's `manifest` names, never
     /// our own view of the entries. `Err` unless every arm it names is one we hold and take, and
     /// every participant of our own cut is in it: leaving out an armer we count is refused
-    /// (§Eligibility snapshot).
+    /// (§Eligibility snapshot). `Err` too when it forks from below the highest entry we hold whose
+    /// chain the quorum stands behind, or below a deposit that one who named it cosigned.
     pub(crate) async fn dispute_proposed(
         &self,
         updates: &[SignedLedgerUpdate],
@@ -911,8 +1064,24 @@ impl crate::node::Node {
         let d = self
             .named_disputes(updates, &[manifest.to_vec()], None)
             .await
-            .pop()
+            .into_iter()
+            .next()
             .ok_or("the proposal's arm manifest names an arm we do not hold, or no dispute")?;
+        if let Some((seq, hash)) = supported_fork(updates, self.tip()) {
+            if d.reading.fork != (seq, hash) {
+                return Err(format!(
+                    "the proposal forks from {}; an entry we hold names {seq}, on a chain its \
+                     quorum stands behind",
+                    d.reading.fork.0
+                ));
+            }
+        }
+        if let Some(why) = self.outrun_hold(updates) {
+            return Err(why);
+        }
+        if let Some(why) = named_below_own_promise(updates, &d.reading, self.tip()) {
+            return Err(why);
+        }
         let chain = self.wallet.chain_backend();
         let taken = super::armers::eligible_armers_grounded(&*chain, &d.updates, None, &d.grounds)?;
         if taken.participants.len() != manifest.len() {
@@ -922,7 +1091,7 @@ impl crate::node::Node {
                 taken.participants.len()
             ));
         }
-        let ours = deposits_core::rotation_order::dispute_scope(updates);
+        let ours = dispute_in_force(updates, None, self.tip());
         let grounds = Box::pin(self.grounds_verdicts(&ours)).await;
         let ours = super::armers::eligible_armers_grounded(&*chain, &ours, None, &grounds)?;
         if let Some(a) = ours
@@ -1131,7 +1300,7 @@ impl crate::node::Node {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn judge_with(
+    pub(super) async fn judge_with(
         &self,
         lid: [u8; 32],
         published: &Published,
@@ -1283,7 +1452,7 @@ fn open_questions() -> &'static std::sync::Mutex<Questions> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Judged {
+pub(super) enum Judged {
     Yes,
     No,
     Unknown(Waits),
@@ -1291,7 +1460,7 @@ enum Judged {
 
 /// What a spend without a verdict waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Waits {
+pub(super) enum Waits {
     /// Its outcomes are being tried, or wait to be.
     Outcomes,
     /// A ground to be judged, or the chain to answer.
@@ -1497,8 +1666,13 @@ mod tests {
                 lid = hex::decode(h).unwrap().try_into().unwrap();
             }
         }
-        let scoped = deposits_core::rotation_order::dispute_scope(&updates);
-        assert_eq!(obligations_at_fork_point(&lid, &scoped), Ok(2000));
+        // what a confiscation built now pays, and what one built by the lowest entry paid
+        let owed: Vec<_> = dispute_readings(&updates, None, None, None)
+            .unwrap()
+            .iter()
+            .map(|r| (r.supported, obligations_at_fork_point(&lid, &r.updates)))
+            .collect();
+        assert_eq!(owed, [(true, Ok(8000)), (false, Ok(2000))]);
     }
 
     /// A copy whose operator signature does not verify moves no reading, in any order.
@@ -1823,7 +1997,7 @@ mod tests {
                             bitcoin::Network::Signet,
                             &tx,
                             Some(h),
-                            &[d],
+                            &d,
                         )
                         .map(|_| ())
                     },
@@ -1897,7 +2071,8 @@ mod tests {
         // what a member signs after the spend: the fork point of the manifest's dispute, the one
         // every entry gives, and the updates
         #[allow(clippy::type_complexity)]
-        let mut entries: Vec<(&str, u64, Option<u64>, Vec<SignedLedgerUpdate>)> = Vec::new();
+        let mut entries: Vec<(&str, u64, Option<(u64, bool)>, Vec<SignedLedgerUpdate>)> =
+            Vec::new();
         // the same where an open hole is pinned: no case is excused
         let mut holes: Vec<(&str, Vec<SignedLedgerUpdate>)> = Vec::new();
         for line in text
@@ -1933,8 +2108,10 @@ mod tests {
                 "entry" => entries.push((
                     w[1],
                     w[2].parse::<u64>().unwrap(),
-                    w[3].parse::<u64>().ok(),
-                    w[4].split(',')
+                    // `<w>` is written only where some entry's case is not excused
+                    (w[3].parse::<u64>().ok()).map(|m| (m, w.len() == 5 || w[4] == "1")),
+                    w[w.len() - 1]
+                        .split(',')
                         .map(|u| SignedLedgerUpdate::tlv_decode(&hex::decode(u).unwrap()).unwrap())
                         .collect(),
                 )),
@@ -1976,7 +2153,7 @@ mod tests {
                     let d = NamedDispute::of(updates, m, Some(h), |u| vector_grounds(u, updates))
                         .unwrap_or_else(|e| panic!("{name}, with {which}: {e}"));
                     if let Some(f) = fork {
-                        let view = dispute_view(&lid, &d.updates).unwrap();
+                        let view = dispute_view(&lid, &d[0].updates).unwrap();
                         assert_eq!(
                             dispute_last_valid_sequence(&view),
                             Some(f),
@@ -1989,7 +2166,7 @@ mod tests {
                         bitcoin::Network::Signet,
                         &tx,
                         Some(h),
-                        &[d],
+                        &d,
                     );
                     assert_eq!(
                         v.is_ok(),
@@ -2013,8 +2190,10 @@ mod tests {
                         updates.iter().chain(late).cloned().collect()
                     };
                     judged(&with, Some(*fork_named), which, excused);
-                    let Some(every) = fork_every else { continue };
-                    let scoped = deposits_core::rotation_order::dispute_scope_final(&with, Some(h));
+                    let Some((every, bare)) = fork_every else {
+                        continue;
+                    };
+                    let scoped = dispute_in_force(&with, Some(h), None);
                     let view = dispute_view(&lid, &scoped).unwrap();
                     assert_eq!(
                         dispute_last_valid_sequence(&view),
@@ -2032,7 +2211,7 @@ mod tests {
                     );
                     assert_eq!(
                         p.is_ok(),
-                        excused && every == fork_named,
+                        excused && *bare,
                         "{name}, without a manifest, with {which}: {p:?}"
                     );
                 }

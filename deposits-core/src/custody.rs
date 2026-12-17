@@ -341,8 +341,32 @@ impl Custody {
             .collect()
     }
 
-    /// The lowest fork point any [`Self::dispute_enter`] of `updates` names.
+    /// The dispute's fork point in a reading of it ([`crate::fork_support::dispute_readings`]):
+    /// where its chain ends, or, where `updates` hold more of the chain than a reading does, the
+    /// highest sequence an entry names. A seated member's entry names it; others' only when no
+    /// member has entered.
     pub fn fork_point(&self, updates: &[SignedLedgerUpdate]) -> Option<u64> {
+        let tip = updates
+            .iter()
+            .filter(|u| self.on_chain(u))
+            .map(|u| u.sequence_number)
+            .max()?;
+        let named = |seated: bool| {
+            updates
+                .iter()
+                .filter_map(|u| {
+                    self.dispute_enter(u)
+                        .filter(|lvs| !seated || self.seated(updates, u, *lvs))
+                })
+                .max()
+        };
+        Some(named(true).or_else(|| named(false))?.min(tip))
+    }
+
+    /// The lowest sequence a seated member's entry names (others' only when no member has
+    /// entered): the fork point before 2026-12-16, kept so that a confiscation built under that
+    /// reading stays excused.
+    pub fn lowest_named(&self, updates: &[SignedLedgerUpdate]) -> Option<u64> {
         // A seated member's entry names it. Anyone can sign a DisputeEnter (an outsider may
         // enter, and acquire): one naming a lower sequence moved the fork point, and an honest
         // confiscation no longer rebuilt (review 2026-12-16). Others' name it only when no
@@ -567,8 +591,21 @@ fn cosigned_by(u: &SignedLedgerUpdate, members: &[XOnlyPublicKey]) -> usize {
     }
 }
 
-/// The quorum of the `QuorumBegin` `qb` cosigned `u`, an update past it: a majority; for a
-/// `QuorumBegin` what DEP-05 asks at its height, no later than `tip` whatever it says of itself.
+/// No one but a member of `members` cosigned `u`: a replica refuses one that a stranger cosigned as
+/// well, so a judge that took it would put every honest member on a chain it cannot enter on.
+/// However many are asked for, none too (DEP-05 §"Only the quorum's").
+fn by_members_only(u: &SignedLedgerUpdate, members: &[XOnlyPublicKey]) -> bool {
+    u.cosignatures
+        .iter()
+        .all(|c| members.contains(&x_only(&c.cosigner_pubkey)))
+}
+
+/// The quorum of the `QuorumBegin` `qb` cosigned `u`, an update past it: as many of its members as
+/// DEP-05 asks for that operation at its height ([`cosignatures_asked`]), which is no later than
+/// `tip` whatever `u` says of itself: the count falls as it rises, to none, and it is `u`'s
+/// signer's own word.
+///
+/// [`cosignatures_asked`]: deposits_protocol::cosign_threshold::cosignatures_asked
 fn follows(u: &SignedLedgerUpdate, qb: &SignedLedgerUpdate, tip: Option<u32>) -> bool {
     let Some(LedgerOperation::QuorumBegin {
         quorum_expiry,
@@ -578,18 +615,35 @@ fn follows(u: &SignedLedgerUpdate, qb: &SignedLedgerUpdate, tip: Option<u32>) ->
     else {
         return false;
     };
+    let Some(op) = decode(u) else { return false };
     let members = members(qb);
-    let needed = if op_is(&u.message, QUORUM_BEGIN) {
-        deposits_protocol::cosign_threshold::establishment_requirement(
-            members.len(),
-            Some(quorum_expiry),
-            protocol_version.as_deref().unwrap_or_default(),
-            u.block_height.min(tip.unwrap_or(u32::MAX)),
-        )
-    } else {
-        majority(members.len())
-    };
-    cosigned_by(u, &members) >= needed
+    let asked = deposits_protocol::cosign_threshold::cosignatures_asked(
+        &op,
+        members.len(),
+        Some(quorum_expiry),
+        protocol_version.as_deref().unwrap_or_default(),
+        u.block_height.min(tip.unwrap_or(u32::MAX)),
+    );
+    asked.is_some_and(|n| {
+        by_members_only(u, &members) && (n == 0 || cosigned_by(u, &members) >= n)
+    })
+}
+
+/// `u` is the chain's, cosigned: by the quorum of `qb`, the `QuorumBegin` in force before it; with
+/// none, a `QuorumBegin` by a majority of the members it seats, and nothing else by anyone.
+pub fn cosigned_on(
+    u: &SignedLedgerUpdate,
+    qb: Option<&SignedLedgerUpdate>,
+    tip: Option<u32>,
+) -> bool {
+    match qb {
+        Some(qb) => follows(u, qb, tip),
+        None if op_is(&u.message, QUORUM_BEGIN) => {
+            let own = members(u);
+            by_members_only(u, &own) && cosigned_by(u, &own) >= majority(own.len())
+        }
+        None => u.cosignatures.is_empty(),
+    }
 }
 
 fn by_chain_hash(updates: &[SignedLedgerUpdate]) -> HashMap<[u8; 32], &SignedLedgerUpdate> {
@@ -778,8 +832,7 @@ fn quorum_begins<'a>(
                 .collect(),
         };
         if prior.is_empty() {
-            let own = members(u);
-            if cosigned_by(u, &own) >= majority(own.len()) {
+            if cosigned_on(u, None, tip) {
                 onto[i] = Some(i);
                 firsts.push(i);
             }

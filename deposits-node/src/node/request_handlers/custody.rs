@@ -370,7 +370,10 @@ impl Node {
         };
 
         // -- 2. Rebuild recovery state from the ledger history -------------
-        let updates = self.fetch_settled_updates(&request.ledger_id).await;
+        let updates = match self.fetch_dispute_whole(&request.ledger_id).await {
+            Ok(u) => u,
+            Err(e) => return (false, None, Some(e)),
+        };
         // The dispute that confiscation ended, whatever the ledger has become since.
         let confiscation = self.wallet.get_transaction(confiscation_txid);
         let updates = match &confiscation {
@@ -1120,14 +1123,12 @@ impl Node {
         // Paginated relay fetch — bloated forks overflow a single
         // 500-event window. Without this, the DisputeArmed for
         // each disputant lives in the tail and is missed entirely.
-        let mut updates: Vec<SignedLedgerUpdate> = self
-            .fetch_settled_updates(ledger_id.as_str())
-            .await;
+        let mut updates: Vec<SignedLedgerUpdate> = self.fetch_dispute_whole(ledger_id.as_str()).await?;
         if updates.is_empty() {
             return Err("failed to fetch ledger updates from relay".to_string());
         }
         // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
-        updates = deposits_core::rotation_order::dispute_scope(&updates);
+        updates = deposits_core::fork_support::dispute_in_force(&updates, None, self.tip());
         updates.sort_by_key(|u| (u.sequence_number, u.operator_id));
 
         // DEP-03: the participant set is the eligibility cut. A failing
@@ -1270,9 +1271,7 @@ impl Node {
         // 4. Fetch the disputed ledger's full update history.
         // Paginated — a bloated fork would otherwise hide
         // DisputeArmed at the tail beyond the 500-event window.
-        let mut updates: Vec<SignedLedgerUpdate> = self
-            .fetch_settled_updates(ledger_id.as_str())
-            .await;
+        let mut updates: Vec<SignedLedgerUpdate> = self.fetch_dispute_whole(ledger_id.as_str()).await?;
         if updates.is_empty() {
             return Err("fetch updates: relay returned no events".to_string());
         }
@@ -1282,11 +1281,12 @@ impl Node {
         match request.params.get("arms") {
             Some(v) => {
                 let m = crate::node::armers::parse_manifest(v).ok_or("malformed arms")?;
+                updates = self.with_held(ledger_id, updates);
                 (updates, grounds) = Box::pin(self.dispute_proposed(&updates, &m)).await?;
             }
             None => {
                 // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
-                updates = deposits_core::rotation_order::dispute_scope(&updates);
+                updates = deposits_core::fork_support::dispute_in_force(&updates, None, self.tip());
                 grounds = Box::pin(self.grounds_verdicts(&updates)).await;
             }
         }

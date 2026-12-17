@@ -926,8 +926,12 @@ impl crate::node::Node {
             held.map(|l| l.read().unwrap().history.clone())
                 .unwrap_or_default()
         };
-        let tip = self.wallet.get_block_height().ok();
-        deposits_core::custody::of_held_vault(&updates, &held, tip).into_owned()
+        deposits_core::custody::of_held_vault(&updates, &held, self.tip()).into_owned()
+    }
+
+    /// The chain's height, no later than which any update is taken to be signed.
+    pub(crate) fn tip(&self) -> Option<u32> {
+        self.wallet.get_block_height().ok()
     }
 
     /// [`deposits_core::custody::settled`] on what we know: each acquire is judged on the chain

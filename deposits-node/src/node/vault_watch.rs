@@ -1307,6 +1307,11 @@ impl crate::Node {
                 {
                     continue;
                 }
+                // Our own manifest first: after a later arm, not even we can rebuild the spend
+                // without it.
+                if let Some(e) = self.kept_manifest(&id, &hex::encode(&txid)) {
+                    let _ = self.nostr.send_kept_event(e).await;
+                }
                 let answer = history.iter().find(|u| {
                     u.previous_hash[..] == anchor[..]
                         && LedgerOperation::tlv_decode(&u.message)
@@ -1360,7 +1365,12 @@ impl crate::Node {
     /// `DisputeEnter`, `DisputeArmed` and later update by an operator other than the ledger's
     /// origin, within the current dispute) as the Challenge Answer. Returns whether an answer
     /// was published.
-    async fn answer_confiscation_challenge(&self, id: &str, txid: &[u8], anchor: &[u8]) -> bool {
+    pub(crate) async fn answer_confiscation_challenge(
+        &self,
+        id: &str,
+        txid: &[u8],
+        anchor: &[u8],
+    ) -> bool {
         use base64::Engine;
         use bitcoin::hashes::Hash;
         use deposits_core::TlvEncode;
