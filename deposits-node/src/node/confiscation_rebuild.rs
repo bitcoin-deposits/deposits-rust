@@ -767,7 +767,8 @@ impl crate::node::Node {
         static SENT: OnceLock<Sent> = OnceLock::new();
         let sent = SENT.get_or_init(Default::default);
         let txid = spend.compute_txid();
-        let key = (self.node_id_hex.clone(), txid);
+        // by data dir: tests run many nodes of one key in one process
+        let key = (self.data_dir.display().to_string(), txid);
         if armers.is_empty() || !sent.lock().unwrap().insert(key.clone()) {
             return;
         }
