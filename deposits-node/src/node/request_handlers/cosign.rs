@@ -256,6 +256,9 @@ impl Node {
             "PROC cosign_update: ledger={}...",
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
+        if let Some(f) = self.chain_fault().filter(|f| f.cosign_too) {
+            return (false, None, Some(format!("not yet: {}", f.why)));
+        }
 
         // Extract sequence_number early — we need it for the freshness check.
         let sequence_number = match request
@@ -1540,6 +1543,9 @@ impl Node {
             "Processing cosign_offer request for ledger {}...",
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
+        if let Some(f) = self.chain_fault().filter(|f| f.cosign_too) {
+            return (false, None, Some(format!("not yet: {}", f.why)));
+        }
 
         // Refuse to co-sign if the ledger is in a disputed state.
         // Don't block on reimport — the background sync will catch up.

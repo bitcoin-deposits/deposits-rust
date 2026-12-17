@@ -40,10 +40,21 @@ pub(crate) struct FakeChain {
     pub hidden: Mutex<std::collections::HashSet<Txid>>,
     /// Transactions it fails to look up: an error, where a hidden one is unknown.
     pub unread: Mutex<std::collections::HashSet<Txid>>,
+    /// Which of several equal worlds it is the chain of: its coins are its own.
+    pub world: std::sync::atomic::AtomicU32,
+    /// How many of its lookups in a hundred fail, as they happen to come.
+    pub flaky: std::sync::atomic::AtomicU32,
+    /// How many headers it holds of blocks it has not got: it is syncing.
+    pub ahead: std::sync::atomic::AtomicU32,
+    /// The height whose block it cannot give (0: it gives them all).
+    pub missing: std::sync::atomic::AtomicU32,
     /// Whether it reads no block's transactions (a pruned block, a backend that is down).
     pub blind: std::sync::atomic::AtomicBool,
     /// Heights whose block was replaced by another (a reorganisation), and how many times.
     pub replaced: Mutex<HashMap<u32, u8>>,
+    /// A recorded chain's block hashes, by height, and what spends each output of it.
+    pub recorded: Mutex<HashMap<u32, [u8; 32]>>,
+    pub spends: Mutex<HashMap<OutPoint, Txid>>,
     /// How many whole blocks were read, and how many scans by script were asked.
     pub block_reads: std::sync::atomic::AtomicU32,
     pub script_scans: std::sync::atomic::AtomicU32,
@@ -52,6 +63,19 @@ pub(crate) struct FakeChain {
 }
 
 impl FakeChain {
+    /// Fails as often as `flaky` says.
+    fn answers(&self) -> Result<(), Error> {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static ASKED: AtomicU64 = AtomicU64::new(1);
+        let mut x = ASKED
+            .fetch_add(1, Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        if (x >> 33) % 100 < u64::from(self.flaky.load(Relaxed)) {
+            return Err(Error::Wallet("no answer".into()));
+        }
+        Ok(())
+    }
     /// Mine `n` blocks; the first confirms everything waiting.
     pub fn mine(&self, n: u32) {
         let mut s = self.state.lock().unwrap();
@@ -82,6 +106,9 @@ impl FakeChain {
             lock_time: bitcoin::absolute::LockTime::from_consensus(n),
             input: vec![bitcoin::TxIn {
                 previous_output: OutPoint::new(Txid::from_byte_array([0xee; 32]), n),
+                sequence: bitcoin::Sequence(
+                    u32::MAX - self.world.load(std::sync::atomic::Ordering::Relaxed),
+                ),
                 ..Default::default()
             }],
             output: vec![TxOut {
@@ -122,16 +149,29 @@ impl FakeChain {
     }
     pub fn spender(&self, o: OutPoint) -> Option<Transaction> {
         let s = self.state.lock().unwrap();
+        if !self.recorded.lock().unwrap().is_empty() {
+            let by = *self.spends.lock().unwrap().get(&o)?;
+            return s.txs.get(&by).map(|(t, _)| t.clone());
+        }
         s.txs
             .values()
             .find(|(t, _)| t.input.iter().any(|i| i.previous_output == o))
             .map(|(t, _)| t.clone())
+    }
+    /// The chain as it would be had `new` confirmed where `old` did.
+    pub fn swap(&self, old: &Transaction, new: &Transaction) {
+        let mut s = self.state.lock().unwrap();
+        let (_, at) = s.txs.remove(&old.compute_txid()).unwrap();
+        s.txs.insert(new.compute_txid(), (new.clone(), at));
     }
     pub fn hash_at(height: u32) -> [u8; 32] {
         sha256::Hash::hash(format!("block {height}").as_bytes()).to_byte_array()
     }
     /// The hash of the block now at `height`: [`Self::hash_at`] unless it was replaced.
     pub fn hash_now(&self, height: u32) -> [u8; 32] {
+        if let Some(h) = self.recorded.lock().unwrap().get(&height) {
+            return *h;
+        }
         match self.replaced.lock().unwrap().get(&height) {
             None => Self::hash_at(height),
             Some(n) => {
@@ -158,12 +198,24 @@ impl FakeChain {
 
 impl ChainBackend for FakeChain {
     fn get_tip_height(&self) -> Result<u32, Error> {
+        self.answers()?;
         Ok(self.tip())
     }
+    fn chain_state(&self) -> Result<Option<crate::chain_backend::ChainState>, Error> {
+        self.answers()?;
+        Ok(Some(crate::chain_backend::ChainState {
+            blocks: self.tip(),
+            headers: self.tip() + self.ahead.load(std::sync::atomic::Ordering::Relaxed),
+            first_sync: false,
+            tip_time: None,
+        }))
+    }
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
+        self.answers()?;
         Ok(BlockHash::from_byte_array(self.hash_now(height)))
     }
     fn get_block_height_if_in_best_chain(&self, hash: &BlockHash) -> Result<Option<u32>, Error> {
+        self.answers()?;
         let h: [u8; 32] = hash.to_byte_array();
         Ok((0..=self.tip()).rev().find(|n| self.hash_now(*n) == h))
     }
@@ -200,6 +252,7 @@ impl ChainBackend for FakeChain {
         })
     }
     fn get_tx(&self, txid: &Txid) -> Result<Option<Transaction>, Error> {
+        self.answers()?;
         if self.unread.lock().unwrap().contains(txid) {
             return Err(Error::Wallet("no answer".into()));
         }
@@ -210,6 +263,7 @@ impl ChainBackend for FakeChain {
         Ok(s.txs.get(txid).map(|(t, _)| t.clone()))
     }
     fn get_tx_block_height(&self, txid: &Txid) -> Result<Option<u32>, Error> {
+        self.answers()?;
         if self.unread.lock().unwrap().contains(txid) {
             return Err(Error::Wallet("no answer".into()));
         }
@@ -228,6 +282,7 @@ impl ChainBackend for FakeChain {
         Ok(self.get_tx(txid)?.filter(|_| at == Some(height)))
     }
     fn is_output_unspent(&self, txid: &Txid, vout: u32) -> Result<Option<bool>, Error> {
+        self.answers()?;
         if self.get_tx(txid)?.is_none() {
             return Ok(None);
         }
@@ -273,6 +328,42 @@ impl ChainBackend for FakeChain {
         }
         out.sort_by_key(|(u, _)| u.outpoint);
         Ok(out)
+    }
+    fn scan_outpoint_spends(
+        &self,
+        from: u32,
+        to: u32,
+        watched: &std::collections::HashSet<OutPoint>,
+    ) -> Result<Vec<crate::chain_backend::ScannedSpend>, Error> {
+        self.answers()?;
+        let missing = self.missing.load(std::sync::atomic::Ordering::Relaxed);
+        if missing != 0 && (from..=to).contains(&missing) {
+            return Err(Error::Wallet(format!("block {missing} was not given")));
+        }
+        let s = self.state.lock().unwrap();
+        let mut found = Vec::new();
+        for (tx, h) in s.txs.values() {
+            let Some(height) = h.filter(|h| (from..=to).contains(h)) else {
+                continue;
+            };
+            for i in &tx.input {
+                let o = i.previous_output;
+                if watched.contains(&o) {
+                    let spent = |i: &bitcoin::TxIn| {
+                        let o = i.previous_output;
+                        s.txs[&o.txid].0.output[o.vout as usize].clone()
+                    };
+                    found.push(crate::chain_backend::ScannedSpend {
+                        outpoint: o,
+                        tx: tx.clone(),
+                        prevouts: tx.input.iter().map(spent).collect(),
+                        block_hash: BlockHash::from_byte_array(self.hash_now(height)),
+                        height,
+                    });
+                }
+            }
+        }
+        Ok(found)
     }
     fn find_spending_tx(
         &self,
@@ -353,13 +444,18 @@ impl ChainBackend for FakeChain {
 /// A NIP-01 relay on a loopback port: stores what is not ephemeral, delivers to open
 /// subscriptions. Returns its URL.
 pub(crate) async fn spawn_relay() -> String {
+    spawn_relay_with(Vec::new()).await
+}
+
+/// A relay that holds `events` already.
+pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let stored: Arc<Mutex<Vec<Event>>> = Default::default();
+    let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(events));
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
@@ -441,6 +537,16 @@ pub(crate) struct TestNet {
 }
 
 impl TestNet {
+    /// This net's chain, with a relay of its own that holds `events`.
+    pub async fn beside(&self, events: Vec<nostr_sdk::Event>) -> Self {
+        Self {
+            relay: spawn_relay_with(events).await,
+            chain: self.chain.clone(),
+            chain_url: self.chain_url.clone(),
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
     pub async fn new(tip: u32) -> Self {
         // RUST_LOG=deposits_node=info shows what the nodes say.
         let _ = tracing_subscriber::fmt()
@@ -456,9 +562,15 @@ impl TestNet {
             hidden: Default::default(),
             unread: Default::default(),
             replaced: Default::default(),
+            recorded: Default::default(),
+            spends: Default::default(),
             block_reads: Default::default(),
             script_scans: Default::default(),
             broadcasts: Default::default(),
+            world: Default::default(),
+            flaky: Default::default(),
+            ahead: Default::default(),
+            missing: Default::default(),
             blind: Default::default(),
         });
         let chain_url = format!(
@@ -480,7 +592,9 @@ impl TestNet {
     pub fn config(&self, seed: u8) -> NodeConfig {
         NodeConfig {
             seed: [seed; 32],
-            network: bitcoin::Network::Regtest,
+            // a recorded signet's spends are judged as signet's (recorded_spends.rs)
+            network: std::env::var("CHAIN")
+                .map_or(bitcoin::Network::Regtest, |c| c.parse().unwrap()),
             electrum_url: self.chain_url.clone(),
             relays: vec![self.relay.clone()],
             slow_relays: vec![],
