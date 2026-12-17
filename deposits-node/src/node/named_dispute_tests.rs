@@ -59,7 +59,11 @@ impl Spread {
         let own = |t: &TestNode| Chain::open(&t.kp, "bcrt1qown", 0, 0);
         let quorum: Vec<(Keypair, String)> =
             ms.iter().map(|m| (m.kp, hex::encode(own(m).id))).collect();
-        let mut c = with_vault(&net, &op, "bcrt1qspread", &quorum, 1000, RES, COL);
+        // A ledger of its own each time: what a node published and what it excused are remembered by
+        // txid for the whole process, and two equal worlds would answer for each other.
+        static WORLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut c = with_vault(&net, &op, &format!("bcrt1qspread{n}"), &quorum, 1000, RES, COL);
         let signers: Vec<&Keypair> = quorum.iter().map(|(k, _)| k).collect();
         let (mut low, mut h) = (0, 300);
         for (seed, sats) in [(99u8, 2_000u64), (98, 6_000)] {
@@ -342,6 +346,72 @@ async fn a_late_entry_and_a_flood_of_manifests_convict_nobody() {
         (true, false),
         "its manifest answers for it; every entry's reading no longer does"
     );
+}
+
+/// The accused signs a `QuorumBegin` of its own keys beside its chain, cosigned by nobody, while its
+/// members dispute it, and one of those keys enters on it. It governed: one message stopped the
+/// confiscation, or had its honest signers convicted (cl-deposits inspect/reader-poison-test.lisp).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quorum_begin_signed_during_the_dispute_stops_no_confiscation() {
+    for (beside, after) in [(0, false), (0, true), (1, false)] {
+        strange_quorum_during(beside, after).await;
+    }
+}
+
+/// `beside`: 0, the strange `QuorumBegin` stands at the fork point; 1, past it. `after` the arms, or
+/// before them.
+async fn strange_quorum_during(beside: u64, after: bool) {
+    let s = Spread::new().await;
+    let (op, stooge) = (kp(1), kp(201));
+    let mut strange = Chain {
+        updates: s.chain.updates[..(s.tip + beside) as usize].to_vec(),
+        ..s.chain.clone()
+    };
+    let mut qb = strange
+        .ops()
+        .into_iter()
+        .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+        .unwrap();
+    if let LedgerOperation::QuorumBegin { quorum_members, .. } = &mut qb {
+        for (i, m) in quorum_members.iter_mut().enumerate() {
+            m.pubkey = kp(201 + i as u8).public_key();
+        }
+    }
+    strange.push(&op, qb, 310, &[]);
+    let at = s.net.chain.tip();
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: s.tip + beside,
+        reason: "quorum_expired".into(),
+        anchor_block_hash: Some(super::test_net::FakeChain::hash_at(at)),
+        anchor_block_height: Some(at),
+        fraud_proof_hash: None,
+        fraud_proof: None,
+    };
+    strange.push(&stooge, enter, at, &[]);
+    let n = strange.updates.len();
+    for arms in [false, true] {
+        if arms == after {
+            for u in &strange.updates[n - 2..] {
+                s.publish(&s.ms[0], u).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        if !arms {
+            for i in 0..3 {
+                s.dispute(i, s.tip).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    assert_eq!(tx.output[0].value.to_sat(), 8_000, "{beside} {after}");
+    for m in &s.ms {
+        assert!(s.excused(m, &tx, h).await, "{beside} {after}");
+    }
+    // one that held none of it and reads only the relay
+    let judge = s.net.node(77).await;
+    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true), "{beside} {after}");
 }
 
 /// A proposal of ours with everything it was built from, as cl-deposits votes on it and builds it

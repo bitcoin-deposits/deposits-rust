@@ -312,6 +312,37 @@ fn governing_reserves(
     Ok((builder, config, operator))
 }
 
+/// The script of the vault the `QuorumBegin` `u` declares with its signer as operator (DEP-03), or
+/// `None` when it declares none.
+pub fn quorum_begin_vault_script(u: &SignedLedgerUpdate) -> Option<ScriptBuf> {
+    let LedgerOperation::QuorumBegin {
+        quorum_expiry,
+        ledger_hash,
+        quorum_members,
+        protocol_version,
+        ..
+    } = LedgerOperation::tlv_decode(&u.message).ok()?
+    else {
+        return None;
+    };
+    let rs = ruleset::lookup(protocol_version.as_deref().unwrap_or(DEFAULT_RULESET))?;
+    let mut members: Vec<PublicKey> = quorum_members.iter().map(|m| m.pubkey).collect();
+    members.retain(|k| *k != u.operator_id);
+    let voters = VoterSet::new(u.operator_id, members);
+    let config = (rs.tier_config_factory)(voters.total_count(), quorum_expiry);
+    TapscriptReservesBuilder::new(voters, config, Network::Bitcoin, ledger_hash)
+        .build()
+        .ok()
+        .map(|o| o.script_pubkey())
+}
+
+/// [`deposits_protocol::fraud::LedgerProvider::vault_script`] for every verifier that can build one.
+pub fn vault_script(u: &SignedLedgerUpdate) -> Result<Vec<u8>, deposits_protocol::fraud::Unproven> {
+    quorum_begin_vault_script(u)
+        .map(|s| s.to_bytes())
+        .ok_or_else(|| "the QuorumBegin declares no vault".into())
+}
+
 fn parse_prevouts(strings: &[String]) -> Result<Vec<TxOut>, String> {
     strings
         .iter()

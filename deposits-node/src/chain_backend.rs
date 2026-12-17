@@ -365,6 +365,29 @@ impl deposits_core::fraud::BlockOracle for ChainOracle<'_> {
         };
         read().unwrap_or_else(|e| ChainOutput::Unread(e.to_string()))
     }
+
+    fn output_confirmed(&self, txid: &[u8; 32], vout: u32) -> ChainOutput {
+        use bitcoin::hashes::Hash as _;
+        let txid = Txid::from_byte_array(*txid);
+        let read = || -> Result<ChainOutput, Error> {
+            let Some(height) = self.0.get_tx_block_height(&txid)? else {
+                return Ok(ChainOutput::Absent);
+            };
+            let tx = self.0.get_tx(&txid)?.ok_or_else(|| {
+                Error::Wallet(format!("{txid} is confirmed and was not served"))
+            })?;
+            Ok(tx
+                .output
+                .into_iter()
+                .nth(vout as usize)
+                .map_or(ChainOutput::Absent, |o| ChainOutput::Paid {
+                    height,
+                    script: o.script_pubkey.into_bytes(),
+                    sats: o.value.to_sat(),
+                }))
+        };
+        read().unwrap_or_else(|e| ChainOutput::Unread(e.to_string()))
+    }
 }
 
 pub fn from_env(url: &str) -> std::sync::Arc<dyn ChainBackend> {

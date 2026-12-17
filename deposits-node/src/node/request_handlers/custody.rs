@@ -372,7 +372,7 @@ impl Node {
         let confiscation = self.wallet.get_transaction(confiscation_txid);
         let updates = match &confiscation {
             Ok(Some(t)) => {
-                crate::node::confiscation_rebuild::before_custody_left(&updates, t).into_owned()
+                crate::node::confiscation_rebuild::before_custody_left(&updates, t, None).into_owned()
             }
             _ => updates,
         };
