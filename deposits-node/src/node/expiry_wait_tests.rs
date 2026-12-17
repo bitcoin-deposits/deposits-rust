@@ -486,3 +486,178 @@ fn confiscation_first_rung_vector() {
     }
     assert_eq!(super::dispute::ladder_first_rung(&[]), 0);
 }
+
+/// A quorum of two deposits-rust members and one cl-deposits member, whose cl-deposits operator is
+/// late: they enter at + 145, and 5 and 555 blocks later it asks them to re-establish. They consent,
+/// cosign, and sign its rotation; once that confirms they withdraw, and the ledger is the operator's.
+/// The operator's requests and updates, and the third member's entry and arm, are as cl-deposits
+/// wrote them (its inspect/expiry-wait-test.lisp).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_operator_keeps_its_ledger_in_a_mixed_quorum() {
+    use super::acquisition_tests::request;
+    use super::test_net::{Chain, TestNet};
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/late_rotation.json")).unwrap();
+    let bytes = |x: &serde_json::Value| hex::decode(x.as_str().unwrap()).unwrap();
+    let updates = |x: &serde_json::Value| -> Vec<deposits_core::SignedLedgerUpdate> {
+        x.as_array()
+            .unwrap()
+            .iter()
+            .map(|u| deposits_core::TlvDecode::tlv_decode(&bytes(u)).unwrap())
+            .collect()
+    };
+    let tx = |x: &serde_json::Value| -> Transaction {
+        bitcoin::consensus::deserialize(&bytes(x)).unwrap()
+    };
+    for c in v["cases"].as_array().unwrap() {
+        let late = c["late"].as_u64().unwrap() as u32;
+        let expiry = c["quorum_expiry"].as_u64().unwrap() as u32;
+        let id = c["ledger"].as_str().unwrap().to_string();
+        let net = TestNet::new(expiry - 50).await;
+        net.chain.confirm(tx(&c["funding"]));
+        let (mut ms, mut seed) = (Vec::new(), 10);
+        while ms.len() < 2 {
+            let m = net.node(seed).await;
+            if hex::encode(m.kp.secret_bytes()) == v["member_keys"][ms.len()].as_str().unwrap() {
+                ms.push(m);
+            }
+            seed += 1;
+        }
+        let chain = Chain {
+            id: bytes(&c["ledger"]).try_into().unwrap(),
+            updates: updates(&c["updates"]),
+            ..Chain::open(&kp(1), "unused", 0, 0)
+        };
+        let chain = Chain {
+            opener: chain.updates[0].operator_id,
+            ..chain
+        };
+        for m in &mut ms {
+            net.chain.fund(m.script(), 60_000_000);
+            let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+            let join = LedgerOperation::QuorumJoin {
+                operator_id: chain.opener,
+                ledger_id: id.clone(),
+                membership_expires: expiry + 9000,
+            };
+            own.push(&m.kp, join, 20, &[]);
+            m.hold(&own);
+            m.hold(&chain);
+            m.start().await;
+            m.node.subscribe_to_ledger(&id).await.unwrap();
+        }
+        // a node does not read back what it published itself
+        let mouth = net.node(77).await;
+        let publish = |u: deposits_core::SignedLedgerUpdate| {
+            let n = mouth.node.clone();
+            async move { n.nostr.broadcast_ledger_update_at(&u, None).await.unwrap() }
+        };
+        for u in &chain.updates {
+            publish(u.clone()).await;
+        }
+        let to = |h: u32| net.mine(h - net.chain.tip(), &ms.iter().collect::<Vec<_>>());
+        let pass = || async {
+            for m in &ms {
+                m.node.auto_dispute_expired_quorums().await;
+                m.node.initiate_confiscations().await;
+                m.node.collect_confiscation_signatures().await;
+            }
+            pause().await;
+        };
+        to(expiry + 144);
+        pass().await;
+        let fork = |m: &TestNode| m.node.handler.find_our_fork(&id);
+        assert!(ms.iter().all(|m| fork(m).is_none()));
+        to(expiry + 145);
+        for u in updates(&c["disputes"]) {
+            publish(u).await;
+        }
+        pass().await;
+        assert!(ms.iter().all(|m| fork(m).is_some()), "in the dispute");
+        to(expiry + late);
+        pass().await;
+
+        let operator: bitcoin::secp256k1::PublicKey = c["operator"].as_str().unwrap().parse().unwrap();
+        let mut waiting = updates(&c["late_updates"]).into_iter().peekable();
+        for r in c["requests"].as_array().unwrap() {
+            let action = r["action"].as_str().unwrap();
+            let mut req = request(action, &id, r["params"].clone());
+            req.sender = operator.x_only_public_key().0.to_string();
+            for (i, m) in ms.iter().enumerate() {
+                let (ok, _, e) = match action {
+                    "cosign_update" => m.node.process_cosign_request(&req).await,
+                    "rotation_sign" => m.node.process_rotation_sign_request(&req).await,
+                    _ => continue, // its consents came with the updates
+                };
+                assert!(ok, "+{late}: member {i} refuses {action}: {e:?}");
+            }
+            if action == "cosign_update" {
+                let u = waiting.next().unwrap();
+                let seq = u.sequence_number;
+                assert_eq!(r["params"]["sequence_number"].as_u64(), Some(seq));
+                publish(u).await;
+                for _ in 0..100 {
+                    if ms.iter().all(|m| m.ledger(&id).state.sequence == seq) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                assert!(ms.iter().all(|m| m.ledger(&id).state.sequence == seq), "+{late}: {seq}");
+            }
+        }
+        assert!(waiting.next().is_none());
+        let rotation = tx(&c["rotation"]);
+        net.chain.broadcast_tx(&rotation).unwrap();
+        to(expiry + late + 3);
+        for m in &ms {
+            // their own proposal, a signature short, is dropped after 120 seconds
+            m.node.pending_confiscations.lock().unwrap().clear();
+            m.node.stand_down_reestablished_expiry_disputes().await;
+        }
+        to(expiry + late + 80);
+        pass().await;
+        let vault = rotation.input[0].previous_output;
+        assert_eq!(net.chain.spender(vault).map(|t| t.compute_txid()), Some(rotation.compute_txid()));
+        assert_eq!(net.chain.spender(bitcoin::OutPoint::new(rotation.compute_txid(), 0)), None);
+        for m in &ms {
+            assert!(m.node.our_armed_forks(true).is_empty(), "+{late}: withdrawn");
+            let l = m.ledger(&id);
+            assert_eq!(l.state.operator_key, operator);
+            assert!(l.state.quorum_expiry.unwrap() > net.chain.tip());
+        }
+    }
+}
+
+/// A ledger already far past its expiry when its members start, as signet's are: every wait on the
+/// expiry is over, and one signature is enough. A member enters and arms in its first pass, and
+/// confiscates only once the arm window has closed, with everyone who armed by then. (It did so in
+/// that first pass, alone: the member that started first had the ledger to itself.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ledger_long_past_its_expiry_waits_for_the_other_members() {
+    let s = Spread::new().await;
+    s.to(EXPIRY + 9_000);
+    s.pass(&s.ms[0]).await;
+    assert!(s.entered(0), "in the first pass");
+    pause().await;
+    s.to(EXPIRY + 9_004);
+    for _ in 0..2 {
+        s.ms.iter().for_each(|m| assert!(m.node.wallet.fetch_block_info().is_ok()));
+        for m in &s.ms {
+            s.pass(m).await;
+        }
+        pause().await;
+    }
+    assert!(s.entered(1) && s.entered(2));
+    s.to(EXPIRY + 9_005);
+    s.honest().await;
+    assert_eq!(s.taken(), None, "the arm window is open");
+    s.to(EXPIRY + 9_006);
+    s.honest().await;
+    let tx = s.taken().expect("and closed");
+    s.mine(1);
+    assert!(s.excused(&s.ms[0], &tx, s.net.chain.tip()).await);
+    let all = s.ms[0].node.judge_updates(&s.id).await;
+    let arms = s.ms[0].node.arm_manifests(&s.id, 1, &all).await;
+    let of = |n: usize| arms.iter().any(|m| m.len() == n);
+    assert!(of(3) && !of(1), "all three are in the lottery");
+}

@@ -4192,6 +4192,31 @@ impl Node {
         }
     }
 
+    /// The block at which the arm window of `ledger_id`'s dispute closes: its earliest counted
+    /// `DisputeEnter` (its anchor's height, else its own) plus the longest `dispute_arm_blocks` a
+    /// member named. `None` without an entry. (cl's `dispute-arm-closes`.)
+    pub(crate) fn arm_window_closes(
+        &self,
+        ledger_id: &str,
+        updates: &[deposits_core::SignedLedgerUpdate],
+    ) -> Option<u32> {
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::TlvDecode;
+        let entered = deposits_core::rotation_order::dispute_scope(updates)
+            .iter()
+            .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeEnter { anchor_block_height, .. }) => {
+                    Some(anchor_block_height.unwrap_or(u.block_height))
+                }
+                _ => None,
+            })
+            .min()?;
+        let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+        let l = arc.read().unwrap();
+        let named = l.state.disputing_quorum().iter().map(|m| m.dispute_arm_blocks);
+        Some(entered + super::rearm::arm_window_of(named))
+    }
+
     /// The height from which one member's signature spends `ledger_id`'s vault.
     pub(crate) fn one_signature_opens(&self, ledger_id: &str) -> Option<u32> {
         let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
@@ -4466,6 +4491,7 @@ impl Node {
             // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
             // Of those, the ones our own arm set chains to give the fork point (§Arm manifests): what
             // every voter checks and every judge rebuilds from the manifest we send.
+            let closes = self.arm_window_closes(&ledger_id, &paginated_updates);
             let (paginated_updates, grounds, manifest) =
                 self.dispute_to_confiscate(&paginated_updates).await;
 
@@ -4874,6 +4900,13 @@ impl Node {
                 Some(opens) if ahead => opens,
                 _ => self.wallet.get_block_height().ok().unwrap_or(0),
             };
+            // DEP-03 §Signing: only once the arm window has closed. Without it the first of several
+            // members to start confiscated alone where one signature is enough, in the pass it
+            // entered in (a ledger long past its expiry; cl-deposits always waited).
+            if let Some(closes) = closes.filter(|c| current_height < *c) {
+                tracing::info!("confiscation of {ledger_prefix}: the arm window closes at {closes}");
+                continue;
+            }
             let (tier_index, tier) = {
                 let mut chosen: Option<(usize, &deposits_core::tapscript_reserves::ThresholdTier)> =
                     None;

@@ -166,6 +166,8 @@ impl Spread {
     /// Member `by` confiscates and the others sign, until the vault is spent and the spend
     /// confirmed.
     pub async fn confiscate(&self, by: usize) -> (Transaction, u32) {
+        // once the arm window has closed, six blocks after the first entry
+        self.mine(5);
         for _ in 0..60 {
             if self.net.chain.spender(self.vault).is_some() {
                 break;
@@ -468,7 +470,7 @@ async fn write_proposal(file: &str) {
         s.dispute(i, lvs).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    s.mine(1);
+    s.mine(6);
     let ear = s.net.node(78).await;
     let client = ear.node.nostr.client();
     let requests = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_LEDGER_REQUEST));
