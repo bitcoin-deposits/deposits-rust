@@ -2158,18 +2158,6 @@ async fn a_migration_into_a_busy_ledger_is_judged_by_its_whole_chain() {
         })
         .unwrap()
         .clone();
-    let source = "ab".repeat(32);
-    let accept = LedgerOperation::DormancyAccept {
-        premium_deposit: None,
-        exit_address: m.script().to_bytes(),
-        expires_at_height: 2400,
-        manifest_hash: [0; 32],
-        offer_event_id: [0; 32],
-        accepted_total: 1,
-        source_ledger_id: Some([0xab; 32]),
-    };
-    c.push(&op, accept, 2000, &[&quorum[0].0, &quorum[1].0]);
-    m.hold(&c);
     let accept = c.updates.last().unwrap().clone();
     assert_eq!(m.node.check_migration_receiver(&accept, &qb, &source).await, Ok(()));
     {
@@ -2953,7 +2941,9 @@ async fn a_winners_custody_is_followed_before_its_request_takes_its_turn() {
             "operator_ledger_id": w.id,
             "ledger_history": history,
         });
-        request("consent_request", at, params)
+        let mut req = request("consent_request", at, params);
+        req.sender = by.x_only_public_key().0.to_string();
+        req
     };
     let pages = || (m.node.relay_walks.pages_read).load(std::sync::atomic::Ordering::Relaxed);
     let operator = || m.ledger(&w.id).state.operator_key;

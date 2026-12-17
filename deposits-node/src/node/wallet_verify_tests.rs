@@ -1323,7 +1323,7 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
             assert!(!seats.is_empty());
             let seats: Vec<&Keypair> = seats.iter().collect();
             c.push(winner, ops[begin].clone(), 1150, &seats);
-            c.push(winner, open(70), 1150, &seats);
+            c.push(winner, open(70), 1150, &[]);
         }
         let m = net.node(40 + u8::from(seated)).await;
         m.hold(&c);

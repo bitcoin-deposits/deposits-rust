@@ -279,7 +279,8 @@ fn rotated_long_ago(
         ledger_id: "y".into(),
         membership_expires: 5000,
     };
-    w.chain.push(&kp(1), join, 200, &seats);
+    // the copied QuorumBegin seats nobody (none was staged for it)
+    w.chain.push(&kp(1), join, 200, &[]);
     w.m.hold(&w.chain);
     w.m.keep_only_the_newest(&hex::encode(w.chain.id));
     (tx, prevouts, seq, answer)

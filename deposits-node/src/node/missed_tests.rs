@@ -148,7 +148,7 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
     judge.hold(&s.chain);
     let whole = judge.node.fetch_dispute_whole(&s.id).await.unwrap();
     let ups = judge.node.with_held(&s.id, whole);
-    let manifests = judge.node.arm_manifests(&s.id, 1, &ups).await;
+    let manifests = judge.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     assert!(!manifests.is_empty(), "the spend's manifest is published");
     let named = judge.node.named_disputes(&ups, &manifests, Some(h)).await;
     super::confiscation_rebuild::rebuild_matching_manifest(
