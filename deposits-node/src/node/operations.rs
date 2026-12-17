@@ -1121,7 +1121,10 @@ impl Node {
                 ))
             })?;
 
-            let total_debit_msats = (amount_sats + fee_sats) * 1000;
+            let total_debit_msats = amount_sats
+                .checked_add(fee_sats)
+                .and_then(|sats| sats.checked_mul(1000))
+                .ok_or_else(|| Error::Protocol("amount and fee are too large".to_string()))?;
             if deposit.balance < total_debit_msats {
                 return Err(Error::Protocol(format!(
                     "Insufficient balance: {} msats available, {} msats needed",
