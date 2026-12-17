@@ -43,6 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "info" => wallet_cli::discover::ledger_info(&args[2..]).await,
         "open" => wallet_cli::deposit::open_new_deposit(&args[2..]).await,
         "offer" => wallet_cli::deposit::add_offer(&args[2..]).await,
+        "prove-payment" => wallet_cli::proof::prove_payment(&args[2..]).await,
         "balance" => wallet_cli::deposit::show_balance(&args[2..]).await,
         "sync" => wallet_cli::deposit::sync_deposits(&args[2..]).await,
         "withdraw" => wallet_cli::payments::withdraw(&args[2..]).await,

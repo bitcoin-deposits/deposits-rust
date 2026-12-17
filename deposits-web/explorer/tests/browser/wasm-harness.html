@@ -8,8 +8,8 @@
   try {
     await init();
     window.__auditVersion = audit_version();
-    window.__audit = (json) => audit(json);
-    window.__deposits = (json) => deposits(json);
+    window.__audit = (id, json) => audit(id, json);
+    window.__deposits = (id, json) => deposits(id, json);
     window.__auditReady = true;
   } catch (e) {
     window.__auditError = String((e && e.message) || e);

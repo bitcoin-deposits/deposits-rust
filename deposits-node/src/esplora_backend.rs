@@ -69,6 +69,13 @@ impl ChainBackend for EsploraBackend {
             .map_err(|e| Error::Wallet(format!("esplora get_block_hash({}): {}", height, e)))
     }
 
+    fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
+        let hash = self.get_block_hash(height)?;
+        let header = self.client().get_header_by_hash(&hash);
+        let header = header.map_err(|e| Error::Wallet(format!("esplora block_time: {}", e)))?;
+        Ok(Some(header.time.into()))
+    }
+
     fn get_block_height_if_in_best_chain(&self, hash: &BlockHash) -> Result<Option<u32>, Error> {
         match self.client().get_block_status(hash) {
             Ok(status) if status.in_best_chain => Ok(status.height),

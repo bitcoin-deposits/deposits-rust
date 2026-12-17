@@ -962,7 +962,7 @@ impl Node {
         &self,
         ledger_id: &str,
         last_valid_seq: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         // Back-compat shim: callers that don't carry anchor evidence
         // (kind:9103 notification path, legacy invalid-update path)
         // produce a `DisputeEnter` without QuorumExpired evidence.
@@ -981,7 +981,7 @@ impl Node {
         last_valid_seq: u64,
         proof_hash: [u8; 32],
         reason: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.arm_dispute(
             ledger_id,
             last_valid_seq,
@@ -1001,7 +1001,7 @@ impl Node {
         ledger_id: &str,
         last_valid_seq: u64,
         reason: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.arm_dispute(
             ledger_id,
             last_valid_seq,
@@ -1138,32 +1138,42 @@ impl Node {
             // who rotated: ref3 held ledger C at 67859 while the relay carried
             // 101369 and C's quorum ran to 8888, and fired every minute. Queue
             // it for gap-fill instead; the replica lane catches it up.
-            let relay_tip = self.relay_tip_seq(&ledger_id, &operator).await;
-            if super::expiry_watch::replica_behind_relay(tip_seq, relay_tip) {
-                tracing::info!(
-                    "Ledger {} looks past quorum_expiry (current block {}) but our replica \
-                     (seq {}) is behind the operator's on the relay ({:?}): not judging it",
-                    ledger_prefix,
-                    current_height,
-                    tip_seq,
-                    relay_tip
-                );
-                self.stale_joined_ledgers
-                    .lock()
-                    .unwrap()
-                    .insert(ledger_id.clone());
-                continue;
+            match self.behind_operator(&ledger_id, &operator, tip_seq).await {
+                Some(false) => {}
+                Some(true) => {
+                    tracing::info!(
+                        "Ledger {} looks past quorum_expiry (current block {}) but our replica \
+                         (seq {}) is behind the operator's on the relay: not judging it",
+                        ledger_prefix,
+                        current_height,
+                        tip_seq
+                    );
+                    self.stale_joined_ledgers.lock().unwrap().insert(ledger_id.clone());
+                    continue;
+                }
+                None => {
+                    tracing::info!(
+                        "Ledger {} looks past quorum_expiry (current block {}) but the relays have \
+                         not finished saying what follows seq {}: asking on",
+                        ledger_prefix,
+                        current_height,
+                        tip_seq
+                    );
+                    continue;
+                }
             }
 
             // Always invoke `auto_arm_for_dispute_with_anchor`; it is
             // idempotent (skips when a prior DisputeArmed already
             // declares replacement_collateral) and handles the re-arm
             // case (prior arm had None, now we have a funded UTXO).
-            tracing::warn!(
-                "Auto-dispute: ledger {} is past quorum_expiry (current block {}), firing fork-branch DisputeEnter",
-                ledger_prefix,
-                current_height
-            );
+            if logged_once(&format!("fire {ledger_id} {tip_seq}")) {
+                tracing::warn!(
+                    "Auto-dispute: ledger {} is past quorum_expiry (current block {}), firing fork-branch DisputeEnter",
+                    ledger_prefix,
+                    current_height
+                );
+            }
             match self
                 .auto_arm_for_dispute_with_anchor(
                     &ledger_id,
@@ -1172,7 +1182,8 @@ impl Node {
                 )
                 .await
             {
-                Ok(()) => tracing::info!("Auto-dispute fired for expired ledger {}", ledger_prefix),
+                Ok(false) => {}
+                Ok(true) => tracing::info!("Auto-dispute fired for expired ledger {}", ledger_prefix),
                 Err(e) => tracing::warn!("Auto-dispute for {} failed: {}", ledger_prefix, e),
             }
         }
@@ -1184,6 +1195,83 @@ impl Node {
         ledgers
             .get(ledger_id)
             .is_some_and(|l| l.read().unwrap().state.awaits_custodian_begin())
+    }
+
+    /// Our un-armed expiry dispute at the base a punitive one is about to be entered at, taken out
+    /// of its place: one key holds one fork per base, and the punitive `DisputeEnter` stands at its
+    /// sequence. (It was refused there, so whoever had first disputed the lapsed quorum could act on
+    /// no proof, a vault theft included.) An armed one keeps its place and carries the new ground:
+    /// it has a pledge, and nothing supersedes it (DEP-06 "What a yield must say", 4). Put back
+    /// when dropped, unless [`SetAside::fork`] is taken: nothing was entered in its place.
+    fn set_expiry_dispute_aside(&self, ledger_id: &str, base: u64) -> Option<SetAside<'_>> {
+        use deposits_core::types::DisputeState;
+        let key = crate::handler::DepositsHandler::fork_tracking_key(ledger_id, base, &self.node_id);
+        let expiry = |(k, kind): &(String, OwnForkKind)| {
+            *k == key && matches!(kind, OwnForkKind::ExpiryUnarmed | OwnForkKind::ExpiryAnswered)
+        };
+        if !self.our_fork_kinds(ledger_id).iter().any(expiry) {
+            return None;
+        }
+        let fork = self.handler.ledgers.lock().unwrap().get(&key).cloned()?;
+        {
+            // An arm pass may hold it: it signs nothing on it from here on.
+            let mut f = fork.write().unwrap();
+            if f.state.dispute_state != DisputeState::Disputed {
+                return None;
+            }
+            f.state.dispute_state = DisputeState::Tombstoned;
+        }
+        // Its log stays where it is until the punitive one is written in its place: at no moment is
+        // there neither on disk.
+        self.handler.ledgers.lock().unwrap().remove(&key);
+        self.ledger_actors.lock().unwrap().remove(&key);
+        let unsent = self.pending_fork_publications.lock().unwrap().remove(&key);
+        Some(SetAside {
+            node: self,
+            log: self.handler.set_log_aside(&key),
+            key,
+            fork: Some(fork),
+            unsent,
+        })
+    }
+
+    /// Yield our expiry dispute `fork`, of the key `fork_key` has passed from, naming `enter`, our
+    /// punitive `DisputeEnter` in its place (DEP-06 "What a yield must say", reason 4).
+    async fn yield_superseded(
+        &self,
+        fork_key: &str,
+        fork: &Arc<std::sync::RwLock<deposits_core::ledger::Ledger>>,
+        enter: &deposits_core::SignedLedgerUpdate,
+    ) -> Result<(), Error> {
+        let reason = deposits_core::messages::LedgerOperation::DisputeYield {
+            lost_to: None,
+            reestablished: None,
+            excluded_by: None,
+            superseded_by: Some(enter.content_hash),
+        };
+        let height = self.wallet.get_block_height().unwrap_or(0);
+        let history = fork.read().unwrap().history.clone();
+        let tip = history.last().ok_or_else(|| Error::Protocol("an empty fork".into()))?;
+        let ledger_id = &fork_key[..64];
+        self.yield_self_check_or_hold(ledger_id, &history, &self.node_id, tip, &reason, height)?;
+        let block_hash = self.wallet.get_block_hash().unwrap_or([0u8; 32]);
+        let update = {
+            let mut f = fork.write().unwrap();
+            f.state.dispute_state = deposits_core::types::DisputeState::Disputed;
+            f.append_operation_with_block(reason, height, block_hash)
+                .map_err(|e| Error::Protocol(format!("DisputeYield refused: {e:?}")))?;
+            if let Some(u) = f.history.last_mut() {
+                u.operator_id = self.node_id;
+            }
+            self.sign_last_update_held(&mut f, fork_key)?;
+            f.history.last().cloned()
+        };
+        let update = update.ok_or_else(|| Error::Protocol("nothing appended".into()))?;
+        let pending = self.write_ahead(fork_key, &update, true)?;
+        let sent = self.nostr.broadcast_ledger_update(&update).await;
+        sent.map_err(|e| Error::Protocol(format!("{e:?}")))?;
+        self.published(&pending);
+        Ok(())
     }
 
     /// Our un-armed `quorum_expired` forks of a custodian's chain entered before that custodian
@@ -1307,7 +1395,7 @@ impl Node {
                 )
                 .await
             {
-                Ok(()) => {
+                Ok(_) => {
                     backoff.lock().unwrap().remove(&ledger_id);
                     tracing::debug!("Re-arm pass on {}... done", &ledger_id[..16]);
                 }
@@ -1398,6 +1486,9 @@ impl Node {
         else {
             return Ok(());
         };
+        // The time we are given to do it counts from now, and not from the first proposal: none is made
+        // before the arm window has closed, and the others would wait for us through a second one.
+        let _ = self.outrun_hold(&updates);
         if self.dispute_vault_spent(ledger_id, lvs).await == Some(true) {
             return Ok(());
         }
@@ -1441,6 +1532,7 @@ impl Node {
         })?;
         self.auto_arm_for_dispute_with_anchor(ledger_id, seq, anchor)
             .await
+            .map(|_| ())
     }
 
     /// Auto-arm carrying the QuorumExpired anchor evidence inline on
@@ -1460,7 +1552,7 @@ impl Node {
         ledger_id: &str,
         last_valid_seq: u64,
         anchor: Option<([u8; 32], u32)>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.arm_dispute(
             ledger_id,
             last_valid_seq,
@@ -1472,6 +1564,9 @@ impl Node {
         .await
     }
 
+    /// Enter and arm. `Ok(false)`: we declined, and hold no dispute for having been asked (it is
+    /// logged why); a caller says or does nothing that presumes one. `Ok(true)`: a fork of ours
+    /// carries it, one already open included.
     async fn arm_dispute(
         &self,
         ledger_id: &str,
@@ -1480,7 +1575,7 @@ impl Node {
         fraud_proof_hash: Option<[u8; 32]>,
         reason: Option<&str>,
         scan_retry: &crate::chain_backend::ScanRetry,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         use bitcoin::hashes::{hash160, Hash};
 
         use deposits_core::messages::LedgerOperation;
@@ -1535,14 +1630,19 @@ impl Node {
         // confirmed chain is over. Entering or arming it again (after a restart, on a fork
         // DisputeEnter the relay replays, or on a pledge the confiscation itself spent)
         // only moved E, and with it every member's view of the set.
-        if self.dispute_vault_spent(ledger_id, last_valid_seq).await == Some(true) {
+        // A theft's dispute is about the spend itself: it is entered, which stops our cosigning for
+        // whoever signed the theft, and goes no further (below): no vault is left to confiscate.
+        let over = self.dispute_vault_spent(ledger_id, last_valid_seq).await == Some(true);
+        let theft =
+            reason == Some(deposits_core::fraud::FraudProofType::UnauthorizedVaultSpend.dispute_reason());
+        if over && !theft {
             if logged_once(ledger_id) {
                 tracing::info!(
                     "Dispute on {}: its vault is spent on the confirmed chain; not entering or arming",
                     &ledger_id[..16.min(ledger_id.len())]
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
 
         self.drop_expiry_disputes_of_unseated_custodians(ledger_id);
@@ -1560,7 +1660,7 @@ impl Node {
                     "Dispute on {}: neither entering nor arming yet: {why}",
                     &ledger_id[..16.min(ledger_id.len())]
                 );
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -1568,6 +1668,10 @@ impl Node {
         // Punitive: not on a lapsed quorum (an expiry dispute carries its anchor). Joining
         // another member's punitive dispute on cited grounds is punitive too.
         let punitive = anchor.is_none() && reason.is_none_or(|r| r != "quorum_expired");
+        let mut superseded = match fraud_proof_hash {
+            Some(_) if punitive => self.set_expiry_dispute_aside(ledger_id, last_valid_seq),
+            _ => None,
+        };
         let fork_key = self.create_dispute_fork(ledger_id, last_valid_seq, punitive)?;
 
         // Get the fork ledger's arc
@@ -1606,7 +1710,7 @@ impl Node {
                         "Dispute on {}: no grounds we can cite yet; not joining until we have a proof",
                         &ledger_id[..16.min(ledger_id.len())]
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
                 None => (None, None, reason),
             },
@@ -1678,8 +1782,22 @@ impl Node {
         if added_new_operations {
             // Write-ahead: durable, or not published at all.
             self.write_ahead_fork(&fork_key)?;
+            let gone = superseded.as_mut().and_then(|s| s.fork.take());
             let _ = self.publish_fork(&fork_key).await;
             added_new_operations = false;
+            if let Some(expiry) = gone {
+                let enter = fork_arc.read().unwrap().history.last().cloned();
+                if let Some(enter) = enter {
+                    if let Err(e) = self.yield_superseded(&fork_key, &expiry, &enter).await {
+                        // Our later DisputeEnter supersedes the fork, yielded or not (DEP-06).
+                        tracing::warn!("{ledger_id:.16}: yield of our expiry dispute: {e}");
+                    }
+                }
+            }
+        }
+
+        if over {
+            return Ok(true);
         }
 
         // Test/recovery hook: when `<data_dir>/.pause_auto_dispute_actions`
@@ -1708,7 +1826,7 @@ impl Node {
                  auto-arm (DisputeEnter published + persisted, manual \
                  orchestration takes over)"
             );
-            return Ok(());
+            return Ok(true);
         }
 
         // 2. Copy our existing attestations from ALL of our operator ledger histories
@@ -2387,7 +2505,7 @@ impl Node {
                 &fork_key[..32.min(fork_key.len())],
                 why
             ))),
-            None => Ok(()),
+            None => Ok(true),
         }
     }
 
@@ -3165,6 +3283,7 @@ impl Node {
 
         // Broadcast
         tracing::info!("Broadcasting claim transaction...");
+        self.keep_claim(&claim_tx)?;
         self.wallet.broadcast(&claim_tx)?;
 
         let claim_txid = claim_tx.compute_txid();
@@ -5929,6 +6048,34 @@ pub(crate) fn dispute_base(requested: u64, first_non_conforming: Option<u64>) ->
     match first_non_conforming {
         Some(fault) if fault <= requested => fault.saturating_sub(1),
         _ => requested,
+    }
+}
+
+/// A dispute fork of ours taken out of its place ([`Node::set_expiry_dispute_aside`]).
+struct SetAside<'a> {
+    node: &'a Node,
+    key: String,
+    fork: Option<Arc<std::sync::RwLock<deposits_core::ledger::Ledger>>>,
+    /// How far its log was written, if it was.
+    log: Option<u64>,
+    /// It was still waiting to be published.
+    unsent: bool,
+}
+
+impl Drop for SetAside<'_> {
+    fn drop(&mut self) {
+        let Some(fork) = self.fork.take() else {
+            return;
+        };
+        fork.write().unwrap().state.dispute_state = deposits_core::types::DisputeState::Disputed;
+        let mut ledgers = self.node.handler.ledgers.lock().unwrap();
+        ledgers.insert(self.key.clone(), fork);
+        drop(ledgers);
+        self.node.handler.put_log_back(&self.key, self.log);
+        if self.unsent {
+            let mut unsent = self.node.pending_fork_publications.lock().unwrap();
+            unsent.insert(self.key.clone());
+        }
     }
 }
 

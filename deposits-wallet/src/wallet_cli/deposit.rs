@@ -127,19 +127,15 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         _ => "unknown",
     };
 
-    let (ledger_id, advertisement) = if ledger_id.len() < 64 {
+    let ledger_id = if ledger_id.len() < 64 {
         let ads = transport.fetch_ledger_advertisements(network_str).await?;
-        let ad = ads
-            .into_iter()
-            .find(|a| a.ledger_id.starts_with(&ledger_id))
-            .ok_or_else(|| format!("No ledger found matching: {}", ledger_id))?;
-        let lid = ad.ledger_id.clone();
-        (lid, Some(ad))
+        super::the_one_ledger(ads.into_iter().map(|a| a.ledger_id), &ledger_id)?
+            .ok_or_else(|| format!("No ledger found matching: {}", ledger_id))?
     } else {
-        // Fetch the advertisement for the full ledger ID
-        let ad = super::operator_ad(&transport, &ledger_id).await?;
-        (ledger_id, ad)
+        ledger_id
     };
+    // Its operator's own: the one the prefix was found by may be anybody's, fees and all.
+    let advertisement = super::operator_ad(&transport, &ledger_id).await?;
 
     println!("Opening deposit account...");
     println!("  Ledger: {}...", &ledger_id[..16.min(ledger_id.len())]);
@@ -793,7 +789,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                             }
                             // Whole, signatures included: the evidence if it is never credited.
                             if let Some(offer) = &parsed {
-                                obj.insert("offer".to_string(), offer.clone());
+                                super::proof::keep_offer(obj, offer);
                             }
                             obj.insert(
                                 "min_sats".to_string(),
@@ -1092,6 +1088,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("Syncing deposit statuses...");
 
     let mut updated = false;
+    let mut unanswered = 0usize;
 
     for deposit in &mut deposits {
         let alias = deposit
@@ -1247,6 +1244,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 })
             };
 
+            let mut answered = false;
             let request_id = transport.request(ledger_id, "offer_status", params).await?;
 
             // Wait for response (with timeout)
@@ -1258,6 +1256,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 match transport.fetch_response(&request_id).await {
                     Ok(Some(response)) => {
                         if response.success {
+                            answered = true;
                             if let Some(result) = &response.result {
                                 // Get status from response
                                 if let Some(status_obj) = result.get("status") {
@@ -1297,6 +1296,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                     }
                 }
             }
+            unanswered += usize::from(!answered);
         }
     }
 
@@ -1305,8 +1305,11 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
         let data = serde_json::to_string_pretty(&deposits)?;
         std::fs::write(&deposits_file, data)?;
         println!("Deposits updated.");
-    } else {
+    } else if unanswered == 0 {
         println!("All deposits up to date.");
+    }
+    if unanswered > 0 {
+        println!("{unanswered} offer(s) got no answer: what is shown of them is as it was.");
     }
 
     Ok(())
