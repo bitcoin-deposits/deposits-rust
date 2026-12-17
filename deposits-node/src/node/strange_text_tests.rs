@@ -19,7 +19,6 @@ const KINDS: [u16; 17] = [
 /// Events of `kind` about the ledger `lid`, some addressed to `to`, with text in them that is not
 /// what anyone expects there.
 fn strange_events(kind: u16, lid: &str, to: &str) -> Vec<nostr_sdk::Event> {
-    let k = Keys::generate();
     let tag = |t: &[&str]| Tag::parse(t.iter().map(|s| s.to_string())).unwrap();
     let proof = |accused: &str, ledger: &str| {
         serde_json::json!({
@@ -56,23 +55,28 @@ fn strange_events(kind: u16, lid: &str, to: &str) -> Vec<nostr_sdk::Event> {
             tags.extend(
                 ["e", "action", "t", "n", "i", "r", "status", "v", "va"].map(|n| tag(&[n, CUT])),
             );
-            out.push(
-                EventBuilder::new(Kind::Custom(kind), &content)
-                    .tags(tags)
-                    .sign_with_keys(&k)
-                    .unwrap(),
-            );
+            out.push(by_a_stranger(kind, &content, tags));
         }
     }
     out
 }
 
-/// A signed update of no ledger, whose `d` tag has a character across its sixteenth byte: kept by a
-/// relay, it ended two nodes of a test net, and each again when it was started again.
-const OF_NO_LEDGER: &str = r#"{"pubkey":"a0f71f9dc050f35cdebb5ef20e79277ca6f0814ea2279895df60c08dae766e83",
-"created_at":1797504924,"kind":9100,"tags":[["d","aaaaaaaaaaaaaaa€bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],
-"content":"AAAA","id":"f32ea4caecd367d8d5fdc05836ce6b509ef5f2f3cc9820ec5f6e80824d2a279d",
-"sig":"eb5b07134af6c1dee2e02fa7c5b3cddb5fdc65dd58291d90d9721e4c062f6244b08cc37c7226727220fdc9cc5a87593d5867716da336bc7f693487fd327ea5d4"}"#;
+/// `content` and `tags`, signed by a stranger. A node asks for what is dated since it started, and the
+/// date is the sender's: ten minutes ahead, which relays take, it is given the event at every start.
+fn by_a_stranger(kind: u16, content: &str, tags: Vec<Tag>) -> nostr_sdk::Event {
+    EventBuilder::new(Kind::Custom(kind), content)
+        .tags(tags)
+        .custom_created_at(nostr_sdk::Timestamp::now() + 600)
+        .sign_with_keys(&Keys::generate())
+        .unwrap()
+}
+
+/// The update of no ledger that ended both Rust nodes of a test net (2026-12-17), and each again when
+/// it was started again: its `d` tag has a character across its sixteenth byte.
+fn of_no_ledger() -> nostr_sdk::Event {
+    let d = format!("{}€{}", "a".repeat(15), "b".repeat(40));
+    by_a_stranger(9100, "AAAA", vec![Tag::parse(["d", &d]).unwrap()])
+}
 
 /// Runs an operator of one ledger as the program does, its main task on a thread and a runtime of its
 /// own, beside the strange events `of` its ledger and key. They are published while it runs, and kept:
@@ -125,10 +129,9 @@ async fn no_text_in_an_event_takes_a_node_down() {
         .with_test_writer()
         .try_init();
     assert_eq!(lives_beside(|_, _| Vec::new()).await, [true; 2], "alone");
-    let of_no_ledger = || vec![serde_json::from_str(OF_NO_LEDGER).unwrap()];
     let mut runs = vec![(
         "of no ledger".to_string(),
-        tokio::spawn(lives_beside(move |_, _| of_no_ledger())),
+        tokio::spawn(lives_beside(|_, _| vec![of_no_ledger()])),
     )];
     runs.extend(KINDS.map(|k| {
         let run = tokio::spawn(lives_beside(move |lid, to| strange_events(k, lid, to)));
