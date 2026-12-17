@@ -400,7 +400,7 @@ pub fn record_response_sent(action: &str, success: bool) {
 pub fn record_response_sent_for_ledger(action: &str, ledger_id: &str, success: bool) {
     let status = if success { "success" } else { "error" };
     let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
+        deposits_core::head(&ledger_id, 8)
     } else {
         ledger_id
     };
@@ -427,7 +427,7 @@ pub fn record_response_received(action: &str, success: bool) {
 /// completed transfer on this operator's ledger.
 pub fn record_transfer_completed(ledger_id: &str) {
     let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
+        deposits_core::head(&ledger_id, 8)
     } else {
         ledger_id
     };
@@ -463,7 +463,7 @@ pub fn record_request_duration(action: &str, duration: Duration) {
 pub fn record_request_processing(action: &str, ledger_id: &str, success: bool, duration: Duration) {
     let status = if success { "success" } else { "error" };
     let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
+        deposits_core::head(&ledger_id, 8)
     } else {
         ledger_id
     };
@@ -510,7 +510,7 @@ pub fn record_ledger_operation(op_type: &str) {
 pub fn set_ledger_history_length(ledger_id: &str, length: usize) {
     // Use first 16 chars of ledger_id as label to keep cardinality reasonable
     let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
+        deposits_core::head(&ledger_id, 8)
     } else {
         ledger_id
     };
@@ -540,7 +540,7 @@ pub fn set_total_deposit_balance_sats(amount: u64) {
 pub fn set_ledger_deposit_balance_sats(ledger_id: &str, amount: u64) {
     // Use first 16 chars of ledger_id as label to keep cardinality reasonable
     let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
+        deposits_core::head(&ledger_id, 8)
     } else {
         ledger_id
     };
@@ -551,7 +551,7 @@ pub fn set_ledger_deposit_balance_sats(ledger_id: &str, amount: u64) {
 pub fn set_deposit_balance_sats(deposit_id: &str, amount: u64) {
     // Use first 16 chars of deposit_id as label to keep cardinality reasonable
     let short_id = if deposit_id.len() > 8 {
-        &deposit_id[..8]
+        deposits_core::head(&deposit_id, 8)
     } else {
         deposit_id
     };
@@ -610,7 +610,7 @@ pub fn record_cosign_freshness_recovery(outcome: &str) {
 /// Set the validated tip (highest validated seq) for a ledger in the event store.
 pub fn set_event_store_validated_tip(ledger_id: &str, tip: u64) {
     let short_id = if ledger_id.len() > 8 {
-        &ledger_id[..8]
+        deposits_core::head(&ledger_id, 8)
     } else {
         ledger_id
     };
@@ -768,7 +768,7 @@ pub fn emit_thread_cpu_metrics() {
 
             // Parse: skip past comm field (in parens), then fields after
             if let Some(comm_end) = stat.find(')') {
-                let after_comm = &stat[comm_end + 2..];
+                let after_comm = stat.get(comm_end + 2..).unwrap_or_default();
                 let fields: Vec<&str> = after_comm.split_whitespace().collect();
                 // utime=field[11], stime=field[12] (0-indexed after comm)
                 if fields.len() > 12 {
@@ -844,7 +844,7 @@ pub fn emit_process_metrics() {
             let _fields: Vec<&str> = stat.split_whitespace().collect();
             // Find end of comm field (enclosed in parens) to handle spaces in process name
             if let Some(comm_end) = stat.find(')') {
-                let after_comm = &stat[comm_end + 2..]; // skip ") "
+                let after_comm = stat.get(comm_end + 2..).unwrap_or_default(); // skip ") "
                 let fields: Vec<&str> = after_comm.split_whitespace().collect();
                 // After comm: state(0) ppid(1) ... utime(11) stime(12) ... num_threads(17)
                 if fields.len() > 17 {

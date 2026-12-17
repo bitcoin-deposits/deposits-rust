@@ -200,7 +200,7 @@ where
 
     tracing::info!(
         "handshake ok with node {} (network={:?})",
-        &hex::encode(hello.node_pubkey.serialize())[..12],
+        hex::encode(hello.node_pubkey.serialize()).get(..12).unwrap_or_default(),
         hello.network,
     );
 

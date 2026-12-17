@@ -342,7 +342,7 @@ fn parse_xonly_arg(s: &str) -> Result<String, Box<dyn std::error::Error>> {
         return Ok(s.to_lowercase());
     }
     if s.len() == 66 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(s[2..].to_lowercase());
+        return Ok(s.get(2..).unwrap_or_default().to_lowercase());
     }
     Err(format!("expected npub1... or 64-char hex, got {:?}", s).into())
 }
@@ -495,7 +495,7 @@ pub async fn ledger_view(
     if v.verified().is_none() {
         eprintln!(
             "WARNING: ledger {}... {}",
-            &ledger_id[..16.min(ledger_id.len())],
+            deposits_core::head(&ledger_id, 16),
             v.standing()
         );
         eprintln!(
@@ -562,7 +562,7 @@ impl WalletRequests for deposits_nostr::NostrTransport {
             return Err(deposits_nostr::Error::Nostr(format!(
                 "refusing to send {action}: ledger {}... is UNVERIFIED. Nothing the relays \
                  returned for it is proven to be its chain.",
-                &ledger_id[..16.min(ledger_id.len())]
+                deposits_core::head(&ledger_id, 16)
             )));
         }
         self.send_ledger_request_ext(ledger_id, action, params, subkey_credential)
@@ -576,7 +576,7 @@ impl WalletRequests for deposits_nostr::NostrTransport {
         action: &str,
         params: serde_json::Value,
     ) -> Result<String, deposits_nostr::Error> {
-        let x_only = &agent_pubkey[agent_pubkey.len().saturating_sub(64)..];
+        let x_only = deposits_core::tail(&agent_pubkey, 64);
         let key = nostr_sdk::PublicKey::from_hex(x_only)
             .map_err(|e| deposits_nostr::Error::Nostr(format!("agent key {agent_pubkey}: {e}")))?;
         self.expect_responders(x_only, vec![key], true);

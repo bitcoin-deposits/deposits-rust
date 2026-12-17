@@ -251,7 +251,7 @@ impl LedgerView {
             format!(
                 "refusing to {what}: ledger {}... is UNVERIFIED ({why}). Nothing the relays \
                  returned for it is proven to be its chain.",
-                &self.ledger_id[..16.min(self.ledger_id.len())]
+                deposits_core::head(&self.ledger_id, 16)
             )
             .into()
         })

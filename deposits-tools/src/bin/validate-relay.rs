@@ -192,7 +192,7 @@ async fn run(
                 }
             }
         }
-        let short = &ledger_id[..16.min(ledger_id.len())];
+        let short = deposits_core::head(&ledger_id, 16);
         match &verdict {
             LedgerVerdict::Pass { seq_count } => {
                 println!("✓ {}  ({} updates)", short, seq_count);
@@ -214,7 +214,7 @@ async fn run(
                     seq,
                     operators
                         .iter()
-                        .map(|o| &o[..8.min(o.len())])
+                        .map(|o| deposits_core::head(&o, 8))
                         .collect::<Vec<_>>()
                         .join(",")
                 );
@@ -246,7 +246,7 @@ async fn run(
         println!();
         println!("=== Failures (would block deployment) ===");
         for (lid, seq, reason) in &first_failures {
-            println!("  {}  seq={}", &lid[..16.min(lid.len())], seq);
+            println!("  {}  seq={}", deposits_core::head(&lid, 16), seq);
             println!("    {}", reason);
         }
         std::process::exit(1);
@@ -378,7 +378,7 @@ fn validate_ledger(
                         "  seq {} OK ({})  [op={}]",
                         u.sequence_number,
                         op.as_ref().map(op_name).unwrap_or("?"),
-                        &u.operator_id.to_string()[..16]
+                        deposits_core::head(&u.operator_id.to_string(), 16)
                     );
                 }
                 prev_canonical_seq = Some(u.sequence_number);
@@ -398,7 +398,7 @@ fn validate_ledger(
             eprintln!(
                 "  fork-branch: {} updates from operator {}...",
                 count,
-                &op[..16.min(op.len())]
+                deposits_core::head(&op, 16)
             );
         }
     }
@@ -576,8 +576,8 @@ async fn verify_onchain_anchors(
                     format!(
                         "QuorumBegin reserves_id mismatch: recorded {}, \
                          derived from quorum_members+ledger_hash+quorum_expiry {}",
-                        &qb.reserves_id[..20.min(qb.reserves_id.len())],
-                        &derived[..20.min(derived.len())]
+                        deposits_core::head(&qb.reserves_id, 20),
+                        deposits_core::head(&derived, 20)
                     ),
                 ));
             }
@@ -605,14 +605,14 @@ async fn verify_onchain_anchors(
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Some((
                     *seq,
-                    format!("reserves tx {}:{} not on-chain", &txid_display[..16], vout),
+                    format!("reserves tx {}:{} not on-chain", deposits_core::head(&txid_display, 16), vout),
                 ));
             }
             return Some((
                 *seq,
                 format!(
                     "esplora /tx/{} returned status {}",
-                    &txid_display[..16],
+                    deposits_core::head(&txid_display, 16),
                     resp.status()
                 ),
             ));
@@ -635,7 +635,7 @@ async fn verify_onchain_anchors(
                     format!(
                         "vout {} not present in tx {} (only {} outputs)",
                         vout,
-                        &txid_display[..16],
+                        deposits_core::head(&txid_display, 16),
                         vout_arr.map(|a| a.len()).unwrap_or(0)
                     ),
                 ));
@@ -681,10 +681,10 @@ async fn verify_onchain_anchors(
                         format!(
                             "scriptPubKey mismatch at {}:{}: on-chain {}..., \
                              recorded reserves_id derives to {}...",
-                            &txid_display[..16],
+                            deposits_core::head(&txid_display, 16),
                             vout,
-                            &actual_hex[..16.min(actual_hex.len())],
-                            &derived_hex[..16.min(derived_hex.len())]
+                            deposits_core::head(&actual_hex, 16),
+                            deposits_core::head(&derived_hex, 16)
                         ),
                     ));
                 }
@@ -730,7 +730,7 @@ async fn verify_onchain_anchors(
                         "latest QuorumBegin UTXO {}:{} is SPENT but no \
                          follow-up QuorumBegin exists — reserves rotated \
                          off-ledger",
-                        &txid_display[..16],
+                        deposits_core::head(&txid_display, 16),
                         vout
                     ),
                 ));
@@ -745,7 +745,7 @@ async fn verify_onchain_anchors(
                     format!(
                         "QuorumBegin UTXO {}:{} is UNSPENT but a later \
                          QuorumBegin exists — rotation chain has a hole",
-                        &txid_display[..16],
+                        deposits_core::head(&txid_display, 16),
                         vout
                     ),
                 ));

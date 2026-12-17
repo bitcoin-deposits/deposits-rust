@@ -776,7 +776,7 @@ impl Ledgers {
         let mut views = HashMap::new();
         for id in ledger_ids {
             let view = LedgerView::read(&reader, id, Some(data_dir)).await;
-            eprintln!("  ledger {}...: {}", &id[..16], view.standing());
+            eprintln!("  ledger {}...: {}", deposits_core::head(&id, 16), view.standing());
             views.insert(id.clone(), tokio::sync::Mutex::new(view));
         }
         Ok(Self {
@@ -1422,7 +1422,7 @@ async fn handle_issue_hold_invoice(
 
     eprintln!(
         "[RECEIVE] hold invoice issued: hash={}... X={} sf={} tf={}",
-        &hash_hex[..16],
+        deposits_core::head(&hash_hex, 16),
         amount_x_msats,
         service_fee_msats,
         transfer_fee_msats
@@ -1533,7 +1533,7 @@ fn handle_quote_invoice(state: &Arc<SharedState>, params: &serde_json::Value) ->
 
     eprintln!(
         "[PAY] quoted: hash={}... amount={} sf={}",
-        &hex::encode(payment_hash)[..16],
+        deposits_core::head(&hex::encode(payment_hash), 16),
         invoice_amount_msats,
         service_fee_msats
     );
@@ -1715,7 +1715,7 @@ async fn step_receive<L: LedgerSide>(
     rcv: PendingReceive,
 ) {
     let hash_hex = hex::encode(rcv.payment_hash);
-    let tag = &hash_hex[..16];
+    let tag = deposits_core::head(&hash_hex, 16);
     match &rcv.state {
         ReceiveState::AwaitingHtlc => lock_for_held_htlc(state, ln, ledger, tip, &rcv).await,
         ReceiveState::Locking {
@@ -1816,7 +1816,7 @@ async fn lock_for_held_htlc<L: LedgerSide>(
     rcv: &PendingReceive,
 ) {
     let hash_hex = hex::encode(rcv.payment_hash);
-    let tag = &hash_hex[..16];
+    let tag = deposits_core::head(&hash_hex, 16);
     let expiry = match ln_lookup_hold_invoice(ln, hash_hex.clone()).await {
         Ok(HoldInvoiceState::Open) => return,
         Ok(HoldInvoiceState::Accepted { htlc_expiry_height }) => htlc_expiry_height,
@@ -1909,12 +1909,12 @@ async fn close_if_released(
         Ok(HoldInvoiceState::Canceled) => {
             eprintln!(
                 "[POLL] {}... the node released the HTLC (its expiry) — closing",
-                &hash_hex[..16]
+                deposits_core::head(&hash_hex, 16)
             );
             finish_receive(state, &rcv.payment_hash, ReceiveState::Cancelled);
         }
         Ok(_) => {}
-        Err(e) => eprintln!("[POLL] lookup {}... failed: {}", &hash_hex[..16], e),
+        Err(e) => eprintln!("[POLL] lookup {}... failed: {}", deposits_core::head(&hash_hex, 16), e),
     }
 }
 
@@ -1931,7 +1931,7 @@ async fn cancel_once(
         Err(e) => {
             eprintln!(
                 "[FAIL] cancel_hold_invoice {}...: {} (will retry)",
-                &hash_hex[..16],
+                deposits_core::head(&hash_hex, 16),
                 e
             );
             // Done already, and the answer lost.
@@ -1952,7 +1952,7 @@ async fn settle_once(
     let hash_hex = hex::encode(rcv.payment_hash);
     let preimage_hex = hex::encode(preimage);
     let Err(e) = ln_settle_hold_invoice(ln, preimage_hex.clone()).await else {
-        eprintln!("[SETTLED] {}... upstream HTLC claimed", &hash_hex[..16]);
+        eprintln!("[SETTLED] {}... upstream HTLC claimed", deposits_core::head(&hash_hex, 16));
         return finish_receive(state, &rcv.payment_hash, ReceiveState::Settled);
     };
     match ln_lookup_hold_invoice(ln, hash_hex.clone()).await {
@@ -1964,7 +1964,7 @@ async fn settle_once(
             eprintln!(
                 "[CRITICAL] {}... the hold invoice is cancelled: the HTLC is gone and the \
                  on-ledger credit is unpaid. Preimage {}.",
-                &hash_hex[..16],
+                deposits_core::head(&hash_hex, 16),
                 preimage_hex
             );
             finish_receive(state, &rcv.payment_hash, ReceiveState::Cancelled)
@@ -1972,7 +1972,7 @@ async fn settle_once(
         _ => eprintln!(
             "[CRITICAL] settle_hold_invoice {}... failed: {} — on-ledger credit landed but LN \
              claim has not; FUNDS AT RISK (preimage {}); will retry",
-            &hash_hex[..16],
+            deposits_core::head(&hash_hex, 16),
             e,
             preimage_hex
         ),
@@ -2088,8 +2088,8 @@ fn accept_lock(
         if q.ledger_id != ledger_id {
             return Err(format!(
                 "it is on ledger {}..., the quote was for {}...",
-                &ledger_id[..16.min(ledger_id.len())],
-                &q.ledger_id[..16.min(q.ledger_id.len())]
+                deposits_core::head(&ledger_id, 16),
+                deposits_core::head(&q.ledger_id, 16)
             ));
         }
         let required = q.invoice_amount_msats.saturating_add(q.service_fee_msats);
@@ -2747,8 +2747,8 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         eprintln!(
             "  {} — ledger {}... deposit {}...",
             d.alias,
-            &d.ledger_id[..16],
-            &d.deposit_id_hex[..16]
+            deposits_core::head(&d.ledger_id, 16),
+            deposits_core::head(&d.deposit_id_hex, 16)
         );
     }
     eprintln!();
@@ -2888,7 +2888,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     for job in recoverable {
         eprintln!(
             "[RECOVER] pay {}... — resuming",
-            &hex::encode(job.payment_hash)[..16]
+            deposits_core::head(&hex::encode(job.payment_hash), 16)
         );
         tokio::spawn(drive_pay(shared.clone(), ln.clone(), ledgers.clone(), job));
     }
@@ -2938,7 +2938,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         params,
     }) = request_rx.recv().await
     {
-        eprintln!("[REQ] {} from event {}...", action, &event_id[..16]);
+        eprintln!("[REQ] {} from event {}...", action, deposits_core::head(&event_id, 16));
         let (state, ln, ledgers) = (shared.clone(), ln.clone(), ledgers.clone());
         tokio::spawn(async move {
             let response = match action.as_str() {

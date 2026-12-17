@@ -892,6 +892,8 @@ mod offer_evidence_tests;
 #[cfg(test)]
 mod signed_offer_tests;
 #[cfg(test)]
+mod strange_text_tests;
+#[cfg(test)]
 mod unjudged_tests;
 #[cfg(test)]
 mod vault_spend_tests;

@@ -26,6 +26,11 @@ exclude = [
 resolver = "2"
 
 [workspace.lints.clippy]
+# `&text[..16]` panics on a shorter string and inside a character, and one such line on a stranger's
+# text ended every node that read it: use deposits_protocol::{head, tail} (bin/cut-text.py rewrites
+# them; deposits-test/tests/no_string_slices.rs runs this lint).
+string_slice = "deny"
+
 # === Deferred refactors (fix in a dedicated pass) ===
 result_large_err = "allow"       # Boxing error variants is a larger refactor
 too_many_arguments = "allow"     # Refactoring function signatures risks breaking changes

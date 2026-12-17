@@ -202,7 +202,7 @@ fn own_updates_to_send_again(
     us: &bitcoin::secp256k1::PublicKey,
     operated: &std::collections::BTreeSet<String>,
 ) -> std::io::Result<Vec<SignedLedgerUpdate>> {
-    let pk16 = hex::encode(us.serialize())[..16].to_string();
+    let pk16 = deposits_core::head(&hex::encode(us.serialize()), 16).to_string();
     let mut ledgers: std::collections::BTreeMap<String, Vec<std::path::PathBuf>> =
         operated.iter().map(|k| (k.clone(), vec![])).collect();
     for file in std::fs::read_dir(dir)? {
@@ -223,7 +223,7 @@ fn own_updates_to_send_again(
             && key.ends_with(&pk16)
             && fork_key_last_valid_seq(key).is_some()
         {
-            ledgers.entry(key[..64].into()).or_default().push(path);
+            ledgers.entry(deposits_core::head(&key, 64).into()).or_default().push(path);
         }
     }
     let read = DepositsHandler::read_persisted_rows_at;
@@ -342,7 +342,7 @@ impl Node {
             );
             return Err(Error::Protocol(format!(
                 "fork {} not published: it would equivocate at seq {:?}",
-                &fork_key[..32.min(fork_key.len())],
+                deposits_core::head(&fork_key, 32),
                 seqs
             )));
         }
@@ -370,7 +370,7 @@ impl Node {
                 .insert(fork_key.to_string());
             return Err(Error::Protocol(format!(
                 "fork {} not published: not saved first ({})",
-                &fork_key[..32.min(fork_key.len())],
+                deposits_core::head(&fork_key, 32),
                 e
             )));
         }
@@ -382,7 +382,7 @@ impl Node {
                 self.published_all(fork_key);
                 tracing::info!(
                     "Published dispute fork {}: {} own update(s) past the fork point",
-                    &fork_key[..32.min(fork_key.len())],
+                    deposits_core::head(&fork_key, 32),
                     n
                 );
             }
@@ -390,7 +390,7 @@ impl Node {
                 pending.insert(fork_key.to_string());
                 tracing::error!(
                     "Dispute fork {} not fully published ({}); will retry every periodic",
-                    &fork_key[..32.min(fork_key.len())],
+                    deposits_core::head(&fork_key, 32),
                     e
                 );
             }
@@ -419,7 +419,7 @@ impl Node {
         let looked_for = self.forks_to_look_for.lock().unwrap().remove(fork_key);
         let tail = if looked_for {
             let seqs: Vec<u64> = tail.iter().map(|u| u.sequence_number).collect();
-            let held = nostr.updates_we_published(&fork_key[..64], &seqs).await;
+            let held = nostr.updates_we_published(deposits_core::head(&fork_key, 64), &seqs).await;
             tail.into_iter()
                 .filter(|u| !held.contains(&u.chain_hash()))
                 .collect()
@@ -508,7 +508,7 @@ impl Node {
         }
         tracing::warn!(
             "Voided dispute fork {}: {} (DEP-06 §Enter); not published, not yielded",
-            &fork_key[..32.min(fork_key.len())],
+            deposits_core::head(&fork_key, 32),
             why
         );
     }
@@ -520,7 +520,7 @@ impl Node {
             .iter()
             .filter(|(key, _)| key.len() > 64 && fork_key_last_valid_seq(key).is_some())
             .map(|(key, arc)| {
-                let base_arc = ledgers.get(&key[..64]);
+                let base_arc = ledgers.get(deposits_core::head(&key, 64));
                 let fork = arc.read().unwrap();
                 let promoted = base_arc.is_some_and(|b| Arc::ptr_eq(b, arc));
                 let base_operator = match base_arc {

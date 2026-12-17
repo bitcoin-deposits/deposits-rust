@@ -349,7 +349,7 @@ async fn disputes_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             mains.insert(key, ledger);
         } else if key.len() > 64 {
             // Fork-branch. Key prefix == main ledger_id.
-            let main_id = key[..64].to_string();
+            let main_id = deposits_core::head(&key, 64).to_string();
             fork_keys.entry(main_id).or_default().push((key, ledger));
         }
     }
@@ -453,7 +453,7 @@ async fn disputes_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 
         println!(
             "{:<18} {:<10} {:<11} {:<9} {:<7} {:<7} {:<7} {}",
-            &lid[..16],
+            deposits_core::head(&lid, 16),
             state_label,
             expiry_label,
             format!("{}", forks.len()),

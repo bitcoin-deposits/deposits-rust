@@ -704,7 +704,7 @@ impl LightningBackend for ClnBackend {
         let inv = resp.holdinvoices.into_iter().next().ok_or_else(|| {
             Error::Wallet(format!(
                 "CLN hold invoice not found for hash {}…",
-                &payment_hash_hex[..16.min(payment_hash_hex.len())]
+                deposits_core::head(&payment_hash_hex, 16)
             ))
         })?;
         // Observed states (hold v0.3.3): "unpaid" | "accepted" | "paid" | "cancelled".

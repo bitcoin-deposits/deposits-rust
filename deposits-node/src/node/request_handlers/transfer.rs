@@ -19,7 +19,7 @@ impl Node {
     ) -> (bool, Option<String>, Option<String>) {
         tracing::info!(
             "Processing withdraw request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         // Caller submits the descriptor; identity is its hash.
@@ -148,7 +148,7 @@ impl Node {
 
         tracing::debug!(
             "Processing transfer_lock request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         // Extract parameters. `transfer_nonce` is the 32-byte channel-identifier
@@ -599,7 +599,7 @@ impl Node {
 
         tracing::debug!(
             "Processing transfer_complete request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         // Extract parameters
@@ -655,7 +655,7 @@ impl Node {
             // completion_script is like "sha256(abc123...)"
             if pending.completion_script.starts_with("sha256(") {
                 let expected_hash_hex =
-                    &pending.completion_script[7..pending.completion_script.len() - 1];
+                    pending.completion_script.get(7..pending.completion_script.len() - 1).unwrap_or_default();
                 let expected_hash = match hex::decode(expected_hash_hex) {
                     Ok(h) => h,
                     Err(_) => {

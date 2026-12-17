@@ -82,7 +82,7 @@ pub fn draft_is_stale(current_height: u32, draft_height: u32, refused_stale: boo
 pub fn is_stale_refusal(error: &str) -> bool {
     fn num_after(s: &str, key: &str) -> Option<u64> {
         let at = s.find(key)? + key.len();
-        let digits: String = s[at..]
+        let digits: String = s.get(at..).unwrap_or_default()
             .trim_start()
             .chars()
             .take_while(|c| c.is_ascii_digit())

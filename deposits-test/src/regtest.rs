@@ -682,7 +682,7 @@ pub fn embed_proof_hash(
                  daemon down, or accused didn't actually publish",
                 hex::encode(proof_hash),
                 peer_op_idx,
-                &ledger_id[..16.min(ledger_id.len())],
+                deposits_core::head(&ledger_id, 16),
             );
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -919,7 +919,7 @@ pub fn wait_for_quorum_begin(op_idx: usize, ledger_id: &str, timeout: Duration) 
         "op{}'s view of ledger {} never contained QuorumBegin within {:?} — \
          daemon may still be ingesting from the relay, or quorum-begin failed",
         op_idx,
-        &ledger_id[..16.min(ledger_id.len())],
+        deposits_core::head(&ledger_id, 16),
         timeout
     );
 }
@@ -949,7 +949,7 @@ pub fn lifecycle_expiry(op_idx: usize, ledger_id: &str) -> Option<(u32, u32)> {
         .ok()?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let arr = v.as_array()?;
-    let prefix = &ledger_id[..16];
+    let prefix = deposits_core::head(&ledger_id, 16);
     let mut best: Option<(u32, u32)> = None;
     for entry in arr {
         let lid = entry
@@ -1001,7 +1001,7 @@ pub fn find_clean_healthy_setup_ledger(min_headroom_blocks: u32) -> Option<(usiz
             continue;
         }
         // Custody-armed check.
-        let marker = format!("custody_armed_{}.marker", &ledger_id[..16]);
+        let marker = format!("custody_armed_{}.marker", deposits_core::head(&ledger_id, 16));
         let any_armed = (0..16).any(|i| op_data_dir(i).join(&marker).exists());
         if any_armed {
             continue;
@@ -1025,7 +1025,7 @@ pub fn find_clean_healthy_setup_ledger(min_headroom_blocks: u32) -> Option<(usiz
             };
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(&ledger_id[..]) && name.len() == fork_name_len {
+                if name.starts_with(ledger_id.as_str()) && name.len() == fork_name_len {
                     any_disputed = true;
                     break;
                 }
@@ -1197,7 +1197,7 @@ pub fn poll_confiscation_marker(ledger_id: &str, timeout: Duration) -> usize {
         .unwrap_or_else(|| {
             panic!(
                 "no QuorumBegin found anywhere for ledger {} — cannot derive reserves address",
-                &ledger_id[..16]
+                deposits_core::head(&ledger_id, 16)
             )
         });
 
@@ -1212,7 +1212,7 @@ pub fn poll_confiscation_marker(ledger_id: &str, timeout: Duration) -> usize {
         "reserves address {} for ledger {} still has an unspent output after {:?} — \
          confiscation TX never landed",
         reserves_addr,
-        &ledger_id[..16],
+        deposits_core::head(&ledger_id, 16),
         timeout
     );
 }
@@ -1248,7 +1248,7 @@ pub fn poll_confiscation_txid(ledger_id: &str, timeout: Duration) -> (usize, Str
         .unwrap_or_else(|| {
             panic!(
                 "no QuorumBegin found anywhere for ledger {} — cannot derive reserves address",
-                &ledger_id[..16]
+                deposits_core::head(&ledger_id, 16)
             )
         });
 
@@ -1263,7 +1263,7 @@ pub fn poll_confiscation_txid(ledger_id: &str, timeout: Duration) -> (usize, Str
         "reserves address {} for ledger {} not spent within {:?} — \
          confiscation TX never landed",
         reserves_addr,
-        &ledger_id[..16],
+        deposits_core::head(&ledger_id, 16),
         timeout
     );
 }
@@ -1661,7 +1661,7 @@ pub fn keygen() -> (String, String) {
     let sec = parts.next().expect("keygen: no secret").to_string();
     let compressed = parts.next().expect("keygen: no pubkey").to_string();
     // Strip the leading 02/03 compression byte.
-    let xonly = compressed[2..].to_string();
+    let xonly = compressed.get(2..).unwrap_or_default().to_string();
     (sec, xonly)
 }
 
@@ -2197,7 +2197,7 @@ pub fn open_victim_quorum_ledger(
     eprintln!(
         "[victim] op{} opened victim ledger: {}…",
         owner_op_idx,
-        &victim[..16]
+        deposits_core::head(&victim, 16)
     );
 
     // ── 2. Fund the victim's per-ledger wallet ──
@@ -2208,7 +2208,7 @@ pub fn open_victim_quorum_ledger(
         .find(|l| !l.trim().is_empty())?
         .trim()
         .to_string();
-    eprintln!("[victim] funding {}…  → {}", &victim[..16], address);
+    eprintln!("[victim] funding {}…  → {}", deposits_core::head(&victim, 16), address);
     let _ = faucet_send(&address, 100_000_000);
     mine_blocks(6);
     let funding_tip = current_block_height();

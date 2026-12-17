@@ -1140,7 +1140,7 @@ async fn publish_attestation(
 
     log::info!(
         "Published attestation {} for {} -> {} (method: {})",
-        &attestation_event_id[..16],
+        attestation_event_id.get(..16).unwrap_or_default(),
         npub,
         detail,
         method
@@ -1332,10 +1332,10 @@ async fn build_and_publish_cover(state: &Arc<AppState>, cfg: &CoverConfig) -> Re
     let contact_list = events
         .into_iter()
         .max_by_key(|e| e.created_at.as_u64())
-        .ok_or_else(|| format!("no kind:3 found for anchor {}", &cfg.anchor_xonly[..16]))?;
+        .ok_or_else(|| format!("no kind:3 found for anchor {}", cfg.anchor_xonly.get(..16).unwrap_or_default()))?;
     log::info!(
         "cover-builder picked kind:3 id={}… ts={} from {} candidate(s)",
-        &contact_list.id.to_hex()[..16],
+        contact_list.id.to_hex().get(..16).unwrap_or_default(),
         contact_list.created_at.as_u64(),
         events_count,
     );
@@ -1430,7 +1430,7 @@ async fn build_and_publish_cover(state: &Arc<AppState>, cfg: &CoverConfig) -> Re
         cfg.d_tag,
         cover.rings.len(),
         target_size,
-        &cfg.anchor_xonly[..16],
+        cfg.anchor_xonly.get(..16).unwrap_or_default(),
     );
     Ok(())
 }
@@ -1438,7 +1438,7 @@ async fn build_and_publish_cover(state: &Arc<AppState>, cfg: &CoverConfig) -> Re
 async fn cover_builder_loop(state: Arc<AppState>, cfg: CoverConfig) {
     log::info!(
         "Cover builder: anchor={}…  k_min={}  pct={}  rings={}  d-tag={}  refresh={}s",
-        &cfg.anchor_xonly[..16.min(cfg.anchor_xonly.len())],
+        cfg.anchor_xonly.get(..16).unwrap_or_default(),
         cfg.k_min,
         cfg.pct,
         cfg.num_rings,
@@ -1519,8 +1519,8 @@ async fn handle_ringsig_first_contact(state: &Arc<AppState>, event: &Event) -> R
     if p_tag != state.keys.public_key().to_hex() {
         return Err(format!(
             "request addressed to {} but we are {}",
-            &p_tag[..16.min(p_tag.len())],
-            &state.keys.public_key().to_hex()[..16]
+            p_tag.get(..16).unwrap_or_default(),
+            state.keys.public_key().to_hex().get(..16).unwrap_or_default()
         ));
     }
 
@@ -1671,8 +1671,8 @@ async fn handle_ringsig_first_contact(state: &Arc<AppState>, event: &Event) -> R
         cover.d_tag,
         ring.id,
         ring_pks.len(),
-        &pubkey_hex[..16],
-        &attestation_event_id[..16]
+        pubkey_hex.get(..16).unwrap_or_default(),
+        attestation_event_id.get(..16).unwrap_or_default()
     );
 
     // ─── 10. Reply ─────────────────────────────────────────────────

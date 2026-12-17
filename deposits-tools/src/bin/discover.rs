@@ -40,6 +40,13 @@ struct LedgerSummary {
     deposit_count: usize,
 }
 
+/// `name` with its first letter in upper case.
+fn capitalized(name: &str) -> String {
+    let mut rest = name.chars();
+    rest.next()
+        .map_or(String::new(), |c| c.to_uppercase().chain(rest).collect())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mut data_root = PathBuf::from(DEFAULT_DATA_ROOT);
@@ -193,7 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let collateral: u64 = state.collateral_amount;
 
             let display_name = node_name.clone();
-            let display_name_cap = display_name[..1].to_uppercase() + &display_name[1..];
+        let display_name_cap = capitalized(&display_name);
 
             let op = operators
                 .entry(display_name_cap.clone())
@@ -217,7 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Register pubkey -> name mapping
         if let Some(pk) = node_operator_key {
-            let cap_name = node_name[..1].to_uppercase() + &node_name[1..];
+            let cap_name = capitalized(&node_name);
             pk_to_name.insert(pk, cap_name);
         }
     }
@@ -245,7 +252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             0
         };
 
-        println!("  {} ({}...)", op.name, &op.pubkey_hex[..16]);
+        println!("  {} ({}...)", op.name, deposits_core::head(&op.pubkey_hex, 16));
         println!(
             "    Ledgers: {}  |  Deposits: {}  |  Collateral: {}%",
             op.ledgers.len(),
@@ -265,7 +272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 0
             };
 
-            println!("    {}...", &ledger.ledger_id[..16]);
+            println!("    {}...", deposits_core::head(&ledger.ledger_id, 16));
             println!(
                 "      Reserves: {:>10} sats  |  Collateral: {} sats ({}%)  |  seq {}",
                 ledger.reserves_msats / 1000,
@@ -282,7 +289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pk_to_name
                             .get(pk)
                             .cloned()
-                            .unwrap_or_else(|| format!("{}...", &pk[..12]))
+                            .unwrap_or_else(|| format!("{}...", deposits_core::head(&pk, 12)))
                     })
                     .collect();
                 println!(

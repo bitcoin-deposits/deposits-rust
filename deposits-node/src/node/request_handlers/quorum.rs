@@ -33,7 +33,7 @@ impl Node {
 
         tracing::info!(
             "Processing quorum_add request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         let member_pubkey_hex = match request.params.get("member_pubkey").and_then(|v| v.as_str()) {
@@ -87,7 +87,7 @@ impl Node {
                     return (
                         false,
                         None,
-                        Some(format!("Ledger not found: {}", &request.ledger_id[..16])),
+                        Some(format!("Ledger not found: {}", deposits_core::head(&request.ledger_id, 16))),
                     )
                 }
             }
@@ -254,8 +254,8 @@ impl Node {
 
         tracing::info!(
             "Removing quorum member {}... from ledger {}...",
-            &member_pubkey_hex[..16.min(member_pubkey_hex.len())],
-            &ledger_id[..16.min(ledger_id.len())]
+            deposits_core::head(&member_pubkey_hex, 16),
+            deposits_core::head(&ledger_id, 16)
         );
 
         let operation = LedgerOperation::QuorumRemoveMember {
@@ -267,7 +267,7 @@ impl Node {
             Ok(_) => {
                 tracing::info!(
                     "Quorum member removed: {}...",
-                    &member_pubkey_hex[..16.min(member_pubkey_hex.len())]
+                    deposits_core::head(&member_pubkey_hex, 16)
                 );
                 let result = serde_json::json!({ "removed": member_pubkey_hex });
                 (true, Some(result.to_string()), None)
@@ -288,7 +288,7 @@ impl Node {
 
         tracing::info!(
             "Processing quorum_join request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         let target_operator_hex = match request
@@ -360,7 +360,7 @@ impl Node {
                     return (
                         false,
                         None,
-                        Some(format!("Ledger not found: {}", &request.ledger_id[..16])),
+                        Some(format!("Ledger not found: {}", deposits_core::head(&request.ledger_id, 16))),
                     )
                 }
             }
@@ -593,7 +593,7 @@ impl Node {
         if !self.is_operator_of_ledger(&request.ledger_id) {
             tracing::debug!(
                 "Ignoring consent_request for ledger {}... (not our operator ledger)",
-                &request.ledger_id[..16.min(request.ledger_id.len())]
+                deposits_core::head(&request.ledger_id, 16)
             );
             // Unless it names US (`#p`): then the asker picked a ledger we do not operate, and
             // waiting out its timeout tells it nothing (signet rehearsal 2026-12-16: a cl winner
@@ -609,7 +609,7 @@ impl Node {
                     None,
                     Some(format!(
                         "we do not operate ledger {}: ask at a ledger we operate",
-                        &request.ledger_id[..16.min(request.ledger_id.len())]
+                        deposits_core::head(&request.ledger_id, 16)
                     )),
                 );
             }
@@ -618,7 +618,7 @@ impl Node {
 
         tracing::info!(
             "Processing consent_request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         let claimed_tip = match crate::node::acquisition_checks::asked_sequence(&request.params) {
@@ -828,7 +828,7 @@ impl Node {
             // `ledger_sequence` (see request_consent); the rest gap-fills.
             tracing::info!(
                 "Validated and imported operator ledger {}... before consenting ({} updates sent, operator tip {:?})",
-                &operator_ledger_id[..16],
+                deposits_core::head(&operator_ledger_id, 16),
                 history_b64.len(),
                 claimed_tip
             );
@@ -850,14 +850,14 @@ impl Node {
                         None,
                         Some(format!(
                             "not yet: we read the relays for {}... moments ago; retry",
-                            &operator_ledger_id[..16]
+                            deposits_core::head(&operator_ledger_id, 16)
                         )),
                     );
                 }
                 if let Err(e) = self.reimport_joined_ledger(&operator_ledger_id).await {
                     tracing::warn!(
                         "consent_request for {}...: following its custody: {}",
-                        &operator_ledger_id[..16],
+                        deposits_core::head(&operator_ledger_id, 16),
                         e
                     );
                 }
@@ -965,8 +965,8 @@ impl Node {
             Err(e) => {
                 tracing::warn!(
                     "consent refused to {}... for ledger {}...: {}",
-                    &operator_pubkey_hex[..16.min(operator_pubkey_hex.len())],
-                    &operator_ledger_id[..16],
+                    deposits_core::head(&operator_pubkey_hex, 16),
+                    deposits_core::head(&operator_ledger_id, 16),
                     e
                 );
                 return (false, None, Some(e));
@@ -1045,8 +1045,8 @@ impl Node {
 
         tracing::info!(
             "Consent granted: recorded QuorumJoin for operator {}... on our ledger {}...",
-            &operator_pubkey_hex[..16.min(operator_pubkey_hex.len())],
-            &our_ledger_id[..16]
+            deposits_core::head(&operator_pubkey_hex, 16),
+            deposits_core::head(&our_ledger_id, 16)
         );
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let result = serde_json::json!({
@@ -1118,7 +1118,7 @@ impl Node {
     ) -> (bool, Option<String>, Option<String>) {
         tracing::info!(
             "Processing quorum_begin request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         // Resolve ledger_id
@@ -1133,7 +1133,7 @@ impl Node {
                     return (
                         false,
                         None,
-                        Some(format!("Ledger not found: {}", &request.ledger_id[..16])),
+                        Some(format!("Ledger not found: {}", deposits_core::head(&request.ledger_id, 16))),
                     )
                 }
             }

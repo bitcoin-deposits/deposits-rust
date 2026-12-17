@@ -107,13 +107,13 @@ impl Node {
             match self.heal_owned_ledger(&lid).await {
                 Ok(n) if n > 0 => tracing::info!(
                     "heal: owned ledger {}… re-published {} update(s) missing from relay",
-                    &lid[..16.min(lid.len())],
+                    deposits_core::head(&lid, 16),
                     n
                 ),
                 Ok(_) => {}
                 Err(e) => tracing::warn!(
                     "heal: owned ledger {}… failed: {}",
-                    &lid[..16.min(lid.len())],
+                    deposits_core::head(&lid, 16),
                     e
                 ),
             }
@@ -196,7 +196,7 @@ impl Node {
 
         tracing::debug!(
             "heal: ledger {}… relay_present={} local_history={} (source={})",
-            &ledger_id[..16.min(ledger_id.len())],
+            deposits_core::head(&ledger_id, 16),
             relay_present.len(),
             local_len,
             history_source,
@@ -219,7 +219,7 @@ impl Node {
         tracing::info!(
             "heal: ledger {}… relay holds {} of {} update(s) (source={}); \
              re-publishing {} missing this pass (oldest-first, cap {}); {} remaining after",
-            &ledger_id[..16.min(ledger_id.len())],
+            deposits_core::head(&ledger_id, 16),
             relay_present.len(),
             local_len,
             history_source,
@@ -246,7 +246,7 @@ impl Node {
                 Err(e) => {
                     tracing::warn!(
                         "heal: ledger {}… re-publish of seq={} failed: {}",
-                        &ledger_id[..16.min(ledger_id.len())],
+                        deposits_core::head(&ledger_id, 16),
                         update.sequence_number,
                         e
                     );

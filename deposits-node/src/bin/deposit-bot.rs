@@ -861,7 +861,7 @@ fn size_payment(spend_msats: i64, fixed: u64, rate_bps: u64, min_msats: u64) -> 
 /// In (1) the available figure precedes "available"; in (2)/(3) it follows it.
 fn parse_available_msats(err: &str) -> Option<i64> {
     let grab_after = |marker: &str| -> Option<i64> {
-        let after = &err[err.find(marker)? + marker.len()..];
+        let after = err.get(err.find(marker)? + marker.len()..).unwrap_or_default();
         let digits: String = after
             .chars()
             .skip_while(|c| !c.is_ascii_digit())
@@ -876,7 +876,7 @@ fn parse_available_msats(err: &str) -> Option<i64> {
     // Form 2 — "available 12345" (space then a digit, vs. form 1's
     // "available," with a comma).
     if let Some(pos) = err.find("available ") {
-        if err[pos + "available ".len()..]
+        if err.get(pos + "available ".len()..).unwrap_or_default()
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_digit())
@@ -947,7 +947,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let id = load_identity(&cfg, &seed)?;
-    let ledger_tag = id.ledger_id[..16.min(id.ledger_id.len())].to_string();
+    let ledger_tag = deposits_core::head(&id.ledger_id, 16).to_string();
     let same = id
         .peers
         .iter()
@@ -1262,7 +1262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "  → {} {} msat to {}…  (balance ~{} sats)",
                     rail,
                     amount_msats,
-                    &hex::encode(peer.deposit_id)[..8],
+                    deposits_core::head(&hex::encode(peer.deposit_id), 8),
                     bot.balance.load(Ordering::Relaxed) / 1000,
                 );
             }
@@ -1279,7 +1279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "  ⧖ {} {} msat to {}… in flight (reconciling, funds moved) — backing off",
                         rail,
                         amount_msats,
-                        &hex::encode(peer.deposit_id)[..8],
+                        deposits_core::head(&hex::encode(peer.deposit_id), 8),
                     );
                     tokio::time::sleep(Duration::from_secs(8)).await;
                     continue;

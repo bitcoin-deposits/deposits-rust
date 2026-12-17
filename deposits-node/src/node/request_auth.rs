@@ -272,7 +272,7 @@ impl Node {
             return Err(format!(
                 "{} is for this ledger's operator, not {}",
                 request.action,
-                &request.sender[..16.min(request.sender.len())]
+                deposits_core::head(&request.sender, 16)
             ));
         }
         // An offer also names its operator.

@@ -87,7 +87,7 @@ pub(crate) fn note_slack(ledger_id: &str, left: u64) -> bool {
          cannot be credited and stops the ledger. Unless you have just raised the setting or lost \
          reserves, someone is paying offers again and again to do that: make room (more reserves, \
          or deposits paid out) and make no new offers",
-        &ledger_id[..16.min(ledger_id.len())]
+        deposits_core::head(&ledger_id, 16)
     );
     true
 }

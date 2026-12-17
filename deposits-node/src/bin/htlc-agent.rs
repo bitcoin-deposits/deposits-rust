@@ -209,11 +209,11 @@ impl Route {
                     LockKind::Ptlc { .. } => "cross_ledger_ptlc".into(),
                 },
                 status: status.clone(),
-                inbound_ledger: inbound.ledger_id[..16].to_string(),
+                inbound_ledger: deposits_core::head(&inbound.ledger_id, 16).to_string(),
                 inbound_transfer_id: hex::encode(inbound.transfer_id),
                 amount_msats: inbound.amount_msats,
                 hash: hex::encode(inbound.hash),
-                outbound_ledger: Some(outbound_ledger_id[..16].to_string()),
+                outbound_ledger: Some(deposits_core::head(&outbound_ledger_id, 16).to_string()),
                 outbound_transfer_id: outbound_transfer_id.map(hex::encode),
                 age_secs: inbound.detected_at.elapsed().as_secs(),
             },
@@ -225,7 +225,7 @@ impl Route {
             } => RouteSnapshot {
                 kind: "lightning".into(),
                 status: status.clone(),
-                inbound_ledger: inbound.ledger_id[..16].to_string(),
+                inbound_ledger: deposits_core::head(&inbound.ledger_id, 16).to_string(),
                 inbound_transfer_id: hex::encode(inbound.transfer_id),
                 amount_msats: inbound.amount_msats,
                 hash: hex::encode(inbound.hash),
@@ -1314,7 +1314,7 @@ async fn run_api_server(port: u16, state: Arc<SharedState>) {
                         let s = std::str::from_utf8(&buf[..total]).unwrap_or("");
                         if let Some(hdr_end) = s.find("\r\n\r\n") {
                             // Extract Content-Length if present
-                            let headers = &s[..hdr_end];
+                            let headers = s.get(..hdr_end).unwrap_or_default();
                             let content_len = headers
                                 .lines()
                                 .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
@@ -1420,7 +1420,7 @@ async fn run_api_server(port: u16, state: Arc<SharedState>) {
 fn handle_request_route(request: &str, state: &SharedState) -> (&'static str, String) {
     // Extract JSON body after \r\n\r\n
     let body = match request.find("\r\n\r\n") {
-        Some(pos) => &request[pos + 4..],
+        Some(pos) => request.get(pos + 4..).unwrap_or_default(),
         None => return ("400 Bad Request", r#"{"error":"no body"}"#.into()),
     };
 
@@ -1616,7 +1616,7 @@ async fn cli_command(cmd: &str, port: u16) -> Result<(), Box<dyn std::error::Err
 
     // Strip HTTP headers
     if let Some(body_start) = response.find("\r\n\r\n") {
-        let body = &response[body_start + 4..];
+        let body = response.get(body_start + 4..).unwrap_or_default();
 
         match cmd {
             "status" => print_status(body),
@@ -1660,7 +1660,7 @@ fn print_status(body: &str) {
         println!();
         println!("Ledger fees:");
         for (lid, f) in fees {
-            let short = &lid[..16.min(lid.len())];
+            let short = deposits_core::head(&lid, 16);
             println!(
                 "  {}...  in: {} + {}bps  out: {} + {}bps",
                 short,
@@ -1694,8 +1694,8 @@ fn print_deposits(body: &str) {
         println!(
             "  {:16}  ledger {}...  deposit {}...  {} msats",
             alias,
-            &lid[..16.min(lid.len())],
-            &did[..16.min(did.len())],
+            deposits_core::head(&lid, 16),
+            deposits_core::head(&did, 16),
             bal
         );
     }
@@ -1801,8 +1801,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!(
             "  {} — ledger {}... deposit {}...",
             d.alias,
-            &d.ledger_id[..16],
-            &d.deposit_id_hex[..16]
+            deposits_core::head(&d.ledger_id, 16),
+            deposits_core::head(&d.deposit_id_hex, 16)
         );
     }
     eprintln!();
@@ -1970,8 +1970,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!(
                     "[INBOUND] {} msats on ledger {}... hash={}... timeout={}",
                     lock.amount_msats,
-                    &lock.ledger_id[..16],
-                    &hash_hex[..16],
+                    deposits_core::head(&lock.ledger_id, 16),
+                    deposits_core::head(&hash_hex, 16),
                     lock.timeout_height,
                 );
 
@@ -2035,7 +2035,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "  → Cross-ledger route: {} msats via {} on ledger {}...",
                         forward_amount,
                         out_dep.alias,
-                        &out_dep.ledger_id[..16],
+                        deposits_core::head(&out_dep.ledger_id, 16),
                     );
 
                     // Look up the pending route by route_key. Wallet POSTed
@@ -2152,7 +2152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!(
                                     "  [LOCKED] outbound transfer {}... on ledger {}...",
                                     hex::encode(&outbound_tid[..8]),
-                                    &out_dep.ledger_id[..16],
+                                    deposits_core::head(&out_dep.ledger_id, 16),
                                 );
                                 routes_c.routes.lock().unwrap().push(Route::CrossLedger {
                                     inbound: lock,
@@ -2191,7 +2191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!(
                     "[WITNESS] transfer {}... on ledger {}...",
                     hex::encode(&transfer_id[..8]),
-                    &ledger_id[..16],
+                    deposits_core::head(&ledger_id, 16),
                 );
 
                 // Find the matching route and complete the inbound leg
@@ -2315,7 +2315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             UpdateEvent::RouteRequest { event_id, params } => {
-                eprintln!("[ROUTE-REQ] from event {}...", &event_id[..16]);
+                eprintln!("[ROUTE-REQ] from event {}...", deposits_core::head(&event_id, 16));
 
                 let response = process_route_request(&params, &shared);
                 let transport_c = transport.clone();
@@ -2529,7 +2529,7 @@ fn process_route_request(params: &serde_json::Value, state: &SharedState) -> ser
     eprintln!(
         "  Route registered ({}): {} → agent deposit {}, fee={}, forward={}",
         lock_type,
-        &source_ledger[..8],
+        deposits_core::head(&source_ledger, 8),
         agent_in.deposit_id,
         total_fee,
         forward_amount

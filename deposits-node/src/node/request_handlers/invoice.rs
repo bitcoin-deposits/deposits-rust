@@ -1001,7 +1001,7 @@ impl Node {
                 if never_sent {
                     tracing::warn!(
                         "pay_invoice {}...: refused by the backend, which has no record of it: {}; releasing the lock",
-                        &payment_hex[..16],
+                        deposits_core::head(&payment_hex, 16),
                         e
                     );
                     let fail_sequence = {
@@ -1021,7 +1021,7 @@ impl Node {
                 }
                 tracing::warn!(
                     "pay_invoice {}...: {}; the lock stays until the backend reports the payment's outcome",
-                    &payment_hex[..16],
+                    deposits_core::head(&payment_hex, 16),
                     e
                 );
             }
@@ -1118,7 +1118,7 @@ impl Node {
                                 tracing::info!(
                                     "pay_invoice {}: outbound had no preimage; \
                                      fell back to get-payment-details (cross-node self-pay)",
-                                    &payment_hex[..16]
+                                    deposits_core::head(&payment_hex, 16)
                                 );
                                 break;
                             }
@@ -1128,7 +1128,7 @@ impl Node {
                                         "pay_invoice {}: succeeded but no preimage on \
                                          get-payment-details within budget — leaving the \
                                          InvoiceLock open for auto_complete_outbound",
-                                        &payment_hex[..16]
+                                        deposits_core::head(&payment_hex, 16)
                                     );
                                     return pending_reconcile();
                                 }
@@ -1156,7 +1156,7 @@ impl Node {
                             "pay_invoice {}: LDK preimage doesn't hash to payment_hash — \
                              leaving lock for auto_complete_outbound. \
                              sha256(preimage)={} != payment_hash={}",
-                            &payment_hex[..16],
+                            deposits_core::head(&payment_hex, 16),
                             hex::encode(computed),
                             payment_hex
                         );
@@ -1199,7 +1199,7 @@ impl Node {
 
                 tracing::info!(
                     "Payment {}... fulfilled via LDK ({} msats)",
-                    &payment_hex[..16],
+                    deposits_core::head(&payment_hex, 16),
                     amount_msat
                 );
 
@@ -1238,7 +1238,7 @@ impl Node {
                 // ledger and the auto-task will reconcile it.
                 tracing::warn!(
                     "Payment {}... still pending after 60s; auto_complete_outbound_payments will reconcile",
-                    &payment_hex[..16]
+                    deposits_core::head(&payment_hex, 16)
                 );
                 (
                     false,
@@ -1262,7 +1262,7 @@ impl Node {
 
         tracing::info!(
             "Processing cosign_invoice request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         // As for an offer (DEP-05 §Deposed operator).
@@ -1393,8 +1393,8 @@ impl Node {
 
         tracing::info!(
             "Co-signed invoice {} for ledger {}...",
-            &payment_hash_hex[..16],
-            &request.ledger_id[..16]
+            deposits_core::head(&payment_hash_hex, 16),
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         let result = serde_json::json!({

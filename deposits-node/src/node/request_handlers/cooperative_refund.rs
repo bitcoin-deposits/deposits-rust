@@ -57,7 +57,7 @@ impl Node {
         use deposits_core::{SignedLedgerUpdate, TlvDecode};
         use deposits_signer_api::{SigPurpose, SignContext};
 
-        let ledger_prefix = &request.ledger_id[..16.min(request.ledger_id.len())];
+        let ledger_prefix = deposits_core::head(&request.ledger_id, 16);
 
         // 1. Parse required params: unsigned_tx (hex), input_index (u64),
         //    sighash (hex).
@@ -124,7 +124,7 @@ impl Node {
         //    is unpredictable when both share a prefix), so normalize
         //    to the first 64 chars before looking up the fork.
         let main_ledger_id = if request.ledger_id.len() > 64 {
-            request.ledger_id[..64].to_string()
+            deposits_core::head(&request.ledger_id, 64).to_string()
         } else {
             request.ledger_id.clone()
         };
@@ -326,7 +326,7 @@ impl Node {
                 Some(format!(
                     "input {} RC belongs to {}, not us",
                     input_index,
-                    &our_rc.0.to_string()[..16]
+                    deposits_core::head(&our_rc.0.to_string(), 16)
                 )),
             );
         }

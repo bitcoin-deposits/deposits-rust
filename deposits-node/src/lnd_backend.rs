@@ -714,7 +714,7 @@ impl LightningBackend for LndBackend {
         let invoice = self.lookup_invoice(payment_hash_hex)?.ok_or_else(|| {
             Error::Wallet(format!(
                 "LND hold invoice not found for hash {}…",
-                &payment_hash_hex[..16.min(payment_hash_hex.len())]
+                deposits_core::head(&payment_hash_hex, 16)
             ))
         })?;
         // Modern REST gateways emit the enum name; some older ones emit the

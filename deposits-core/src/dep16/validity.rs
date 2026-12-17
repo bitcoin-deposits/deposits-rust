@@ -55,15 +55,15 @@ pub fn descriptor_violation(text: &str) -> Option<String> {
         while i < b.len() && is_word(b[i]) {
             i += 1;
         }
-        let w = &text[start..i];
+        let w = text.get(start..i).unwrap_or_default();
         let hex = w.bytes().all(|c| c.is_ascii_hexdigit());
         if hex && w.len() == 130 {
-            return Some(format!("`{}…` is an uncompressed key", &w[..8]));
+            return Some(format!("`{}…` is an uncompressed key", crate::head(&w, 8)));
         }
         if hex && w.len() == 66 {
             match PublicKey::from_str(w) {
                 Ok(k) if k.compressed => {}
-                _ => return Some(format!("`{}…` is not a compressed secp256k1 key", &w[..8])),
+                _ => return Some(format!("`{}…` is not a compressed secp256k1 key", crate::head(&w, 8))),
             }
         }
         let mut j = i;
@@ -83,7 +83,7 @@ pub fn descriptor_violation(text: &str) -> Option<String> {
             let end = (n..b.len())
                 .find(|&e| !(b[e].is_ascii_digit() || (e == n && b[e] == b'-')))
                 .unwrap_or(b.len());
-            let count = &text[n..end];
+            let count = text.get(n..end).unwrap_or_default();
             let holds = |n: i128| u32::try_from(n).is_ok(); // `-0` is 0, as the parser has it
             if !count.is_empty() && !count.parse::<i128>().is_ok_and(holds) {
                 return Some(format!("`{w}` takes a count of 0 to 2^32 - 1"));

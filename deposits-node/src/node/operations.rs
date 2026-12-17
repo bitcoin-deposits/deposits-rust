@@ -117,7 +117,7 @@ impl Node {
     /// just acquires the staging lock, snapshots wallet block
     /// context, dispatches the `Commit` event, awaits the reply,
     /// and persists `<id>.jsonl` for crash safety.
-    #[tracing::instrument(name = "commit_operation", skip(self, operation), fields(ledger = &ledger_id[..16.min(ledger_id.len())]))]
+    #[tracing::instrument(name = "commit_operation", skip(self, operation), fields(ledger = deposits_core::head(&ledger_id, 16)))]
     #[tracing::instrument(
         name = "commit_operation",
         skip_all,
@@ -367,9 +367,9 @@ impl Node {
         tracing::info!(
             "Committed seq={} for ledger {}... (event={})",
             result.update.sequence_number,
-            &ledger_id[..16.min(ledger_id.len())],
+            deposits_core::head(&ledger_id, 16),
             if result.event_id.len() > 16 {
-                &result.event_id[..16]
+                deposits_core::head(&result.event_id, 16)
             } else {
                 &result.event_id
             },
@@ -378,7 +378,7 @@ impl Node {
         Ok(result.event_id)
     }
 
-    #[tracing::instrument(name = "sign_and_broadcast", skip(self), fields(ledger = &ledger_id[..16.min(ledger_id.len())]))]
+    #[tracing::instrument(name = "sign_and_broadcast", skip(self), fields(ledger = deposits_core::head(&ledger_id, 16)))]
     pub async fn sign_and_broadcast(&self, ledger_id: &str) -> Result<String, Error> {
         let sab_start = std::time::Instant::now();
 
@@ -664,7 +664,7 @@ impl Node {
         if let Err(e) = self.subscribe_to_ledger(target_ledger_id).await {
             tracing::warn!(
                 "Failed to subscribe to target ledger {}: {}",
-                &target_ledger_id[..16.min(target_ledger_id.len())],
+                deposits_core::head(&target_ledger_id, 16),
                 e
             );
         }

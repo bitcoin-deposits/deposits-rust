@@ -392,7 +392,7 @@ impl AttackLog {
                             .rev()
                             .find(|&i| s.is_char_boundary(i))
                             .unwrap_or(0);
-                        &s[..end]
+                        s.get(..end).unwrap_or_default()
                     },
                     result.blocked,
                 );

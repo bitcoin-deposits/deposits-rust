@@ -398,8 +398,8 @@ pub async fn nostr_events(args: &[String]) -> Result<(), Box<dyn std::error::Err
                     symbol,
                     reset,
                     kind_name,
-                    &event_id[..12],
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&event_id, 12),
+                    deposits_core::head(&ledger_id, 16),
                     seq_str
                 );
             }
@@ -420,12 +420,12 @@ pub async fn nostr_events(args: &[String]) -> Result<(), Box<dyn std::error::Err
                     symbol,
                     reset,
                     kind_name,
-                    &event_id[..12],
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&event_id, 12),
+                    deposits_core::head(&ledger_id, 16),
                     color,
-                    &author[..12],
+                    deposits_core::head(&author, 12),
                     reset,
-                    &reason[..40.min(reason.len())]
+                    deposits_core::head(&reason, 40)
                 );
             }
             k if k == KIND_RECOVERY_AGREE => {
@@ -447,10 +447,10 @@ pub async fn nostr_events(args: &[String]) -> Result<(), Box<dyn std::error::Err
                     symbol,
                     reset,
                     kind_name,
-                    &event_id[..12],
-                    &dispute_ref[..12.min(dispute_ref.len())],
+                    deposits_core::head(&event_id, 12),
+                    deposits_core::head(&dispute_ref, 12),
                     color,
-                    &author[..12],
+                    deposits_core::head(&author, 12),
                     reset
                 );
             }
@@ -470,10 +470,10 @@ pub async fn nostr_events(args: &[String]) -> Result<(), Box<dyn std::error::Err
                     symbol,
                     reset,
                     kind_name,
-                    &event_id[..12],
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&event_id, 12),
+                    deposits_core::head(&ledger_id, 16),
                     color,
-                    &author[..12],
+                    deposits_core::head(&author, 12),
                     reset,
                     req_type
                 );
@@ -485,9 +485,9 @@ pub async fn nostr_events(args: &[String]) -> Result<(), Box<dyn std::error::Err
                     symbol,
                     reset,
                     kind_name,
-                    &event_id[..12],
+                    deposits_core::head(&event_id, 12),
                     color,
-                    &author[..12],
+                    deposits_core::head(&author, 12),
                     reset
                 );
             }
@@ -498,9 +498,9 @@ pub async fn nostr_events(args: &[String]) -> Result<(), Box<dyn std::error::Err
                     symbol,
                     reset,
                     kind_name,
-                    &event_id[..12],
+                    deposits_core::head(&event_id, 12),
                     color,
-                    &author[..12],
+                    deposits_core::head(&author, 12),
                     reset
                 );
             }
@@ -523,7 +523,7 @@ pub async fn nostr_events(args: &[String]) -> Result<(), Box<dyn std::error::Err
         sorted.sort_by_key(|(_, idx)| *idx);
         for (pk, idx) in sorted {
             let color = PK_COLORS[*idx % PK_COLORS.len()];
-            println!("  {}{}...{}", color, &pk[..16], RESET);
+            println!("  {}{}...{}", color, deposits_core::head(&pk, 16), RESET);
         }
     }
 
@@ -649,7 +649,7 @@ pub async fn nostr_import(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
     // Import each ledger
     for (lid, updates) in &ledgers {
-        let short_id = &lid[..16.min(lid.len())];
+        let short_id = deposits_core::head(&lid, 16);
         println!();
         println!("=== Ledger {}... ({} updates) ===", short_id, updates.len());
 
@@ -695,10 +695,10 @@ pub async fn nostr_import(args: &[String]) -> Result<(), Box<dyn std::error::Err
             }
         };
 
-        println!("  Operator: {}...", &operator_id.to_string()[..16]);
+        println!("  Operator: {}...", deposits_core::head(&operator_id.to_string(), 16));
         println!(
             "  Reserves: {}...",
-            &reserves_id[..16.min(reserves_id.len())]
+            deposits_core::head(&reserves_id, 16)
         );
         println!("  Genesis: block {}", genesis_block);
 
@@ -1258,7 +1258,7 @@ pub async fn nostr_updates(args: &[String]) -> Result<(), Box<dyn std::error::Er
         node.get_ledger_by_ledger_id(&ledger_id).ok_or_else(|| {
             format!(
                 "Ledger {} not found locally. Use 'nostr import' first.",
-                &ledger_id[..16.min(ledger_id.len())]
+                deposits_core::head(&ledger_id, 16)
             )
         })?;
 
@@ -1266,10 +1266,10 @@ pub async fn nostr_updates(args: &[String]) -> Result<(), Box<dyn std::error::Er
     let local_hash = local_ledger.tail_hash();
 
     println!("Fetching updates for ledger from Nostr...");
-    println!("  Ledger: {}...", &ledger_id[..16.min(ledger_id.len())]);
+    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
     println!(
         "  Reserves: {}...",
-        &reserves_id[..16.min(reserves_id.len())]
+        deposits_core::head(&reserves_id, 16)
     );
     println!("  Local sequence: {}", local_seq);
     println!("  Local hash: {}...", hex::encode(&local_hash[..8]));
@@ -1479,8 +1479,8 @@ pub async fn nostr_validate(args: &[String]) -> Result<(), Box<dyn std::error::E
         if update.previous_hash != expected_prev_hash {
             let err = format!(
                 "Hash chain broken: prev_hash {}... != expected {}...",
-                &hex::encode(update.previous_hash)[..8],
-                &hex::encode(expected_prev_hash)[..8]
+                deposits_core::head(&hex::encode(update.previous_hash), 8),
+                deposits_core::head(&hex::encode(expected_prev_hash), 8)
             );
             errors.push(err.clone());
             println!("  [FAIL] seq={}: {}", update.sequence_number, err);
@@ -1492,8 +1492,8 @@ pub async fn nostr_validate(args: &[String]) -> Result<(), Box<dyn std::error::E
         if computed_hash != update.content_hash {
             let err = format!(
                 "Hash mismatch: computed {}... != stored {}...",
-                &hex::encode(computed_hash)[..8],
-                &hex::encode(update.content_hash)[..8]
+                deposits_core::head(&hex::encode(computed_hash), 8),
+                deposits_core::head(&hex::encode(update.content_hash), 8)
             );
             errors.push(err.clone());
             println!("  [FAIL] seq={}: {}", update.sequence_number, err);
@@ -1510,7 +1510,7 @@ pub async fn nostr_validate(args: &[String]) -> Result<(), Box<dyn std::error::E
         println!("Valid: YES");
         println!("  Updates: {}", updates.len());
         println!("  Sequence: 0..{}", last_valid_seq);
-        println!("  Tail hash: {}...", &hex::encode(expected_prev_hash)[..16]);
+        println!("  Tail hash: {}...", deposits_core::head(&hex::encode(expected_prev_hash), 16));
     } else {
         println!("Valid: NO");
         println!("  Updates: {}", updates.len());
@@ -1561,7 +1561,7 @@ pub async fn nostr_dispute_status(args: &[String]) -> Result<(), Box<dyn std::er
 
     println!("Checking dispute status for ledger...");
     println!("  Relay: {}", relay_url);
-    println!("  Ledger: {}...", &ledger_id[..16.min(ledger_id.len())]);
+    println!("  Ledger: {}...", deposits_core::head(&ledger_id, 16));
     println!();
 
     let client = get_or_create_client(&relay_url).await?;
@@ -1637,7 +1637,7 @@ pub async fn nostr_dispute_status(args: &[String]) -> Result<(), Box<dyn std::er
         disputers.len()
     );
     for d in &disputers {
-        println!("    - {}...", &d[..16.min(d.len())]);
+        println!("    - {}...", deposits_core::head(&d, 16));
     }
 
     if has_custody_acquire {
@@ -1645,7 +1645,7 @@ pub async fn nostr_dispute_status(args: &[String]) -> Result<(), Box<dyn std::er
         println!("DISPUTE_STATUS: RESOLVED");
         println!("  Custody dispute has been resolved via DisputeAcquire.");
         if let Some(nc) = new_custodian {
-            println!("  New custodian: {}...", &nc[..16.min(nc.len())]);
+            println!("  New custodian: {}...", deposits_core::head(&nc, 16));
         }
         println!("  It is safe to create deposits.");
     } else {
@@ -1870,7 +1870,7 @@ pub async fn nostr_dispute(args: &[String]) -> Result<(), Box<dyn std::error::Er
                                 }
                                 if tag.kind() == TagKind::custom("disputer") {
                                     if let Some(v) = tag.content() {
-                                        println!("  Disputer: {}...", &v[..32.min(v.len())]);
+                                        println!("  Disputer: {}...", deposits_core::head(&v, 32));
                                     }
                                 }
                             }
@@ -2036,8 +2036,8 @@ pub async fn nostr_export(args: &[String]) -> Result<(), Box<dyn std::error::Err
             println!(
                 "    seq={} hash={}... event={}",
                 update.sequence_number,
-                &hex::encode(update.content_hash)[..16],
-                &event_id[..16],
+                deposits_core::head(&hex::encode(update.content_hash), 16),
+                deposits_core::head(&event_id, 16),
             );
             total_exported += 1;
         }
@@ -2272,7 +2272,7 @@ pub async fn nostr_request(args: &[String]) -> Result<(), Box<dyn std::error::Er
         };
 
         if last_poll.elapsed() > poll_interval {
-            tracing::debug!("Polling for response to request: {}", &event_id[..16]);
+            tracing::debug!("Polling for response to request: {}", deposits_core::head(&event_id, 16));
             match transport.fetch_response(&event_id).await {
                 Ok(Some(response)) => {
                     println!();
@@ -2292,7 +2292,7 @@ pub async fn nostr_request(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 Ok(None) => {
                     tracing::debug!(
                         "No response found for request: {} (poll #{})",
-                        &event_id[..16],
+                        deposits_core::head(&event_id, 16),
                         poll_count
                     );
                 }
@@ -2352,8 +2352,8 @@ pub async fn nostr_watch(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         let ledger = ledger_arc.read().unwrap();
         println!(
             "    - key={}..., state_id={}...",
-            &lid[..16.min(lid.len())],
-            &ledger.ledger_id_hex()[..16.min(ledger.ledger_id_hex().len())]
+            deposits_core::head(&lid, 16),
+            deposits_core::head(&ledger.ledger_id_hex(), 16)
         );
     }
 
@@ -2443,7 +2443,7 @@ pub async fn nostr_watch(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     if !joined_ledger_ids.is_empty() {
         println!("  Also joined {} other ledger(s):", joined_ledger_ids.len());
         for jid in &joined_ledger_ids {
-            println!("    - {}...", &jid[..40.min(jid.len())]);
+            println!("    - {}...", deposits_core::head(&jid, 40));
         }
     }
     println!("  (Will dynamically discover new QuorumJoin ledgers)");
@@ -2484,7 +2484,7 @@ pub async fn nostr_watch(args: &[String]) -> Result<(), Box<dyn std::error::Erro
                     println!(
                         "[{}] Discovered new QuorumJoin: {}...",
                         chrono::Utc::now().format("%H:%M:%S"),
-                        &joined_id[..40.min(joined_id.len())]
+                        deposits_core::head(&joined_id, 40)
                     );
 
                     if let Err(e) = transport.subscribe_to_requests(&joined_id).await {
@@ -2512,14 +2512,14 @@ pub async fn nostr_watch(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             println!("  Time: {}", chrono::Utc::now().format("%H:%M:%S"));
             println!(
                 "  Event: {}",
-                &dispute.event_id[..16.min(dispute.event_id.len())]
+                deposits_core::head(&dispute.event_id, 16)
             );
             println!("  Ledger: {}", dispute.ledger_id);
             println!("  Reason: {}", dispute.reason);
             println!("  Details: {}", dispute.details);
             println!(
                 "  Disputer: {}...",
-                &dispute.disputer_pubkey[..32.min(dispute.disputer_pubkey.len())]
+                deposits_core::head(&dispute.disputer_pubkey, 32)
             );
             println!("  Last valid seq: {}", dispute.last_valid_sequence);
             if let Some(vs) = dispute.violation_sequence {
@@ -2542,8 +2542,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let id_short = if reserves_id.len() > 20 {
                         format!(
                             "{}..{}",
-                            &reserves_id[..8],
-                            &reserves_id[reserves_id.len() - 6..]
+                            deposits_core::head(&reserves_id, 8),
+                            deposits_core::tail(&reserves_id, 6)
                         )
                     } else {
                         reserves_id.clone()
@@ -2560,8 +2560,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let addr_short = if reserves_id.len() > 20 {
                         format!(
                             "{}..{}",
-                            &reserves_id[..8],
-                            &reserves_id[reserves_id.len() - 6..]
+                            deposits_core::head(&reserves_id, 8),
+                            deposits_core::tail(&reserves_id, 6)
                         )
                     } else {
                         reserves_id.clone()
@@ -2658,7 +2658,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                 } => {
                     let pk_bytes = operator_id.serialize();
                     let ledger_short = if ledger_id.len() > 16 {
-                        format!("{}...", &ledger_id[..16])
+                        format!("{}...", deposits_core::head(&ledger_id, 16))
                     } else {
                         ledger_id.clone()
                     };
@@ -2684,8 +2684,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let addr_short = if funding_address.len() > 20 {
                         format!(
                             "{}..{}",
-                            &funding_address[..8],
-                            &funding_address[funding_address.len() - 6..]
+                            deposits_core::head(&funding_address, 8),
+                            deposits_core::tail(&funding_address, 6)
                         )
                     } else {
                         funding_address.clone()
@@ -2713,8 +2713,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let addr_short = if destination_address.len() > 20 {
                         format!(
                             "{}..{}",
-                            &destination_address[..8],
-                            &destination_address[destination_address.len() - 6..]
+                            deposits_core::head(&destination_address, 8),
+                            deposits_core::tail(&destination_address, 6)
                         )
                     } else {
                         destination_address.clone()
@@ -2809,8 +2809,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     let target_short = if target_reserves.len() > 16 {
                         format!(
                             "{}..{}",
-                            &target_reserves[..8],
-                            &target_reserves[target_reserves.len() - 6..]
+                            deposits_core::head(&target_reserves, 8),
+                            deposits_core::tail(&target_reserves, 6)
                         )
                     } else {
                         target_reserves.clone()
@@ -2820,7 +2820,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                         format!(
                             "armed_block:{}  commit:{}..  target:{}",
                             armed_block,
-                            &hash_hex[..8],
+                            deposits_core::head(&hash_hex, 8),
                             target_short
                         ),
                     )
@@ -2841,9 +2841,9 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                             pk_bytes[1],
                             pk_bytes[2],
                             pk_bytes[3],
-                            &txid_hex[..8],
-                            &new_reserves_address[..10.min(new_reserves_address.len())],
-                            &new_reserves_address[new_reserves_address.len().saturating_sub(6)..]
+                            deposits_core::head(&txid_hex, 8),
+                            deposits_core::head(&new_reserves_address, 10),
+                            deposits_core::tail(&new_reserves_address, 6)
                         ),
                     )
                 }
@@ -2852,7 +2852,7 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     target_ledger_id, ..
                 } => (
                     "DeliveryEmbed",
-                    format!("target_ledger={}...", &hex::encode(target_ledger_id)[..16]),
+                    format!("target_ledger={}...", deposits_core::head(&hex::encode(target_ledger_id), 16)),
                 ),
                 LedgerOperation::QuorumChallenge {
                     challenged_ledger_id,
@@ -2862,8 +2862,8 @@ pub fn format_operation(msg_type: u16, message: &[u8]) -> (String, String) {
                     "QuorumChallenge",
                     format!(
                         "ledger={}... spend={}...",
-                        &hex::encode(challenged_ledger_id)[..16],
-                        &hex::encode(challenged_txid)[..16]
+                        deposits_core::head(&hex::encode(challenged_ledger_id), 16),
+                        deposits_core::head(&hex::encode(challenged_txid), 16)
                     ),
                 ),
                 LedgerOperation::LedgerClose => ("LedgerClose", String::new()),

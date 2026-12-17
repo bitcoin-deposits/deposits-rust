@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if members.is_empty() {
         return Err("missing --member (need at least 1)".into());
     }
-    let ledger_tag = &ledger_id_hex[..16.min(ledger_id_hex.len())];
+    let ledger_tag = deposits_core::head(&ledger_id_hex, 16);
 
     let rt = tokio::runtime::Runtime::new()?;
     let events = rt.block_on(fetch_ledger_history(&relay, ledger_tag))?;

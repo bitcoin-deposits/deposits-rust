@@ -113,7 +113,7 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
 
     println!(
         "Sending delivery_embed request to member {}...",
-        &member_ledger[..16.min(member_ledger.len())]
+        deposits_core::head(&member_ledger, 16)
     );
 
     let params = serde_json::json!({
@@ -125,7 +125,7 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let request_id = transport
         .request(&member_ledger, "delivery_embed", params)
         .await?;
-    println!("  Request id: {}...", &request_id[..16]);
+    println!("  Request id: {}...", deposits_core::head(&request_id, 16));
     println!("Waiting for member response...");
 
     match transport.wait_for_response(&request_id, 30_000).await {
@@ -143,10 +143,10 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
                     .unwrap_or("");
                 println!();
                 println!("Embed committed on member ledger:");
-                println!("  Event id:  {}...", &event_id[..16.min(event_id.len())]);
+                println!("  Event id:  {}...", deposits_core::head(&event_id, 16));
                 println!("  Sequence:  {}", sequence);
                 if !tip_hash.is_empty() {
-                    println!("  Tip hash:  {}...", &tip_hash[..16.min(tip_hash.len())]);
+                    println!("  Tip hash:  {}...", deposits_core::head(&tip_hash, 16));
                 }
                 println!();
                 println!("The operator's next co-signature on this member's ledger will causally");

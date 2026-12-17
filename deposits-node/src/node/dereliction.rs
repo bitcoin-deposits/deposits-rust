@@ -151,7 +151,7 @@ pub(crate) fn plan_dereliction_proofs(
                 Err(e) => tracing::info!(
                     "not reporting {} on {}: our own dereliction proof does not verify: {}",
                     hex::encode(&m.pubkey.serialize()[..8]),
-                    &target[..16.min(target.len())],
+                    deposits_core::head(&target, 16),
                     e
                 ),
             }
@@ -175,7 +175,7 @@ impl crate::Node {
         let Some(disclosure) = self.our_disclosure(faulted_ledger_id, &hash) else {
             tracing::warn!(
                 "dereliction watch on {}: no DisputeEnter of ours cites the proof",
-                &faulted_ledger_id[..16.min(faulted_ledger_id.len())]
+                deposits_core::head(&faulted_ledger_id, 16)
             );
             return;
         };
@@ -320,10 +320,10 @@ impl crate::Node {
                 tracing::warn!(
                     "DERELICTION: member {} saw fraud {} on {} and stayed active on {} past its \
                      window without disputing; broadcasting DisputeDereliction",
-                    &broadcast.proof.accused[..16.min(broadcast.proof.accused.len())],
-                    &hash_hex[..16],
-                    &faulted_ledger_id[..16.min(faulted_ledger_id.len())],
-                    &broadcast.proof.ledger_id[..16.min(broadcast.proof.ledger_id.len())],
+                    deposits_core::head(&broadcast.proof.accused, 16),
+                    deposits_core::head(&hash_hex, 16),
+                    deposits_core::head(&faulted_ledger_id, 16),
+                    deposits_core::head(&broadcast.proof.ledger_id, 16),
                 );
                 match self.publish_fraud_proof(broadcast).await {
                     // marked only once published: a failed publish is retried next pass

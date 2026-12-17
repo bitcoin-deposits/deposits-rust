@@ -157,7 +157,7 @@ async fn link(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     println!("ringsig-link");
-    println!("  verifier: {}…", &verifier_xonly[..16]);
+    println!("  verifier: {}…", verifier_xonly.get(..16).unwrap_or_default());
     println!("  cover:    {}", cover_d_tag);
 
     // ── wallet identity → BIP-340 even-y ───────────────────────────
@@ -171,7 +171,7 @@ async fn link(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let our_sk_raw = load_nsec_file(&nsec_path)?;
     let (our_sk, our_pk) = to_bip340(&secp, our_sk_raw);
     let our_xonly = hex::encode(&our_pk.serialize()[1..]);
-    println!("  our npub: {}…", &our_xonly[..16]);
+    println!("  our npub: {}…", our_xonly.get(..16).unwrap_or_default());
 
     // ── connect, fetch cover ───────────────────────────────────────
     let our_keys = Keys::new(SecretKey::from_slice(&our_sk.secret_bytes())?);
@@ -258,7 +258,7 @@ async fn link(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // ── generate bound key ─────────────────────────────────────────
     let (bound_sk, bound_pk) = to_bip340(&secp, SecpSk::new(&mut OsRng));
     let bound_xonly = hex::encode(&bound_pk.serialize()[1..]);
-    println!("  bound:    {}…", &bound_xonly[..16]);
+    println!("  bound:    {}…", bound_xonly.get(..16).unwrap_or_default());
 
     // ── construct + sign the first-contact event ───────────────────
     let created_at = std::time::SystemTime::now()
@@ -343,7 +343,7 @@ async fn link(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     bound_client.subscribe(vec![resp_filter], None).await?;
 
     bound_client.send_event(first_contact).await?;
-    println!("Sent first-contact event {}…", &req_id[..16]);
+    println!("Sent first-contact event {}…", req_id.get(..16).unwrap_or_default());
     println!("Waiting for verifier response (up to 30s)…");
 
     let mut rx = bound_client.notifications();
@@ -386,7 +386,7 @@ async fn link(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // ── persist bound key + metadata ───────────────────────────────
-    let alias = alias_arg.unwrap_or_else(|| format!("ringsig-{}", &bound_xonly[..8]));
+    let alias = alias_arg.unwrap_or_else(|| format!("ringsig-{}", bound_xonly.get(..8).unwrap_or_default()));
     std::fs::create_dir_all(&data_dir)?;
     let bound_path = data_dir.join(format!("{}.nsec", alias));
     std::fs::write(&bound_path, hex::encode(bound_sk.secret_bytes()))?;
@@ -414,7 +414,7 @@ async fn link(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     println!("Verified.");
     println!(
         "  attestation: {}…",
-        &attestation_id[..16.min(attestation_id.len())]
+        attestation_id.get(..16).unwrap_or_default()
     );
     println!("  bound nsec:  {}", bound_path.display());
     println!();
@@ -462,7 +462,7 @@ fn parse_xonly_arg(s: &str) -> Result<String, Box<dyn std::error::Error>> {
         return Ok(s.to_lowercase());
     }
     if s.len() == 66 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(s[2..].to_lowercase());
+        return Ok(s.get(2..).unwrap_or_default().to_lowercase());
     }
     Err(format!("expected npub1… or 64-char hex pubkey, got {:?}", s).into())
 }

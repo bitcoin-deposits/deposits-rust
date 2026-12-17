@@ -282,7 +282,7 @@ impl<E: Clone> ParkedProofs<E> {
 
 /// What a parked proof is called among what awaits a verdict.
 pub(crate) fn parked_name(ledger_id: &str, hash: &[u8; 32]) -> String {
-    let ledger = &ledger_id[..8.min(ledger_id.len())];
+    let ledger = deposits_core::head(&ledger_id, 8);
     format!("fraud proof {} against {ledger}", hex::encode(&hash[..8]))
 }
 
@@ -331,8 +331,8 @@ impl super::Node {
         for fp in ready {
             tracing::info!(
                 "Re-judging parked fraud proof {}... on {}...",
-                &hex::encode(fp.broadcast.proof.proof_hash())[..16],
-                &fp.broadcast.proof.ledger_id[..16.min(fp.broadcast.proof.ledger_id.len())]
+                deposits_core::head(&hex::encode(fp.broadcast.proof.proof_hash()), 16),
+                deposits_core::head(&fp.broadcast.proof.ledger_id, 16)
             );
             if tokio::time::timeout(Duration::from_secs(5), self.handle_fraud_proof(fp))
                 .await

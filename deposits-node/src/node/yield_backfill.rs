@@ -124,7 +124,7 @@ impl super::Node {
             .map_err(|e| {
                 tracing::warn!(
                     "yield backfill {}: relay query at seq {}: {:?}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                     tip.sequence_number + 1,
                     e
                 )
@@ -148,7 +148,7 @@ impl super::Node {
                         return None;
                     }
                     let tip = armed_round1_tip(&l.history, &self.node_id)?;
-                    Some((k.clone(), k[..64].to_string(), tip.clone()))
+                    Some((k.clone(), deposits_core::head(&k, 64).to_string(), tip.clone()))
                 })
                 .collect()
         };
@@ -158,7 +158,7 @@ impl super::Node {
             .filter(|(k, _, _)| self.lottery_marked(&self.fork_label(k)))
             .collect();
         for (fork_key, ledger_id, tip) in candidates {
-            let pfx = &ledger_id[..16];
+            let pfx = deposits_core::head(&ledger_id, 16);
             match self.yield_backfill_for(&ledger_id, &tip, true).await {
                 Backfill::Adopt(y) => match self.handler.commit_self_authored_update(
                     &fork_key,

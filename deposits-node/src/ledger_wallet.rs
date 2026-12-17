@@ -267,7 +267,7 @@ impl LedgerWallet {
         let bal = wallet.balance();
         tracing::debug!(
             "LedgerWallet[{} acct={}] sync done: confirmed={}sat pending={}sat utxos={}",
-            &self.ledger_id[..16.min(self.ledger_id.len())],
+            deposits_core::head(&self.ledger_id, 16),
             self.account_index,
             bal.confirmed.to_sat(),
             bal.trusted_pending.to_sat() + bal.untrusted_pending.to_sat(),
@@ -493,7 +493,7 @@ impl LedgerWallet {
         };
         tracing::info!(
             "LedgerWallet[{}] built activation tx: {}sat → {}, Q={}, expiry block {}",
-            &self.ledger_id[..16.min(self.ledger_id.len())],
+            deposits_core::head(&self.ledger_id, 16),
             amount_sats,
             new_outpoint,
             quorum_members.len(),
@@ -551,7 +551,7 @@ impl LedgerWallet {
                     "LedgerWallet[{}] outpoint {} not visible on chain or mempool yet — \
                      skipping verify-against-chain. Snapshot will be persisted; subsequent \
                      overwrites are still blocked by save_taproot_reserves guard.",
-                    &self.ledger_id[..16.min(self.ledger_id.len())],
+                    deposits_core::head(&self.ledger_id, 16),
                     outpoint,
                 );
             }
@@ -560,7 +560,7 @@ impl LedgerWallet {
                     "LedgerWallet[{}] verify-against-chain failed for {} after retries: {} — \
                      proceeding with persist; if the snapshot is wrong it will be caught at \
                      spend time, but not before then",
-                    &self.ledger_id[..16.min(self.ledger_id.len())],
+                    deposits_core::head(&self.ledger_id, 16),
                     outpoint,
                     e,
                 );
@@ -571,7 +571,7 @@ impl LedgerWallet {
         *self.taproot_reserves.write().unwrap() = Some(info);
         tracing::info!(
             "LedgerWallet[{}] committed taproot reserves {} (Q={})",
-            &self.ledger_id[..16.min(self.ledger_id.len())],
+            deposits_core::head(&self.ledger_id, 16),
             outpoint,
             member_count,
         );
@@ -718,7 +718,7 @@ impl LedgerWallet {
         wallet.apply_unconfirmed_txs(std::iter::once((tx.clone(), last_seen)));
         tracing::info!(
             "LedgerWallet[{}] broadcast {} (account {})",
-            &self.ledger_id[..16.min(self.ledger_id.len())],
+            deposits_core::head(&self.ledger_id, 16),
             txid,
             self.account_index,
         );

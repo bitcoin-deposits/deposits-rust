@@ -12,6 +12,7 @@ pub mod error;
 pub mod fraud;
 pub mod messages;
 pub mod signature_utils;
+pub mod text;
 pub mod tlv;
 pub mod types;
 pub mod wire_messages;
@@ -34,6 +35,7 @@ pub use signature_utils::{
     invoice_cosign_signing_message, offer_cosign_signing_message, offer_digest,
     signed_offer_cosign_digest,
 };
+pub use text::{head, tail, x_only};
 pub use tlv::{TlvBuilder, TlvDecode, TlvEncode, TlvError, TlvReader, TlvResult, TlvStream};
 pub use types::{
     compute_deposit_id, entropy_selection_score, is_entropy_winner, select_entropy_winner,

@@ -538,7 +538,7 @@ impl Node {
 
             tracing::info!(
                 "Auto-importing joined ledger {}...",
-                &ledger_id[..16.min(ledger_id.len())]
+                deposits_core::head(&ledger_id, 16)
             );
 
             // Fetch ledger updates from Nostr
@@ -559,7 +559,7 @@ impl Node {
                 Err(e) => {
                     tracing::warn!(
                         "Failed to fetch ledger {} from Nostr: {}",
-                        &ledger_id[..16],
+                        deposits_core::head(&ledger_id, 16),
                         e
                     );
                     // Mark as attempted so we don't retry every cycle
@@ -572,7 +572,7 @@ impl Node {
             };
 
             if events.is_empty() {
-                tracing::debug!("No updates found on Nostr for ledger {}", &ledger_id[..16]);
+                tracing::debug!("No updates found on Nostr for ledger {}", deposits_core::head(&ledger_id, 16));
                 // Don't mark as imported — operator may not have exported yet
                 continue;
             }
@@ -591,7 +591,7 @@ impl Node {
             }
 
             if updates.is_empty() {
-                tracing::debug!("No valid updates decoded for ledger {}", &ledger_id[..16]);
+                tracing::debug!("No valid updates decoded for ledger {}", deposits_core::head(&ledger_id, 16));
                 continue;
             }
 
@@ -621,7 +621,7 @@ impl Node {
                 // a dispute fires.
                 tracing::debug!(
                     "No LedgerOpen yet for ledger {}, will retry",
-                    &ledger_id[..16]
+                    deposits_core::head(&ledger_id, 16)
                 );
                 continue;
             };
@@ -636,7 +636,7 @@ impl Node {
                 tracing::warn!(
                     "auto_import_joined_ledgers {}...: dropped {} update(s) whose operator \
                      signature does not verify",
-                    &ledger_id[..16],
+                    deposits_core::head(&ledger_id, 16),
                     dropped,
                 );
             }
@@ -654,7 +654,7 @@ impl Node {
             );
 
             if filtered.is_empty() {
-                tracing::warn!("No valid chain found for ledger {}", &ledger_id[..16]);
+                tracing::warn!("No valid chain found for ledger {}", deposits_core::head(&ledger_id, 16));
                 self.imported_joined_ledgers
                     .lock()
                     .unwrap()
@@ -670,7 +670,7 @@ impl Node {
                     arr
                 }
                 _ => {
-                    tracing::warn!("Invalid ledger_id hex: {}", &ledger_id[..16]);
+                    tracing::warn!("Invalid ledger_id hex: {}", deposits_core::head(&ledger_id, 16));
                     self.imported_joined_ledgers
                         .lock()
                         .unwrap()
@@ -694,7 +694,7 @@ impl Node {
                 Ok((_report, _ledger_arc)) => {
                     tracing::info!(
                         "Auto-imported joined ledger {} ({} updates)",
-                        &ledger_id[..16],
+                        deposits_core::head(&ledger_id, 16),
                         filtered.len()
                     );
                     // Lazy-spawn an actor for this newly-imported
@@ -703,7 +703,7 @@ impl Node {
                     self.ensure_actor_for(ledger_id);
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to import ledger {}: {}", &ledger_id[..16], e);
+                    tracing::warn!("Failed to import ledger {}: {}", deposits_core::head(&ledger_id, 16), e);
                 }
             }
 
@@ -1025,7 +1025,7 @@ impl Node {
         if ledger_id.len() != 64 || !ledger_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Protocol(format!(
                 "not a ledger id: {}",
-                &ledger_id[..ledger_id.len().min(80)]
+                deposits_core::head(&ledger_id, 80)
             )));
         }
         // Retired by the operator: an inbound update or proof naming it does not bring it back.
@@ -1144,7 +1144,7 @@ impl Node {
             page_limit = (page_limit * 4).min(Self::RELAY_FETCH_PAGE_LIMIT);
             tracing::debug!(
                 "reimport_joined_ledger {}...: page {} fetched {} events ({} new, until_ts={:?}, min_ts={:?})",
-                &ledger_id[..16.min(ledger_id.len())], pages, page_count, fresh, until_ts, page_min_ts,
+                deposits_core::head(&ledger_id, 16), pages, page_count, fresh, until_ts, page_min_ts,
             );
 
             // Stop once a page reaches what we already hold: walking the whole
@@ -1203,7 +1203,7 @@ impl Node {
             tracing::warn!(
                 "reimport_joined_ledger {}...: dropped {} update(s) whose operator signature does \
                  not verify",
-                &ledger_id[..16.min(ledger_id.len())],
+                deposits_core::head(&ledger_id, 16),
                 dropped_unverified,
             );
         }
@@ -1215,7 +1215,7 @@ impl Node {
             if exists {
                 tracing::debug!(
                     "Relay has no events for {}... but ledger exists locally — already caught up",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                 );
                 return Ok(());
             }
@@ -1224,7 +1224,7 @@ impl Node {
 
         tracing::info!(
             "reimport_joined_ledger {}...: fetched {} updates in {} pages (local_tip_seq={}) in {:?}",
-            &ledger_id[..16.min(ledger_id.len())],
+            deposits_core::head(&ledger_id, 16),
             all_fetched.len(),
             pages,
             local_tip_seq,
@@ -1334,7 +1334,7 @@ impl Node {
                     "unbridgeable: a DisputeAcquire moves custody of {}... away, but the relay \
                      window ({} updates) holds no LedgerOpen to rebuild from; keeping the local \
                      view at seq {}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                     all_fetched.len(),
                     local_next_seq,
                 )));
@@ -1350,7 +1350,7 @@ impl Node {
                     "Relay carries a DisputeAcquire transferring custody away from our \
                      current operator on ledger {}... — forcing full reimport so we \
                      converge onto the resolved chain",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                 );
                 // Let the slow path rebuild from genesis, preferring the resolved branch.
                 followed = followed_by();
@@ -1376,7 +1376,7 @@ impl Node {
             if !need_full_reimport && new_updates.is_empty() {
                 tracing::debug!(
                     "Ledger {}... already up to date (tip seq={})",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                     local_next_seq,
                 );
                 return Ok(()); // Already caught up — not an error
@@ -1399,7 +1399,7 @@ impl Node {
                 return Err(Error::Protocol(format!(
                     "Chain break on {}... at seq {}, and the relay window ({} updates) holds no \
                      LedgerOpen to rebuild from; keeping the local view",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                     local_next_seq,
                     all_fetched.len(),
                 )));
@@ -1408,7 +1408,7 @@ impl Node {
             {
                 tracing::warn!(
                     "Chain break on ledger {}... at seq {} — rebuilding from genesis",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                     local_next_seq,
                 );
                 let ours = whole();
@@ -1424,7 +1424,7 @@ impl Node {
                     Ok(applied) => {
                         tracing::info!(
                             "Re-imported joined ledger {} (+{} updates from relay, tip_seq {})",
-                            &ledger_id[..16],
+                            deposits_core::head(&ledger_id, 16),
                             applied,
                             new_updates.last().map(|u| u.sequence_number).unwrap_or(0),
                         );
@@ -1444,7 +1444,7 @@ impl Node {
                     Err(e) => {
                         tracing::warn!(
                             "Failed to apply relay updates to ledger {}: {}",
-                            &ledger_id[..16],
+                            deposits_core::head(&ledger_id, 16),
                             e
                         );
                         return Err(Error::Protocol(format!("Apply updates failed: {}", e)));
@@ -1457,7 +1457,7 @@ impl Node {
             // --- Slow path: new ledger, full import from genesis ---
             tracing::debug!(
                 "reimport_joined_ledger {}...: slow-path full reimport ({} fetched updates)",
-                &ledger_id[..16.min(ledger_id.len())],
+                deposits_core::head(&ledger_id, 16),
                 all_fetched.len(),
             );
             let mut updates: Vec<deposits_core::SignedLedgerUpdate> = all_fetched;
@@ -1529,7 +1529,7 @@ impl Node {
                 tracing::warn!(
                     "reimport_joined_ledger {}...: best-chain walk produced EMPTY chain from \
                      {} updates — genesis(seq0) links {:?}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                     updates.len(),
                     genesis_seqs,
                 );
@@ -1537,7 +1537,7 @@ impl Node {
             }
             tracing::debug!(
                 "reimport_joined_ledger {}...: best-chain walk selected {} updates (tip_seq {})",
-                &ledger_id[..16.min(ledger_id.len())],
+                deposits_core::head(&ledger_id, 16),
                 filtered.len(),
                 filtered.last().map(|u| u.sequence_number).unwrap_or(0),
             );
@@ -1556,7 +1556,7 @@ impl Node {
                 if let Some(why) = held.refuses(&filtered, acquired, binds) {
                     tracing::warn!(
                         "reimport_joined_ledger {}...: not replacing our replica: {}",
-                        &ledger_id[..16.min(ledger_id.len())],
+                        deposits_core::head(&ledger_id, 16),
                         why
                     );
                     return Err(Error::Protocol(format!("not replacing our replica: {why}")));
@@ -1582,7 +1582,7 @@ impl Node {
                     self.invalidate_joined_ledger_cache();
                     tracing::info!(
                         "Imported new joined ledger {} ({} updates, tip_seq {} from relay)",
-                        &ledger_id[..16],
+                        deposits_core::head(&ledger_id, 16),
                         filtered.len(),
                         filtered.last().map(|u| u.sequence_number).unwrap_or(0)
                     );
@@ -1590,7 +1590,7 @@ impl Node {
                     Ok(())
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to import ledger {}: {}", &ledger_id[..16], e);
+                    tracing::warn!("Failed to import ledger {}: {}", deposits_core::head(&ledger_id, 16), e);
                     Err(Error::Protocol(format!("Import failed: {}", e)))
                 }
             }
@@ -1656,7 +1656,7 @@ impl Node {
         } else {
             tracing::debug!(
                 "catch_up_ledger_from_event_store: no actor for ledger {}; dropping {} updates",
-                &ledger_id[..16.min(ledger_id.len())],
+                deposits_core::head(&ledger_id, 16),
                 forwarded
             );
             return 0;
@@ -1672,7 +1672,7 @@ impl Node {
             tracing::info!(
                 "Forwarded {} event-store entries to actor for ledger {}... (local next_seq={})",
                 forwarded,
-                &ledger_id[..16.min(ledger_id.len())],
+                deposits_core::head(&ledger_id, 16),
                 local_next_seq,
             );
         }
@@ -1733,16 +1733,16 @@ impl Node {
             Ok(event_id) => {
                 tracing::info!(
                     "Sent resync request for ledger {}... from_seq={} to operator {}...",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                     from_seq,
-                    &operator_pubkey[..16.min(operator_pubkey.len())],
+                    deposits_core::head(&operator_pubkey, 16),
                 );
                 self.sent_events.lock().unwrap().insert(event_id);
             }
             Err(e) => {
                 tracing::warn!(
                     "Failed to send resync request for ledger {}...: {}",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                     e,
                 );
             }
@@ -1852,7 +1852,7 @@ impl Node {
                 tracing::debug!(
                     "Request via polling: action={}, event={}...",
                     request.action,
-                    &request.event_id[..16.min(request.event_id.len())]
+                    deposits_core::head(&request.event_id, 16)
                 );
                 self.processed_requests
                     .lock()
@@ -1894,7 +1894,7 @@ impl Node {
                                 }
                                 tracing::info!(
                                     "Cosign worker (poll) exiting for {}...",
-                                    &lid_for_task[..16.min(lid_for_task.len())]
+                                    deposits_core::head(&lid_for_task, 16)
                                 );
                             });
                             tx
@@ -1920,7 +1920,7 @@ impl Node {
                                 }
                                 tracing::info!(
                                     "Per-ledger worker (poll) exiting for {}...",
-                                    &lid_for_task[..16.min(lid_for_task.len())]
+                                    deposits_core::head(&lid_for_task, 16)
                                 );
                             });
                             tx
@@ -1951,13 +1951,13 @@ impl Node {
             match self.catch_up_owned_ledger(&lid).await {
                 Ok(n) if n > 0 => tracing::info!(
                     "startup catch-up: owned ledger {}… adopted {} update(s) from relay",
-                    &lid[..16.min(lid.len())],
+                    deposits_core::head(&lid, 16),
                     n
                 ),
                 Ok(_) => {}
                 Err(e) => tracing::warn!(
                     "startup catch-up: owned ledger {}… failed: {}",
-                    &lid[..16.min(lid.len())],
+                    deposits_core::head(&lid, 16),
                     e
                 ),
             }
@@ -2017,13 +2017,13 @@ impl Node {
                 use super::ledger_actor::LedgerOutbound;
                 let mut rx = rx;
                 while let Some((lid, ev)) = rx.recv().await {
-                    let lid_short = &lid[..16.min(lid.len())];
+                    let lid_short = deposits_core::head(&lid, 16);
                     match ev {
                         LedgerOutbound::MaybeConfiscate { ledger_id } => {
                             tracing::debug!(
                                 "actor_outbox[{}…] MaybeConfiscate for {}… — waking dispute pipeline",
                                 lid_short,
-                                &ledger_id[..16.min(ledger_id.len())]
+                                deposits_core::head(&ledger_id, 16)
                             );
                             node.dispute_wakeup.notify_one();
                         }
@@ -2058,13 +2058,13 @@ impl Node {
                                         );
                                         tracing::trace!(
                                             "actor_outbox[{}…] Broadcast seq={} ok",
-                                            &lid[..16.min(lid.len())],
+                                            deposits_core::head(&lid, 16),
                                             update.sequence_number
                                         );
                                     }
                                     Err(e) => tracing::warn!(
                                         "actor_outbox[{}…] Broadcast seq={} failed: {}",
-                                        &lid[..16.min(lid.len())],
+                                        deposits_core::head(&lid, 16),
                                         update.sequence_number,
                                         e
                                     ),
@@ -2117,7 +2117,7 @@ impl Node {
                                 if let Err(ref e) = result {
                                     tracing::warn!(
                                         "actor_outbox[{}…] RequestCosig seq={} failed: {}",
-                                        &lid[..16.min(lid.len())],
+                                        deposits_core::head(&lid, 16),
                                         update.sequence_number,
                                         e
                                     );
@@ -2553,7 +2553,7 @@ impl Node {
                             let after = self.handler.cap_history(lid, arc, JOINED_HISTORY_RETAIN);
                             tracing::debug!(
                                 "Truncated history for {}: {} -> {} entries",
-                                &lid[..16.min(lid.len())],
+                                deposits_core::head(&lid, 16),
                                 before,
                                 after
                             );
@@ -2765,7 +2765,7 @@ impl Node {
                             if caught_up > 0 {
                                 tracing::debug!(
                                     "Background gap-fill: ledger {}... +{} events from event store",
-                                    &stale_id[..16.min(stale_id.len())],
+                                    deposits_core::head(&stale_id, 16),
                                     caught_up,
                                 );
                                 metrics::record_gap_fill("from_store");
@@ -2842,7 +2842,7 @@ impl Node {
                                                 }
                                                 tracing::error!(
                                                     "reimport_joined_ledger timed out for {}...",
-                                                    &stale_id[..16.min(stale_id.len())]
+                                                    deposits_core::head(&stale_id, 16)
                                                 );
                                                 // Re-queue for next cycle
                                                 node.stale_joined_ledgers
@@ -2875,7 +2875,7 @@ impl Node {
                                                 }
                                                 tracing::debug!(
                                                 "Background gap-fill: relay fetch succeeded for {}... (seq {} -> {})",
-                                                &stale_id[..16.min(stale_id.len())], local_seq, new_seq,
+                                                deposits_core::head(&stale_id, 16), local_seq, new_seq,
                                             );
                                                 if new_seq > local_seq {
                                                     metrics::record_gap_fill("from_relay");
@@ -2897,7 +2897,7 @@ impl Node {
                                                 if should_resync {
                                                     tracing::info!(
                                                     "Background gap-fill: relay had no new events for {}..., requesting resync",
-                                                    &stale_id[..16.min(stale_id.len())],
+                                                    deposits_core::head(&stale_id, 16),
                                                 );
                                                     metrics::record_gap_fill("relay_empty");
                                                     let _ = tokio::time::timeout(
@@ -2910,7 +2910,7 @@ impl Node {
                                                 } else {
                                                     tracing::debug!(
                                                     "Background gap-fill: relay empty for {}..., resync on cooldown",
-                                                    &stale_id[..16.min(stale_id.len())],
+                                                    deposits_core::head(&stale_id, 16),
                                                 );
                                                 }
                                                 // Local tip == relay tip. Drop from the stale set;
@@ -2930,7 +2930,7 @@ impl Node {
                                                 {
                                                     tracing::info!(
                                                     "Background gap-fill: chain break for {}... — dropping from stale queue (gap is unbridgeable)",
-                                                    &stale_id[..16.min(stale_id.len())],
+                                                    deposits_core::head(&stale_id, 16),
                                                 );
                                                     metrics::record_gap_fill("chain_break");
                                                     // A live gap asks again by itself: slowly.
@@ -2940,7 +2940,7 @@ impl Node {
                                                 let failed = note_relay_fetch_failure(&stale_id);
                                                 tracing::warn!(
                                                 "Background gap-fill: relay fetch failed for {}... (failure {}, next try in {:?}): {}",
-                                                &stale_id[..16.min(stale_id.len())],
+                                                deposits_core::head(&stale_id, 16),
                                                 failed,
                                                 relay_fetch_backoff(Self::RELAY_FETCH_COOLDOWN, failed),
                                                 e,
@@ -3128,16 +3128,16 @@ impl Node {
                         tracing::info!(
                             "RECV late request: action={}, ledger={}..., sender={}..., age={}ms",
                             request.action,
-                            &request.ledger_id[..16.min(request.ledger_id.len())],
-                            &request.sender[..12.min(request.sender.len())],
+                            deposits_core::head(&request.ledger_id, 16),
+                            deposits_core::head(&request.sender, 12),
                             age_ms,
                         );
                     } else {
                         tracing::debug!(
                             "RECV request: action={}, ledger={}..., sender={}..., age={}ms",
                             request.action,
-                            &request.ledger_id[..16.min(request.ledger_id.len())],
-                            &request.sender[..12.min(request.sender.len())],
+                            deposits_core::head(&request.ledger_id, 16),
+                            deposits_core::head(&request.sender, 12),
                             age_ms,
                         );
                     }
@@ -3170,7 +3170,7 @@ impl Node {
                                 }
                                 tracing::info!(
                                     "Cosign worker exiting for {}...",
-                                    &lid_for_task[..16.min(lid_for_task.len())]
+                                    deposits_core::head(&lid_for_task, 16)
                                 );
                             });
                             tx
@@ -3197,13 +3197,13 @@ impl Node {
                                         Err(_) => {
                                             tracing::warn!(
                                                 "Request timed out after 30s: ledger={}... action={}, event={}...",
-                                                &lid_for_task[..16.min(lid_for_task.len())],
-                                                action, &event_id[..16.min(event_id.len())]
+                                                deposits_core::head(&lid_for_task, 16),
+                                                action, deposits_core::head(&event_id, 16)
                                             );
                                         }
                                     }
                                 }
-                                tracing::info!("Per-ledger worker exiting for {}...", &lid_for_task[..16.min(lid_for_task.len())]);
+                                tracing::info!("Per-ledger worker exiting for {}...", deposits_core::head(&lid_for_task, 16));
                             });
                             tx
                         });
@@ -3218,7 +3218,7 @@ impl Node {
                         } else if let Err(e) = tx.send(request) {
                             tracing::warn!(
                                 "Per-ledger worker channel closed for {}...: {}",
-                                &lid[..16.min(lid.len())],
+                                deposits_core::head(&lid, 16),
                                 e
                             );
                             workers.remove(&lid);
@@ -3258,7 +3258,7 @@ impl Node {
                             if let Err(e) = handler.compact_ledger(ledger_id) {
                                 tracing::warn!(
                                     "Background compaction failed for {}: {}",
-                                    &ledger_id[..16.min(ledger_id.len())],
+                                    deposits_core::head(&ledger_id, 16),
                                     e
                                 );
                             }
@@ -3278,9 +3278,9 @@ impl Node {
                     };
                     tracing::info!(
                         "RECV dispute: ledger={}..., reason={}, from={}...",
-                        &dispute.ledger_id[..16.min(dispute.ledger_id.len())],
+                        deposits_core::head(&dispute.ledger_id, 16),
                         dispute.reason,
-                        &dispute.disputer_pubkey[..12.min(dispute.disputer_pubkey.len())]
+                        deposits_core::head(&dispute.disputer_pubkey, 12)
                     );
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(5),
@@ -3307,8 +3307,8 @@ impl Node {
                     };
                     tracing::info!(
                         "RECV fraud_proof: from={}..., event={}...",
-                        &fp.sender[..12.min(fp.sender.len())],
-                        &fp.event_id[..16.min(fp.event_id.len())]
+                        deposits_core::head(&fp.sender, 12),
+                        deposits_core::head(&fp.event_id, 16)
                     );
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(5),
@@ -3332,7 +3332,7 @@ impl Node {
                 while let Some(response) = self.nostr.try_recv_response() {
                     tracing::debug!(
                         "RECV response: request={}..., success={}, error={:?}",
-                        &response.request_id[..16.min(response.request_id.len())],
+                        deposits_core::head(&response.request_id, 16),
                         response.success,
                         response.error.as_deref().unwrap_or("")
                     );
@@ -3358,7 +3358,7 @@ impl Node {
                 while let Some(update) = self.nostr.try_recv_ledger_update() {
                     tracing::debug!(
                         "RECV update: ledger={}..., seq={}",
-                        &update.ledger_id[..16.min(update.ledger_id.len())],
+                        deposits_core::head(&update.ledger_id, 16),
                         update.update.sequence_number
                     );
                     self.handle_ledger_update(update).await;

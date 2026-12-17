@@ -112,7 +112,7 @@ impl crate::node::Node {
         if tip < until {
             tracing::warn!(
                 "Uncredited migration on {}..., verified: the accused has until {} to credit it",
-                &b.proof.ledger_id[..16.min(b.proof.ledger_id.len())],
+                deposits_core::head(&b.proof.ledger_id, 16),
                 until
             );
         }

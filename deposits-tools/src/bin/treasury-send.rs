@@ -389,13 +389,13 @@ fn parse_seeds_log() -> Result<Vec<(String, String)>, Box<dyn std::error::Error>
 
         // Parse "name: seed=..."
         if let Some(colon_pos) = line.find(':') {
-            let name = line[..colon_pos].trim().to_string();
+            let name = line.get(..colon_pos).unwrap_or_default().trim().to_string();
 
             // Extract seed hex
             if let Some(seed_start) = line.find("seed=") {
-                let seed_rest = &line[seed_start + 5..];
+                let seed_rest = line.get(seed_start + 5..).unwrap_or_default();
                 if let Some(space_pos) = seed_rest.find(' ') {
-                    let seed_hex = seed_rest[..space_pos].to_string();
+                    let seed_hex = seed_rest.get(..space_pos).unwrap_or_default().to_string();
 
                     // Only add if we haven't seen this seed before
                     if !seen_seeds.contains(&seed_hex) {
@@ -646,7 +646,7 @@ fn reclaim_seeds() -> Result<(), Box<dyn std::error::Error>> {
 
         match sweep_from_seed(seed_hex, &treasury_address) {
             Ok(Some((amount, txid))) => {
-                println!("swept! txid: {}...", &txid[..16]);
+                println!("swept! txid: {}...", deposits_core::head(&txid, 16));
                 total_reclaimed += amount;
                 successful_sweeps += 1;
             }
@@ -692,7 +692,7 @@ fn find_address(target_address: &str) -> Result<(), Box<dyn std::error::Error>> 
                 {
                     if address.to_string() == target_address {
                         println!("FOUND!");
-                        println!("  Seed: {} ({})", &seed_hex[..32], name);
+                        println!("  Seed: {} ({})", deposits_core::head(&seed_hex, 32), name);
                         println!("  Path: m/84'/1'/0'/{}/{} ({})", chain, index, chain_name);
                         println!("  Address: {}", address);
                         return Ok(());

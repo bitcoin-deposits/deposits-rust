@@ -586,9 +586,22 @@ pub async fn updates_at_seq(
     Ok((updates, read.finished))
 }
 
+/// Decode `event`, a stranger's, with `decode`, which changes nothing and holds no lock. A panic in it
+/// loses the event, not the node: relays keep what they were given, so it would come again after
+/// every restart.
+fn decoding<T>(event: &Event, decode: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|_| {
+        tracing::error!("event {} (kind {}) dropped: decoding it panicked", event.id, event.kind);
+        Err(Error::Protocol(UNDECODABLE.into()))
+    })
+}
+
+/// What [`decoding`] answers for an event it has reported already.
+const UNDECODABLE: &str = "decoding it panicked";
+
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
 pub fn ledger_tag(ledger_id: &str) -> &str {
-    &ledger_id[..LEDGER_TAG_LEN.min(ledger_id.len())]
+    deposits_protocol::head(&ledger_id, LEDGER_TAG_LEN)
 }
 
 /// Default relay URLs for the network
@@ -2352,7 +2365,7 @@ impl NostrTransport {
     /// compressed input.
     pub fn is_self_addressed(&self, addressee_hex: &str) -> bool {
         let xonly = if addressee_hex.len() == 66 {
-            &addressee_hex[2..]
+            deposits_protocol::x_only(&addressee_hex)
         } else {
             addressee_hex
         };
@@ -2361,7 +2374,7 @@ impl NostrTransport {
         }
         // Node ID is compressed secp256k1; compare x coordinate only.
         let node_id_hex = self.our_pubkey.to_string();
-        if node_id_hex.len() == 66 && &node_id_hex[2..] == xonly {
+        if node_id_hex.len() == 66 && deposits_protocol::x_only(&node_id_hex) == xonly {
             return true;
         }
         if let Some(op) = *self.operator_pubkey.lock().unwrap() {
@@ -2372,7 +2385,7 @@ impl NostrTransport {
         if let Some(del) = *self.delegate_pubkey.lock().unwrap() {
             // Delegate is compressed secp256k1; compare x coordinate only.
             let del_hex = del.to_string();
-            if del_hex.len() == 66 && &del_hex[2..] == xonly {
+            if del_hex.len() == 66 && deposits_protocol::x_only(&del_hex) == xonly {
                 return true;
             }
         }
@@ -2620,7 +2633,7 @@ impl NostrTransport {
             "Broadcast ledger update: ledger={}, seq={}, hash={}",
             ledger_id,
             update.sequence_number,
-            &hex::encode(update.content_hash)[..16]
+            deposits_protocol::head(&hex::encode(update.content_hash), 16)
         );
 
         Ok((event_id, used_created_at))
@@ -2666,8 +2679,8 @@ impl NostrTransport {
         tracing::warn!(
             "Broadcast fraud proof (kind:9101): {:?} against {}... on ledger {}...",
             broadcast.proof.proof_type,
-            &broadcast.proof.accused[..16.min(broadcast.proof.accused.len())],
-            &broadcast.proof.ledger_id[..16.min(broadcast.proof.ledger_id.len())]
+            deposits_protocol::head(&broadcast.proof.accused, 16),
+            deposits_protocol::head(&broadcast.proof.ledger_id, 16)
         );
         Ok(event_id)
     }
@@ -2803,7 +2816,7 @@ impl NostrTransport {
             "Sent ledger request: ledger={}, action={}, event={}",
             ledger_id,
             action,
-            &event_id[..16]
+            deposits_protocol::head(&event_id, 16)
         );
         metrics::record_request_sent(action);
 
@@ -2868,7 +2881,7 @@ impl NostrTransport {
         // Advertisements sometimes carry 33-byte compressed secp256k1 form
         // (0x02/0x03 prefix + x); strip the prefix so strfry accepts the tag.
         let p_tag_value: String = if agent_pubkey.len() == 66 {
-            agent_pubkey[2..].to_string()
+            deposits_protocol::x_only(&agent_pubkey).to_string()
         } else {
             agent_pubkey.to_string()
         };
@@ -3057,7 +3070,7 @@ impl NostrTransport {
         // 64 hex). Accept compressed (33 bytes / 66 hex) too — strip the
         // prefix for the recipient key and #p tag.
         let xonly_hex: String = if verifier_pubkey_hex.len() == 66 {
-            verifier_pubkey_hex[2..].to_string()
+            deposits_protocol::x_only(&verifier_pubkey_hex).to_string()
         } else {
             verifier_pubkey_hex.to_string()
         };
@@ -3413,10 +3426,10 @@ impl NostrTransport {
 
         tracing::debug!(
             "Sent ledger response: request={}, action={}, status={}, event={}",
-            &request_id[..16],
+            deposits_protocol::head(&request_id, 16),
             action,
             status,
-            &event_id[..16]
+            deposits_protocol::head(&event_id, 16)
         );
         metrics::record_response_sent(action, success);
 
@@ -3492,7 +3505,7 @@ impl NostrTransport {
             "Published ledger dispute: ledger={}, reason={}, event={}",
             ledger_id,
             reason,
-            &event_id[..16]
+            deposits_protocol::head(&event_id, 16)
         );
 
         Ok(event_id)
@@ -3578,7 +3591,7 @@ impl NostrTransport {
         {
             let subs = self.active_subscriptions.read().unwrap();
             for lid in ledger_ids {
-                let prefix = &lid[..16.min(lid.len())];
+                let prefix = deposits_protocol::head(&lid, 16);
                 let req_key = format!("requests:{}", prefix);
                 let dis_key = format!("disputes:{}", lid);
                 let upd_key = format!("updates:{}", prefix);
@@ -3654,13 +3667,13 @@ impl NostrTransport {
         {
             let mut subs = self.active_subscriptions.write().unwrap();
             for lid in &new_request_ledgers {
-                subs.insert(format!("requests:{}", &lid[..16.min(lid.len())]));
+                subs.insert(format!("requests:{}", deposits_protocol::head(&lid, 16)));
             }
             for lid in &new_dispute_ledgers {
                 subs.insert(format!("disputes:{}", lid));
             }
             for lid in &new_update_ledgers {
-                subs.insert(format!("updates:{}", &lid[..16.min(lid.len())]));
+                subs.insert(format!("updates:{}", deposits_protocol::head(&lid, 16)));
             }
         }
 
@@ -3739,9 +3752,9 @@ impl NostrTransport {
 
         tracing::info!(
             "Published recovery agreement: ledger={}, dispute={}, event={}",
-            &ledger_id[..16.min(ledger_id.len())],
-            &dispute_event_id[..16],
-            &event_id[..16]
+            deposits_protocol::head(&ledger_id, 16),
+            deposits_protocol::head(&dispute_event_id, 16),
+            deposits_protocol::head(&event_id, 16)
         );
 
         Ok(event_id)
@@ -3850,9 +3863,9 @@ impl NostrTransport {
 
         tracing::info!(
             "Published custody-lottery reveal: ledger={}, member={}, event={}, preimage_len={}",
-            &ledger_id[..16.min(ledger_id.len())],
-            &member_pubkey_hex[..16.min(member_pubkey_hex.len())],
-            &event_id[..16],
+            deposits_protocol::head(&ledger_id, 16),
+            deposits_protocol::head(&member_pubkey_hex, 16),
+            deposits_protocol::head(&event_id, 16),
             preimage.len()
         );
 
@@ -4174,8 +4187,8 @@ impl NostrTransport {
 
         tracing::info!(
             "Published ledger advertisement: ledger={}, event={}",
-            &ad.ledger_id[..16.min(ad.ledger_id.len())],
-            &event_id[..16]
+            deposits_protocol::head(&ad.ledger_id, 16),
+            deposits_protocol::head(&event_id, 16)
         );
 
         Ok(event_id)
@@ -4306,8 +4319,8 @@ impl NostrTransport {
         }
         tracing::info!(
             "Retracted ledger advertisement: ledger={}, deletion={}, e-tags={}",
-            &ledger_id[..16.min(ledger_id.len())],
-            &event_id[..16],
+            deposits_protocol::head(&ledger_id, 16),
+            deposits_protocol::head(&event_id, 16),
             matched
         );
         Ok(event_id)
@@ -5475,13 +5488,13 @@ impl NostrTransport {
     /// dramatically reducing bandwidth (from ALL requests to just ~25% per ledger).
     pub async fn subscribe_to_requests(&self, ledger_id: &str) -> Result<(), Error> {
         // Per-ledger subscription to leverage relay-side filtering
-        let sub_key = format!("requests:{}", &ledger_id[..16.min(ledger_id.len())]);
+        let sub_key = format!("requests:{}", deposits_protocol::head(&ledger_id, 16));
         {
             let subs = self.active_subscriptions.read().unwrap();
             if subs.contains(&sub_key) {
                 tracing::debug!(
                     "Already subscribed to requests for ledger {}",
-                    &ledger_id[..16.min(ledger_id.len())]
+                    deposits_protocol::head(&ledger_id, 16)
                 );
                 return Ok(());
             }
@@ -5505,7 +5518,7 @@ impl NostrTransport {
         tracing::debug!(
             "Subscribed to ledger requests (kind {}) for ledger: {}",
             KIND_LEDGER_REQUEST,
-            &ledger_id[..16.min(ledger_id.len())]
+            deposits_protocol::head(&ledger_id, 16)
         );
         Ok(())
     }
@@ -5636,18 +5649,18 @@ impl NostrTransport {
         tracing::debug!(
             "Fetched {} response events, looking for request {}",
             events.len(),
-            &request_id[..16]
+            deposits_protocol::head(&request_id, 16)
         );
 
         for event in events.into_iter() {
             if let Ok(response) = self.process_ledger_response(&event) {
                 tracing::debug!(
                     "Found response for request {}, comparing with {}",
-                    &response.request_id[..16.min(response.request_id.len())],
-                    &request_id[..16]
+                    deposits_protocol::head(&response.request_id, 16),
+                    deposits_protocol::head(&request_id, 16)
                 );
                 if response.request_id == request_id {
-                    tracing::info!("Matched response for request: {}", &request_id[..16]);
+                    tracing::info!("Matched response for request: {}", deposits_protocol::head(&request_id, 16));
                     return Ok(Some(response));
                 }
             }
@@ -5766,7 +5779,7 @@ impl NostrTransport {
             if let Ok(response) = self.process_ledger_response(&event) {
                 tracing::debug!(
                     "  -> response for request: {}...",
-                    &response.request_id[..16.min(response.request_id.len())]
+                    deposits_protocol::head(&response.request_id, 16)
                 );
                 responses.push(response);
             }
@@ -6025,7 +6038,7 @@ impl NostrTransport {
             let kind_num_for_span = event.kind.as_u16();
             let _span = tracing::debug_span!(
                 "handle_notification",
-                event_id = &event_id_short[..16],
+                event_id = deposits_protocol::head(&event_id_short, 16),
                 kind = kind_num_for_span,
             )
             .entered();
@@ -6038,7 +6051,7 @@ impl NostrTransport {
                         .unwrap()
                         .contains(&event_id_bytes)
                 {
-                    tracing::trace!(event_id = &event_id_short[..16], "dedup'd duplicate");
+                    tracing::trace!(event_id = deposits_protocol::head(&event_id_short, 16), "dedup'd duplicate");
                     return false;
                 }
             }
@@ -6113,10 +6126,11 @@ impl NostrTransport {
                     Ok(request) => {
                         self.route_request(request);
                     }
+                    Err(Error::Protocol(e)) if e == UNDECODABLE => {}
                     Err(e) => {
                         tracing::warn!(
                             "process_ledger_request failed for event {}: {}",
-                            &event.id.to_hex()[..16],
+                            deposits_protocol::head(&event.id.to_hex(), 16),
                             e
                         );
                     }
@@ -6137,10 +6151,11 @@ impl NostrTransport {
                     }
                     // Said, not swallowed: a proof another implementation encodes differently
                     // was dropped here without a word (cl's proof 11, regtest 2026-10-14).
+                    Err(Error::Protocol(e)) if e == UNDECODABLE => {}
                     Err(e) => tracing::warn!(
                         "Fraud proof event {} from {} dropped: {}",
-                        &event.id.to_hex()[..16],
-                        &event.pubkey.to_hex()[..16],
+                        deposits_protocol::head(&event.id.to_hex(), 16),
+                        deposits_protocol::head(&event.pubkey.to_hex(), 16),
                         e
                     ),
                 }
@@ -6179,6 +6194,10 @@ impl NostrTransport {
 
     /// Process an encrypted DM event
     fn process_dm(&self, event: &Event) -> Result<InboundMessage, Error> {
+        decoding(event, || self.decode_dm(event))
+    }
+
+    fn decode_dm(&self, event: &Event) -> Result<InboundMessage, Error> {
         // Decrypt the content using NIP-04 — try delegate first, fall back
         // to operator key (via Signer) so legacy wallets still work.
         let content = self
@@ -6212,6 +6231,10 @@ impl NostrTransport {
 
     /// Process a ledger update event
     fn process_ledger_update(&self, event: &Event) -> Result<InboundLedgerUpdate, Error> {
+        decoding(event, || self.decode_ledger_update(event))
+    }
+
+    fn decode_ledger_update(&self, event: &Event) -> Result<InboundLedgerUpdate, Error> {
         // Decode content from base64
         let tlv_bytes = BASE64
             .decode(&event.content)
@@ -6226,9 +6249,9 @@ impl NostrTransport {
 
         tracing::trace!(
             "Received ledger update: ledger={}, seq={}, hash={}",
-            &ledger_id[..16],
+            deposits_protocol::head(&ledger_id, 16),
             update.sequence_number,
-            &hex::encode(update.content_hash)[..16]
+            deposits_protocol::head(&hex::encode(update.content_hash), 16)
         );
 
         Ok(InboundLedgerUpdate {
@@ -6241,6 +6264,10 @@ impl NostrTransport {
 
     /// Process a ledger request event
     fn process_ledger_request(&self, event: &Event) -> Result<LedgerRequest, Error> {
+        decoding(event, || self.decode_ledger_request(event))
+    }
+
+    fn decode_ledger_request(&self, event: &Event) -> Result<LedgerRequest, Error> {
         // Try gift-unwrap first: if content isn't valid JSON, try to decrypt
         let (tags, content_str, real_sender, is_wrapped) = match serde_json::from_str::<
             serde_json::Value,
@@ -6322,7 +6349,7 @@ impl NostrTransport {
                 let content = rumor["content"].as_str().unwrap_or("").to_string();
                 tracing::debug!(
                     "Gift-unwrapped request from {}...",
-                    &real_sender[..16.min(real_sender.len())]
+                    deposits_protocol::head(&real_sender, 16)
                 );
                 (rumor_tags, content, real_sender, true)
             }
@@ -6380,7 +6407,7 @@ impl NostrTransport {
             "Received ledger request: ledger={}, action={}, event={} wrapped={}",
             ledger_id,
             action,
-            &event.id.to_hex()[..16],
+            deposits_protocol::head(&event.id.to_hex(), 16),
             is_wrapped,
         );
 
@@ -6411,6 +6438,10 @@ impl NostrTransport {
 
     /// Process a ledger response event
     fn process_ledger_response(&self, event: &Event) -> Result<LedgerResponse, Error> {
+        decoding(event, || self.decode_ledger_response(event))
+    }
+
+    fn decode_ledger_response(&self, event: &Event) -> Result<LedgerResponse, Error> {
         // Extract request_id from the e tag
         let request_id = event
             .tags
@@ -6514,7 +6545,8 @@ impl NostrTransport {
         // Nostr-SDK has already verified the event signature on the
         // way in, so `event.pubkey` is the trustworthy responder ID.
         response.responder_pubkey = Some(responder);
-        if let Some((keys, proven, about)) = self.awaited.lock().unwrap().get(&request_id) {
+        let awaited = self.awaited.lock().unwrap().get(&request_id).cloned();
+        if let Some((keys, proven, about)) = &awaited {
             // DEP-04 §Delegated responders: the answer may carry its operator's word for the key
             // that signed it. Only the operator's counts: the first key we were told to expect,
             // when the ledger's chain was verified.
@@ -6532,8 +6564,8 @@ impl NostrTransport {
                     .insert(request_id.clone(), responder.to_hex());
                 tracing::warn!(
                     "dropped a response to {}... from {}: not who we asked",
-                    &request_id[..16.min(request_id.len())],
-                    &responder.to_hex()[..16]
+                    deposits_protocol::head(&request_id, 16),
+                    deposits_protocol::head(&responder.to_hex(), 16)
                 );
                 return Err(Error::Nostr("response from a stranger".to_string()));
             }
@@ -6541,9 +6573,9 @@ impl NostrTransport {
 
         tracing::trace!(
             "Received ledger response: request={}, status={}, event={}",
-            &request_id[..16.min(request_id.len())],
+            deposits_protocol::head(&request_id, 16),
             status,
-            &event.id.to_hex()[..16]
+            deposits_protocol::head(&event.id.to_hex(), 16)
         );
         // Note: action not available in response, using "unknown"
         metrics::record_response_received("unknown", response.success);
@@ -6553,6 +6585,10 @@ impl NostrTransport {
 
     /// Process a ledger dispute event
     fn process_ledger_dispute(&self, event: &Event) -> Result<LedgerDispute, Error> {
+        decoding(event, || self.decode_ledger_dispute(event))
+    }
+
+    fn decode_ledger_dispute(&self, event: &Event) -> Result<LedgerDispute, Error> {
         // Parse dispute from content
         let mut dispute: LedgerDispute = serde_json::from_str(&event.content)
             .map_err(|e| Error::Serialization(format!("Failed to parse dispute: {}", e)))?;
@@ -6565,13 +6601,17 @@ impl NostrTransport {
             dispute.ledger_id,
             dispute.reason,
             dispute.disputer_pubkey.get(..16).unwrap_or("?"),
-            &event.id.to_hex()[..16]
+            deposits_protocol::head(&event.id.to_hex(), 16)
         );
 
         Ok(dispute)
     }
 
     pub fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
+        decoding(event, || self.decode_fraud_proof(event))
+    }
+
+    fn decode_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
         let broadcast: deposits_protocol::fraud::FraudBroadcast =
             serde_json::from_str(&event.content)
                 .map_err(|e| Error::Serialization(format!("Failed to parse fraud proof: {}", e)))?;
@@ -6584,9 +6624,9 @@ impl NostrTransport {
         tracing::warn!(
             "Received fraud proof: type={:?}, accused={}, ledger={}, from={}",
             broadcast.proof.proof_type,
-            &broadcast.proof.accused[..16.min(broadcast.proof.accused.len())],
-            &broadcast.proof.ledger_id[..16.min(broadcast.proof.ledger_id.len())],
-            &event.pubkey.to_hex()[..16]
+            deposits_protocol::head(&broadcast.proof.accused, 16),
+            deposits_protocol::head(&broadcast.proof.ledger_id, 16),
+            deposits_protocol::head(&event.pubkey.to_hex(), 16)
         );
 
         Ok(FraudProofEvent {
@@ -6746,6 +6786,24 @@ fn credited_payment_hashes(op: &deposits_protocol::messages::LedgerOperation) ->
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod decoding_tests {
+    use super::*;
+
+    /// A decoder with a fault in it loses the event and nothing else, and what is read next is read.
+    #[test]
+    fn a_panic_while_decoding_loses_the_event_only() {
+        let event = EventBuilder::new(Kind::Custom(KIND_FRAUD_PROOF), "")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let bad: [u8; 2] = [0; 2];
+        let at = event.content.len() + 5;
+        let lost = decoding(&event, || Ok(bad[at]));
+        assert!(matches!(lost, Err(Error::Protocol(e)) if e == UNDECODABLE));
+        assert!(matches!(decoding(&event, || Ok(7)), Ok(7)));
+    }
 }
 
 #[cfg(test)]

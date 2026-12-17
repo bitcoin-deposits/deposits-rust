@@ -58,7 +58,7 @@ fn authored(
     Err(format!(
         "seq {}: {} is not {whose}",
         update.sequence_number,
-        &hex::encode(by.serialize())[..16]
+        crate::head(&hex::encode(by.serialize()), 16)
     ))
 }
 
@@ -118,7 +118,7 @@ pub fn cosigned(
 fn outside(seq: u64, key: &bitcoin::secp256k1::PublicKey) -> String {
     format!(
         "seq {seq}: cosigner {} is not in the quorum",
-        &hex::encode(key.serialize())[..16]
+        crate::head(&hex::encode(key.serialize()), 16)
     )
 }
 
@@ -128,7 +128,7 @@ pub fn not_vouched(ledger_id: &str, seq: u64) -> String {
     format!(
         "our log of {}... holds seq {seq} short of its cosignatures (DEP-05 §Lifecycle); we vouch \
          for nothing on it",
-        &ledger_id[..16.min(ledger_id.len())]
+        crate::head(&ledger_id, 16)
     )
 }
 

@@ -96,7 +96,7 @@ impl Node {
 
         tracing::info!(
             "Processing deposit_open request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         // Resolve DEP-04 subkey delegation. If the request carries v+va
@@ -143,8 +143,8 @@ impl Node {
             if denied_account || denied_signer {
                 tracing::warn!(
                     "Deposit open rejected: sender {} (effective {}) is on denylist",
-                    &request.sender[..16.min(request.sender.len())],
-                    &effective_sender[..16.min(effective_sender.len())]
+                    deposits_core::head(&request.sender, 16),
+                    deposits_core::head(&effective_sender, 16)
                 );
                 return (
                     false,
@@ -192,14 +192,14 @@ impl Node {
                         Some(reason) => {
                             tracing::info!(
                                 "Deposit open authorized via attestation: sender {} ({})",
-                                &effective_sender[..16.min(effective_sender.len())],
+                                deposits_core::head(&effective_sender, 16),
                                 reason
                             );
                         }
                         None => {
                             tracing::warn!(
                                 "Deposit open rejected: effective sender {} not on allowlist and no valid attestation",
-                                &effective_sender[..16.min(effective_sender.len())]
+                                deposits_core::head(&effective_sender, 16)
                             );
                             let code = if attestation_possible {
                                 "attestation_required"
@@ -280,7 +280,7 @@ impl Node {
                 tracing::warn!(
                     "deposit_open: operator_policy.json absent for ledger {} — \
                      falling back to relay advertisement for fee floors",
-                    &request.ledger_id[..16]
+                    deposits_core::head(&request.ledger_id, 16)
                 );
                 let advertisement = match self
                     .nostr
@@ -291,7 +291,7 @@ impl Node {
                     Ok(None) => {
                         tracing::warn!(
                             "No advertisement found for ledger {}, using zero fee minimums",
-                            &request.ledger_id[..16]
+                            deposits_core::head(&request.ledger_id, 16)
                         );
                         // Genuinely unconfigured (no policy, no relay ad): keep the
                         // historical zero floor / zero charged default rather than
@@ -440,7 +440,7 @@ impl Node {
                 tracing::info!(
                     "Deposit opened: id={} descriptor={}",
                     hex::encode(deposit_id),
-                    &descriptor[..32.min(descriptor.len())]
+                    deposits_core::head(&descriptor, 32)
                 );
                 (true, Some(result.to_string()), None)
             }
@@ -457,7 +457,7 @@ impl Node {
     ) -> (bool, Option<String>, Option<String>) {
         tracing::info!(
             "Processing make_offer request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         // Verify the ledger exists (ledger_id may be a hash or reserves_id)
@@ -474,7 +474,7 @@ impl Node {
                     return (
                         false,
                         None,
-                        Some(format!("Ledger not found: {}", &request.ledger_id[..16])),
+                        Some(format!("Ledger not found: {}", deposits_core::head(&request.ledger_id, 16))),
                     )
                 }
             }
@@ -537,7 +537,7 @@ impl Node {
             Ok(None) => {
                 tracing::warn!(
                     "No advertisement found for ledger {}, using zero fee minimums",
-                    &resolved_ledger_id[..16]
+                    deposits_core::head(&resolved_ledger_id, 16)
                 );
                 // Unconfigured: keep zero floor / zero charged default rather
                 // than the project fee default that new() now carries.
@@ -863,7 +863,7 @@ impl Node {
 
                 tracing::debug!(
                     "Offer status query: {}... -> {:?}",
-                    &offer_id_hex[..16],
+                    deposits_core::head(&offer_id_hex, 16),
                     status_json
                 );
                 (true, Some(result.to_string()), None)
@@ -889,7 +889,7 @@ impl Node {
                             });
                             tracing::debug!(
                                 "Offer status query: {}... -> completed (from ledger)",
-                                &offer_id_hex[..16]
+                                deposits_core::head(&offer_id_hex, 16)
                             );
                             return (true, Some(result.to_string()), None);
                         }
@@ -905,7 +905,7 @@ impl Node {
                 });
                 tracing::debug!(
                     "Offer status query: {}... -> not found",
-                    &offer_id_hex[..16]
+                    deposits_core::head(&offer_id_hex, 16)
                 );
                 (true, Some(result.to_string()), None)
             }
@@ -965,7 +965,7 @@ impl Node {
     ) -> (bool, Option<String>, Option<String>) {
         tracing::info!(
             "Processing complete_offer request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         let offer_id_hex = match request.params.get("offer_id").and_then(|v| v.as_str()) {
@@ -1030,7 +1030,7 @@ impl Node {
     ) -> (bool, Option<String>, Option<String>) {
         tracing::info!(
             "Processing deposit_credit request for ledger {}...",
-            &request.ledger_id[..16.min(request.ledger_id.len())]
+            deposits_core::head(&request.ledger_id, 16)
         );
 
         let deposit_id = match parse_deposit_id_param(request) {
@@ -1134,7 +1134,7 @@ impl Node {
         if let Err(e) = self.broadcast_last_update(&ledger_id).await {
             tracing::warn!(
                 "ledger_open: LedgerOpen for {} not published: {}",
-                &ledger_id[..16],
+                deposits_core::head(&ledger_id, 16),
                 e
             );
         }
@@ -1301,9 +1301,9 @@ impl Node {
                 };
                 tracing::info!(
                     "DeliveryEmbed committed: ledger={}... seq={} request_hash={}...",
-                    &ledger_id[..16.min(ledger_id.len())],
+                    deposits_core::head(&ledger_id, 16),
                     sequence,
-                    &request_hash_hex[..16]
+                    deposits_core::head(&request_hash_hex, 16)
                 );
                 let result = serde_json::json!({
                     "ledger_id": ledger_id,

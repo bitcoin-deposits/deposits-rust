@@ -124,7 +124,7 @@ pub fn journal_put(data_dir: &Path, ledger_id: &str, update: &SignedLedgerUpdate
         if prior != *update {
             return Err(format!(
                 "{} seq {}: we already signed a different update there",
-                &ledger_id[..16.min(ledger_id.len())],
+                deposits_core::head(&ledger_id, 16),
                 update.sequence_number
             ));
         }
@@ -153,7 +153,7 @@ pub(crate) fn check_restampable(
     draft: &SignedLedgerUpdate,
 ) -> Result<(), String> {
     let seq = draft.sequence_number;
-    let short = &key[..16.min(key.len())];
+    let short = deposits_core::head(&key, 16);
     if draft.operator_signature != [0u8; 64] {
         return Err(format!("{short} seq {seq}: the draft is already operator-signed; not re-dating it"));
     }
@@ -174,11 +174,11 @@ impl Node {
     /// durable before it is published. `Err` means do not publish.
     pub(crate) fn write_ahead(&self, key: &str, update: &SignedLedgerUpdate, sync: bool) -> Result<PathBuf, Error> {
         let path = write_pending(&self.handler.data_dir, key, update, sync)
-        .map_err(|e| Error::Protocol(format!("write-ahead of {} seq {}: {}", &key[..16.min(key.len())], update.sequence_number, e)))?;
+        .map_err(|e| Error::Protocol(format!("write-ahead of {} seq {}: {}", deposits_core::head(&key, 16), update.sequence_number, e)))?;
         self.handler.persist_ledger_durable(key, sync).map_err(|e| {
             Error::Protocol(format!(
                 "write-ahead persist of {} seq {}: {}; not publishing it",
-                &key[..16.min(key.len())],
+                deposits_core::head(&key, 16),
                 update.sequence_number,
                 e
             ))
@@ -220,7 +220,7 @@ impl Node {
             if !held {
                 tracing::warn!(
                     "write-ahead: dropping pending {} seq {}: never saved, so never published",
-                    &p.key[..16.min(p.key.len())],
+                    deposits_core::head(&p.key, 16),
                     p.update.sequence_number
                 );
                 let _ = std::fs::remove_file(&p.path);
@@ -232,7 +232,7 @@ impl Node {
                 if self.publish_fork(&p.key).await.is_ok() {
                     tracing::warn!(
                         "write-ahead: published saved fork {} through seq {} (killed before its publish)",
-                        &p.key[..16.min(p.key.len())],
+                        deposits_core::head(&p.key, 16),
                         p.update.sequence_number
                     );
                     sent += 1;
@@ -243,14 +243,14 @@ impl Node {
                 Ok(_) => {
                     tracing::warn!(
                         "write-ahead: published saved update {} seq {} (killed before its publish)",
-                        &p.key[..16.min(p.key.len())],
+                        deposits_core::head(&p.key, 16),
                         p.update.sequence_number
                     );
                     let _ = std::fs::remove_file(&p.path);
                     sent += 1;
                 }
                 // Kept for the next pass; the later ones of this key wait behind it.
-                Err(e) => tracing::warn!("write-ahead: pending {} not published yet: {:?}", &p.key[..16.min(p.key.len())], e),
+                Err(e) => tracing::warn!("write-ahead: pending {} not published yet: {:?}", deposits_core::head(&p.key, 16), e),
             }
         }
         sent

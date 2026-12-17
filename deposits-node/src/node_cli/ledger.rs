@@ -252,7 +252,7 @@ async fn ledger_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             "Partner"
         };
 
-        println!("  {}... ({})", &ledger_id[..16], role);
+        println!("  {}... ({})", deposits_core::head(&ledger_id, 16), role);
         println!("    Ledger ID: {}", ledger_id);
         println!("    Operator: {}", operator);
         println!("    Reserves Key: {}", reserves_key);
@@ -305,7 +305,7 @@ async fn ledger_history(args: &[String]) -> Result<(), Box<dyn std::error::Error
 
     // Print header with ledger_id hash
     let ledger_id = ledger.ledger_id_hex();
-    let short_id = &ledger_id[..16.min(ledger_id.len())];
+    let short_id = deposits_core::head(&ledger_id, 16);
 
     println!("Updates for ledger {}...:", short_id);
 
@@ -416,7 +416,7 @@ async fn ledger_validate(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     };
 
     let id_str = reserves_id.to_string();
-    let short_id = &id_str[..8.min(id_str.len())];
+    let short_id = deposits_core::head(&id_str, 8);
 
     println!("Validating ledger {}...", short_id);
     println!();
@@ -592,7 +592,7 @@ async fn ledger_health(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         };
 
     for (ledger_id, ledger) in &ledger_snapshots {
-        let short_id = &ledger_id[..16.min(ledger_id.len())];
+        let short_id = deposits_core::head(&ledger_id, 16);
 
         let is_operator = ledger.operator_key() == node.node_id;
         let role = if is_operator { "Operator" } else { "Partner" };
@@ -627,9 +627,9 @@ async fn ledger_health(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         println!("  Quorum:        {} members", quorum_count);
         for member in &ledger.state.quorum_members {
             let pubkey_hex = hex::encode(member.pubkey.serialize());
-            let short_pubkey = &pubkey_hex[..16];
+            let short_pubkey = deposits_core::head(&pubkey_hex, 16);
             let short_lid = if member.ledger_id.len() >= 12 {
-                &member.ledger_id[..12]
+                deposits_core::head(&member.ledger_id, 12)
             } else {
                 &member.ledger_id
             };
@@ -652,13 +652,13 @@ async fn ledger_health(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             for membership in &ledger.state.joined_quorums {
                 let op_hex = hex::encode(membership.operator_id.serialize());
                 let short_lid = if membership.ledger_id.len() >= 12 {
-                    &membership.ledger_id[..12]
+                    deposits_core::head(&membership.ledger_id, 12)
                 } else {
                     &membership.ledger_id
                 };
                 println!(
                     "    - operator {}... (ledger: {}..., expires block {})",
-                    &op_hex[..16],
+                    deposits_core::head(&op_hex, 16),
                     short_lid,
                     membership.membership_expires
                 );
@@ -774,7 +774,7 @@ async fn ledger_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     };
 
     let id_str = reserves_id.to_string();
-    let short_id = &id_str[..8.min(id_str.len())];
+    let short_id = deposits_core::head(&id_str, 8);
 
     // Get current block height from node if available
     let block_height = 0; // TODO: Get from blockchain
@@ -1072,7 +1072,7 @@ async fn ledger_advertise(args: &[String]) -> Result<(), Box<dyn std::error::Err
         if ledger.state.quorum_state != deposits_core::QuorumState::Active {
             println!(
                 "  Skipping {} — quorum not active ({:?})",
-                &ledger_id[..16.min(ledger_id.len())],
+                deposits_core::head(&ledger_id, 16),
                 ledger.state.quorum_state
             );
             continue;
@@ -1138,7 +1138,7 @@ async fn ledger_advertise(args: &[String]) -> Result<(), Box<dyn std::error::Err
         ad.capabilities = crate::operator_policy::default_advertised_capabilities();
 
         println!("Publishing ledger advertisement...");
-        println!("  Ledger ID: {}...", &ledger_id[..16]);
+        println!("  Ledger ID: {}...", deposits_core::head(&ledger_id, 16));
         println!("  Reserves: {} msats", ad.reserves_amount_msats);
         println!("  Collateral: {} msats", ad.collateral_amount_msats);
         let annual_pct = ad.annual_fee_bps as f64 / 100.0;
@@ -1199,7 +1199,7 @@ async fn ledger_republish(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
     println!(
         "Re-publishing ledger {}... to relays",
-        &ledger_id[..16.min(ledger_id.len())]
+        deposits_core::head(&ledger_id, 16)
     );
 
     let params = serde_json::json!({ "from_seq": 0 });
@@ -1275,11 +1275,11 @@ pub async fn ledger_discover(args: &[String]) -> Result<(), Box<dyn std::error::
         println!(
             "{} ({}...):",
             operator_name,
-            &ad.operator_pubkey[..12.min(ad.operator_pubkey.len())]
+            deposits_core::head(&ad.operator_pubkey, 12)
         );
         println!(
             "  Ledger ID: {}...",
-            &ad.ledger_id[..16.min(ad.ledger_id.len())]
+            deposits_core::head(&ad.ledger_id, 16)
         );
         println!("  Reserves: {} msats", ad.reserves_amount_msats);
         println!("  Collateral: {} msats", ad.collateral_amount_msats);

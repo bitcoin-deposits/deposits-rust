@@ -75,7 +75,7 @@ fn short_hex(bytes: &[u8]) -> String {
 
 fn short_pubkey(pk: &bitcoin::secp256k1::PublicKey) -> String {
     let s = hex::encode(pk.serialize());
-    format!("{}..{}", &s[..6], &s[s.len() - 4..])
+    format!("{}..{}", deposits_core::head(&s, 6), deposits_core::tail(&s, 4))
 }
 
 fn deposit_id_hex(id: &[u8; 16]) -> String {
@@ -84,7 +84,7 @@ fn deposit_id_hex(id: &[u8; 16]) -> String {
 
 fn short_deposit_id(id: &[u8; 16]) -> String {
     let h = hex::encode(id);
-    format!("{}..{}", &h[..4], &h[h.len() - 4..])
+    format!("{}..{}", deposits_core::head(&h, 4), deposits_core::tail(&h, 4))
 }
 
 /// Format a LedgerOperation into a one-line summary
@@ -109,7 +109,7 @@ fn format_op(op: &LedgerOperation) -> String {
             ..
         } => {
             let short_res = if reserves_id.len() > 20 {
-                format!("{}...", &reserves_id[..20])
+                format!("{}...", deposits_core::head(&reserves_id, 20))
             } else {
                 reserves_id.clone()
             };
@@ -126,7 +126,7 @@ fn format_op(op: &LedgerOperation) -> String {
             ..
         } => {
             let lid = if member_ledger_id.len() > 16 {
-                format!("{}...", &member_ledger_id[..16])
+                format!("{}...", deposits_core::head(&member_ledger_id, 16))
             } else {
                 member_ledger_id.clone()
             };
@@ -146,7 +146,7 @@ fn format_op(op: &LedgerOperation) -> String {
             ..
         } => {
             let lid = if ledger_id.len() > 16 {
-                format!("{}...", &ledger_id[..16])
+                format!("{}...", deposits_core::head(&ledger_id, 16))
             } else {
                 ledger_id.clone()
             };
@@ -164,7 +164,7 @@ fn format_op(op: &LedgerOperation) -> String {
             ..
         } => {
             let desc = if descriptor.len() > 30 {
-                format!("{}...", &descriptor[..30])
+                format!("{}...", deposits_core::head(&descriptor, 30))
             } else {
                 descriptor.clone()
             };
@@ -223,7 +223,7 @@ fn format_op(op: &LedgerOperation) -> String {
             ..
         } => {
             let desc = if new_descriptor.len() > 30 {
-                format!("{}...", &new_descriptor[..30])
+                format!("{}...", deposits_core::head(&new_descriptor, 30))
             } else {
                 new_descriptor.clone()
             };
@@ -348,7 +348,7 @@ fn print_state(state: &LedgerState) {
     println!("  ledger_id:   {}", hex::encode(state.ledger_id));
     println!("  operator:    {}", short_pubkey(&state.operator_key));
     let res = if state.reserves_key.len() > 40 {
-        format!("{}...", &state.reserves_key[..40])
+        format!("{}...", deposits_core::head(&state.reserves_key, 40))
     } else {
         state.reserves_key.clone()
     };
@@ -370,7 +370,7 @@ fn print_state(state: &LedgerState) {
             let mut details = vec![format!(
                 "ledger={}",
                 if m.ledger_id.len() > 16 {
-                    format!("{}...", &m.ledger_id[..16])
+                    format!("{}...", deposits_core::head(&m.ledger_id, 16))
                 } else {
                     m.ledger_id.clone()
                 }
@@ -393,7 +393,7 @@ fn print_state(state: &LedgerState) {
                 "    {}  ledger={}",
                 short_pubkey(&m.pubkey),
                 if m.ledger_id.len() > 16 {
-                    format!("{}...", &m.ledger_id[..16])
+                    format!("{}...", deposits_core::head(&m.ledger_id, 16))
                 } else {
                     m.ledger_id.clone()
                 }
@@ -414,7 +414,7 @@ fn print_state(state: &LedgerState) {
         for (id, dep) in deposits {
             println!("    {}", deposit_id_hex(id));
             let desc = if dep.descriptor.len() > 50 {
-                format!("{}...", &dep.descriptor[..50])
+                format!("{}...", deposits_core::head(&dep.descriptor, 50))
             } else {
                 dep.descriptor.clone()
             };
@@ -461,7 +461,7 @@ fn print_state(state: &LedgerState) {
         println!("  Joined Quorums (as member):");
         for m in &state.joined_quorums {
             let lid = if m.ledger_id.len() > 16 {
-                format!("{}...", &m.ledger_id[..16])
+                format!("{}...", deposits_core::head(&m.ledger_id, 16))
             } else {
                 m.ledger_id.clone()
             };
@@ -627,7 +627,7 @@ fn replay_chain(
             let h = hex::encode(update.chain_hash());
             if h.starts_with(prefix) {
                 if verbose {
-                    println!("  -- stopped at chain_hash {}...", &h[..16]);
+                    println!("  -- stopped at chain_hash {}...", deposits_core::head(&h, 16));
                 }
                 break;
             }
@@ -847,7 +847,7 @@ fn run_jsonl(
         println!("Available ledgers:");
         for m in &matches {
             let short_id = if m.ledger_id.len() > 16 {
-                &m.ledger_id[..16]
+                deposits_core::head(&m.ledger_id, 16)
             } else {
                 &m.ledger_id
             };
@@ -1074,12 +1074,12 @@ async fn list_relay_ledgers(
     println!("Ledgers on {}:", relay_url);
     for (lid, (max_seq, count, pubkey)) in &sorted {
         let short_id = if lid.len() > 16 {
-            &lid[..16]
+            deposits_core::head(&lid, 16)
         } else {
             lid.as_str()
         };
         let pk_str = match pubkey {
-            Some(pk) if pk.len() >= 12 => format!("  pk={}...", &pk[..12]),
+            Some(pk) if pk.len() >= 12 => format!("  pk={}...", deposits_core::head(&pk, 12)),
             _ => String::new(),
         };
         println!(
@@ -1105,7 +1105,7 @@ async fn fetch_updates_from_relay(
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let ledger_tag = &ledger_id[..16.min(ledger_id.len())];
+    let ledger_tag = deposits_core::head(&ledger_id, 16);
 
     eprintln!("Connecting to {}...", relay_url);
     let (mut ws, _) = tokio_tungstenite::connect_async(relay_url)
@@ -1204,7 +1204,7 @@ async fn run_nostr(
     if updates.is_empty() {
         eprintln!(
             "No updates found for ledger {}... on {}",
-            &ledger_id[..16.min(ledger_id.len())],
+            deposits_core::head(&ledger_id, 16),
             relay_url
         );
         std::process::exit(1);
@@ -1259,7 +1259,7 @@ async fn run_nostr(
     println!(
         "nostr:{} ledger={}",
         relay_url,
-        &ledger_id[..16.min(ledger_id.len())]
+        deposits_core::head(&ledger_id, 16)
     );
     println!(
         "{} updates in chain (of {} fetched)",
@@ -1600,7 +1600,7 @@ fn format_field_value(val: &[u8], enc: Enc, name: &str, col: &Col) -> String {
             } else {
                 let h = hex::encode(val);
                 if h.len() > 20 {
-                    col.yellow(&format!("{}...", &h[..16]))
+                    col.yellow(&format!("{}...", deposits_core::head(&h, 16)))
                 } else {
                     col.yellow(&h)
                 }
@@ -1608,7 +1608,7 @@ fn format_field_value(val: &[u8], enc: Enc, name: &str, col: &Col) -> String {
         }
         Enc::DepId => col.yellow(&hex::encode(val)),
         Enc::Str => match std::str::from_utf8(val) {
-            Ok(s) if s.len() > 60 => col.yellow(&format!("\"{}...\"", &s[..57])),
+            Ok(s) if s.len() > 60 => col.yellow(&format!("\"{}...\"", deposits_core::head(&s, 57))),
             Ok(s) => col.yellow(&format!("\"{}\"", s)),
             Err(_) => hex::encode(val),
         },
@@ -1617,7 +1617,7 @@ fn format_field_value(val: &[u8], enc: Enc, name: &str, col: &Col) -> String {
             if h.len() > 40 {
                 format!(
                     "{} {}",
-                    &h[..40],
+                    deposits_core::head(&h, 40),
                     col.dim(&format!("...{} bytes total", val.len()))
                 )
             } else {
@@ -1748,7 +1748,7 @@ fn print_tlv_annotated(
                             let elem = &val[woff..eend];
                             let eh = hex::encode(elem);
                             let display = if eh.len() > 40 {
-                                format!("{}...", &eh[..40])
+                                format!("{}...", deposits_core::head(&eh, 40))
                             } else {
                                 eh
                             };
@@ -1926,7 +1926,7 @@ fn print_chain_graph(updates: &[SignedLedgerUpdate]) -> Result<(), Box<dyn std::
         author_colors.entry(author.clone()).or_insert(next_idx);
         author_names.entry(author).or_insert_with(|| {
             let s = hex::encode(u.operator_id.serialize());
-            format!("{}..{}", &s[..6], &s[s.len() - 4..])
+            format!("{}..{}", deposits_core::head(&s, 6), deposits_core::tail(&s, 4))
         });
     }
 
@@ -2065,7 +2065,7 @@ fn print_chain_graph(updates: &[SignedLedgerUpdate]) -> Result<(), Box<dyn std::
                 .join("")
         };
 
-        let hash_short = &hex::encode(u.chain_hash())[..8];
+        let hash_short = deposits_core::head(&hex::encode(u.chain_hash()), 8).to_string();
         println!(
             "{} {}{:3}{} {} {}{}{}",
             prefix, dim, seq, reset, hash_short, color, op_name, reset
@@ -2184,7 +2184,7 @@ fn format_field_spans(val: &[u8], enc: Enc, name: &str) -> Vec<Span<'static>> {
             } else {
                 let h = hex::encode(val);
                 if h.len() > 20 {
-                    vec![Span::styled(format!("{}...", &h[..16]), yellow)]
+                    vec![Span::styled(format!("{}...", deposits_core::head(&h, 16)), yellow)]
                 } else {
                     vec![Span::styled(h, yellow)]
                 }
@@ -2192,7 +2192,7 @@ fn format_field_spans(val: &[u8], enc: Enc, name: &str) -> Vec<Span<'static>> {
         }
         Enc::DepId => vec![Span::styled(hex::encode(val), yellow)],
         Enc::Str => match std::str::from_utf8(val) {
-            Ok(s) if s.len() > 60 => vec![Span::styled(format!("\"{}...\"", &s[..57]), yellow)],
+            Ok(s) if s.len() > 60 => vec![Span::styled(format!("\"{}...\"", deposits_core::head(&s, 57)), yellow)],
             Ok(s) => vec![Span::styled(format!("\"{}\"", s), yellow)],
             Err(_) => vec![Span::raw(hex::encode(val))],
         },
@@ -2200,7 +2200,7 @@ fn format_field_spans(val: &[u8], enc: Enc, name: &str) -> Vec<Span<'static>> {
             let h = hex::encode(val);
             if h.len() > 40 {
                 vec![
-                    Span::raw(format!("{} ", &h[..40])),
+                    Span::raw(format!("{} ", deposits_core::head(&h, 40))),
                     Span::styled(format!("...{} bytes total", val.len()), dim),
                 ]
             } else {
@@ -2335,7 +2335,7 @@ fn tlv_lines(
                             let elem = &val[woff..eend];
                             let eh = hex::encode(elem);
                             let d = if eh.len() > 40 {
-                                format!("{}...", &eh[..40])
+                                format!("{}...", deposits_core::head(&eh, 40))
                             } else {
                                 eh
                             };

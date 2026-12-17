@@ -164,7 +164,7 @@ async fn drip_create(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let ticks = initial_sats / decrement_sats;
     let total_sec = ticks * interval_sec;
     println!("Registered drip plan '{}'", alias);
-    println!("  Ledger:    {}…", &ledger_id[..16.min(ledger_id.len())]);
+    println!("  Ledger:    {}…", deposits_core::head(&ledger_id, 16));
     println!("  Initial:   {} sats", initial_sats);
     if interval_fuzz_sec > 0 {
         println!(
@@ -217,7 +217,7 @@ async fn drip_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "{:<12} {:<18} {:>12} {:>10} {:>6}s {:>10} {:>10} {}",
             truncate(&p.alias, 12),
-            format!("{}…", &p.ledger_id[..14.min(p.ledger_id.len())]),
+            format!("{}…", deposits_core::head(&p.ledger_id, 14)),
             p.target_deposit_sats,
             p.decrement_sats,
             p.interval_sec,
@@ -303,6 +303,6 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}…", &s[..max - 1])
+        format!("{}…", deposits_core::head(s, max - 1))
     }
 }

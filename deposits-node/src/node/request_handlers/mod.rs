@@ -82,27 +82,27 @@ impl Node {
         //    active (in inbox_keys) and NOT revoked. ──
         let (inbox, revoked) =
             self.nostr.fetch_subkey_list(account).await.map_err(|e| {
-                format!("failed to fetch subkey list for {}: {}", &account[..16], e)
+                format!("failed to fetch subkey list for {}: {}", deposits_core::head(&account, 16), e)
             })?;
         if revoked.iter().any(|k| k == &request.sender) {
             return Err(format!(
                 "sender {} is revoked on account {}'s subkey list",
-                &request.sender[..16],
-                &account[..16]
+                deposits_core::head(&request.sender, 16),
+                deposits_core::head(&account, 16)
             ));
         }
         if !inbox.iter().any(|k| k == &request.sender) {
             return Err(format!(
                 "sender {} is not in account {}'s inbox_keys",
-                &request.sender[..16],
-                &account[..16]
+                deposits_core::head(&request.sender, 16),
+                deposits_core::head(&account, 16)
             ));
         }
 
         tracing::info!(
             "Resolved subkey {} → account {} via DEP-04 attestation",
-            &request.sender[..16.min(request.sender.len())],
-            &account[..16]
+            deposits_core::head(&request.sender, 16),
+            deposits_core::head(&account, 16)
         );
         Ok(account.clone())
     }
@@ -132,7 +132,7 @@ impl Node {
         Err(format!(
             "{} is for this ledger's operator or its registered admin, not {}",
             request.action,
-            &sender[..16.min(sender.len())]
+            deposits_core::head(&sender, 16)
         ))
     }
 
@@ -176,7 +176,7 @@ impl Node {
             None,
             Some(format!(
                 "admin request from {}: not operator or registered admin",
-                &sender_hex[..16.min(sender_hex.len())]
+                deposits_core::head(&sender_hex, 16)
             )),
         ))
     }

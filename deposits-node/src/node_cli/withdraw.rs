@@ -356,7 +356,7 @@ async fn withdraw_complete(args: &[String]) -> Result<(), Box<dyn std::error::Er
     // Sync wallet
     node.sync_wallet()?;
 
-    println!("Completing withdrawal {}...", &withdrawal_id_hex[..16]);
+    println!("Completing withdrawal {}...", deposits_core::head(&withdrawal_id_hex, 16));
     if never_paid {
         node.withdrawal_never_paid(&withdrawal_id)?;
     }
@@ -411,7 +411,7 @@ async fn withdraw_cancel(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     let config = parse_config(&config_args)?;
     let node = Node::new(config).await?;
 
-    println!("Cancelling withdrawal {}...", &withdrawal_id_hex[..16]);
+    println!("Cancelling withdrawal {}...", deposits_core::head(&withdrawal_id_hex, 16));
 
     node.cancel_withdrawal(&withdrawal_id, reason)?;
 
@@ -461,7 +461,7 @@ async fn withdraw_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 format!(
                     "Broadcast at block {} (txid: {})",
                     broadcast_at_block,
-                    &txid[..16]
+                    deposits_core::head(&txid, 16)
                 )
             }
             deposits_core::OnChainWithdrawalStatus::Completed {
@@ -473,7 +473,7 @@ async fn withdraw_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     "Completed at block {} ({} confs, txid: {})",
                     confirmed_at_block,
                     confirmations,
-                    &txid[..16]
+                    deposits_core::head(&txid, 16)
                 )
             }
             deposits_core::OnChainWithdrawalStatus::Cancelled {
