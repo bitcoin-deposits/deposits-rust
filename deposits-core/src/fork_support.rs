@@ -276,23 +276,34 @@ fn entries_of(updates: &[SignedLedgerUpdate]) -> HashMap<[u8; 32], [u8; 32]> {
             entered.entry(u.operator_id).or_default().push(*h);
         }
     }
-    by_hash
-        .iter()
-        .filter_map(|(h, u)| {
-            let (mut at, mut tip) = (*h, *u);
-            while enter_lvs(tip).is_none() {
-                match by_hash.get(&tip.previous_hash) {
-                    Some(p) if p.operator_id == u.operator_id => (at, tip) = (tip.previous_hash, p),
-                    _ => {
-                        return match entered.get(&u.operator_id).map(Vec::as_slice) {
-                            Some([one]) => Some((*h, *one)),
-                            _ => None,
-                        }
+    // Each update once: a walk of its own for every update took hours on a long ledger.
+    let mut known: HashMap<[u8; 32], Option<[u8; 32]>> = HashMap::new();
+    for h in by_hash.keys() {
+        let (mut at, mut walked) = (*h, Vec::new());
+        let entry = loop {
+            if let Some(entry) = known.get(&at) {
+                break *entry;
+            }
+            walked.push(at);
+            let u = by_hash[&at];
+            if enter_lvs(u).is_some() {
+                break Some(at);
+            }
+            match by_hash.get(&u.previous_hash) {
+                Some(p) if p.operator_id == u.operator_id => at = u.previous_hash,
+                _ => {
+                    break match entered.get(&u.operator_id).map(Vec::as_slice) {
+                        Some([one]) => Some(*one),
+                        _ => None,
                     }
                 }
             }
-            Some((*h, at))
-        })
+        };
+        known.extend(walked.into_iter().map(|h| (h, entry)));
+    }
+    known
+        .into_iter()
+        .filter_map(|(h, entry)| Some((h, entry?)))
         .collect()
 }
 
@@ -540,5 +551,26 @@ mod tests {
         for from in [13, 17] {
             assert_eq!(stands_through(&chain, entry.previous_hash, from, None), 17, "{from}");
         }
+    }
+
+    /// A dispute on a long ledger is read in a time that grows with its length, not with its square:
+    /// 5,000 updates took 20 seconds, so 300,000 would have taken a day.
+    #[test]
+    fn a_long_ledger_s_dispute_is_read_in_time() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/second_dispute.json")).unwrap();
+        let first = hex::decode(v["updates"][0].as_str().unwrap()).unwrap();
+        let mut u = SignedLedgerUpdate::tlv_decode(&first).unwrap();
+        let mut updates = vec![u.clone()];
+        for seq in 1..100_000 {
+            u.previous_hash = u.chain_hash();
+            u.sequence_number = seq;
+            u.content_hash = u.compute_hash();
+            updates.push(u.clone());
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(entries_of(&updates).len()));
+        let read = wait.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(read, Ok(0), "nobody entered, and it says so in a minute");
     }
 }

@@ -96,6 +96,42 @@ async fn a_judge_reads_what_lies_between_an_entry_and_its_arm() {
     assert_eq!(verdict(&s, &judge, &tx, h).await, Some(true));
 }
 
+/// Of the ledger the relay gives the first `some` requests by sequence, and what the dispute is read by;
+/// nothing else.
+fn refuse_all_but_the_dispute(s: &Spread, some: usize) {
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let id = s.id.clone();
+    let most = move |f: &Filter| {
+        let of = |t: &nostr_sdk::SingleLetterTag, v: &str| {
+            f.generic_tags
+                .get(t)
+                .is_some_and(|vs| v.is_empty() || vs.contains(v))
+        };
+        f.kinds
+            .as_ref()
+            .is_some_and(|k| k.contains(&Kind::Custom(9100)))
+            && of(&deposits_nostr::TAG_LEDGER_ID, &id[..16])
+            && !of(&deposits_nostr::TAG_OP_TYPE, "")
+            && (!of_sequences(f)
+                || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= some)
+    };
+    refuse(&s.net.relay, Some(Box::new(most)), false);
+}
+
+/// `m` holds `accused`, has joined its quorum, and has a coin to pledge.
+fn seat(s: &Spread, m: &TestNode, accused: &Chain) {
+    s.net.chain.fund(m.script(), 1_000_000_000);
+    m.hold(accused);
+    let mut mine = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+    let joined = LedgerOperation::QuorumJoin {
+        operator_id: accused.opener,
+        ledger_id: hex::encode(accused.id),
+        membership_expires: 9000,
+    };
+    mine.push(&m.kp, joined, 20, &[]);
+    m.hold(&mine);
+}
+
 /// A node that holds no replica of `s`, whose vault `tx` spent at `h`, and is a member of a ledger that one
 /// of its signers operates; the proof is out that the spend was challenged and the challenge lapsed.
 async fn member_of_a_signer(
@@ -105,7 +141,6 @@ async fn member_of_a_signer(
 ) -> (TestNode, Chain, deposits_core::fraud::FraudBroadcast) {
     use super::acquisition_tests::with_vault;
     let mut m = s.net.node(78).await;
-    s.net.chain.fund(m.script(), 1_000_000_000);
     let signer = &s.ms[0];
     let own = |k: &TestNode| Chain::open(&k.kp, "bcrt1qown", 0, 0);
     let quorum: Vec<_> = ([&m].into_iter().chain(&s.ms[1..]))
@@ -113,15 +148,7 @@ async fn member_of_a_signer(
         .collect();
     let (res, col) = (20_000_000_000, 30_000_000_000);
     let accused = with_vault(&s.net, &signer.kp, "bcrt1qsigner", &quorum, 9000, res, col);
-    m.hold(&accused);
-    let mut mine = own(&m);
-    let joined = LedgerOperation::QuorumJoin {
-        operator_id: accused.opener,
-        ledger_id: hex::encode(accused.id),
-        membership_expires: 9000,
-    };
-    mine.push(&m.kp, joined, 20, &[]);
-    m.hold(&mine);
+    seat(s, &m, &accused);
     m.start().await;
     let p = super::verified_inbound_tests::publisher(&s.net).await;
     for u in &accused.updates {
@@ -180,24 +207,7 @@ async fn a_member_disputes_no_honest_signers_ledger() {
 async fn a_restart_while_it_reads_loses_neither_the_proof_nor_the_verdict() {
     for stolen in [false, true] {
         let (s, tx, h) = spent(300, stolen).await;
-        // of the ledger one request by sequence is answered, and what the dispute is read by; no other
-        let asked = std::sync::atomic::AtomicUsize::new(0);
-        let id = s.id.clone();
-        let most = move |f: &Filter| {
-            let of = |t: &nostr_sdk::SingleLetterTag, v: &str| {
-                f.generic_tags
-                    .get(t)
-                    .is_some_and(|vs| v.is_empty() || vs.contains(v))
-            };
-            f.kinds
-                .as_ref()
-                .is_some_and(|k| k.contains(&Kind::Custom(9100)))
-                && of(&deposits_nostr::TAG_LEDGER_ID, &id[..16])
-                && !of(&deposits_nostr::TAG_OP_TYPE, "")
-                && (!of_sequences(f)
-                    || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0)
-        };
-        refuse(&s.net.relay, Some(Box::new(most)), false);
+        refuse_all_but_the_dispute(&s, 1);
         let (m, accused, good) = member_of_a_signer(&s, &tx, h).await;
         assert_eq!(lives(&s, &m, &accused, 1).await, 0, "on half a reading");
         let mark = m.node.data_dir.join("read_through");
@@ -226,6 +236,35 @@ async fn a_restart_while_it_reads_loses_neither_the_proof_nor_the_verdict() {
         let entered = lives(&s, &m, &accused, 4).await;
         assert_eq!(entered, usize::from(stolen), "stolen {stolen}");
     }
+}
+
+/// A member that has not finished reading when another, which holds the ledger, has entered and armed on
+/// the same proof: it stays out, neither entering nor arming on what it has not judged. Once it has read
+/// it does both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute() {
+    use super::repeat_proof_tests::signed;
+    let (s, tx, h) = spent(300, true).await;
+    let (m, accused, proof) = member_of_a_signer(&s, &tx, h).await;
+    refuse_all_but_the_dispute(&s, 0);
+    let other = &s.ms[1]; // it holds the spent ledger
+    seat(&s, other, &accused);
+    let told = deposits_nostr::FraudProofEvent {
+        broadcast: proof,
+        event_id: String::new(),
+        sender: String::new(),
+    };
+    other.node.handle_fraud_proof(told).await;
+    assert_eq!(signed(&s.net, other, &accused).await, (1, 1));
+    for _ in 0..3 {
+        assert_eq!(lives(&s, &m, &accused, 1).await, 0);
+        // what its periodic pass does for every dispute it sees
+        m.node.auto_rearm_disputes().await;
+    }
+    assert_eq!(signed(&s.net, &m, &accused).await, (0, 0));
+    refuse(&s.net.relay, None, false);
+    lives(&s, &m, &accused, 4).await;
+    assert_eq!(signed(&s.net, &m, &accused).await, (1, 1));
 }
 
 /// A missed proof gets 30 seconds. One that took longer was counted as handled, and lost till a restart.
