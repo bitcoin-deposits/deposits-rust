@@ -391,9 +391,6 @@ impl Node {
         operator: &bitcoin::secp256k1::PublicKey,
         seq: u64,
     ) -> Option<bool> {
-        if replica_behind_relay(seq, self.relay_tip_seq(ledger_id, operator).await) {
-            return Some(true);
-        }
         let running = self.handler.lapse_reads.lock().unwrap().remove(ledger_id);
         let mut read = match running {
             Some((at, read)) if at == seq => read,
@@ -413,7 +410,12 @@ impl Node {
             }
         };
         match tokio::time::timeout(std::time::Duration::from_secs(4), &mut read).await {
-            Ok(Ok(Ok(behind))) => Some(behind),
+            Ok(Ok(Ok(true))) => Some(true),
+            // asked last: a page of large ones that we give up on holds up what is asked after it
+            Ok(Ok(Ok(false))) => {
+                let newest = self.relay_tip_seq(ledger_id, operator).await;
+                Some(replica_behind_relay(seq, newest))
+            }
             Ok(Ok(Err(e))) => {
                 tracing::warn!("is {} past its expiry? {}", &ledger_id[..16], e);
                 None
