@@ -5,7 +5,7 @@
 use super::*;
 use deposits_core::messages::{encode_manifest, ManifestEntry};
 use deposits_core::types::SignedLedgerUpdate;
-use deposits_core::TlvEncode;
+use deposits_core::{TlvDecode, TlvEncode};
 
 /// A source's chain whose `DormancyNotice` carries `accept`, and whose `QuorumBegin`, its last
 /// update, migrates `entry` to `to`, at output 0 of `made`; both around `height`.
@@ -148,8 +148,8 @@ async fn a_winner_credits_and_splices_a_migration_of_its_own() {
     let w = World::new(4, 2_000_000_000, 49_000_000).await;
     rotates_again(&w).await;
     w.mine(3);
-    let e = entry(94);
-    let tip = w.net.chain.tip();
+    let e = super::super::sweep_3_tests::entry(94, 420_000);
+    let mut src = super::super::sweep_3_tests::source(&w.net, &kp(40), &e);
     let accepted = own(
         &w,
         "dormancy_accept",
@@ -162,9 +162,17 @@ async fn a_winner_credits_and_splices_a_migration_of_its_own() {
     accepted.unwrap();
     let l = w.w.ledger(&w.id);
     let accept = l.history.last().unwrap().clone();
-    let vault = ScriptBuf::from_bytes(l.state.dormancy_accept.clone().unwrap().spk);
-    let made = w.net.chain.fund(vault, 1000);
-    let src = migrated(&accept, w.w.pk(), manifest_hash(&e), &e, made, tip);
+    let vaulted = l.history.iter().rfind(|u| {
+        matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::QuorumBegin { .. }))
+    });
+    let made = super::super::sweep_3_tests::migrates(
+        &w.net,
+        &mut src,
+        &kp(40),
+        &accept,
+        vaulted.unwrap(),
+        &e,
+    );
     for u in &src.updates {
         w.publish(&w.w, u).await;
     }
@@ -195,4 +203,108 @@ async fn a_winner_credits_and_splices_a_migration_of_its_own() {
     for t in w.everyone() {
         assert!(t.ledger(&w.id).state.dormancy_accept.is_none());
     }
+}
+
+/// One of the three members' records of a migration (none: it holds no such evidence).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Says {
+    Nothing,
+    /// The source's own notice and `QuorumBegin`.
+    Real,
+    /// Its own of a deposit of its own, over 400 sats it paid the vault.
+    Invented,
+    /// Its own of that, with the accepted manifest offered.
+    InventedUnderTheManifest,
+    /// Its own over the migration's real output, to the same deposit, with more sats.
+    RealWithMore,
+    /// The same as the source's, of an output paid somewhere the vault's quorum cannot spend.
+    Elsewhere,
+}
+
+/// The sats the confiscation pays the migrated deposit, and the liar, and how many inputs it has.
+async fn confiscated_with(real: bool, says: [Says; 3]) -> (Vec<u64>, u64, usize) {
+    use super::super::sweep_3_tests as s3;
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let qb = rotates_again(&w).await;
+    w.mine(3);
+    let e = s3::entry(94, 420_000);
+    let mut src = s3::source(&w.net, &kp(40), &e);
+    let params = serde_json::json!({
+        "manifest": hex::encode(encode_manifest(std::slice::from_ref(&e))),
+        "total_msats": e.amount,
+        "source": hex::encode(src.id),
+    });
+    own(&w, "dormancy_accept", params).await.unwrap();
+    in_step(&w).await;
+    let l = w.w.ledger(&w.id);
+    let accept = l.history.last().unwrap().clone();
+    let rqb = l.history.iter().rfind(|u| {
+        matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::QuorumBegin { .. }))
+    });
+    let vault = ScriptBuf::from_bytes(l.state.dormancy_accept.clone().unwrap().spk);
+    let made = real.then(|| s3::migrates(&w.net, &mut src, &kp(40), &accept, rqb.unwrap(), &e));
+    let seated = w.vault_of(&qb).3;
+    let members = w.ms.iter().filter(|m| seated.contains(&m.pk()));
+    let (id, lie, offered) = (src.id, s3::entry(77, 9_000_000), [e.clone()]);
+    for (m, say) in members.zip(says) {
+        let own = |script: ScriptBuf, sats| w.net.chain.fund(script, sats);
+        let more = ManifestEntry { amount: 4_200_000, ..e.clone() };
+        let c = match say {
+            Says::Nothing => continue,
+            Says::Real => src.clone(),
+            Says::Invented => {
+                let lie = [lie.clone()];
+                s3::forged(id, &accept, &lie, &lie, own(vault.clone(), 400))
+            }
+            Says::InventedUnderTheManifest => {
+                let at = own(vault.clone(), 400);
+                s3::forged(id, &accept, &offered, &[lie.clone()], at)
+            }
+            Says::RealWithMore => s3::forged(id, &accept, &offered, &[more], made.unwrap()),
+            Says::Elsewhere => {
+                s3::forged(id, &accept, &offered, &offered, own(m.script(), 420))
+            }
+        };
+        // What it records is what its own copy of the source says; nobody else has any.
+        m.hold(&src);
+        let copy = m.node.handler.ledgers.lock().unwrap()[&hex::encode(id)].clone();
+        copy.write().unwrap().history = c.updates;
+    }
+    let tx = cheats_and_is_confiscated(&w, &qb).await;
+    let paid = |seed: u8| {
+        let key = kp(seed).x_only_public_key().0;
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let to = ScriptBuf::new_p2tr(&secp, key, None);
+        let outs = tx.output.iter().filter(move |o| o.script_pubkey == to);
+        outs.map(|o| o.value.to_sat()).collect::<Vec<_>>()
+    };
+    (paid(94), paid(77).iter().sum(), tx.input.len())
+}
+
+/// Nothing migrated. One member's word for a migration of 9,000 sats to itself was paid out of the
+/// vault (sweep 3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confiscation_pays_no_migration_one_member_invented() {
+    use Says::*;
+    let got = confiscated_with(false, [Invented, Nothing, Nothing]).await;
+    assert_eq!(got, (vec![], 0, 1));
+}
+
+/// The migration one honest member recorded is swept and paid, once, whatever the others recorded,
+/// and none of theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confiscation_pays_the_recorded_migration_whatever_stands_beside_it() {
+    use Says::*;
+    let mut seen = Vec::new();
+    for says in [
+        [Nothing, Real, Nothing],
+        [Real, Real, Real],
+        [Invented, RealWithMore, Real],
+        [InventedUnderTheManifest, Real, Elsewhere],
+    ] {
+        let (paid, liar, inputs) = confiscated_with(true, says).await;
+        assert_eq!((paid.len(), liar, inputs), (1, 0, 2), "{says:?}");
+        seen.push(paid[0]);
+    }
+    assert!(seen[0] > 0 && seen.iter().all(|s| *s == seen[0]), "{seen:?}");
 }

@@ -761,17 +761,15 @@ impl crate::Node {
                     .map(|arc| arc.read().unwrap().history.clone())
             };
             let receiver = match local {
-                Some(h) => h,
-                None => {
-                    super::request_handlers::dormancy::relay_chain(
-                        self.fetch_ledger_updates_paginated_filtered(&rid, &[])
-                            .await,
-                    )
-                }
+                Some(h) => self.handler.complete_history(&rid, h),
+                None => self.relay_chain(&rid).await,
             };
+            let view = super::request_handlers::dormancy::MigrationView(vec![self
+                .handler
+                .complete_history(&id, source.clone())]);
             match uncredited_migration_proof(&source, &receiver, confirmed_hash, confirmed) {
                 Some(proof) => {
-                    if let Err(e) = verify_uncredited_migration(&proof, &receiver, &*self.wallet) {
+                    if let Err(e) = verify_uncredited_migration(&proof, &receiver, &*self.wallet, &view) {
                         tracing::warn!(
                             "uncredited-migration proof against {} does not verify: {}",
                             &rid[..8],
@@ -786,7 +784,7 @@ impl crate::Node {
                     );
                     self.migrations_done.lock().unwrap().insert(key);
                     let b = FraudBroadcast {
-                        proof,
+                        proof: proof.with_source_chain(&view.0[0]),
                         embedding: None,
                         causal_chain: Vec::new(),
                     };
@@ -920,7 +918,7 @@ impl crate::Node {
                 let Some(proof) = proof else {
                     continue;
                 };
-                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet) {
+                if let Err(e) = verify_unhonoured_obligation(&proof, &history, &forks, &*self.wallet, &super::request_handlers::dormancy::MigrationView(Vec::new())) {
                     tracing::warn!(
                         "unhonoured-obligation proof on {} does not verify: {}",
                         &id[..8],
@@ -1247,7 +1245,7 @@ impl crate::Node {
         self.publish_confiscation_manifest(id, &tx, height).await;
         let updates = self.fetch_settled_updates(id).await;
         // The dispute that spend ended, whatever custody change has followed.
-        let updates = super::confiscation_rebuild::before_custody_left(&updates, &tx);
+        let updates = super::confiscation_rebuild::before_custody_left(&updates, &tx, height);
         let Some(custody) = deposits_core::custody::Custody::of(&updates) else {
             return false;
         };

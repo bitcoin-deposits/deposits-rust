@@ -872,6 +872,8 @@ mod reader_poison_tests;
 #[cfg(test)]
 mod repeat_proof_tests;
 #[cfg(test)]
+mod sweep_3_tests;
+#[cfg(test)]
 mod reserve_rules_tests;
 #[cfg(test)]
 mod promise_policy_tests;

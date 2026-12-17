@@ -169,7 +169,7 @@ fn unhonoured_obligation_matches_cl() {
     let mut kv: HashMap<String, String> = HashMap::new();
     let mut history: Vec<SignedLedgerUpdate> = Vec::new();
     let mut n = 0;
-    let mut output = None;
+    let mut output = Vec::new();
     let mut hashes: HashMap<(String, String), String> = HashMap::new();
     let mut forks: HashMap<String, Vec<SignedLedgerUpdate>> = HashMap::new();
     let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
@@ -222,7 +222,7 @@ fn unhonoured_obligation_matches_cl() {
         };
         match w[0] {
             "update" => history.push(dec(w[1])),
-            "output" => output = Some(common::Output::parse(&w)),
+            "output" => output.push(common::Output::parse(&w)),
             "payment" | "late" => {
                 kv.insert(w[0].into(), line[w[0].len() + 1..].to_string());
             }
@@ -323,7 +323,7 @@ fn unhonoured_obligation_matches_cl() {
                     w[1]
                 );
                 assert!(!proof.requires_embedding());
-                let v = verify_unhonoured_obligation(&proof, &history, &fork(w[1]), &chain);
+                let v = verify_unhonoured_obligation(&proof, &history, &fork(w[1]), &chain, &common::Sources(Vec::new()));
                 assert_eq!(v.is_ok(), w[4] == "1", "{} verdict at {seq}: {v:?}", w[1]);
                 hashes.insert((w[1].to_string(), w[2].to_string()), w[6].to_string());
                 n += 1;

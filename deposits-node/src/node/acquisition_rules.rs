@@ -182,12 +182,12 @@ pub(crate) fn before_quorum_op(op: &LedgerOperation) -> bool {
 /// `DisputeAcquire` and its `QuorumBegin`, that a member refuses. Nobody cosigns there, so nothing
 /// may move but what seats the quorum. What the confiscation left unpaid is owed all the same, so a
 /// chain that credited it early (an earlier release did) stands: a `DepositOpen`, which moves
-/// nothing; a `MigrationCredit` whose source `QuorumBegin` `reached` holds of; and the
+/// nothing; a `MigrationCredit` whose source notice and `QuorumBegin` `reached` holds of; and the
 /// `OnchainCredit` of a payment of `owed` (its output, deposit and msats), whole, once.
 pub(crate) fn early_op_refused(
     ops: &[LedgerOperation],
     owed: &[(bitcoin::OutPoint, [u8; 16], u64)],
-    reached: impl Fn(&[u8]) -> bool,
+    reached: impl Fn(&[u8], &[u8]) -> bool,
 ) -> Option<usize> {
     use bitcoin::hashes::Hash;
     let mut owed = owed.to_vec();
@@ -195,8 +195,10 @@ pub(crate) fn early_op_refused(
         op if before_quorum_op(op) => false,
         LedgerOperation::DepositOpen { .. } => false,
         LedgerOperation::MigrationCredit {
-            source_qb_update, ..
-        } => !reached(source_qb_update),
+            source_notice_update,
+            source_qb_update,
+            ..
+        } => !reached(source_notice_update, source_qb_update),
         LedgerOperation::OnchainCredit {
             txid,
             vout,
@@ -472,7 +474,7 @@ mod tests {
                 })
                 .collect();
             let reached = c["migration_reached"] == true;
-            let got = early_op_refused(&ops, &owed, |_| reached);
+            let got = early_op_refused(&ops, &owed, |_, _| reached);
             assert_eq!(serde_json::to_value(got).unwrap(), c["refused"], "{c}");
         }
         assert_eq!(v["slack"], REPEAT_CREDIT_SLACK_MSAT);
