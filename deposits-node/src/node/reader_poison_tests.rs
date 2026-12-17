@@ -6,7 +6,7 @@ use super::test_net::{Chain, TestNet, TestNode};
 use super::verified_inbound_tests::{arrived, id, kp, member, publish_old, request, until, OP};
 use bitcoin::secp256k1::{Keypair, Message, PublicKey, Secp256k1};
 use deposits_core::messages::LedgerOperation;
-use deposits_core::SignedLedgerUpdate;
+use deposits_core::{SignedLedgerUpdate, TlvEncode};
 
 /// `u` with its operator key's parity byte flipped.
 pub(super) fn operator_flipped(u: &SignedLedgerUpdate) -> SignedLedgerUpdate {
@@ -445,6 +445,6 @@ async fn a_copy_padded_with_cosignatures_displaces_nothing() {
     assert!(until(15, || tip(&m, &lid).as_ref() == c.updates.last()).await, "live");
     assert!(!super::verified_inbound_tests::disputed(&m, &c), "and accuses nobody");
     // and on disk
-    let log = std::fs::read_to_string(net.config(10).data_dir.join(format!("ledgers/{lid}.jsonl"))).unwrap();
+    let log = std::fs::read_to_string(net.config(10).data_dir.join(format!("wallet/ledgers/{lid}.jsonl"))).unwrap();
     assert!(!log.contains(&hex::encode(kp(60).public_key().serialize())), "kept on disk");
 }
