@@ -2390,14 +2390,24 @@ impl DepositsHandler {
         ledger_id: &str,
         ops: &[u8],
     ) -> Option<Vec<SignedLedgerUpdate>> {
+        let log = format!("{}.jsonl", ledger_id);
+        Self::read_persisted_rows_at(&data_dir.join("ledgers").join(log), ops, &[])
+    }
+
+    /// The authentic updates of the log `ledger_file` whose operation is one of `ops`, or whose
+    /// sequence is one of `seqs`.
+    pub fn read_persisted_rows_at(
+        ledger_file: &std::path::Path,
+        ops: &[u8],
+        seqs: &[u64],
+    ) -> Option<Vec<SignedLedgerUpdate>> {
         use deposits_core::messages::LedgerOperation;
         use deposits_core::tlv::TlvDecode;
         use std::io::BufRead;
-        let marks: Vec<String> = ops.iter().map(|o| format!("\"message\":[0,1,{o},")).collect();
-        let ledger_file = data_dir
-            .join("ledgers")
-            .join(format!("{}.jsonl", ledger_id));
-        let reader = std::io::BufReader::new(fs::File::open(&ledger_file).ok()?);
+        let mut marks: Vec<String> =
+            ops.iter().map(|o| format!("\"message\":[0,1,{o},")).collect();
+        marks.extend(seqs.iter().map(|n| format!("\"sequence_number\":{n},")));
+        let reader = std::io::BufReader::new(fs::File::open(ledger_file).ok()?);
         let mut out = Vec::new();
         for line in reader.lines() {
             let line = line.ok()?;
@@ -2406,7 +2416,10 @@ impl DepositsHandler {
             }
             if let Ok(LedgerLogRow::Update(u)) = serde_json::from_str::<LedgerLogRow>(&line) {
                 let op = LedgerOperation::tlv_decode(&u.message);
-                if op.is_ok_and(|o| ops.contains(&o.discriminant())) && u.verify_authentic().is_ok() {
+                if (seqs.contains(&u.sequence_number)
+                    || op.is_ok_and(|o| ops.contains(&o.discriminant())))
+                    && u.verify_authentic().is_ok()
+                {
                     out.push(u);
                 }
             }

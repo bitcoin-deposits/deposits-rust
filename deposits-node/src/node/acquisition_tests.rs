@@ -2241,6 +2241,13 @@ async fn our_old_updates_go_out_once_under_our_operator_key() {
     assert_eq!(by("54").await, was + 2);
     assert_eq!(m.node.republish_under_our_operator_key().await, Ok(0), "once");
     assert_eq!(by("54").await, was + 2);
+    // nor does it matter that we dropped the fork since
+    let logs = m.node.data_dir.join("wallet").join("ledgers");
+    m.node.void_fork(&key, "a test");
+    assert!(logs.join(format!("{key}.jsonl.void")).exists());
+    let again = m.node.data_dir.join("own-updates-under-operator-key");
+    std::fs::remove_file(&again).unwrap();
+    assert_eq!(m.node.republish_under_our_operator_key().await, Ok(1), "a dropped one");
     // a ledger we operate: its newest QuorumBegin
     let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
     let some = m.ledger(&w.id).history.iter().find_map(|u| {
@@ -2258,7 +2265,7 @@ async fn our_old_updates_go_out_once_under_our_operator_key() {
     own.push(&m.kp, begin(1100), 10, &[]);
     own.push(&m.kp, begin(1200), 20, &[]);
     m.hold(&own);
-    std::fs::remove_file(m.node.data_dir.join("own-updates-under-operator-key")).unwrap();
+    std::fs::remove_file(&again).unwrap();
     assert_eq!(m.node.republish_under_our_operator_key().await, Ok(2), "the entry and one QuorumBegin");
     assert_eq!(by("12").await, 1);
 }
