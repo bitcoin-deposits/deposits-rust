@@ -1491,14 +1491,19 @@ function storeEvidence(type, depositAlias, data) {
     created: Math.floor(Date.now() / 1000),
     ...data,
   });
-  // Prune expired evidence (offers older than 24h without completion, invoices older than 1h)
-  const now = Math.floor(Date.now() / 1000);
-  state.evidence = state.evidence.filter(e => {
-    if (e.settled) return false; // already settled, can drop
-    const maxAge = e.type === 'offer' ? 86400 : 3600;
-    return (now - e.created) < maxAge;
-  });
+  state.evidence = keptEvidence(state.evidence, Math.floor(Date.now() / 1000));
   saveState();
+}
+
+// What is still worth keeping at `now` (seconds). An offer is all that proves a payment to it, whose credit
+// is overdue only blocks after the offer's deadline, and this wallet cannot tell that it was never paid:
+// each is kept a year. An invoice unpaid for an hour is dropped; one whose preimage we hold was paid.
+function keptEvidence(evidence, now) {
+  return evidence.filter(e => {
+    const age = now - e.created;
+    if (e.type === 'offer' || e.preimage) return age < 365 * 86400;
+    return !e.settled && age < 3600;
+  });
 }
 
 // Verify an invoice cosignature using BIP-340 tagged hashing.
@@ -3945,297 +3950,38 @@ async function syncAll() {
 window.syncAll = syncAll;
 
 // ============================================================
-// Fraud detection and proof embedding
+// Payments that may never have been credited
 // ============================================================
 
-// Construct a fraud proof hash using BIP-340 tagged hashing.
-// Returns 32-byte Uint8Array.
-function computeFraudProofHash(proofType, accused, ledgerId, evidenceBytes) {
-  const tag = new TextEncoder().encode('deposits/fraud_proof');
-  const tagHash = sha256(tag);
-  const input = new Uint8Array(tagHash.length * 2 + 1 + accused.length + ledgerId.length + evidenceBytes.length);
-  let off = 0;
-  input.set(tagHash, off); off += tagHash.length;
-  input.set(tagHash, off); off += tagHash.length;
-  input[off++] = proofType;
-  const accusedBytes = new TextEncoder().encode(accused);
-  input.set(accusedBytes, off); off += accusedBytes.length;
-  const ledgerBytes = new TextEncoder().encode(ledgerId);
-  input.set(ledgerBytes, off); off += ledgerBytes.length;
-  input.set(evidenceBytes, off);
-  return sha256(input);
-}
-
-// Build canonical evidence bytes for an uncredited on-chain payment.
-function uncreditedOnchainEvidenceBytes(offerId, txid, amountSats, confirmedAtBlock) {
-  const parts = [
-    new TextEncoder().encode(offerId),
-    new TextEncoder().encode(txid),
-    new Uint8Array(new BigUint64Array([BigInt(amountSats)]).buffer),
-    new Uint8Array(new Uint32Array([confirmedAtBlock]).buffer),
-  ];
-  const total = parts.reduce((s, p) => s + p.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) { out.set(p, off); off += p.length; }
-  return out;
-}
-
-// Build canonical evidence bytes for an uncredited lightning payment.
-function uncreditedLightningEvidenceBytes(paymentHash, preimage) {
-  const parts = [
-    new TextEncoder().encode(paymentHash),
-    new TextEncoder().encode(preimage),
-  ];
-  const total = parts.reduce((s, p) => s + p.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) { out.set(p, off); off += p.length; }
-  return out;
-}
-
-// Check stored evidence for uncredited payments and initiate fraud proofs.
+// Tell the user of each payment whose credit may be overdue, once, and how to prove it. This wallet reads
+// no chain, so it knows neither whether the address was paid nor by which transaction, and it sends no
+// proof: cl-deposits' and deposits-rust's command-line wallets do (DEP-06, proof type 1).
 async function checkForFraud() {
-  if (!state.evidence || state.evidence.length === 0) return;
   // An operator credits a payment once it is deep (DEP-10 §Depth) and has the ledger's
   // service_response_blocks to do it (DEP-06 §The payment), 72 unless its members declare others.
-  // Before that nothing is overdue. This wallet does not read the chain: it cannot tell whether
-  // the address was paid.
   const CREDIT_TERMS_BLOCKS = 72;
-
-  for (const ev of state.evidence) {
-    if (ev.settled || ev.fraud_proof_embedded) continue;
-
-    // On-chain: use block height, not wall clock
-    if (ev.type === 'offer' && ev.cosign_verified && ev.offer_id) {
-      const deposit = state.deposits.find(d => d.alias === ev.deposit_alias);
-      if (!deposit) continue;
-      if ((deposit.amount_sats || 0) > 0) { ev.settled = true; saveState(); continue; }
-
-      // Need block height context — skip if we haven't synced
-      if (!cachedBlockHeight) continue;
-
-      // Check if enough blocks have passed since the offer's deadline
-      const deadlineBlock = ev.deadline_block || 0;
-      if (deadlineBlock === 0 || cachedBlockHeight < deadlineBlock + CREDIT_TERMS_BLOCKS) continue;
-
-      if (!ev.fraud_proof_hash) {
-        log(`No credit for ${ev.deposit_alias} ${cachedBlockHeight - deadlineBlock} blocks after its offer ended at block ${deadlineBlock}: if you paid its address by then, the credit is overdue`, 'error');
-
-        const evidenceBytes = uncreditedOnchainEvidenceBytes(
-          ev.offer_id, ev.funding_address || '', ev.max_sats || 0, deadlineBlock
-        );
-        const proofHash = computeFraudProofHash(
-          1, // UncreditedOnchainPayment
-          ev.operator_id || '',
-          ev.ledger_id || deposit.ledger_id,
-          evidenceBytes
-        );
-
-        ev.fraud_proof_hash = bytesToHex(proofHash);
-        ev.fraud_proof_type = 'uncredited_onchain';
-        ev.fraud_detected_at = Math.floor(Date.now() / 1000);
-        saveState();
-
-        log(`Fraud proof hash: ${bytesToHex(proofHash).slice(0,16)}...`, 'error');
-      }
-    }
-
-    // Lightning: only construct proof when wallet has the preimage
-    if (ev.type === 'invoice' && ev.cosign_verified && ev.payment_hash && ev.preimage) {
-      const deposit = state.deposits.find(d => d.alias === ev.deposit_alias);
-      if (!deposit) continue;
-      if ((deposit.amount_sats || 0) > 0) { ev.settled = true; saveState(); continue; }
-
-      // Verify preimage matches payment_hash
-      const preimageBytes = hexToBytes(ev.preimage);
-      const computedHash = bytesToHex(sha256(preimageBytes));
-      if (computedHash !== ev.payment_hash) {
+  for (const ev of state.evidence || []) {
+    if (ev.settled || ev.overdue_told || !ev.cosign_verified) continue;
+    const deposit = state.deposits.find(d => d.alias === ev.deposit_alias);
+    if (!deposit) continue;
+    // A balance says nothing of which payment it came from, so it only quiets this message.
+    if ((deposit.amount_sats || 0) > 0) { ev.settled = true; saveState(); continue; }
+    if (ev.type === 'offer' && ev.offer_id) {
+      const deadline = ev.deadline_block || 0;
+      if (!cachedBlockHeight || deadline === 0 || cachedBlockHeight < deadline + CREDIT_TERMS_BLOCKS) continue;
+      log(`No credit for ${ev.deposit_alias} ${cachedBlockHeight - deadline} blocks after its offer ended at block ${deadline}. If you paid ${ev.funding_address} by then, the credit is overdue. This wallet cannot prove that, and has sent nothing to anyone. To prove it, save the next line as offer.json and run: deposits-wallet prove-payment --offer offer.json TXID --explorer URL --relay URL`, 'error');
+      log(JSON.stringify(ev), 'error');
+    } else if (ev.type === 'invoice' && ev.payment_hash && ev.preimage) {
+      if (bytesToHex(sha256(hexToBytes(ev.preimage))) !== ev.payment_hash) {
         log(`Preimage does not match payment hash for ${ev.deposit_alias}`, 'error');
         continue;
       }
-
-      if (!ev.fraud_proof_hash) {
-        log(`Uncredited lightning payment for ${ev.deposit_alias} — preimage verified`, 'error');
-
-        const evidenceBytes = uncreditedLightningEvidenceBytes(ev.payment_hash, ev.preimage);
-        const proofHash = computeFraudProofHash(
-          2, // UncreditedLightningPayment
-          ev.operator_id || '',
-          ev.ledger_id || deposit.ledger_id,
-          evidenceBytes
-        );
-
-        ev.fraud_proof_hash = bytesToHex(proofHash);
-        ev.fraud_proof_type = 'uncredited_lightning';
-        ev.fraud_detected_at = Math.floor(Date.now() / 1000);
-        saveState();
-
-        log(`Fraud proof hash: ${bytesToHex(proofHash).slice(0,16)}...`, 'error');
-      }
-    }
-  }
-
-  // Check for embedded proofs ready to broadcast
-  for (const ev of state.evidence) {
-    if (!ev.fraud_proof_embedded || ev.fraud_proof_broadcast) continue;
-
-    // Fetch the update containing our embedded hash to get its sequence and hash
-    try {
-      const ledgerId = ev.embedding_ledger_id || ev.ledger_id;
-      const filter = { kinds: [9100], '#d': [ledgerTag(ledgerId)], limit: 50 };
-      const events = await fetchEvents(filter, 10000);
-
-      let embeddingUpdate = null;
-      for (const nostrEv of events) {
-        try {
-          const u = decodeUpdate(nostrEv.content);
-          // Look for our proof hash in the transfer nonce (field type 210)
-          const nonceField = u.opFields.find(f => f.type === 210);
-          if (nonceField && nonceField.hex.startsWith(ev.fraud_proof_hash.slice(0, 32))) {
-            embeddingUpdate = { seq: u.seq, hash: u.curHash, ledgerId };
-            break;
-          }
-        } catch {}
-      }
-
-      if (!embeddingUpdate) continue; // not found yet
-
-      // Build the fraud broadcast
-      const broadcast = {
-        proof: {
-          proof_type: ev.fraud_proof_type,
-          accused: ev.operator_id || '',
-          ledger_id: ev.ledger_id,
-          evidence: ev, // full evidence record
-        },
-        embedding: {
-          ledger_id: embeddingUpdate.ledgerId,
-          sequence: embeddingUpdate.seq,
-          update_hash: embeddingUpdate.hash,
-          field: 'transfer_nonce',
-        },
-        causal_chain: [], // direct if on same ledger, otherwise filled by co-sig lookup
-      };
-
-      // If embedding is on a different ledger than the accused, find the causal link
-      if (embeddingUpdate.ledgerId !== ev.ledger_id) {
-        // Look for a co-signed update on the accused ledger that includes
-        // a member_ledger_hash from the embedding ledger
-        const targetFilter = { kinds: [9100], '#d': [ledgerTag(ev.ledger_id)], limit: 100 };
-        const targetEvents = await fetchEvents(targetFilter, 10000);
-        for (const tEv of targetEvents) {
-          try {
-            const tu = decodeUpdate(tEv.content);
-            // MEMBER_LEDGER_HASH (tag 16) on the outer update
-            const outerTlv = parseTlv(Uint8Array.from(atob(tEv.content), c => c.charCodeAt(0)));
-            const mlhField = outerTlv.find(r => r.type === 16);
-            if (mlhField && tu.seq > embeddingUpdate.seq) {
-              broadcast.causal_chain.push({
-                ledger_id: ev.ledger_id,
-                sequence: tu.seq,
-                update_hash: tu.curHash,
-                member_ledger_hash: bytesToHex(mlhField.value),
-                source_ledger_id: embeddingUpdate.ledgerId,
-              });
-              break;
-            }
-          } catch {}
-        }
-      }
-
-      // Broadcast as Kind 9101 Nostr event
-      const content = JSON.stringify(broadcast);
-      const tags = [
-        ['p', ev.operator_id || ''],
-        ['d', ev.ledger_id || ''],
-        ['t', ev.fraud_proof_type || 'fraud'],
-      ];
-      await publishEvent(9101, content, tags);
-
-      ev.fraud_proof_broadcast = true;
-      ev.fraud_broadcast_at = now;
-      saveState();
-      log(`Fraud proof broadcast for ${ev.deposit_alias}!`, 'error');
-    } catch (e) {
-      log(`Fraud broadcast error: ${e.message}`, 'error');
-    }
-  }
-
-  // Check for evidence with proof hashes ready to embed
-  for (const ev of state.evidence) {
-    if (!ev.fraud_proof_hash || ev.fraud_proof_embedded) continue;
-
-    // Find a deposit on the same ledger (or any ledger) to use for embedding
-    const deposit = state.deposits.find(d =>
-      d.ledger_id === (ev.ledger_id) && (d.amount_sats || 0) > 0
-    ) || state.deposits.find(d => (d.amount_sats || 0) > 0);
-
-    if (!deposit) {
-      log(`Cannot embed fraud proof — no funded deposits available`, 'error');
+      log(`The invoice for ${ev.deposit_alias} was paid (its preimage matches) and is not credited. This wallet cannot prove that to the ledger's members: nothing has been sent to anyone. Keep the invoice and the preimage, and ask the operator.`, 'error');
+    } else {
       continue;
     }
-
-    // Embed: create a self-transfer with the proof hash as transfer_nonce.
-    // The fraud-proof watcher recognizes the embedding by matching the
-    // proof hash against the TransferLock's transfer_nonce field.
-    try {
-      const proofHashBytes = hexToBytes(ev.fraud_proof_hash);
-      const keyIndex = deposit.key_index || 0;
-      const secretKey = deriveSecretKey(state.seed, keyIndex);
-      const pubkey = getCompressedPubkey(secretKey);
-      const depositId = computeDepositId(pubkey);
-
-      const amountMsats = 1000;
-      const feeMsats = deposit.transfer_fee_fixed || 2;
-      const timeout = cachedBlockHeight + 144;
-      const transferId = sha256(proofHashBytes); // deterministic
-      const completionScript = 'sha256(' + ev.fraud_proof_hash.slice(0,16) + ')';
-      const opNonce = dep17.freshOpNonce();
-      const opExpiry = 0xffffffff;
-
-      const witness = dep17.signOpAsWitness(
-        dep17.buildTransferLockOp({
-          transfer_nonce: proofHashBytes,
-          source_deposit_id: depositId,
-          destination_deposit_id: depositId,
-          amount_msats: amountMsats,
-          fee_msats: feeMsats,
-          completion_script: completionScript,
-          timeout_height: timeout,
-          transfer_id: transferId,
-          nonce: opNonce, expiry: opExpiry,
-        }),
-        secretKey,
-      );
-
-      log(`Embedding fraud proof in transfer on ${deposit.alias}...`);
-      const response = await sendRequest(deposit.ledger_id, 'transfer_lock', {
-        transfer_nonce: ev.fraud_proof_hash,
-        source_deposit_id: bytesToHex(depositId),
-        destination_deposit_id: bytesToHex(depositId),
-        amount: amountMsats,
-        fee: feeMsats,
-        completion_script: completionScript,
-        timeout_height: timeout,
-        transfer_id: bytesToHex(transferId),
-        op_nonce: opNonce,
-        op_expiry: opExpiry,
-        signature: witness.stack[0],
-      }, 30000);
-
-      if (response.success) {
-        ev.fraud_proof_embedded = true;
-        ev.embedding_ledger_id = deposit.ledger_id;
-        ev.embedding_deposit = deposit.alias;
-        saveState();
-        log(`Fraud proof embedded in transfer on ${deposit.alias}`, 'success');
-      } else {
-        log(`Failed to embed fraud proof: ${response.error}`, 'error');
-      }
-    } catch (e) {
-      log(`Fraud proof embedding error: ${e.message}`, 'error');
-    }
+    ev.overdue_told = true;
+    saveState();
   }
 }
 
@@ -4436,7 +4182,7 @@ function renderOutstandingInvoices() {
     html += `<div style="padding:4px 0; border-bottom:1px solid var(--border); font-size:11px;">`;
     html += `<div>₿${amount} — hash: ${hashShort}...</div>`;
     if (hasPreimage) {
-      html += `<div style="color:var(--balance);">Preimage provided — ready for fraud proof</div>`;
+      html += `<div style="color:var(--balance);">Preimage provided: this invoice was paid</div>`;
     } else {
       html += `<div style="margin-top:2px;">`;
       html += `<input id="preimage-${hashShort}" type="text" placeholder="Paste preimage (64 hex)" style="font-size:10px; width:200px; padding:2px 4px;">`;
@@ -4468,7 +4214,7 @@ window.submitPreimage = function(paymentHash, hashShort) {
     if (ev) {
       ev.preimage = preimage;
       saveState();
-      log('Preimage verified and stored — will construct fraud proof on next sync', 'success');
+      log('Preimage verified and stored: it shows this invoice was paid', 'success');
       renderOutstandingInvoices();
     }
   } catch (e) {

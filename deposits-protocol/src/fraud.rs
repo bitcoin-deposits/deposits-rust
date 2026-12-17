@@ -879,6 +879,19 @@ pub fn credit_terms(terms: u32, depth: u32) -> u32 {
     terms.max(depth + CREDIT_MARGIN_BLOCKS)
 }
 
+/// The blocks the operator of the ledger `history` is has to credit a payment to `funding_address`,
+/// as a proof at `proof_sequence` is judged (DEP-06 §The payment).
+pub fn ledger_credit_terms(
+    history: &[crate::types::SignedLedgerUpdate],
+    proof_sequence: u64,
+    funding_address: &str,
+) -> u32 {
+    credit_terms(
+        governing_service_response_blocks(history, proof_sequence),
+        address_deposit_depth(funding_address),
+    )
+}
+
 /// The scriptPubKey of an offer's `funding_address`: a segwit address, as DEP-10 writes one.
 pub fn offer_address_script(address: &str) -> Result<Vec<u8>, String> {
     let segwit = ["bc1", "tb1", "bcrt1"]
@@ -3757,10 +3770,7 @@ pub fn judge_uncredited_onchain(
     // (4) the payment, from our own chain, and the ledger's own terms (governing
     //     service_response_blocks at proof_sequence) after the block it confirmed in, or the
     //     time a credit takes when they are shorter.
-    let terms = credit_terms(
-        governing_service_response_blocks(accused_history, *proof_sequence),
-        address_deposit_depth(funding_address),
-    );
+    let terms = ledger_credit_terms(accused_history, *proof_sequence, funding_address);
     let (confirmed, paid_script, sats) = chain_payment(
         block_oracle,
         &txid_bytes,

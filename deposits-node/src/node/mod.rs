@@ -875,6 +875,8 @@ mod batch_rules_tests;
 #[cfg(test)]
 mod sign_once_tests;
 #[cfg(test)]
+mod wallet_proof_tests;
+#[cfg(test)]
 mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
