@@ -408,6 +408,9 @@ pub struct DepositsHandler {
     /// DEP-06 §Spend challenge: updates published (Kind 9112) as answers to challenges of a
     /// ledger's vault spends, by ledger id.
     pub spend_answers: Mutex<HashMap<String, Vec<deposits_core::types::SignedLedgerUpdate>>>,
+    /// Per ledger: how often its answers or arm manifests could not be read to the end. A judge
+    /// that sees it grow while it judges cannot tell, and reaches no verdict.
+    pub answers_unread: Mutex<HashMap<String, u64>>,
     /// Challenges we answered (ledger id : txid), and when the answer pass last ran.
     pub answered_challenges: Mutex<std::collections::HashSet<String>>,
     pub challenge_answer_pass: Mutex<Option<std::time::Instant>>,
@@ -542,6 +545,17 @@ thread_local! {
 }
 
 impl DepositsHandler {
+    /// How often `ledger_id`'s published answers could not be read ([`Self::answers_unread`]).
+    pub fn answers_unread(&self, ledger_id: &str) -> u64 {
+        let n = self.answers_unread.lock().unwrap();
+        n.get(ledger_id).copied().unwrap_or(0)
+    }
+
+    pub fn note_answers_unread(&self, ledger_id: &str) {
+        let mut n = self.answers_unread.lock().unwrap();
+        *n.entry(ledger_id.to_string()).or_default() += 1;
+    }
+
     /// DEP-06 §Spend challenge: the answers published to challenges of `ledger_id`'s spends.
     pub fn spend_answers_for(
         &self,
@@ -667,6 +681,7 @@ impl DepositsHandler {
             rotation_backoff: Mutex::new(HashMap::new()),
             republished_for_refusal: Mutex::new(HashMap::new()),
             spend_answers: Mutex::new(HashMap::new()),
+            answers_unread: Mutex::new(HashMap::new()),
             answered_challenges: Mutex::new(std::collections::HashSet::new()),
             challenge_answer_pass: Mutex::new(None),
             rotation_lookups: Mutex::new(std::collections::HashSet::new()),

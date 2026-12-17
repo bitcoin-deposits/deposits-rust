@@ -727,11 +727,18 @@ impl crate::node::Node {
         round: u32,
         updates: &[SignedLedgerUpdate],
     ) -> Vec<Vec<NamedArm>> {
-        let events = self
+        let events = match self
             .nostr
             .fetch_challenge_answers(ledger_id, &ledger_parties(updates))
             .await
-            .unwrap_or_default();
+        {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::warn!("arm manifests of {}: {}", &ledger_id[..8.min(ledger_id.len())], e);
+                self.handler.note_answers_unread(ledger_id);
+                Vec::new()
+            }
+        };
         let mut out: Vec<Vec<NamedArm>> = Vec::new();
         for (_, v) in events {
             if v.get("round").and_then(|r| r.as_u64()).unwrap_or(1) != round as u64 {

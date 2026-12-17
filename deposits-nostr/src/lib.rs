@@ -4345,6 +4345,18 @@ impl NostrTransport {
             let got = read_whole(&self.client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
             events.extend(got.events);
         }
+        if members.is_empty() {
+            // Nobody to ask for by name: an answer among them may be an honest signer's, so all of
+            // them, or we cannot tell.
+            let got = read_whole(&self.client, &of(), ANSWERS_OF_OTHERS, ANSWER_BYTES_PER_MEMBER).await?;
+            if !got.finished {
+                return Err(Error::Nostr(format!(
+                    "more challenge answers for {} than we read, and we know none of its members",
+                    ledger_id
+                )));
+            }
+            return Ok(bounded_answers(got.events, &members, ledger_id));
+        }
         // Nor may a stranger's: theirs are read as far as they come.
         let others = self
             .client

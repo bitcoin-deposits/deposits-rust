@@ -48,6 +48,21 @@ async fn large_answers_hide_no_members_answer() {
     );
 }
 
+/// Where the answers cannot be read, the arm manifests among them are not "none published": the
+/// judge is told. So it is where we know nobody to ask for by name and there is more than we read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manifests_that_cannot_be_read_are_not_none() {
+    let l = "ab".repeat(32);
+    let stranger = Keys::generate();
+    let body = serde_json::json!({"challenged_ledger_id": l, "updates": ["x".repeat(LARGE)]});
+    let held = (0..8).map(|i| dated(&stranger, 9112, &l, 0, 5_000 + i, body.to_string()));
+    let mut net = TestNet::new(100).await;
+    net.relay = spawn_slow_relay(held.collect(), 1_000).await;
+    let m = net.node(10).await;
+    assert!(m.node.arm_manifests(&l, 1, &[]).await.is_empty());
+    assert_eq!(m.node.handler.answers_unread(&l), 1);
+}
+
 /// What we signed at a sequence is found below what a stranger published there, by the node and by
 /// the recovery commands, and neither signs when it cannot tell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

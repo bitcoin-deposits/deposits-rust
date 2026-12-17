@@ -1783,6 +1783,7 @@ impl Node {
         let mut confiscation_answer = false;
         let mut spend_read: Option<([u8; 32], [u8; 32], deposits_core::fraud::ChainOutput)> = None;
         let mut answers_readable = true;
+        let mut unread: Option<(String, u64)> = None;
         let mut answer_pool: Vec<deposits_core::types::SignedLedgerUpdate> = Vec::new();
         if let deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend {
             spent_ledger_id,
@@ -1799,6 +1800,10 @@ impl Node {
                 if deposits_core::tapscript_reserves::anchor_of(&tx).is_some() {
                     // DEP-06: a lapse is judged over every answer published (re-read now, not only
                     // what our subscription delivered), and only where answers can be read.
+                    unread = Some((
+                        spent_ledger_id.clone(),
+                        self.handler.answers_unread(spent_ledger_id),
+                    ));
                     if challenge_update.is_some() {
                         match self
                             .nostr
@@ -1850,6 +1855,10 @@ impl Node {
                     answer_pool.extend(self.handler.spend_answers_for(spent_ledger_id));
                 }
             }
+        }
+
+        if unread.is_some_and(|(l, n)| self.handler.answers_unread(&l) != n) {
+            answers_readable = false;
         }
 
         // DEP-06 proof 11: the accused's history is the chain ending at its proof_update, the

@@ -959,6 +959,7 @@ impl crate::Node {
         relay: Vec<SignedLedgerUpdate>,
     ) -> (bool, bool) {
         let mut readable = !relay.is_empty();
+        let unread = self.handler.answers_unread(&theft.ledger_id);
         let history = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
@@ -972,7 +973,7 @@ impl crate::Node {
             .nostr
             .fetch_challenge_answers(
                 &theft.ledger_id,
-                &super::confiscation_rebuild::ledger_parties(&history),
+                &self.parties_held(&theft.ledger_id),
             )
             .await
         {
@@ -997,14 +998,22 @@ impl crate::Node {
                     Some(theft.spend.height),
                 )
                 .await;
+        // Nor is a confiscation unauthorised whose arm manifests could not be read.
+        readable &= self.handler.answers_unread(&theft.ledger_id) == unread;
         (answered, readable)
     }
 
     /// The keys of everyone seated on or operating `ledger_id`, as our replica has it.
     pub(crate) fn parties_held(&self, ledger_id: &str) -> Vec<[u8; 32]> {
         let l = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
-        l.map(|l| super::confiscation_rebuild::ledger_parties(&l.read().unwrap().history))
-            .unwrap_or_default()
+        l.map(|l| {
+            // Memory keeps the newest updates only; who was seated before them may have answered.
+            let history = l.read().unwrap().history.clone();
+            super::confiscation_rebuild::ledger_parties(
+                &self.handler.complete_history(ledger_id, history),
+            )
+        })
+        .unwrap_or_default()
     }
 
     /// Kind 9112 contents: keep the answering updates of `ledger_id`, the newest 64 of each key
