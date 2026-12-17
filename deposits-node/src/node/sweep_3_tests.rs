@@ -474,6 +474,57 @@ async fn a_receiver_that_credits_nothing_is_convicted_on_its_sources_chain() {
     }
 }
 
+/// One unpaid migration is accused once, however many updates the accused signs after it, and its window
+/// is the first one's. An entry that an older build filed by proof is found again. And where the proof held
+/// brings no source chain and the source cannot be read when the window closes, that refuses nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_migration_is_accused_once() {
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.goes_on();
+    let bare = w.proof(pair(&w.src));
+    let whole = bare.clone().with_source_chain(&w.src.updates);
+    assert!(!w.receives(&whole).await);
+    let until = |w: &Receiver| {
+        w.m.node.with_accusations(|held| {
+            assert_eq!(held.len(), 1);
+            (held.values().next().unwrap().until, false)
+        })
+    };
+    let first = until(&w);
+    w.net.mine(5, &[&w.m]);
+    let joins = LedgerOperation::QuorumJoin {
+        operator_id: kp(2).public_key(),
+        ledger_id: "y".into(),
+        membership_expires: 5000,
+    };
+    w.signs(joins, 200);
+    w.m.hold(&w.chain);
+    let later = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+    assert_ne!(later.proof_hash(), whole.proof_hash());
+    assert!(!w.receives(&later).await);
+    assert_eq!(until(&w), first);
+
+    // as an older build left it: two entries, by proof, the later first
+    let path = w.m.node.data_dir.join("accusations.json");
+    let held: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut a = held.as_object().unwrap().values().next().unwrap().clone();
+    a["broadcast"]["proof"] = serde_json::to_value(&bare).unwrap();
+    let mut b = a.clone();
+    b["until"] = (first + 20).into();
+    let old = serde_json::json!({ hex::encode(later.proof_hash()): b, hex::encode(bare.proof_hash()): a });
+    std::fs::write(&path, old.to_string()).unwrap();
+    *w.m.node.accusations.lock().unwrap() = None;
+    assert_eq!(until(&w), first);
+
+    w.net.mine(first, &[&w.m]);
+    assert!(!w.driven(&bare).await, "the source cannot be read: held");
+    assert_eq!(until(&w), first);
+    w.publish(&w.src).await;
+    w.net.mine(1, &[&w.m]);
+    assert!(w.driven(&bare).await, "it can, and the proof stands");
+}
+
 /// A `MigrationCredit` recorded after the proof update, and after the proof was judged, answers it.
 /// A `DisputeEnter` is judged on the chain it forked from, which nothing signed later changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

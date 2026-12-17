@@ -205,3 +205,107 @@ fn reader_poison_vector() {
         }
     }
 }
+
+/// `u`, altered by `f` and signed again by the stranger `key`.
+fn by_stranger(u: &U, key: u8, f: impl Fn(&mut U)) -> U {
+    let s = Secp256k1::new();
+    let kp = Keypair::from_secret_key(&s, &SecretKey::from_slice(&[key; 32]).unwrap());
+    let mut z = u.clone();
+    z.operator_id = kp.public_key();
+    z.cosignatures.clear();
+    f(&mut z);
+    z.content_hash = z.compute_hash();
+    z.operator_signature = *s
+        .sign_schnorr_no_aux_rand(&Message::from_digest(z.operator_digest()), &kp)
+        .as_ref();
+    assert!(z.verify_authentic().is_ok());
+    z
+}
+
+/// A reader that follows a ledger piece by piece holds what one that reads it all at once does,
+/// whatever the order and the size of the pieces.
+#[test]
+fn a_ledger_read_in_pieces_is_the_ledger() {
+    use bitcoin::secp256k1::rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(1);
+    let mut sets: Vec<(String, String, Vec<U>)> = Vec::new();
+    for file in [
+        include_str!("vectors/verified_chain.json"),
+        include_str!("vectors/reader_poison.json"),
+    ] {
+        let v: serde_json::Value = serde_json::from_str(file).unwrap();
+        for c in v["cases"].as_array().unwrap() {
+            let us = c["updates"].as_array().unwrap().iter();
+            let us = us
+                .filter_map(|h| U::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).ok())
+                .filter(|u| u.verify_authentic().is_ok())
+                .collect();
+            let text = |k: &str| c[k].as_str().unwrap().to_string();
+            sets.push((text("name"), text("ledger_id"), us));
+        }
+    }
+    let hashes = |l: &Result<deposits_core::ledger::Ledger, String>| {
+        let l = l.as_ref().ok()?;
+        let history: Vec<_> = l.history.iter().map(|u| u.chain_hash()).collect();
+        assert_eq!(history.last(), Some(&l.state.chain_tip_hash));
+        let mut deposits: Vec<_> = l.state.deposits.values().map(|d| (d.deposit_id, d.balance)).collect();
+        deposits.sort();
+        Some((history, l.state.sequence, l.state.parent_pubkey, deposits))
+    };
+    for (name, id, us) in &sets {
+        let whole = hashes(&deposits_core::chain::verified_ledger(us, id));
+        for round in 0..60 {
+            let mut us = us.clone();
+            if round % 2 == 0 {
+                us.shuffle(&mut rng);
+            }
+            let mut r = deposits_core::chain::Reader::new(id);
+            while !us.is_empty() {
+                let n = rng.gen_range(1..=us.len().min(1 + round % 4));
+                r.take(us.drain(..n).collect());
+            }
+            assert_eq!(hashes(r.ledger()), whole, "{name}, round {round}");
+        }
+    }
+}
+
+/// What a stranger publishes is neither replayed for, nor taken for a hole, nor kept without end.
+#[test]
+fn a_strangers_updates_cost_a_reader_nothing() {
+    let (id, us) = chain("a ledger a member disputed and acquired");
+    let dispute = us.iter().find(|u| u.operator_id != us[0].operator_id);
+    let dispute = dispute.expect("the member's DisputeEnter").clone();
+    let mut r = deposits_core::chain::Reader::new(&id);
+    r.take(us[..1].to_vec());
+    assert_eq!(r.judged, 1);
+    for (i, u) in us.iter().enumerate().skip(1) {
+        r.take(vec![u.clone()]);
+        // At the tip and far past it; a dispute of its own, anywhere on the chain.
+        r.take(vec![
+            by_stranger(u, 0x57, |z| z.previous_hash = us[i].chain_hash()),
+            by_stranger(u, 0x57, |z| z.sequence_number = 1 << 40),
+            by_stranger(&dispute, 0x57, |z| z.previous_hash = us[i / 2].chain_hash()),
+        ]);
+        assert!(!r.has_loose_ends());
+    }
+    let l = r.ledger().as_ref().unwrap();
+    assert_eq!(l.history, us);
+    assert_eq!(r.judged, 1, "the whole chain was replayed");
+
+    // A hole in the chain is one.
+    let mut r = deposits_core::chain::Reader::new(&id);
+    r.take(us[..2].to_vec());
+    r.take(us[3..4].to_vec());
+    assert!(r.has_loose_ends());
+
+    // Past a bound they are let go, and all is read again once someone is seated who might have
+    // been one of them.
+    let mut r = deposits_core::chain::Reader::new(&id);
+    r.take(us[..1].to_vec());
+    let many = (0..1100).map(|n| by_stranger(&us[1], 0x57, |z| z.sequence_number = 1000 + n));
+    let taken = r.take(many.collect());
+    assert_eq!(taken.keep.len(), deposits_core::chain::MAX_STRANGERS);
+    assert!(!taken.reread);
+    assert!(r.take(us[1..].to_vec()).reread);
+    assert_eq!(r.ledger().as_ref().unwrap().history, us);
+}

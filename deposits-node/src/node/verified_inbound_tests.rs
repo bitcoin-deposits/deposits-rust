@@ -1123,3 +1123,47 @@ async fn a_walk_ends_below_our_tip_only_while_the_vault_is_unspent() {
     assert_eq!(passed(hours_ago(10), false).await, None);
     assert!(pages().await > 1);
 }
+
+/// `nostr dispute status`: who disputes a ledger is for its members to say, and who took it over for
+/// its own chain. A stranger's acquire turned "do not deposit" into "it is safe to create deposits".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_neither_opens_nor_settles_a_dispute() {
+    use crate::node_cli::nostr_commands::dispute_report;
+    let net = TestNet::new(100).await;
+    let members = [kp(10), kp(11), kp(12)];
+    let c = ledger(&net, &members, 1);
+    let lvs = c.updates.len() as u64 - 1;
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: lvs,
+        reason: "equivocation".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: None,
+        fraud_proof: None,
+    };
+    let branch = |by: &Keypair, ops: Vec<LedgerOperation>| {
+        let mut f = c.clone();
+        for op in ops {
+            f.push(by, op, 60, &[]);
+        }
+        f.updates[c.updates.len()..].to_vec()
+    };
+    let stranger = kp(66);
+    let takes_over = LedgerOperation::DisputeAcquire {
+        new_custodian: stranger.public_key(),
+        claim_txid: [7; 32],
+        new_reserves_address: "x".into(),
+        confiscation_txid: None,
+    };
+    let theirs = branch(&stranger, vec![enter.clone(), takes_over]);
+    let says = |updates: &[SignedLedgerUpdate]| {
+        dispute_report(deposits_core::standing::standing(updates, &id(&c))).join("\n")
+    };
+    let with = |more: &[SignedLedgerUpdate]| says(&[c.updates.clone(), more.to_vec()].concat());
+    assert!(with(&theirs).contains("NONE SEEN"), "no dispute of a member's");
+    let disputed = with(&[theirs, branch(&kp(11), vec![enter])].concat());
+    let who = kp(11).public_key().to_string();
+    assert!(disputed.contains("STATUS: DISPUTED") && disputed.contains(&who), "{disputed}");
+    assert!(!disputed.contains("changed hands"), "{disputed}");
+    assert!(says(&c.updates[1..]).contains("UNKNOWN"), "without its beginning nothing is said");
+}
