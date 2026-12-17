@@ -92,6 +92,11 @@ fn credit(hash: [u8; 32]) -> LedgerOperation {
     }
 }
 
+/// `op` with the balance it leaves, as the ledger's rules have it say.
+fn committed(w: &World, op: LedgerOperation, height: u32) -> LedgerOperation {
+    super::verified_inbound_tests::state_of(&w.chain.updates).fill_balance_commitments_at(op, height)
+}
+
 /// The payee's deposit, opened, with a balance to send dust from.
 fn funded(w: &mut World) {
     let all = [w.m.kp, kp(11), kp(12)];
@@ -115,6 +120,7 @@ fn funded(w: &mut World) {
         commitment: None,
     };
     for op in [open, first] {
+        let op = committed(w, op, 180);
         w.chain.push(&kp(1), op, 180, &all);
     }
     w.m.hold(&w.chain);
@@ -283,4 +289,158 @@ async fn an_anchored_proof_convicts_without_the_operators_help() {
     w.net.chain.blind.store(false, Ordering::Relaxed);
     assert!(matches!(grounds(&w, &now).await, Verdict::Grounded));
     assert!(w.receives(&now).await, "a theft goes unpunished");
+}
+
+/// An Esplora server's answer to `GET /tx/<id>`, out of the fake chain.
+async fn esplora(chain: std::sync::Arc<super::test_net::FakeChain>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut asked = [0; 4096];
+            let n = s.read(&mut asked).await.unwrap();
+            let asked = String::from_utf8_lossy(&asked[..n]).to_string();
+            let txid = asked.split_whitespace().nth(1).unwrap().strip_prefix("/tx/");
+            let all = chain.confirmed();
+            let tx = all.iter().find(|(tx, _)| Some(tx.compute_txid().to_string().as_str()) == txid);
+            let (code, body) = match tx {
+                Some((tx, at)) => {
+                    let script = |o: &bitcoin::TxOut| serde_json::json!({"scriptpubkey": o.script_pubkey.to_hex_string()});
+                    let block = bitcoin::BlockHash::from_byte_array(chain.hash_now(*at)).to_string();
+                    let mined = *at <= chain.tip();
+                    let status = if mined {
+                        serde_json::json!({"confirmed": true, "block_height": at, "block_hash": block})
+                    } else {
+                        serde_json::json!({"confirmed": false})
+                    };
+                    let vout: Vec<_> = tx.output.iter().map(script).collect();
+                    ("200 OK", serde_json::json!({"vout": vout, "status": status}).to_string())
+                }
+                None => ("404 Not Found", String::new()),
+            };
+            let answer = format!(
+                "HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(answer.as_bytes()).await;
+        }
+    });
+    url
+}
+
+/// Who was robbed has the invoice its wallet kept and the preimage the payer gives it. Two commands and
+/// one Bitcoin transaction make the proof, and the members dispute on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wallet_proves_a_payment_never_credited() {
+    use deposits_wallet::wallet_cli::proof::run;
+    let mut w = World::new().await;
+    funded(&mut w);
+    let all = [w.m.kp, kp(11), kp(12)];
+    let all: Vec<&Keypair> = all.iter().collect();
+    let stranger = w.net.node(77).await;
+    for u in &w.chain.updates {
+        stranger.node.nostr.broadcast_ledger_update(u).await.unwrap();
+    }
+    let FraudEvidence::UncreditedLightning {
+        invoice,
+        payment_hash,
+        deposit_id,
+        amount_msat,
+        cosigner_pubkey,
+        cosigner_ledger_hash,
+        cosign_signature,
+        operator_signature,
+        ..
+    } = proof(&w, &kp(1), &kp(11), 0).evidence
+    else {
+        unreachable!()
+    };
+    let dir = std::env::temp_dir().join(format!("wallet-proof-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger_id = hex::encode(w.chain.id);
+    let deposits = serde_json::json!([{"alias": "a", "ledger_id": ledger_id, "invoices": [{
+        "invoice": invoice, "payment_hash": payment_hash, "deposit_id": hex::encode(deposit_id),
+        "amount_msat": amount_msat, "cosigner_pubkey": cosigner_pubkey,
+        "cosigner_ledger_hash": cosigner_ledger_hash, "cosign_signature": cosign_signature,
+        "operator_signature": operator_signature, "operator_pubkey": kp(1).public_key().to_string(),
+    }]}]);
+    std::fs::write(dir.join("deposits.json"), deposits.to_string()).unwrap();
+    let url = esplora(w.net.chain.clone()).await;
+    let preimage = hex::encode(PREIMAGE);
+    let wallet = |words: &[&str]| {
+        let (dir, relay) = (dir.to_str().unwrap().to_string(), w.net.relay.clone());
+        let mut args: Vec<String> = words.iter().map(|a| a.to_string()).collect();
+        args.extend(["--data-dir".into(), dir, "--relay".into(), relay, "--network".into(), "regtest".into()]);
+        let preimage = preimage.clone();
+        async move {
+            // whatever it prints, an error as well, the preimage is not in it
+            let said = run(&args).await.map_err(|e| e.to_string());
+            let text = format!("{said:?}");
+            assert!(!text.contains(&preimage) && !text.contains(&preimage[..16]), "{text}");
+            said
+        }
+    };
+    // not one this wallet has an invoice for, and not one at all
+    assert!(wallet(&[&"12".repeat(32)]).await.unwrap_err().contains("no invoice"));
+    assert!(wallet(&[&format!("{preimage}0")]).await.unwrap_err().contains("64 hex digits"));
+
+    let said = wallet(&[&preimage]).await.unwrap();
+    let script = said.split("script: ").nth(1).unwrap().split_whitespace().next().unwrap();
+    let script = bitcoin::ScriptBuf::from(hex::decode(script).unwrap());
+    assert!(script.is_op_return() && script.len() == 38);
+    let kept = dir.join("proofs").join(format!("{payment_hash}.json"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "it holds the preimage");
+    }
+
+    let height = w.chain.updates.last().unwrap().block_height;
+    w.net.mine(height + 5 - w.net.chain.tip(), &[&w.m]);
+    let tip = w.net.chain.tip();
+    let terms = governing_service_response_blocks(&w.chain.updates, u64::MAX);
+    let late = w.net.chain.fund_at(height + 1, script.clone(), 0).txid.to_string();
+    let other = w.net.chain.fund(bitcoin::ScriptBuf::new(), 5).txid.to_string();
+    let no_chain = wallet(&["publish", &payment_hash, &late]).await.unwrap_err();
+    assert!(no_chain.contains("cannot see whether the anchor is confirmed"), "{no_chain}");
+    let publish = |txid: String| {
+        let (url, payment_hash) = (url.clone(), payment_hash.clone());
+        let wallet = &wallet;
+        async move { wallet(&["publish", &payment_hash, &txid, "--esplora", &url]).await }
+    };
+    assert!(publish(other).await.unwrap_err().contains("no output with this proof's anchor"));
+    assert!(publish("ab".repeat(32)).await.unwrap_err().contains("404"));
+    let unmined = w.net.chain.fund_at(tip + 500, script.clone(), 1).txid.to_string();
+    assert!(publish(unmined).await.unwrap_err().contains("in no block"));
+    // the operator has its time from the anchor's block on
+    let early = publish(late.clone()).await.unwrap_err();
+    assert!(early.contains(&format!("block {} or later", height + 1 + terms)), "{early}");
+    let op = committed(&w, credit([9; 32]), height + terms);
+    w.chain.push(&kp(1), op, height + terms, &all);
+    stranger.node.nostr.broadcast_ledger_update(w.chain.updates.last().unwrap()).await.unwrap();
+    let a_block_short = publish(late.clone()).await.unwrap_err();
+    assert!(a_block_short.contains(&format!("is at block {}", height + terms)), "{a_block_short}");
+    assert!(w.m.node.nostr.fraud_proof_pages(&ledger_id).next().await.unwrap().is_none_or(|p| p.is_empty()));
+
+    let op = committed(&w, credit([10; 32]), height + 1 + terms);
+    w.chain.push(&kp(1), op, height + 1 + terms, &all);
+    stranger.node.nostr.broadcast_ledger_update(w.chain.updates.last().unwrap()).await.unwrap();
+    w.net.mine(terms + 60, &[&w.m]);
+    w.m.hold(&w.chain);
+    assert_eq!(deposits_core::chain::first_rule_break(&w.chain.updates), Ok(None));
+    let said = publish(late.clone()).await.unwrap();
+    assert!(said.contains("Published"), "{said}");
+    let page = w.m.node.nostr.fraud_proof_pages(&ledger_id).next().await.unwrap().unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(w.receives(&page[0].broadcast.proof).await, "the members dispute on it");
+
+    // and one that was credited proves nothing
+    let op = committed(&w, credit(hash()), height + 2 + terms);
+    w.chain.push(&kp(1), op, height + 2 + terms, &all);
+    stranger.node.nostr.broadcast_ledger_update(w.chain.updates.last().unwrap()).await.unwrap();
+    for e in [wallet(&[&preimage]).await.unwrap_err(), publish(late).await.unwrap_err()] {
+        assert!(e.contains("no proof") && e.contains("did credit"), "{e}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

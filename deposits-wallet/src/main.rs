@@ -11,6 +11,7 @@
 //!   deposits-wallet withdraw <alias> <amount>  - Withdraw funds (on-chain)
 //!   deposits-wallet exit <alias> <amount> --to <addr> - DEP-20 exit at the next rotation
 //!   deposits-wallet make_invoice <alias> <amt> - Create Lightning invoice
+//!   deposits-wallet invoice_proof <preimage>   - Prove one was paid and never credited
 //!   deposits-wallet pay_invoice <alias> <bolt11> - Pay Lightning invoice
 
 #[cfg(not(target_env = "msvc"))]
@@ -66,6 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "spread" => wallet_cli::payments::spread_deposits(&args[2..]).await,
         "batch" => wallet_cli::batch::batch_mode(&args[2..]).await,
         "make_invoice" => wallet_cli::payments::make_invoice(&args[2..]).await,
+        "invoice_proof" => wallet_cli::proof::invoice_proof(&args[2..]).await,
         "pay_invoice" => wallet_cli::payments::pay_invoice(&args[2..]).await,
         "history" => wallet_cli::payments::show_history(&args[2..]).await,
         "list" => wallet_cli::deposit::list_deposits(&args[2..]).await,

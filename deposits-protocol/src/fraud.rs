@@ -1281,7 +1281,7 @@ pub fn verify_stale_cosignature(
 
 /// How deep an anchor must be: as deep as any network asks of a payment (DEP-10 §Depth), since
 /// nothing its operator signed names the network.
-const ANCHOR_DEPTH: u32 = 6;
+pub const ANCHOR_DEPTH: u32 = 6;
 
 fn anchor_node(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     crate::signature_utils::tagged(b"deposits/anchor/node", &[a.min(b), a.max(b)])
