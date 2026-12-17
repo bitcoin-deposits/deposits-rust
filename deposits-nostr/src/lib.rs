@@ -466,6 +466,8 @@ pub struct NostrTransport {
     /// notification stream, so fetching on `client` replayed every page of a ledger walk
     /// (60k updates on a long ledger) through the live update handlers.
     history_client: Client,
+    /// What a page of history or of fraud proofs is given to come in, in milliseconds.
+    read_timeout_ms: std::sync::atomic::AtomicU64,
 
     /// Work queue for mirroring events to the durable relay in the background.
     /// Events are sent here and a background task drains them to slow_client.
@@ -1903,6 +1905,7 @@ impl NostrTransport {
             primary_relay_url,
             slow_client,
             history_client,
+            read_timeout_ms: (READ_TIMEOUT.as_millis() as u64).into(),
             mirror_tx,
             keys,
             our_pubkey,
@@ -4947,7 +4950,19 @@ impl NostrTransport {
     async fn fetch_events_paginated(&self, base_filter: Filter) -> Result<Vec<Event>, Error> {
         // Runaway guard only (5M events); real chains end via the stall long
         // before this.
-        Self::fetch_pages(&self.history_client, base_filter, 10_000).await
+        Self::fetch_pages(&self.history_client, base_filter, 10_000, self.read_timeout()).await
+    }
+
+    fn read_timeout(&self) -> std::time::Duration {
+        let ms = self.read_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
+        std::time::Duration::from_millis(ms)
+    }
+
+    /// Give a page of history or of fraud proofs this long to come, and not `READ_TIMEOUT`: for a
+    /// test whose relay does not answer.
+    pub fn set_read_timeout(&self, timeout: std::time::Duration) {
+        let ms = timeout.as_millis() as u64;
+        self.read_timeout_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The fraud proofs about `ledger_id` on the relays, a page at a time, newest first. Anyone may
@@ -4955,7 +4970,9 @@ impl NostrTransport {
     /// is held at once, and at most `FRAUD_PROOF_PAGES` are read.
     pub fn fraud_proof_pages(&self, ledger_id: &str) -> FraudProofPages {
         let filter = Filter::new().custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
-        FraudProofPages::new(self.fetch_client().clone(), filter)
+        let mut pages = FraudProofPages::new(self.fetch_client().clone(), filter);
+        pages.0.timeout = self.read_timeout();
+        pages
     }
 
     fn note_caught_up(&self) {
@@ -5049,8 +5066,10 @@ impl NostrTransport {
         client: &Client,
         base_filter: Filter,
         max_pages: u32,
+        timeout: std::time::Duration,
     ) -> Result<Vec<Event>, Error> {
         let mut pages = EventPages::new(client.clone(), base_filter, max_pages);
+        pages.timeout = timeout;
         pages.patient = true;
         let mut all: Vec<Event> = Vec::new();
         while let Some(page) = pages.next().await? {

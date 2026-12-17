@@ -543,8 +543,8 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
 }
 
 /// A relay that does not finish: a proxy before `relay` that keeps back the end ("EOSE") of as many
-/// answers about ledger updates and fraud proofs as it is told to.
-pub(crate) async fn unfinishing(relay: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+/// answers about `kinds` as it is told to.
+pub(crate) async fn unfinishing(relay: &str, kinds: &'static [u16]) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use futures_util::{SinkExt, StreamExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let to = relay.to_string();
@@ -552,6 +552,7 @@ pub(crate) async fn unfinishing(relay: &str) -> (String, std::sync::Arc<std::syn
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let keep_back = std::sync::Arc::new(AtomicUsize::new(0));
     let left = keep_back.clone();
+    let of = kinds;
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (to, left) = (to.clone(), left.clone());
@@ -565,8 +566,8 @@ pub(crate) async fn unfinishing(relay: &str) -> (String, std::sync::Arc<std::syn
                         m = a_in.next() => {
                             let Some(Ok(m)) = m else { return };
                             if let Ok(serde_json::Value::Array(v)) = serde_json::from_str(m.to_text().unwrap_or("")) {
-                                let kinds = v.get(2).map(|f| f["kinds"].to_string()).unwrap_or_default();
-                                if v[0] == "REQ" && (kinds == "[9100]" || kinds == "[9101]") {
+                                let asked = v.get(2).map(|f| f["kinds"].to_string()).unwrap_or_default();
+                                if v[0] == "REQ" && of.iter().any(|k| asked == format!("[{k}]")) {
                                     histories.insert(v[1].to_string());
                                 }
                             }

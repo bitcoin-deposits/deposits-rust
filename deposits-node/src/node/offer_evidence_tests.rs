@@ -269,7 +269,7 @@ async fn a_payment_never_credited_still_convicts() {
 async fn a_member_whose_relays_do_not_answer_waits_to_arm() {
     for answers in [false, true] {
         let mut net = TestNet::new(100).await;
-        let (relay, keep_back) = super::test_net::unfinishing(&net.relay).await;
+        let (relay, keep_back) = super::test_net::unfinishing(&net.relay, &[9101]).await;
         net.relay = relay;
         let w = World::on(net).await;
         w.net.chain.fund(w.m.script(), 1_000_000_000);
@@ -302,11 +302,17 @@ async fn a_member_whose_relays_do_not_answer_waits_to_arm() {
                 count(|o| matches!(o, LedgerOperation::ObligationRecord { .. })),
             )
         };
+        let patience = |secs| {
+            let secs = std::time::Duration::from_secs(secs);
+            w.m.node.nostr.set_read_timeout(secs);
+        };
         keep_back.store(1_000_000, Ordering::SeqCst);
+        patience(1);
         assert!(w.receives(&w.proof(&kp(11), first, 9000)).await);
         assert_eq!(fork(), (0, 0), "nothing read: not armed");
         if answers {
             keep_back.store(0, Ordering::SeqCst);
+            patience(10);
             w.m.node.auto_rearm_disputes().await;
             assert_eq!(fork(), (1, 2), "read: armed, with what only the relay told of");
             continue;
@@ -719,7 +725,7 @@ async fn a_reading_cut_far_back_is_finished_when_started_again() {
     let p = w.proof(&kp(11), w.pay(9000), 9000);
     let events = proof_events(&p, 5_000, 1_800_000_000);
     let url = super::test_net::spawn_relay_with(events).await;
-    let (url, keep_back) = super::test_net::unfinishing(&url).await;
+    let (url, keep_back) = super::test_net::unfinishing(&url, &[9100, 9101]).await;
     let nostr = crate::nostr::NostrTransport::new(kp(88).secret_key(), vec![url]).await.unwrap();
     let mut pages = nostr.fraud_proof_pages(&hex::encode([0; 32]));
     let mut came: Vec<String> = Vec::new();
