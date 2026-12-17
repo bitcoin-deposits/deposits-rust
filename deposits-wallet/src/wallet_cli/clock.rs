@@ -32,19 +32,22 @@ impl Clock {
             return Err("nothing signed: the block height is not known. Name an explorer with --esplora <url>.".into());
         }
         let op_expiry = deposits_core::types::op_expiry_for(tip, window);
-        match quorum_expiry {
-            // Its members sign nothing but a new quorum from then on.
-            Some(end) if tip >= end => Err(format!(
-                "nothing signed: the ledger's quorum ended at block {end} and it is block {tip}. It takes \
-                 no payment until its operator seats a quorum again."
-            )),
-            Some(end) => Ok(Clock {
-                tip,
-                op_expiry: op_expiry.min(end),
-            }),
-            None => Ok(Clock { tip, op_expiry }),
+        if let Some(why) = quorum_ended(quorum_expiry, tip) {
+            return Err(format!("nothing signed: {why}"));
         }
+        let op_expiry = op_expiry.min(quorum_expiry.unwrap_or(u32::MAX));
+        Ok(Clock { tip, op_expiry })
     }
+}
+
+/// Why nothing can be paid into or out of a ledger whose quorum's term is over at `tip`: from then on
+/// its members sign nothing but a new quorum, so no payment is credited either.
+pub fn quorum_ended(quorum_expiry: Option<u32>, tip: u32) -> Option<String> {
+    let end = quorum_expiry.filter(|end| tip >= *end)?;
+    Some(format!(
+        "the ledger's quorum ended at block {end} and it is block {tip}. It takes no payment until its \
+         operator seats a quorum again."
+    ))
 }
 
 /// How many blocks a reveal is given to land before the lock may be returned.
@@ -129,6 +132,13 @@ mod tests {
         assert!(!ok(1012, 1000, 1001, None, min(1)) && ok(1012, 1000, 3, None, min(1)));
         let why = may_reveal(9999, 1000, 0, None, None).unwrap_err();
         assert!(why.contains("NOT revealed") && why.contains("--esplora"), "{why}");
+    }
+
+    #[test]
+    fn a_quorum_is_over_at_its_expiry() {
+        assert_eq!(quorum_ended(Some(1000), 999), None);
+        assert!(quorum_ended(Some(1000), 1000).unwrap().contains("seats a quorum again"));
+        assert!(quorum_ended(Some(1000), 1001).is_some() && quorum_ended(None, 1001).is_none());
     }
 
     #[test]

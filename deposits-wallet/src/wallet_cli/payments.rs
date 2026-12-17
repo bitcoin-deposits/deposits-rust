@@ -1392,6 +1392,8 @@ pub async fn make_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Err
         "description": description.unwrap_or_else(|| format!("Deposit to {}", alias)),
     });
 
+    let deposit_id = deposits_core::types::compute_deposit_id(&descriptor);
+    super::quorum_still_sits(&transport, ledger_id, &deposit_id).await?;
     println!("Requesting Lightning invoice...");
     println!("  Alias: {}", alias);
     println!("  Amount: {} sats", amount_sats);

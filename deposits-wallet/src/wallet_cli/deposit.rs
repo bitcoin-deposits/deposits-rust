@@ -677,6 +677,8 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         "fee_frequency": fee_frequency,
     });
 
+    let deposit_id = deposits_core::types::compute_deposit_id(&descriptor);
+    super::quorum_still_sits(&transport, ledger_id, &deposit_id).await?;
     println!("Sending offer request to operator...");
 
     let request_id = transport
@@ -706,7 +708,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 let vouched = super::offer_vouched(
                     &view,
                     parsed.as_ref(),
-                    &deposits_core::types::compute_deposit_id(&descriptor),
+                    &deposit_id,
                     MIN_OFFER_SATS,
                     amount_sats,
                 )?;
@@ -941,7 +943,8 @@ pub async fn show_balance(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
         let status_symbol = match (status, sync_error_reason) {
             (_, Some(_)) => "?",
-            ("completed" | "funded", _) => "+",
+            // "open": opened here, and no state of an offer since. Its balance is the operator's word too.
+            ("completed" | "funded" | "open", _) => "+",
             ("pending", _) => "~",
             _ => "?",
         };
@@ -971,7 +974,7 @@ pub async fn show_balance(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
         // Only count toward the total when the on-disk number reflects
         // the operator's view (no sync_error AND status confirmed).
-        if sync_error_reason.is_none() && (status == "funded" || status == "completed") {
+        if status_symbol == "+" {
             total_sats += amount;
             total_locked += locked;
         }

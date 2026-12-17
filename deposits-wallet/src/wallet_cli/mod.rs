@@ -523,6 +523,26 @@ pub async fn clock(
     )?)
 }
 
+/// Ask for no address or invoice to pay into a ledger whose quorum's term is over: what is paid there is
+/// not credited before a new quorum sits ([`clock::quorum_ended`]).
+pub async fn quorum_still_sits(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    deposit_id: &[u8; 16],
+) -> Result<(), String> {
+    let view = ledger_view(transport, ledger_id).await;
+    let ledger = view.require("pay into it").map_err(|e| e.to_string())?;
+    let end = ledger.state.quorum_expiry;
+    let told = match explorer_tip().await {
+        Some(tip) => tip,
+        None => operator_tip(transport, ledger_id, deposit_id).await,
+    };
+    match clock::quorum_ended(end, view.height().max(told)) {
+        Some(why) => Err(format!("nothing to pay is asked for: {why}")),
+        None => Ok(()),
+    }
+}
+
 /// Whether to reveal our secret for the lock `id` that `view` shows pending ([`clock::may_reveal`]).
 /// `made`: when we made the secret, `None` if it is not from this run. By the calendar: a monotonic
 /// clock stands still while a laptop sleeps, and the chain does not.

@@ -1360,7 +1360,7 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
 /// newest price event's, which anyone can publish: the expiry came from it, or was "for ever".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_stranger_sets_the_height_a_wallet_signs_at() {
-    use deposits_wallet::wallet_cli::{clock, clock::Clock};
+    use deposits_wallet::wallet_cli::{clock, clock::Clock, quorum_still_sits};
     let net = TestNet::new(100).await;
     let c = funded(&net);
     publish_old(&net, &c.updates).await;
@@ -1393,6 +1393,17 @@ async fn no_stranger_sets_the_height_a_wallet_signs_at() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let at = clock(&w, &id(&c), &deposit(US)).await.unwrap();
     assert_eq!(at, Clock { tip: 60, op_expiry: expiry(60) });
+
+    // From the block its quorum's term ends at, nothing to pay is asked for either.
+    let end = end.unwrap();
+    for (height, sits) in [(end - 1, true), (end, false)] {
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        (operator.publish_ledger_advertisement(&ad(height)).await).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let asked = quorum_still_sits(&w, &id(&c), &deposit(US)).await;
+        assert_eq!(asked.is_ok(), sits, "{height}: {asked:?}");
+        assert!(sits || asked.unwrap_err().contains("seats a quorum again"));
+    }
 }
 
 /// Why the height matters: what was signed under a false one is refused today and taken later, by
