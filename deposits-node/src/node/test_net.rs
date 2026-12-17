@@ -46,6 +46,8 @@ pub(crate) struct FakeChain {
     pub flaky: std::sync::atomic::AtomicU32,
     /// How many headers it holds of blocks it has not got: it is syncing.
     pub ahead: std::sync::atomic::AtomicU32,
+    /// How old its newest block is, in seconds.
+    pub age: std::sync::atomic::AtomicU64,
     /// The height whose block it cannot give (0: it gives them all).
     pub missing: std::sync::atomic::AtomicU32,
     /// Whether it reads no block's transactions (a pruned block, a backend that is down).
@@ -207,7 +209,10 @@ impl ChainBackend for FakeChain {
             blocks: self.tip(),
             headers: self.tip() + self.ahead.load(std::sync::atomic::Ordering::Relaxed),
             first_sync: false,
-            tip_time: None,
+            tip_time: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|t| t.as_secs() - self.age.load(std::sync::atomic::Ordering::Relaxed)),
         }))
     }
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
@@ -570,6 +575,7 @@ impl TestNet {
             world: Default::default(),
             flaky: Default::default(),
             ahead: Default::default(),
+            age: Default::default(),
             missing: Default::default(),
             blind: Default::default(),
         });

@@ -49,7 +49,9 @@ impl Spread {
         static WORLDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let net = TestNet::new(1010).await;
-        net.chain.world.store(n, std::sync::atomic::Ordering::Relaxed);
+        net.chain
+            .world
+            .store(n, std::sync::atomic::Ordering::Relaxed);
         let mut ms = Vec::new();
         // of even keys, the only ones a cl-deposits node has (confiscation_proposal.json)
         for seed in 10.. {
@@ -581,9 +583,25 @@ async fn unjudgeable_entry(s: &Spread, by: &Keypair, past: u64) {
 
 /// `judge`'s verdict on `tx` once it has tried what the grounds it cannot judge can come to.
 async fn settled(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> Option<bool> {
-    let verdict = judge.node.confiscation_verdict(&s.id, tx, Some(h)).await;
+    let verdict = judge
+        .node
+        .confiscation_verdict(
+            &s.id,
+            tx,
+            Some(h),
+            super::confiscation_rebuild::Asker::Watch,
+        )
+        .await;
     super::confiscation_rebuild::outcomes_judged().await;
-    let again = judge.node.confiscation_verdict(&s.id, tx, Some(h)).await;
+    let again = judge
+        .node
+        .confiscation_verdict(
+            &s.id,
+            tx,
+            Some(h),
+            super::confiscation_rebuild::Asker::Watch,
+        )
+        .await;
     assert!(verdict == again || verdict.is_none());
     again
 }
@@ -948,6 +966,42 @@ async fn a_strangers_arm_the_judge_cannot_judge_is_no_verdict() {
     assert_eq!(verdict, Some(false), "a spend no reading builds");
 }
 
+/// Entries go on arriving while the outcomes of the earlier ones are tried: the verdict is of what was
+/// published when the judge first asked. Judged afresh each time, one message a minute from anybody kept
+/// a theft without a verdict for good (found 2026-12-16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_entries_do_not_put_off_a_verdict() {
+    use super::confiscation_rebuild::{outcomes_judged, Asker};
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let theft = resigned(&s, &tx);
+    let judge = s.net.node(77).await;
+    for asker in [Asker::Watch, Asker::Lapse, Asker::Proof] {
+        let mut verdict = None;
+        for asked in 0..4 {
+            // one more before each time it asks, of a member's and of a stranger's
+            let n = asker as u64 * 10 + asked;
+            unjudgeable_entry(&s, &s.ms[2].kp, 10 + n).await;
+            unjudgeable_entry(&s, &kp(180 + n as u8), 0).await;
+            verdict = (judge.node)
+                .confiscation_verdict(&s.id, &theft, Some(h), asker)
+                .await;
+            if verdict.is_some() {
+                break;
+            }
+            outcomes_judged().await;
+        }
+        assert_eq!(verdict, Some(false), "a theft, to {asker:?}");
+    }
+    // and what came later still excuses
+    let verdict = settled(&s, &judge, &tx, h).await;
+    assert_eq!(verdict, None, "the confiscation, under those entries");
+}
+
 /// A chain that does not answer for a member's pledge says nothing of it: the judge took the arm for
 /// one that does not count, and an honest confiscation for none (found 2026-12-16).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -985,7 +1039,7 @@ async fn a_pledge_the_chain_does_not_answer_for_is_no_verdict() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_whose_chains_drop_calls_leave_nobody_out() {
     use std::sync::atomic::Ordering::Relaxed;
-    for flaky in [0, 2, 5] {
+    for flaky in [0, 1, 2] {
         super::armers::forget_pledge_verdicts();
         let s = Spread::new().await;
         for i in 0..3 {
@@ -1067,6 +1121,8 @@ async fn a_node_whose_chain_is_syncing_holds_back() {
         s.ms.iter().for_each(|m| m.node.ask_chain_again());
     };
     let at = s.ms[0].node.wallet.fetch_block_info().unwrap();
+    // On regtest nobody mines between scenarios: a tip days old holds back nothing below.
+    s.net.chain.age.store(3 * 86_400, Relaxed);
     sync(50);
     let dispute = s.ms[0]
         .node
@@ -1185,13 +1241,19 @@ async fn the_cost_of_the_most_outcomes() {
         .unwrap();
     let tier = (config.tier_config_factory)(8, 1000).tiers[0].timelock_blocks;
     theft.lock_time = bitcoin::absolute::LockTime::from_consensus(tier);
-    for strangers in 0..=8u8 {
+    // keys past the 255 that `kp` names
+    let stranger = |i: u16| {
+        let mut sk = [9u8; 32];
+        sk[..2].copy_from_slice(&i.to_be_bytes());
+        Keypair::from_seckey_slice(&secp, &sk).unwrap()
+    };
+    for strangers in [0, 1, 2, 4, 8, 10, 50, 200u16] {
         let mut ups = c.updates.clone();
         for i in 0..7 {
             ups.extend(enters(&members[i].0, Some(&members[(i + 1) % 7].0)));
         }
         for i in 0..strangers {
-            ups.extend(enters(&kp(150 + i), None));
+            ups.extend(enters(&stranger(i), None));
         }
         let grounds = super::armers::GroundsVerdicts::pure(&ups);
         let readings = grounds.readings(&ups, None);

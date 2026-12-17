@@ -12,11 +12,11 @@ use deposits_core::manifest_scope::{manifest_scope, NamedArm};
 use deposits_core::messages::LedgerOperation;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
 
+use super::armers::UNREAD;
 use super::armers::{
     collect_armers_until, confiscation_obligations, dispute_last_valid_sequence, required_sats,
     split_at,
 };
-use super::armers::UNREAD;
 use crate::chain_backend::ChainBackend;
 
 /// The relay's updates of `ledger_id` reduced to what the dispute is: the ledger's chain (every
@@ -935,16 +935,24 @@ impl crate::node::Node {
         tx: &Transaction,
         height: Option<u32>,
     ) -> bool {
-        self.confiscation_verdict(ledger_id, tx, height).await == Some(true)
+        self.confiscation_verdict(ledger_id, tx, height, Asker::Watch)
+            .await
+            == Some(true)
     }
 
     /// [`Self::authorised_confiscation_spend`]; `None` when that turns on a ground this node cannot
     /// judge yet (DEP-03 §Grounded arms: a judge of a confiscation then reaches no verdict).
+    ///
+    /// Trying what unjudged grounds can come to takes longer than it takes to publish another entry,
+    /// so it is tried on what was published when `asker` first asked: judged afresh each time, one
+    /// message a minute would have kept a theft without a verdict for good. What has come since can
+    /// still excuse the spend.
     pub(crate) async fn confiscation_verdict(
         &self,
         ledger_id: &str,
         tx: &Transaction,
         height: Option<u32>,
+        asker: Asker,
     ) -> Option<bool> {
         use std::sync::{Mutex, OnceLock};
         static MATCHED: OnceLock<Mutex<std::collections::HashSet<bitcoin::Txid>>> = OnceLock::new();
@@ -964,13 +972,43 @@ impl crate::node::Node {
         if updates.is_empty() {
             return None;
         }
-        let chain = self.wallet.chain_backend();
-        let network = self.wallet.network();
-        let tx = tx.clone();
-        self.judge_with(
-            ledger_id, lid, updates, chain, network, tx, height, txid, matched,
-        )
-        .await
+        let manifests = self.arm_manifests(ledger_id, 1, &updates).await;
+        let first = {
+            let open = open_questions().lock().unwrap();
+            open.get(&(asker, txid))
+                .filter(|q| q.0.elapsed() < GIVEN_UP)
+                .map(|q| q.1.clone())
+        };
+        let now = std::sync::Arc::new((updates, manifests));
+        let mut judged = self
+            .judge_with(lid, &now, tx, height, first.is_none())
+            .await;
+        if let (Some(first), Judged::Unknown(_)) = (&first, judged) {
+            judged = self.judge_with(lid, first, tx, height, true).await;
+        }
+        let mut open = open_questions().lock().unwrap();
+        match judged {
+            Judged::Unknown(Waits::Outcomes) => {
+                // the one longest not asked makes way
+                if open.len() >= 64 && !open.contains_key(&(asker, txid)) {
+                    let oldest = open.iter().min_by_key(|(_, q)| q.0).map(|(k, _)| *k);
+                    open.remove(&oldest.expect("64 are open"));
+                }
+                let asked_on = first.unwrap_or(now);
+                open.insert((asker, txid), (std::time::Instant::now(), asked_on));
+            }
+            _ => {
+                open.remove(&(asker, txid));
+            }
+        }
+        match judged {
+            Judged::Yes => {
+                matched.lock().unwrap().insert(txid);
+                Some(true)
+            }
+            Judged::No => Some(false),
+            Judged::Unknown(_) => None,
+        }
     }
 
     /// Every update a judge reads of `ledger_id`: the relay's, our replica's, and those published
@@ -1081,26 +1119,24 @@ impl crate::node::Node {
     #[allow(clippy::too_many_arguments)]
     async fn judge_with(
         &self,
-        ledger_id: &str,
         lid: [u8; 32],
-        updates: Vec<SignedLedgerUpdate>,
-        chain: std::sync::Arc<dyn ChainBackend>,
-        network: bitcoin::Network,
-        tx: Transaction,
+        published: &Published,
+        tx: &Transaction,
         height: Option<u32>,
-        txid: bitcoin::Txid,
-        matched: &std::sync::Mutex<std::collections::HashSet<bitcoin::Txid>>,
-    ) -> Option<bool> {
+        try_outcomes: bool,
+    ) -> Judged {
+        let (updates, manifests) = published;
+        let (chain, network) = (self.wallet.chain_backend(), self.wallet.network());
+        let (ledger_id, txid, tx) = (hex::encode(lid), tx.compute_txid(), tx.clone());
         // DEP-03 §When the set is final: a DisputeEnter signed above the spend's block takes no
         // part (its grounds are not judged, so they convict nobody).
         // And the spend's own dispute, whatever custody change has followed it (DEP-06 §Phase 4).
-        let updates = before_custody_left(&updates, &tx, height);
+        let updates = before_custody_left(updates, &tx, height);
         let updates = deposits_core::rotation_order::without_enters_above(&updates, height);
         // DEP-03 §Grounded arms: each disputant's grounds, judged here before the rebuild.
         // Boxed: judging a carried vault-spend proof can ask this again for the spend it cites.
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
-        let manifests = self.arm_manifests(ledger_id, 1, &updates).await;
-        let manifests = self.named_disputes(&updates, &manifests, height).await;
+        let manifests = self.named_disputes(&updates, manifests, height).await;
         let id_log = ledger_id.to_string();
         let evidence = {
             // the chain until the spend is six deep, which is as far as a rebuild reads it
@@ -1122,7 +1158,7 @@ impl crate::node::Node {
                             &tx.compute_txid().to_string()[..16],
                             manifests[i].manifest.len()
                         );
-                        return (Some(true), String::new());
+                        return (Judged::Yes, String::new());
                     }
                     Err(e) => {
                         unread |= e.contains(UNREAD);
@@ -1132,15 +1168,23 @@ impl crate::node::Node {
             }
             let why =
                 match rebuild_matching(&*chain, &lid, &updates, network, &tx, height, &grounds) {
-                    Ok(()) => return (Some(true), String::new()),
+                    Ok(()) => return (Judged::Yes, String::new()),
                     Err(e) => e,
                 };
             if unread || why.contains(UNREAD) {
-                return (None, why);
+                return (Judged::Unknown(Waits::Evidence), why);
             }
             // A ground we cannot judge decides it only if the spend is the confiscation one way or
             // the other: no entry keeps a spend no rule builds from being proven.
-            let readings = grounds.readings(&updates, None);
+            // Without a manifest no dispute of more than eight arms is rebuilt (DEP-03 §Arm manifests),
+            // so past eight strangers' there is nothing to try.
+            let strangers = (collect_armers_until(&updates, height).iter())
+                .filter(|a| grounds.unjudged_stranger(&a.key))
+                .count();
+            let readings = match strangers {
+                0..=8 => grounds.readings(&updates, None),
+                _ => Vec::new(),
+            };
             let named: Vec<NamedDispute> = (manifests.iter())
                 .flat_map(|d| {
                     let named: Vec<_> = d.manifest.iter().map(|a| a.0).collect();
@@ -1153,39 +1197,41 @@ impl crate::node::Node {
                 })
                 .collect();
             if readings.is_empty() && named.is_empty() {
-                return (Some(false), why);
+                return (Judged::No, why);
             }
-            let verdict = judge_outcomes(evidence, move || {
+            let verdict = judge_outcomes(evidence, try_outcomes, move || {
                 for r in readings
                     .iter()
                     .map(|g| rebuild_matching(&*chain, &lid, &updates, network, &tx, height, g))
                     .chain(named.iter().map(|d| {
                         let d = std::slice::from_ref(d);
-                        rebuild_matching_manifest(&*chain, &lid, network, &tx, height, d).map(|_| ())
+                        rebuild_matching_manifest(&*chain, &lid, network, &tx, height, d)
+                            .map(|_| ())
                     }))
                 {
                     match r {
-                        Ok(()) => return Some(None),
-                        Err(e) if e.contains(UNREAD) => return None,
+                        Ok(()) => return Judged::Unknown(Waits::Evidence),
+                        Err(e) if e.contains(UNREAD) => return Judged::Unknown(Waits::Outcomes),
                         Err(_) => {}
                     }
                 }
-                Some(Some(false))
+                Judged::No
             });
             (verdict, why)
         })
         .await;
-        let (verdict, why) = verdict.unwrap_or((None, "the judging task failed".into()));
-        if verdict == Some(true) {
-            matched.lock().unwrap().insert(txid);
-        } else {
+        let (verdict, why) = verdict.unwrap_or((
+            Judged::Unknown(Waits::Evidence),
+            "the judging task failed".into(),
+        ));
+        if verdict != Judged::Yes {
             tracing::info!(
                 "spend {} of {}'s vault: {} ({})",
                 &txid.to_string()[..16],
-                &ledger_id[..16.min(ledger_id.len())],
+                &ledger_id[..16],
                 match verdict {
-                    None => "no verdict yet",
-                    Some(_) => "not its confiscation rebuilt from public state",
+                    Judged::No => "not its confiscation rebuilt from public state",
+                    _ => "no verdict yet",
                 },
                 why
             );
@@ -1194,33 +1240,77 @@ impl crate::node::Node {
     }
 }
 
+/// Who asks for a verdict on a spend. Each is answered on what was published when it first asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Asker {
+    /// The vault watch, before its challenge has lapsed.
+    Watch,
+    /// The vault watch, at the lapse.
+    Lapse,
+    /// A proof received.
+    Proof,
+}
+
+/// A ledger's updates and arm manifests, as published when they were read.
+type Published = (Vec<SignedLedgerUpdate>, Vec<Vec<NamedArm>>);
+
+/// How long a question may go unasked before whoever asks it next asks anew.
+const GIVEN_UP: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The questions without a verdict while the outcomes of their grounds are tried: when they were last
+/// asked, and what was published when they first were.
+type Questions = std::collections::HashMap<
+    (Asker, bitcoin::Txid),
+    (std::time::Instant, std::sync::Arc<Published>),
+>;
+fn open_questions() -> &'static std::sync::Mutex<Questions> {
+    static OPEN: std::sync::OnceLock<std::sync::Mutex<Questions>> = std::sync::OnceLock::new();
+    OPEN.get_or_init(Default::default)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judged {
+    Yes,
+    No,
+    Unknown(Waits),
+}
+
+/// What a spend without a verdict waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waits {
+    /// Its outcomes are being tried, or wait to be.
+    Outcomes,
+    /// A ground to be judged, or the chain to answer.
+    Evidence,
+}
+
 /// A spend and what it is judged by.
 type Evidence = (bitcoin::Txid, [u8; 32]);
 
 /// What trying every outcome of the unjudged grounds came to; `None` while it is being tried.
-fn judged() -> &'static std::sync::Mutex<std::collections::HashMap<Evidence, Option<Option<bool>>>> {
-    static JUDGED: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<Evidence, Option<Option<bool>>>>,
-    > = std::sync::OnceLock::new();
+type Tried = std::collections::HashMap<Evidence, Option<Judged>>;
+fn judged() -> &'static std::sync::Mutex<Tried> {
+    static JUDGED: std::sync::OnceLock<std::sync::Mutex<Tried>> = std::sync::OnceLock::new();
     JUDGED.get_or_init(Default::default)
 }
 
 /// The verdict `outcomes` came to for `evidence`, once for all who ask. They are tried on a thread of
-/// their own, one spend at a time: up to 256 rebuilds belong neither in the vault watch nor before an
-/// answer, and until they are done no verdict is a true one. `outcomes` is `None` where the chain did
-/// not answer, and then, or if it fails, the next who asks starts it again.
+/// their own, one spend at a time, if `start` says to: up to 256 rebuilds belong neither in the vault
+/// watch nor before an answer, and until they are done no verdict is a true one. Where they wait on
+/// the chain, or fail, the next who asks starts them again.
 fn judge_outcomes(
     evidence: Evidence,
-    outcomes: impl FnOnce() -> Option<Option<bool>> + Send + 'static,
-) -> Option<bool> {
+    start: bool,
+    outcomes: impl FnOnce() -> Judged + Send + 'static,
+) -> Judged {
+    const TRYING: Judged = Judged::Unknown(Waits::Outcomes);
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let mut known = judged().lock().unwrap();
     if let Some(v) = known.get(&evidence) {
-        return v.flatten();
+        return v.unwrap_or(TRYING);
     }
-    let trying = known.values().filter(|v| v.is_none()).count();
-    if trying >= 64 {
-        return None;
+    if !start || known.values().filter(|v| v.is_none()).count() >= 64 {
+        return TRYING;
     }
     if known.len() > 4096 {
         known.retain(|_, v| v.is_none());
@@ -1233,11 +1323,11 @@ fn judge_outcomes(
         };
         let mut known = judged().lock().unwrap();
         match tried {
-            Ok(Some(v)) => known.insert(evidence, Some(v)),
+            Ok(v) if v != TRYING => known.insert(evidence, Some(v)),
             _ => known.remove(&evidence),
         };
     });
-    None
+    TRYING
 }
 
 /// Wait until nothing is being tried.
@@ -1260,7 +1350,9 @@ fn evidence_digest(
     tip: u32,
 ) -> [u8; 32] {
     let of_grounds = |g: &crate::node::armers::GroundsVerdicts| {
-        let mut judged: Vec<String> = g.by_key.iter().map(|v| format!("{v:?}")).collect();
+        let mut judged: Vec<String> = (g.by_key.iter())
+            .map(|(k, (v, _))| format!("{k} {v:?}"))
+            .collect();
         judged.sort();
         format!("{} {judged:?} {:?}", g.ruleset, g.others)
     };
@@ -1432,7 +1524,11 @@ mod tests {
     fn entry_chains_vector() {
         let text = include_str!("../../tests/vectors/entry_chains.txt");
         let dec = |h: &str| SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
-        let ups: Vec<_> = text.lines().filter_map(|l| l.strip_prefix("update ")).map(dec).collect();
+        let ups: Vec<_> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("update "))
+            .map(dec)
+            .collect();
         let (mut n, mut wrong) = (0, Vec::new());
         for l in text.lines().filter_map(|l| l.strip_prefix("case ")) {
             let w: Vec<&str> = l.split(' ').collect();
