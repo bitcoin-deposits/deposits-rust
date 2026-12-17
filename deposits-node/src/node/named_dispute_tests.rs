@@ -663,3 +663,25 @@ async fn a_strangers_entry_nobody_can_judge_convicts_no_signer() {
         );
     }
 }
+
+/// One seated member that has entered and armed signs a later entry, on a proof nobody can judge,
+/// before the confiscation: the members still confiscate, and a fresh judge excuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_entry_nobody_can_judge_stops_no_confiscation() {
+    for past in [None, Some(10)] {
+        let s = Spread::new().await;
+        for i in 0..3 {
+            s.dispute(i, s.tip).await;
+        }
+        if let Some(past) = past {
+            unjudgeable_entry(&s, &s.ms[2].kp, past).await;
+        }
+        s.mine(1);
+        let (tx, h) = s.confiscate(0).await;
+        let judge = s.net.node(77).await;
+        let excused = judged(&s, &judge, &tx, h).await.0;
+        let convicted = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
+        eprintln!("DBG colluder {past:?}: excused {excused} convicted {convicted}");
+        assert_eq!((excused, convicted), (true, false));
+    }
+}
