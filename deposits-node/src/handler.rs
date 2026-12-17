@@ -428,11 +428,20 @@ pub struct DepositsHandler {
     /// refused a cosign as behind it ("expected seq N" / "Stale: have seq N").
     pub republished_for_refusal: Mutex<HashMap<(String, u64), std::time::Instant>>,
     /// DEP-06 §Spend challenge: updates published (Kind 9112) as answers to challenges of a
-    /// ledger's vault spends, by ledger id.
-    pub spend_answers: Mutex<HashMap<String, Vec<deposits_core::types::SignedLedgerUpdate>>>,
+    /// ledger's vault spends, by ledger id, each with the x-only key that published it.
+    #[allow(clippy::type_complexity)]
+    pub spend_answers:
+        Mutex<HashMap<String, Vec<([u8; 32], deposits_core::types::SignedLedgerUpdate)>>>,
     /// Challenges we answered (ledger id : txid), and when the answer pass last ran.
     pub answered_challenges: Mutex<std::collections::HashSet<String>>,
     pub challenge_answer_pass: Mutex<Option<std::time::Instant>>,
+    /// Per ledger whose quorum lapsed at our tip: a whole read of the relay's updates just past it
+    /// (`(tip, read)`: does it hold the operator's next?), still running when a pass gave it up.
+    #[allow(clippy::type_complexity)]
+    pub lapse_reads: Mutex<HashMap<String, (u64, tokio::task::JoinHandle<Result<bool, String>>)>>,
+    /// Per ledger: the challenges published before this time are read; and those (txid, anchor).
+    #[allow(clippy::type_complexity)]
+    pub challenges_read: Mutex<HashMap<String, (u64, Vec<(Vec<u8>, Vec<u8>)>)>>,
 
     /// Rotation txids already looked up among Kind 9107 events (found or not).
     pub rotation_lookups: Mutex<std::collections::HashSet<bitcoin::Txid>>,
@@ -564,6 +573,7 @@ thread_local! {
 }
 
 impl DepositsHandler {
+
     /// DEP-06 §Spend challenge: the answers published to challenges of `ledger_id`'s spends.
     pub fn spend_answers_for(
         &self,
@@ -573,7 +583,7 @@ impl DepositsHandler {
             .lock()
             .unwrap()
             .get(ledger_id)
-            .cloned()
+            .map(|have| have.iter().map(|(_, u)| u.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -694,6 +704,8 @@ impl DepositsHandler {
             spend_answers: Mutex::new(HashMap::new()),
             answered_challenges: Mutex::new(std::collections::HashSet::new()),
             challenge_answer_pass: Mutex::new(None),
+            challenges_read: Mutex::new(HashMap::new()),
+            lapse_reads: Mutex::new(HashMap::new()),
             rotation_lookups: Mutex::new(std::collections::HashSet::new()),
             scanned_non_conforming: Mutex::new(HashMap::new()),
             last_file_modtimes: Mutex::new(HashMap::new()),
@@ -2492,30 +2504,11 @@ impl DepositsHandler {
         after: u64,
         below: u64,
     ) -> Option<Vec<SignedLedgerUpdate>> {
-        use deposits_core::messages::LedgerOperation;
-        use deposits_core::tlv::TlvDecode;
-        use std::io::BufRead;
-        let ledger_file = data_dir
-            .join("ledgers")
-            .join(format!("{}.jsonl", ledger_id));
-        let reader = std::io::BufReader::new(fs::File::open(&ledger_file).ok()?);
+        let rows = Self::read_persisted_ops_at(data_dir, ledger_id, &[12])?;
         let mut by_seq: std::collections::BTreeMap<u64, SignedLedgerUpdate> = Default::default();
-        for line in reader.lines() {
-            let line = line.ok()?;
-            if !line.starts_with("{\"type\":\"Update\"") || !line.contains(QUORUM_BEGIN_ROW_MARK) {
-                continue;
-            }
-            if let Ok(LedgerLogRow::Update(u)) = serde_json::from_str::<LedgerLogRow>(&line) {
-                if u.sequence_number > after
-                    && u.sequence_number < below
-                    && matches!(
-                        LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::QuorumBegin { .. })
-                    )
-                    && u.verify_authentic().is_ok()
-                {
-                    by_seq.entry(u.sequence_number).or_insert(u);
-                }
+        for u in rows {
+            if u.sequence_number > after && u.sequence_number < below {
+                by_seq.entry(u.sequence_number).or_insert(u);
             }
         }
         Some(by_seq.into_values().collect())
@@ -2549,6 +2542,51 @@ impl DepositsHandler {
         }
         rows.sort_by_key(|u: &SignedLedgerUpdate| u.sequence_number);
         Some(rows)
+    }
+
+    /// The authentic updates of a ledger's persisted log whose operation is one of `ops` (by
+    /// discriminant), in the log's order: one sequential read, decoding only those rows
+    /// ([`QUORUM_BEGIN_ROW_MARK`]).
+    pub fn read_persisted_ops_at(
+        data_dir: &std::path::Path,
+        ledger_id: &str,
+        ops: &[u8],
+    ) -> Option<Vec<SignedLedgerUpdate>> {
+        let log = format!("{}.jsonl", ledger_id);
+        Self::read_persisted_rows_at(&data_dir.join("ledgers").join(log), ops, &[])
+    }
+
+    /// The authentic updates of the log `ledger_file` whose operation is one of `ops`, or whose
+    /// sequence is one of `seqs`.
+    pub fn read_persisted_rows_at(
+        ledger_file: &std::path::Path,
+        ops: &[u8],
+        seqs: &[u64],
+    ) -> Option<Vec<SignedLedgerUpdate>> {
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::tlv::TlvDecode;
+        use std::io::BufRead;
+        let mut marks: Vec<String> =
+            ops.iter().map(|o| format!("\"message\":[0,1,{o},")).collect();
+        marks.extend(seqs.iter().map(|n| format!("\"sequence_number\":{n},")));
+        let reader = std::io::BufReader::new(fs::File::open(ledger_file).ok()?);
+        let mut out = Vec::new();
+        for line in reader.lines() {
+            let line = line.ok()?;
+            if !line.starts_with("{\"type\":\"Update\"") || !marks.iter().any(|m| line.contains(m)) {
+                continue;
+            }
+            if let Ok(LedgerLogRow::Update(u)) = serde_json::from_str::<LedgerLogRow>(&line) {
+                let op = LedgerOperation::tlv_decode(&u.message);
+                if (seqs.contains(&u.sequence_number)
+                    || op.is_ok_and(|o| ops.contains(&o.discriminant())))
+                    && u.verify_authentic().is_ok()
+                {
+                    out.push(u);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// The first `n` updates (sequence 0..n) of a ledger's persisted chain,

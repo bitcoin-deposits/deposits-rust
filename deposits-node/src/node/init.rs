@@ -361,6 +361,7 @@ impl Node {
             parked_fraud_proofs: Mutex::new(Default::default()),
             recent_verified_proofs: Mutex::new(Default::default()),
             pending_fork_publications: Mutex::new(std::collections::HashSet::new()),
+            forks_to_look_for: Mutex::new(std::collections::HashSet::new()),
             pending_dereliction_watches: Mutex::new(HashMap::new()),
             reported_derelictions: Mutex::new(std::collections::HashSet::new()),
             chain_health: Default::default(),

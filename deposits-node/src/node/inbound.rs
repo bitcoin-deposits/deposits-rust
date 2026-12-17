@@ -1817,6 +1817,7 @@ impl Node {
                             .fetch_challenge_answers(
                                 spent_ledger_id,
                                 &self.parties_held(spent_ledger_id),
+                                Some(&hex::encode(tx.compute_txid().to_byte_array())),
                             )
                             .await
                         {
@@ -2094,6 +2095,35 @@ impl Node {
         } else {
             deposits_core::fraud::verify_fraud_broadcast(
                 broadcast,
+                &provider,
+                oracle,
+                &authorizer,
+            )?;
+        }
+
+        // It stands on what we heard. The accused may have entered or armed while we were away: the
+        // relays are asked, to the end, before it is convicted of sitting the dispute out.
+        if let deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. } =
+            &broadcast.proof.evidence
+        {
+            use deposits_core::fraud::LedgerProvider;
+            let mut pool = provider.ledger_forks(&original_proof.ledger_id);
+            let accused = (broadcast.proof.accused.parse::<PublicKey>())
+                .map_err(|e| format!("DisputeDereliction: the accused's key: {e}"))?;
+            let accused = [accused.x_only_public_key().0.serialize()];
+            let acts = self.nostr.fetch_dispute_acts(&original_proof.ledger_id, &accused).await;
+            pool.extend(acts.map_err(|e| {
+                format!("DisputeDereliction: {}who acted: {e}", deposits_core::fraud::NO_VERDICT)
+            })?);
+            let provider = DaemonLedgers {
+                answers_through: grounds_at.unwrap_or(u64::MAX),
+                fork_pool: &pool,
+                sources: &sources,
+                handler: &self.handler,
+                overrides: &overrides,
+            };
+            deposits_core::fraud::verify_fraud_evidence(
+                &broadcast.proof,
                 &provider,
                 oracle,
                 &authorizer,

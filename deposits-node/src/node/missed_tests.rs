@@ -189,7 +189,7 @@ async fn a_member_that_was_down_confiscates_with_everyone() {
     for m in &s.ms {
         assert!(s.excused(m, &tx, h).await);
     }
-    let named = s.ms[0].node.arm_manifests(&s.id, 1, &ups).await;
+    let named = s.ms[0].node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     assert!(named.iter().all(|m| m.len() == 3), "{named:?}");
     assert!(!named.is_empty());
 }
@@ -382,7 +382,7 @@ async fn a_dropped_connection_that_comes_back_misses_nobody() {
     assert_ne!(mark(), "1700000000");
     let (tx, h) = s.confiscate(0).await;
     let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
-    let named = m.node.arm_manifests(&s.id, 1, &ups).await;
+    let named = m.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     assert!(
         !named.is_empty() && named.iter().all(|a| a.len() == 3),
         "{named:?}"

@@ -1,0 +1,120 @@
+{
+ "about": "DEP-06 'A read cut short found nothing out': which of one signer's Challenge Answers (Kind 9112) a judge of `spend` finds. Each answer: created_at `at`, its `x` tag (null: none), the content's txid and updates (indexes of `updates`). `others`: so many newer answers of the same signer's to other spends, each tagged with its own. `found`: the updates the judge holds after its read.",
+ "ledger": "9e8e8c37a53bac77a653d590b783b2508e8ed2fed040a278bf4f4703bbd5d82d",
+ "spend": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+ "signer_secret": "000000000000000000000000000000000000000000000000000000000000141e",
+ "updates": [
+  "ACEC+7ebgEyYvCwMqm53X8hUigwCoLukjOaCvyic2b3XApwCIJ6OjDelO6x3plPVkLeDslCOjtL+0ECieL9PRwO71dgtBAgAAAAAAAAABwYgyjWHWPbSfmz0UnKTeXenSP2IOR22ec7afce/HwBe6HkIAwABPAoEAAAD6AwgvurXeZTPVzNB7Be1i79+s00nEcmTwdl2sSizGI3BgpoUQCVGAtFd5zuN11Q5EVjiuEyvrEk5TCAilDqqzLult1bgKzoSQz8CY9RfF2CjjnmYp0JPY8Vo6PP/InqLmTWc0Lo=",
+  "ACEC+7ebgEyYvCwMqm53X8hUigwCoLukjOaCvyic2b3XApwCIJ6OjDelO6x3plPVkLeDslCOjtL+0ECieL9PRwO71dgtBAgAAAAAAAAACAYgyjWHWPbSfmz0UnKTeXenSP2IOR22ec7afce/HwBe6HkIAwABPAoEAAAD6QwgvurXeZTPVzNB7Be1i79+s00nEcmTwdl2sSizGI3BgpoUQGePjYNklA+DzXbZYVai/QdMNZisSxkI2EyErmvmCtS+VieRjsskx+/riCyJDQlHVunulmvtwkI2/AqlxRtEdk0=",
+  "ACEC+7ebgEyYvCwMqm53X8hUigwCoLukjOaCvyic2b3XApwCIJ6OjDelO6x3plPVkLeDslCOjtL+0ECieL9PRwO71dgtBAgAAAAAAAAACQYgyjWHWPbSfmz0UnKTeXenSP2IOR22ec7afce/HwBe6HkIAwABPAoEAAAD6gwgvurXeZTPVzNB7Be1i79+s00nEcmTwdl2sSizGI3BgpoUQPStywjDENm1JhOb0TDONne1Ml3Q2WDHcjj2t1P3ECdVtg5NqYk4PCcBJzunp46pmDpZ9uqgd6RHKDhUhZR8Mfs="
+ ],
+ "cases": [
+  {
+   "name": "tagged with its spend, below 70 others",
+   "others": 70,
+   "answers": [
+    {
+     "at": 1000,
+     "tag": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "txid": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "updates": [
+      0
+     ]
+    }
+   ],
+   "found": [
+    0
+   ]
+  },
+  {
+   "name": "no tag, below 10 others",
+   "others": 10,
+   "answers": [
+    {
+     "at": 1000,
+     "tag": null,
+     "txid": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "updates": [
+      0
+     ]
+    }
+   ],
+   "found": [
+    0
+   ]
+  },
+  {
+   "name": "another spend's tag, below 10 others: what it answers is its content",
+   "others": 10,
+   "answers": [
+    {
+     "at": 1000,
+     "tag": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+     "txid": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "updates": [
+      0
+     ]
+    }
+   ],
+   "found": [
+    0
+   ]
+  },
+  {
+   "name": "in two parts, both tagged, below 70 others",
+   "others": 70,
+   "answers": [
+    {
+     "at": 1000,
+     "tag": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "txid": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "updates": [
+      0,
+      1
+     ]
+    },
+    {
+     "at": 1001,
+     "tag": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "txid": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "updates": [
+      2
+     ]
+    }
+   ],
+   "found": [
+    0,
+    1,
+    2
+   ]
+  },
+  {
+   "name": "in two parts, the second without its tag, below 10 others",
+   "others": 10,
+   "answers": [
+    {
+     "at": 1000,
+     "tag": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "txid": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "updates": [
+      0,
+      1
+     ]
+    },
+    {
+     "at": 1001,
+     "tag": null,
+     "txid": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+     "updates": [
+      2
+     ]
+    }
+   ],
+   "found": [
+    0,
+    1,
+    2
+   ]
+  }
+ ]
+}

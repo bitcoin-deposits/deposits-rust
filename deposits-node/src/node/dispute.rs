@@ -1092,21 +1092,29 @@ impl Node {
             // who rotated: ref3 held ledger C at 67859 while the relay carried
             // 101369 and C's quorum ran to 8888, and fired every minute. Queue
             // it for gap-fill instead; the replica lane catches it up.
-            let relay_tip = self.relay_tip_seq(&ledger_id, &operator).await;
-            if super::expiry_watch::replica_behind_relay(tip_seq, relay_tip) {
-                tracing::info!(
-                    "Ledger {} looks past quorum_expiry (current block {}) but our replica \
-                     (seq {}) is behind the operator's on the relay ({:?}): not judging it",
-                    ledger_prefix,
-                    current_height,
-                    tip_seq,
-                    relay_tip
-                );
-                self.stale_joined_ledgers
-                    .lock()
-                    .unwrap()
-                    .insert(ledger_id.clone());
-                continue;
+            match self.behind_operator(&ledger_id, &operator, tip_seq).await {
+                Some(false) => {}
+                Some(true) => {
+                    tracing::info!(
+                        "Ledger {} looks past quorum_expiry (current block {}) but our replica \
+                         (seq {}) is behind the operator's on the relay: not judging it",
+                        ledger_prefix,
+                        current_height,
+                        tip_seq
+                    );
+                    self.stale_joined_ledgers.lock().unwrap().insert(ledger_id.clone());
+                    continue;
+                }
+                None => {
+                    tracing::info!(
+                        "Ledger {} looks past quorum_expiry (current block {}) but the relays have \
+                         not finished saying what follows seq {}: asking on",
+                        ledger_prefix,
+                        current_height,
+                        tip_seq
+                    );
+                    continue;
+                }
             }
 
             // Always invoke `auto_arm_for_dispute_with_anchor`; it is

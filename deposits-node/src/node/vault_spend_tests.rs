@@ -378,7 +378,7 @@ async fn a_challenge_of_an_old_rotation_is_answered_from_the_log() {
     let soon = std::time::Duration::from_millis(50);
     let theirs = &other.node.nostr;
     for _ in 0..100 {
-        if !theirs.fetch_spend_challenge_events(kind, &id).await.unwrap().is_empty() {
+        if !theirs.fetch_spend_challenges(&id, None).await.unwrap().0.is_empty() {
             break;
         }
         tokio::time::sleep(soon).await;
@@ -386,7 +386,7 @@ async fn a_challenge_of_an_old_rotation_is_answered_from_the_log() {
     w.m.node.answer_spend_challenges().await;
     let mut answers = Vec::new();
     for _ in 0..100 {
-        answers = theirs.fetch_challenge_answers(&id, &[]).await.unwrap();
+        answers = theirs.fetch_challenge_answers(&id, &[], None).await.unwrap();
         if !answers.is_empty() {
             break;
         }
