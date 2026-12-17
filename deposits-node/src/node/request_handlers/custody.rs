@@ -51,6 +51,12 @@ impl Node {
         if !armed {
             return (false, None, Some("Not armed for this dispute".to_string()));
         }
+        // DEP-05 §"After a late rotation", whatever the proposer says.
+        if self.our_dispute_is_expiry(&request.ledger_id) {
+            if let Some(why) = self.expiry_wait(&request.ledger_id).await {
+                return (false, None, Some(format!("not yet: {why}")));
+            }
+        }
 
         // Per DEP-03 §"Replacement collateral declaration": before
         // signing the confiscation TX, every cosigner verifies that
@@ -610,7 +616,12 @@ impl Node {
                 )
             }
         };
-        match backend.find_spending_tx(&lottery_outpoint, &lottery_spk, confiscation_height) {
+        // Unspent, it has no claim to look for (a search reads every block since).
+        let claim = match backend.is_output_unspent(&confiscation_txid, 0) {
+            Ok(Some(true)) => Ok(None),
+            _ => backend.find_spending_tx(&lottery_outpoint, &lottery_spk, confiscation_height),
+        };
+        match claim {
             Ok(Some(claim_tx)) => {
                 let claim_input = claim_tx
                     .input
@@ -790,7 +801,7 @@ impl Node {
         };
 
         // Our replica as it stood before the QuorumBegin.
-        let (pre, live, applied, snapshot, holds_qb) = {
+        let (upto, live, applied, snapshot) = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let Some(arc) = ledgers.get(&request.ledger_id) else {
                 return refuse("ledger not locally held".into());
@@ -811,20 +822,10 @@ impl Node {
                 .history
                 .last()
                 .is_some_and(|u| u.sequence_number >= qb.sequence_number);
-            // Our replica already took this very QuorumBegin (same operator-signed message).
-            // Its parent may then be another cosignature variant of the same update than the
-            // one the QuorumBegin's previous_hash names (the content hash covers the
-            // cosignatures): the chain was judged when we applied it, not something to judge
-            // again from our copy's hash (signet soak, 2026-10-28: K's rungs refused for good).
-            let holds_qb = l.history.iter().rev().any(|u| {
-                u.sequence_number == qb.sequence_number
-                    && u.operator_signature == qb.operator_signature
-                    && u.message == qb.message
-            });
-            let pre: Vec<deposits_core::types::SignedLedgerUpdate> = l
+            let upto: Vec<deposits_core::types::SignedLedgerUpdate> = l
                 .history
                 .iter()
-                .filter(|u| u.sequence_number < qb.sequence_number)
+                .filter(|u| u.sequence_number <= qb.sequence_number)
                 .cloned()
                 .collect();
             let snapshot = l
@@ -832,14 +833,26 @@ impl Node {
                 .as_ref()
                 .filter(|(seq, _)| *seq == qb.sequence_number)
                 .map(|(_, st)| st.clone());
-            (pre, l.state.clone(), applied, snapshot, holds_qb)
+            (upto, l.state.clone(), applied, snapshot)
         };
         // Disk reads below, outside the ledgers lock. The genesis and the governing QuorumBegin
-        // may have left the capped in-memory history, and so may everything below the QuorumBegin
-        // (signet, 2026-12-16: refs that held B, H and J refused their rungs as "empty replica").
-        let history =
+        // may have left the capped in-memory history, and so may this QuorumBegin and everything
+        // below it (signet, 2026-12-16: refs that held B, H and J refused their rungs as "empty
+        // replica").
+        let mut history =
             self.handler
-                .complete_history_below(&request.ledger_id, qb.sequence_number, pre);
+                .complete_history_below(&request.ledger_id, qb.sequence_number + 1, upto);
+        // Our replica already took this very QuorumBegin (same operator-signed message).
+        // Its parent may then be another cosignature variant of the same update than the
+        // one the QuorumBegin's previous_hash names (the content hash covers the
+        // cosignatures): the chain was judged when we applied it, not something to judge
+        // again from our copy's hash (signet soak, 2026-10-28: K's rungs refused for good).
+        let holds_qb = history.iter().rev().any(|u| {
+            u.sequence_number == qb.sequence_number
+                && u.operator_signature == qb.operator_signature
+                && u.message == qb.message
+        });
+        history.retain(|u| u.sequence_number < qb.sequence_number);
         let state = if !applied {
             live
         } else if let Some(st) = snapshot.or_else(|| {
@@ -1309,6 +1322,9 @@ impl Node {
             qb_reference_feerate,
             qb_collateral_msats,
         ) = latest_qb.ok_or_else(|| "no QuorumBegin observed".to_string())?;
+        if !qb_members.contains(&self.node_id) {
+            return Err("we are not a member of the vault it spends".to_string());
+        }
         let obligations_sats = state.total_deposit_balance() / 1000;
 
         // 6. Lottery participants: the DEP-03 eligibility cut.

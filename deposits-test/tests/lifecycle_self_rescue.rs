@@ -12,7 +12,7 @@
 //! the threshold matching the current lifecycle tier. The operator
 //! invokes `deposits-node quorum repair --yes <ledger>` and lands a
 //! fresh `QuorumBegin` that resets the schedule. Auto-dispute grace
-//! (720 blocks past expiry, the Tier-1 boundary) gives this rescue a
+//! (144 blocks past expiry) gives this rescue a
 //! real wall-clock window before partner cosigners would start their
 //! own confiscation race.
 //!
@@ -379,7 +379,7 @@ fn quorum_repair_succeeds_at_tier0_post_expiry() {
     eprintln!("[sync]  op0 caught up to tip={}", observed_tip);
 
     // ── 7. Sanity: no auto-dispute fork-branches for the victim ──
-    // Grace is 720 blocks past expiry, but the victim is only
+    // Grace is 144 blocks past expiry, but the victim is only
     // 10 blocks past expiry — partner cosigners should be quiet.
     let fork_name_len = victim.len() + 1 + 6 + 1 + 16 + ".jsonl".len();
     for op_idx in 0..10 {

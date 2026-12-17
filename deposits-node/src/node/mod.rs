@@ -451,6 +451,14 @@ struct PendingConfiscation {
     h_c: u32,
 }
 
+/// A confiscation built and signed before the tier that one signature opens.
+struct PreparedConfiscation {
+    prefix: String,
+    /// The first height at which it can be sent.
+    opens: u32,
+    rungs: Vec<bitcoin::Transaction>,
+}
+
 /// A deposits-node node
 pub struct Node {
     /// Our node ID (secp256k1 pubkey)
@@ -698,6 +706,9 @@ pub struct Node {
     kept_manifests: Mutex<Vec<manifests::KeptManifest>>,
     manifests_mended: Mutex<Option<std::time::Instant>>,
 
+    /// Ledger id -> the spend we hold ready for the height at which one signature is enough.
+    prepared_confiscations: Mutex<HashMap<String, PreparedConfiscation>>,
+
     /// Pending `lottery_subset_attest` requests for revealer-subset claims,
     /// keyed by ledger id (see `lottery_recovery`).
     pending_subset_claims: Mutex<HashMap<String, lottery_recovery::PendingSubsetClaim>>,
@@ -763,6 +774,9 @@ pub struct Node {
     /// Rate-limiter for background relay fetches of stale joined ledgers.
     /// Tracks when each ledger was last fetched from relay (30s cooldown per ledger).
     last_relay_fetch_times: Mutex<HashMap<String, std::time::Instant>>,
+
+    /// Blocks past a quorum's expiry before we dispute it ([`expiry_watch::auto_dispute_grace_blocks`]).
+    pub(crate) auto_dispute_grace_blocks: std::sync::atomic::AtomicU32,
     /// When we last asked each joined ledger's operator to publish again what we lack
     /// ([`Node::resync_due`]).
     last_resync_requests: Mutex<HashMap<String, std::time::Instant>>,
@@ -839,9 +853,6 @@ impl Node {
     /// bounds how long one slow request holds up the next.
     pub(crate) const COSIGN_WORKER_BUDGET_SECS: u64 = 10;
 
-    /// Most invalid updates a full reimport excludes before it gives up on a ledger: each one is
-    /// a fork branch (or the tail of one) that fails its state transition.
-    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = deposits_core::chain::MAX_EXCLUSIONS;
     /// Maximum updates re-broadcast per resync request.
     const RESYNC_BATCH_CAP: usize = 500;
 }
@@ -854,6 +865,7 @@ pub mod armers;
 pub mod auto_tasks;
 pub(crate) mod chain_health;
 pub mod confiscation_rebuild;
+pub(crate) mod consent_bounds;
 pub mod coordination;
 pub mod cosign_policy;
 pub mod cosign_restage;
@@ -863,6 +875,8 @@ mod cosign_restage_tests;
 pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
+#[cfg(test)]
+mod expiry_wait_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]

@@ -190,6 +190,69 @@ pub(crate) fn reimport_reached_tip(
             .any(|u| u.sequence_number == local_next_seq && u.operator_id == *operator)
 }
 
+/// The `DisputeAcquire`s a backward reimport walk holds with the whole branch they stand on: each
+/// names a custodian other than `operator`, and every update below it is its author's own, down to
+/// one we hold (`held(sequence)`). With each, that sequence. Anyone can sign such a branch: what it
+/// says is judged by [`crate::Node::walk_reached_winner`].
+///
+/// The update it forks off may be held as another variant: the same operator's signature over the
+/// same `cosign_data` (every field but the signatures, its previous hash included) with other
+/// cosignatures. The branch then counts once the variant it names is here too, which is what the
+/// rebuild connects it by, and judges. (Not the operator's digest: that covers the cosignatures.)
+pub(crate) fn whole_branches<'h>(
+    fetched: &[deposits_core::SignedLedgerUpdate],
+    operator: &bitcoin::secp256k1::PublicKey,
+    held: impl Fn(u64) -> Option<&'h deposits_core::SignedLedgerUpdate>,
+) -> Vec<(super::acquire_binding::NamedClaim, u64)> {
+    let acquires: Vec<_> = fetched
+        .iter()
+        .filter_map(|u| {
+            let (txid, custodian) = super::acquire_binding::acquire_of(u)?;
+            let author = u.operator_id;
+            (custodian != *operator).then_some((
+                u,
+                super::acquire_binding::NamedClaim {
+                    txid,
+                    author,
+                    custodian,
+                },
+            ))
+        })
+        .collect();
+    if acquires.is_empty() {
+        return Vec::new();
+    }
+    let by_hash: std::collections::HashMap<[u8; 32], &deposits_core::SignedLedgerUpdate> =
+        fetched.iter().map(|u| (u.chain_hash(), u)).collect();
+    // A copy with a key's parity byte flipped verifies and has the same chain hash.
+    let x = |k: &bitcoin::secp256k1::PublicKey| k.x_only_public_key().0;
+    acquires
+        .into_iter()
+        .filter_map(|(acquire, claim)| {
+            let mut u = acquire;
+            loop {
+                let below = u.sequence_number.checked_sub(1)?;
+                let ours = held(below);
+                if ours.is_some_and(|o| o.chain_hash() == u.previous_hash) {
+                    return Some((claim, below));
+                }
+                let p = by_hash
+                    .get(&u.previous_hash)
+                    .filter(|p| p.sequence_number == below)?;
+                if ours.is_some_and(|o| {
+                    x(&o.operator_id) == x(&p.operator_id) && o.cosign_data() == p.cosign_data()
+                }) {
+                    return Some((claim, below));
+                }
+                if x(&p.operator_id) != x(&claim.author) {
+                    return None;
+                }
+                u = p;
+            }
+        })
+        .collect()
+}
+
 /// The fetched `DisputeAcquire`s that name a custodian other than `operator`, each with the
 /// vault it is judged against (the latest `QuorumBegin` before it in the fetch, else
 /// `fallback`, our local view's), filtered by `keep`.
@@ -533,11 +596,16 @@ impl Node {
             }
 
             // Sort by sequence, dedup exact copies
-            updates.sort_by_key(|u| (u.sequence_number, u.operator_id.serialize(), u.content_hash));
+            updates.sort_by_key(|u| {
+                let key = (u.sequence_number, u.operator_id.serialize(), u.content_hash);
+                (key, u.operator_signature)
+            });
             updates.dedup_by(|a, b| {
                 a.sequence_number == b.sequence_number
                     && a.operator_id == b.operator_id
                     && a.content_hash == b.content_hash
+                    // the operator's signature is in the chain hash: another is another link
+                    && a.operator_signature == b.operator_signature
             });
 
             // Find LedgerOpen to get metadata
@@ -786,6 +854,110 @@ impl Node {
         (all, newest_ts)
     }
 
+    /// Whether a backward reimport walk of `ledger_id` holds, whole, the branch of a winner that
+    /// custody moved to from `operator`, our replica's. A deposed operator's update at our next
+    /// sequence never comes, so a walk that waited for that one ran to its last page: on signet's
+    /// ledgers, 300 000 updates deep, for longer than it is given, and every member stayed with the
+    /// deposed operator and could consent to no winner's quorum.
+    ///
+    /// The relay's word ends nothing: one and the same acquire has its whole branch here, is not
+    /// one our chain already stands on, and binds on our own chain, under every ruleset, for the
+    /// vault OUR replica names where that branch forks off it. A stranger's acquire, of the winner's
+    /// claim or of one of another lottery, is a page like any other.
+    pub(crate) fn walk_reached_winner(
+        &self,
+        ledger_id: &str,
+        operator: &bitcoin::secp256k1::PublicKey,
+        fetched: &[deposits_core::SignedLedgerUpdate],
+    ) -> bool {
+        let Some(arc) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return false;
+        };
+        let branches = {
+            let l = arc.read().unwrap();
+            let first = l.history.first().map_or(0, |u| u.sequence_number);
+            whole_branches(fetched, operator, |seq| {
+                let u = l.history.get(seq.checked_sub(first)? as usize)?;
+                (u.sequence_number == seq).then_some(u)
+            })
+        };
+        if branches.is_empty() {
+            return false;
+        }
+        self.remember_deep_vault(ledger_id);
+        let claims: Vec<_> = {
+            let l = arc.read().unwrap();
+            let held: std::collections::HashSet<_> =
+                super::acquire_binding::acquires_in(&l.history, usize::MAX, None)
+                    .into_iter()
+                    .map(|a| a.claim)
+                    .collect();
+            branches
+                .into_iter()
+                .filter(|(c, _)| !held.contains(c))
+                .filter_map(|(c, fork)| {
+                    let vault = super::acquire_binding::replica_vault_at(ledger_id, &l, fork)?;
+                    Some((vault, c))
+                })
+                .collect()
+        };
+        super::acquire_binding::note_verdicts(self.wallet.chain_backend().as_ref(), &claims);
+        claims
+            .iter()
+            .any(|(v, c)| super::acquire_binding::binds(v, c))
+    }
+
+    /// Whether `fetched` moves custody of `ledger_id` away from `operator`, its operator as our
+    /// replica `ledger_arc` has it. Under strict-lottery-v8 that asks our chain about the claims
+    /// not yet judged.
+    fn relay_moves_custody_away(
+        &self,
+        ledger_id: &str,
+        ledger_arc: &std::sync::RwLock<deposits_core::Ledger>,
+        operator: &bitcoin::secp256k1::PublicKey,
+        ruleset: &str,
+        fetched: &[deposits_core::SignedLedgerUpdate],
+    ) -> bool {
+        let on_confirm = deposits_core::types::ruleset_acquire_on_confirm(ruleset);
+        // The vault a fetched acquire is judged against when the relay window holds no
+        // QuorumBegin before it: our local view's (the pre-dispute chain).
+        self.remember_deep_vault(ledger_id);
+        let local_vault = {
+            let l = ledger_arc.read().unwrap();
+            super::acquire_binding::replica_vault_at(ledger_id, &l, u64::MAX)
+        };
+        if on_confirm {
+            let pending: Vec<(
+                super::acquire_binding::Vault,
+                super::acquire_binding::NamedClaim,
+            )> = foreign_acquire_claims(fetched, operator, local_vault.clone(), |v, c| {
+                v.is_some_and(|v| super::acquire_binding::pending(v, c))
+            })
+            .into_iter()
+            .filter_map(|(v, c)| Some((v?, c)))
+            .collect();
+            if !pending.is_empty() {
+                super::acquire_binding::note_verdicts(
+                    self.wallet.chain_backend().as_ref(),
+                    &pending,
+                );
+            }
+        }
+        // One our chain already holds moved custody before its present operator's did.
+        let held: std::collections::HashSet<super::acquire_binding::NamedClaim> =
+            super::acquire_binding::acquires_in(
+                &ledger_arc.read().unwrap().history,
+                usize::MAX,
+                None,
+            )
+            .into_iter()
+            .map(|a| a.claim)
+            .collect();
+        acquire_moves_custody_away(fetched, operator, local_vault, on_confirm, |v, c| {
+            !held.contains(c) && super::acquire_binding::binds(v, c)
+        })
+    }
+
     /// Re-import a joined ledger from Nostr, replacing any stale local copy.
     ///
     /// Called when `handle_ledger_update` detects a gap between the local
@@ -938,6 +1110,12 @@ impl Node {
                 break;
             }
 
+            // Nor does the walk go on once it holds the branch of the winner custody moved to.
+            if local_operator.is_some_and(|op| self.walk_reached_winner(ledger_id, &op, &all_fetched))
+            {
+                break;
+            }
+
             // A page with no new events means we've walked the whole chain (or
             // the relay is re-serving the boundary); bail after a few stalls.
             match plan_reimport_page(fresh, page_min_ts, pages, max_pages, &mut stalls) {
@@ -989,16 +1167,9 @@ impl Node {
         };
 
         let mut need_full_reimport = existing.is_none();
-        // The local view a full reimport replaces, put back if the reimport fails: dropping it
-        // first and failing left the ledger absent, so every later attempt began from nothing
-        // (local_tip_seq=0) and a ledger we had held at seq 16 was gone until a restart reloaded
-        // it, only to be dropped again (regtest 50b631f0, 2026-11-06 onward).
-        let mut prior = RestorePriorLedger {
-            ledgers: &self.handler.ledgers,
-            ledger_id,
-            prior: None,
-        };
-        // The DisputeAcquires that view follows, when a full reimport replaces it.
+        // What the local view a full reimport replaces holds, and the DisputeAcquires it follows. The
+        // view stays in place until a chain that may replace it is found (`Held::refuses`).
+        let mut held: Option<Held> = None;
         let mut followed: std::collections::HashSet<[u8; 32]> = Default::default();
 
         if let Some(ledger_arc) = existing {
@@ -1042,49 +1213,12 @@ impl Node {
             // (DEP-06 §Phase 4), as the co-sign policy already reads it: a fork branch's
             // acquire whose claim never confirmed (a phantom, or a loser's) must not drop the
             // main ledger. Ask the chain about the ones not yet known confirmed.
-            let on_confirm = deposits_core::types::ruleset_acquire_on_confirm(&ruleset);
-            // The vault a fetched acquire is judged against when the relay window holds no
-            // QuorumBegin before it: our local view's (the pre-dispute chain).
-            let local_vault = self
-                .get_ledger(ledger_id)
-                .and_then(|l| super::acquire_binding::vault_at(&l.history, u64::MAX));
-            if on_confirm {
-                let pending: Vec<(
-                    super::acquire_binding::Vault,
-                    super::acquire_binding::NamedClaim,
-                )> =
-                    foreign_acquire_claims(
-                        &all_fetched,
-                        &main_chain_operator,
-                        local_vault.clone(),
-                        |v, c| v.is_some_and(|v| crate::node::acquire_binding::pending(v, c)),
-                    )
-                    .into_iter()
-                    .filter_map(|(v, c)| Some((v?, c)))
-                    .collect();
-                if !pending.is_empty() {
-                    crate::node::acquire_binding::note_verdicts(
-                        self.wallet.chain_backend().as_ref(),
-                        &pending,
-                    );
-                }
-            }
-            // One our chain already holds moved custody before its present operator's did.
-            let held: std::collections::HashSet<super::acquire_binding::NamedClaim> =
-                super::acquire_binding::acquires_in(
-                    &ledger_arc.read().unwrap().history,
-                    usize::MAX,
-                    None,
-                )
-                .into_iter()
-                .map(|a| a.claim)
-                .collect();
-            let relay_transfers_custody_away = acquire_moves_custody_away(
-                &all_fetched,
+            let relay_transfers_custody_away = self.relay_moves_custody_away(
+                ledger_id,
+                &ledger_arc,
                 &main_chain_operator,
-                local_vault,
-                on_confirm,
-                |v, c| !held.contains(c) && crate::node::acquire_binding::binds(v, c),
+                &ruleset,
+                &all_fetched,
             );
             let followed_by = || -> std::collections::HashSet<[u8; 32]> {
                 let l = ledger_arc.read().unwrap();
@@ -1106,14 +1240,19 @@ impl Node {
                     .collect()
             };
 
-            // A ledger deeper than the fetch: the part before the winner's branch is the history
-            // we already hold on disk, from its LedgerOpen.
-            if relay_transfers_custody_away && ledger_open_of(&all_fetched, ledger_id).is_none() {
-                let held = {
-                    let h = ledger_arc.read().unwrap().history.clone();
-                    self.handler.complete_history(ledger_id, h)
-                };
-                all_fetched.extend(held);
+            // A fetch is never taken for the whole ledger, though it hold the LedgerOpen: a relay
+            // asked newest first also returns what was republished late, and on signet's F that was
+            // the first 12 423 updates of 722 081, with nothing after them. The rebuild installed
+            // those in place of the replica, in memory and on disk (ref6, 2026-12-15). So what we
+            // hold goes in with it.
+            let whole = || {
+                let h = ledger_arc.read().unwrap().history.clone();
+                self.handler.complete_history(ledger_id, h)
+            };
+            if relay_transfers_custody_away {
+                let ours = whole();
+                held = Some(Held::of(&ours));
+                prefer(ours, &mut all_fetched);
             }
             if relay_transfers_custody_away && ledger_open_of(&all_fetched, ledger_id).is_none() {
                 return Err(Error::Protocol(format!(
@@ -1138,16 +1277,8 @@ impl Node {
                      converge onto the resolved chain",
                     &ledger_id[..16.min(ledger_id.len())],
                 );
-                // Drop our stale pre-dispute view and let the slow path
-                // rebuild from genesis, preferring the resolved branch.
-                // The full history is refetched from the relay below, so
-                // the loser converges onto — never loses — the ledger.
+                // Let the slow path rebuild from genesis, preferring the resolved branch.
                 followed = followed_by();
-                prior.prior = self.handler.ledgers.lock().unwrap().remove(ledger_id);
-                // The chain from genesis replaces this one: rewrite the file.
-                self.handler.forget_persisted(ledger_id);
-                self.cosign_member_cache.lock().unwrap().remove(ledger_id);
-                self.invalidate_joined_ledger_cache();
                 need_full_reimport = true;
             }
 
@@ -1201,17 +1332,14 @@ impl Node {
                 && !follows
             {
                 tracing::warn!(
-                    "Chain break on ledger {}... at seq {} — purging and re-importing from genesis",
+                    "Chain break on ledger {}... at seq {} — rebuilding from genesis",
                     &ledger_id[..16.min(ledger_id.len())],
                     local_next_seq,
                 );
-                // Remove the corrupted ledger so the slow path can rebuild
+                let ours = whole();
+                held = Some(Held::of(&ours));
+                prefer(ours, &mut all_fetched);
                 followed = followed_by();
-                prior.prior = self.handler.ledgers.lock().unwrap().remove(ledger_id);
-                // The chain from genesis replaces this one: rewrite the file.
-                self.handler.forget_persisted(ledger_id);
-                self.cosign_member_cache.lock().unwrap().remove(ledger_id);
-                self.invalidate_joined_ledger_cache();
                 need_full_reimport = true;
             } else {
                 match self
@@ -1258,11 +1386,16 @@ impl Node {
                 all_fetched.len(),
             );
             let mut updates: Vec<deposits_core::SignedLedgerUpdate> = all_fetched;
-            updates.sort_by_key(|u| (u.sequence_number, u.operator_id.serialize(), u.content_hash));
+            updates.sort_by_key(|u| {
+                let key = (u.sequence_number, u.operator_id.serialize(), u.content_hash);
+                (key, u.operator_signature)
+            });
             updates.dedup_by(|a, b| {
                 a.sequence_number == b.sequence_number
                     && a.operator_id == b.operator_id
                     && a.content_hash == b.content_hash
+                    // the operator's signature is in the chain hash: another is another link
+                    && a.operator_signature == b.operator_signature
             });
 
             let ledger_open = ledger_open_of(&updates, ledger_id);
@@ -1334,6 +1467,27 @@ impl Node {
                 filtered.last().map(|u| u.sequence_number).unwrap_or(0),
             );
 
+            if let Some(held) = &held {
+                let acquired = held.first_new_acquire(&filtered);
+                if let Some((Some(vault), claim)) = &acquired {
+                    super::acquire_binding::note_verdicts(
+                        self.wallet.chain_backend().as_ref(),
+                        &[(vault.clone(), *claim)],
+                    );
+                }
+                let binds = |v: &super::acquire_binding::Vault, c: &_| {
+                    super::acquire_binding::binds(v, c)
+                };
+                if let Some(why) = held.refuses(&filtered, acquired, binds) {
+                    tracing::warn!(
+                        "reimport_joined_ledger {}...: not replacing our replica: {}",
+                        &ledger_id[..16.min(ledger_id.len())],
+                        why
+                    );
+                    return Err(Error::Protocol(format!("not replacing our replica: {why}")));
+                }
+            }
+
             let export = LedgerExport::new(
                 ledger_id_bytes,
                 genesis_block,
@@ -1343,9 +1497,14 @@ impl Node {
                 block_height,
             );
 
-            match self.handler.import_ledger(export) {
-                Ok(_) => {
-                    prior.prior = None; // replaced: keep the import
+            let imported = match held {
+                Some(_) => self.handler.replace_ledger(export),
+                None => self.handler.import_ledger(export).map(|_| ()),
+            };
+            match imported {
+                Ok(()) => {
+                    self.cosign_member_cache.lock().unwrap().remove(ledger_id);
+                    self.invalidate_joined_ledger_cache();
                     tracing::info!(
                         "Imported new joined ledger {} ({} updates, tip_seq {} from relay)",
                         &ledger_id[..16],
@@ -1758,6 +1917,8 @@ impl Node {
                 }
             });
         }
+
+        tokio::spawn(Arc::clone(self).watch_one_signature_tiers());
 
         // One-shot startup catch-up: adopt any newer cosigned seqs the relay has
         // for ledgers WE operate (local state may have regressed on restart).
@@ -2195,6 +2356,26 @@ impl Node {
                                     node.drive_vault_watch().await;
                                     node.drive_migration_watch().await;
                                     node.drive_obligation_watch().await;
+                                });
+                            }
+                        }
+                        // On its own: behind the watches above it waited many minutes for its turn
+                        // on a node with long ledgers (signet D, H and J: not once in 17 minutes),
+                        // and a rotation recorded and not executed is the most urgent thing here.
+                        {
+                            static ROTATIONS_RUNNING: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !ROTATIONS_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                let node = Arc::clone(&node);
+                                tokio::spawn(async move {
+                                    struct Done;
+                                    impl Drop for Done {
+                                        fn drop(&mut self) {
+                                            ROTATIONS_RUNNING
+                                                .store(false, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                    let _done = Done;
                                     node.rebroadcast_inflight_rotations().await;
                                 });
                             }
@@ -3158,28 +3339,113 @@ pub(crate) fn relay_fetch_backoff(base: std::time::Duration, failures: u32) -> s
         .min(RELAY_FETCH_MAX_BACKOFF)
 }
 
-/// Puts a ledger's previous in-memory view back when a reimport that dropped it does not
-/// install a replacement (any return before a successful import). Disarmed by taking `prior`.
-struct RestorePriorLedger<'a> {
-    ledgers: &'a std::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Arc<std::sync::RwLock<Ledger>>>,
-    >,
-    ledger_id: &'a str,
-    prior: Option<std::sync::Arc<std::sync::RwLock<Ledger>>>,
+/// `ours` added to `fetched`, in the place of its copies of the same updates: a copy may list the
+/// cosignatures in another order, or carry a key's other parity byte.
+fn prefer(
+    ours: Vec<deposits_core::SignedLedgerUpdate>,
+    fetched: &mut Vec<deposits_core::SignedLedgerUpdate>,
+) {
+    let hashes: std::collections::HashSet<[u8; 32]> = ours.iter().map(|u| u.chain_hash()).collect();
+    fetched.retain(|u| !hashes.contains(&u.chain_hash()));
+    fetched.extend(ours);
 }
 
-impl Drop for RestorePriorLedger<'_> {
-    fn drop(&mut self) {
-        if let Some(prior) = self.prior.take() {
-            let mut ledgers = self.ledgers.lock().unwrap();
-            if !ledgers.contains_key(self.ledger_id) {
-                tracing::warn!(
-                    "reimport of {}... failed; keeping the local view at seq {}",
-                    &self.ledger_id[..16.min(self.ledger_id.len())],
-                    prior.read().unwrap().next_sequence(),
-                );
-                ledgers.insert(self.ledger_id.to_string(), prior);
-            }
+/// What a replica holds, as far as a chain that would replace it is compared with it.
+pub(crate) struct Held {
+    /// (sequence, chain hash), oldest first.
+    chain: Vec<(u64, [u8; 32])>,
+    /// Its `QuorumBegin`s and `DisputeAcquire`s: the vault it had at each sequence.
+    vaults: Vec<deposits_core::SignedLedgerUpdate>,
+}
+
+impl Held {
+    pub(crate) fn of(ours: &[deposits_core::SignedLedgerUpdate]) -> Self {
+        use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE, QUORUM_BEGIN};
+        let about_vault = |u: &&deposits_core::SignedLedgerUpdate| {
+            op_is(&u.message, QUORUM_BEGIN) || op_is(&u.message, DISPUTE_ACQUIRE)
+        };
+        Held {
+            chain: ours
+                .iter()
+                .map(|u| (u.sequence_number, u.chain_hash()))
+                .collect(),
+            vaults: ours.iter().filter(about_vault).cloned().collect(),
+        }
+    }
+
+    /// The last of our sequences `chain` (from genesis) has the same as we do.
+    fn fork_point(&self, chain: &[deposits_core::SignedLedgerUpdate]) -> Option<u64> {
+        let same = |(s, h): &&(u64, [u8; 32])| {
+            chain
+                .get(*s as usize)
+                .is_some_and(|u| u.sequence_number == *s && u.chain_hash() == *h)
+        };
+        self.chain.iter().take_while(same).last().map(|(s, _)| *s)
+    }
+
+    /// The first `DisputeAcquire` of `chain` past where it leaves ours, with OUR vault there.
+    pub(crate) fn first_new_acquire(
+        &self,
+        chain: &[deposits_core::SignedLedgerUpdate],
+    ) -> Option<(
+        Option<super::acquire_binding::Vault>,
+        super::acquire_binding::NamedClaim,
+    )> {
+        let fork = self.fork_point(chain);
+        chain
+            .iter()
+            .filter(|u| fork.is_none_or(|f| u.sequence_number > f))
+            .find_map(|u| {
+                let (txid, custodian) = super::acquire_binding::acquire_of(u)?;
+                let vault = super::acquire_binding::vault_at(&self.vaults, fork?);
+                let author = u.operator_id;
+                Some((
+                    vault,
+                    super::acquire_binding::NamedClaim {
+                        txid,
+                        author,
+                        custodian,
+                    },
+                ))
+            })
+    }
+
+    /// Why `chain` must not take the place of the replica, if it must not. It may when it goes on
+    /// from ours; when custody moved where it leaves ours, by an acquire that `binds` on our own
+    /// vault; or when, custody not moved, it reaches at least as far. `acquired` is
+    /// [`Self::first_new_acquire`].
+    pub(crate) fn refuses(
+        &self,
+        chain: &[deposits_core::SignedLedgerUpdate],
+        acquired: Option<(
+            Option<super::acquire_binding::Vault>,
+            super::acquire_binding::NamedClaim,
+        )>,
+        binds: impl Fn(&super::acquire_binding::Vault, &super::acquire_binding::NamedClaim) -> bool,
+    ) -> Option<String> {
+        let ours = self.chain.last()?.0;
+        let fork = self.fork_point(chain);
+        if fork == Some(ours) {
+            return (chain.last()?.sequence_number == ours)
+                .then(|| format!("nothing beyond the seq {ours} we hold"));
+        }
+        let whole = |(i, u): (usize, &deposits_core::SignedLedgerUpdate)| {
+            u.sequence_number == i as u64
+        };
+        if !chain.iter().enumerate().all(whole) {
+            return Some("the chain found skips sequences".into());
+        }
+        let tip = chain.last().map(|u| u.sequence_number);
+        match acquired {
+            Some((Some(v), c)) if binds(&v, &c) => None,
+            Some((_, c)) => Some(format!(
+                "the acquire by {} past seq {fork:?} does not bind on the vault we hold",
+                c.author
+            )),
+            None if tip >= Some(ours) => None,
+            None => Some(format!(
+                "the chain found ends at seq {tip:?}, ours at {ours}, and custody did not move"
+            )),
         }
     }
 }
@@ -3822,7 +4088,7 @@ mod reimport_branch_tests {
     /// Red team (check-invalid-branch.sh): 20 deeper sibling branches, each validly self-signed
     /// by a STRANGER and starting with an ordinary (non-DisputeEnter) update, chained off the
     /// honest genesis. The walk linked them on previous_hash, each failed validation and cost an
-    /// exclusion, and 17 exhausted REIMPORT_MAX_EXCLUSIONS. With operator continuity none is a
+    /// exclusion, and 17 exhausted the 16 a walk allowed. With operator continuity none is a
     /// candidate: the valid chain comes back from the first walk, with no exclusion.
     #[test]
     fn stranger_branches_are_not_walked() {

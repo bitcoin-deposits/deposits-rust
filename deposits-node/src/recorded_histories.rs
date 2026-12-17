@@ -753,3 +753,21 @@ fn recorded_fork_points() {
         println!("{dir}: {disputed} disputed, {same} the same, {none} with no reading, {arms} arms");
     }
 }
+
+/// How long a member takes to read a long log: whole, and its custody rows.
+/// `RECORDED_LOG=<dir>/ledgers/<id>.jsonl cargo test --release -p deposits-node --lib recorded_log_read -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn recorded_log_read() {
+    let path = std::path::PathBuf::from(std::env::var("RECORDED_LOG").unwrap());
+    let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let dir = path.parent().unwrap().parent().unwrap();
+    for round in 0..2 {
+        let t = std::time::Instant::now();
+        let rows = DepositsHandler::read_persisted_custody_rows_at(dir, &id, u64::MAX).unwrap();
+        println!("round {round}: {} custody rows in {:?}", rows.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        let all = DepositsHandler::read_persisted_history_prefix_at(dir, &id, u64::MAX).unwrap();
+        println!("round {round}: all {} rows in {:?}", all.len(), t.elapsed());
+    }
+}
