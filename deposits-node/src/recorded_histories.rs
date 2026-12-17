@@ -558,3 +558,110 @@ fn recorded_dispute_views() {
         );
     }
 }
+
+/// What DEP-03 §"Where a dispute starts" changes for the recorded disputes. For every recorded
+/// ledger with a dispute, over every update this node holds of it: the reading a builder, a voter
+/// and a judge take first now, against the lowest sequence named, which was the only one. Where the
+/// fork point and the members that may win are the same in both, a confiscation is the same bytes.
+/// A judge also excuses by the old reading, so no verdict turns against a spend either way. Also
+/// the arms that do not lead back to a `DisputeEnter` of their author's, which no reading counts.
+/// `RECORDED=dir:dir cargo test -p deposits-node --lib recorded_fork_points -- --ignored --nocapture`
+#[test]
+#[ignore = "reads the ledger directories named by RECORDED"]
+fn recorded_fork_points() {
+    use deposits_core::fork_support::{dispute_readings, Reading};
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvDecode;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    let op = |u: &SignedLedgerUpdate| LedgerOperation::tlv_decode(&u.message).ok();
+    let is_enter =
+        |u: &SignedLedgerUpdate| matches!(op(u), Some(LedgerOperation::DisputeEnter { .. }));
+    let short = |h: &[u8]| hex::encode(&h[..4]);
+    for dir in std::env::var("RECORDED").unwrap().split(':') {
+        let mut by_ledger: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
+        for p in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()) {
+            if p.extension().is_some_and(|e| e == "jsonl") {
+                let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+                let id = stem.chars().take(64).collect();
+                by_ledger.entry(id).or_default().push(p);
+            }
+        }
+        let (mut disputed, mut same, mut none, mut arms) = (0, 0, 0, 0);
+        for (id, paths) in by_ledger.into_iter().filter(|(_, p)| p.len() > 1) {
+            let mut seen = HashSet::new();
+            let mut updates = Vec::new();
+            for p in &paths {
+                let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+                let l = DepositsHandler::load_ledger_log(&stem, p, false);
+                for u in l.map(|l| l.history).unwrap_or_default() {
+                    if seen.insert((u.operator_id.serialize(), u.chain_hash())) {
+                        updates.push(u);
+                    }
+                }
+            }
+            if !updates.iter().any(is_enter) {
+                continue;
+            }
+            disputed += 1;
+            let by_hash: HashMap<[u8; 32], &SignedLedgerUpdate> =
+                updates.iter().map(|u| (u.chain_hash(), u)).collect();
+            for arm in &updates {
+                if !matches!(op(arm), Some(LedgerOperation::DisputeArmed { .. })) {
+                    continue;
+                }
+                arms += 1;
+                let mut at = arm;
+                while !is_enter(at) {
+                    match by_hash.get(&at.previous_hash) {
+                        Some(p) if p.operator_id == arm.operator_id => at = p,
+                        p => {
+                            println!(
+                                "  {} arm of {} at {} stops at {} {:?}, before it {}",
+                                &id[..16],
+                                short(&arm.operator_id.serialize()),
+                                arm.sequence_number,
+                                at.sequence_number,
+                                op(at).map(|o| o.discriminant()),
+                                p.map_or("nothing held".into(), |p| format!(
+                                    "an update of {} at {}",
+                                    short(&p.operator_id.serialize()),
+                                    p.sequence_number
+                                )),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            let readings = dispute_readings(&updates, None, None).unwrap_or_default();
+            let (Some(now), Some(was)) =
+                (readings.first(), readings.iter().find(|r| !r.supported))
+            else {
+                none += 1;
+                println!("  {} no reading", &id[..16]);
+                continue;
+            };
+            let who = |r: &Reading| -> BTreeSet<String> {
+                let enters = r.updates.iter().filter(|u| is_enter(u));
+                enters.map(|u| short(&u.operator_id.serialize())).collect()
+            };
+            if now.fork == was.fork && who(now) == who(was) {
+                same += 1;
+                continue;
+            }
+            println!(
+                "  {} was {} {} {:?}; now {} {} {:?} supported {} ({} readings)",
+                &id[..16],
+                was.fork.0,
+                short(&was.fork.1),
+                who(was),
+                now.fork.0,
+                short(&now.fork.1),
+                who(now),
+                now.supported,
+                readings.len()
+            );
+        }
+        println!("{dir}: {disputed} disputed, {same} the same, {none} with no reading, {arms} arms");
+    }
+}
