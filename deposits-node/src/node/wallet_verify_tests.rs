@@ -67,6 +67,10 @@ fn open(seed: u8) -> LedgerOperation {
 
 /// The payer's signed lock of `AMOUNT` to us behind our hash; `nonce` tells one from another.
 fn lock(nonce: u8) -> LedgerOperation {
+    lock_until(nonce, 900)
+}
+
+fn lock_until(nonce: u8, timeout_height: u32) -> LedgerOperation {
     let op = LedgerOperation::TransferLock {
         transfer_nonce: [nonce; 32],
         source_deposit_id: deposit(PAYER),
@@ -74,7 +78,7 @@ fn lock(nonce: u8) -> LedgerOperation {
         amount: AMOUNT,
         fee: 0,
         completion_script: format!("sha256({})", hash()),
-        timeout_height: 900,
+        timeout_height,
         transfer_id: [nonce; 32],
         nonce: nonce as u64,
         expiry: 100,
@@ -1350,4 +1354,135 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
         };
         assert_eq!(of(&rows), of(&c.updates));
     }
+}
+
+/// The height a wallet signs at is the chain's and its operator's, never a stranger's. It was the
+/// newest price event's, which anyone can publish: the expiry came from it, or was "for ever".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_stranger_sets_the_height_a_wallet_signs_at() {
+    use deposits_wallet::wallet_cli::{clock, clock::Clock};
+    let net = TestNet::new(100).await;
+    let c = funded(&net);
+    publish_old(&net, &c.updates).await;
+    let w = wallet(&net).await;
+    let stranger = publisher(&net).await;
+    stranger.publish_price(50_000.0, 4_000_000).await.unwrap();
+    let ad = |height: u32| -> crate::nostr::LedgerAdvertisement {
+        serde_json::from_value(serde_json::json!({
+            "ledger_id": id(&c), "operator_pubkey": kp(OP).public_key().to_string(),
+            "reserves_address": "", "annual_fee_bps": 0, "deposit_fee_bps": 0, "withdrawal_fee_bps": 0,
+            "invoice_fee_bps": 0, "fee_period_blocks": 0, "min_deposit_msats": 0, "max_deposit_msats": 0,
+            "reserves_amount_msats": 0, "network": "regtest",
+            "current_block": height,
+        }))
+        .unwrap()
+    };
+    (stranger.publish_ledger_advertisement(&ad(4_000_000)).await).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // The operator says nothing: the newest update's height.
+    let at = clock(&w, &id(&c), &deposit(US)).await.unwrap();
+    let end = LedgerView::of(&id(&c), &c.updates).verified().unwrap().state.quorum_expiry;
+    let expiry = |tip: u32| (tip + 144).min(end.unwrap_or(u32::MAX));
+    assert_eq!(at, Clock { tip: 31, op_expiry: expiry(31) });
+
+    // The operator's own advertisement is past it.
+    let operator = crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()])
+        .await
+        .unwrap();
+    (operator.publish_ledger_advertisement(&ad(60)).await).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let at = clock(&w, &id(&c), &deposit(US)).await.unwrap();
+    assert_eq!(at, Clock { tip: 60, op_expiry: expiry(60) });
+}
+
+/// Why the height matters: what was signed under a false one is refused today and taken later, by
+/// whoever kept the request; and at once where the quorum recorded no window.
+#[test]
+fn an_expiry_far_off_is_a_payment_held_over_the_wallet() {
+    use deposits_core::types::expiry_window_refusal;
+    let mut op = lock(1);
+    if let LedgerOperation::TransferLock { expiry, .. } = &mut op {
+        *expiry = 5000;
+    }
+    assert!(expiry_window_refusal(&op, Some(1008), 100).is_some());
+    assert!(expiry_window_refusal(&op, Some(1008), 3992).is_none());
+    assert!(expiry_window_refusal(&op, None, 100).is_none());
+}
+
+/// A lock that lapses in a few blocks is not revealed against, whatever height anyone names: the
+/// chain that shows the lock shows how late it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lock_about_to_lapse_releases_no_preimage() {
+    let net = TestNet::new(100).await;
+    let c = funded(&net);
+    let m = members();
+    let mut late = c.clone();
+    late.push(&kp(OP), lock_until(1, 37), 32, &[&m[0], &m[1]]);
+    let mut early = c.clone();
+    early.push(&kp(OP), lock_until(1, 38), 32, &[&m[0], &m[1]]);
+    let t = |c: &Chain| {
+        let view = LedgerView::of(&id(c), &c.updates);
+        view.pending_lock(|t| view.lasts(t))
+    };
+    assert_eq!((t(&late), t(&early)), (None, Some([1; 32])));
+    publish_old(&net, &late.updates).await;
+    let w = wallet(&net).await;
+    assert!(watch_for_lock(&w, &id(&c), &hash(), deposit(US), AMOUNT, 0, 3).await.is_err());
+}
+
+/// A payment nobody answered for ends as one of paid or not paid, off the verified chain alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_became_of_a_payment() {
+    use deposits_wallet::wallet_cli::sent::{Outcome, Sent};
+    let net = TestNet::new(100).await;
+    let base = funded(&net);
+    let m = members();
+    let sent = |secret| Sent {
+        ledger: id(&base),
+        deposit: hex::encode(deposit(PAYER)),
+        nonce: 1,
+        at: 0,
+        expiry: 100,
+        what: String::new(),
+        secret,
+    };
+    let says = |c: &Chain| {
+        let view = LedgerView::of(&id(c), &c.updates);
+        (sent(false).outcome(&view), sent(true).outcome(&view))
+    };
+    let mut c = base.clone();
+    let push = |c: &mut Chain, op, height| c.push(&kp(OP), op, height, &[&m[0], &m[1]]);
+    use Outcome::*;
+    // Not there: it may still be taken, until it has expired. One we told nobody how to complete is
+    // not paid either way.
+    assert!(matches!(says(&c), (Open(_), NotPaid(_))), "{:?}", says(&c));
+    // Another payment of the same deposit is not it.
+    push(&mut c, lock(2), 32);
+    assert!(matches!(says(&c), (Open(_), NotPaid(_))), "{:?}", says(&c));
+    let mut gone = base.clone();
+    push(&mut gone, open(42), 106);
+    assert!(matches!(says(&gone), (Open(_), NotPaid(_))), "{:?}", says(&gone));
+    push(&mut gone, open(43), 107);
+    assert!(matches!(says(&gone), (NotPaid(_), NotPaid(_))), "{:?}", says(&gone));
+
+    let mut c = base.clone();
+    push(&mut c, lock(1), 32);
+    assert!(matches!(says(&c), (Open(_), NotPaid(_))), "{:?}", says(&c));
+    let complete = LedgerOperation::TransferComplete {
+        transfer_id: [1; 32],
+        script_witness: DescriptorWitness {
+            stack: vec![PREIMAGE.to_vec()],
+        },
+        commitment: after(1_000_000 - AMOUNT, 0),
+        dest_commitment: after(AMOUNT, 0),
+    };
+    // A stranger's word that it was completed is nobody's.
+    let mut strangers = c.clone();
+    strangers.push(&kp(66), complete.clone(), 33, &[]);
+    assert!(matches!(says(&strangers), (Open(_), NotPaid(_))));
+    push(&mut c, complete, 33);
+    assert_eq!(says(&c), (Paid, Paid));
+    // Nothing is said of a chain that could not be read.
+    let unread = LedgerView::of(&id(&base), &base.updates[1..]);
+    assert!(matches!(sent(true).outcome(&unread), Open(_)));
 }

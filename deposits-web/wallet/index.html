@@ -1139,15 +1139,48 @@ let pendingRequests = new Map(); // eventId -> {resolve, reject, timeout}
 window._ledgerRelays = {};
 let cachedBlockHeight = 0; // updated during sync
 
-// DEP-05 §Operation expiry window: the block up to which an operation signed now holds. A ledger takes
-// none whose expiry is further off than its quorum's window (1,008 blocks by default).
-async function opExpiryNow() {
-  if (!cachedBlockHeight) await syncAll();
-  if (!cachedBlockHeight) {
-    log('Block height unknown: nothing signed. Refresh the balances and try again.', 'error');
-    throw new Error('block height unknown');
+// What block it is, for what is signed. An operation carries the height it expires at, and one signed
+// under too high a height is not merely refused: the ledger takes it once its window comes to reach
+// that expiry, so whoever kept the request of a payment that "failed" could have it carried out months
+// later. So a height is taken only from the ledger's own operator (`told`), never from another ledger's
+// or a stranger; where the ledger's chain was read, its newest update (`seen`) is a floor and the end
+// of its quorum's term (`end`) a ceiling. With no height nothing is signed. (0, null: not known.)
+// The command-line wallet's rule, deposits-wallet's clock.rs.
+function signingClock({ seen = 0, told = 0, end = null }) {
+  const tip = Math.max(seen, told);
+  if (!tip) return { why: 'nothing signed: the block height is not known. Refresh the balances and try again.' };
+  if (end !== null && tip >= end) {
+    return { why: `nothing signed: the ledger's quorum ended at block ${end} and it is block ${tip}. It takes no payment until its operator seats a quorum again.` };
   }
-  return cachedBlockHeight + 144;
+  return { tip, opExpiry: end === null ? tip + 144 : Math.min(tip + 144, end) };
+}
+
+// The height each ledger's own operator last gave: ledger_id -> { height, at }.
+const ledgerHeights = {};
+
+// Keep the height an answer about `ledgerId` carried, if the answer was its operator's.
+async function heardHeight(ledgerId, height) {
+  if (!Number.isInteger(height) || height <= 0 || !await ledgerResponders(ledgerId)) return;
+  ledgerHeights[ledgerId] = { height, at: Date.now() };
+  cachedBlockHeight = height;
+}
+
+// { tip, opExpiry } for what is signed for `ledgerId` now; throws, saying why, when nothing may be.
+async function clockFor(ledgerId) {
+  const who = await ledgerResponders(ledgerId);
+  if (!(Date.now() - ledgerHeights[ledgerId]?.at < 600000)) {
+    const ours = state.deposits.find(d => d.ledger_id === ledgerId && depositIdentity(d));
+    if (who && ours) {
+      try {
+        const r = await sendRequest(ledgerId, 'balance_query', { deposit_id: depositIdentity(ours).depositIdHex }, 10000);
+        await heardHeight(ledgerId, (r.result || r).block_height);
+      } catch (e) { log(`The operator gave no block height: ${e.message}`, 'warning'); }
+    }
+  }
+  const told = who ? Math.max(ledgerHeights[ledgerId]?.height || 0, who.ad?.current_block || 0) : 0;
+  const clock = signingClock({ told, seen: who?.height, end: who?.expiry });
+  if (clock.why) { log(clock.why, 'error'); throw new Error(clock.why); }
+  return clock;
 }
 
 function saveState() {
@@ -2553,10 +2586,8 @@ if (localStorage.getItem('deposits-balance-visible') === '0' && !localStorage.ge
 let balanceVisible = balanceMode !== 'hidden';
 
 // Price oracle — fetch from Nostr Kind 39101 events published by operators.
-// The same event also carries the publishing operator's chain tip so the
-// wallet can do quorum-freshness checks without polling another source.
+// Anyone can publish one: it is shown, and nothing is signed or decided by it.
 let btcPriceUsd = 0;
-let btcChainTip = 0;
 
 async function fetchPrice() {
   try {
@@ -2567,9 +2598,6 @@ async function fetchPrice() {
     const newest = events.reduce((best, ev) => ev.created_at > best.created_at ? ev : best, events[0]);
     const data = JSON.parse(newest.content);
     if (data.price > 0) btcPriceUsd = data.price;
-    if (Number.isFinite(data.block_height) && data.block_height > 0) {
-      btcChainTip = data.block_height;
-    }
   } catch {}
 }
 
@@ -2865,7 +2893,6 @@ window.doAutoSpread = async function() {
 
   // Sync balances first
   await syncAll();
-  if (cachedBlockHeight === 0) { log('Block height unknown — sync failed', 'error'); return; }
 
   // Find funded deposits
   const funded = state.deposits.filter(d => (d.amount_sats || 0) > 0);
@@ -2968,7 +2995,7 @@ window.doAutoSpread = async function() {
       const pubkey = getCompressedPubkey(secretKey);
       const depositId = computeDepositId(pubkey);
       const opNonce = dep17.freshOpNonce();
-      const opExpiry = await opExpiryNow();
+      const { opExpiry } = await clockFor(source.ledger_id);
       const witness = dep17.signOpAsWitness(
         dep17.buildInvoiceLockOp({
           deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -3009,7 +3036,6 @@ window.doAutoSpread = async function() {
 
 window.doRebalance = async function() {
   await syncAll();
-  if (cachedBlockHeight === 0) { log('Block height unknown — sync failed', 'error'); return; }
 
   const deposits = state.deposits.filter(d => d.amount_sats !== undefined);
   if (deposits.length < 2) { log('Need at least 2 deposits to rebalance', 'error'); return; }
@@ -3066,7 +3092,7 @@ window.doRebalance = async function() {
       const pubkey = getCompressedPubkey(secretKey);
       const depositId = computeDepositId(pubkey);
       const opNonce = dep17.freshOpNonce();
-      const opExpiry = await opExpiryNow();
+      const { opExpiry } = await clockFor(source.ledger_id);
       const witness = dep17.signOpAsWitness(
         dep17.buildInvoiceLockOp({
           deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -3405,9 +3431,8 @@ window.doWalletTransfer = async function() {
   const amountMsats = amount * 1000;
   const fee = await ledgerTransferFee(deposit.ledger_id, amountMsats);
 
-  await syncAll();
-  if (cachedBlockHeight === 0) { log('Block height unknown — sync failed', 'error'); return; }
-  const timeout = cachedBlockHeight + 144; // ~1 day
+  const { tip } = await clockFor(deposit.ledger_id);
+  const timeout = tip + 144; // ~1 day
   const completionScript_hash = new Uint8Array(32);
   crypto.getRandomValues(completionScript_hash);
   const preimage = new Uint8Array(32);
@@ -3426,7 +3451,7 @@ window.doWalletTransfer = async function() {
   const transferId = new Uint8Array(32);
   crypto.getRandomValues(transferId);
   const opNonce = dep17.freshOpNonce();
-  const opExpiry = await opExpiryNow();
+  const { opExpiry } = await clockFor(deposit.ledger_id);
 
   const witness = dep17.signOpAsWitness(
     dep17.buildTransferLockOp({
@@ -3700,7 +3725,7 @@ window.doWalletPayInvoice = async function() {
     const pubkey = getCompressedPubkey(secretKey);
     const depositId = computeDepositId(pubkey);
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = await opExpiryNow();
+    const { opExpiry } = await clockFor(deposit.ledger_id);
     const witness = dep17.signOpAsWitness(
       dep17.buildInvoiceLockOp({
         deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -3751,7 +3776,7 @@ window.doWalletWithdraw = async function() {
     crypto.getRandomValues(withdrawalId);
     const feeSats = 500;
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = await opExpiryNow();
+    const { opExpiry } = await clockFor(deposit.ledger_id);
     const witness = dep17.signOpAsWitness(
       dep17.buildOnchainLockOp({
         deposit_id: depositId,
@@ -3930,7 +3955,7 @@ async function syncAll() {
         if (locked > 0) deposit.locked_sats = locked;
         else delete deposit.locked_sats;
         if (balMsats > 0 && deposit.status === 'pending') deposit.status = 'funded';
-        if (r.block_height) cachedBlockHeight = r.block_height;
+        await heardHeight(deposit.ledger_id, r.block_height);
         updated = true;
         log(`  ${deposit.alias}: ₿${available}${locked > 0 ? ` (${locked} locked)` : ''}`);
       } else {
@@ -4265,7 +4290,7 @@ window.doWithdraw = async function() {
     crypto.getRandomValues(withdrawalId);
     const feeSats = 500;
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = await opExpiryNow();
+    const { opExpiry } = await clockFor(selectedDeposit.ledger_id);
 
     const witness = dep17.signOpAsWitness(
       dep17.buildOnchainLockOp({
@@ -4508,7 +4533,7 @@ window.doPayInvoiceSubmit = async function() {
     const depositId = computeDepositId(pubkey);
 
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = await opExpiryNow();
+    const { opExpiry } = await clockFor(selectedDeposit.ledger_id);
     const witness = dep17.signOpAsWitness(
       dep17.buildInvoiceLockOp({
         deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -4629,9 +4654,8 @@ window.doTransferLock = async function() {
   const timeoutBlocks = parseInt(document.getElementById('transfer-timeout').value);
 
   if (!amountSats || !destHex || !timeoutBlocks) { log('Missing required fields', 'error'); return; }
-  await syncAll();
-  if (cachedBlockHeight === 0) { log('Block height unknown — sync failed', 'error'); return; }
-  const timeout = cachedBlockHeight + timeoutBlocks;
+  const { tip } = await clockFor(deposit.ledger_id);
+  const timeout = tip + timeoutBlocks;
   if (destHex.length !== 32) { log('Destination deposit ID must be 32 hex chars', 'error'); return; }
 
   const amountMsats = amountSats * 1000;
@@ -4660,7 +4684,7 @@ window.doTransferLock = async function() {
     const transferId = new Uint8Array(32);
     crypto.getRandomValues(transferId);
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = await opExpiryNow();
+    const { opExpiry } = await clockFor(deposit.ledger_id);
 
     const witness = dep17.signOpAsWitness(
       dep17.buildTransferLockOp({
@@ -4902,9 +4926,8 @@ window.doRoutedTransfer = async function() {
 
     // Step 3: Lock transfer to agent's deposit
     setProgress('3/5 Locking transfer to agent...');
-    await syncAll();
-    if (cachedBlockHeight === 0) throw new Error('Block height unknown');
-    const timeout = cachedBlockHeight + 288; // ~2 days
+    const { tip } = await clockFor(fromDep.ledger_id);
+    const timeout = tip + 288; // ~2 days
 
     const fromKeyIndex = fromDep.key_index || 0;
     const fromSecretKey = deriveSecretKey(state.seed, fromKeyIndex);
@@ -4924,7 +4947,7 @@ window.doRoutedTransfer = async function() {
       : 2000; // fallback: 2 sats
 
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = await opExpiryNow();
+    const { opExpiry } = await clockFor(fromDep.ledger_id);
     const agentDepositId = hexToBytes(agentDepositIdHex);
     const witness = dep17.signOpAsWitness(
       dep17.buildTransferLockOp({
@@ -5211,17 +5234,7 @@ async function bridgePayInvoice(deposit, bolt11, bridge) {
   // Operator transfer fee (separate from the bridge's service fee).
   const fee = await ledgerTransferFee(deposit.ledger_id, lockMsats);
 
-  // Chain tip: prefer the operator's advertised current_block (same
-  // source the CLI uses) — syncAll can early-return while a connect-time
-  // sync is still in flight, leaving cachedBlockHeight at 0.
-  let tip = 0;
-  try {
-    const adEvents = await fetchEvents(
-      { kinds: [39100], '#d': [deposit.ledger_id, ledgerTag(deposit.ledger_id)] }, 5000);
-    if (adEvents.length > 0) tip = JSON.parse(adEvents[0].content).current_block || 0;
-  } catch {}
-  if (!tip) { await syncAll(); tip = cachedBlockHeight; }
-  if (!tip) throw new Error('Chain tip unknown — no advertisement and sync failed');
+  const { tip } = await clockFor(deposit.ledger_id);
   // The bridge refuses locks closing sooner than its window past the LN
   // tip; pad so propagation cannot undercut it.
   const timeout = tip + minWindow + 12;
@@ -5235,7 +5248,7 @@ async function bridgePayInvoice(deposit, bolt11, bridge) {
   const transferId = new Uint8Array(32);
   crypto.getRandomValues(transferId);
   const opNonce = dep17.freshOpNonce();
-  const opExpiry = await opExpiryNow();
+  const { opExpiry } = await clockFor(deposit.ledger_id);
 
   const witness = dep17.signOpAsWitness(
     dep17.buildTransferLockOp({

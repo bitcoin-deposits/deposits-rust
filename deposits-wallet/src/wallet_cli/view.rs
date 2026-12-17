@@ -257,6 +257,20 @@ impl LedgerView {
         })
     }
 
+    /// The height of the newest update of its verified chain, 0 when unverified. Its quorum signs none
+    /// but near the tip, so the true tip is there or past it.
+    pub fn height(&self) -> u32 {
+        (self.verified())
+            .and_then(|l| l.history.last())
+            .map_or(0, |u| u.block_height)
+    }
+
+    /// Whether lock `t`, of this chain, stays open long enough to act on. The chain shows the lock, so
+    /// its height is not behind the block the lock was made at: no one's word on the tip is needed.
+    pub fn lasts(&self, t: &deposits_core::types::PendingTransfer) -> bool {
+        t.timeout_height >= (self.height()).saturating_add(super::locks::LEG2_MIN_BLOCKS_LEFT)
+    }
+
     /// "verified through seq N", or why not.
     pub fn standing(&self) -> String {
         match &self.ledger {

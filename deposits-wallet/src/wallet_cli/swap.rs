@@ -23,19 +23,6 @@ fn default_operator_fee(amount_msats: u64) -> u64 {
         .saturating_add(amount_msats.saturating_mul(sched.rate_bps as u64) / 10_000)
 }
 
-async fn current_block_for(
-    transport: &deposits_nostr::NostrTransport,
-    ledger_id: &str,
-) -> Result<u32, Box<dyn std::error::Error>> {
-    let ad = super::operator_ad(transport, ledger_id)
-        .await?
-        .ok_or_else(|| format!("No advertisement for {}", &ledger_id[..16]))?;
-    if ad.current_block == 0 {
-        return Err("Operator does not advertise current_block".into());
-    }
-    Ok(ad.current_block)
-}
-
 /// Configure the transport's response filter to cover both swap legs.
 /// Must be called BEFORE any send_ledger_request on either ledger — the
 /// response subscription is set up lazily on the first call and is pinned
@@ -62,6 +49,7 @@ async fn submit_transfer_lock(
     operator_fee_msats: u64,
     completion_script: &str,
     timeout_height: u32,
+    op_expiry: u32,
 ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     use bitcoin::secp256k1::rand::rngs::OsRng;
     use bitcoin::secp256k1::rand::RngCore;
@@ -72,8 +60,6 @@ async fn submit_transfer_lock(
     OsRng.fill_bytes(&mut transfer_id);
 
     let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip (from the price feed) + margin; legacy u32::MAX only if unknown.
-    let op_expiry = transport.current_op_expiry().await;
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
         transfer_nonce,
         source_deposit_id,
@@ -97,6 +83,12 @@ async fn submit_transfer_lock(
         _ => unreachable!("sign_op preserves variant"),
     };
 
+    super::sent::Sent::keep(
+        ledger_id,
+        &signed,
+        format!("swap leg of {amount_msats} msats"),
+        false,
+    )?;
     let params = serde_json::json!({
         "transfer_nonce": hex::encode(transfer_nonce),
         "source_deposit_id": hex::encode(source_deposit_id),
@@ -176,7 +168,7 @@ pub async fn watch_for_lock(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
     let mut view = super::ledger_view(transport, ledger_id).await;
     loop {
-        let lock = view.pending_lock(|t| agreed.accepts(t));
+        let lock = view.pending_lock(|t| agreed.accepts(t) && view.lasts(t));
         if let Some(transfer_id) = lock {
             return Ok(transfer_id);
         }
@@ -842,8 +834,9 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         recv_deposit_id,
         amount_msats,
         // as agreed, less a dozen blocks for the time the maker took to lock
-        current_block_for(&transport, &ad.source_ledger)
+        super::clock(&transport, &ad.source_ledger, &recv_deposit_id)
             .await?
+            .tip
             .saturating_add(resp.timeout_left_blocks.saturating_sub(SWAP_TIMEOUT_SLACK)),
         120,
     )
@@ -858,8 +851,8 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     );
     let right_amount = amount_msats.saturating_add(resp.fee_msats);
     let right_operator_fee = default_operator_fee(right_amount);
-    let right_block = current_block_for(&transport, &from_ledger).await?;
-    let right_timeout = right_block.saturating_add(resp.timeout_right_blocks);
+    let clock = super::clock(&transport, &from_ledger, &from_deposit_id).await?;
+    let right_timeout = clock.tip.saturating_add(resp.timeout_right_blocks);
 
     let hash_hex = hex::encode(hash.as_byte_array());
     let completion_script = format!("sha256({})", hash_hex);
@@ -873,6 +866,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         right_operator_fee,
         &completion_script,
         right_timeout,
+        clock.op_expiry,
     )
     .await?;
     println!("      locked: {}...", &hex::encode(right_transfer_id)[..16]);
@@ -1253,10 +1247,10 @@ async fn execute_maker_swap(
     configure_swap_response_filter(transport, &ad.source_ledger, &req.taker_source_ledger);
 
     // ── 1/4: lock on LEFT (our source ledger) ──
-    let left_block = current_block_for(transport, &ad.source_ledger)
+    let clock = super::clock(transport, &ad.source_ledger, &maker_source_deposit_id)
         .await
-        .map_err(|e| format!("fetch left block: {}", e))?;
-    let left_timeout = left_block.saturating_add(timeout_left_blocks);
+        .map_err(|e| format!("left leg: {}", e))?;
+    let left_timeout = clock.tip.saturating_add(timeout_left_blocks);
     let left_operator_fee = default_operator_fee(req.amount_msats);
 
     let left_transfer_id = submit_transfer_lock(
@@ -1269,6 +1263,7 @@ async fn execute_maker_swap(
         left_operator_fee,
         &completion_script,
         left_timeout,
+        clock.op_expiry,
     )
     .await
     .map_err(|e| format!("lock left: {}", e))?;
@@ -1287,12 +1282,10 @@ async fn execute_maker_swap(
         &req.hash_hex,
         maker_dest_deposit_id,
         right_amount,
-        current_block_for(transport, &req.taker_source_ledger)
-            .await
-            .map_err(|e| format!("fetch right block: {}", e))?
-            // it must outlast our own lock on the left, which the taker may claim at its last
-            // block, by long enough for us to claim this one with what that reveals
-            .saturating_add(timeout_left_blocks.saturating_add(SWAP_TIMEOUT_SLACK)),
+        // it must outlast our own lock on the left, which the taker may claim at its last block, by
+        // long enough for us to claim this one with what that reveals. Both count the same blocks, so
+        // neither operator's word on the tip comes into it.
+        left_timeout.saturating_add(SWAP_TIMEOUT_SLACK),
         180,
     )
     .await
