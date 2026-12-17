@@ -855,6 +855,8 @@ pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
 #[cfg(test)]
+mod lapse_tests;
+#[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
 mod recovery_command_tests;
@@ -878,6 +880,8 @@ mod sign_once_tests;
 mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
+#[cfg(test)]
+mod whole_read_tests;
 #[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]

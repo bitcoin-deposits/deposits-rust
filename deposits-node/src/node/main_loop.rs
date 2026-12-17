@@ -2167,10 +2167,25 @@ impl Node {
                             }
                         }
                         timed_periodic!("retry_fork_publications", node.retry_fork_publications());
-                        timed_periodic!(
-                            "auto_report_derelict_members",
-                            node.auto_report_derelict_members()
-                        );
+                        // Untimed and one pass at a time: it reads who acted to the end.
+                        {
+                            static DERELICT_RUNNING: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !DERELICT_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                let node = Arc::clone(&node);
+                                tokio::spawn(async move {
+                                    struct Done;
+                                    impl Drop for Done {
+                                        fn drop(&mut self) {
+                                            DERELICT_RUNNING
+                                                .store(false, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                    let _done = Done;
+                                    node.auto_report_derelict_members().await;
+                                });
+                            }
+                        }
                         // Untimed and one pass at a time: it reads blocks.
                         {
                             static VAULT_WATCH_RUNNING: std::sync::atomic::AtomicBool =

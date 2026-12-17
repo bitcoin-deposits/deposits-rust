@@ -732,12 +732,20 @@ impl crate::node::Node {
         ledger_id: &str,
         round: u32,
         updates: &[SignedLedgerUpdate],
-    ) -> Vec<Vec<NamedArm>> {
-        let events = self
+        spend: Option<bitcoin::Txid>,
+    ) -> Option<Vec<Vec<NamedArm>>> {
+        let spend = spend.map(|t| hex::encode(t.to_byte_array()));
+        let events = match self
             .nostr
-            .fetch_challenge_answers(ledger_id, &ledger_parties(updates))
+            .fetch_challenge_answers(ledger_id, &ledger_parties(updates), spend.as_deref())
             .await
-            .unwrap_or_default();
+        {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::warn!("arm manifests of {}: {}", &ledger_id[..8.min(ledger_id.len())], e);
+                return None;
+            }
+        };
         let mut out: Vec<Vec<NamedArm>> = Vec::new();
         for (_, v) in events {
             if v.get("round").and_then(|r| r.as_u64()).unwrap_or(1) != round as u64 {
@@ -754,7 +762,7 @@ impl crate::node::Node {
                 out.push(m);
             }
         }
-        out
+        Some(out)
     }
 
     /// DEP-03 §Arm manifests: publish the arm set `armers` (the participants `spend`'s lottery
@@ -972,7 +980,9 @@ impl crate::node::Node {
         if updates.is_empty() {
             return None;
         }
-        let manifests = self.arm_manifests(ledger_id, 1, &updates).await;
+        let published = self.arm_manifests(ledger_id, 1, &updates, Some(txid)).await;
+        let unread = published.is_none();
+        let manifests = published.unwrap_or_default();
         let first = {
             let open = open_questions().lock().unwrap();
             open.get(&(asker, txid))
@@ -1006,6 +1016,8 @@ impl crate::node::Node {
                 matched.lock().unwrap().insert(txid);
                 Some(true)
             }
+            // the manifest it rebuilds from may be among those we could not read
+            Judged::No if unread => None,
             Judged::No => Some(false),
             Judged::Unknown(_) => None,
         }
@@ -1078,7 +1090,8 @@ impl crate::node::Node {
         let updates = self.judge_updates(ledger_id).await;
         let updates = before_custody_left(&updates, spend, height).into_owned();
         let grounds = Box::pin(self.grounds_verdicts(&updates)).await;
-        let published = self.arm_manifests(ledger_id, 1, &updates).await;
+        let published = self.arm_manifests(ledger_id, 1, &updates, Some(spend.compute_txid())).await;
+        let published = published.unwrap_or_default();
         let named = self.named_disputes(&updates, &published, height).await;
         let chain = self.wallet.chain_backend();
         let network = self.wallet.network();

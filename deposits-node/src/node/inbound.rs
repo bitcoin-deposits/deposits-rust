@@ -1813,6 +1813,7 @@ impl Node {
                             .fetch_challenge_answers(
                                 spent_ledger_id,
                                 &self.parties_held(spent_ledger_id),
+                                Some(&hex::encode(tx.compute_txid().to_byte_array())),
                             )
                             .await
                         {

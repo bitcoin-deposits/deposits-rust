@@ -406,11 +406,23 @@ pub struct DepositsHandler {
     /// refused a cosign as behind it ("expected seq N" / "Stale: have seq N").
     pub republished_for_refusal: Mutex<HashMap<(String, u64), std::time::Instant>>,
     /// DEP-06 §Spend challenge: updates published (Kind 9112) as answers to challenges of a
-    /// ledger's vault spends, by ledger id.
-    pub spend_answers: Mutex<HashMap<String, Vec<deposits_core::types::SignedLedgerUpdate>>>,
+    /// ledger's vault spends, by ledger id, each with the x-only key that published it.
+    #[allow(clippy::type_complexity)]
+    pub spend_answers:
+        Mutex<HashMap<String, Vec<([u8; 32], deposits_core::types::SignedLedgerUpdate)>>>,
     /// Challenges we answered (ledger id : txid), and when the answer pass last ran.
     pub answered_challenges: Mutex<std::collections::HashSet<String>>,
     pub challenge_answer_pass: Mutex<Option<std::time::Instant>>,
+    /// Per ledger whose quorum lapsed at our tip: a whole read of the relay's updates just past it
+    /// (`(tip, read)`: does it hold the operator's next?), still running when a pass gave it up.
+    #[allow(clippy::type_complexity)]
+    pub lapse_reads: Mutex<HashMap<String, (u64, tokio::task::JoinHandle<Result<bool, String>>)>>,
+    /// Ledger id -> our replica's tip and the height we first saw it there, while its quorum has
+    /// expired ([`crate::node::Node::replica_advancing`]).
+    pub lapse_tips: Mutex<HashMap<String, (u64, u32)>>,
+    /// Per ledger: the challenges published before this time are read; and those (txid, anchor).
+    #[allow(clippy::type_complexity)]
+    pub challenges_read: Mutex<HashMap<String, (u64, Vec<(Vec<u8>, Vec<u8>)>)>>,
 
     /// Rotation txids already looked up among Kind 9107 events (found or not).
     pub rotation_lookups: Mutex<std::collections::HashSet<bitcoin::Txid>>,
@@ -542,6 +554,7 @@ thread_local! {
 }
 
 impl DepositsHandler {
+
     /// DEP-06 §Spend challenge: the answers published to challenges of `ledger_id`'s spends.
     pub fn spend_answers_for(
         &self,
@@ -551,7 +564,7 @@ impl DepositsHandler {
             .lock()
             .unwrap()
             .get(ledger_id)
-            .cloned()
+            .map(|have| have.iter().map(|(_, u)| u.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -669,6 +682,9 @@ impl DepositsHandler {
             spend_answers: Mutex::new(HashMap::new()),
             answered_challenges: Mutex::new(std::collections::HashSet::new()),
             challenge_answer_pass: Mutex::new(None),
+            challenges_read: Mutex::new(HashMap::new()),
+            lapse_reads: Mutex::new(HashMap::new()),
+            lapse_tips: Mutex::new(HashMap::new()),
             rotation_lookups: Mutex::new(std::collections::HashSet::new()),
             scanned_non_conforming: Mutex::new(HashMap::new()),
             last_file_modtimes: Mutex::new(HashMap::new()),
