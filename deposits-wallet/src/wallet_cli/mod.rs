@@ -6,6 +6,7 @@ pub mod escalate;
 pub mod ledger;
 pub mod locks;
 pub mod payments;
+pub mod proof;
 pub mod regtest;
 pub mod swap;
 pub mod view;
@@ -101,6 +102,7 @@ pub fn print_usage(program: &str) {
     eprintln!();
     eprintln!("Funding (pick one; combine freely):");
     eprintln!("  offer <alias> <sats>             Request an on-chain funding address");
+    eprintln!("  prove-payment <alias> <txid>     Prove a payment to an offer that was never credited");
     eprintln!("  make_invoice <alias> <sats>      Get a BOLT11 invoice to fund via Lightning");
     eprintln!("  spread <total> [--count N]       Open + offer across N discovered operators");
     eprintln!();
@@ -465,6 +467,33 @@ pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// said of it is then kept and shown as unverified.
 pub fn is_unverified(transport: &deposits_nostr::NostrTransport, ledger_id: &str) -> bool {
     matches!(transport.responders(ledger_id), Some((_, false)))
+}
+
+/// The ledger whose id starts with `prefix`. Anybody can open a ledger whose id starts with the few
+/// digits a user typed, and advertise it: with more than one, the user has to say which.
+pub fn the_one_ledger(
+    ids: impl IntoIterator<Item = String>,
+    prefix: &str,
+) -> Result<Option<String>, String> {
+    let prefix = prefix.to_lowercase();
+    let found: std::collections::BTreeSet<String> =
+        ids.into_iter().filter(|id| id.starts_with(&prefix)).collect();
+    if found.len() > 1 {
+        let all: Vec<String> = found.into_iter().take(20).collect();
+        return Err(format!(
+            "More than one ledger's id starts with {prefix}. Give the whole of the one you mean:\n  {}",
+            all.join("\n  ")
+        ));
+    }
+    Ok(found.into_iter().next())
+}
+
+#[test]
+fn a_prefix_two_ledgers_share_names_neither() {
+    let ids = || ["ab01", "ab02", "cd01", "ab01"].map(String::from);
+    assert!(the_one_ledger(ids(), "ab").is_err());
+    assert_eq!(the_one_ledger(ids(), "AB01"), Ok(Some("ab01".to_string())));
+    assert_eq!(the_one_ledger(ids(), "ef"), Ok(None));
 }
 
 /// The ledger's advertisement: the newest its operator (as the verified chain names it) signed.

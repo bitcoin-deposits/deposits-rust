@@ -506,6 +506,13 @@ pub(crate) fn lose(url: &str, gone: impl Fn(&nostr_sdk::Event) -> bool) {
     store.lock().unwrap().retain(|e| !gone(e));
 }
 
+/// How many events the relay at `url` holds. A node sends without waiting for the relay's word.
+pub(crate) fn held(url: &str) -> usize {
+    let store = stores().lock().unwrap().get(url).unwrap().clone();
+    let n = store.lock().unwrap().len();
+    n
+}
+
 /// Have the relay at `url` hold `events` too, as if published while nobody listened.
 pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
     let store = stores().lock().unwrap().get(url).unwrap().clone();

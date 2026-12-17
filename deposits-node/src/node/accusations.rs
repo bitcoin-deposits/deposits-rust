@@ -31,7 +31,31 @@ pub(crate) struct Accusation {
     judged: bool,
 }
 
-/// By proof hash, hex. `None` until read from disk.
+/// What an accusation is filed under: the migration it is about, so the accused's ledger, the
+/// source's notice and its `QuorumBegin`. The proof's own hash covers `proof_update` as well, and the
+/// accused signs a new one of those with each update: one unpaid migration had a window for each.
+fn fault_key(b: &FraudBroadcast) -> String {
+    use bitcoin::hashes::{sha256, Hash, HashEngine};
+    let whole = || hex::encode(b.proof.proof_hash());
+    let FraudEvidence::UncreditedMigration {
+        source_notice_update,
+        source_qb_update,
+        ..
+    } = &b.proof.evidence
+    else {
+        return whole();
+    };
+    let mut e = sha256::Hash::engine();
+    e.input(b.proof.ledger_id.to_ascii_lowercase().as_bytes());
+    for h in [source_notice_update, source_qb_update] {
+        let u = hex::decode(h).ok().and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok());
+        let Some(u) = u else { return whole() };
+        e.input(&u.chain_hash());
+    }
+    sha256::Hash::from_engine(e).to_string()
+}
+
+/// By [`fault_key`]. `None` until read from disk.
 pub(crate) type Accusations = Option<HashMap<String, Accusation>>;
 
 /// Blocks an accusation is kept once its window has closed, if it was judged since.
@@ -50,10 +74,19 @@ impl crate::node::Node {
         let mut held = self.accusations.lock().unwrap();
         let path = self.accusations_path();
         let map = held.get_or_insert_with(|| {
-            std::fs::read(&path)
+            let read: HashMap<String, Accusation> = std::fs::read(&path)
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // an older build filed them by proof: of several about one migration the first window counts
+            let mut held = HashMap::<String, Accusation>::new();
+            for a in read.into_values() {
+                let key = fault_key(&a.broadcast);
+                if held.get(&key).is_none_or(|h| a.until < h.until) {
+                    held.insert(key, a);
+                }
+            }
+            held
         });
         let (out, changed) = f(map);
         if changed {
@@ -69,7 +102,7 @@ impl crate::node::Node {
 
     /// The height the accused has to answer `b`, verified here; its window runs from the first time.
     async fn note_accusation(&self, b: &FraudBroadcast, tip: u32, mine: bool) -> u32 {
-        let key = hex::encode(b.proof.proof_hash());
+        let key = fault_key(b);
         if let Some(until) = self.with_accusations(|held| (held.get(&key).map(|a| a.until), false)) {
             return until;
         }
@@ -94,7 +127,7 @@ impl crate::node::Node {
     }
 
     pub(crate) fn forget_accusation(&self, b: &FraudBroadcast) {
-        let key = hex::encode(b.proof.proof_hash());
+        let key = fault_key(b);
         self.with_accusations(|held| ((), held.remove(&key).is_some()));
     }
 
@@ -135,7 +168,7 @@ impl crate::node::Node {
         };
         let tip = self.wallet.get_block_height().unwrap_or(0);
         self.note_accusation(b, tip, true).await;
-        let key = hex::encode(b.proof.proof_hash());
+        let key = fault_key(b);
         let published = self.with_accusations(|held| {
             let Some(a) = held.get_mut(&key) else {
                 return (true, false);
@@ -202,7 +235,7 @@ impl crate::node::Node {
             if a.mine {
                 self.answer_accusation(&a.broadcast).await;
             } else {
-                let key = hex::encode(a.broadcast.proof.proof_hash());
+                let key = fault_key(&a.broadcast);
                 let held = crate::nostr::FraudProofEvent {
                     broadcast: a.broadcast,
                     event_id: key.clone(),

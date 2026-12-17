@@ -342,7 +342,8 @@ fn format_op(op: &LedgerOperation) -> String {
 // Pretty-print LedgerState
 // =========================================================================
 
-fn print_state(state: &LedgerState) {
+/// `checked`: what `deposits_core::standing` says of the ledger these updates are of, or why not.
+fn print_state(state: &LedgerState, checked: &Result<(), String>) {
     println!("Ledger State");
     println!("============");
     println!("  ledger_id:   {}", hex::encode(state.ledger_id));
@@ -494,7 +495,10 @@ fn print_state(state: &LedgerState) {
     // obligation backed by reserves is `total_balance` alone. See the matching
     // check in deposits-node operations.rs::check_collateral_obligation_limit.
     let solvent = state.reserves_amount >= total_balance;
-    println!("    solvent:     {}", if solvent { "YES" } else { "NO" });
+    match checked {
+        Ok(()) => println!("    solvent:     {}", if solvent { "YES" } else { "NO" }),
+        Err(why) => println!("    solvent:     NOT VERIFIED ({why})"),
+    }
 }
 
 // =========================================================================
@@ -503,6 +507,23 @@ fn print_state(state: &LedgerState) {
 
 /// Given an ordered chain of updates (genesis first), replay through LedgerState.
 /// If `until_hash` is set, stop when we reach a chain_hash matching that prefix.
+/// Whether what was read is the ledger's own chain to its end, and `state` is the end of it: the
+/// walk above follows the highest sequence anybody published.
+fn checked(
+    updates: &[SignedLedgerUpdate],
+    ledger_id: &str,
+    state: &LedgerState,
+) -> Result<(), String> {
+    let read = deposits_core::standing::standing(updates, ledger_id)?;
+    match read.open_end {
+        Some(why) => Err(why),
+        None if read.ledger.state.chain_tip_hash != state.chain_tip_hash => {
+            Err("the state shown is not its verified tip's".into())
+        }
+        None => Ok(()),
+    }
+}
+
 fn replay_chain(
     chain: &[SignedLedgerUpdate],
     verbose: bool,
@@ -940,7 +961,7 @@ fn run_jsonl(
         println!();
     }
 
-    print_state(&state);
+    print_state(&state, &checked(&updates, &m.ledger_id, &state));
     Ok(())
 }
 
@@ -1278,7 +1299,7 @@ async fn run_nostr(
         println!();
     }
 
-    print_state(&state);
+    print_state(&state, &checked(&updates, ledger_id, &state));
     Ok(())
 }
 

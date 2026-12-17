@@ -1077,7 +1077,7 @@ impl crate::node::Node {
     /// we saw, not by any entry's date, which its signer chooses: an operator that held a finished
     /// update back until the arm window closed, with one member to enter there, would otherwise win
     /// alone by our own signatures. [`outrun_until`] bounds it. Mirrors cl's `outrun-hold`.
-    fn outrun_hold(&self, updates: &[SignedLedgerUpdate]) -> Option<String> {
+    pub(super) fn outrun_hold(&self, updates: &[SignedLedgerUpdate]) -> Option<String> {
         // over every entry, armed or not: a manifest names only those that armed
         let reading = &dispute_readings(updates, None, self.tip(), self.tip())
             .ok()?

@@ -928,6 +928,8 @@ mod batch_rules_tests;
 #[cfg(test)]
 mod sign_once_tests;
 #[cfg(test)]
+mod wallet_proof_tests;
+#[cfg(test)]
 mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
@@ -953,6 +955,8 @@ mod promise_policy_tests;
 mod ln_settle_tests;
 #[cfg(test)]
 mod bridge_tests;
+#[cfg(test)]
+mod courier_tests;
 #[cfg(test)]
 mod rung_finality_tests;
 #[cfg(test)]

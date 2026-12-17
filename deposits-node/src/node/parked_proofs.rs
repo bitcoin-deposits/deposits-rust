@@ -40,8 +40,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// How long a proof stays parked before it is dropped unjudged.
-pub(crate) const PARK_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long a proof stays parked before it is dropped unjudged. An hour was too short for a ledger we
+/// do not hold: 300,000 updates take some 40 minutes to read, a pass at a time.
+pub(crate) const PARK_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 /// Parked proofs per accused ledger.
 pub(crate) const PARK_CAP_PER_LEDGER: usize = 32;
 /// The same, in bytes of their broadcasts.

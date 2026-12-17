@@ -1500,6 +1500,9 @@ impl Node {
         else {
             return Ok(());
         };
+        // The time we are given to do it counts from now, and not from the first proposal: none is made
+        // before the arm window has closed, and the others would wait for us through a second one.
+        let _ = self.outrun_hold(&updates);
         if self.dispute_vault_spent(ledger_id, lvs).await == Some(true) {
             return Ok(());
         }
