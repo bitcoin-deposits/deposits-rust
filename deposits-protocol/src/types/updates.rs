@@ -1225,18 +1225,34 @@ impl TlvDecode for SignedLedgerUpdate {
                 });
             }
         }
+        // Nobody signs an unknown record: an odd one is skipped, an even one refused (DEP-02).
+        if let Some(t) = reader
+            .types()
+            .find(|t| t % 2 == 0 && *t > signed_update_fields::COSIGNATURES)
+        {
+            return Err(TlvError::InvalidFieldValue {
+                field_type: t,
+                reason: "an even type an update does not have".into(),
+            });
+        }
         let message = reader.read_raw(signed_update_fields::MESSAGE)?.to_vec();
         // Derive message_type from the operation discriminant in message bytes
         let message_type = crate::messages::LedgerOperation::message_type_from_bytes(&message);
         let cosignatures = if let Ok(raw) = reader.read_raw(signed_update_fields::COSIGNATURES) {
             let mut entries = Vec::new();
             let mut off = 0;
-            while off + 2 <= raw.len() {
-                let entry_len = u16::from_be_bytes([raw[off], raw[off + 1]]) as usize;
-                off += 2;
-                if off + entry_len > raw.len() || entry_len < 129 {
-                    break;
+            while off < raw.len() {
+                // whole entries and nothing else: the rest was dropped without a word, so a copy
+                // cut short read as the update with fewer cosignatures
+                let whole = raw.len() - off >= 2 + 129 && raw[off..off + 2] == 129u16.to_be_bytes();
+                if !whole {
+                    return Err(TlvError::InvalidFieldValue {
+                        field_type: signed_update_fields::COSIGNATURES,
+                        reason: "not a list of 129-byte entries".into(),
+                    });
                 }
+                let entry_len = 129;
+                off += 2;
                 let pk = PublicKey::from_slice(&raw[off..off + 33]).map_err(|e| {
                     TlvError::InvalidFieldValue {
                         field_type: signed_update_fields::COSIGNATURES,

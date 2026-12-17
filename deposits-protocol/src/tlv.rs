@@ -217,12 +217,12 @@ impl TlvStream {
         let mut last_type: Option<u64> = None;
 
         loop {
-            // Try to read field type
-            let field_type = match read_varint(reader) {
-                Ok(t) => t,
-                Err(TlvError::UnexpectedEof) => break, // Normal end of stream
-                Err(e) => return Err(e),
-            };
+            // The stream ends where no type begins; one that begins and is cut short is an error.
+            let mut first = [0u8; 1];
+            if reader.read(&mut first)? == 0 {
+                break;
+            }
+            let field_type = read_varint(&mut (&first[..]).chain(&mut *reader))?;
 
             // Check canonical ordering
             if let Some(last) = last_type {
@@ -252,10 +252,12 @@ impl TlvStream {
                     ),
                 });
             }
-            let mut value = vec![0u8; length as usize];
-            reader
-                .read_exact(&mut value)
-                .map_err(|_| TlvError::UnexpectedEof)?;
+            // (what is there, not what the length claims)
+            let mut value = Vec::new();
+            reader.by_ref().take(length).read_to_end(&mut value)?;
+            if value.len() as u64 != length {
+                return Err(TlvError::UnexpectedEof);
+            }
 
             stream.insert(field_type, value);
         }
@@ -583,6 +585,11 @@ impl TlvReader {
         Ok(Self {
             stream: TlvStream::decode(data)?,
         })
+    }
+
+    /// The types of the stream's records.
+    pub fn types(&self) -> impl Iterator<Item = u64> + '_ {
+        self.stream.iter().map(|(t, _)| t)
     }
 
     /// Read a required u8 field

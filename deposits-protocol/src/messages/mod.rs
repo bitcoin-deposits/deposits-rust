@@ -30,6 +30,7 @@ use crate::types::SignedLedgerUpdate;
 use crate::types::{DepositId, DescriptorWitness, FeeStructure, TransferFeeSchedule};
 
 mod constants;
+mod op_shapes;
 mod tlv_codec;
 mod types;
 mod wire_types;

@@ -1035,6 +1035,7 @@ impl TlvDecode for LedgerOperation {
 
         let reader = TlvReader::new(data)?;
         let discriminant = reader.read_u8(DISCRIMINANT)?;
+        super::op_shapes::check(discriminant, &reader)?;
 
         match discriminant {
             1 => Ok(Self::LedgerOpen {
