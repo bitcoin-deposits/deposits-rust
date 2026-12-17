@@ -510,6 +510,10 @@ pub struct Node {
 
     /// When a consent request last had us read the relays for a ledger, by ledger.
     pub(crate) consent_fetches: Mutex<HashMap<String, std::time::Instant>>,
+    /// When a ledger of ours last failed to take a `QuorumJoin` (`record_join_on_one_of_ours`).
+    pub(crate) stalled_joins: Mutex<HashMap<String, std::time::Instant>>,
+    /// The ledgers we are recording a `QuorumJoin` for, or stopped waiting to, by when we began.
+    pub(crate) joins_under_way: Mutex<HashMap<String, std::time::Instant>>,
     /// DEP-06 §Phase 4: who was asked into an acquired ledger's quorum since we started, by
     /// ledger; each is asked once before we settle for fewer.
     pub(crate) acquisition_asked:
@@ -685,6 +689,8 @@ pub struct Node {
     /// Pending confiscation requests awaiting co-signatures from quorum members.
     /// Key is the ledger prefix (from custody_armed marker).
     pending_confiscations: Mutex<HashMap<String, PendingConfiscation>>,
+    /// DEP-03 §Arm manifests: the confiscations (by txid) whose arm set we have published.
+    arm_manifests_sent: Mutex<std::collections::HashSet<bitcoin::Txid>>,
     /// DEP-03 §Confiscation ladder: assembled rungs of confiscations we proposed, by ledger
     /// prefix, with `h_c`, rebroadcast on schedule until one confirms.
     confiscation_ladders: Mutex<HashMap<String, (Vec<bitcoin::Transaction>, u32)>>,
@@ -724,6 +730,10 @@ pub struct Node {
     /// retried every periodic (see `fork_publish`).
     pending_fork_publications: Mutex<std::collections::HashSet<String>>,
 
+    /// Of those, the ones a start queued: what the relay already holds of them under our key is not
+    /// sent again.
+    forks_to_look_for: Mutex<std::collections::HashSet<String>>,
+
     /// Punitive fraud proofs we verified and disputed, awaiting a
     /// dereliction scan of the faulted ledger's OTHER quorum members once
     /// their response window elapses (DEP-19 §6, see `node::dereliction`).
@@ -752,6 +762,9 @@ pub struct Node {
     /// Txids of confiscations we built, which spend a vault legitimately
     /// before any `QuorumBegin` records them.
     pub(crate) known_confiscation_txids: Mutex<std::collections::HashSet<[u8; 32]>>,
+
+    /// Relay walks (`reimport_joined_ledger`): the pages of unfinished ones, and how many run.
+    pub(crate) relay_walks: relay_walk::Walks,
 
     /// Preimages from `lottery_reveal` requests received live, by ledger id.
     /// The request kind is ephemeral: the relay does not keep it to fetch
@@ -837,9 +850,6 @@ impl Node {
     /// bounds how long one slow request holds up the next.
     pub(crate) const COSIGN_WORKER_BUDGET_SECS: u64 = 10;
 
-    /// Most invalid updates a full reimport excludes before it gives up on a ledger: each one is
-    /// a fork branch (or the tail of one) that fails its state transition.
-    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = deposits_core::chain::MAX_EXCLUSIONS;
     /// Maximum updates re-broadcast per resync request.
     const RESYNC_BATCH_CAP: usize = 500;
 }
@@ -847,11 +857,17 @@ impl Node {
 pub mod acquire_binding;
 pub mod acquire_rotation;
 pub(crate) mod acquisition_checks;
+#[cfg(test)]
+mod amount_overflow_tests;
+mod withdraw_once;
+#[cfg(test)]
+mod withdraw_once_tests;
 pub(crate) mod acquisition_rules;
 pub mod armers;
 pub mod auto_tasks;
 pub(crate) mod chain_health;
 pub mod confiscation_rebuild;
+pub(crate) mod consent_bounds;
 pub mod coordination;
 pub mod cosign_policy;
 pub mod cosign_restage;
@@ -888,6 +904,8 @@ mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
 #[cfg(test)]
+mod whole_read_tests;
+#[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]
 mod repeat_proof_tests;
@@ -921,6 +939,8 @@ pub mod dispute_tip;
 pub(crate) mod early_updates;
 pub mod expiry_watch;
 pub mod fork_publish;
+#[cfg(test)]
+mod fork_support_tests;
 pub mod heal;
 pub mod inbound;
 pub mod init;
@@ -936,6 +956,7 @@ pub(crate) mod accusations;
 pub mod parked_proofs;
 pub mod rearm;
 pub mod residue;
+pub(crate) mod relay_walk;
 pub mod replacement_collateral;
 pub(crate) mod request_auth;
 pub mod request_handlers;

@@ -58,6 +58,8 @@ use deposits_core::SignedLedgerUpdate;
 const SEND_ATTEMPTS: u32 = 4;
 /// First retry delay; doubles each attempt (250ms, 500ms, 1s).
 const RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+/// In the data dir once [`Node::republish_under_our_operator_key`] is done.
+const UNDER_OPERATOR_KEY: &str = "own-updates-under-operator-key";
 /// Pause after every `PACE_EVERY` updates, so a long tail drains through the
 /// relay connection's 1024-slot queue instead of overflowing it.
 const PACE_EVERY: usize = 100;
@@ -155,6 +157,114 @@ pub(crate) fn own_conflicting_signatures(
     seqs.sort_unstable();
     seqs.dedup();
     seqs
+}
+
+/// Whether `u`, an entry or an arm of ours, must stay unsent: at its sequence we signed another
+/// update of the ledger's `chain`, so the two prove an equivocation; or we operated the ledger when
+/// we signed it, and never disputed it (DEP-06 §Enter). One we signed as a member before we won
+/// the custody is neither.
+fn unsendable(
+    us: &bitcoin::secp256k1::PublicKey,
+    chain: &[SignedLedgerUpdate],
+    u: &SignedLedgerUpdate,
+) -> bool {
+    use deposits_core::messages::LedgerOperation;
+    use deposits_core::TlvDecode;
+    let ours = |b: &&SignedLedgerUpdate| b.operator_id == *us;
+    if chain.iter().any(|b| b.chain_hash() == u.chain_hash()) {
+        return false;
+    }
+    if chain
+        .iter()
+        .filter(ours)
+        .any(|b| b.sequence_number == u.sequence_number)
+    {
+        return true;
+    }
+    let takes = |b: &&SignedLedgerUpdate| {
+        matches!(
+            LedgerOperation::tlv_decode(&b.message),
+            Ok(LedgerOperation::LedgerOpen { .. } | LedgerOperation::DisputeAcquire { .. })
+        )
+    };
+    chain
+        .iter()
+        .filter(takes)
+        .filter(|b| b.block_height <= u.block_height)
+        .max_by_key(|b| b.sequence_number)
+        .is_some_and(|b| ours(&b))
+}
+
+/// What [`Node::republish_under_our_operator_key`] sends, from the logs in `dir`: those of forks we
+/// dropped (`.jsonl.void`) as well.
+fn own_updates_to_send_again(
+    dir: &std::path::Path,
+    us: &bitcoin::secp256k1::PublicKey,
+    operated: &std::collections::BTreeSet<String>,
+) -> std::io::Result<Vec<SignedLedgerUpdate>> {
+    let pk16 = hex::encode(us.serialize())[..16].to_string();
+    let mut ledgers: std::collections::BTreeMap<String, Vec<std::path::PathBuf>> =
+        operated.iter().map(|k| (k.clone(), vec![])).collect();
+    for file in std::fs::read_dir(dir)? {
+        let path = file?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let Some(key) = name
+            .strip_suffix(".void")
+            .unwrap_or(name)
+            .strip_suffix(".jsonl")
+        else {
+            continue;
+        };
+        if key.len() > 64
+            && key.is_ascii()
+            && key.ends_with(&pk16)
+            && fork_key_last_valid_seq(key).is_some()
+        {
+            ledgers.entry(key[..64].into()).or_default().push(path);
+        }
+    }
+    let read = DepositsHandler::read_persisted_rows_at;
+    let mut out = Vec::new();
+    for (id, forks) in ledgers {
+        let mut sent: std::collections::BTreeMap<(u64, [u8; 32]), SignedLedgerUpdate> =
+            Default::default();
+        for path in &forks {
+            let own = read(path, &[54, 57], &[]).unwrap_or_default();
+            sent.extend(
+                own.into_iter()
+                    .filter(|u| u.operator_id == *us)
+                    .map(|u| ((u.sequence_number, u.chain_hash()), u)),
+            );
+        }
+        let seqs: Vec<u64> = sent.keys().map(|k| k.0).collect();
+        // LedgerOpen, QuorumBegin, DisputeEnter, DisputeAcquire, DisputeArmed
+        // Without it nobody can say what else we signed there.
+        let log = dir.join(format!("{id}.jsonl"));
+        let Some(chain) = read(&log, &[1, 12, 54, 55, 57], &seqs) else {
+            tracing::warn!(
+                "{}: no readable log; our entries there stay as published",
+                log.display()
+            );
+            continue;
+        };
+        sent.retain(|_, u| !unsendable(us, &chain, u));
+        let op = |u: &&SignedLedgerUpdate| u.message.get(2).copied();
+        let ours = || chain.iter().filter(|u| u.operator_id == *us);
+        let begin = ours()
+            .filter(|u| op(u) == Some(12) && operated.contains(&id))
+            .max_by_key(|u| u.sequence_number);
+        for u in ours()
+            .filter(|u| matches!(op(u), Some(54 | 57)))
+            .chain(begin)
+        {
+            sent.insert((u.sequence_number, u.chain_hash()), u.clone());
+        }
+        out.extend(sent.into_values());
+    }
+    Ok(out)
 }
 
 /// Why a publication pass stopped.
@@ -304,6 +414,18 @@ impl Node {
             fork_tail(&fork.history, last_valid_seq)
         };
         let nostr = &self.nostr;
+        // A start sends what the relay lost, or holds under another key only: not a copy of
+        // everything each time.
+        let looked_for = self.forks_to_look_for.lock().unwrap().remove(fork_key);
+        let tail = if looked_for {
+            let seqs: Vec<u64> = tail.iter().map(|u| u.sequence_number).collect();
+            let held = nostr.updates_we_published(&fork_key[..64], &seqs).await;
+            tail.into_iter()
+                .filter(|u| !held.contains(&u.chain_hash()))
+                .collect()
+        } else {
+            tail
+        };
         publish_in_order(
             &tail,
             SEND_ATTEMPTS,
@@ -437,8 +559,69 @@ impl Node {
         }
         if !live.is_empty() {
             tracing::info!("Queued {} live dispute fork(s) for publication", live.len());
+            self.forks_to_look_for
+                .lock()
+                .unwrap()
+                .extend(live.iter().cloned());
             self.pending_fork_publications.lock().unwrap().extend(live);
         }
+    }
+
+    /// Once: what we published before our own updates went out under our operator key, and is now
+    /// asked for by it. Every `DisputeEnter` and `DisputeArmed` of ours, whatever became of the
+    /// dispute and of its fork here (a member whose entry is not found is reported for sitting it
+    /// out, and no time limit ends that), but [`unsendable`] ones, and the newest `QuorumBegin` of
+    /// each ledger we operate. A file says it is done; until every one is out it is tried again at
+    /// the next start. Returns how many went out.
+    pub(crate) async fn republish_under_our_operator_key(&self) -> Result<usize, String> {
+        let done = self.data_dir.join(UNDER_OPERATOR_KEY);
+        if done.exists() {
+            return Ok(0);
+        }
+        let us = self.node_id;
+        let operated: std::collections::BTreeSet<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .iter()
+                .filter(|(k, l)| k.len() == 64 && l.read().unwrap().state.parent_pubkey == us)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let dir = self.handler.data_dir.join("ledgers");
+        let found =
+            tokio::task::spawn_blocking(move || own_updates_to_send_again(&dir, &us, &operated))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("reading our ledgers: {e}"))?;
+        let nostr = &self.nostr;
+        let sent = publish_in_order(
+            &found,
+            SEND_ATTEMPTS,
+            RETRY_BASE_DELAY,
+            PACE_EVERY,
+            PACE_DELAY,
+            |u| async move {
+                nostr
+                    .broadcast_ledger_update(&u)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .await
+        .map_err(|f| {
+            format!(
+                "seq {}: {}; {} of {} sent",
+                f.sequence,
+                f.error,
+                f.sent,
+                found.len()
+            )
+        })?;
+        std::fs::write(&done, format!("{sent}\n"))
+            .map_err(|e| format!("{}: {e}", done.display()))?;
+        tracing::info!("published {sent} update(s) of ours again, under our operator key");
+        Ok(sent)
     }
 }
 
@@ -655,5 +838,52 @@ mod tests {
         assert_eq!(n, 250);
         // Paused after 100 and after 200.
         assert!(start.elapsed() >= Duration::from_millis(40));
+    }
+
+    /// Which entries of ours go out again (regtest, three shapes of fork we had dropped).
+    #[test]
+    fn an_entry_signed_as_a_member_goes_out_again_and_one_signed_as_the_operator_does_not() {
+        use crate::node::test_net::Chain;
+        use deposits_core::messages::LedgerOperation as Op;
+        let kp = |n: u8| {
+            bitcoin::secp256k1::Keypair::from_seckey_slice(&Secp256k1::new(), &[n; 32]).unwrap()
+        };
+        let (op, us) = (kp(1), kp(2));
+        let enter = |n: u64| Op::DisputeEnter {
+            last_valid_sequence: n,
+            reason: "equivocation".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: Some([7; 32]),
+            fraud_proof: None,
+        };
+        let acquire = || Op::DisputeAcquire {
+            new_custodian: us.public_key(),
+            claim_txid: [1; 32],
+            new_reserves_address: "bcrt1qnew".into(),
+            confiscation_txid: None,
+        };
+        let close = Op::LedgerClose;
+        let base = Chain::open(&op, "bcrt1qbase", 10, 0);
+        // we entered, and won: 8f95a95f
+        let mut won = base.clone();
+        won.push(&us, enter(0), 100, &[]);
+        let mine = won.updates.last().unwrap().clone();
+        won.push(&us, acquire(), 120, &[]);
+        assert!(!unsendable(&us.public_key(), &won.updates, &mine));
+        // another won on its own entry, and we won the ledger from it later: ours is not on the chain
+        let mut later = base.clone();
+        later.push(&op, close.clone(), 90, &[]);
+        later.push(&us, acquire(), 120, &[]);
+        assert!(!unsendable(&us.public_key(), &later.updates, &mine));
+        // entered on a ledger we operated by then: 57e92b9a
+        let mut own = base.clone();
+        own.push(&op, close.clone(), 90, &[]);
+        own.push(&us, acquire(), 95, &[]);
+        assert!(unsendable(&us.public_key(), &own.updates, &mine));
+        // and one beside another update of ours at its sequence: 5effb9e8
+        let mut two = base.clone();
+        two.push(&us, close, 120, &[]);
+        assert!(unsendable(&us.public_key(), &two.updates, &mine));
     }
 }

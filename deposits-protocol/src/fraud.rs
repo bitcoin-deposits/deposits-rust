@@ -3136,6 +3136,54 @@ fn first_rule_break<'a>(
     None
 }
 
+/// How far `chain` (a ledger's updates from its `LedgerOpen`, each following the one before, whoever
+/// operated it) stands: the last sequence up to which every update from sequence `from` on conforms
+/// to the rules a [`NonConformingUpdate`](FraudEvidence::NonConformingUpdate) proof judges, and
+/// passes `accepts` against the state before it. Below `from` when the one there fails, or the
+/// chain does not replay that far.
+pub fn conforming_through(
+    chain: &[crate::types::SignedLedgerUpdate],
+    from: u64,
+    authorizer: &impl crate::types::Authorizer,
+    accepts: impl Fn(
+        &crate::types::LedgerState,
+        &crate::messages::LedgerOperation,
+        &crate::types::SignedLedgerUpdate,
+    ) -> Result<(), String>,
+) -> u64 {
+    use crate::tlv::TlvDecode;
+    let below = from.saturating_sub(1);
+    let Some(open) = chain.first() else {
+        return below;
+    };
+    let Ok(mut state) = replay_canonical(&[open]) else {
+        return below;
+    };
+    let mut good = if from == 0 { 0 } else { below };
+    for w in chain.windows(2) {
+        let (pred, u) = (&w[0], &w[1]);
+        if u.sequence_number < from {
+            if state.apply_update_in_place(u).is_err() {
+                return good;
+            }
+            continue;
+        }
+        let Ok(op) = crate::messages::LedgerOperation::tlv_decode(&u.message) else {
+            return good;
+        };
+        if accepts(&state, &op, u).is_err()
+            || !matches!(
+                judge_in_place(&mut state, Some(pred), u, authorizer),
+                Ok(Judged::Conforms)
+            )
+        {
+            return good;
+        }
+        good = u.sequence_number;
+    }
+    good
+}
+
 /// Find a sequence at which `operator` signed two different updates of the
 /// ledger `history` belongs to (the one its genesis opens), both bound to it
 /// by what they sign: an `Equivocation` proof's grounds. One index and one

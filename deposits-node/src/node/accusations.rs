@@ -68,15 +68,14 @@ impl crate::node::Node {
     }
 
     /// The height the accused has to answer `b`, verified here; its window runs from the first time.
-    fn note_accusation(&self, b: &FraudBroadcast, tip: u32, mine: bool) -> u32 {
-        let history = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            let held = ledgers.get(&b.proof.ledger_id);
-            held.map(|l| l.read().unwrap().history.clone())
-                .unwrap_or_default()
-        };
+    async fn note_accusation(&self, b: &FraudBroadcast, tip: u32, mine: bool) -> u32 {
+        let key = hex::encode(b.proof.proof_hash());
+        if let Some(until) = self.with_accusations(|held| (held.get(&key).map(|a| a.until), false)) {
+            return until;
+        }
+        // the terms that governed the accept, which memory may hold no longer
+        let history = self.whole_replica(&b.proof.ledger_id).await;
         self.with_accusations(|held| {
-            let key = hex::encode(b.proof.proof_hash());
             if let Some(a) = held.get(&key) {
                 return (a.until, false);
             }
@@ -100,7 +99,7 @@ impl crate::node::Node {
     }
 
     /// Whether `b`, verified here, still waits for the accused's answer.
-    pub(crate) fn awaits_answer(&self, b: &FraudBroadcast) -> bool {
+    pub(crate) async fn awaits_answer(&self, b: &FraudBroadcast) -> bool {
         if !is_migration_proof(&b.proof) {
             return false;
         }
@@ -108,7 +107,7 @@ impl crate::node::Node {
         let tip = self.wallet.get_block_height().unwrap_or(0);
         let until = match tip {
             0 => return true,
-            tip => self.note_accusation(b, tip, false),
+            tip => self.note_accusation(b, tip, false).await,
         };
         if tip < until {
             tracing::warn!(
@@ -135,7 +134,7 @@ impl crate::node::Node {
             return;
         };
         let tip = self.wallet.get_block_height().unwrap_or(0);
-        self.note_accusation(b, tip, true);
+        self.note_accusation(b, tip, true).await;
         let key = hex::encode(b.proof.proof_hash());
         let published = self.with_accusations(|held| {
             let Some(a) = held.get_mut(&key) else {

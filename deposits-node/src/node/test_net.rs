@@ -60,13 +60,24 @@ pub(crate) struct FakeChain {
     /// How many whole blocks were read, and how many scans by script were asked.
     pub block_reads: std::sync::atomic::AtomicU32,
     pub script_scans: std::sync::atomic::AtomicU32,
+    /// The times of the blocks it has a header for.
+    pub block_times: Mutex<HashMap<u32, u64>>,
     /// How many transactions it was handed to broadcast: known already, taken or refused.
     pub broadcasts: std::sync::atomic::AtomicU32,
+    /// Which those were, in order.
+    pub handed: Mutex<Vec<Txid>>,
+    /// Whoever broadcasts next dies there: 1 before it is handed over, 2 right after.
+    pub dies: std::sync::atomic::AtomicU8,
 }
 
 impl FakeChain {
-    /// Fails as often as `flaky` says.
+    /// Fails as often as `flaky` says, asked again as [`BitcoindRpcBackend`] asks.
+    ///
+    /// [`BitcoindRpcBackend`]: crate::bitcoind_backend::BitcoindRpcBackend
     fn answers(&self) -> Result<(), Error> {
+        crate::chain_backend::asked_again(|| self.answers_once())
+    }
+    fn answers_once(&self) -> Result<(), Error> {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static ASKED: AtomicU64 = AtomicU64::new(1);
         let mut x = ASKED
@@ -86,6 +97,11 @@ impl FakeChain {
             h.get_or_insert(at);
         }
         s.tip += n;
+    }
+    /// An unconfirmed transaction falls out of the mempool.
+    pub fn evict(&self, txid: Txid) {
+        let gone = self.state.lock().unwrap().txs.remove(&txid);
+        assert!(gone.is_some_and(|(_, at)| at.is_none()));
     }
     /// Advance without confirming what is waiting.
     pub fn skip(&self, n: u32) {
@@ -218,6 +234,9 @@ impl ChainBackend for FakeChain {
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
         self.answers()?;
         Ok(BlockHash::from_byte_array(self.hash_now(height)))
+    }
+    fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
+        Ok(self.block_times.lock().unwrap().get(&height).copied())
     }
     fn get_block_height_if_in_best_chain(&self, hash: &BlockHash) -> Result<Option<u32>, Error> {
         self.answers()?;
@@ -381,8 +400,17 @@ impl ChainBackend for FakeChain {
     /// As a mempool: every input exists and is unspent, or spent only by unconfirmed
     /// transactions of a lower fee, which this one replaces; the locktime has passed.
     fn broadcast_tx(&self, tx: &Transaction) -> Result<Txid, Error> {
+        match self.dies.swap(0, std::sync::atomic::Ordering::Relaxed) {
+            0 => {}
+            1 => panic!("died before its broadcast"),
+            _ => {
+                self.broadcast_tx(tx).unwrap();
+                panic!("died after its broadcast");
+            }
+        }
         self.broadcasts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.handed.lock().unwrap().push(tx.compute_txid());
         let no = |m: &str| Err(Error::Wallet(m.to_string()));
         let mut s = self.state.lock().unwrap();
         let id = tx.compute_txid();
@@ -475,6 +503,23 @@ pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
     store.lock().unwrap().extend(events);
 }
 
+/// Relays, by url, that give no more than so many events to a filter ([`cap`]).
+fn capped() -> &'static Mutex<HashMap<String, usize>> {
+    static M: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` answer each filter with its newest `n` at most, whatever it asks for.
+pub(crate) fn cap(url: &str, n: usize) {
+    capped().lock().unwrap().insert(url.into(), n);
+}
+
+/// Have the relay at `url` give whatever it is asked for at once, as no real one does: for a test that
+/// compares what is judged of a whole ledger, not how much of it a reader gets.
+pub(crate) fn uncap(url: &str) {
+    cap(url, usize::MAX);
+}
+
 /// Relays, by url, that answer no request for now ([`mute`]).
 fn muted() -> &'static Mutex<std::collections::HashSet<String>> {
     static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -514,6 +559,19 @@ pub(crate) fn stall(url: &str, withheld: Option<Withheld>, after_request: bool) 
 /// Also what it stores.
 pub(crate) async fn spawn_relay_that(
     events: Vec<nostr_sdk::Event>,
+    answers: impl Fn(usize, &[nostr_sdk::Filter]) -> bool + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<nostr_sdk::Event>>>) {
+    spawn_relay_full(events, u64::MAX, answers).await
+}
+
+/// One that holds `events` and sends `rate` bytes a second on each connection.
+pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -> String {
+    spawn_relay_full(events, rate, |_, _| true).await.0
+}
+
+async fn spawn_relay_full(
+    events: Vec<nostr_sdk::Event>,
+    rate: u64,
     answers: impl Fn(usize, &[nostr_sdk::Filter]) -> bool + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<nostr_sdk::Event>>>) {
     use futures_util::{SinkExt, StreamExt};
@@ -572,9 +630,11 @@ pub(crate) async fn spawn_relay_that(
                                         for f in &filters {
                                             let mut hits: Vec<&Event> = stored.iter()
                                                 .filter(|e| f.match_event(e)).collect();
-                                            if let Some(n) = f.limit {
+                                            let most = capped().lock().unwrap().get(&name).copied();
+                                            if let Some(n) = f.limit.into_iter().chain(most).min() {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
-                                                hits.truncate(n);
+                                                // and none gives more, but one that gives whatever it is asked for ([`uncap`])
+                                                hits.truncate(if most == Some(usize::MAX) { n } else { n.min(500) });
                                             }
                                             take.extend(hits.into_iter().map(|e| e.id));
                                         }
@@ -586,6 +646,10 @@ pub(crate) async fn spawn_relay_that(
                                             continue;
                                         }
                                         let m = RelayMessage::event(subscription_id.clone(), e);
+                                        let wait = m.as_json().len() as u64 * 1000 / rate;
+                                        if wait > 0 {
+                                            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                                        }
                                         if out.send(Ws::Text(m.as_json().into())).await.is_err() { return }
                                     }
                                     let eose = RelayMessage::eose(subscription_id.clone());
@@ -651,7 +715,10 @@ impl TestNet {
             spends: Default::default(),
             block_reads: Default::default(),
             script_scans: Default::default(),
+            block_times: Default::default(),
             broadcasts: Default::default(),
+            handed: Default::default(),
+            dies: Default::default(),
             world: Default::default(),
             flaky: Default::default(),
             ahead: Default::default(),
@@ -694,9 +761,44 @@ impl TestNet {
         }
     }
 
+    /// [`Self::node`], its key held by a signer of its own, as a `deposits-signer` process holds it:
+    /// with the signer's memory on disk, so that the same call again is both of them restarted.
+    pub async fn node_with_signer(&self, seed: u8) -> TestNode {
+        use deposits_signer::{policy::SeqPolicy, server};
+        let mut config = self.config(seed);
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let secp = Secp256k1::new();
+        let daemon = Node::load_or_init_transport_secret(&config.data_dir).unwrap();
+        let transport = Keypair::from_seckey_slice(&secp, &[0x77; 32]).unwrap();
+        let ctx = Arc::new(server::ServerCtx {
+            transport,
+            allowlist: vec![daemon.public_key(&secp)],
+            signer: Arc::new(deposits_signer_api::LocalSigner::random()),
+            seed: Some(config.seed),
+            policy: Arc::new(SeqPolicy::load(config.data_dir.join("anti_equivocation.json")).unwrap()),
+        });
+        let socket_path = config.data_dir.join("signer.sock");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let ctx = ctx.clone();
+                tokio::spawn(async move { server::serve_connection(&mut stream, &ctx).await });
+            }
+        });
+        config.signer = Some(crate::node::RemoteSignerConfig {
+            socket_path,
+            signer_pubkey: transport.public_key(),
+        });
+        self.node_of(config).await
+    }
+
     /// A node of this net, listening.
     pub async fn node(&self, seed: u8) -> TestNode {
-        let config = self.config(seed);
+        self.node_of(self.config(seed)).await
+    }
+
+    async fn node_of(&self, config: NodeConfig) -> TestNode {
         std::fs::create_dir_all(&config.data_dir).unwrap();
         let secret = crate::node_cli::derive_operator_secret(&config.seed, config.network).unwrap();
         let node = Arc::new(Node::new(config).await.unwrap());
@@ -770,6 +872,16 @@ impl TestNode {
             .insert(id.clone(), Arc::new(RwLock::new(l)));
         self.node.handler.persist_ledger_to_disk(&id).unwrap();
         self.node.ensure_actor_for(&id);
+    }
+
+    /// `id` as a ledger longer than the in-memory history is held: its last update in memory, all
+    /// of it in the log.
+    pub fn keep_only_the_newest(&self, id: &str) {
+        let l = self.node.handler.ledgers.lock().unwrap()[id].clone();
+        let mut l = l.write().unwrap();
+        let cut = l.history.len() - 1;
+        l.drop_history(cut);
+        assert_ne!(l.history[0].sequence_number, 0);
     }
 
     pub fn ledger(&self, id: &str) -> Ledger {

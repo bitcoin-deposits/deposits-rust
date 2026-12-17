@@ -52,9 +52,14 @@ const FORBIDDEN_PATTERNS: &[(&str, &[&str])] = &[
     (
         // Raw history append from the actor — and from the same
         // apply_updates_to_ledger gap-fill path noted above (lock-serialized,
-        // continuity-rechecked, safe against the actor).
+        // continuity-rechecked, safe against the actor). The test file puts a
+        // recorded fork into a node that has not started: no actor exists yet.
         "history.push",
-        &["node/ledger_actor.rs", "handler.rs"],
+        &[
+            "node/ledger_actor.rs",
+            "handler.rs",
+            "node/named_dispute_tests.rs",
+        ],
     ),
     (
         // LedgerOpen creation (pre-actor) + fork creation replay.

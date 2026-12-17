@@ -1,9 +1,9 @@
 //! Members that were not listening while the others acted on a dispute (missed.rs), by whole nodes.
 
 use super::missed::{walk_events, Walk};
-use super::named_dispute_tests::Spread;
+use super::named_dispute_tests::{convicts, Spread};
 use super::repeat_proof_tests::{proof, signed};
-use super::test_net::{give, mute, spawn_relay_that, spawn_relay_with, stall, Chain, TestNet};
+use super::test_net::{cap, give, mute, spawn_relay_that, spawn_relay_with, stall, Chain, TestNet};
 use super::verified_inbound_tests::{kp as vkp, ledger, publisher};
 use super::*;
 use deposits_core::messages::LedgerOperation;
@@ -120,6 +120,8 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
             .unwrap()
     };
     give(&s.net.relay, (0..3_000).map(junk).collect());
+    // a page is what a relay gives, not what is asked for
+    cap(&s.net.relay, 500);
     s.mine(1);
     let armed = |ups: &[deposits_core::SignedLedgerUpdate]| {
         let mut who: Vec<_> = ups
@@ -136,9 +138,144 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
         let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
         assert_eq!(armed(&ups), honest, "one reading for all");
     }
+    // what a ruleset whose entries need no grounds asks for
+    let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
+    assert!(found.await.is_some());
+    let (tx, h) = s.confiscate(0).await;
+    // The spend, judged on the dispute read whole. A judge's own read still stops at the flood and
+    // reaches no verdict (cl-deposits docs/ADVERSARIAL.md, branch `short-reads-node`).
+    let judge = s.net.node(77).await;
+    judge.hold(&s.chain);
+    let whole = judge.node.fetch_dispute_whole(&s.id).await.unwrap();
+    let ups = judge.node.with_held(&s.id, whole);
+    let manifests = judge.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
+    assert!(!manifests.is_empty(), "the spend's manifest is published");
+    let named = judge.node.named_disputes(&ups, &manifests, Some(h)).await;
+    super::confiscation_rebuild::rebuild_matching_manifest(
+        &*judge.node.wallet.chain_backend(),
+        &s.chain.id,
+        bitcoin::Network::Regtest,
+        &tx,
+        Some(h),
+        &named,
+    )
+    .unwrap();
+}
+
+/// The limit on one member's events counts what that key published. Who signed the update inside is
+/// another matter: anyone can publish an honest member's arm again and again, and it keeps its arm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_a_stranger_publishes_count_against_nobody() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.mine(1);
+    let arms = |ups: &[deposits_core::SignedLedgerUpdate]| {
+        let arm = |u: &&deposits_core::SignedLedgerUpdate| {
+            deposits_core::vault_spend::op_is(&u.message, 57)
+        };
+        ups.iter().filter(arm).cloned().collect::<Vec<_>>()
+    };
+    let arm = arms(&s.ms[0].node.fetch_dispute_whole(&s.id).await.unwrap())
+        .into_iter()
+        .find(|u| u.operator_id == s.ms[2].pk())
+        .unwrap();
+    use base64::Engine;
+    let content = base64::engine::general_purpose::STANDARD
+        .encode(deposits_core::TlvEncode::tlv_encode(&arm));
+    let (stranger, now) = (Keys::generate(), Timestamp::now().as_u64());
+    let copy = |n: u64| {
+        EventBuilder::new(Kind::Custom(9100), content.clone())
+            .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+            .tag(Tag::parse(["t", "57"]).unwrap())
+            .tag(Tag::parse(["x", &n.to_string()]).unwrap())
+            .custom_created_at(Timestamp::from(now + 10 + n / 600))
+            .sign_with_keys(&stranger)
+            .unwrap()
+    };
+    // more than one key may publish; so many that each member is asked for by name
+    give(&s.net.relay, (0..26_000).map(copy).collect());
+    for m in &s.ms {
+        let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
+        assert_eq!(arms(&ups).len(), 3);
+    }
+}
+
+/// A judge's read of a ledger stops after four pages with nothing of it in them, so on a relay that gives
+/// 500 at a time a flood hides a whole dispute. What excuses the honest signers then is what they answered
+/// to the challenge, which the same flood, of updates and of answers, must not hide. As cl-deposits' gate
+/// "a flood that hides the dispute from a judge convicts nobody who answered".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_that_hides_the_dispute_convicts_nobody_who_answered() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.mine(1);
     let (tx, h) = s.confiscate(0).await;
     let judge = s.net.node(77).await;
-    assert!(s.excused(&judge, &tx, h).await);
+    judge.hold(&s.chain);
+    use bitcoin::hashes::Hash;
+    let anchor = deposits_core::tapscript_reserves::anchor_of(&tx).unwrap();
+    judge
+        .node
+        .nostr
+        .publish_spend_challenge_event(
+            deposits_nostr::KIND_SPEND_CHALLENGE,
+            &s.id,
+            &hex::encode(tx.compute_txid().to_byte_array()),
+            &hex::encode(anchor),
+            &[],
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.ms[1].node.answer_spend_challenges().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let member = Keys::new(s.ms[2].kp.secret_key().into());
+    let (stranger, now) = (Keys::generate(), Timestamp::now().as_u64());
+    let junk = |kind: u16, n: u64, by: &Keys| {
+        EventBuilder::new(Kind::Custom(kind), format!("{{\"junk\":{n}}}"))
+            .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+            .tag(Tag::parse(["t", "57"]).unwrap())
+            .custom_created_at(Timestamp::from(now + 10 + n / 600))
+            .sign_with_keys(by)
+            .unwrap()
+    };
+    give(
+        &s.net.relay,
+        (0..3_000)
+            .flat_map(|n| {
+                let by = if n % 2 == 0 { &member } else { &stranger };
+                [junk(9100, n, &member), junk(9112, n, by)]
+            })
+            .collect(),
+    );
+    // A relay that seems to hold nothing of the ledger is no place to judge by, so the flood leaves
+    // one update of its chain in sight.
+    use base64::Engine;
+    let open = base64::engine::general_purpose::STANDARD
+        .encode(deposits_core::TlvEncode::tlv_encode(&s.chain.updates[0]));
+    let seen = EventBuilder::new(Kind::Custom(9100), open)
+        .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+        .custom_created_at(Timestamp::from(now + 60))
+        .sign_with_keys(&stranger)
+        .unwrap();
+    give(&s.net.relay, vec![seen]);
+    cap(&s.net.relay, 500);
+    judge
+        .node
+        .nostr
+        .client()
+        .connect_with_timeout(Duration::from_secs(5))
+        .await;
+    let read = judge.node.fetch_all_ledger_updates_paginated(&s.id).await;
+    assert_eq!(read.len(), 1, "the flood hides the rest");
+    let convicted = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
+    assert!(!convicted, "an honest signer that answered");
 }
 
 /// A member that restarts after the others armed holds none of their entries: it reads them before it
@@ -189,7 +326,7 @@ async fn a_member_that_was_down_confiscates_with_everyone() {
     for m in &s.ms {
         assert!(s.excused(m, &tx, h).await);
     }
-    let named = s.ms[0].node.arm_manifests(&s.id, 1, &ups).await;
+    let named = s.ms[0].node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     assert!(named.iter().all(|m| m.len() == 3), "{named:?}");
     assert!(!named.is_empty());
 }
@@ -369,6 +506,18 @@ async fn a_dropped_connection_that_comes_back_misses_nobody() {
     for i in [1, 2] {
         s.dispute(i, s.tip).await;
     }
+    // a send does not wait for the relay to have it
+    let armed = |u: &deposits_core::SignedLedgerUpdate| {
+        deposits_core::vault_spend::op_is(&u.message, 57)
+    };
+    for n in 0.. {
+        let ups = s.ms[1].node.fetch_dispute_whole(&s.id).await.unwrap();
+        if ups.into_iter().filter(armed).count() == 3 {
+            break;
+        }
+        assert!(n < 100, "the relay never had the three arms");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     s.mine(1);
     assert!(m.node.fetch_dispute_whole(&s.id).await.is_err());
     assert!(!m.node.read_missed_proofs().await);
@@ -382,7 +531,7 @@ async fn a_dropped_connection_that_comes_back_misses_nobody() {
     assert_ne!(mark(), "1700000000");
     let (tx, h) = s.confiscate(0).await;
     let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
-    let named = m.node.arm_manifests(&s.id, 1, &ups).await;
+    let named = m.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     assert!(
         !named.is_empty() && named.iter().all(|a| a.len() == 3),
         "{named:?}"
