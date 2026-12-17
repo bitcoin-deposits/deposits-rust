@@ -4193,14 +4193,14 @@ impl NostrTransport {
     /// DEP-03 §Arm manifests: a Challenge Answer (Kind 9112) carrying the arm set (`round`, `arms`
     /// [{armer, seq, digest}]) the spend `txid_hex` was built from, and no updates. Signed by the
     /// operator key, as every answer.
-    pub async fn publish_arm_manifest_event(
+    pub async fn arm_manifest_event(
         &self,
         ledger_id: &str,
         txid_hex: &str,
         anchor_hex: &str,
         round: u32,
         arms: &[serde_json::Value],
-    ) -> Result<String, Error> {
+    ) -> Result<Event, Error> {
         let content = serde_json::json!({
             "challenged_ledger_id": ledger_id,
             "txid": txid_hex,
@@ -4218,12 +4218,12 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_ID),
                 [ledger_tag(ledger_id)],
             ));
-        let event = self.sign_as_operator(builder).await?;
-        let event_id = event.id.to_hex();
-        self.send_event_with_timeout(event)
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to publish arm manifest: {}", e)))?;
-        Ok(event_id)
+        self.sign_as_operator(builder).await
+    }
+
+    /// Send an event we built before, as it is.
+    pub async fn send_kept_event(&self, event: Event) -> Result<(), Error> {
+        self.send_event_with_timeout(event).await
     }
 
     /// DEP-06 §Spend challenge: the challenges (Kind 9111) or answers (Kind 9112) published
@@ -6310,7 +6310,7 @@ impl NostrTransport {
         Ok(dispute)
     }
 
-    fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
+    pub fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
         let broadcast: deposits_protocol::fraud::FraudBroadcast =
             serde_json::from_str(&event.content)
                 .map_err(|e| Error::Serialization(format!("Failed to parse fraud proof: {}", e)))?;

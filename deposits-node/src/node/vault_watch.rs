@@ -1250,6 +1250,11 @@ impl crate::Node {
                 {
                     continue;
                 }
+                // Our own manifest first: after a later arm, not even we can rebuild the spend
+                // without it.
+                if let Some(e) = self.kept_manifest(&id, &hex::encode(&txid)) {
+                    let _ = self.nostr.send_kept_event(e).await;
+                }
                 let answer = history.iter().find(|u| {
                     u.previous_hash[..] == anchor[..]
                         && LedgerOperation::tlv_decode(&u.message)
