@@ -178,7 +178,7 @@ impl Spread {
     /// Member `by` confiscates and the others sign, until the vault is spent and the spend
     /// confirmed.
     pub async fn confiscate(&self, by: usize) -> (Transaction, u32) {
-        for _ in 0..60 {
+        for _ in 0..300 {
             if self.net.chain.spender(self.vault).is_some() {
                 break;
             }
@@ -225,7 +225,7 @@ async fn confiscated_by(by: usize) {
 }
 
 /// What a judge that reads the relays afresh makes of `tx`: by their manifests, and without one.
-async fn judged(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> (bool, bool) {
+pub(super) async fn judged(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> (bool, bool) {
     let n = &judge.node;
     let ups = n.fetch_settled_updates(&s.id).await;
     let manifests = n.arm_manifests(&s.id, 1, &ups).await;
@@ -264,23 +264,8 @@ async fn publish_manifest(s: &Spread, by: &Keypair, arms: serde_json::Value, n: 
     s.ms[0].node.nostr.client().send_event(event).await.unwrap();
 }
 
-/// After an honest confiscation confirmed, one of its members signs a lower entry dated before
-/// it, and it and a stranger each flood the relay with newer manifests: digestless ones of the
-/// same arms and ones naming no arm. A judge that starts now still reads an honest signer's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_late_entry_and_a_flood_of_manifests_convict_nobody() {
-    let s = Spread::new().await;
-    for i in 0..3 {
-        s.dispute(i, s.tip).await;
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    s.mine(1);
-    let (tx, h) = s.confiscate(0).await;
-    assert_eq!(tx.output[0].value.to_sat(), 8_000);
-    let judge = s.net.node(77).await;
-    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true));
-
-    let ups = judge.node.fetch_settled_updates(&s.id).await;
+/// The first member signs, after the fact, a lower entry dated before the confiscation.
+pub(super) async fn enter_lower_late(s: &Spread, ups: &[SignedLedgerUpdate]) {
     let mallory = &s.ms[0].kp;
     let mut late = Chain {
         updates: ups
@@ -330,6 +315,27 @@ async fn a_late_entry_and_a_flood_of_manifests_convict_nobody() {
         .serialize();
     u.content_hash = u.compute_hash();
     s.publish(&s.ms[0], late.updates.last().unwrap()).await;
+}
+
+/// After an honest confiscation confirmed, one of its members signs a lower entry dated before
+/// it, and it and a stranger each flood the relay with newer manifests: digestless ones of the
+/// same arms and ones naming no arm. A judge that starts now still reads an honest signer's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_entry_and_a_flood_of_manifests_convict_nobody() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    assert_eq!(tx.output[0].value.to_sat(), 8_000);
+    let judge = s.net.node(77).await;
+    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true));
+
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    enter_lower_late(&s, &ups).await;
+    let mallory = &s.ms[0].kp;
 
     let arms: Vec<(String, u64)> = ups
         .iter()
@@ -428,6 +434,104 @@ async fn strange_quorum_during(beside: u64, after: bool) {
         (true, true),
         "{beside} {after}"
     );
+}
+
+/// An acquisition whose claim never landed moves nothing: no member follows it, and one that enters
+/// and arms on it is in no builder's cut, as it is in no judge's. A November build took two armers that
+/// stood on one, and no judge rebuilds that (regtest cb8c96d5).
+/// Nor does it keep the others from confiscating: in cl-deposits every other member's reading followed
+/// it, and found no arm of the dispute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_never_landed_seats_nobody_a_builder_counts() {
+    let s = Spread::new().await;
+    s.dispute(0, s.tip).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let ear = s.net.node(78).await;
+    let opener = s.chain.opener;
+    let mut dead = s.chain.clone();
+    let mut own: Vec<_> = ear
+        .node
+        .fetch_dispute_whole(&s.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|u| u.operator_id == s.ms[0].pk() && u.operator_id != opener)
+        .filter(|u| u.sequence_number > s.tip)
+        .collect();
+    own.sort_by_key(|u| u.sequence_number);
+    assert!(own.len() >= 2, "entered and armed");
+    dead.updates.truncate(s.tip as usize + 1);
+    dead.updates.extend(own);
+    let at = s.net.chain.tip();
+    dead.push(
+        &s.ms[0].kp,
+        LedgerOperation::DisputeAcquire {
+            new_custodian: s.ms[0].pk(),
+            claim_txid: [9; 32],
+            new_reserves_address: "bcrt1qneverlanded".into(),
+            confiscation_txid: None,
+        },
+        at,
+        &[],
+    );
+    s.publish(&s.ms[0], dead.updates.last().unwrap()).await;
+    let top = dead.updates.last().unwrap().sequence_number;
+    // its own QuorumBegin past it, which would seat it in every reading, were the claim counted
+    let mut seated = dead.clone();
+    let begin = s
+        .chain
+        .updates
+        .iter()
+        .rev()
+        .find_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
+            Ok(op @ LedgerOperation::QuorumBegin { .. }) => Some(op),
+            _ => None,
+        })
+        .unwrap();
+    seated.push(&s.ms[0].kp, begin, at, &[]);
+    s.publish(&s.ms[0], seated.updates.last().unwrap()).await;
+    // the third member enters on it, whatever its own node would do
+    let coin = s.net.chain.fund(s.ms[2].script(), 70_000_000);
+    for op in [
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: top,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        LedgerOperation::DisputeArmed {
+            armed_block: at,
+            commitment_hash: [7; 20],
+            target_reserves: "bcrt1qondeadground".into(),
+            replacement_collateral: Some(deposits_core::messages::ReplacementCollateral {
+                txid: coin.txid.to_byte_array(),
+                vout: coin.vout,
+                amount: 70_000_000,
+            }),
+            rearm_round: None,
+        },
+    ] {
+        dead.push(&s.ms[2].kp, op, at, &[]);
+        s.publish(&s.ms[2], dead.updates.last().unwrap()).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // the second's node has heard it all and stands where it stood
+    let held = {
+        let ledgers = s.ms[1].node.handler.ledgers.lock().unwrap();
+        let l = ledgers[&s.id].read().unwrap();
+        l.history.last().unwrap().sequence_number
+    };
+    assert_eq!(held, s.tip, "it did not follow the acquisition");
+    s.dispute(1, s.tip).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // the first tier wants three signatures, and the third member's own node never entered
+    s.mine(720);
+    let (tx, h) = s.confiscate(1).await;
+    let judge = s.net.node(77).await;
+    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true));
+    assert!(s.excused(&judge, &tx, h).await);
 }
 
 /// A proposal of ours with everything it was built from, as cl-deposits votes on it and builds it

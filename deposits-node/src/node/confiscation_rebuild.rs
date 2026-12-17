@@ -779,17 +779,20 @@ impl crate::node::Node {
         let anchor = deposits_core::tapscript_reserves::anchor_of(spend)
             .map(hex::encode)
             .unwrap_or_default();
-        match self
-            .nostr
-            .publish_arm_manifest_event(
-                ledger_id,
-                &hex::encode(txid.to_byte_array()),
-                &anchor,
-                round,
-                &arms,
-            )
-            .await
-        {
+        let id = hex::encode(txid.to_byte_array());
+        let event = match self.kept_manifest(ledger_id, &id) {
+            Some(e) => Ok(e),
+            None => self
+                .nostr
+                .arm_manifest_event(ledger_id, &id, &anchor, round, &arms)
+                .await
+                .inspect(|e| self.keep_manifest(ledger_id, &id, e)),
+        };
+        let sent_now = match event {
+            Ok(e) => self.nostr.send_kept_event(e).await,
+            Err(e) => Err(e),
+        };
+        match sent_now {
             Ok(_) => tracing::info!(
                 "published the arm manifest of {}'s {} (round {}): {} arms",
                 &ledger_id[..8.min(ledger_id.len())],

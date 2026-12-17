@@ -405,7 +405,7 @@ fn fork_to_acquire<'a>(
     }
     fork.reverse();
     if let Some(lvs) = enter_lvs(fork[0]) {
-        if fork[0].sequence_number == lvs + 1 {
+        if lvs.checked_add(1) == Some(fork[0].sequence_number) {
             return Some((fork, lvs));
         }
     }

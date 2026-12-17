@@ -13,7 +13,7 @@ use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
 
 /// The proof that the operator signed another update beside `c`'s at `seq`; `n` tells one other
 /// from the next.
-fn proof(c: &Chain, seq: usize, n: u8) -> FraudBroadcast {
+pub(super) fn proof(c: &Chain, seq: usize, n: u8) -> FraudBroadcast {
     let mut other = c.clone();
     other.updates.truncate(seq);
     let op = add(&other, &kp(OP), &kp(90 + n), &"ef".repeat(32), None);
@@ -36,7 +36,7 @@ fn proof(c: &Chain, seq: usize, n: u8) -> FraudBroadcast {
 }
 
 /// A chain that added three members to its next quorum, then began it (a second `QuorumBegin`).
-fn rotated(net: &TestNet, c: &mut Chain, members: &[bitcoin::secp256k1::Keypair]) {
+pub(super) fn rotated(net: &TestNet, c: &mut Chain, members: &[bitcoin::secp256k1::Keypair]) {
     let signers: Vec<_> = members.iter().collect();
     let lid = |k| hex::encode(Chain::open(k, "bcrt1qown", 0, 0).id);
     for m in members {
@@ -69,7 +69,7 @@ fn rotated(net: &TestNet, c: &mut Chain, members: &[bitcoin::secp256k1::Keypair]
 }
 
 /// How many different DisputeEnters and DisputeArmeds of `m` the relay holds.
-async fn signed(net: &TestNet, m: &TestNode, c: &Chain) -> (usize, usize) {
+pub(super) async fn signed(net: &TestNet, m: &TestNode, c: &Chain) -> (usize, usize) {
     let us = publisher(net)
         .await
         .fetch_ledger_updates(&id(c))

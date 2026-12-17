@@ -457,6 +457,11 @@ impl Node {
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
 
+        let claimed_tip = match crate::node::acquisition_checks::asked_sequence(&request.params) {
+            Ok(tip) => tip,
+            Err(e) => return (false, None, Some(e)),
+        };
+
         let operator_pubkey_hex = match request
             .params
             .get("operator_pubkey")
@@ -630,10 +635,6 @@ impl Node {
             }
             // A long ledger arrives as a LedgerOpen-rooted prefix plus
             // `ledger_sequence` (see request_consent); the rest gap-fills.
-            let claimed_tip = request
-                .params
-                .get("ledger_sequence")
-                .and_then(|v| v.as_u64());
             tracing::info!(
                 "Validated and imported operator ledger {}... before consenting ({} updates sent, operator tip {:?})",
                 &operator_ledger_id[..16],

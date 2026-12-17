@@ -2189,6 +2189,9 @@ impl Node {
                                     let _done = Done;
                                     // First: the watch may wait long on a chain that does not answer.
                                     node.answer_spend_challenges().await;
+                                    // Neither asks anything of the chain.
+                                    node.read_missed_proofs().await;
+                                    node.mend_manifests(false).await;
                                     node.drive_vault_watch().await;
                                     node.drive_migration_watch().await;
                                     node.drive_obligation_watch().await;
