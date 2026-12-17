@@ -2187,10 +2187,12 @@ impl Node {
                                         }
                                     }
                                     let _done = Done;
-                                    node.drive_vault_watch().await;
+                                    // First: the watch may wait long on a chain that does not answer.
+                                    node.answer_spend_challenges().await;
+                                    // Neither asks anything of the chain.
                                     node.read_missed_proofs().await;
                                     node.mend_manifests(false).await;
-                                    node.answer_spend_challenges().await;
+                                    node.drive_vault_watch().await;
                                     node.drive_migration_watch().await;
                                     node.drive_obligation_watch().await;
                                     node.rebroadcast_inflight_rotations().await;

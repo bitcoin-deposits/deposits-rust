@@ -735,6 +735,8 @@ pub struct Node {
     /// double-accuses the same member for the same ignored proof.
     pub(crate) reported_derelictions: Mutex<std::collections::HashSet<(String, String)>>,
 
+    /// Whether our chain view is to be trusted, and what waits for a verdict.
+    chain_health: chain_health::ChainHealth,
     /// Last block the vault-spend watch has scanned (`node::vault_watch`).
     pub(crate) vault_scanned: Mutex<Option<u32>>,
     /// Ledgers whose vault theft we already reported: once each.
@@ -846,6 +848,7 @@ pub(crate) mod acquisition_checks;
 pub(crate) mod acquisition_rules;
 pub mod armers;
 pub mod auto_tasks;
+pub(crate) mod chain_health;
 pub mod confiscation_rebuild;
 pub mod coordination;
 pub mod cosign_policy;
@@ -858,6 +861,8 @@ pub(crate) mod second_dispute_tests;
 mod acquisition_tests;
 #[cfg(test)]
 mod named_dispute_tests;
+#[cfg(test)]
+mod deposit_depth_tests;
 #[cfg(test)]
 mod recorded_spends;
 #[cfg(test)]
@@ -880,6 +885,12 @@ mod rule_break_tests;
 mod reader_poison_tests;
 #[cfg(test)]
 mod repeat_proof_tests;
+#[cfg(test)]
+mod credit_window_tests;
+#[cfg(test)]
+mod fault_search_tests;
+#[cfg(test)]
+mod ledger_stop_tests;
 #[cfg(test)]
 mod sweep_3_tests;
 #[cfg(test)]

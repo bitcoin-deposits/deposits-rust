@@ -3719,6 +3719,9 @@ mod tests {
             transfer_id: [1; 32],
             timeout_height: 281,
         };
+        // Made once: an invoice is stamped with the second it was made in, and a second one for a
+        // hash already quoted is refused.
+        let other_invoice = invoice([8; 32], 5000, 0, 18);
         for busy in [
             paying.clone(),
             PayState::Claiming {
@@ -3734,10 +3737,7 @@ mod tests {
                 q.quoted_at_unix = 0; // held for days
             }
             assert_eq!(quote(&state, &b)["success"], false, "asked again");
-            assert_eq!(
-                quote(&state, &invoice([8; 32], 5000, 0, 18))["success"],
-                true
-            );
+            assert_eq!(quote(&state, &other_invoice)["success"], true);
             assert_eq!(state.pays.lock().unwrap()[&hash].state, busy);
             let kept = load_persisted_state(&state.state_file).unwrap();
             assert!(kept.pays.iter().any(|q| q.state == busy), "and on disk");

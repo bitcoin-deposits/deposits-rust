@@ -63,6 +63,29 @@ async fn a_walk_says_whether_it_finished() {
     );
 }
 
+/// Events too large for a full page to arrive in time cut every read there was, and a quorum that must
+/// read its dispute whole confiscated nothing. Fewer are asked for at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_that_cannot_arrive_is_asked_for_in_parts() {
+    let keys = Keys::generate();
+    let events: Vec<_> = (0..40).map(|n| note(&keys, n, 1_000 + n)).collect();
+    let (few, _) = spawn_relay_that(events, |_, f| f[0].limit.is_some_and(|n| n <= 8)).await;
+    assert_eq!(walked(&client(&[&few]).await, 50).await, (Walk::Done, 40));
+}
+
+/// Anyone can date as many events as it likes into another's second. Up to what the relay gives at once
+/// all are seen; past it the walk goes on below, and does not say it saw everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_that_fills_a_page_is_read_or_owned_up_to() {
+    let keys = Keys::generate();
+    for (crowd, end, seen) in [(300, Walk::Done, 301), (700, Walk::Crowded, 501)] {
+        let mut events: Vec<_> = (0..crowd).map(|n| note(&keys, n, 1_000)).collect();
+        events.push(note(&keys, 9_999, 5));
+        let relay = spawn_relay_with(events).await;
+        assert_eq!(walked(&client(&[&relay]).await, 50).await, (end, seen));
+    }
+}
+
 /// Paged by the oldest event of any relay's answer, what lay between was never asked of the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_relay_is_walked_by_itself() {
@@ -165,7 +188,7 @@ async fn a_read_the_relay_did_not_finish_confiscates_nothing() {
     stall(&s.net.relay, Some(|_| false), true);
     s.ms[0].node.initiate_confiscations().await;
     assert_eq!(pending(), 1);
-    for _ in 0..60 {
+    for _ in 0..120 {
         if waits(1) && waits(2) {
             break;
         }
