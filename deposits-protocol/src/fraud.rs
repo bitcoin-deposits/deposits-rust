@@ -954,6 +954,18 @@ fn chain_payment(
     }
 }
 
+/// DEP-06 §The payment: how long past the depth a credit waits for an operator always has: the
+/// blocks a member's tip may be behind or ahead of its own (DEP-02).
+pub const CREDIT_MARGIN_BLOCKS: u32 = 6;
+
+/// DEP-06 §The payment: the blocks after a payment confirmed by which its credit must be on the
+/// ledger: the ledger's own `terms`, never fewer than its `depth` and [`CREDIT_MARGIN_BLOCKS`].
+/// Terms shorter than that would convict an operator for waiting as DEP-10 §Depth has it wait.
+/// Mirrors cl-deposits' `credit-terms`.
+pub fn credit_terms(terms: u32, depth: u32) -> u32 {
+    terms.max(depth + CREDIT_MARGIN_BLOCKS)
+}
+
 /// The scriptPubKey of an offer's `funding_address`: a segwit address, as DEP-10 writes one.
 pub fn offer_address_script(address: &str) -> Result<Vec<u8>, String> {
     let segwit = ["bc1", "tb1", "bcrt1"]
@@ -1270,13 +1282,9 @@ pub fn verify_stale_cosignature(
     Ok(())
 }
 
-/// DEP-06 §Uncredited Lightning payments: blocks an operator has at least to credit a payment that is
-/// known, whatever terms a member declared: as many as a cosigner's tip may be from its own (DEP-02).
-const LEAST_LIGHTNING_TERMS: u32 = 6;
-
-/// The same where a Bitcoin anchor dates the payment: six blocks for the anchor to be as deep as any
-/// network asks of a payment (the evidence names no network, so the deepest), and six to credit it.
-const LEAST_ANCHOR_TERMS: u32 = 12;
+/// How deep an anchor must be: as deep as any network asks of a payment (DEP-10 §Depth), since
+/// nothing its operator signed names the network.
+const ANCHOR_DEPTH: u32 = 6;
 
 fn anchor_node(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     crate::signature_utils::tagged(b"deposits/anchor/node", &[a.min(b), a.max(b)])
@@ -1344,7 +1352,7 @@ fn payment_known_height(
         ..
     } = &proof.evidence
     {
-        let window = terms.max(LEAST_ANCHOR_TERMS);
+        let window = credit_terms(terms, ANCHOR_DEPTH);
         let txid = parse_hex32(txid, "anchor_txid")?;
         let (Some(vout), Some(block)) = (anchor_vout, anchor_block_hash) else {
             return Err("an anchor names its output and its block".to_string().into());
@@ -1373,7 +1381,7 @@ fn payment_known_height(
         })
         .map(|u| u.block_height)
         .min()
-        .map(|height| (height, terms.max(LEAST_LIGHTNING_TERMS)))
+        .map(|height| (height, credit_terms(terms, 0)))
         .ok_or_else(|| {
             "the proof's hash is in no earlier update of the accused's: nothing dates the payment"
                 .to_string()
@@ -1396,7 +1404,7 @@ fn payment_known_height(
 ///   4. The accused signed the invoice, and a member of a quorum it had on the ledger cosigned that
 ///      ([`check_cosigner`]): anyone can make a preimage, its hash, and a key to sign with.
 ///   5. The update at `proof_sequence` is at least the ledger's `service_response_blocks`, and
-///      `LEAST_LIGHTNING_TERMS`, above
+///      [`CREDIT_MARGIN_BLOCKS`], above
 ///      [`payment_known_height`]: who pays an invoice can cite any update before the credit.
 pub fn verify_uncredited_lightning(
     proof: &FraudProof,

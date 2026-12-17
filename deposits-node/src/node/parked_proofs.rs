@@ -30,7 +30,10 @@
 //! distinct proof, every term counted), each for at most [`PARK_TTL`]. When a ledger's set is full a new
 //! proof displaces the parked one whose needs reach furthest past our replica
 //! (the least likely to become judgeable), or is dropped if it reaches further
-//! itself.
+//! itself. Anyone can fill a set with false proofs that cannot be judged yet
+//! either, so the relays keep what it does not: after a set was full, the
+//! ledger's fraud proofs are read again ([`ParkedProofs::take_crowded`]), every
+//! [`PROGRESS_REJUDGE`] until they can be judged and none is parked.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -84,6 +87,8 @@ pub(crate) const PROGRESS_REJUDGE: Duration = Duration::from_secs(60);
 /// The parked set. Generic over the event so tests need no relay types.
 pub(crate) struct ParkedProofs<E> {
     by_ledger: HashMap<String, Vec<Parked<E>>>,
+    /// When a ledger's set last had no room for a proof.
+    crowded: HashMap<String, Instant>,
     pub(crate) cap: usize,
     pub(crate) ttl: Duration,
     pub(crate) progress_rejudge: Duration,
@@ -93,6 +98,7 @@ impl<E> Default for ParkedProofs<E> {
     fn default() -> Self {
         Self {
             by_ledger: HashMap::new(),
+            crowded: HashMap::new(),
             cap: PARK_CAP_PER_LEDGER,
             ttl: PARK_TTL,
             progress_rejudge: PROGRESS_REJUDGE,
@@ -165,6 +171,7 @@ impl<E: Clone> ParkedProofs<E> {
             set.push(entry);
             return ParkOutcome::Parked;
         }
+        self.crowded.insert(ledger.to_string(), now);
         let ours = shortfall(&entry.needs, tip_of);
         let (worst, worst_reach) = set
             .iter()
@@ -178,6 +185,16 @@ impl<E: Clone> ParkedProofs<E> {
         } else {
             ParkOutcome::Full
         }
+    }
+
+    /// The ledgers whose proofs on the relays are to be read again: their set was full.
+    pub(crate) fn take_crowded(&mut self, now: Instant) -> Vec<String> {
+        let wait = self.progress_rejudge;
+        let due = |at: &Instant| now.duration_since(*at) >= wait;
+        let ledgers = self.crowded.iter().filter(|(_, at)| due(at));
+        let ledgers: Vec<String> = ledgers.map(|(l, _)| l.clone()).collect();
+        self.crowded.retain(|_, at| !due(at));
+        ledgers
     }
 
     /// The proof reached a verdict: it waits for nothing.
@@ -258,13 +275,25 @@ impl super::Node {
     /// ledger updates, so a proof is judged within one pass of the update it
     /// was waiting for.
     pub(crate) async fn rejudge_parked_fraud_proofs(&self) {
-        let (ready, expired) = {
+        let (ready, expired, crowded) = {
             let mut parked = self.parked_fraud_proofs.lock().unwrap();
-            if parked.len() == 0 {
+            let crowded = parked.take_crowded(Instant::now());
+            if parked.len() == 0 && crowded.is_empty() {
                 return;
             }
-            parked.take_ready(Instant::now(), &|l: &str| self.replica_tip(l))
+            let (ready, expired) =
+                parked.take_ready(Instant::now(), &|l: &str| self.replica_tip(l));
+            (ready, expired, crowded)
         };
+        for l in crowded {
+            if self.replica_tip(&l).is_some() {
+                tracing::info!(
+                    "Reading the fraud proofs of {}... again: more came than could be kept",
+                    &l[..16.min(l.len())]
+                );
+                self.nostr.receive_fraud_proofs_again(&l);
+            }
+        }
         if expired > 0 {
             tracing::warn!(
                 "Dropped {} parked fraud proof(s) unjudged: what they wait for did not come within {:?}",

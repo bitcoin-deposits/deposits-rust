@@ -4862,14 +4862,67 @@ impl NostrTransport {
     /// ledger-update chains means the genesis / QuorumBegin (oldest events)
     /// never come back. Mirrors the wallet's `fetch_all_events_paginated`.
     async fn fetch_events_paginated(&self, base_filter: Filter) -> Result<Vec<Event>, Error> {
+        // Runaway guard only (5M events); real chains end via the stall long
+        // before this.
+        Self::fetch_pages(&self.history_client, base_filter, 10_000).await
+    }
+
+    /// Every fraud proof about `ledger_id` on the relays, newest first. Anyone may publish them, so
+    /// a relay's newest few hundred may all be a stranger's; at most `FRAUD_PROOF_PAGES` are read.
+    pub async fn fetch_fraud_proofs(
+        &self,
+        ledger_id: &str,
+    ) -> Result<Vec<FraudProofEvent>, Error> {
+        Self::fraud_proofs_of(self.fetch_client(), ledger_id).await
+    }
+
+    /// [`Self::fetch_fraud_proofs`], each received again as if it had just come
+    /// ([`Self::try_recv_fraud_proof`]). Does not wait for the relays.
+    pub fn receive_fraud_proofs_again(&self, ledger_id: &str) {
+        let (client, tx) = (self.fetch_client().clone(), self.fraud_proof_tx.clone());
+        let ledger_id = ledger_id.to_string();
+        tokio::spawn(async move {
+            match Self::fraud_proofs_of(&client, &ledger_id).await {
+                Ok(all) => all.into_iter().for_each(|fp| {
+                    let _ = tx.send(fp);
+                }),
+                Err(e) => tracing::warn!("fraud proofs of {ledger_id} not read again: {e}"),
+            }
+        });
+    }
+
+    async fn fraud_proofs_of(
+        client: &Client,
+        ledger_id: &str,
+    ) -> Result<Vec<FraudProofEvent>, Error> {
+        const FRAUD_PROOF_PAGES: u32 = 40;
+        let filter = Filter::new()
+            .kind(Kind::Custom(KIND_FRAUD_PROOF))
+            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
+        let mut events = Self::fetch_pages(client, filter, FRAUD_PROOF_PAGES).await?;
+        events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        Ok(events
+            .iter()
+            .filter_map(|e| {
+                Some(FraudProofEvent {
+                    broadcast: serde_json::from_str(&e.content).ok()?,
+                    event_id: e.id.to_hex(),
+                    sender: e.pubkey.to_hex(),
+                })
+            })
+            .collect())
+    }
+
+    async fn fetch_pages(
+        client: &Client,
+        base_filter: Filter,
+        max_pages: u32,
+    ) -> Result<Vec<Event>, Error> {
         // Requested limit per page. The relay caps each query at its own maximum
         // (often below this), which is exactly why termination must NOT depend on
         // page size — a short page is normal, not end-of-data. We stop on a stall
         // (no new events) instead. See `plan_paged_fetch`.
         const PAGE: usize = 500;
-        // Runaway guard only (5M events); real chains end via the stall long
-        // before this.
-        const MAX_PAGES: u32 = 10_000;
 
         let mut all: Vec<Event> = Vec::new();
         let mut seen: std::collections::HashSet<EventId> = std::collections::HashSet::new();
@@ -4883,8 +4936,7 @@ impl NostrTransport {
                 filter = filter.until(ts);
             }
 
-            let events = self
-                .history_client
+            let events = client
                 .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
                 .await
                 .map_err(|e| Error::Nostr(format!("Failed to fetch events: {}", e)))?;
@@ -4907,7 +4959,7 @@ impl NostrTransport {
             }
 
             pages += 1;
-            match plan_paged_fetch(fresh, oldest, pages, MAX_PAGES, &mut stalls) {
+            match plan_paged_fetch(fresh, oldest, pages, max_pages, &mut stalls) {
                 PagedFetchStep::Stop => break,
                 // Page older (inclusive `until`; dedup handles boundary events
                 // that share that exact timestamp).
