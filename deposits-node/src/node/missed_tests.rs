@@ -267,7 +267,10 @@ async fn flooded_judge(answered: bool) {
         .connect_with_timeout(Duration::from_secs(5))
         .await;
     let read = judge.node.fetch_all_ledger_updates_paginated(&s.id).await;
-    assert_eq!(read.len(), 1, "the flood hides the rest");
+    let armed = |u: &&deposits_core::SignedLedgerUpdate| {
+        deposits_core::vault_spend::op_is(&u.message, 57)
+    };
+    assert_eq!(read.iter().filter(armed).count(), 3, "every paged read finds them by name");
     let convicted = convicts(&s, &judge, &tx, h, &s.ms[0]).await;
     assert!(!convicted, "an honest signer");
     let verdict = |tx: bitcoin::Transaction| {
