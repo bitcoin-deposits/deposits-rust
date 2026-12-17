@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-HQtZMDCbeNU7AO0NaaRC6rjUOCoqV2LIPtEeCVB89bE='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Ledger · Deposits Explorer</title>
   <style>
@@ -368,11 +369,9 @@
 
     <div id="deposits-link" style="margin:0.25rem 0 0.5rem;"></div>
 
-    <h1 class="section-title">solvency audit</h1>
+    <h1 class="section-title">solvency</h1>
     <div id="audit-panel">
-      <button id="audit-run" class="audit-run">compute solvency</button>
-      <span class="audit-hint">replays every update through the canonical ledger state machine (wasm) — same math as the <code>replay-ledger</code> CLI</span>
-      <div id="audit-result"></div>
+      <span class="audit-hint">Not verified here. This page shows what was published under the ledger's id, and anyone can publish there. In the next version, <code>deposits-wallet ledger validate &lt;id&gt;</code> checks the ledger's whole chain.</span>
     </div>
 
     <h1 class="section-title">activity</h1>
@@ -392,7 +391,7 @@
 
 <script type="module">
 import { OP_NAMES, FIELD_NAMES } from './tlv-catalog.js';
-import { fetchCosignerLedgerMap, installBreadcrumbs, installTopNav, nostrFetchAll } from './shared.js';
+import { fetchCosignerLedgerMap, installBreadcrumbs, installTopNav } from './shared.js';
 
 // Breadcrumb trail (overview › ledger). Reads ledger/relay from the URL.
 installBreadcrumbs('ledger');
@@ -545,6 +544,7 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
     return;
   }
 
+  const members = Array.isArray(ad.quorum_members) ? ad.quorum_members : [];
   // Quorum state derived strictly from messages we trust independently
   // of the operator's advertisement: the cosigned QuorumBegin (op 12)
   // gives `quorum_expiry`; the cross-operator Kind 39101 oracle stream
@@ -562,7 +562,7 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
   }
   document.getElementById('hero-meta').innerHTML = `
     ${quorumBadge(derivedState)}
-    ${ad.quorum_members?.length ? `<span class="badge q">Q=${ad.quorum_members.length}</span>` : ''}
+    ${Array.isArray(ad.quorum_members) && ad.quorum_members.length ? `<span class="badge q">Q=${ad.quorum_members.length}</span>` : ''}
     ${ad.access_control ? `<span class="badge gated">gated</span>` : ''}
     <span style="color:var(--fg-dim)">·</span>
     <span>${escapeHtml(ad.network || '')}</span>
@@ -584,7 +584,7 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
       <div class="card">
         <h3>annual fees</h3>
         <div class="big">${escapeHtml(fmt.bps(ad.annual_fee_bps))} <span style="font-size:0.85rem;color:var(--fg-muted);">+ ${escapeHtml(fmt.msats(ad.annualized_fixed_msats))}</span></div>
-        <div class="big-sub">period: ${ad.fee_period_blocks} blocks</div>
+        <div class="big-sub">period: ${escapeHtml(ad.fee_period_blocks)} blocks</div>
       </div>
       <div class="card">
         <h3>operator</h3>
@@ -600,10 +600,10 @@ function renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip) {
         ${quorumStatusBlock(quorumExpiry, chainTip)}
       </div>
       <div class="card">
-        <h3>quorum (${ad.quorum_members?.length || 0})</h3>
-        ${ad.quorum_members?.length ? `
+        <h3>quorum (${members.length})</h3>
+        ${members.length ? `
           <div class="quorum-list">
-            ${ad.quorum_members.map((m, i) => {
+            ${members.map((m, i) => {
               // Member's pubkey on the ad is 33-byte compressed (66
               // hex). Look up their member_ledger_id; link to it when
               // we found one. Until we have an operator view, we just
@@ -890,7 +890,7 @@ function vsRender() {
     let forkLink = '';
     const fp = vsState.forkPoints[u.branch];
     if (fp && u.seq === fp.branchSeq) {
-      forkLink = ` <a href="#seq=${fp.forkSeq}" class="forklink" style="color:${branchColor};" onclick="event.stopPropagation();">forked from #${fp.forkSeq}</a>`;
+      forkLink = ` <a href="#seq=${fp.forkSeq}" class="forklink" style="color:${branchColor};">forked from #${fp.forkSeq}</a>`;
     }
     html += `<div class="vs-row ${isExpanded ? 'active' : ''}" style="top:${top}px; height:${VS_ROW_H}px; border-left-color:${branchColor};" data-idx="${i}">
       <div class="top">
@@ -902,7 +902,7 @@ function vsRender() {
   }
   rows.innerHTML = html;
   rows.querySelectorAll('.vs-row').forEach(r => {
-    r.onclick = () => vsToggle(Number(r.dataset.idx));
+    r.onclick = (e) => { if (!e.target.closest('a')) vsToggle(Number(r.dataset.idx)); };
   });
 }
 
@@ -926,12 +926,13 @@ function vsToggle(idx) {
     <div class="head">
       <div class="title"><span style="color:var(--fg-dim);">#${u.seq}</span> <span style="color:${color};">${escapeHtml(u.opName)}</span></div>
       <div class="actions">
-        <a href="/update#event=${u.eventId}&relay=${encodeURIComponent(RELAY_URL)}">open ↗</a>
-        <button class="close" onclick="window._vsClose()">close</button>
+        <a href="/update#event=${encodeURIComponent(u.eventId)}&relay=${encodeURIComponent(RELAY_URL)}">open ↗</a>
+        <button class="close">close</button>
       </div>
     </div>
     <div class="submeta">${escapeHtml(time)} · block ${u.blockHeight} · hash ${u.curHash.slice(0, 16)}… · prev ${u.prevHash.slice(0, 16)}…</div>
     <pre class="hexdump">${hexDump(u.rawTlv)}</pre>`;
+  detail.querySelector('.close').onclick = closeDetail;
   detail.style.display = 'block';
   vsRender();
 }
@@ -943,7 +944,6 @@ function closeDetail() {
   history.replaceState(null, '', '#');
   vsRender();
 }
-window._vsClose = closeDetail;
 
 async function loadMoreOlder() {
   if (vsState.fetching || !vsState.hasMoreOlder) return;
@@ -1027,82 +1027,6 @@ async function loadActivity(ledgerId) {
   });
 }
 
-// ---- Solvency audit (wasm) -------------------------------------------------
-// Lazily loads the deposits-audit wasm module (the canonical LedgerState
-// replay compiled for the browser) and runs it over the full update set, so
-// the explorer reports exactly what the `replay-ledger` CLI would.
-let _wasmAudit = null;
-async function loadWasmAudit() {
-  if (_wasmAudit) return _wasmAudit;
-  const mod = await import('./wasm/deposits_audit_wasm.js');
-  await mod.default(); // instantiate wasm
-  _wasmAudit = mod;
-  return mod;
-}
-
-async function runAudit(ledgerId) {
-  const btn = document.getElementById('audit-run');
-  const out = document.getElementById('audit-result');
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = 'auditing…';
-  out.innerHTML = '<div class="loading">loading wasm + fetching every update…</div>';
-  try {
-    const mod = await loadWasmAudit();
-    // Full update set for this ledger (no op-type filter, unlike the overview).
-    // Paginate past the relay's per-REQ cap (default 500) — a capped audit would
-    // silently miss updates and report a wrong solvency picture.
-    const events = await nostrFetchAll(
-      RELAY_URL,
-      { kinds: [9100], '#d': [ledgerId.slice(0, 16)] },
-      { timeoutMs: 15000 },
-    );
-    const contents = events.map(e => e.content);
-    const r = JSON.parse(mod.audit(JSON.stringify(contents)));
-    if (r.error) {
-      out.innerHTML = `<div class="audit-err">audit error: ${escapeHtml(r.error)}</div>`;
-      return;
-    }
-    renderAudit(out, r, events.length);
-  } catch (e) {
-    out.innerHTML = `<div class="audit-err">audit failed: ${escapeHtml(String((e && e.message) || e))}</div>`;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = label;
-  }
-}
-
-function renderAudit(out, r, eventCount) {
-  const ob = r.obligations_msats, res = r.reserves_msats, lock = r.locked_msats;
-  const pct = res > 0 ? Math.min(100, (ob / res) * 100) : 0;
-  const headroom = res - ob;
-  const verdict = r.solvent
-    ? '<span class="audit-verdict ok">SOLVENT</span>'
-    : '<span class="audit-verdict bad">INSOLVENT</span>';
-  const rows = Object.entries(r.op_counts)
-    .sort((a, b) => b[1] - a[1])
-    .map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td class="n">${v}</td></tr>`)
-    .join('');
-  const locks = r.op_counts.InvoiceLock || 0;
-  const openLocks = locks - (r.op_counts.InvoiceFulfill || 0) - (r.op_counts.InvoiceFail || 0);
-  let warn = '';
-  if (openLocks > 0) warn += `<div class="audit-warn">⚠ ${openLocks} invoice lock(s) still open (neither fulfilled nor failed).</div>`;
-  if (r.replay_errors > 0) warn += `<div class="audit-warn">⚠ ${r.replay_errors} update(s) failed to decode/apply during replay.</div>`;
-
-  out.innerHTML = `
-    ${verdict}
-    <div class="cards">
-      <div class="card"><h3>obligations</h3><div class="big">${escapeHtml(fmt.msats(ob))}</div><div class="big-sub">Σ deposit balance owed</div></div>
-      <div class="card"><h3>reserves</h3><div class="big accent">${escapeHtml(fmt.msats(res))}</div><div class="big-sub">backing on-chain</div></div>
-      <div class="card"><h3>headroom</h3><div class="big" style="color:${headroom >= 0 ? 'var(--green)' : 'var(--red)'}">${escapeHtml(fmt.msats(headroom))}</div><div class="big-sub">reserves − obligations</div></div>
-      <div class="card"><h3>locked</h3><div class="big">${escapeHtml(fmt.msats(lock))}</div><div class="big-sub">in-flight (subset of obligations)</div></div>
-    </div>
-    <div class="audit-bar"><div class="fill" style="width:${pct}%"></div></div>
-    <div class="audit-bar-legend">obligations are ${pct.toFixed(1)}% of reserves · ${r.deposits} deposit(s) · seq ${r.sequence} · ${eventCount} events</div>
-    <div class="audit-tally"><table>${rows}</table></div>
-    ${warn}`;
-}
-
 async function main() {
   let ledgerId;
   try { ledgerId = resolveLedgerFromUrl(); }
@@ -1167,8 +1091,6 @@ async function main() {
   }
 
   renderOverview(ad, cosignerLedgers, quorumExpiry, chainTip);
-  const auditBtn = document.getElementById('audit-run');
-  if (auditBtn) auditBtn.addEventListener('click', () => runAudit(ledgerId));
   const dl = document.getElementById('deposits-link');
   if (dl) {
     const frag = `ledger=${encodeURIComponent(ledgerId)}&relay=${encodeURIComponent(RELAY_URL)}`;

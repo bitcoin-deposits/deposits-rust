@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-0sCbIqvehS6JWGJsxqcyw62TvfNNtsOMYMPQJqkJ8G4='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Deposit · Deposits Explorer</title>
   <style>
@@ -535,7 +536,7 @@ function render(depositId, ledgerId, updates) {
     else if (c.lockDelta > 0) amtCell = `<td class="amt minus">⊟ ${escapeHtml(fmt.msats(c.lockDelta))} locked</td>`;
     else if (c.lockDelta < 0) amtCell = `<td class="amt">⊞ ${escapeHtml(fmt.msats(-c.lockDelta))} released</td>`;
     const eventLink = u.eventId
-      ? `<a href="/update#event=${u.eventId}&relay=${encodeURIComponent(RELAY_URL)}">open ↗</a>`
+      ? `<a href="/update#event=${encodeURIComponent(u.eventId)}&relay=${encodeURIComponent(RELAY_URL)}">open ↗</a>`
       : '';
     return `<tr>
       <td class="seq">#${u.seq}</td>
