@@ -35,6 +35,7 @@ fn make_ledger() -> Ledger {
         history: Vec::new(),
         created_at: Default::default(),
         pre_quorum_begin: None,
+        credits_dropped: Default::default(),
         verified_checkpoint: None,
     }
 }

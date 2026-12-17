@@ -4,6 +4,7 @@
 use super::batch_rules_tests::{
     conforms, cosign, credit, declared, deposit_of, funded, open, vector_chain, H, VICTIM,
 };
+use super::reserve_rules_tests::onchain;
 use super::test_net::{Chain, TestNet};
 use super::verified_inbound_tests::{arrived, disputed, id, kp, last, member, state_of, until, OP};
 use bitcoin::hashes::{sha256, Hash};
@@ -69,7 +70,8 @@ fn chain(net: &TestNet) -> (Chain, [Keypair; 3]) {
         commitment: None,
     };
     let lock = deposits_core::signing::sign_op(lock, &kp(VICTIM).secret_key()).unwrap();
-    for op in [scheduled, credit(PAYS, 5_000_000, "pays"), lock] {
+    let paid = onchain(VICTIM, 1_000_000, 7);
+    for op in [scheduled, credit(PAYS, 5_000_000, "pays"), lock, paid] {
         let op = state_of(&c.updates).fill_balance_commitments_at(op, H);
         c.push(&kp(OP), op, H, &quorum);
     }
@@ -164,6 +166,22 @@ fn cases() -> Vec<(&'static str, Op, u32, bool, bool)> {
             true,
             true,
         ),
+        // Repeats: an invoice is credited once, by rule. An output credited twice is no rule break
+        // (recorded ledgers hold hundreds): its members refuse the second (DEP-10 §Completion).
+        (
+            "an invoice credited twice",
+            credit(PAYS, 5_000_000, "pays"),
+            H,
+            true,
+            false,
+        ),
+        (
+            "an output credited twice",
+            onchain(VICTIM, 1_000_000, 7),
+            H,
+            true,
+            true,
+        ),
     ]
 }
 
@@ -195,7 +213,7 @@ async fn write_fault_search_vector() {
         }));
     }
     let v = serde_json::json!({
-        "description": "DEP-06 NonConformingUpdate: rules judged from the state before an update (a fee against the deposit's schedule and last assessment, a completion's witness and a failure's balance against the lock it resolves, an upgrade against the ruleset and the members' declarations). `chain` is a conforming ledger whose deposits are one with no fee schedule and one that pays 1000 bps a year every 2016 blocks, with a transfer locked between them. Each case appends `update` (hex SignedLedgerUpdate TLV, cosigned by the whole quorum) to it; `conforms` says whether it does. One that does not is refused by a cosigner, proven by a NonConformingUpdate, and found by whoever searches the ledger for one.",
+        "description": "DEP-06 NonConformingUpdate: rules judged from the state before an update (a fee against the deposit's schedule and last assessment, a completion's witness and a failure's balance against the lock it resolves, an upgrade against the ruleset and the members' declarations). `chain` is a conforming ledger whose deposits are one with no fee schedule and one that pays 1000 bps a year every 2016 blocks, with a transfer locked between them and one output credited. Each case appends `update` (hex SignedLedgerUpdate TLV, cosigned by the whole quorum) to it; `conforms` says whether it does. One that does not is refused by a cosigner, proven by a NonConformingUpdate, and found by whoever searches the ledger for one.",
         "chain": hexes(&base.updates),
         "cases": out,
     });
@@ -215,7 +233,7 @@ fn fault_search_vector() {
     };
     let base: Vec<_> = v["chain"].as_array().unwrap().iter().map(update).collect();
     let cases = v["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 11);
+    assert_eq!(cases.len(), 13);
     for case in cases {
         let mut c = Chain {
             id: base[0].ledger_id,

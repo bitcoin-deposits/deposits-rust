@@ -20,7 +20,7 @@ use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
 const RESERVES: u64 = 20_000_000;
 const ROOM: u64 = RESERVES - 5_000_000;
 
-fn onchain(seed: u8, amount: u64, n: u8) -> Op {
+pub(super) fn onchain(seed: u8, amount: u64, n: u8) -> Op {
     Op::OnchainCredit {
         txid: [n; 32],
         vout: 0,
@@ -251,7 +251,7 @@ fn reserve_rules_vector() {
         SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
     };
     let cases = v["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 13);
+    assert_eq!(cases.len(), 15);
     for case in cases {
         let base: Vec<_> = v["chains"][case["after"].as_str().unwrap()]
             .as_array()
@@ -350,6 +350,29 @@ async fn write_reserve_rules_vector() {
         out.push(serde_json::json!({
             "name": name, "after": "over",
             "updates": hexes(&c.updates[over.updates.len()..]), "conforms": ok,
+        }));
+    }
+    // What was settled once is not settled again: the lock and the accept are gone from the state.
+    let complete = over_cases(preimage).remove(0).1;
+    let migration = over
+        .updates
+        .iter()
+        .filter_map(|u| Op::tlv_decode(&u.message).ok())
+        .find(|op| matches!(op, Op::MigrationCredit { .. }))
+        .unwrap();
+    for (name, ops) in [
+        ("a transfer completed twice", vec![complete.clone(), complete]),
+        ("a migration credited twice", vec![migration]),
+    ] {
+        let mut c = over.clone();
+        for op in ops {
+            let op = state_of(&c.updates).fill_balance_commitments_at(op, H + 27);
+            c.push(&kp(OP), op, H + 27, &quorum);
+        }
+        assert!(conforms(&c).is_err(), "{name}");
+        out.push(serde_json::json!({
+            "name": name, "after": "over",
+            "updates": hexes(&c.updates[over.updates.len()..]), "conforms": false,
         }));
     }
     let promises: Vec<_> = PROMISES

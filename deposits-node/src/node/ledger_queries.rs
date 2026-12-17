@@ -2808,12 +2808,10 @@ impl Node {
         let credited = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers.get(&reserves_id).is_some_and(|l| {
-                deposits_core::fraud::onchain_credit_seq(
-                    &l.read().unwrap().history,
-                    &txid_bytes,
-                    funding.vout,
-                )
-                .is_some()
+                l.read()
+                    .unwrap()
+                    .onchain_credit_seq(&txid_bytes, funding.vout)
+                    .is_some()
             })
         };
         if credited {
@@ -3012,15 +3010,11 @@ impl Node {
             .map_err(|e| Error::Protocol(format!("Invalid funding address: {}", e)))?
             .assume_checked()
             .script_pubkey();
-        let history = {
-            let Some((key, _)) = self.get_ledger_by_ledger_id(&offer.ledger_id) else {
-                return Ok(Vec::new());
-            };
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .get(&key)
-                .map(|l| l.read().unwrap().history.clone())
-                .unwrap_or_default()
+        let Some(ledger) = self
+            .get_ledger_by_ledger_id(&offer.ledger_id)
+            .and_then(|(key, _)| self.handler.ledgers.lock().unwrap().get(&key).cloned())
+        else {
+            return Ok(Vec::new());
         };
         let mut txids = Vec::new();
         for (u, confirmations) in self
@@ -3030,7 +3024,10 @@ impl Node {
         {
             let txid = bitcoin::hashes::Hash::to_byte_array(u.outpoint.txid);
             if confirmations < self.deposit_depth()
-                || deposits_core::fraud::onchain_credit_seq(&history, &txid, u.outpoint.vout)
+                || ledger
+                    .read()
+                    .unwrap()
+                    .onchain_credit_seq(&txid, u.outpoint.vout)
                     .is_some()
             {
                 continue;

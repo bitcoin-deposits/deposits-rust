@@ -185,12 +185,10 @@ impl Node {
             };
             let ledger = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
             ledger.is_some_and(|l| {
-                deposits_core::fraud::onchain_credit_seq(
-                    &l.read().unwrap().history,
-                    &txid.to_byte_array(),
-                    p.vout,
-                )
-                .is_some()
+                l.read()
+                    .unwrap()
+                    .onchain_credit_seq(&txid.to_byte_array(), p.vout)
+                    .is_some()
             })
         };
         let owed = st.owed.iter().filter_map(|p| {

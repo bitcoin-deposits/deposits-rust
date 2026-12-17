@@ -874,6 +874,8 @@ mod reader_poison_tests;
 #[cfg(test)]
 mod repeat_proof_tests;
 #[cfg(test)]
+mod credit_window_tests;
+#[cfg(test)]
 mod fault_search_tests;
 #[cfg(test)]
 mod ledger_stop_tests;
