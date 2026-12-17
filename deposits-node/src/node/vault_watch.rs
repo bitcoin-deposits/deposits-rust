@@ -717,6 +717,8 @@ impl crate::Node {
                     let history = self.whole_replica(&theft.ledger_id).await;
                     let w = deposits_core::vault_spend::spend_window(&history, theft.governing_seq);
                     let end = cu.block_height.max(theft.spend.height) + w;
+                    let txid = theft.spend.tx.compute_txid().to_byte_array();
+                    self.note_own_challenge(&theft.ledger_id, &txid, end);
                     if tip >= end {
                         if let Some(b) = self.wallet.block_hash_at(end) {
                             lapsed = Some((entry.challenge_update.clone().unwrap(), b));

@@ -1687,6 +1687,27 @@ impl Node {
         broadcast: &deposits_core::fraud::FraudBroadcast,
         grounds_at: Option<u64>,
     ) -> Result<(), String> {
+        let Some(w) = self.verify_fraud_broadcast_as_it_is(broadcast, grounds_at).await? else {
+            return Ok(());
+        };
+        // That its challenge went unanswered is its challenger's word, at a date of its choosing.
+        match self.may_still_answer(&broadcast.proof, w).await {
+            None => Ok(()),
+            Some(until) => Err(format!(
+                "{}{}{until}",
+                deposits_core::fraud::NO_VERDICT,
+                super::accusations::MAY_ANSWER
+            )),
+        }
+    }
+
+    /// Whether the proof verifies by what it says: of a vault spend proven by a lapsed challenge, with
+    /// its signers' window (`w` blocks).
+    async fn verify_fraud_broadcast_as_it_is(
+        &self,
+        broadcast: &deposits_core::fraud::FraudBroadcast,
+        grounds_at: Option<u64>,
+    ) -> Result<Option<u32>, String> {
         let evidence_only = grounds_at.is_some();
         if let Some(f) = self.chain_fault() {
             return Err(format!("{}{}", deposits_core::fraud::NO_VERDICT, f.why));
@@ -1726,7 +1747,7 @@ impl Node {
                                 seg,
                                 &authorizer,
                             ) {
-                                Ok(verdict) => return verdict,
+                                Ok(verdict) => return verdict.map(|()| None),
                                 Err(why) => tracing::debug!(
                                     "checkpoint cannot judge the proof on {}… ({}); full history",
                                     &broadcast.proof.ledger_id
@@ -2172,6 +2193,7 @@ impl Node {
             )?;
         }
 
+        let mut window = None;
         // WinnerCollateralDeviation's evidence is the on-chain claim TX,
         // which the pure verifier can't fetch. The type is self-evident, so
         // no embedding check stands in for it: both the receive path and the
@@ -2221,6 +2243,8 @@ impl Node {
                 answers_readable,
             )
             .map_err(|e| format!("UnauthorizedVaultSpend: {}", e))?;
+            let lapsed = super::accusations::lapsed_challenge(&broadcast.proof).is_some();
+            window = lapsed.then(|| deposits_core::vault_spend::spend_window(&history, governing));
         }
 
         if matches!(
@@ -2230,7 +2254,7 @@ impl Node {
             self.verify_winner_collateral_deviation_onchain(broadcast, oracle)
                 .map_err(|e| format!("WinnerCollateralDeviation: {}", e))?;
         }
-        Ok(())
+        Ok(window)
     }
 
     /// [`Self::judge_fraud_proof`], of one that came.
@@ -2310,7 +2334,8 @@ impl Node {
         let proof_hash_hex = hex::encode(broadcast.proof.proof_hash());
         let recent_key = RecentVerified::key(broadcast);
         // One that can still be answered is judged afresh each time.
-        let answerable = deposits_core::fraud::is_migration_proof(&broadcast.proof);
+        let answerable = deposits_core::fraud::is_migration_proof(&broadcast.proof)
+            || super::accusations::lapsed_challenge(&broadcast.proof).is_some();
         let recently_verified = !answerable && recent_key.is_some_and(|k| {
             self.recent_verified_proofs
                 .lock()
@@ -2337,6 +2362,14 @@ impl Node {
             r
         };
         if let Err(e) = verified {
+            let until = e.strip_prefix(deposits_core::fraud::NO_VERDICT);
+            let until = until.and_then(|e| e.strip_prefix(super::accusations::MAY_ANSWER));
+            if let Some(until) = until {
+                self.settle_parked_proof(broadcast);
+                self.hold_accusation(broadcast, until.parse().unwrap_or(0));
+                tracing::warn!("Fraud proof {}... held: {e}", &proof_hash_hex[..16]);
+                return Judged::NotYet;
+            }
             // Cannot judge yet, or invalid? A proof whose evidence rests on a
             // sequence our replica has not reached fails for want of history,
             // not for want of fraud: regtest 1120-075609, ref7 3 s behind

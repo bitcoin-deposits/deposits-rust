@@ -762,6 +762,8 @@ pub struct Node {
     pub(crate) vault_scanned: Mutex<Option<u32>>,
     /// Migration proofs whose accused may still answer ([`accusations`]).
     pub(crate) accusations: Mutex<accusations::Accusations>,
+    /// Until when the signers of a challenged spend may answer ([`accusations`]).
+    pub(crate) answer_by: Mutex<accusations::AnswerBy>,
     /// Ledgers whose vault theft we already reported: once each.
     pub(crate) reported_vault_spends: Mutex<std::collections::HashSet<String>>,
     /// Thefts (`ledger:txid`) whose proofs we still owe; persisted with the scan height.
@@ -984,6 +986,8 @@ pub mod rung_recovery;
 pub mod rung_signatures;
 pub mod vault_watch;
 pub mod write_ahead;
+#[cfg(test)]
+mod hidden_challenge_tests;
 mod manifests;
 #[cfg(test)]
 mod manifests_tests;

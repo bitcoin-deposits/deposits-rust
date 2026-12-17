@@ -3,6 +3,11 @@
 //! `service_response_blocks` from then before it enters, and looks again. Without it a source that
 //! paid a migration and kept its `QuorumBegin` to itself until the deadline had passed convicted a
 //! receiver that could not have credited it.
+//!
+//! So can a vault spend whose challenge lapsed (DEP-06 §Spend challenge). That it was challenged only its
+//! challenger says, and the challenge carries the date it was given: one signature by anybody, shown to
+//! nobody, convicted the signers of an honest rotation. A judge counts the window from when the challenge
+//! was published as far as it knows: its own, or the one a proof carries, which it publishes itself.
 
 use std::collections::HashMap;
 
@@ -33,10 +38,18 @@ pub(crate) struct Accusation {
 
 /// What an accusation is filed under: the migration it is about, so the accused's ledger, the
 /// source's notice and its `QuorumBegin`. The proof's own hash covers `proof_update` as well, and the
-/// accused signs a new one of those with each update: one unpaid migration had a window for each.
+/// accused signs a new one of those with each update: one unpaid migration had a window for each. Of a
+/// lapsed vault spend, the spend and the signer: anybody signs any number of challenges.
 fn fault_key(b: &FraudBroadcast) -> String {
     use bitcoin::hashes::{sha256, Hash, HashEngine};
     let whole = || hex::encode(b.proof.proof_hash());
+    let mut e = sha256::Hash::engine();
+    e.input(b.proof.ledger_id.to_ascii_lowercase().as_bytes());
+    if let Some((_, txid, _)) = lapsed_challenge(&b.proof) {
+        e.input(b.proof.accused.to_ascii_lowercase().as_bytes());
+        e.input(&txid);
+        return sha256::Hash::from_engine(e).to_string();
+    }
     let FraudEvidence::UncreditedMigration {
         source_notice_update,
         source_qb_update,
@@ -45,8 +58,6 @@ fn fault_key(b: &FraudBroadcast) -> String {
     else {
         return whole();
     };
-    let mut e = sha256::Hash::engine();
-    e.input(b.proof.ledger_id.to_ascii_lowercase().as_bytes());
     for h in [source_notice_update, source_qb_update] {
         let u = hex::decode(h).ok().and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok());
         let Some(u) = u else { return whole() };
@@ -54,6 +65,37 @@ fn fault_key(b: &FraudBroadcast) -> String {
     }
     sha256::Hash::from_engine(e).to_string()
 }
+
+/// The spent ledger, the spend's txid and its anchor, of a vault spend's proof in its lapsed form.
+pub(crate) fn lapsed_challenge(
+    proof: &deposits_core::fraud::FraudProof,
+) -> Option<(&str, [u8; 32], [u8; 32])> {
+    use bitcoin::hashes::Hash;
+    let FraudEvidence::UnauthorizedVaultSpend {
+        spent_ledger_id,
+        spend_tx_hex,
+        challenge_update: Some(_),
+        ..
+    } = &proof.evidence
+    else {
+        return None;
+    };
+    let tx: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&hex::decode(spend_tx_hex).ok()?).ok()?;
+    let anchor = deposits_core::tapscript_reserves::anchor_of(&tx)?;
+    Some((spent_ledger_id, tx.compute_txid().to_byte_array(), anchor))
+}
+
+/// Until when the signers of each challenged spend may answer it, by [`answer_key`]: set once, and kept.
+/// `None` until read from disk. Only spends of a vault that are on our chain have one.
+pub(crate) type AnswerBy = Option<HashMap<String, u32>>;
+
+fn answer_key(spent: &str, txid: &[u8; 32]) -> String {
+    format!("{}:{}", spent.to_ascii_lowercase(), hex::encode(txid))
+}
+
+/// How the verdict on a lapsed proof starts whose signers may still answer.
+pub(crate) const MAY_ANSWER: &str = "the spend's signers may answer until block ";
 
 /// By [`fault_key`]. `None` until read from disk.
 pub(crate) type Accusations = Option<HashMap<String, Accusation>>;
@@ -98,6 +140,108 @@ impl crate::node::Node {
             }
         }
         out
+    }
+
+    fn with_answer_by<T>(&self, f: impl FnOnce(&mut HashMap<String, u32>) -> (T, bool)) -> T {
+        let mut held = self.answer_by.lock().unwrap();
+        let path = self.data_dir.join("answer_by.json");
+        let map = held.get_or_insert_with(|| {
+            let read = std::fs::read(&path).ok();
+            read.and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default()
+        });
+        let (out, changed) = f(map);
+        if changed {
+            let tmp = path.with_extension("json.tmp");
+            if let Ok(json) = serde_json::to_vec(map) {
+                if std::fs::write(&tmp, json).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        }
+        out
+    }
+
+    /// We challenged the spend `txid` of `spent` ourselves: its signers had until `until`.
+    pub(crate) fn note_own_challenge(&self, spent: &str, txid: &[u8; 32], until: u32) {
+        let key = answer_key(spent, txid);
+        self.with_answer_by(|held| {
+            let new = !held.contains_key(&key);
+            held.entry(key).or_insert(until);
+            ((), new)
+        });
+    }
+
+    /// DEP-06 §Spend challenge: the height until which the signers `proof` accuses, in the lapsed form
+    /// and otherwise valid here, may still answer, `w` blocks their window; `None` once it has passed.
+    /// It runs from our own challenge of the spend, else from when we published the one the proof
+    /// carries, which is now, the first time.
+    pub(crate) async fn may_still_answer(
+        &self,
+        proof: &deposits_core::fraud::FraudProof,
+        w: u32,
+    ) -> Option<u32> {
+        use base64::Engine;
+        let (spent, txid, anchor) = lapsed_challenge(proof)?;
+        let key = answer_key(spent, &txid);
+        let tip = self.wallet.get_block_height().unwrap_or(0);
+        if let Some(until) = self.with_answer_by(|held| (held.get(&key).copied(), false)) {
+            return (tip < until).then_some(until);
+        }
+        let until = tip.saturating_add(w);
+        let FraudEvidence::UnauthorizedVaultSpend {
+            challenge_update: Some(challenge),
+            ..
+        } = &proof.evidence
+        else {
+            return None;
+        };
+        let update = base64::engine::general_purpose::STANDARD
+            .encode(hex::decode(challenge).unwrap_or_default());
+        let sent = self
+            .nostr
+            .publish_spend_challenge_event(
+                deposits_nostr::KIND_SPEND_CHALLENGE,
+                spent,
+                &hex::encode(txid),
+                &hex::encode(anchor),
+                &[update],
+            )
+            .await;
+        match sent {
+            // a height we cannot read starts no window
+            Ok(_) if tip > 0 => {
+                tracing::warn!(
+                    "published the challenge of {}'s spend {} that a proof carries: its signers may answer until {until}",
+                    &spent[..8.min(spent.len())],
+                    &hex::encode(txid)[..16]
+                );
+                // of two that judged it at once the first counts
+                Some(self.with_answer_by(|held| (*held.entry(key).or_insert(until), true)))
+            }
+            Ok(_) => Some(until),
+            Err(e) => {
+                tracing::warn!("could not publish the challenge a proof carries: {e}");
+                Some(until)
+            }
+        }
+    }
+
+    /// Hold `b`, whose accused may answer until `until`: judged again then ([`Self::drive_accusations`]).
+    pub(crate) fn hold_accusation(&self, b: &FraudBroadcast, until: u32) {
+        let key = fault_key(b);
+        self.with_accusations(|held| {
+            let new = !held.contains_key(&key);
+            held.entry(key).or_insert_with(|| Accusation {
+                until,
+                broadcast: b.clone(),
+                mine: false,
+                published: false,
+                tried: None,
+                judged: false,
+            });
+            ((), new)
+        });
     }
 
     /// The height the accused has to answer `b`, verified here; its window runs from the first time.

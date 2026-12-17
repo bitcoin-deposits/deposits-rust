@@ -1,0 +1,557 @@
+//! A spend challenge its challenger never published: the spend's signers had nothing to answer, and
+//! its proof says that nobody answered. Run by whole nodes (test_net.rs), and no event is lost: the
+//! operator of the spent ledger gave the rotation's `QuorumBegin` to the members that cosigned it and
+//! to nobody else.
+
+use super::acquisition_rules::VaultSpec;
+use super::acquisition_tests::{begin, kp, with_vault};
+use super::inbound::Judged;
+use super::named_dispute_tests::state;
+use super::test_net::{Chain, FakeChain, TestNet, TestNode};
+use bitcoin::hashes::Hash as _;
+use bitcoin::secp256k1::Keypair;
+use bitcoin::{OutPoint, Transaction};
+use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+use deposits_core::messages::LedgerOperation;
+use deposits_core::tapscript_reserves::{anchor_script, ReservesSpendBuilder, TapscriptReservesBuilder};
+use deposits_core::TlvEncode;
+use std::time::Duration;
+
+const RES: u64 = 20_000_000_000;
+const COL: u64 = 30_000_000_000;
+
+/// `signer` operates a ledger whose quorum `judges` are, and cosigned and signed the rotation `tx` of
+/// the ledger `spent`, whose `QuorumBegin` the relay has not.
+struct Hidden {
+    net: TestNet,
+    signer: TestNode,
+    own: Chain,
+    judges: Vec<TestNode>,
+    spent: Chain,
+    governing: u64,
+    tx: Transaction,
+    prevout: String,
+    at: u32,
+}
+
+impl Hidden {
+    async fn new() -> Hidden {
+        let net = TestNet::new(1010).await;
+        let mut nodes = Vec::new();
+        // of even keys, the only ones a cl-deposits node has
+        for seed in 60.. {
+            let m = net.node(seed).await;
+            if m.pk().serialize()[0] == 2 {
+                nodes.push(m);
+            }
+            if nodes.len() == 4 {
+                break;
+            }
+        }
+        let mut signer = nodes.remove(0);
+        let mut judges = nodes;
+        let of = |t: &TestNode| Chain::open(&t.kp, "bcrt1qown", 0, 0);
+        let quorum: Vec<_> = judges.iter().map(|j| (j.kp, hex::encode(of(j).id))).collect();
+        let own = with_vault(&net, &signer.kp, "bcrt1qsigners", &quorum, 9000, RES, COL);
+        // the ledger that rotates
+        let op = kp(1);
+        let seats: Vec<_> = [signer.kp, kp(31), kp(32)]
+            .into_iter()
+            .map(|k| (k, "cd".repeat(32)))
+            .collect();
+        let mut spent = with_vault(&net, &op, "bcrt1qrotates", &seats, 9000, RES, COL);
+        let governing = spent.updates.last().unwrap().sequence_number;
+        let qb = spent.ops().pop().unwrap();
+        let LedgerOperation::QuorumBegin {
+            new_outpoint_txid,
+            new_outpoint_vout,
+            quorum_members,
+            ..
+        } = &qb
+        else {
+            unreachable!()
+        };
+        let vault = OutPoint::new(
+            bitcoin::Txid::from_byte_array(*new_outpoint_txid),
+            *new_outpoint_vout,
+        );
+        let old = VaultSpec::of_quorum_begin(&qb).unwrap();
+        let old = old.output(&op.public_key(), bitcoin::Network::Regtest).unwrap();
+        let next = VaultSpec {
+            ledger_hash: hex::encode(spent.tip()),
+            quorum_expiry: 9500,
+            ..VaultSpec::of_quorum_begin(&qb).unwrap()
+        };
+        let pays = next.output(&op.public_key(), bitcoin::Network::Regtest).unwrap();
+        let mut tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: vault,
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                ..Default::default()
+            }],
+            output: vec![
+                pays.to_tx_out((RES + COL) / 1000 - 300),
+                bitcoin::TxOut {
+                    value: bitcoin::Amount::ZERO,
+                    script_pubkey: anchor_script(&spent.tip()),
+                },
+            ],
+        };
+        // signed as a rotation's rung is, by the operator and every member
+        let leaf = TapscriptReservesBuilder::new(
+            old.voter_set.clone(),
+            old.config.clone(),
+            bitcoin::Network::Regtest,
+            old.ledger_hash,
+        )
+        .build_threshold_leaf(&old.config.tiers[0])
+        .unwrap();
+        let was = old.to_tx_out((RES + COL) / 1000);
+        let digest = ReservesSpendBuilder::compute_sighash(
+            &tx,
+            0,
+            was.value.to_sat(),
+            &was.script_pubkey,
+            &leaf,
+        )
+        .unwrap();
+        let msg = bitcoin::secp256k1::Message::from_digest(digest.to_byte_array());
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let keys: Vec<Keypair> = [op].into_iter().chain(seats.iter().map(|s| s.0)).collect();
+        let sigs: Vec<Option<[u8; 64]>> = (old.voter_set.sorted_x_only_pubkeys().iter())
+            .map(|x| {
+                let k = keys.iter().find(|k| k.x_only_public_key().0 == *x)?;
+                Some(secp.sign_schnorr_no_aux_rand(&msg, k).serialize())
+            })
+            .collect();
+        tx = ReservesSpendBuilder::finalize_spend_transaction(
+            tx,
+            &sigs,
+            &leaf,
+            &old.control_block_for_tier(0).unwrap(),
+        );
+        let mut rotation = begin(
+            pays.address.to_string(),
+            OutPoint::new(tx.compute_txid(), 0),
+            &next,
+            quorum_members.clone(),
+            RES,
+            COL - 300_000,
+        );
+        if let LedgerOperation::QuorumBegin { rotation_rungs, .. } = &mut rotation {
+            *rotation_rungs = vec![tx.compute_txid().to_byte_array()];
+        }
+        // what everybody has, and what only the cosigners have
+        let public = spent.clone();
+        let signers: Vec<&Keypair> = seats.iter().map(|s| &s.0).collect();
+        spent.push(&op, rotation, 1010, &signers);
+        net.chain.confirm(tx.clone());
+        let at = net.chain.tip();
+
+        signer.hold(&own);
+        signer.hold(&spent);
+        signer.start().await;
+        for j in &mut judges {
+            net.chain.fund(j.script(), 60_000_000);
+            let mut theirs = of(j);
+            let join = LedgerOperation::QuorumJoin {
+                operator_id: own.opener,
+                ledger_id: hex::encode(own.id),
+                membership_expires: 9000,
+            };
+            theirs.push(&j.kp, join, 1000, &[]);
+            j.hold(&theirs);
+            j.hold(&own);
+            j.start().await;
+            j.node.subscribe_to_ledger(&hex::encode(own.id)).await.unwrap();
+        }
+        for u in own.updates.iter().chain(&public.updates) {
+            let n = &signer.node.nostr;
+            n.broadcast_ledger_update_at(u, None).await.unwrap();
+        }
+        let h = Hidden {
+            prevout: format!("{}:{}", was.value.to_sat(), was.script_pubkey.to_hex_string()),
+            net,
+            signer,
+            own,
+            judges,
+            spent,
+            governing,
+            tx,
+            at,
+        };
+        h.mine(1);
+        h
+    }
+
+    fn mine(&self, n: u32) {
+        let all: Vec<&TestNode> = self.judges.iter().chain([&self.signer]).collect();
+        self.net.mine(n, &all);
+    }
+
+    /// The proof of the spend that a key with no ledger and no stake makes by itself, its challenge
+    /// dated `dated`, the window it names closing at once.
+    fn proof(&self, dated: u32) -> crate::nostr::FraudProofEvent {
+        let challenger = kp(181);
+        let mut theirs = Chain::open(&challenger, "bcrt1qchallenger", 0, 0);
+        let challenge = LedgerOperation::QuorumChallenge {
+            challenged_ledger_id: self.spent.id,
+            challenged_txid: self.tx.compute_txid().to_byte_array(),
+            challenged_anchor: deposits_core::tapscript_reserves::anchor_of(&self.tx).unwrap(),
+        };
+        theirs.push(&challenger, challenge, dated, &[]);
+        let proof = FraudProof {
+            proof_type: FraudProofType::UnauthorizedVaultSpend,
+            accused: self.signer.pk().to_string(),
+            ledger_id: hex::encode(self.own.id),
+            evidence: FraudEvidence::UnauthorizedVaultSpend {
+                spent_ledger_id: hex::encode(self.spent.id),
+                governing_quorumbegin_seq: self.governing,
+                spend_tx_hex: bitcoin::consensus::encode::serialize_hex(&self.tx),
+                spend_block_hash: FakeChain::hash_at(self.at),
+                prevouts: vec![self.prevout.clone()],
+                challenge_update: Some(hex::encode(theirs.updates[1].tlv_encode())),
+                lapse_block_hash: Some(FakeChain::hash_at(dated.max(self.at) + 72)),
+            },
+        };
+        crate::nostr::FraudProofEvent {
+            broadcast: FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof,
+            },
+            event_id: "ab".repeat(32),
+            sender: String::new(),
+        }
+    }
+
+    async fn judged(&self, i: usize, p: &crate::nostr::FraudProofEvent) -> Judged {
+        self.judges[i].node.judge_fraud_proof(p.clone()).await
+    }
+
+    /// Why judge `i` cosigns nothing on the signer's ledger, if it does not.
+    fn refuses(&self, i: usize) -> Option<String> {
+        let id = hex::encode(self.own.id);
+        let j = &self.judges[i];
+        let base = j.ledger(&id);
+        let ledgers = j.node.handler.ledgers.lock().unwrap();
+        let us = hex::encode(j.pk().serialize());
+        super::cosign_policy::refusal_for(&ledgers, &id, &base, &us)
+    }
+
+    fn vault_spent(&self) -> bool {
+        let LedgerOperation::QuorumBegin {
+            new_outpoint_txid,
+            new_outpoint_vout,
+            ..
+        } = self.own.ops().pop().unwrap()
+        else {
+            unreachable!()
+        };
+        let txid = bitcoin::Txid::from_byte_array(new_outpoint_txid);
+        let vault = OutPoint::new(txid, new_outpoint_vout);
+        self.net.chain.spender(vault).is_some()
+    }
+
+    /// The judges go on as their main loop would: past the arm window, and confiscate if they will.
+    async fn confiscation(&self) -> bool {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        self.mine(200);
+        for _ in 0..40 {
+            for j in &self.judges {
+                j.node.initiate_confiscations().await;
+                j.node.collect_confiscation_signatures().await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if self.vault_spent() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The signer reads the challenges of the ledgers it follows, as it does once a minute.
+    async fn signer_looks(&self) {
+        let n = &self.signer.node;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        *n.handler.challenge_answer_pass.lock().unwrap() = None;
+        n.answer_spend_challenges().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    /// The rotation is a theft: its signer holds no `QuorumBegin` that names it.
+    fn nobody_can_answer(&self) {
+        let mut public = self.spent.clone();
+        public.updates.pop();
+        self.signer.hold(&public);
+    }
+
+    async fn pass(&self) {
+        for j in &self.judges {
+            j.node.drive_accusations().await;
+        }
+    }
+
+    fn until(&self, i: usize) -> Option<u32> {
+        let held = self.judges[i].node.answer_by.lock().unwrap();
+        held.as_ref().and_then(|m| m.values().next().copied())
+    }
+
+    async fn vault_challenges(&self) -> usize {
+        let id = hex::encode(self.spent.id);
+        let n = &self.signer.node.nostr;
+        n.fetch_spend_challenges(&id, None).await.unwrap().0.len()
+    }
+
+    /// What a node new to both ledgers makes of `judge`'s signature on the confiscation, once its
+    /// challenge has lapsed.
+    async fn convicts(&self, judge: usize, seed: u8) -> Result<(), String> {
+        let LedgerOperation::QuorumBegin {
+            new_outpoint_txid,
+            new_outpoint_vout,
+            ..
+        } = self.own.ops().pop().unwrap()
+        else {
+            unreachable!()
+        };
+        let vault = OutPoint::new(
+            bitcoin::Txid::from_byte_array(new_outpoint_txid),
+            new_outpoint_vout,
+        );
+        let tx = self.net.chain.spender(vault).unwrap();
+        let all = self.net.chain.confirmed();
+        let at = all
+            .iter()
+            .find(|(t, _)| t.compute_txid() == tx.compute_txid())
+            .unwrap()
+            .1;
+        let prevouts = tx.input.iter().map(|i| {
+            let from = all
+                .iter()
+                .find(|(t, _)| t.compute_txid() == i.previous_output.txid);
+            let o = &from.unwrap().0.output[i.previous_output.vout as usize];
+            format!("{}:{}", o.value.to_sat(), o.script_pubkey.to_hex_string())
+        });
+        let challenger = kp(182);
+        let mut theirs = Chain::open(&challenger, "bcrt1qchallenger", 0, 0);
+        let challenge = LedgerOperation::QuorumChallenge {
+            challenged_ledger_id: self.own.id,
+            challenged_txid: tx.compute_txid().to_byte_array(),
+            challenged_anchor: deposits_core::tapscript_reserves::anchor_of(&tx).unwrap(),
+        };
+        theirs.push(&challenger, challenge, at, &[]);
+        self.mine(73);
+        let who = &self.judges[judge];
+        let proof = FraudProof {
+            proof_type: FraudProofType::UnauthorizedVaultSpend,
+            accused: who.pk().to_string(),
+            ledger_id: hex::encode(Chain::open(&who.kp, "bcrt1qown", 0, 0).id),
+            evidence: FraudEvidence::UnauthorizedVaultSpend {
+                spent_ledger_id: hex::encode(self.own.id),
+                governing_quorumbegin_seq: self.own.updates.last().unwrap().sequence_number,
+                spend_tx_hex: bitcoin::consensus::encode::serialize_hex(&tx),
+                spend_block_hash: FakeChain::hash_at(at),
+                prevouts: prevouts.collect(),
+                challenge_update: Some(hex::encode(theirs.updates[1].tlv_encode())),
+                lapse_block_hash: Some(FakeChain::hash_at(at + 72)),
+            },
+        };
+        let b = FraudBroadcast {
+            embedding: None,
+            causal_chain: vec![],
+            proof,
+        };
+        let new = self.net.node(seed).await;
+        new.node.note_own_challenge(
+            &hex::encode(self.own.id),
+            &tx.compute_txid().to_byte_array(),
+            at,
+        );
+        new.node.note_own_challenge(
+            &hex::encode(self.spent.id),
+            &self.tx.compute_txid().to_byte_array(),
+            at,
+        );
+        new.node.verify_fraud_grounds(&b, u64::MAX).await
+    }
+}
+
+/// The challenge of an honest rotation, signed by a stranger, dated to suit it and shown to nobody:
+/// each judge publishes it and leaves the signer its window from then, the signer answers, and nobody
+/// enters. (Every judge entered at once and the signer's vault was confiscated; of an answer that came
+/// after they had entered nothing was left but a ledger no member cosigns. 2026-12-17.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_challenge_nobody_was_shown_convicts_no_signer() {
+    let w = Hidden::new().await;
+    w.mine(80);
+    let tip = w.net.chain.tip();
+    for i in 0..3 {
+        assert!(w.judged(i, &w.proof(w.at)).await == Judged::NotYet);
+        assert_eq!((w.until(i), w.refuses(i)), (Some(tip + 72), None));
+    }
+    assert!(w.vault_challenges().await > 0, "the judges publish it");
+    // neither another challenge of the spend nor a restart starts the window again
+    w.mine(40);
+    for i in 0..3 {
+        assert!(w.judged(i, &w.proof(w.at + 1)).await == Judged::NotYet);
+        let n = &w.judges[i].node;
+        *n.answer_by.lock().unwrap() = None;
+        *n.accusations.lock().unwrap() = None;
+        assert!(w.judged(i, &w.proof(w.at + 2)).await == Judged::NotYet);
+        assert_eq!(w.until(i), Some(tip + 72));
+        assert_eq!(n.accusations.lock().unwrap().as_ref().unwrap().len(), 1);
+    }
+    w.signer_looks().await;
+    w.mine(40);
+    w.pass().await;
+    for i in 0..3 {
+        assert_eq!(w.refuses(i), None, "judge {i} entered");
+        assert!(w.judged(i, &w.proof(w.at)).await == Judged::Refused);
+    }
+    assert!(!w.vault_spent());
+}
+
+/// The window ends: a spend nobody answers for costs its signer its vault, also where the judges heard
+/// of it at different times. One that enters first brings nobody in before its own window has closed,
+/// and nobody signs its confiscation before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_is_confiscated_by_judges_that_heard_of_it_apart() {
+    let w = Hidden::new().await;
+    w.nobody_can_answer();
+    w.mine(80);
+    let p = w.proof(w.at);
+    assert!(w.judged(0, &p).await == Judged::NotYet);
+    w.mine(50);
+    for i in 1..3 {
+        assert!(w.judged(i, &p).await == Judged::NotYet);
+    }
+    w.mine(22);
+    w.signer_looks().await;
+    w.pass().await;
+    assert!(w.refuses(0).is_some(), "the first has waited");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let id = hex::encode(w.own.id);
+    for i in 1..3 {
+        let n = &w.judges[i].node;
+        assert!(n.cited_grounds(&id).await.is_none(), "{i} joins early");
+        assert_eq!(w.refuses(i), None, "judge {i} entered early");
+    }
+    w.mine(40);
+    for _ in 0..5 {
+        w.judges[0].node.initiate_confiscations().await;
+        w.judges[0].node.collect_confiscation_signatures().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!w.vault_spent(), "signed early");
+    w.mine(10);
+    w.pass().await;
+    for i in 0..3 {
+        assert!(w.refuses(i).is_some(), "judge {i} did not enter");
+    }
+    assert!(w.confiscation().await);
+    w.mine(1);
+    eprintln!("MEASURE outsider on judge 1, nothing answered: {:?}", w.convicts(1, 90).await);
+    // the signer turns out to have held the answer
+    w.signer.hold(&w.spent);
+    w.signer_looks().await;
+    eprintln!("MEASURE outsider on judge 1, answered since: {:?}", w.convicts(1, 91).await);
+}
+
+fn deposit(seed: u8) -> LedgerOperation {
+    let descriptor = format!("pk({})", kp(seed).public_key());
+    LedgerOperation::DepositOpen {
+        deposit_id: deposits_core::compute_deposit_id(&descriptor),
+        descriptor,
+        fees: None,
+        transfer_fees: None,
+        payment_hash: None,
+        invoice: None,
+        cosigner_guarantee_signature: None,
+        receive_requires_sig: false,
+        fee_change_after_blocks: None,
+        fee_change_notice_blocks: None,
+        fee_change_limit_bps: None,
+        commitment: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn measure_a_dispute_nobody_was_shown() {
+    let mut w = Hidden::new().await;
+    w.mine(200);
+    let (op, accuser, third) = (kp(1), kp(31), kp(32));
+    let seats: Vec<_> = [w.signer.kp, accuser, third]
+        .into_iter()
+        .map(|k| (k, "cd".repeat(32)))
+        .collect();
+    let mut d = with_vault(&w.net, &op, "bcrt1qdefrauds", &seats, 9000, RES, COL);
+    let qb = d.updates.last().unwrap().clone();
+    let honest = d.clone();
+    let cosign = [&w.signer.kp, &accuser, &third];
+    d.push(&op, state(&d).fill_balance_commitments_at(deposit(99), 1000), 1000, &cosign);
+    let before = d.updates.last().unwrap().clone();
+    d.push(&op, state(&d).fill_balance_commitments_at(deposit(98), 1005), 1005, &cosign);
+    let vis = d.updates.last().unwrap().clone();
+    let judges: Vec<Keypair> = w.judges.iter().map(|j| j.kp).collect();
+    let judges: Vec<&Keypair> = judges.iter().collect();
+    let next = state(&w.own).fill_balance_commitments_at(deposit(97), 1200);
+    let me = w.signer.kp;
+    w.own.push(&me, next, 1200, &judges);
+    let active = w.own.updates.last().unwrap().clone();
+    for j in &w.judges {
+        j.hold(&w.own);
+    }
+    for u in d.updates.iter().chain([&active]) {
+        let n = &w.signer.node.nostr;
+        n.broadcast_ledger_update_at(u, None).await.unwrap();
+    }
+    // a second update beside the first, shown to one member, and that one's entry dated long ago
+    let mut sib = honest.clone();
+    sib.push(&op, state(&sib).fill_balance_commitments_at(deposit(96), 1000), 1000, &[]);
+    let of = |u: &deposits_core::SignedLedgerUpdate| hex::encode(u.tlv_encode());
+    let fraud = FraudProof {
+        proof_type: FraudProofType::Equivocation,
+        accused: op.public_key().to_string(),
+        ledger_id: hex::encode(d.id),
+        evidence: FraudEvidence::Equivocation {
+            sequence: before.sequence_number,
+            update_a_hex: of(&before),
+            update_b_hex: of(sib.updates.last().unwrap()),
+        },
+    };
+    let mut fork = honest.clone();
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: qb.sequence_number,
+        reason: "equivocation".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: Some(fraud.proof_hash()),
+        fraud_proof: None,
+    };
+    fork.push(&accuser, enter, 1001, &[]);
+    let disclosure = fork.updates.last().unwrap().clone();
+    let broadcast = deposits_core::fraud::make_dispute_dereliction_proof(
+        &w.signer.pk(),
+        &w.own.id,
+        &fraud,
+        &disclosure,
+        &qb,
+        &vis,
+        active.sequence_number,
+    );
+    let p = crate::nostr::FraudProofEvent {
+        broadcast,
+        event_id: "ac".repeat(32),
+        sender: String::new(),
+    };
+    for i in 0..3 {
+        let done = w.judged(i, &p).await == Judged::Done;
+        eprintln!("MEASURE dereliction judge {i}: {done} {:?}", w.refuses(i));
+        eprintln!(
+            "MEASURE {:?}",
+            w.judges[i].node.verify_fraud_grounds(&p.broadcast, u64::MAX).await
+        );
+    }
+}
