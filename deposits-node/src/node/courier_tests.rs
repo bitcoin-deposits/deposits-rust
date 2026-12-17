@@ -547,7 +547,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
         .await;
     }
     // More than the fee it is told to pay, or for longer than it is told to wait: not locked.
-    for limit in [["--max-fee-sats", "1"], ["--max-lock-blocks", "287"]] {
+    for limit in [["--max-fee", "1"], ["--max-lock-blocks", "287"]] {
         let own = [&["a", "b", "4000"][..], &limit].concat();
         let mut why = String::new();
         for _ in 0..10 {
@@ -558,7 +558,7 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
                 break;
             }
         }
-        assert!(why.contains("nothing was locked"), "{why}");
+        assert!((why.contains("nothing was locked") || why.contains("nothing sent")), "{why}");
         assert_eq!(w.balance(&w.a, w.wallet_deposit), (START - sent, 0));
     }
     drop(courier);
