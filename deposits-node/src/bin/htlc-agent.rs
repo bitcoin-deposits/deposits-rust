@@ -1,70 +1,44 @@
-//! HTLC Agent — cross-ledger and Lightning payment routing
+//! The courier (DEP-13): carries a transfer from a deposit on one ledger to a deposit on another.
 //!
-//! Holds deposits on multiple ledgers and provides two services:
+//! It holds a deposit on each ledger it serves. The sender asks for a route and locks to the
+//! courier on the source ledger (leg 1); the courier locks the forward amount to the receiver on
+//! the destination ledger (leg 2), behind the same hash or a point it can open leg 1 with; the
+//! receiver's reveal on leg 2 is what claims leg 1.
 //!
-//! 1. **Cross-ledger transfers**: Customer locks transfer to agent's deposit on ledger A
-//!    with hash H; agent locks matching transfer from its deposit on ledger B to the
-//!    customer's deposit on ledger B with the same hash; preimage reveal completes both.
-//!
-//! 2. **Lightning payments**: Customer locks transfer to agent's deposit with the
-//!    payment_hash from a Lightning invoice; agent pays the invoice (revealing preimage);
-//!    agent completes the inbound transfer.
-//!
-//! Detection is via Kind 9100 ledger updates tagged with the agent's deposit IDs (#i).
+//! What it risks is its own money on leg 2, so it decides nothing on an event or an answer a
+//! relay carries. It acts on each ledger's verified chain ([`Ledgers`]): leg 2 is locked only
+//! against a leg 1 pending there, and a leg is completed or failed when the chain says so. Every
+//! step that cannot be taken back is on disk first, so it can be stopped at any moment and go on
+//! from there, and leg 1 is claimed until the chain shows it completed or refunded.
 //!
 //! Usage:
 //!   htlc-agent \
 //!     --relay ws://localhost:7801 \
 //!     --ledgers-relay ws://localhost:17779 \
 //!     --node sim:~/.deposits-wallet \
-//!     --fee-fixed 100 --fee-bps 10
+//!     --margin-fixed 100 --margin-bps 10
 
-use base64::prelude::*;
 use bitcoin::secp256k1::rand::rngs::OsRng;
-use bitcoin::secp256k1::rand::RngCore;
-use bitcoin::secp256k1::{self, Keypair, Message, Secp256k1, SecretKey};
-use deposits_core::{compute_deposit_id, LedgerOperation, TlvDecode};
-use deposits_node::nostr::{
-    ledger_tag, TAG_DEPOSIT_ID, TAG_EVENT_REF, TAG_LEDGER_ID, TAG_LEDGER_REQ, TAG_OP_TYPE,
-    TAG_PUBKEY, TAG_SEQUENCE,
+use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+use deposits_node::agent::{
+    derive_secret_key, expand_tilde, fetch_advertisements, load_deposits, load_or_generate_seed,
+    AgentDeposit, AgentRequest, AgentTransport, Ledgers, NodeConfig,
 };
+use deposits_node::nostr::{TAG_LEDGER_ID, TAG_SEQUENCE};
+use deposits_wallet::forward::{carry_routes, now_unix, Forwarder, Route, RouteLock, RouteState};
 use nostr_sdk::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, oneshot};
 
-const KIND_LEDGER_REQUEST: u16 = 20101;
-const KIND_LEDGER_RESPONSE: u16 = 20102;
-const KIND_LEDGER_UPDATE: u16 = 9100;
-const KIND_LEDGER_ADVERTISE: u16 = 39100;
 const KIND_AGENT_ADVERTISE: u16 = 39102;
 
 // ─── Data Types ─────────────────────────────────────────────────────────────
 
-struct NodeConfig {
-    name: String,
-    seed: [u8; 32],
-    data_dir: PathBuf,
-}
-
-#[derive(Clone)]
-struct AgentDeposit {
-    alias: String,
-    ledger_id: String,
-    deposit_id: [u8; 16],
-    deposit_id_hex: String,
-    keypair: Keypair,
-    balance_msats: i64,
-    /// Operator's transfer fee (agent pays this on outbound locks)
-    operator_fee_fixed_msats: u64,
-    operator_fee_rate_bps: u16,
-}
-
 /// Per-ledger directional fees advertised to wallets.
-/// Total route cost from A→B = fee_out(A, amount) + fee_in(B, amount).
+/// Total route cost from A to B = fee_in(A, amount) + fee_out(B, amount).
 #[derive(Clone, serde::Serialize)]
 struct LedgerFees {
     /// Fee for the agent to receive on this ledger (agent margin)
@@ -75,165 +49,18 @@ struct LedgerFees {
     fee_out_rate_bps: u64,
 }
 
-/// What sort of release condition the inbound lock carries. The courier needs
-/// to know this to:
-///   1. choose the right Leg 2 completion_script (`sha256(H)` vs `pointlock(P)`)
-///   2. interpret the witness on Leg 2 claim (preimage bytes vs scalar bytes)
-///   3. transform the witness for Leg 1 claim (PTLC: add the courier's
-///      blinding scalar `t` to the revealed `s` to produce `s + t`)
-#[derive(Debug, Clone)]
-enum LockKind {
-    Htlc {
-        /// The 32-byte sha256 image both legs commit to.
-        hash: [u8; 32],
-    },
-    Ptlc {
-        /// The wallet's blinded leg-1 point, `P_b = P + G·t` (33 bytes compressed).
-        /// The courier verifies this matches its stored route data before locking
-        /// Leg 2.
-        point_p_b: [u8; 33],
-    },
+struct SharedState {
+    deposits: Vec<AgentDeposit>,
+    forwarder: Arc<Forwarder>,
+    started_at: Instant,
+    margin_fixed_msats: u64,
+    margin_rate_bps: u64,
+    ledger_fees: HashMap<String, LedgerFees>,
 }
 
-/// The witness material revealed when a lock is satisfied.
-#[derive(Debug, Clone, Copy)]
-enum WitnessMaterial {
-    /// HTLC: the preimage of the `sha256(H)` lock.
-    Preimage([u8; 32]),
-    /// PTLC: the scalar `s` satisfying `pointlock(P)`. The courier transforms
-    /// this to `s + t` before claiming Leg 1 — see [`PendingRoute::Ptlc`].
-    Scalar([u8; 32]),
-}
-
-/// Compute the 32-byte route-lookup key for a lock. Routes are keyed in the
-/// pending-routes table by this value; for HTLC it's the hash itself, for
-/// PTLC it's `sha256(P_b)` (a deterministic per-lock identifier with the
-/// right type — no protocol meaning).
-fn lock_kind_route_key(kind: &LockKind) -> [u8; 32] {
-    use bitcoin::hashes::{sha256, Hash, HashEngine};
-    match kind {
-        LockKind::Htlc { hash } => *hash,
-        LockKind::Ptlc { point_p_b } => {
-            let mut e = sha256::Hash::engine();
-            e.input(point_p_b);
-            sha256::Hash::from_engine(e).to_byte_array()
-        }
-    }
-}
-
-/// An inbound TransferLock targeting one of our deposits.
-#[derive(Debug, Clone)]
-struct InboundLock {
-    ledger_id: String,
-    transfer_id: [u8; 32],
-    source_deposit_id: [u8; 16],
-    destination_deposit_id: [u8; 16],
-    amount_msats: u64,
-    fee_msats: u64,
-    /// Route-lookup key for matching against pending_routes. HTLC: the lock's
-    /// `sha256(H)` hash. PTLC: `sha256(P_b)` for the lock's `pointlock(P_b)`.
-    /// Display code that wants the user-visible "what was locked" should
-    /// inspect `lock_kind` instead.
-    hash: [u8; 32],
-    /// The actual lock material — drives Leg 2 completion_script construction
-    /// and Leg 1 witness transformation.
-    lock_kind: LockKind,
-    timeout_height: u32,
-    detected_at: Instant,
-}
-
-/// A pending route the agent is managing.
-#[derive(Debug)]
-enum Route {
-    CrossLedger {
-        inbound: InboundLock,
-        outbound_ledger_id: String,
-        outbound_deposit_id_hex: String,
-        dest_deposit_id_hex: String,
-        outbound_transfer_id: Option<[u8; 32]>,
-        /// Witness revealed on the outbound (Leg 2) claim. Used to satisfy
-        /// the inbound (Leg 1) lock — directly for HTLC, transformed by
-        /// `s + t` for PTLC.
-        witness: Option<WitnessMaterial>,
-        /// PTLC-only: the courier's blinding scalar t and the route's P,
-        /// captured from the pending route at inbound-match time. The witness
-        /// handler reads `blinding_t` to tweak Leg 2's revealed `s` into the
-        /// Leg 1 claim scalar `s + t`. None for HTLC routes.
-        ptlc: Option<PtlcRouteState>,
-        status: RouteStatus,
-    },
-    Lightning {
-        inbound: InboundLock,
-        invoice: String,
-        preimage: Option<[u8; 32]>,
-        status: RouteStatus,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-enum RouteStatus {
-    Pending,
-    OutboundLocked,
-    PreimageObtained,
-    Completing,
-    Done,
-    Failed(String),
-}
-
-/// Serializable snapshot of a route for the API.
-#[derive(serde::Serialize)]
-struct RouteSnapshot {
-    kind: String,
-    status: RouteStatus,
-    inbound_ledger: String,
-    inbound_transfer_id: String,
-    amount_msats: u64,
-    hash: String,
-    outbound_ledger: Option<String>,
-    outbound_transfer_id: Option<String>,
-    age_secs: u64,
-}
-
-impl Route {
-    fn to_snapshot(&self) -> RouteSnapshot {
-        match self {
-            Route::CrossLedger {
-                inbound,
-                outbound_ledger_id,
-                outbound_transfer_id,
-                status,
-                ..
-            } => RouteSnapshot {
-                kind: match inbound.lock_kind {
-                    LockKind::Htlc { .. } => "cross_ledger_htlc".into(),
-                    LockKind::Ptlc { .. } => "cross_ledger_ptlc".into(),
-                },
-                status: status.clone(),
-                inbound_ledger: inbound.ledger_id[..16].to_string(),
-                inbound_transfer_id: hex::encode(inbound.transfer_id),
-                amount_msats: inbound.amount_msats,
-                hash: hex::encode(inbound.hash),
-                outbound_ledger: Some(outbound_ledger_id[..16].to_string()),
-                outbound_transfer_id: outbound_transfer_id.map(hex::encode),
-                age_secs: inbound.detected_at.elapsed().as_secs(),
-            },
-            Route::Lightning {
-                inbound,
-                invoice,
-                status,
-                ..
-            } => RouteSnapshot {
-                kind: "lightning".into(),
-                status: status.clone(),
-                inbound_ledger: inbound.ledger_id[..16].to_string(),
-                inbound_transfer_id: hex::encode(inbound.transfer_id),
-                amount_msats: inbound.amount_msats,
-                hash: hex::encode(inbound.hash),
-                outbound_ledger: None,
-                outbound_transfer_id: Some(invoice.clone()),
-                age_secs: inbound.detected_at.elapsed().as_secs(),
-            },
-        }
+impl SharedState {
+    fn deposit_on(&self, ledger_id: &str) -> Option<&AgentDeposit> {
+        self.deposits.iter().find(|d| d.ledger_id == ledger_id)
     }
 }
 
@@ -242,7 +69,7 @@ struct Config {
     ledgers_relay: String,
     network: bitcoin::Network,
     nodes: Vec<NodeConfig>,
-    /// Agent's own margin — applied to the inbound side of each route
+    /// Agent's own margin, applied to each side of a route
     margin_fixed_msats: u64,
     margin_rate_bps: u64,
     timeout_margin_blocks: u32,
@@ -250,655 +77,198 @@ struct Config {
     api_port: u16,
 }
 
-/// PTLC-specific state the courier remembers from a route request — the
-/// wallet's payment point `P` and the courier's chosen blinding scalar `t`
-/// (kept secret; G·t was disclosed to the wallet in the route response).
-#[derive(Debug, Clone)]
-struct PtlcRouteState {
-    /// Sender's payment point P = G·s (33 bytes compressed). Used to build
-    /// Leg 2's `pointlock(P)` and to verify the inbound Leg 1's `P_b`
-    /// equals `P + G·t`.
-    point_p: [u8; 33],
-    /// Courier's blinding scalar t (32 bytes). Never exposed; added to the
-    /// revealed Leg 2 scalar `s` to produce the Leg 1 claim scalar `s + t`.
-    blinding_t: [u8; 32],
+fn deposits_shown(deposits: &[AgentDeposit]) -> Vec<serde_json::Value> {
+    let shown = |d: &AgentDeposit| {
+        serde_json::json!({
+            "alias": d.alias, "ledger_id": d.ledger_id, "deposit_id": d.deposit_id_hex,
+            "balance_msats": d.balance_msats,
+        })
+    };
+    deposits.iter().map(shown).collect()
 }
 
-/// A pending route request from a wallet (before the inbound lock arrives).
-#[derive(Debug, Clone)]
-struct PendingRoute {
-    /// Route-lookup key: HTLC = hash; PTLC = sha256(P_b).
-    /// Inbound locks find their pending route by hashing the lock's material
-    /// the same way (see [`lock_kind_route_key`]).
-    hash: [u8; 32],
-    /// Where the agent should forward funds on the outbound ledger
-    dest_deposit_id: [u8; 16],
-    /// Outbound ledger
-    dest_ledger_id: String,
-    /// Amount the wallet is sending (inbound)
-    amount_msats: u64,
-    /// PTLC bookkeeping when the route is point-locked; None for HTLC.
-    ptlc: Option<PtlcRouteState>,
-    /// When this request was created (for expiry)
-    created_at: Instant,
+/// Current chain tip via the configured `bitcoin-cli` (None if unavailable).
+async fn chain_tip_height(bitcoin_cli: &str) -> Option<u32> {
+    let out = tokio::process::Command::new("sh")
+        .args(["-c", &format!("{bitcoin_cli} getblockcount")])
+        .output()
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// Shared state exposed via the HTTP API.
-struct SharedState {
-    deposits: Vec<DepositInfo>,
-    routes: Mutex<Vec<Route>>,
-    stats: AgentStats,
-    started_at: Instant,
-    margin_fixed_msats: u64,
-    margin_rate_bps: u64,
-    /// Per-ledger directional fees
-    ledger_fees: HashMap<String, LedgerFees>,
-    /// Pending route requests: hash → routing info (wallet calls /request-route before locking)
-    pending_routes: Mutex<HashMap<[u8; 32], PendingRoute>>,
+// ─── The route request ──────────────────────────────────────────────────────
+
+/// What the verified chains say of our side of a route.
+struct Standing {
+    /// What we may still lock on the destination ledger.
+    available_msats: u64,
+    /// What its operator charges us to send.
+    fee_fixed_msats: u64,
+    fee_rate_bps: u16,
 }
 
-#[derive(Clone, serde::Serialize)]
-struct DepositInfo {
-    alias: String,
-    ledger_id: String,
-    deposit_id: String,
-    balance_msats: i64,
-}
-
-// ─── Transport ──────────────────────────────────────────────────────────────
-
-struct AgentTransport {
-    client: Client,
-    keys: Keys,
-    pending_responses: Arc<Mutex<HashMap<String, oneshot::Sender<ResponseData>>>>,
-}
-
-#[derive(Debug, Clone)]
-struct ResponseData {
-    success: bool,
-    error: Option<String>,
-    result: Option<serde_json::Value>,
-}
-
-impl AgentTransport {
-    async fn new(
-        secret_key: SecretKey,
-        relay_urls: &[String],
-        deposit_id_hexes: &[String],
-        ledger_ids: &[String],
-    ) -> Result<(Self, mpsc::Receiver<UpdateEvent>), Box<dyn std::error::Error>> {
-        let secret_bytes = secret_key.secret_bytes();
-        let nostr_secret = nostr_sdk::SecretKey::from_slice(&secret_bytes)
-            .map_err(|e| format!("Invalid key: {}", e))?;
-        let keys = Keys::new(nostr_secret);
-
-        let opts = Options::default().notification_channel_size(65536);
-        let client = Client::builder().signer(keys.clone()).opts(opts).build();
-
-        for url in relay_urls {
-            client
-                .add_relay(url.as_str())
-                .await
-                .map_err(|e| format!("Failed to add relay {}: {}", url, e))?;
-        }
-        client.connect_with_timeout(Duration::from_secs(10)).await;
-
-        // Wait for at least one relay
-        let start = Instant::now();
-        loop {
-            let relays = client.relays().await;
-            if relays
-                .values()
-                .any(|r| r.status() == RelayStatus::Connected)
-            {
-                break;
-            }
-            if start.elapsed() > Duration::from_secs(10) {
-                return Err("No relay connected after 10s".into());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        // Subscribe to Kind 9100 updates for our deposit IDs (catches TransferLock with #i tag)
-        let mut filters = Vec::new();
-        if !deposit_id_hexes.is_empty() {
-            let update_filter = Filter::new()
-                .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-                .custom_tag(TAG_DEPOSIT_ID, deposit_id_hexes.iter().map(|s| s.as_str()));
-            filters.push(update_filter);
-        }
-
-        // Also subscribe to Kind 9100 on our ledgers for TransferComplete events
-        // (TransferComplete events don't carry #i tags, only #d + #t=71)
-        if !ledger_ids.is_empty() {
-            let complete_filter = Filter::new()
-                .kind(Kind::Custom(KIND_LEDGER_UPDATE))
-                .custom_tag(
-                    TAG_LEDGER_ID,
-                    ledger_ids.iter().map(|s| ledger_tag(s.as_str())),
-                )
-                .custom_tag(TAG_OP_TYPE, ["71"]);
-            filters.push(complete_filter);
-        }
-
-        // Subscribe to Kind 20102 responses for our ledgers
-        if !ledger_ids.is_empty() {
-            let response_filter = Filter::new()
-                .kind(Kind::Custom(KIND_LEDGER_RESPONSE))
-                .custom_tag(TAG_LEDGER_REQ, ledger_ids.iter().map(|s| s.as_str()));
-            filters.push(response_filter);
-        }
-
-        // Subscribe to Kind 20101 requests addressed to us (#p = our pubkey)
-        let agent_pubkey_hex = keys.public_key().to_hex();
-        let request_filter = Filter::new()
-            .kind(Kind::Custom(KIND_LEDGER_REQUEST))
-            .custom_tag(TAG_PUBKEY, [agent_pubkey_hex.as_str()]);
-        filters.push(request_filter);
-
-        if !filters.is_empty() {
-            client
-                .subscribe(filters, None)
-                .await
-                .map_err(|e| format!("Failed to subscribe: {}", e))?;
-        }
-
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<ResponseData>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
-        // Channel for inbound updates
-        let (update_tx, update_rx) = mpsc::channel::<UpdateEvent>(1024);
-
-        // Background dispatcher
-        let pending_clone = pending.clone();
-        let deposit_ids: Vec<String> = deposit_id_hexes.to_vec();
-        let mut notification_rx = client.notifications();
-        tokio::spawn(async move {
-            loop {
-                match notification_rx.recv().await {
-                    Ok(RelayPoolNotification::Event { event, .. }) => {
-                        let kind = event.kind.as_u16();
-                        if kind == KIND_LEDGER_RESPONSE {
-                            // Route response to waiting request
-                            let request_id = event.tags.iter().find_map(|tag| {
-                                if tag.kind() == TagKind::SingleLetter(TAG_EVENT_REF) {
-                                    tag.content().map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(req_id) = request_id {
-                                let response: ResponseData =
-                                    match serde_json::from_str::<serde_json::Value>(&event.content)
-                                    {
-                                        Ok(v) => ResponseData {
-                                            success: v
-                                                .get("success")
-                                                .and_then(|s| s.as_bool())
-                                                .unwrap_or(false),
-                                            error: v
-                                                .get("error")
-                                                .and_then(|s| s.as_str())
-                                                .map(|s| s.to_string()),
-                                            result: v.get("result").cloned(),
-                                        },
-                                        Err(_) => continue,
-                                    };
-                                let sender = pending_clone.lock().unwrap().remove(&req_id);
-                                if let Some(tx) = sender {
-                                    let _ = tx.send(response);
-                                }
-                            }
-                        } else if kind == KIND_LEDGER_UPDATE {
-                            // Decode update and check if it's a TransferLock/TransferComplete for us
-                            if let Some(evt) = decode_update_event(&event, &deposit_ids) {
-                                let _ = update_tx.send(evt).await;
-                            }
-                        } else if kind == KIND_LEDGER_REQUEST {
-                            // Check if this is a route request addressed to us (#p tag)
-                            let action = event.tags.iter().find_map(|tag| {
-                                if tag.kind() == TagKind::custom("action") {
-                                    tag.content().map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            if action.as_deref() == Some("request_route") {
-                                if let Ok(params) =
-                                    serde_json::from_str::<serde_json::Value>(&event.content)
-                                {
-                                    let _ = update_tx
-                                        .send(UpdateEvent::RouteRequest {
-                                            event_id: event.id.to_hex(),
-                                            params,
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                    Ok(RelayPoolNotification::Shutdown) => break,
-                    _ => {}
-                }
-            }
-        });
-
-        Ok((
-            Self {
-                client,
-                keys,
-                pending_responses: pending,
-            },
-            update_rx,
-        ))
+/// Take up a route request: register the route, on disk, and say where to lock.
+async fn take_route(
+    state: &SharedState,
+    params: &serde_json::Value,
+    standing: Standing,
+) -> Result<serde_json::Value, String> {
+    let text = |name: &str| params[name].as_str().ok_or(format!("missing {name}"));
+    let (source, dest) = (text("source_ledger")?, text("dest_ledger")?);
+    let dest_deposit: [u8; 16] = hex::decode(text("dest_deposit_id")?)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("dest_deposit_id must be 32 hex chars")?;
+    let amount_msats = params["amount_msats"]
+        .as_u64()
+        .filter(|a| *a > 0)
+        .ok_or("missing or zero amount_msats")?;
+    if source == dest {
+        return Err("source_ledger and dest_ledger are the same".into());
+    }
+    let ours = state
+        .deposit_on(source)
+        .ok_or("agent has no deposit on source_ledger")?;
+    let ours_out = state
+        .deposit_on(dest)
+        .ok_or("agent has no deposit on dest_ledger")?;
+    let fees = |id: &str| state.ledger_fees.get(id).ok_or("no fees set for a ledger");
+    let (fee_in, fee_out) = (fees(source)?, fees(dest)?);
+    let fee = |fixed: u64, bps: u64| {
+        let part = amount_msats as u128 * bps as u128 / 10_000;
+        fixed.saturating_add(part.try_into().unwrap_or(u64::MAX))
+    };
+    let fee_msats = fee(fee_in.fee_in_fixed_msats, fee_in.fee_in_rate_bps)
+        .saturating_add(fee(fee_out.fee_out_fixed_msats, fee_out.fee_out_rate_bps));
+    if amount_msats <= fee_msats {
+        return Err("amount too small to cover fees".into());
+    }
+    let forward = amount_msats - fee_msats;
+    let leg2_fee_msats = standing.fee_fixed_msats.saturating_add(
+        (forward as u128 * standing.fee_rate_bps as u128 / 10_000)
+            .try_into()
+            .unwrap_or(u64::MAX),
+    );
+    if leg2_fee_msats > fee_msats {
+        return Err("the destination ledger's transfer fee exceeds this route's".into());
+    }
+    if forward.saturating_add(leg2_fee_msats) > standing.available_msats {
+        return Err("insufficient courier liquidity on the destination ledger".into());
     }
 
-    async fn send_request(
-        &self,
-        ledger_id: &str,
-        action: &str,
-        params: serde_json::Value,
-    ) -> Result<(String, oneshot::Receiver<ResponseData>), Box<dyn std::error::Error + Send + Sync>>
-    {
-        let content = serde_json::to_string(&params)?;
-
-        let event = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
-            .tag(Tag::custom(
-                TagKind::SingleLetter(TAG_LEDGER_REQ),
-                [ledger_id],
+    let lock = match params["lock_type"].as_str().unwrap_or("htlc") {
+        "htlc" => RouteLock::Htlc {
+            hash: hex::decode(text("hash")?)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .ok_or("hash must be 64 hex chars")?,
+        },
+        "ptlc" => {
+            let p: PublicKey = text("point_p")?
+                .parse()
+                .map_err(|e| format!("point_p is not a compressed point: {e}"))?;
+            RouteLock::Ptlc {
+                point_p: p.to_string(),
+                t: SecretKey::new(&mut OsRng).secret_bytes(),
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown lock_type {other:?} (expected \"htlc\" or \"ptlc\")"
             ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]))
-            .sign_with_keys(&self.keys)
-            .map_err(|e| format!("Sign failed: {}", e))?;
-
-        let event_id = event.id.to_hex();
-
-        let (tx, rx) = oneshot::channel();
-        self.pending_responses
-            .lock()
-            .unwrap()
-            .insert(event_id.clone(), tx);
-
-        let urls: Vec<_> = self.client.relays().await.keys().cloned().collect();
-        self.client
-            .send_msg_to(urls, ClientMessage::event(event))
-            .await
-            .map_err(|e| format!("Send failed: {}", e))?;
-
-        Ok((event_id, rx))
-    }
-    /// Send a response to a request event (Kind 20102 with #e tag)
-    async fn send_response(
-        &self,
-        request_event_id: &str,
-        response: serde_json::Value,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let content = serde_json::to_string(&response)?;
-        let event = EventBuilder::new(Kind::Custom(KIND_LEDGER_RESPONSE), &content)
-            .tag(Tag::custom(
-                TagKind::SingleLetter(TAG_EVENT_REF),
-                [request_event_id],
-            ))
-            .sign_with_keys(&self.keys)
-            .map_err(|e| format!("Sign failed: {}", e))?;
-
-        let urls: Vec<_> = self.client.relays().await.keys().cloned().collect();
-        self.client
-            .send_msg_to(urls, ClientMessage::event(event))
-            .await
-            .map_err(|e| format!("Send failed: {}", e))?;
-
-        Ok(())
-    }
-}
-
-// ─── Update Decoding ────────────────────────────────────────────────────────
-
-#[derive(Debug)]
-enum UpdateEvent {
-    /// A TransferLock where destination is one of our deposits
-    InboundLock(InboundLock),
-    /// A TransferComplete for a transfer we're tracking. Carries whichever
-    /// witness material the lock used — preimage (HTLC) or scalar (PTLC).
-    /// The downstream handler matches the route's lock_kind to interpret it.
-    WitnessRevealed {
-        ledger_id: String,
-        transfer_id: [u8; 32],
-        material: WitnessMaterial,
-    },
-    /// A route request from a wallet (via Nostr)
-    RouteRequest {
-        event_id: String,
-        params: serde_json::Value,
-    },
-}
-
-fn decode_update_event(event: &Event, our_deposit_ids: &[String]) -> Option<UpdateEvent> {
-    // Get ledger_id from #d tag
-    let ledger_id = event.tags.iter().find_map(|tag| {
-        if tag.kind() == TagKind::SingleLetter(TAG_LEDGER_ID) {
-            tag.content().map(|s| s.to_string())
-        } else {
-            None
         }
-    })?;
-
-    // Get operation discriminant from #t tag
-    let op_type: u16 = event.tags.iter().find_map(|tag| {
-        if tag.kind() == TagKind::SingleLetter(TAG_OP_TYPE) {
-            tag.content().and_then(|s| s.parse().ok())
-        } else {
-            None
-        }
-    })?;
-
-    // Only care about TransferLock (70) and TransferComplete (71)
-    if op_type != 70 && op_type != 71 {
-        return None;
-    }
-
-    // Decode TLV from base64 content
-    let tlv_bytes = BASE64_STANDARD.decode(event.content.as_bytes()).ok()?;
-
-    // The content is a full SignedLedgerUpdate; the operation is in the `message` field.
-    // We need to decode the SignedLedgerUpdate first, then the operation from its message.
-    let update = deposits_core::SignedLedgerUpdate::tlv_decode(&tlv_bytes).ok()?;
-    let op = LedgerOperation::tlv_decode(&update.message).ok()?;
-
-    match op {
-        LedgerOperation::TransferLock {
-            source_deposit_id,
-            destination_deposit_id,
-            amount,
-            fee,
-            completion_script,
-            timeout_height,
-            transfer_id,
-            ..
-        } => {
-            // Is the destination one of our deposits?
-            let dest_hex = hex::encode(destination_deposit_id);
-            if !our_deposit_ids.contains(&dest_hex) {
-                return None;
-            }
-
-            // Extract the lock kind: HTLC has `sha256(<64hex>)`, PTLC has
-            // `pointlock(<66hex>)`. Locks with any other shape are not for
-            // this courier — return None and let them flow through.
-            let lock_kind = extract_lock_kind_from_script(&completion_script)?;
-            let hash = lock_kind_route_key(&lock_kind);
-
-            Some(UpdateEvent::InboundLock(InboundLock {
-                ledger_id,
-                transfer_id,
-                source_deposit_id,
-                destination_deposit_id,
-                amount_msats: amount,
-                fee_msats: fee,
-                hash,
-                lock_kind,
-                timeout_height,
-                detected_at: Instant::now(),
-            }))
-        }
-        LedgerOperation::TransferComplete {
-            transfer_id,
-            script_witness,
-            ..
-        } => {
-            // Witness stack[0] is 32 bytes for both HTLC preimage and PTLC
-            // scalar — same shape on the wire, different downstream meaning.
-            // We can't tell which it is at decode time without consulting the
-            // original lock's completion_script, which we don't have here.
-            // Default to Preimage; the route-handler below disambiguates by
-            // matching against the route's recorded lock_kind.
-            let bytes = script_witness.stack.first()?;
-            if bytes.len() != 32 {
-                return None;
-            }
-            let mut buf = [0u8; 32];
-            buf.copy_from_slice(bytes);
-
-            Some(UpdateEvent::WitnessRevealed {
-                ledger_id,
-                transfer_id,
-                material: WitnessMaterial::Preimage(buf),
-            })
-        }
-        _ => None,
-    }
-}
-
-fn extract_lock_kind_from_script(script: &str) -> Option<LockKind> {
-    // "sha256(abcdef...)" → HTLC; "pointlock(abcdef...)" → PTLC.
-    if let Some(inner) = script
-        .strip_prefix("sha256(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let bytes = hex::decode(inner).ok()?;
-        if bytes.len() != 32 {
-            return None;
-        }
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&bytes);
-        return Some(LockKind::Htlc { hash });
-    }
-    if let Some(inner) = script
-        .strip_prefix("pointlock(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let bytes = hex::decode(inner).ok()?;
-        if bytes.len() != 33 {
-            return None;
-        }
-        // Sanity-check: must be a valid compressed secp point. A pointlock
-        // descriptor with a bogus key would be rejected at admission anyway,
-        // but checking here keeps malformed routes out of our pending table.
-        bitcoin::secp256k1::PublicKey::from_slice(&bytes).ok()?;
-        let mut point = [0u8; 33];
-        point.copy_from_slice(&bytes);
-        return Some(LockKind::Ptlc { point_p_b: point });
-    }
-    None
-}
-
-// ─── Key Derivation (same as transfer-simulator) ────────────────────────────
-
-fn derive_secret_key(
-    seed: &[u8; 32],
-    network: bitcoin::Network,
-) -> Result<SecretKey, Box<dyn std::error::Error>> {
-    use bitcoin::bip32::{DerivationPath, Xpriv};
-    let xpriv = Xpriv::new_master(network, seed)?;
-    let secp = Secp256k1::new();
-    let path: DerivationPath = "m/44'/1237'/0'/0/0".parse()?;
-    let child = xpriv.derive_priv(&secp, &path)?;
-    Ok(child.private_key)
-}
-
-fn derive_secret_key_at_index(
-    seed: &[u8; 32],
-    network: bitcoin::Network,
-    index: u32,
-) -> Result<SecretKey, Box<dyn std::error::Error>> {
-    use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv};
-    let xpriv = Xpriv::new_master(network, seed)?;
-    let secp = Secp256k1::new();
-    let path: DerivationPath = "m/84'/0'/0'/0".parse()?;
-    let parent = xpriv.derive_priv(&secp, &path)?;
-    let child = parent.derive_priv(&secp, &[ChildNumber::from_normal_idx(index)?])?;
-    Ok(child.private_key)
-}
-
-// ─── Deposit Loading ────────────────────────────────────────────────────────
-
-fn load_deposits(
-    node: &NodeConfig,
-    network: bitcoin::Network,
-) -> Result<Vec<AgentDeposit>, Box<dyn std::error::Error>> {
-    let secp = Secp256k1::new();
-    let deposits_file = node.data_dir.join("deposits.json");
-    if !deposits_file.exists() {
-        return Ok(Vec::new());
-    }
-
-    let data = std::fs::read_to_string(&deposits_file)?;
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&data)?;
-
-    let mut deposits = Vec::new();
-    for entry in &entries {
-        let alias = entry
-            .get("alias")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?")
-            .to_string();
-        let ledger_id = entry
-            .get("ledger_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        // Source of identity: prefer the explicit `descriptor` (new
-        // format). Fall back to synthesizing pk(<deposit_pubkey>) for
-        // legacy records the operator hasn't re-opened yet.
-        let descriptor = match entry.get("descriptor").and_then(|v| v.as_str()) {
-            Some(d) if !d.is_empty() => d.to_string(),
-            _ => {
-                let pk = entry
-                    .get("deposit_pubkey")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if pk.is_empty() {
-                    continue;
-                }
-                format!("pk({})", pk)
-            }
-        };
-        let key_index = entry.get("key_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let balance_msats = entry
-            .get("balance_msats")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
-        if ledger_id.is_empty() {
-            continue;
-        }
-
-        let deposit_id = compute_deposit_id(&descriptor);
-
-        let secret_key = derive_secret_key_at_index(&node.seed, network, key_index)?;
-        let keypair = Keypair::from_secret_key(&secp, &secret_key);
-
-        deposits.push(AgentDeposit {
-            alias,
-            ledger_id,
-            deposit_id,
-            deposit_id_hex: hex::encode(deposit_id),
-            keypair,
-            balance_msats,
-            operator_fee_fixed_msats: 0,
-            operator_fee_rate_bps: 0,
-        });
-    }
-
+    };
+    // The lock may be an earlier one's, if this was asked for before.
+    let Route { lock, .. } = state
+        .forwarder
+        .register(Route {
+            source: source.into(),
+            dest: dest.into(),
+            ours_in: ours.deposit_id,
+            ours_out: ours_out.deposit_id,
+            dest_deposit,
+            amount_msats,
+            fee_msats,
+            leg2_fee_msats,
+            lock,
+            created_at: now_unix(),
+            state: RouteState::Requested,
+        })
+        .await?;
     eprintln!(
-        "  Loaded {} deposits from {}",
-        deposits.len(),
-        deposits_file.display()
+        "  Route registered: {}... to {}..., {amount_msats} msats, fee={fee_msats}, \
+         forward={forward}",
+        &source[..8],
+        &dest[..8]
     );
-    deposits_wallet::wallet_cli::keys::warn_of_shared(
-        (deposits.iter()).map(|d| (d.ledger_id.clone(), d.deposit_id_hex.clone())),
-    );
-    Ok(deposits)
-}
 
-// ─── Advertisement Fetching ─────────────────────────────────────────────────
-
-/// Per-ledger info extracted from operator advertisements.
-struct OperatorAdInfo {
-    relay_url: String,
-    transfer_fee_fixed_msats: u64,
-    transfer_fee_rate_bps: u16,
-}
-
-async fn fetch_advertisements(
-    relay_url: &str,
-) -> Result<HashMap<String, OperatorAdInfo>, Box<dyn std::error::Error>> {
-    let keys = Keys::generate();
-    let client = Client::builder().signer(keys).build();
-
-    client
-        .add_relay(relay_url)
-        .await
-        .map_err(|e| format!("Failed to add relay: {}", e))?;
-    client.connect_with_timeout(Duration::from_secs(10)).await;
-
-    let filter = Filter::new().kind(Kind::Custom(KIND_LEDGER_ADVERTISE));
-
-    let events = client
-        .fetch_events(vec![filter], Some(Duration::from_secs(10)))
-        .await
-        .map_err(|e| format!("Relay fetch failed: {}", e))?;
-
-    let mut ledger_map: HashMap<String, OperatorAdInfo> = HashMap::new();
-
-    for event in events.iter() {
-        let ad: serde_json::Value = match serde_json::from_str(&event.content) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let ledger_id = event
-            .tags
-            .iter()
-            .find_map(|tag| {
-                if tag.kind() == TagKind::SingleLetter(TAG_LEDGER_ID) {
-                    tag.content().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                ad.get("ledger_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            });
-
-        let ledger_id = match ledger_id {
-            Some(id) if id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()) => id,
-            _ => continue,
-        };
-
-        let relay = ad
-            .get("relay_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let fee_fixed = ad
-            .get("transfer_fee_fixed_msats")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let fee_bps = ad
-            .get("transfer_fee_rate_bps")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u16;
-
-        if !relay.is_empty() {
-            ledger_map.insert(
-                ledger_id,
-                OperatorAdInfo {
-                    relay_url: relay,
-                    transfer_fee_fixed_msats: fee_fixed,
-                    transfer_fee_rate_bps: fee_bps,
-                },
-            );
+    let mut result = serde_json::json!({
+        "courier_deposit_id": ours.deposit_id_hex,
+        "fee_msats": fee_msats,
+        "forward_amount_msats": forward,
+    });
+    match lock {
+        RouteLock::Htlc { hash } => {
+            result["lock_type"] = "htlc".into();
+            result["hash"] = hex::encode(hash).into();
+        }
+        RouteLock::Ptlc { point_p, t } => {
+            let t = SecretKey::from_slice(&t).map_err(|e| e.to_string())?;
+            result["lock_type"] = "ptlc".into();
+            result["point_p"] = point_p.into();
+            result["blinding_point"] = t.public_key(&Secp256k1::new()).to_string().into();
         }
     }
-
-    let _ = client.disconnect().await;
-    Ok(ledger_map)
+    Ok(result)
 }
 
-// ─── Agent Advertisement ─────────────────────────────────────────────────────
+/// The answer to `request_route`.
+async fn answer_route(
+    state: &SharedState,
+    ledgers: &Ledgers,
+    params: &serde_json::Value,
+) -> serde_json::Value {
+    let answer = async {
+        let dest = params["dest_ledger"].as_str().unwrap_or("");
+        let source = params["source_ledger"].as_str().unwrap_or("");
+        let ours = state
+            .deposit_on(dest)
+            .ok_or("agent has no deposit on dest_ledger")?;
+        if params["lock_type"] == "ptlc" {
+            // An operator that does not release a point lock would keep leg 1 from us.
+            for id in [source, dest] {
+                if !ledgers.advertises(id, "pointlock").await {
+                    return Err(format!(
+                        "the operator of ledger {}... does not advertise `pointlock`",
+                        id.get(..16).unwrap_or(id)
+                    ));
+                }
+            }
+        }
+        let (fee_fixed_msats, fee_rate_bps) = ledgers
+            .views
+            .transfer_fees(dest, &ours.deposit_id)
+            .await
+            .ok_or("the destination ledger's chain cannot be read")?;
+        let standing = Standing {
+            available_msats: ledgers
+                .views
+                .available(dest, &ours.deposit_id)
+                .await
+                .unwrap_or(0),
+            fee_fixed_msats,
+            fee_rate_bps,
+        };
+        take_route(state, params, standing).await
+    };
+    match answer.await {
+        Ok(result) => serde_json::json!({ "success": true, "result": result }),
+        Err(e) => serde_json::json!({ "success": false, "error": e }),
+    }
+}
+
+// ─── Agent Advertisement ────────────────────────────────────────────────────
 
 async fn publish_agent_advertisement(
     keys: &Keys,
@@ -940,7 +310,8 @@ async fn publish_agent_advertisement(
     // wallets discover the full set in one read; the legacy `service` field
     // remains for back-compat with wallets that only look for the string.
     let content = serde_json::json!({
-        "agent_pubkey": agent_pubkey,
+        "courier_pubkey": agent_pubkey,
+        "agent_pubkey": agent_pubkey, // what a wallet from before DEP-13 named it looks for
         "service": "htlc_routing",
         "services": ["htlc_routing", "ptlc_routing"],
         "ledgers": ledger_entries,
@@ -1003,187 +374,9 @@ async fn publish_agent_advertisement(
     Ok(())
 }
 
-// ─── Transfer Execution ─────────────────────────────────────────────────────
-
-/// Build the Leg 2 completion_script the courier locks against. For HTLC,
-/// reuses the same `sha256(H)` the wallet committed to on Leg 1 — the
-/// receiver claims by revealing the preimage. For PTLC, uses `pointlock(P)`
-/// where P is the *unblinded* sender point; the wallet's Leg 1 used
-/// `pointlock(P + T)`, so the two scripts publish unlinked points (the
-/// privacy property the spec promises).
-fn leg2_completion_script(out_kind: &LockKind) -> String {
-    match out_kind {
-        LockKind::Htlc { hash } => format!("sha256({})", hex::encode(hash)),
-        LockKind::Ptlc { point_p_b } => format!("pointlock({})", hex::encode(point_p_b)),
-    }
-}
-
-/// Current chain tip via the configured `bitcoin-cli` (None if unavailable).
-async fn chain_tip_height(bitcoin_cli: &str) -> Option<u32> {
-    let cli = bitcoin_cli.to_string();
-    tokio::task::spawn_blocking(move || {
-        let out = std::process::Command::new("sh")
-            .args(["-c", &format!("{} getblockcount", cli)])
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u32>()
-            .ok()
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-async fn execute_transfer_lock(
-    transport: &AgentTransport,
-    secp: &Secp256k1<secp256k1::All>,
-    source: &AgentDeposit,
-    dest_deposit_id: &[u8; 16],
-    amount_msats: u64,
-    fee_msats: u64,
-    out_kind: &LockKind,
-    timeout_height: u32,
-    chain_tip: Option<u32>,
-) -> Result<[u8; 32], Box<dyn std::error::Error + Send + Sync>> {
-    let mut rng = OsRng;
-    let mut transfer_nonce = [0u8; 32];
-    rng.fill_bytes(&mut transfer_nonce);
-    let mut transfer_id = [0u8; 32];
-    rng.fill_bytes(&mut transfer_id);
-
-    let completion_script = leg2_completion_script(out_kind);
-
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
-    // Chain tip + margin; legacy u32::MAX only when no tip could be read.
-    let op_expiry = chain_tip.map_or(u32::MAX, |t| deposits_core::types::op_expiry_for(t, None));
-    let proto = deposits_core::messages::LedgerOperation::TransferLock {
-        transfer_nonce,
-        source_deposit_id: source.deposit_id,
-        destination_deposit_id: *dest_deposit_id,
-        amount: amount_msats,
-        fee: fee_msats,
-        completion_script: completion_script.clone(),
-        timeout_height,
-        transfer_id,
-        nonce: op_nonce,
-        expiry: op_expiry,
-        witness: deposits_core::types::DescriptorWitness::new(),
-        commitment: None,
-    };
-    let signed = deposits_core::signing::sign_op(proto, &source.keypair.secret_key())
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
-        }
-        _ => unreachable!("sign_op preserves variant"),
-    };
-    let _ = secp; // sign_op replaces the manual schnorr signing path
-
-    let params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(source.deposit_id),
-        "destination_deposit_id": hex::encode(dest_deposit_id),
-        "amount": amount_msats,
-        "fee": fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
-
-    let (_, rx) = transport
-        .send_request(&source.ledger_id, "transfer_lock", params)
-        .await?;
-
-    let resp = tokio::time::timeout(Duration::from_secs(30), rx)
-        .await
-        .map_err(|_| "transfer_lock timeout")?
-        .map_err(|_| "channel closed")?;
-
-    if !resp.success {
-        return Err(format!("transfer_lock failed: {}", resp.error.unwrap_or_default()).into());
-    }
-
-    Ok(transfer_id)
-}
-
-async fn execute_transfer_complete(
-    transport: &AgentTransport,
-    ledger_id: &str,
-    transfer_id: &[u8; 32],
-    material: &WitnessMaterial,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let params = match material {
-        WitnessMaterial::Preimage(p) => serde_json::json!({
-            "transfer_id": hex::encode(transfer_id),
-            "preimage": hex::encode(p),
-        }),
-        WitnessMaterial::Scalar(s) => serde_json::json!({
-            "transfer_id": hex::encode(transfer_id),
-            "scalar": hex::encode(s),
-        }),
-    };
-
-    let (_, rx) = transport
-        .send_request(ledger_id, "transfer_complete", params)
-        .await?;
-
-    let resp = tokio::time::timeout(Duration::from_secs(30), rx)
-        .await
-        .map_err(|_| "transfer_complete timeout")?
-        .map_err(|_| "channel closed")?;
-
-    if !resp.success {
-        return Err(format!(
-            "transfer_complete failed: {}",
-            resp.error.unwrap_or_default()
-        )
-        .into());
-    }
-
-    Ok(())
-}
-
 // ─── CLI Parsing ────────────────────────────────────────────────────────────
 
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(path)
-}
-
-fn load_or_generate_seed(data_dir: &PathBuf) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(data_dir)?;
-    let seed_file = data_dir.join("seed.hex");
-    if seed_file.exists() {
-        let hex_str = std::fs::read_to_string(&seed_file)?.trim().to_string();
-        let bytes = hex::decode(&hex_str)?;
-        if bytes.len() != 32 {
-            return Err(format!("Seed must be 32 bytes, got {}", bytes.len()).into());
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&bytes);
-        eprintln!("  Loaded seed from {}", seed_file.display());
-        Ok(seed)
-    } else {
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        std::fs::write(&seed_file, hex::encode(seed))?;
-        eprintln!("  Generated new seed at {}", seed_file.display());
-        Ok(seed)
-    }
-}
-
-fn parse_args() -> Result<Config, Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+fn parse_args(args: &[String]) -> Result<Config, Box<dyn std::error::Error>> {
     let mut config = Config {
         relay: "ws://localhost:7801".to_string(),
         ledgers_relay: std::env::var("RELAY_LEDGERS")
@@ -1356,18 +549,15 @@ async fn run_api_server(port: u16, state: Arc<SharedState>) {
 
             let (status, body) = match (method, path) {
                 (_, "/status") => {
-                    let active = state
-                        .stats
-                        .routes_active
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    let completed = state
-                        .stats
-                        .routes_completed
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    let failed = state
-                        .stats
-                        .routes_failed
-                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let (mut active, mut completed, mut failed) = (0, 0, 0);
+                    for r in state.forwarder.routes.lock().unwrap().values() {
+                        match r.state {
+                            RouteState::Requested => {}
+                            RouteState::Done => completed += 1,
+                            RouteState::Failed(_) => failed += 1,
+                            _ => active += 1,
+                        }
+                    }
                     let uptime = state.started_at.elapsed().as_secs();
                     let json = serde_json::json!({
                         "uptime_secs": uptime,
@@ -1382,13 +572,19 @@ async fn run_api_server(port: u16, state: Arc<SharedState>) {
                     ("200 OK", serde_json::to_string_pretty(&json).unwrap())
                 }
                 (_, "/deposits") => {
-                    let json = serde_json::to_string_pretty(&state.deposits).unwrap();
+                    let json =
+                        serde_json::to_string_pretty(&deposits_shown(&state.deposits)).unwrap();
                     ("200 OK", json)
                 }
                 (_, "/routes") => {
-                    let routes = state.routes.lock().unwrap();
-                    let snapshots: Vec<RouteSnapshot> =
-                        routes.iter().map(|r| r.to_snapshot()).collect();
+                    let snapshots: Vec<serde_json::Value> = state
+                        .forwarder
+                        .routes
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .map(Route::shown)
+                        .collect();
                     let json = serde_json::to_string_pretty(&snapshots).unwrap();
                     ("200 OK", json)
                 }
@@ -1416,175 +612,6 @@ async fn run_api_server(port: u16, state: Arc<SharedState>) {
             let _ = stream.write_all(response.as_bytes()).await;
         });
     }
-}
-
-// Dead code — kept temporarily for reference; route requests now go through Nostr.
-#[allow(dead_code)]
-fn handle_request_route(request: &str, state: &SharedState) -> (&'static str, String) {
-    // Extract JSON body after \r\n\r\n
-    let body = match request.find("\r\n\r\n") {
-        Some(pos) => &request[pos + 4..],
-        None => return ("400 Bad Request", r#"{"error":"no body"}"#.into()),
-    };
-
-    let req: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(e) => {
-            return (
-                "400 Bad Request",
-                format!(r#"{{"error":"invalid json: {}"}}"#, e),
-            )
-        }
-    };
-
-    let source_ledger = match req["source_ledger"].as_str() {
-        Some(s) => s.to_string(),
-        None => {
-            return (
-                "400 Bad Request",
-                r#"{"error":"missing source_ledger"}"#.into(),
-            )
-        }
-    };
-    let dest_ledger = match req["dest_ledger"].as_str() {
-        Some(s) => s.to_string(),
-        None => {
-            return (
-                "400 Bad Request",
-                r#"{"error":"missing dest_ledger"}"#.into(),
-            )
-        }
-    };
-    let dest_deposit_id_hex = match req["dest_deposit_id"].as_str() {
-        Some(s) if s.len() == 32 => s.to_string(),
-        _ => {
-            return (
-                "400 Bad Request",
-                r#"{"error":"dest_deposit_id must be 32 hex chars"}"#.into(),
-            )
-        }
-    };
-    let amount_msats = match req["amount_msats"].as_u64() {
-        Some(a) if a > 0 => a,
-        _ => {
-            return (
-                "400 Bad Request",
-                r#"{"error":"missing or zero amount_msats"}"#.into(),
-            )
-        }
-    };
-
-    // Validate agent has deposits on both ledgers
-    let agent_in = state.deposits.iter().find(|d| d.ledger_id == source_ledger);
-    let agent_out = state.deposits.iter().find(|d| d.ledger_id == dest_ledger);
-
-    let agent_in = match agent_in {
-        Some(d) => d,
-        None => {
-            return (
-                "400 Bad Request",
-                r#"{"error":"agent has no deposit on source_ledger"}"#.into(),
-            )
-        }
-    };
-    let _agent_out = match agent_out {
-        Some(d) => d,
-        None => {
-            return (
-                "400 Bad Request",
-                r#"{"error":"agent has no deposit on dest_ledger"}"#.into(),
-            )
-        }
-    };
-
-    // Calculate fees
-    let in_fees = state.ledger_fees.get(&source_ledger);
-    let out_fees = state.ledger_fees.get(&dest_ledger);
-    let fee_in = in_fees
-        .map(|f| f.fee_in_fixed_msats + amount_msats * f.fee_in_rate_bps / 10000)
-        .unwrap_or(0);
-    let fee_out = out_fees
-        .map(|f| f.fee_out_fixed_msats + amount_msats * f.fee_out_rate_bps / 10000)
-        .unwrap_or(0);
-    let total_fee = fee_in + fee_out;
-
-    if amount_msats <= total_fee {
-        return (
-            "400 Bad Request",
-            r#"{"error":"amount too small to cover fees"}"#.into(),
-        );
-    }
-    let forward_amount = amount_msats - total_fee;
-
-    // Generate hash (preimage generated by wallet)
-    // Agent generates its own random preimage for the hash — wallet will NOT know this.
-    // Instead: wallet generates preimage, sends hash. But then we need the hash from the wallet.
-    // Better: agent generates a random hash for the route, wallet uses it in the lock.
-    // The DESTINATION completes the outbound leg by revealing the preimage.
-    // Flow: wallet locks with hash → agent locks outbound with same hash → dest reveals preimage
-    //       → agent sees preimage → agent completes inbound
-    //
-    // Who generates the preimage? The WALLET — it controls both endpoints.
-    // Wallet generates preimage, sends hash to agent. Agent returns its deposit_id + fees.
-    let hash_hex = match req["hash"].as_str() {
-        Some(s) if s.len() == 64 => s.to_string(),
-        _ => {
-            return (
-                "400 Bad Request",
-                r#"{"error":"hash must be 64 hex chars"}"#.into(),
-            )
-        }
-    };
-    let hash: [u8; 32] = match hex::decode(&hash_hex) {
-        Ok(b) if b.len() == 32 => {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&b);
-            arr
-        }
-        _ => return ("400 Bad Request", r#"{"error":"invalid hash"}"#.into()),
-    };
-
-    let dest_deposit_id: [u8; 16] = match hex::decode(&dest_deposit_id_hex) {
-        Ok(b) if b.len() == 16 => {
-            let mut arr = [0u8; 16];
-            arr.copy_from_slice(&b);
-            arr
-        }
-        _ => {
-            return (
-                "400 Bad Request",
-                r#"{"error":"invalid dest_deposit_id"}"#.into(),
-            )
-        }
-    };
-
-    // Store pending route
-    {
-        let mut pending = state.pending_routes.lock().unwrap();
-
-        // Evict stale entries (older than 10 minutes)
-        pending.retain(|_, r| r.created_at.elapsed() < Duration::from_secs(600));
-
-        pending.insert(
-            hash,
-            PendingRoute {
-                hash,
-                dest_deposit_id,
-                dest_ledger_id: dest_ledger,
-                amount_msats,
-                ptlc: None, // HTTP/REST route is HTLC-only; PTLC routes go through process_route_request
-                created_at: Instant::now(),
-            },
-        );
-    }
-
-    let json = serde_json::json!({
-        "courier_deposit_id": agent_in.deposit_id,
-        "hash": hash_hex,
-        "fee_msats": total_fee,
-        "forward_amount_msats": forward_amount,
-    });
-    ("200 OK", serde_json::to_string_pretty(&json).unwrap())
 }
 
 // ─── CLI Client ──────────────────────────────────────────────────────────────
@@ -1746,8 +773,13 @@ fn print_routes(body: &str) {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // CLI subcommands: htlc-agent status|deposits|routes [--api-port PORT]
     let args: Vec<String> = std::env::args().collect();
+    run(&args).await
+}
+
+/// The courier, as its command line starts it.
+pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    // CLI subcommands: htlc-agent status|deposits|routes [--api-port PORT]
     if args.len() >= 2 && !args[1].starts_with('-') {
         let cmd = &args[1];
         let mut port: u16 = 3200;
@@ -1763,7 +795,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return cli_command(cmd, port).await;
     }
 
-    let config = parse_args()?;
+    let config = parse_args(args)?;
 
     eprintln!("=== HTLC Agent ===");
     eprintln!("Relay:         {}", config.relay);
@@ -1786,15 +818,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("No deposits found. Create deposits first using the wallet.".into());
     }
 
-    // Build indexes
-    let deposit_id_hexes: Vec<String> = deposits.iter().map(|d| d.deposit_id_hex.clone()).collect();
-    let ledger_ids: Vec<String> = {
-        let mut ids: Vec<String> = deposits.iter().map(|d| d.ledger_id.clone()).collect();
-        ids.sort();
-        ids.dedup();
-        ids
-    };
-
+    let ledger_ids: Vec<String> = deposits
+        .iter()
+        .map(|d| d.ledger_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     eprintln!(
         "Deposits: {} across {} ledgers",
         deposits.len(),
@@ -1821,20 +850,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     eprintln!("Connected to {} relays", relay_urls.len());
 
-    // Apply operator transfer fees to deposits. If the advertisement
-    // omits them (older operators), fall back to the protocol's default
-    // schedule — that's what operators enforce when no fee was agreed
-    // at make_offer time.
+    // Transport, the state no one else is on, and the ledgers as their verified chains say
+    let state_file = config.nodes[0].data_dir.join("courier-state.json");
+    let keys = deposits
+        .iter()
+        .map(|d| ((d.ledger_id.clone(), d.deposit_id), d.keypair))
+        .collect();
+    let margin = config.timeout_margin_blocks;
+    let forwarder = Arc::new(Forwarder::open(state_file.clone(), margin, keys)?);
+    let nostr_key = derive_secret_key(&config.nodes[0].seed, config.network)?;
+    let (agent, mut request_rx) =
+        AgentTransport::new(nostr_key, &relay_urls, &ledger_ids, &["request_route"]).await?;
+    let agent_keys = agent.keys.clone();
+    let ledgers =
+        Arc::new(Ledgers::read(agent, &relay_urls, &ledger_ids, &config.nodes[0].data_dir).await?);
+
+    // What each ledger charges us to send: its chain's word, else the protocol's default.
     let default_fee = deposits_core::types::TransferFeeSchedule::default();
     for d in &mut deposits {
-        let (fixed, rate) = match ledger_ad_map.get(&d.ledger_id) {
-            Some(info) if info.transfer_fee_fixed_msats > 0 || info.transfer_fee_rate_bps > 0 => {
-                (info.transfer_fee_fixed_msats, info.transfer_fee_rate_bps)
-            }
-            _ => (default_fee.fixed_msats, default_fee.rate_bps),
-        };
-        d.operator_fee_fixed_msats = fixed;
-        d.operator_fee_rate_bps = rate;
+        (d.operator_fee_fixed_msats, d.operator_fee_rate_bps) = ledgers
+            .views
+            .transfer_fees(&d.ledger_id, &d.deposit_id)
+            .await
+            .unwrap_or((default_fee.fixed_msats, default_fee.rate_bps));
+        if let Some(available) = ledgers.views.available(&d.ledger_id, &d.deposit_id).await {
+            d.balance_msats = available as i64;
+        }
     }
 
     // Compute per-ledger directional fees:
@@ -1866,50 +907,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Create transport
-    let nostr_key = derive_secret_key(&config.nodes[0].seed, config.network)?;
-    let (transport, mut update_rx) =
-        AgentTransport::new(nostr_key, &relay_urls, &deposit_id_hexes, &ledger_ids).await?;
-    let transport = Arc::new(transport);
-
-    let secp = Secp256k1::new();
-
-    // Deposit lookup indexes
-    let deposits_by_ledger: HashMap<String, Vec<AgentDeposit>> = {
-        let mut map: HashMap<String, Vec<AgentDeposit>> = HashMap::new();
-        for d in &deposits {
-            map.entry(d.ledger_id.clone()).or_default().push(d.clone());
-        }
-        map
-    };
-
-    // Shared state for API
+    let open = forwarder.live().len();
+    if open > 0 {
+        eprintln!("Resuming {open} route(s) from {}", state_file.display());
+    }
     let shared = Arc::new(SharedState {
-        deposits: deposits
-            .iter()
-            .map(|d| DepositInfo {
-                alias: d.alias.clone(),
-                ledger_id: d.ledger_id.clone(),
-                deposit_id: d.deposit_id_hex.clone(),
-                balance_msats: d.balance_msats,
-            })
-            .collect(),
-        routes: Mutex::new(Vec::new()),
-        stats: AgentStats::default(),
+        deposits: deposits.clone(),
+        forwarder: forwarder.clone(),
         started_at: Instant::now(),
         margin_fixed_msats: config.margin_fixed_msats,
         margin_rate_bps: config.margin_rate_bps,
         ledger_fees: ledger_fees.clone(),
-        pending_routes: Mutex::new(HashMap::new()),
     });
-
-    // Convenience aliases matching old variable names
-    let routes = shared.clone();
-    let stats = shared.clone();
-
-    // Start API server
-    let api_state = shared.clone();
-    tokio::spawn(run_api_server(config.api_port, api_state));
+    tokio::spawn(run_api_server(config.api_port, shared.clone()));
+    let bitcoin_cli = config.bitcoin_cli.clone();
+    tokio::spawn(carry_routes(forwarder, ledgers.clone(), move |_| {
+        let cli = bitcoin_cli.clone();
+        async move { chain_tip_height(&cli).await }
+    }));
 
     // Publish agent advertisement
     let network_str = match config.network {
@@ -1919,9 +934,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bitcoin::Network::Regtest => "regtest",
         _ => "unknown",
     };
-    let nostr_secret =
-        nostr_sdk::SecretKey::from_slice(&nostr_key.secret_bytes()).expect("valid key");
-    let agent_keys = Keys::new(nostr_secret);
     match publish_agent_advertisement(
         &agent_keys,
         &config.ledgers_relay,
@@ -1955,617 +967,147 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    eprintln!("Listening for inbound transfers...\n");
-
-    // Main event loop
-    loop {
-        let evt = match update_rx.recv().await {
-            Some(e) => e,
-            None => {
-                eprintln!("Update channel closed, shutting down");
-                break;
+    eprintln!("Listening for route requests...\n");
+    while let Some(AgentRequest {
+        event_id,
+        ledger_id,
+        params,
+        ..
+    }) = request_rx.recv().await
+    {
+        eprintln!("[ROUTE-REQ] from event {}...", &event_id[..16]);
+        let (state, ledgers) = (shared.clone(), ledgers.clone());
+        tokio::spawn(async move {
+            let answer = answer_route(&state, &ledgers, &params).await;
+            let sent = ledgers.agent.send_response(&event_id, &ledger_id, answer);
+            if let Err(e) = sent.await {
+                eprintln!("  Failed to send route response: {e}");
             }
-        };
-
-        match evt {
-            UpdateEvent::InboundLock(lock) => {
-                let hash_hex = hex::encode(lock.hash);
-                eprintln!(
-                    "[INBOUND] {} msats on ledger {}... hash={}... timeout={}",
-                    lock.amount_msats,
-                    &lock.ledger_id[..16],
-                    &hash_hex[..16],
-                    lock.timeout_height,
-                );
-
-                // Check if a pending route specifies the destination ledger
-                let pending_hint = shared
-                    .pending_routes
-                    .lock()
-                    .unwrap()
-                    .get(&lock.hash)
-                    .map(|pr| pr.dest_ledger_id.clone());
-
-                // Find a deposit on the target ledger (or first different ledger)
-                let source_ledger = &lock.ledger_id;
-                let mut outbound_deposit = None;
-                if let Some(ref target_ledger) = pending_hint {
-                    // Prefer the ledger from the pending route request
-                    if let Some(deps) = deposits_by_ledger.get(target_ledger.as_str()) {
-                        outbound_deposit = deps.first().cloned();
-                    }
-                }
-                if outbound_deposit.is_none() {
-                    for (lid, deps) in &deposits_by_ledger {
-                        if lid != source_ledger {
-                            if let Some(dep) = deps.first() {
-                                outbound_deposit = Some(dep.clone());
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if let Some(out_dep) = outbound_deposit {
-                    // Cross-ledger route: fee = fee_in(source) + fee_out(dest)
-                    // fee_in covers the agent's margin for receiving on the inbound ledger
-                    // fee_out covers operator transfer fee + margin for sending on the outbound ledger
-                    let in_fees = ledger_fees.get(&lock.ledger_id);
-                    let out_fees = ledger_fees.get(&out_dep.ledger_id);
-
-                    let fee_in = in_fees
-                        .map(|f| {
-                            f.fee_in_fixed_msats + lock.amount_msats * f.fee_in_rate_bps / 10000
-                        })
-                        .unwrap_or(0);
-                    let fee_out = out_fees
-                        .map(|f| {
-                            f.fee_out_fixed_msats + lock.amount_msats * f.fee_out_rate_bps / 10000
-                        })
-                        .unwrap_or(0);
-                    let total_fee = fee_in + fee_out;
-                    let forward_amount = lock.amount_msats.saturating_sub(total_fee);
-
-                    // Operator's transfer fee for the outbound leg (agent pays this)
-                    let transfer_fee = out_dep.operator_fee_fixed_msats
-                        + (forward_amount * out_dep.operator_fee_rate_bps as u64 / 10000);
-
-                    let outbound_timeout = lock
-                        .timeout_height
-                        .saturating_sub(config.timeout_margin_blocks);
-
-                    eprintln!(
-                        "  → Cross-ledger route: {} msats via {} on ledger {}...",
-                        forward_amount,
-                        out_dep.alias,
-                        &out_dep.ledger_id[..16],
-                    );
-
-                    // Look up the pending route by route_key. Wallet POSTed
-                    // /request-route before locking; that call stored the
-                    // destination info keyed by sha256(P_b) (PTLC) or hash (HTLC).
-                    let pending = shared.pending_routes.lock().unwrap().remove(&lock.hash);
-                    let dest_on_outbound = if let Some(pr) = &pending {
-                        eprintln!(
-                            "  (matched pending route → dest {})",
-                            hex::encode(pr.dest_deposit_id)
-                        );
-                        pr.dest_deposit_id
-                    } else {
-                        eprintln!("  (no pending route — using source as fallback)");
-                        lock.source_deposit_id
-                    };
-
-                    // For PTLC, the Leg 2 lock uses `pointlock(P)` — the
-                    // *unblinded* sender point — which only the route's
-                    // pending state knows. Without a matched pending route,
-                    // we can't construct Leg 2; the inbound lock is left to
-                    // time out (no funds are at risk yet — the wallet still
-                    // controls `s`). The HTLC fallback works without pending
-                    // state because both legs share the same hash, which we
-                    // already extracted from the inbound script.
-                    let out_kind: LockKind = match &lock.lock_kind {
-                        LockKind::Htlc { hash } => LockKind::Htlc { hash: *hash },
-                        LockKind::Ptlc { point_p_b } => {
-                            let Some(ref pr) = pending else {
-                                eprintln!(
-                                    "  [SKIP] PTLC inbound with no matching pending route — \
-                                     cannot construct Leg 2 (P unknown)"
-                                );
-                                continue;
-                            };
-                            let Some(ref ps) = pr.ptlc else {
-                                eprintln!(
-                                    "  [SKIP] PTLC inbound matched an HTLC pending route — \
-                                     wallet/courier disagree on lock_type"
-                                );
-                                continue;
-                            };
-                            // Sanity check: the inbound P_b MUST equal P + T,
-                            // else the wallet built the lock against different
-                            // route state and Leg 1 won't be claimable with
-                            // the t we picked. Treat mismatch as a routing
-                            // error rather than locking Leg 2 against state
-                            // we can't recover from.
-                            let secp_v = bitcoin::secp256k1::Secp256k1::new();
-                            let p = match bitcoin::secp256k1::PublicKey::from_slice(&ps.point_p) {
-                                Ok(p) => p,
-                                Err(_) => {
-                                    eprintln!("  [SKIP] stored P is not a valid point");
-                                    continue;
-                                }
-                            };
-                            let t = match bitcoin::secp256k1::SecretKey::from_slice(&ps.blinding_t)
-                            {
-                                Ok(t) => t,
-                                Err(_) => {
-                                    eprintln!("  [SKIP] stored t is not a valid scalar");
-                                    continue;
-                                }
-                            };
-                            let expected_pb = match p.combine(&t.public_key(&secp_v)) {
-                                Ok(pb) => pb,
-                                Err(_) => {
-                                    eprintln!("  [SKIP] P + T degenerate");
-                                    continue;
-                                }
-                            };
-                            if expected_pb.serialize() != *point_p_b {
-                                eprintln!(
-                                    "  [SKIP] inbound P_b does not match P + T for this route"
-                                );
-                                continue;
-                            }
-                            // Leg 2 locks against P (the unblinded sender point).
-                            LockKind::Ptlc {
-                                point_p_b: ps.point_p,
-                            }
-                        }
-                    };
-
-                    let transport_c = transport.clone();
-                    let routes_c = routes.clone();
-                    let stats_c = stats.clone();
-                    let _transfer_id_inbound = lock.transfer_id;
-                    let _inbound_ledger = lock.ledger_id.clone();
-                    let secp_c = secp.clone();
-                    let out_kind_for_spawn = out_kind.clone();
-                    // Capture the PTLC route state so the witness handler can
-                    // tweak Leg 2's revealed `s` into Leg 1's `s + t`. None
-                    // for HTLC. We removed the pending route from the table
-                    // above, so this is the only place this state survives.
-                    let route_ptlc = pending.as_ref().and_then(|p| p.ptlc.clone());
-
-                    let chain_tip = chain_tip_height(&config.bitcoin_cli).await;
-                    tokio::spawn(async move {
-                        match execute_transfer_lock(
-                            &transport_c,
-                            &secp_c,
-                            &out_dep,
-                            &dest_on_outbound,
-                            forward_amount,
-                            transfer_fee,
-                            &out_kind_for_spawn,
-                            outbound_timeout,
-                            chain_tip,
-                        )
-                        .await
-                        {
-                            Ok(outbound_tid) => {
-                                eprintln!(
-                                    "  [LOCKED] outbound transfer {}... on ledger {}...",
-                                    hex::encode(&outbound_tid[..8]),
-                                    &out_dep.ledger_id[..16],
-                                );
-                                routes_c.routes.lock().unwrap().push(Route::CrossLedger {
-                                    inbound: lock,
-                                    outbound_ledger_id: out_dep.ledger_id.clone(),
-                                    outbound_deposit_id_hex: out_dep.deposit_id_hex.clone(),
-                                    dest_deposit_id_hex: hex::encode(dest_on_outbound),
-                                    outbound_transfer_id: Some(outbound_tid),
-                                    witness: None,
-                                    ptlc: route_ptlc,
-                                    status: RouteStatus::OutboundLocked,
-                                });
-                                stats_c
-                                    .stats
-                                    .routes_active
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            Err(e) => {
-                                eprintln!("  [FAIL] outbound lock failed: {}", e);
-                                stats_c
-                                    .stats
-                                    .routes_failed
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    });
-                } else {
-                    eprintln!("  No outbound deposit available — skipping");
-                }
-            }
-
-            UpdateEvent::WitnessRevealed {
-                ledger_id,
-                transfer_id,
-                material,
-            } => {
-                eprintln!(
-                    "[WITNESS] transfer {}... on ledger {}...",
-                    hex::encode(&transfer_id[..8]),
-                    &ledger_id[..16],
-                );
-
-                // Find the matching route and complete the inbound leg
-                let mut routes_guard = routes.routes.lock().unwrap();
-                let route = routes_guard.iter_mut().find(|r| {
-                    matches!(r,
-                        Route::CrossLedger {
-                            outbound_transfer_id: Some(tid),
-                            status,
-                            ..
-                        } if *tid == transfer_id && *status == RouteStatus::OutboundLocked
-                    )
-                });
-
-                if let Some(Route::CrossLedger {
-                    inbound,
-                    status,
-                    witness: ref mut w,
-                    ptlc: ref route_ptlc,
-                    ..
-                }) = route
-                {
-                    // Reinterpret the 32-byte revealed value based on the
-                    // inbound lock's kind. The decoder always emits Preimage
-                    // (it can't disambiguate at decode time); for PTLC we
-                    // treat the bytes as a scalar and add the courier's
-                    // blinding `t` to produce the Leg 1 claim scalar `s + t`.
-                    // For HTLC we pass the bytes through as a preimage.
-                    let raw = match material {
-                        WitnessMaterial::Preimage(b) | WitnessMaterial::Scalar(b) => b,
-                    };
-                    let inbound_material = match &inbound.lock_kind {
-                        LockKind::Htlc { .. } => WitnessMaterial::Preimage(raw),
-                        LockKind::Ptlc { .. } => {
-                            // PTLC routes carry their blinding scalar t on
-                            // Route::CrossLedger.ptlc (populated at inbound
-                            // match time from the pending route). Missing it
-                            // here would be a routing bug — the inbound lock
-                            // matched a PTLC inbound kind but the Route was
-                            // constructed without state.
-                            let Some(ps) = route_ptlc else {
-                                eprintln!(
-                                    "  [BUG] PTLC route missing ptlc state — cannot claim Leg 1"
-                                );
-                                drop(routes_guard);
-                                continue;
-                            };
-                            // s + t mod n via SecretKey::add_tweak. The tweak
-                            // is `t` interpreted as a 32-byte scalar (the same
-                            // format we stored in PtlcRouteState.blinding_t).
-                            let s_key = match bitcoin::secp256k1::SecretKey::from_slice(&raw) {
-                                Ok(k) => k,
-                                Err(e) => {
-                                    eprintln!("  [SKIP] revealed scalar invalid: {}", e);
-                                    drop(routes_guard);
-                                    continue;
-                                }
-                            };
-                            let tweak = bitcoin::secp256k1::Scalar::from_be_bytes(ps.blinding_t)
-                                .expect(
-                                    "blinding_t was stored from a valid SecretKey, so its bytes \
-                                     are in range",
-                                );
-                            let sum = match s_key.add_tweak(&tweak) {
-                                Ok(k) => k,
-                                Err(e) => {
-                                    eprintln!("  [SKIP] s + t failed (degenerate): {}", e);
-                                    drop(routes_guard);
-                                    continue;
-                                }
-                            };
-                            WitnessMaterial::Scalar(sum.secret_bytes())
-                        }
-                    };
-                    *w = Some(inbound_material);
-                    *status = RouteStatus::Completing;
-                    let inbound_ledger = inbound.ledger_id.clone();
-                    let inbound_tid = inbound.transfer_id;
-                    let transport_c = transport.clone();
-                    let stats_c = stats.clone();
-
-                    // Drop lock before spawning
-                    drop(routes_guard);
-
-                    tokio::spawn(async move {
-                        match execute_transfer_complete(
-                            &transport_c,
-                            &inbound_ledger,
-                            &inbound_tid,
-                            &inbound_material,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                eprintln!(
-                                    "  [DONE] completed inbound transfer {}...",
-                                    hex::encode(&inbound_tid[..8]),
-                                );
-                                stats_c
-                                    .stats
-                                    .routes_completed
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                stats_c
-                                    .stats
-                                    .routes_active
-                                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            Err(e) => {
-                                eprintln!("  [FAIL] complete inbound failed: {}", e,);
-                                stats_c
-                                    .stats
-                                    .routes_failed
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    });
-                } else {
-                    drop(routes_guard);
-                    eprintln!("  (no matching route — may be a direct transfer)");
-                }
-            }
-
-            UpdateEvent::RouteRequest { event_id, params } => {
-                eprintln!("[ROUTE-REQ] from event {}...", &event_id[..16]);
-
-                let response = process_route_request(&params, &shared);
-                let transport_c = transport.clone();
-                let event_id_c = event_id.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = transport_c.send_response(&event_id_c, response).await {
-                        eprintln!("  Failed to send route response: {}", e);
-                    }
-                });
-            }
-        }
+        });
     }
-
+    eprintln!("Request channel closed, shutting down");
     Ok(())
 }
 
-/// Process a route request and return the response JSON.
-fn process_route_request(params: &serde_json::Value, state: &SharedState) -> serde_json::Value {
-    let source_ledger = match params["source_ledger"].as_str() {
-        Some(s) => s.to_string(),
-        None => return serde_json::json!({"success": false, "error": "missing source_ledger"}),
-    };
-    let dest_ledger = match params["dest_ledger"].as_str() {
-        Some(s) => s.to_string(),
-        None => return serde_json::json!({"success": false, "error": "missing dest_ledger"}),
-    };
-    let dest_deposit_id_hex = match params["dest_deposit_id"].as_str() {
-        Some(s) if s.len() == 32 => s.to_string(),
-        _ => {
-            return serde_json::json!({"success": false, "error": "dest_deposit_id must be 32 hex chars"})
-        }
-    };
-    let amount_msats = match params["amount_msats"].as_u64() {
-        Some(a) if a > 0 => a,
-        _ => return serde_json::json!({"success": false, "error": "missing or zero amount_msats"}),
-    };
+// ─── Tests ──────────────────────────────────────────────────────────────────
 
-    let dest_deposit_id: [u8; 16] = match hex::decode(&dest_deposit_id_hex) {
-        Ok(b) if b.len() == 16 => {
-            let mut arr = [0u8; 16];
-            arr.copy_from_slice(&b);
-            arr
-        }
-        _ => return serde_json::json!({"success": false, "error": "invalid dest_deposit_id"}),
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::hashes::{sha256, Hash};
+    use deposits_wallet::forward::{read_state, Routes};
 
-    // Branch on lock_type. Default is HTLC if the field is absent — back-compat
-    // with wallets that haven't been updated.
-    let lock_type = params["lock_type"].as_str().unwrap_or("htlc");
-    let secp = bitcoin::secp256k1::Secp256k1::new();
-    let mut rng = OsRng;
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    // Parse lock material (hash for HTLC, point P for PTLC) and build the
-    // route_key + PTLC bookkeeping the inbound-lock handler will later look up.
-    let (route_key, ptlc_state, response_extras): (
-        [u8; 32],
-        Option<PtlcRouteState>,
-        serde_json::Map<String, serde_json::Value>,
-    ) = match lock_type {
-        "htlc" => {
-            let hash_hex = match params["hash"].as_str() {
-                Some(s) if s.len() == 64 => s.to_string(),
-                _ => {
-                    return serde_json::json!({"success": false, "error": "hash must be 64 hex chars"})
-                }
-            };
-            let hash: [u8; 32] = match hex::decode(&hash_hex) {
-                Ok(b) if b.len() == 32 => {
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&b);
-                    arr
-                }
-                _ => return serde_json::json!({"success": false, "error": "invalid hash"}),
-            };
-            let mut extras = serde_json::Map::new();
-            extras.insert(
-                "lock_type".to_string(),
-                serde_json::Value::String("htlc".into()),
-            );
-            extras.insert("hash".to_string(), serde_json::Value::String(hash_hex));
-            (hash, None, extras)
-        }
-        "ptlc" => {
-            let point_p_hex = match params["point_p"].as_str() {
-                Some(s) if s.len() == 66 => s.to_string(),
-                _ => {
-                    return serde_json::json!({"success": false, "error": "point_p must be 66 hex chars (33-byte compressed secp point)"})
-                }
-            };
-            let point_p_bytes = match hex::decode(&point_p_hex) {
-                Ok(b) if b.len() == 33 => b,
-                _ => return serde_json::json!({"success": false, "error": "point_p not 33 bytes"}),
-            };
-            let point_p = match bitcoin::secp256k1::PublicKey::from_slice(&point_p_bytes) {
-                Ok(p) => p,
-                Err(e) => {
-                    return serde_json::json!({
-                        "success": false,
-                        "error": format!("point_p is not a valid compressed secp point: {}", e),
-                    })
-                }
-            };
-            let mut point_p_arr = [0u8; 33];
-            point_p_arr.copy_from_slice(&point_p_bytes);
-
-            // Pick the blinding scalar t. SecretKey::new rejects zero/oor and
-            // resamples internally — the returned scalar is in [1, n-1].
-            let t = bitcoin::secp256k1::SecretKey::new(&mut rng);
-            let t_point = t.public_key(&secp);
-            let blinding_point_hex = hex::encode(t_point.serialize());
-
-            // Compute P_b = P + T locally so we can key the pending route by
-            // sha256(P_b) and verify the inbound lock matches.
-            let p_b = match point_p.combine(&t_point) {
-                Ok(p) => p,
-                Err(e) => {
-                    return serde_json::json!({
-                        "success": false,
-                        "error": format!("P + T failed (degenerate t?): {}", e),
-                    })
-                }
-            };
-            let lock_kind = LockKind::Ptlc {
-                point_p_b: {
-                    let mut a = [0u8; 33];
-                    a.copy_from_slice(&p_b.serialize());
-                    a
-                },
-            };
-            let route_key = lock_kind_route_key(&lock_kind);
-
-            let mut extras = serde_json::Map::new();
-            extras.insert(
-                "lock_type".to_string(),
-                serde_json::Value::String("ptlc".into()),
-            );
-            extras.insert(
-                "point_p".to_string(),
-                serde_json::Value::String(point_p_hex),
-            );
-            extras.insert(
-                "blinding_point".to_string(),
-                serde_json::Value::String(blinding_point_hex),
-            );
-            (
-                route_key,
-                Some(PtlcRouteState {
-                    point_p: point_p_arr,
-                    blinding_t: t.secret_bytes(),
-                }),
-                extras,
-            )
-        }
-        other => {
-            return serde_json::json!({
-                "success": false,
-                "error": format!("unknown lock_type {:?} (expected \"htlc\" or \"ptlc\")", other),
-            });
-        }
-    };
-
-    // Validate agent has deposits on both ledgers
-    let agent_in = match state.deposits.iter().find(|d| d.ledger_id == source_ledger) {
-        Some(d) => d,
-        None => {
-            return serde_json::json!({"success": false, "error": "agent has no deposit on source_ledger"})
-        }
-    };
-    if state
-        .deposits
-        .iter()
-        .find(|d| d.ledger_id == dest_ledger)
-        .is_none()
-    {
-        return serde_json::json!({"success": false, "error": "agent has no deposit on dest_ledger"});
+    fn state() -> (SharedState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let deposit = |ledger: &str| AgentDeposit {
+            alias: "a".into(),
+            ledger_id: ledger.into(),
+            deposit_id: [0xc0; 16],
+            deposit_id_hex: hex::encode([0xc0; 16]),
+            keypair: sk.keypair(&Secp256k1::new()),
+            balance_msats: 0,
+            operator_fee_fixed_msats: 2,
+            operator_fee_rate_bps: 20,
+        };
+        let fees = LedgerFees {
+            fee_in_fixed_msats: 100,
+            fee_in_rate_bps: 10,
+            fee_out_fixed_msats: 102,
+            fee_out_rate_bps: 30,
+        };
+        let path = dir.path().join("courier-state.json");
+        let state = SharedState {
+            deposits: vec![deposit(A), deposit(B)],
+            forwarder: Arc::new(Forwarder::open(path, 144, HashMap::new()).unwrap()),
+            started_at: Instant::now(),
+            margin_fixed_msats: 100,
+            margin_rate_bps: 10,
+            ledger_fees: [(A.to_string(), fees.clone()), (B.to_string(), fees)].into(),
+        };
+        (state, dir)
     }
 
-    // Calculate fees
-    let in_fees = state.ledger_fees.get(&source_ledger);
-    let out_fees = state.ledger_fees.get(&dest_ledger);
-    let fee_in = in_fees
-        .map(|f| f.fee_in_fixed_msats + amount_msats * f.fee_in_rate_bps / 10000)
-        .unwrap_or(0);
-    let fee_out = out_fees
-        .map(|f| f.fee_out_fixed_msats + amount_msats * f.fee_out_rate_bps / 10000)
-        .unwrap_or(0);
-    let total_fee = fee_in + fee_out;
-
-    if amount_msats <= total_fee {
-        return serde_json::json!({"success": false, "error": "amount too small to cover fees"});
+    fn hash() -> String {
+        hex::encode(sha256::Hash::hash(&[7u8; 32]).to_byte_array())
     }
-    let forward_amount = amount_msats - total_fee;
 
-    // Store pending route
-    {
-        let mut pending = state.pending_routes.lock().unwrap();
-        pending.retain(|_, r| r.created_at.elapsed() < Duration::from_secs(600));
-        pending.insert(
-            route_key,
-            PendingRoute {
-                hash: route_key,
-                dest_deposit_id,
-                dest_ledger_id: dest_ledger,
-                amount_msats,
-                ptlc: ptlc_state,
-                created_at: Instant::now(),
-            },
+    fn params(to: u8, amount: u64) -> serde_json::Value {
+        serde_json::json!({
+            "source_ledger": A, "dest_ledger": B, "dest_deposit_id": hex::encode([to; 16]),
+            "amount_msats": amount, "hash": hash(),
+        })
+    }
+
+    async fn ask(
+        state: &SharedState,
+        params: &serde_json::Value,
+        available_msats: u64,
+    ) -> Result<serde_json::Value, String> {
+        let standing = Standing {
+            available_msats,
+            fee_fixed_msats: 2,
+            fee_rate_bps: 20,
+        };
+        take_route(state, params, standing).await
+    }
+
+    #[tokio::test]
+    async fn a_route_is_taken_once_and_not_redirected() {
+        let (state, dir) = state();
+        let r = ask(&state, &params(5, 1_000_000), u64::MAX).await.unwrap();
+        // in 100 + 10 bps, out 102 + 30 bps
+        assert_eq!(r["fee_msats"], 4202);
+        assert_eq!(r["forward_amount_msats"], 995_798);
+        assert_eq!(
+            ask(&state, &params(5, 1_000_000), u64::MAX).await.unwrap(),
+            r
         );
+        assert!(
+            ask(&state, &params(6, 1_000_000), u64::MAX).await.is_err(),
+            "to another"
+        );
+        assert!(
+            ask(&state, &params(5, 2_000_000), u64::MAX).await.is_err(),
+            "another amount"
+        );
+        // On disk before the sender is told to lock.
+        let kept: Routes = read_state(&dir.path().join("courier-state.json"))
+            .unwrap()
+            .unwrap();
+        let kept = kept.values().next().unwrap();
+        assert_eq!(
+            (kept.dest_deposit, kept.forward_msats()),
+            ([5; 16], 995_798)
+        );
+        // A finished one is not run again: its preimage is public.
+        for r in state.forwarder.routes.lock().unwrap().values_mut() {
+            r.state = RouteState::Done;
+        }
+        assert!(ask(&state, &params(5, 1_000_000), u64::MAX).await.is_err());
     }
 
-    eprintln!(
-        "  Route registered ({}): {} → agent deposit {}, fee={}, forward={}",
-        lock_type,
-        &source_ledger[..8],
-        agent_in.deposit_id,
-        total_fee,
-        forward_amount
-    );
-
-    let mut result = serde_json::Map::new();
-    result.insert(
-        "courier_deposit_id".to_string(),
-        serde_json::Value::String(agent_in.deposit_id.clone()),
-    );
-    result.insert(
-        "fee_msats".to_string(),
-        serde_json::Value::Number(total_fee.into()),
-    );
-    result.insert(
-        "forward_amount_msats".to_string(),
-        serde_json::Value::Number(forward_amount.into()),
-    );
-    for (k, v) in response_extras {
-        result.insert(k, v);
+    #[tokio::test]
+    async fn a_route_we_cannot_pay_is_refused() {
+        let (state, _dir) = state();
+        // 995,798 forwarded and 1,993 for the operator.
+        assert!(ask(&state, &params(5, 1_000_000), 997_790).await.is_err());
+        assert!(ask(&state, &params(5, 1_000_000), 997_791).await.is_ok());
+        assert!(
+            ask(&state, &params(5, 202), u64::MAX).await.is_err(),
+            "all fees"
+        );
+        assert!(ask(&state, &params(5, u64::MAX), u64::MAX).await.is_err());
+        let mut same = params(5, 1_000_000);
+        same["dest_ledger"] = A.into();
+        assert!(ask(&state, &same, u64::MAX).await.is_err());
+        // Unrecorded, it is not offered.
+        let (state, dir) = self::state();
+        drop(dir);
+        assert!(ask(&state, &params(5, 1_000_000), u64::MAX).await.is_err());
+        assert!(state.forwarder.routes.lock().unwrap().is_empty());
     }
-
-    serde_json::json!({
-        "success": true,
-        "result": result,
-    })
-}
-
-// ─── Stats ──────────────────────────────────────────────────────────────────
-
-#[derive(Default)]
-struct AgentStats {
-    routes_active: std::sync::atomic::AtomicU64,
-    routes_completed: std::sync::atomic::AtomicU64,
-    routes_failed: std::sync::atomic::AtomicU64,
 }

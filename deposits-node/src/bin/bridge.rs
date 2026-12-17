@@ -42,6 +42,11 @@ use bitcoin::secp256k1::rand::RngCore;
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
 use deposits_core::types::PendingTransfer;
 use deposits_core::{compute_deposit_id, LedgerOperation};
+use deposits_node::agent::{
+    derive_secret_key, expand_tilde, fetch_advertisements, load_deposits, load_or_generate_seed,
+    open_state, sign_lock, AgentDeposit, AgentRequest, AgentTransport, Disk, LedgerSide, Ledgers,
+    LockOutcome, NodeConfig, Opening, Ticket,
+};
 use deposits_node::lightning_backend::{self, HoldInvoiceState, LightningBackend};
 use deposits_node::nostr::{
     NostrTransport, TAG_EVENT_REF, TAG_LEDGER_ID, TAG_LEDGER_REQ, TAG_PUBKEY, TAG_SEQUENCE,
@@ -132,25 +137,6 @@ mod hex16 {
 }
 
 // ─── Data Types ─────────────────────────────────────────────────────────────
-
-struct NodeConfig {
-    name: String,
-    seed: [u8; 32],
-    data_dir: PathBuf,
-}
-
-#[derive(Clone)]
-struct AgentDeposit {
-    alias: String,
-    ledger_id: String,
-    deposit_id: [u8; 16],
-    deposit_id_hex: String,
-    keypair: Keypair,
-    balance_msats: i64,
-    /// Operator's transfer fee (bridge pays this on outbound locks)
-    operator_fee_fixed_msats: u64,
-    operator_fee_rate_bps: u16,
-}
 
 /// Bridge service fees (the bridge's own margin, captured via the BOLT-11
 /// spread — DEP-10 §Lightning) plus the advertised typical hold window.
@@ -282,48 +268,6 @@ enum PayState {
     Failed(String),
 }
 
-/// Where one of our transfers stands on its ledger's verified chain.
-#[derive(Debug, Clone, PartialEq)]
-enum LockOutcome {
-    /// The chain cannot be read: nothing is known.
-    Unread,
-    /// Not on the chain as far as it was read.
-    Absent,
-    Pending,
-    /// Completed, with what its witness revealed.
-    Completed(Option<[u8; 32]>),
-    /// Refunded to its sender.
-    Failed,
-}
-
-/// The ledger side of a swap: what the verified chain says, and the two requests we send. The
-/// answer to a request decides nothing: whether it landed is the chain's to say.
-trait LedgerSide: Send + Sync + 'static {
-    fn outcome(
-        &self,
-        ledger_id: &str,
-        transfer_id: &[u8; 32],
-    ) -> impl Future<Output = LockOutcome> + Send;
-    /// A lock `source` ever made on the chain behind `sha256(hash)`. `Err`: it cannot be read.
-    fn own_lock(
-        &self,
-        ledger_id: &str,
-        source: &[u8; 16],
-        hash: &[u8; 32],
-    ) -> impl Future<Output = Result<Option<[u8; 32]>, String>> + Send;
-    fn send_lock(
-        &self,
-        ledger_id: &str,
-        request: serde_json::Value,
-    ) -> impl Future<Output = Result<(), String>> + Send;
-    fn send_complete(
-        &self,
-        ledger_id: &str,
-        transfer_id: &[u8; 32],
-        preimage: &[u8; 32],
-    ) -> impl Future<Output = Result<(), String>> + Send;
-}
-
 struct Config {
     relay: String,
     ledgers_relay: String,
@@ -357,8 +301,7 @@ struct SharedState {
     receives: Mutex<Vec<PendingReceive>>,
     pays: Mutex<HashMap<[u8; 32], QuotedPay>>,
     seen_hashes: Mutex<HashSet<[u8; 32]>>,
-    state_file: PathBuf,
-    writing: Mutex<()>,
+    disk: Disk,
     stats: BridgeStats,
     started_at: Instant,
     fees: BridgeFees,
@@ -369,15 +312,11 @@ struct SharedState {
 }
 
 impl SharedState {
-    /// Write the receive table + pay table + seen-hash set to the state
-    /// file. Called on every state transition (crash recovery: reload +
-    /// resume). Returns whether it is on disk: a step that cannot be taken
-    /// back is not taken before it is.
-    #[must_use]
-    fn persist(&self) -> bool {
-        // One writer at a time, and the snapshot inside: of two at once the older could land last.
-        let _one = self.writing.lock().unwrap();
-        let doc = PersistedState {
+    /// Have the receive table, the pay table and the seen hashes written (crash recovery: reload
+    /// and resume). On every transition; a step that cannot be taken back waits until it is on
+    /// disk (`state.disk.written`), and nothing else does.
+    fn persist(&self) -> Ticket {
+        self.disk.write(|| PersistedState {
             seen_hashes: self
                 .seen_hashes
                 .lock()
@@ -387,23 +326,7 @@ impl SharedState {
                 .collect(),
             receives: self.receives.lock().unwrap().clone(),
             pays: self.pays.lock().unwrap().values().cloned().collect(),
-        };
-        let json = match serde_json::to_string_pretty(&doc) {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("[STATE] serialize failed: {}", e);
-                return false;
-            }
-        };
-        if let Err(e) = deposits_node::write_durably(&self.state_file, json.as_bytes()) {
-            eprintln!(
-                "[STATE] persist to {} failed: {}",
-                self.state_file.display(),
-                e
-            );
-            return false;
-        }
-        true
+        })
     }
 
     /// Whether a ledger has anything for us to look for on it.
@@ -420,24 +343,6 @@ impl SharedState {
                 }
         })
     }
-}
-
-/// The state file, or why it cannot be read. A bridge that started without the swaps it is in
-/// the middle of would never settle or claim them, so a file that does not read is not passed over.
-fn load_persisted_state(path: &PathBuf) -> Result<PersistedState, String> {
-    if !path.exists() {
-        return Ok(PersistedState::default());
-    }
-    std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str::<PersistedState>(&s).map_err(|e| e.to_string()))
-        .map_err(|e| {
-            format!(
-                "cannot read {}: {e}. It holds the swaps in flight; repair it, or move it away \
-                 if there are none",
-                path.display()
-            )
-        })
 }
 
 // ─── Pure helpers (unit-tested below) ───────────────────────────────────────
@@ -500,425 +405,8 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-// ─── Transport (adapted from htlc-agent) ────────────────────────────────────
-
-struct AgentTransport {
-    client: Client,
-    keys: Keys,
-    pending_responses: Arc<Mutex<HashMap<String, oneshot::Sender<ResponseData>>>>,
-}
-
-#[derive(Debug, Clone)]
-struct ResponseData {
-    success: bool,
-    error: Option<String>,
-    result: Option<serde_json::Value>,
-}
-
-/// An issue_hold_invoice / quote_invoice request addressed to us.
-#[derive(Debug)]
-struct BridgeRequest {
-    event_id: String,
-    /// `#l` tag from the request — echoed on the response so wallets
-    /// with a per-ledger response filter (relay-side `#l`) see it.
-    ledger_id: String,
-    action: String,
-    params: serde_json::Value,
-}
-
-impl AgentTransport {
-    async fn new(
-        secret_key: SecretKey,
-        relay_urls: &[String],
-        ledger_ids: &[String],
-    ) -> Result<(Self, mpsc::Receiver<BridgeRequest>), Box<dyn std::error::Error>> {
-        let secret_bytes = secret_key.secret_bytes();
-        let nostr_secret = nostr_sdk::SecretKey::from_slice(&secret_bytes)
-            .map_err(|e| format!("Invalid key: {}", e))?;
-        let keys = Keys::new(nostr_secret);
-
-        let opts = Options::default().notification_channel_size(65536);
-        let client = Client::builder().signer(keys.clone()).opts(opts).build();
-
-        for url in relay_urls {
-            client
-                .add_relay(url.as_str())
-                .await
-                .map_err(|e| format!("Failed to add relay {}: {}", url, e))?;
-        }
-        client.connect_with_timeout(Duration::from_secs(10)).await;
-
-        // Wait for at least one relay
-        let start = Instant::now();
-        loop {
-            let relays = client.relays().await;
-            if relays
-                .values()
-                .any(|r| r.status() == RelayStatus::Connected)
-            {
-                break;
-            }
-            if start.elapsed() > Duration::from_secs(10) {
-                return Err("No relay connected after 10s".into());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        let mut filters = Vec::new();
-
-        // Subscribe to Kind 20102 responses for our ledgers
-        if !ledger_ids.is_empty() {
-            let response_filter = Filter::new()
-                .kind(Kind::Custom(KIND_LEDGER_RESPONSE))
-                .custom_tag(TAG_LEDGER_REQ, ledger_ids.iter().map(|s| s.as_str()));
-            filters.push(response_filter);
-        }
-
-        // Subscribe to Kind 20101 requests addressed to us (#p = our pubkey)
-        let bridge_pubkey_hex = keys.public_key().to_hex();
-        let request_filter = Filter::new()
-            .kind(Kind::Custom(KIND_LEDGER_REQUEST))
-            .custom_tag(TAG_PUBKEY, [bridge_pubkey_hex.as_str()]);
-        filters.push(request_filter);
-
-        client
-            .subscribe(filters, None)
-            .await
-            .map_err(|e| format!("Failed to subscribe: {}", e))?;
-
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<ResponseData>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
-        let (update_tx, update_rx) = mpsc::channel::<BridgeRequest>(1024);
-
-        // Background dispatcher
-        let pending_clone = pending.clone();
-        let mut notification_rx = client.notifications();
-        tokio::spawn(async move {
-            loop {
-                match notification_rx.recv().await {
-                    Ok(RelayPoolNotification::Event { event, .. }) => {
-                        let kind = event.kind.as_u16();
-                        if kind == KIND_LEDGER_RESPONSE {
-                            // Route response to waiting request
-                            let request_id = event.tags.iter().find_map(|tag| {
-                                if tag.kind() == TagKind::SingleLetter(TAG_EVENT_REF) {
-                                    tag.content().map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(req_id) = request_id {
-                                let response: ResponseData =
-                                    match serde_json::from_str::<serde_json::Value>(&event.content)
-                                    {
-                                        Ok(v) => ResponseData {
-                                            success: v
-                                                .get("success")
-                                                .and_then(|s| s.as_bool())
-                                                .unwrap_or(false),
-                                            error: v
-                                                .get("error")
-                                                .and_then(|s| s.as_str())
-                                                .map(|s| s.to_string()),
-                                            result: v.get("result").cloned(),
-                                        },
-                                        Err(_) => continue,
-                                    };
-                                let sender = pending_clone.lock().unwrap().remove(&req_id);
-                                if let Some(tx) = sender {
-                                    let _ = tx.send(response);
-                                }
-                            }
-                        } else if kind == KIND_LEDGER_REQUEST {
-                            let action = event.tags.iter().find_map(|tag| {
-                                if tag.kind() == TagKind::custom("action") {
-                                    tag.content().map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(action) = action {
-                                if action == "issue_hold_invoice" || action == "quote_invoice" {
-                                    let ledger_id = event
-                                        .tags
-                                        .iter()
-                                        .find_map(|tag| {
-                                            if tag.kind() == TagKind::SingleLetter(TAG_LEDGER_REQ) {
-                                                tag.content().map(|s| s.to_string())
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .unwrap_or_default();
-                                    if let Ok(params) =
-                                        serde_json::from_str::<serde_json::Value>(&event.content)
-                                    {
-                                        let _ = update_tx
-                                            .send(BridgeRequest {
-                                                event_id: event.id.to_hex(),
-                                                ledger_id,
-                                                action,
-                                                params,
-                                            })
-                                            .await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(RelayPoolNotification::Shutdown) => break,
-                    _ => {}
-                }
-            }
-        });
-
-        Ok((
-            Self {
-                client,
-                keys,
-                pending_responses: pending,
-            },
-            update_rx,
-        ))
-    }
-
-    async fn send_request(
-        &self,
-        ledger_id: &str,
-        action: &str,
-        params: serde_json::Value,
-    ) -> Result<(String, oneshot::Receiver<ResponseData>), Box<dyn std::error::Error + Send + Sync>>
-    {
-        let content = serde_json::to_string(&params)?;
-
-        let event = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
-            .tag(Tag::custom(
-                TagKind::SingleLetter(TAG_LEDGER_REQ),
-                [ledger_id],
-            ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]))
-            .sign_with_keys(&self.keys)
-            .map_err(|e| format!("Sign failed: {}", e))?;
-
-        let event_id = event.id.to_hex();
-
-        let (tx, rx) = oneshot::channel();
-        self.pending_responses
-            .lock()
-            .unwrap()
-            .insert(event_id.clone(), tx);
-
-        let urls: Vec<_> = self.client.relays().await.keys().cloned().collect();
-        self.client
-            .send_msg_to(urls, ClientMessage::event(event))
-            .await
-            .map_err(|e| format!("Send failed: {}", e))?;
-
-        Ok((event_id, rx))
-    }
-
-    /// Send a response to a request event (Kind 20102 with #e tag).
-    ///
-    /// Echoes the request's `#l` tag: wallets configure a per-ledger
-    /// response filter (`subscribe_to_response` with relay-side `#l`),
-    /// so an untagged response never reaches them.
-    async fn send_response(
-        &self,
-        request_event_id: &str,
-        ledger_id: &str,
-        response: serde_json::Value,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let content = serde_json::to_string(&response)?;
-        let mut builder = EventBuilder::new(Kind::Custom(KIND_LEDGER_RESPONSE), &content).tag(
-            Tag::custom(TagKind::SingleLetter(TAG_EVENT_REF), [request_event_id]),
-        );
-        if !ledger_id.is_empty() {
-            builder = builder.tag(Tag::custom(
-                TagKind::SingleLetter(TAG_LEDGER_REQ),
-                [ledger_id],
-            ));
-        }
-        let event = builder
-            .sign_with_keys(&self.keys)
-            .map_err(|e| format!("Sign failed: {}", e))?;
-
-        let urls: Vec<_> = self.client.relays().await.keys().cloned().collect();
-        self.client
-            .send_msg_to(urls, ClientMessage::event(event))
-            .await
-            .map_err(|e| format!("Send failed: {}", e))?;
-
-        Ok(())
-    }
-}
-
-// ─── The ledgers, as their verified chains say ──────────────────────────────
-
-/// Our requests go out through the agent transport; what became of them is read here.
-struct Ledgers {
-    agent: AgentTransport,
-    /// Reads the chains. It signs nothing of ours.
-    reader: NostrTransport,
-    views: HashMap<String, tokio::sync::Mutex<LedgerView>>,
-}
-
-impl Ledgers {
-    async fn read(
-        agent: AgentTransport,
-        relays: &[String],
-        ledger_ids: &[String],
-        data_dir: &std::path::Path,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let reader = NostrTransport::new(SecretKey::new(&mut OsRng), relays.to_vec())
-            .await
-            .map_err(|e| format!("reading transport: {e}"))?;
-        let mut views = HashMap::new();
-        for id in ledger_ids {
-            let view = LedgerView::read(&reader, id, Some(data_dir)).await;
-            eprintln!("  ledger {}...: {}", &id[..16], view.standing());
-            views.insert(id.clone(), tokio::sync::Mutex::new(view));
-        }
-        Ok(Self {
-            agent,
-            reader,
-            views,
-        })
-    }
-
-    async fn refresh(&self, ledger_id: &str) {
-        if let Some(v) = self.views.get(ledger_id) {
-            v.lock().await.refresh(&self.reader).await;
-        }
-    }
-
-    /// The transfers pending to `deposit` on the verified chain.
-    async fn pending_to(&self, ledger_id: &str, deposit: &[u8; 16]) -> Vec<PendingTransfer> {
-        let Some(v) = self.views.get(ledger_id) else {
-            return Vec::new();
-        };
-        v.lock().await.verified().map_or(Vec::new(), |l| {
-            l.state
-                .pending_transfers
-                .values()
-                .filter(|t| t.destination_deposit_id == *deposit)
-                .cloned()
-                .collect()
-        })
-    }
-
-    /// What the ledger charges `deposit` to send: (fixed msats, bps).
-    async fn transfer_fees(&self, ledger_id: &str, deposit: &[u8; 16]) -> Option<(u64, u16)> {
-        let view = self.views.get(ledger_id)?.lock().await;
-        let fees = &view.verified()?.state.deposits.get(deposit)?.transfer_fees;
-        Some((fees.fixed_msats, fees.rate_bps))
-    }
-
-    async fn ask(
-        &self,
-        ledger_id: &str,
-        action: &str,
-        params: serde_json::Value,
-    ) -> Result<(), String> {
-        let (_, rx) = self
-            .agent
-            .send_request(ledger_id, action, params)
-            .await
-            .map_err(|e| e.to_string())?;
-        let resp = tokio::time::timeout(Duration::from_secs(30), rx)
-            .await
-            .map_err(|_| format!("{action}: no answer"))?
-            .map_err(|_| "channel closed")?;
-        if resp.success {
-            Ok(())
-        } else {
-            Err(format!("{action}: {}", resp.error.unwrap_or_default()))
-        }
-    }
-}
-
-/// Where `transfer_id` stands on the chain `view` verified.
-fn outcome_in(view: &LedgerView, transfer_id: &[u8; 32]) -> LockOutcome {
-    let Some(ledger) = view.verified() else {
-        return LockOutcome::Unread;
-    };
-    if ledger.state.pending_transfers.contains_key(transfer_id) {
-        return LockOutcome::Pending;
-    }
-    view.ops()
-        .into_iter()
-        .rev()
-        .find_map(|(_, op)| match op {
-            LedgerOperation::TransferComplete {
-                transfer_id: t,
-                script_witness,
-                ..
-            } if t == *transfer_id => Some(LockOutcome::Completed(
-                script_witness
-                    .stack
-                    .first()
-                    .and_then(|b| b.as_slice().try_into().ok()),
-            )),
-            LedgerOperation::TransferFail { transfer_id: t, .. } if t == *transfer_id => {
-                Some(LockOutcome::Failed)
-            }
-            _ => None,
-        })
-        .unwrap_or(LockOutcome::Absent)
-}
-
-impl LedgerSide for Ledgers {
-    async fn outcome(&self, ledger_id: &str, transfer_id: &[u8; 32]) -> LockOutcome {
-        match self.views.get(ledger_id) {
-            Some(v) => outcome_in(&*v.lock().await, transfer_id),
-            None => LockOutcome::Unread,
-        }
-    }
-
-    async fn own_lock(
-        &self,
-        ledger_id: &str,
-        source: &[u8; 16],
-        hash: &[u8; 32],
-    ) -> Result<Option<[u8; 32]>, String> {
-        let Some(view) = self.views.get(ledger_id) else {
-            return Err("not one of our ledgers".into());
-        };
-        let view = view.lock().await;
-        if view.verified().is_none() {
-            return Err(view.standing());
-        }
-        Ok(view.ops().into_iter().rev().find_map(|(_, op)| match op {
-            LedgerOperation::TransferLock {
-                source_deposit_id,
-                completion_script,
-                transfer_id,
-                ..
-            } if source_deposit_id == *source
-                && extract_sha256_hash_from_script(&completion_script) == Some(*hash) =>
-            {
-                Some(transfer_id)
-            }
-            _ => None,
-        }))
-    }
-
-    async fn send_lock(&self, ledger_id: &str, request: serde_json::Value) -> Result<(), String> {
-        self.ask(ledger_id, "transfer_lock", request).await
-    }
-
-    async fn send_complete(
-        &self,
-        ledger_id: &str,
-        transfer_id: &[u8; 32],
-        preimage: &[u8; 32],
-    ) -> Result<(), String> {
-        let params = serde_json::json!({
-            "transfer_id": hex::encode(transfer_id),
-            "preimage": hex::encode(preimage),
-        });
-        self.ask(ledger_id, "transfer_complete", params).await
-    }
+fn sha256_script(hash: &[u8; 32]) -> String {
+    format!("sha256({})", hex::encode(hash))
 }
 
 /// `sha256(<64 hex>)` → the 32-byte hash. Anything else (pointlock, custom
@@ -926,200 +414,6 @@ impl LedgerSide for Ledgers {
 fn extract_sha256_hash_from_script(script: &str) -> Option<[u8; 32]> {
     let inner = script.strip_prefix("sha256(")?.strip_suffix(')')?;
     parse_hex32(inner)
-}
-
-// ─── Key Derivation (same as htlc-agent / transfer-simulator) ───────────────
-
-pub(crate) fn derive_secret_key(
-    seed: &[u8; 32],
-    network: bitcoin::Network,
-) -> Result<SecretKey, Box<dyn std::error::Error>> {
-    use bitcoin::bip32::{DerivationPath, Xpriv};
-    let xpriv = Xpriv::new_master(network, seed)?;
-    let secp = Secp256k1::new();
-    let path: DerivationPath = "m/44'/1237'/0'/0/0".parse()?;
-    let child = xpriv.derive_priv(&secp, &path)?;
-    Ok(child.private_key)
-}
-
-pub(crate) fn derive_secret_key_at_index(
-    seed: &[u8; 32],
-    network: bitcoin::Network,
-    index: u32,
-) -> Result<SecretKey, Box<dyn std::error::Error>> {
-    use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv};
-    let xpriv = Xpriv::new_master(network, seed)?;
-    let secp = Secp256k1::new();
-    let path: DerivationPath = "m/84'/0'/0'/0".parse()?;
-    let parent = xpriv.derive_priv(&secp, &path)?;
-    let child = parent.derive_priv(&secp, &[ChildNumber::from_normal_idx(index)?])?;
-    Ok(child.private_key)
-}
-
-// ─── Deposit Loading (same wallet-format as htlc-agent) ─────────────────────
-
-fn load_deposits(
-    node: &NodeConfig,
-    network: bitcoin::Network,
-) -> Result<Vec<AgentDeposit>, Box<dyn std::error::Error>> {
-    let secp = Secp256k1::new();
-    let deposits_file = node.data_dir.join("deposits.json");
-    if !deposits_file.exists() {
-        return Ok(Vec::new());
-    }
-
-    let data = std::fs::read_to_string(&deposits_file)?;
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&data)?;
-
-    let mut deposits = Vec::new();
-    for entry in &entries {
-        let alias = entry
-            .get("alias")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?")
-            .to_string();
-        let ledger_id = entry
-            .get("ledger_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        // Source of identity: prefer the explicit `descriptor` (new format),
-        // fall back to pk(<deposit_pubkey>) for legacy records.
-        let descriptor = match entry.get("descriptor").and_then(|v| v.as_str()) {
-            Some(d) if !d.is_empty() => d.to_string(),
-            _ => {
-                let pk = entry
-                    .get("deposit_pubkey")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if pk.is_empty() {
-                    continue;
-                }
-                format!("pk({})", pk)
-            }
-        };
-        let key_index = entry.get("key_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let balance_msats = entry
-            .get("balance_msats")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
-        if ledger_id.is_empty() {
-            continue;
-        }
-
-        let deposit_id = compute_deposit_id(&descriptor);
-
-        let secret_key = derive_secret_key_at_index(&node.seed, network, key_index)?;
-        let keypair = Keypair::from_secret_key(&secp, &secret_key);
-
-        deposits.push(AgentDeposit {
-            alias,
-            ledger_id,
-            deposit_id,
-            deposit_id_hex: hex::encode(deposit_id),
-            keypair,
-            balance_msats,
-            operator_fee_fixed_msats: 0,
-            operator_fee_rate_bps: 0,
-        });
-    }
-
-    eprintln!(
-        "  Loaded {} deposits from {}",
-        deposits.len(),
-        deposits_file.display()
-    );
-    deposits_wallet::wallet_cli::keys::warn_of_shared(
-        (deposits.iter()).map(|d| (d.ledger_id.clone(), d.deposit_id_hex.clone())),
-    );
-    Ok(deposits)
-}
-
-// ─── Operator Advertisement Fetching ────────────────────────────────────────
-
-struct OperatorAdInfo {
-    relay_url: String,
-    transfer_fee_fixed_msats: u64,
-    transfer_fee_rate_bps: u16,
-}
-
-async fn fetch_advertisements(
-    relay_url: &str,
-) -> Result<HashMap<String, OperatorAdInfo>, Box<dyn std::error::Error>> {
-    let keys = Keys::generate();
-    let client = Client::builder().signer(keys).build();
-
-    client
-        .add_relay(relay_url)
-        .await
-        .map_err(|e| format!("Failed to add relay: {}", e))?;
-    client.connect_with_timeout(Duration::from_secs(10)).await;
-
-    let filter = Filter::new().kind(Kind::Custom(KIND_LEDGER_ADVERTISE));
-
-    let events = client
-        .fetch_events(vec![filter], Some(Duration::from_secs(10)))
-        .await
-        .map_err(|e| format!("Relay fetch failed: {}", e))?;
-
-    let mut ledger_map: HashMap<String, OperatorAdInfo> = HashMap::new();
-
-    for event in events.iter() {
-        let ad: serde_json::Value = match serde_json::from_str(&event.content) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let ledger_id = event
-            .tags
-            .iter()
-            .find_map(|tag| {
-                if tag.kind() == TagKind::SingleLetter(TAG_LEDGER_ID) {
-                    tag.content().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                ad.get("ledger_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            });
-
-        let ledger_id = match ledger_id {
-            Some(id) if id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()) => id,
-            _ => continue,
-        };
-
-        let relay = ad
-            .get("relay_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let fee_fixed = ad
-            .get("transfer_fee_fixed_msats")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let fee_bps = ad
-            .get("transfer_fee_rate_bps")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u16;
-
-        if !relay.is_empty() {
-            ledger_map.insert(
-                ledger_id,
-                OperatorAdInfo {
-                    relay_url: relay,
-                    transfer_fee_fixed_msats: fee_fixed,
-                    transfer_fee_rate_bps: fee_bps,
-                },
-            );
-        }
-    }
-
-    let _ = client.disconnect().await;
-    Ok(ledger_map)
 }
 
 // ─── Bridge Advertisement (Kind 39104, DEP-04 §"Bridge Advertisements") ─────
@@ -1230,63 +524,29 @@ async fn publish_bridge_advertisement(
 /// request JSON so cosigners that implement the when-supplied BOLT-11 checks (DEP-10
 /// §"Bridge cosigner rules") can verify the timeout ordering; operators that
 /// don't recognize it ignore it.
-///
-/// The operation expires no later than the lock's own timeout: one held back by an operator and
-/// put on the ledger once the HTLC is gone would be completed at our cost.
 fn sign_receive_lock(
     source: &AgentDeposit,
     rcv: &PendingReceive,
     t_ledger: u32,
     tip: u32,
 ) -> Result<ReceiveState, String> {
-    let mut rng = OsRng;
-    let mut transfer_nonce = [0u8; 32];
-    rng.fill_bytes(&mut transfer_nonce);
-    let mut transfer_id = [0u8; 32];
-    rng.fill_bytes(&mut transfer_id);
-
-    let completion_script = format!("sha256({})", hex::encode(rcv.payment_hash));
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let op_expiry = deposits_core::types::op_expiry_for(tip, None).min(t_ledger);
-    let proto = LedgerOperation::TransferLock {
-        transfer_nonce,
-        source_deposit_id: source.deposit_id,
-        destination_deposit_id: rcv.wallet_deposit_id,
-        amount: rcv.amount_x_msats,
-        fee: rcv.transfer_fee_msats,
-        completion_script: completion_script.clone(),
-        timeout_height: t_ledger,
-        transfer_id,
-        nonce: op_nonce,
-        expiry: op_expiry,
-        witness: deposits_core::types::DescriptorWitness::new(),
-        commitment: None,
-    };
-    let signed = deposits_core::signing::sign_op(proto, &source.keypair.secret_key())
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        LedgerOperation::TransferLock { witness, .. } => witness.stack[0].clone(),
-        _ => unreachable!("sign_op preserves variant"),
-    };
-
-    Ok(ReceiveState::Locking {
-        transfer_id,
+    let mut lock = sign_lock(
+        &source.keypair,
+        source.deposit_id,
+        rcv.wallet_deposit_id,
+        rcv.amount_x_msats,
+        rcv.transfer_fee_msats,
+        sha256_script(&rcv.payment_hash),
         t_ledger,
-        op_expiry,
-        request: serde_json::json!({
-            "transfer_nonce": hex::encode(transfer_nonce),
-            "source_deposit_id": hex::encode(source.deposit_id),
-            "destination_deposit_id": hex::encode(rcv.wallet_deposit_id),
-            "amount": rcv.amount_x_msats,
-            "fee": rcv.transfer_fee_msats,
-            "completion_script": completion_script,
-            "timeout_height": t_ledger,
-            "transfer_id": hex::encode(transfer_id),
-            "op_nonce": op_nonce,
-            "op_expiry": op_expiry,
-            "signature": hex::encode(&signature_bytes),
-            "bridge_bolt11": rcv.bolt11,
-        }),
+        (tip, t_ledger),
+        None,
+    )?;
+    lock.request["bridge_bolt11"] = rcv.bolt11.clone().into();
+    Ok(ReceiveState::Locking {
+        transfer_id: lock.transfer_id,
+        t_ledger,
+        op_expiry: lock.op_expiry,
+        request: lock.request,
     })
 }
 
@@ -1353,6 +613,28 @@ async fn handle_issue_hold_invoice(
         return err_response("payment_hash belongs to an invoice quoted here");
     }
 
+    // Asked again in the same terms while nobody has paid it (the answer was lost, or is still
+    // waiting for our disk): the same invoice.
+    let same = state
+        .receives
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r.payment_hash == payment_hash
+                && r.state == ReceiveState::AwaitingHtlc
+                && r.ledger_id == ledger_id
+                && r.wallet_deposit_id == wallet_deposit_id
+                && r.amount_x_msats == amount_x_msats
+        })
+        .cloned();
+    if let Some(r) = same {
+        if !state.disk.written(state.persist()).await {
+            return err_response("the bridge cannot write its state: no invoice");
+        }
+        return receive_response(state, &r);
+    }
+
     // Refuse hashes we've seen before: re-using H across invoices would let
     // an old on-ledger reveal settle a new HTLC.
     if !register_payment_hash(&mut state.seen_hashes.lock().unwrap(), payment_hash) {
@@ -1403,17 +685,18 @@ async fn handle_issue_hold_invoice(
         }
     };
 
-    state.receives.lock().unwrap().push(PendingReceive {
+    let receive = PendingReceive {
         payment_hash,
         ledger_id,
         wallet_deposit_id,
         amount_x_msats,
         service_fee_msats,
         transfer_fee_msats,
-        bolt11: bolt11.clone(),
+        bolt11,
         state: ReceiveState::AwaitingHtlc,
-    });
-    if !state.persist() {
+    };
+    state.receives.lock().unwrap().push(receive.clone());
+    if !state.disk.written(state.persist()).await {
         // The payer must not be handed an invoice we would not know after a restart.
         state
             .receives
@@ -1431,12 +714,17 @@ async fn handle_issue_hold_invoice(
         transfer_fee_msats
     );
 
+    receive_response(state, &receive)
+}
+
+/// What a wallet is told of a receive it asked for.
+fn receive_response(state: &SharedState, r: &PendingReceive) -> serde_json::Value {
     serde_json::json!({
         "success": true,
         "result": {
-            "bolt11": bolt11,
-            "service_fee_msats": service_fee_msats,
-            "transfer_fee_msats": transfer_fee_msats,
+            "bolt11": r.bolt11,
+            "service_fee_msats": r.service_fee_msats,
+            "transfer_fee_msats": r.transfer_fee_msats,
             "hold_window_blocks": state.fees.hold_window_blocks,
         }
     })
@@ -1445,7 +733,10 @@ async fn handle_issue_hold_invoice(
 /// Handle `quote_invoice` (pay direction). Decodes the BOLT-11, quotes a
 /// service fee, and stores the quote keyed by payment hash so the inbound
 /// lock can be matched later.
-fn handle_quote_invoice(state: &Arc<SharedState>, params: &serde_json::Value) -> serde_json::Value {
+async fn handle_quote_invoice(
+    state: &Arc<SharedState>,
+    params: &serde_json::Value,
+) -> serde_json::Value {
     let ledger_id = match params["ledger_id"].as_str() {
         Some(s) => s.to_string(),
         None => return err_response("missing ledger_id"),
@@ -1531,8 +822,11 @@ fn handle_quote_invoice(state: &Arc<SharedState>, params: &serde_json::Value) ->
             },
         );
     }
-    // (A quote lost in a crash costs nothing: the lock finds none and is refunded.)
-    let _ = state.persist();
+    // On disk before the wallet hears of it: it locks on this quote, and a bridge that forgot it
+    // leaves the lock to its timeout.
+    if !state.disk.written(state.persist()).await {
+        return err_response("the bridge cannot write its state: no quote");
+    }
 
     eprintln!(
         "[PAY] quoted: hash={}... amount={} sf={}",
@@ -1654,11 +948,12 @@ async fn run_ledger_loop(
     ln: Arc<dyn LightningBackend>,
 ) {
     let mut refused: HashSet<([u8; 32], String)> = HashSet::new();
+    let busy: Arc<Mutex<HashSet<[u8; 32]>>> = Default::default();
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
         let ids: BTreeSet<String> = state.deposits.iter().map(|d| d.ledger_id.clone()).collect();
         for ledger_id in ids.iter().filter(|id| state.has_work(id)) {
-            ledgers.refresh(ledger_id).await;
+            ledgers.views.refresh(&ledgers.reader, ledger_id).await;
         }
         let tip = ln_tip(&ln).await;
 
@@ -1666,7 +961,7 @@ async fn run_ledger_loop(
             if !state.has_work(&d.ledger_id) {
                 continue;
             }
-            for t in ledgers.pending_to(&d.ledger_id, &d.deposit_id).await {
+            for t in ledgers.views.pending_to(&d.ledger_id, &d.deposit_id).await {
                 match accept_lock(&state, tip, &d.ledger_id, &t) {
                     Ok(Some(job)) => {
                         eprintln!(
@@ -1691,16 +986,32 @@ async fn run_ledger_loop(
             }
         }
 
-        let open: Vec<PendingReceive> = state
-            .receives
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| !matches!(r.state, ReceiveState::Settled | ReceiveState::Cancelled))
-            .cloned()
-            .collect();
-        for rcv in open {
-            step_receive(&state, &ln, &*ledgers, tip, rcv).await;
+        let open: Vec<[u8; 32]> = {
+            let receives = state.receives.lock().unwrap();
+            let open = receives
+                .iter()
+                .filter(|r| !matches!(r.state, ReceiveState::Settled | ReceiveState::Cancelled));
+            open.map(|r| r.payment_hash).collect()
+        };
+        // Side by side, each one step at a time: a new lock waits for the disk and for its
+        // operator, and another's settlement must not.
+        for hash in open {
+            if !busy.lock().unwrap().insert(hash) {
+                continue;
+            }
+            // As it stands now that no other step of it runs.
+            let rcv = {
+                let receives = state.receives.lock().unwrap();
+                receives.iter().find(|r| r.payment_hash == hash).cloned()
+            };
+            let (state, ledgers, ln, busy) =
+                (state.clone(), ledgers.clone(), ln.clone(), busy.clone());
+            tokio::spawn(async move {
+                if let Some(rcv) = rcv {
+                    step_receive(&state, &ln, &*ledgers, tip, rcv).await;
+                }
+                busy.lock().unwrap().remove(&hash);
+            });
         }
     }
 }
@@ -1777,6 +1088,7 @@ async fn step_receive<L: LedgerSide>(
         } => match ledger.outcome(&rcv.ledger_id, transfer_id).await {
             LockOutcome::Completed(Some(p)) if sha256_of(&p) == rcv.payment_hash => {
                 eprintln!("[WITNESS] {tag}... preimage revealed on the ledger — settling");
+                // Settling does not wait for the disk: the ledger keeps what was revealed.
                 set_receive_state(
                     state,
                     &rcv.payment_hash,
@@ -1849,7 +1161,11 @@ async fn lock_for_held_htlc<L: LedgerSide>(
     // The chain has the last word on "nothing was ever locked": a state file put back from a
     // copy, or one from before the lock was written down first, does not know of it.
     match ledger
-        .own_lock(&rcv.ledger_id, &dep.deposit_id, &rcv.payment_hash)
+        .own_lock(
+            &rcv.ledger_id,
+            &dep.deposit_id,
+            &sha256_script(&rcv.payment_hash),
+        )
         .await
     {
         Err(why) => return eprintln!("[POLL] {tag}... ledger not readable ({why}) — not locking"),
@@ -1890,7 +1206,8 @@ async fn lock_for_held_htlc<L: LedgerSide>(
         rcv.amount_x_msats,
         hex::encode(rcv.wallet_deposit_id)
     );
-    if !set_receive_state(state, &rcv.payment_hash, locking) {
+    let written = set_receive_state(state, &rcv.payment_hash, locking);
+    if !state.disk.written(written).await {
         // Sent and then forgotten, it would be made a second time.
         eprintln!("[FAIL] {tag}... cannot write the lock down — not sending it");
         set_receive_state(state, &rcv.payment_hash, ReceiveState::AwaitingHtlc);
@@ -1982,12 +1299,12 @@ async fn settle_once(
     }
 }
 
-/// Transition a receive entry and persist the state file: whether it is on disk.
+/// Move a receive on, and have that written.
 fn set_receive_state(
     state: &Arc<SharedState>,
     payment_hash: &[u8; 32],
     new_state: ReceiveState,
-) -> bool {
+) -> Ticket {
     if let Some(r) = state
         .receives
         .lock()
@@ -2120,7 +1437,7 @@ fn accept_lock(
         PayJob::resumed(q).expect("a lock just seen")
     };
     // (Not on disk: nothing is paid before `Paying` is.)
-    let _ = state.persist();
+    state.persist();
     Ok(Some(job))
 }
 
@@ -2147,7 +1464,7 @@ fn payment_status(
     }
 }
 
-fn set_pay_state(state: &Arc<SharedState>, payment_hash: &[u8; 32], new_state: PayState) -> bool {
+fn set_pay_state(state: &Arc<SharedState>, payment_hash: &[u8; 32], new_state: PayState) -> Ticket {
     if let Some(q) = state.pays.lock().unwrap().get_mut(payment_hash) {
         q.state = new_state;
     }
@@ -2221,7 +1538,8 @@ async fn pay_and_claim<L: LedgerSide>(
         }
     };
 
-    // The invoice IS paid: the claim is all that pays us back.
+    // The invoice IS paid: the claim is all that pays us back. It does not wait for the disk:
+    // after a restart the node still has the preimage.
     set_pay_state(
         state,
         &job.payment_hash,
@@ -2245,7 +1563,11 @@ async fn pay_and_claim<L: LedgerSide>(
             _ => {}
         }
         if let Err(e) = ledger
-            .send_complete(&job.ledger_id, &job.transfer_id, &preimage)
+            .send_complete(
+                &job.ledger_id,
+                &job.transfer_id,
+                Opening::Preimage(preimage),
+            )
             .await
         {
             eprintln!(
@@ -2265,6 +1587,23 @@ struct Follow {
     /// Whether the node's FAILED for this hash is this attempt's: not when we sent a retry of
     /// a failed payment and got no answer.
     failure_is_ours: bool,
+}
+
+/// The most blocks of timelock a payment for `job` may carry, sent now: it has to resolve
+/// `PAY_RESOLVE_MARGIN_BLOCKS` before the lock ends.
+async fn room_to_pay(ln: &Arc<dyn LightningBackend>, job: &PayJob) -> Result<u32, String> {
+    let tip = ln_tip(ln).await.ok_or("LN tip unavailable")?;
+    let limit = job
+        .timeout_height
+        .saturating_sub(tip.saturating_add(PAY_RESOLVE_MARGIN_BLOCKS));
+    if limit < MIN_PAY_CLTV_BLOCKS {
+        return Err(format!(
+            "the lock ends at {}, tip {tip}: no room for a payment that resolves \
+             {PAY_RESOLVE_MARGIN_BLOCKS} blocks before it",
+            job.timeout_height
+        ));
+    }
+    Ok(limit)
 }
 
 /// Send the payment, unless the node already holds it for this lock. `Err`: nothing is out.
@@ -2338,26 +1677,31 @@ async fn send_payment<L: LedgerSide>(
             }
         }
     }
-    let Some(tip) = ln_tip(ln).await else {
-        return not_sent("LN tip unavailable".into());
-    };
-    let limit = job
-        .timeout_height
-        .saturating_sub(tip.saturating_add(PAY_RESOLVE_MARGIN_BLOCKS));
-    if limit < MIN_PAY_CLTV_BLOCKS {
-        return not_sent(format!(
-            "the lock ends at {}, tip {tip}: no room for a payment that resolves \
-             {PAY_RESOLVE_MARGIN_BLOCKS} blocks before it",
-            job.timeout_height
-        ));
+    if let Err(why) = room_to_pay(ln, job).await {
+        return not_sent(why);
     }
     // On disk BEFORE paying: past this point a restart must know the payment may be out.
     let paying = PayState::Paying {
         transfer_id: job.transfer_id,
         timeout_height: job.timeout_height,
     };
-    if !set_pay_state(state, &job.payment_hash, paying) {
+    if !state
+        .disk
+        .written(set_pay_state(state, &job.payment_hash, paying))
+        .await
+    {
         return not_sent("the bridge cannot write its state".into());
+    }
+    // Counted from the tip as it is now: blocks may have come while the disk was busy, and a limit
+    // counted before them lets the payment outlast the lock.
+    let limit = match room_to_pay(ln, job).await {
+        Ok(limit) => limit,
+        Err(why) => return not_sent(why),
+    };
+    if let LockOutcome::Completed(_) | LockOutcome::Failed =
+        ledger.outcome(&job.ledger_id, &job.transfer_id).await
+    {
+        return not_sent("the lock has ended".into());
     }
     let (ln2, invoice, max_fee) = (ln.clone(), job.bolt11.clone(), job.max_fee_msats);
     let paid = tokio::task::spawn_blocking(move || {
@@ -2549,37 +1893,6 @@ async fn run_api_server(port: u16, state: Arc<SharedState>) {
 }
 
 // ─── CLI Parsing ────────────────────────────────────────────────────────────
-
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(path)
-}
-
-fn load_or_generate_seed(data_dir: &PathBuf) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(data_dir)?;
-    let seed_file = data_dir.join("seed.hex");
-    if seed_file.exists() {
-        let hex_str = std::fs::read_to_string(&seed_file)?.trim().to_string();
-        let bytes = hex::decode(&hex_str)?;
-        if bytes.len() != 32 {
-            return Err(format!("Seed must be 32 bytes, got {}", bytes.len()).into());
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&bytes);
-        eprintln!("  Loaded seed from {}", seed_file.display());
-        Ok(seed)
-    } else {
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        std::fs::write(&seed_file, hex::encode(seed))?;
-        eprintln!("  Generated new seed at {}", seed_file.display());
-        Ok(seed)
-    }
-}
 
 fn parse_args(args: &[String]) -> Result<Config, Box<dyn std::error::Error>> {
     let mut config = Config {
@@ -2787,18 +2100,19 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
     eprintln!("Connected to {} relays", relay_urls.len());
 
-    // The state file, and nobody else on it: two bridges on one state would each lock for the
-    // same HTLC.
     let state_file = config.nodes[0].data_dir.join("bridge-state.json");
-    let lock_file = std::fs::File::create(state_file.with_extension("lock"))?;
-    if lock_file.try_lock().is_err() {
-        return Err(format!("another bridge runs on {}", state_file.display()).into());
-    }
-    let persisted = load_persisted_state(&state_file)?;
+    let (ours, persisted) = open_state::<PersistedState>(&state_file)?;
+    let persisted = persisted.unwrap_or_default();
 
     // Transport, and the ledgers as their verified chains say
     let nostr_key = derive_secret_key(&config.nodes[0].seed, config.network)?;
-    let (agent, mut request_rx) = AgentTransport::new(nostr_key, &relay_urls, &ledger_ids).await?;
+    let (agent, mut request_rx) = AgentTransport::new(
+        nostr_key,
+        &relay_urls,
+        &ledger_ids,
+        &["issue_hold_invoice", "quote_invoice"],
+    )
+    .await?;
     let bridge_keys = agent.keys.clone();
     eprintln!("bridge pubkey: {}", bridge_keys.public_key().to_hex());
     let ledgers =
@@ -2809,7 +2123,10 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     // schedule when the advertisement omits them (same as htlc-agent).
     let default_fee = deposits_core::types::TransferFeeSchedule::default();
     for d in &mut deposits {
-        let recorded = ledgers.transfer_fees(&d.ledger_id, &d.deposit_id).await;
+        let recorded = ledgers
+            .views
+            .transfer_fees(&d.ledger_id, &d.deposit_id)
+            .await;
         let (fixed, rate) = recorded.unwrap_or_else(|| match ledger_ad_map.get(&d.ledger_id) {
             Some(info) if info.transfer_fee_fixed_msats > 0 || info.transfer_fee_rate_bps > 0 => {
                 (info.transfer_fee_fixed_msats, info.transfer_fee_rate_bps)
@@ -2874,8 +2191,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         receives: Mutex::new(persisted.receives),
         pays: Mutex::new(pays_map),
         seen_hashes: Mutex::new(seen_hashes),
-        state_file,
-        writing: Mutex::new(()),
+        disk: Disk::new(state_file, Some(ours)),
         stats: BridgeStats::default(),
         started_at: Instant::now(),
         fees: config.fees,
@@ -2934,7 +2250,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     eprintln!("Listening for bridge requests...\n");
 
     // Main event loop
-    while let Some(BridgeRequest {
+    while let Some(AgentRequest {
         event_id,
         ledger_id,
         action,
@@ -2946,7 +2262,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         tokio::spawn(async move {
             let response = match action.as_str() {
                 "issue_hold_invoice" => handle_issue_hold_invoice(&state, &ln, &params).await,
-                "quote_invoice" => handle_quote_invoice(&state, &params),
+                "quote_invoice" => handle_quote_invoice(&state, &params).await,
                 _ => err_response(format!("unknown action {:?}", action)),
             };
             if let Err(e) = ledgers
@@ -3129,6 +2445,7 @@ mod tests {
 
     // ─── A mock Lightning node and a mock ledger, and the two directions on them ─────
 
+    use deposits_node::agent::read_state;
     use deposits_node::lightning_backend::{
         Balances, ChannelInfo, NodeInfo, PaymentInfo, PaymentStatus,
     };
@@ -3294,7 +2611,7 @@ mod tests {
             &self,
             _: &str,
             _: &[u8; 16],
-            _: &[u8; 32],
+            _: &str,
         ) -> Result<Option<[u8; 32]>, String> {
             let m = self.0.lock().unwrap();
             if m.unread {
@@ -3315,12 +2632,15 @@ mod tests {
             &self,
             _: &str,
             tid: &[u8; 32],
-            preimage: &[u8; 32],
+            opening: Opening,
         ) -> Result<(), String> {
+            let Opening::Preimage(preimage) = opening else {
+                return Err("a bridge's locks are hash locks".into());
+            };
             let mut m = self.0.lock().unwrap();
-            m.completes.push((*tid, *preimage));
+            m.completes.push((*tid, preimage));
             if m.completes.len() > m.completes_lost {
-                m.at.insert(*tid, LockOutcome::Completed(Some(*preimage)));
+                m.at.insert(*tid, LockOutcome::Completed(Some(preimage)));
             }
             Ok(()) // whatever became of it: a forged answer says so too
         }
@@ -3346,8 +2666,7 @@ mod tests {
             receives: Mutex::new(vec![]),
             pays: Mutex::new(HashMap::new()),
             seen_hashes: Mutex::new(HashSet::new()),
-            state_file: dir.path().join("bridge-state.json"),
-            writing: Mutex::new(()),
+            disk: Disk::new(dir.path().join("bridge-state.json"), None),
             stats: BridgeStats::default(),
             started_at: Instant::now(),
             fees: BridgeFees {
@@ -3440,14 +2759,38 @@ mod tests {
         async fn run(&self) {
             let job = PayJob::resumed(&self.state.pays.lock().unwrap()[&self.hash]).unwrap();
             let ln: Arc<dyn LightningBackend> = self.ln.clone();
-            drive_pay(self.state.clone(), ln, self.ledger.clone(), job).await;
+            let pay = drive_pay(self.state.clone(), ln, self.ledger.clone(), job);
+            if tokio::time::timeout(Duration::from_secs(120), pay)
+                .await
+                .is_err()
+            {
+                panic!(
+                    "the pay has not ended after 120 s: {:?}, the node's record {:?}",
+                    self.now(),
+                    self.ln.0.lock().unwrap().payments
+                );
+            }
         }
 
         fn sent(&self) -> usize {
             self.ln.0.lock().unwrap().pays.len()
         }
 
-        /// The payee does `f` after a while.
+        /// The payee does `f` a while after the payment reached the node.
+        fn once_paid(&self, ms: u64, f: impl FnOnce(&MockLn) + Send + 'static) {
+            let ln = self.ln.clone();
+            tokio::spawn(async move {
+                while ln.0.lock().unwrap().pays.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                f(&ln);
+            });
+        }
+
+        /// The node does `f` after a while, whatever the bridge has done. Not for the end of a
+        /// payment: before the pay call arrives (its record is synced to disk first, which a busy
+        /// disk can take long over) the call would put it back in flight, for good.
         fn later(&self, ms: u64, f: impl FnOnce(&MockLn) + Send + 'static) {
             let ln = self.ln.clone();
             tokio::spawn(async move {
@@ -3476,7 +2819,7 @@ mod tests {
         w.ledger.0.lock().unwrap().completes_lost = 3;
         let hash = w.hash;
         // The payee holds the HTLC for a while (many polls), then settles.
-        w.later(1500, move |ln| {
+        w.once_paid(1500, move |ln| {
             ln.record(&hash, PaymentStatus::Succeeded, Some(preimage))
         });
         let started = Instant::now();
@@ -3546,7 +2889,7 @@ mod tests {
         // The node records the payment as failed: the pay fails, nothing is claimed.
         let w = Pay::new([4; 32], 200);
         let hash = w.hash;
-        w.later(300, move |ln| ln.record(&hash, PaymentStatus::Failed, None));
+        w.once_paid(300, move |ln| ln.record(&hash, PaymentStatus::Failed, None));
         w.run().await;
         assert!(w.ledger.0.lock().unwrap().completes.is_empty());
         failed(w.now(), "the payment failed");
@@ -3556,10 +2899,10 @@ mod tests {
         let preimage = [6u8; 32];
         let w = Pay::new(preimage, 200);
         let hash = w.hash;
-        w.later(100, move |ln| {
+        w.once_paid(100, move |ln| {
             ln.record(&hash, PaymentStatus::Succeeded, Some([0xee; 32]))
         });
-        w.later(500, move |ln| {
+        w.once_paid(500, move |ln| {
             ln.record(&hash, PaymentStatus::Succeeded, Some(preimage))
         });
         w.run().await;
@@ -3601,7 +2944,7 @@ mod tests {
         // Written down, and killed before the node had it: sent now.
         let w = Pay::new(preimage, 200);
         w.is(paying(200));
-        w.later(300, move |ln| {
+        w.once_paid(300, move |ln| {
             ln.record(&hash, PaymentStatus::Succeeded, Some(preimage))
         });
         w.run().await;
@@ -3657,11 +3000,12 @@ mod tests {
             .to_string()
     }
 
-    fn quote(state: &Arc<SharedState>, bolt11: &str) -> serde_json::Value {
+    async fn quote(state: &Arc<SharedState>, bolt11: &str) -> serde_json::Value {
         handle_quote_invoice(
             state,
             &serde_json::json!({ "ledger_id": LEDGER, "bolt11": bolt11 }),
         )
+        .await
     }
 
     fn pending(tid: u8, hash: [u8; 32], amount: u64, timeout_height: u32) -> PendingTransfer {
@@ -3679,13 +3023,13 @@ mod tests {
 
     /// One pay per payment hash: while one is out, neither another quote nor another lock
     /// touches its entry, and no age makes it go.
-    #[test]
-    fn a_pay_in_flight_is_not_another_requests_to_replace() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pay_in_flight_is_not_another_requests_to_replace() {
         let (state, _dir) = shared();
         let preimage = [7u8; 32];
         let hash = sha256_of(&preimage);
         let b = invoice(preimage, 4_000_000, 0, 80);
-        let q = quote(&state, &b);
+        let q = quote(&state, &b).await;
         assert_eq!(q["success"], true, "{q}");
         assert_eq!(
             q["result"]["min_lock_window_blocks"], 181,
@@ -3693,10 +3037,10 @@ mod tests {
         );
         // Another invoice for the same hash does not take the quote's place.
         assert_eq!(
-            quote(&state, &invoice(preimage, 1000, 0, 80))["success"],
+            quote(&state, &invoice(preimage, 1000, 0, 80)).await["success"],
             false
         );
-        assert_eq!(quote(&state, &b)["success"], true, "the same one may");
+        assert_eq!(quote(&state, &b).await["success"], true, "the same one may");
 
         let t = |tid, amount, timeout| pending(tid, hash, amount, timeout);
         let take = |t: &PendingTransfer, tip| accept_lock(&state, tip, LEDGER, t);
@@ -3722,8 +3066,7 @@ mod tests {
             transfer_id: [1; 32],
             timeout_height: 281,
         };
-        // Made once: an invoice is stamped with the second it was made in, and a second one for a
-        // hash already quoted is refused.
+        // Made once: one second later it would be another invoice for the same hash.
         let other_invoice = invoice([8; 32], 5000, 0, 18);
         for busy in [
             paying.clone(),
@@ -3739,19 +3082,21 @@ mod tests {
                 q.state = busy.clone();
                 q.quoted_at_unix = 0; // held for days
             }
-            assert_eq!(quote(&state, &b)["success"], false, "asked again");
-            assert_eq!(quote(&state, &other_invoice)["success"], true);
+            assert_eq!(quote(&state, &b).await["success"], false, "asked again");
+            assert_eq!(quote(&state, &other_invoice).await["success"], true);
             assert_eq!(state.pays.lock().unwrap()[&hash].state, busy);
-            let kept = load_persisted_state(&state.state_file).unwrap();
+            let kept = read_state::<PersistedState>(state.disk.path())
+                .unwrap()
+                .unwrap();
             assert!(kept.pays.iter().any(|q| q.state == busy), "and on disk");
         }
         // Nor is an invoice quoted that has expired, or that asks more than a lock can cover.
         assert_eq!(
-            quote(&state, &invoice([9; 32], 5000, 3601, 18))["success"],
+            quote(&state, &invoice([9; 32], 5000, 3601, 18)).await["success"],
             false
         );
         assert_eq!(
-            quote(&state, &invoice([9; 32], 5000, 0, 2000))["success"],
+            quote(&state, &invoice([9; 32], 5000, 0, 2000)).await["success"],
             false
         );
     }
@@ -3761,9 +3106,9 @@ mod tests {
     fn a_state_file_that_does_not_read_stops_the_bridge() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bridge-state.json");
-        assert!(load_persisted_state(&path).unwrap().receives.is_empty());
+        assert!(read_state::<PersistedState>(&path).unwrap().is_none());
         std::fs::write(&path, "{\"seen_hashes\":[").unwrap();
-        assert!(load_persisted_state(&path).is_err());
+        assert!(read_state::<PersistedState>(&path).is_err());
     }
 
     struct Receive {
@@ -3851,7 +3196,11 @@ mod tests {
             );
         }
         // Killed here: what is on disk is the lock that may be out.
-        let on_disk = load_persisted_state(&r.state.state_file).unwrap().receives;
+        r.state.disk.idle().await;
+        let on_disk = read_state::<PersistedState>(r.state.disk.path())
+            .unwrap()
+            .unwrap()
+            .receives;
         let ReceiveState::Locking { transfer_id, .. } = on_disk[0].state else {
             panic!("{:?}", on_disk[0].state)
         };
@@ -3944,7 +3293,11 @@ mod tests {
         r.step(203).await;
         // Killed here: the preimage is on disk, and the settle is made whatever the relays say.
         r.ledger().unread = true;
-        let on_disk = load_persisted_state(&r.state.state_file).unwrap().receives;
+        r.state.disk.idle().await;
+        let on_disk = read_state::<PersistedState>(r.state.disk.path())
+            .unwrap()
+            .unwrap()
+            .receives;
         assert!(
             matches!(on_disk[0].state, ReceiveState::Locked { preimage: Some(p), .. } if p == preimage)
         );
@@ -3975,5 +3328,94 @@ mod tests {
         r.ln().hold = Some(HoldInvoiceState::Canceled);
         r.step(207).await;
         assert_eq!(r.now(), ReceiveState::Cancelled);
+    }
+
+    /// A sync can take minutes. What is owed to us is claimed meanwhile: the node and the ledger
+    /// keep the preimage, and past the lock's or the HTLC's timeout nothing is owed any more.
+    /// (Both waited for the disk, on a thread the bridge's other swaps run on.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn neither_a_claim_nor_a_settlement_waits_for_the_disk() {
+        let soon = Duration::from_secs(60);
+        let preimage = [7u8; 32];
+        let w = Pay::new(preimage, 400);
+        w.is(PayState::Paying {
+            transfer_id: TID,
+            timeout_height: 400,
+        });
+        w.ln.record(&w.hash, PaymentStatus::Succeeded, Some(preimage));
+        let stopped = w.state.disk.stall();
+        let run = tokio::time::timeout(soon, w.run()).await;
+        run.expect("the claim waits for the disk");
+        assert_eq!(w.now(), PayState::Completed);
+        drop(stopped);
+
+        let r = Receive::new(preimage, Receive::locked());
+        let revealed = LockOutcome::Completed(Some(preimage));
+        r.ledger().at.insert(TID, revealed);
+        let _stopped = r.state.disk.stall();
+        let step = tokio::time::timeout(soon, r.step(150)).await;
+        step.expect("the settlement waits for the disk");
+        assert!(r.ln().settled);
+    }
+
+    /// Nothing is paid before it is on disk, and the payment's timelock is counted from the tip
+    /// there is then. (It was counted from the one read before the write.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocks_that_come_while_the_disk_is_busy_shorten_the_payment() {
+        for (tip, limits) in [(150, vec![400 - 150 - 18]), (381, vec![])] {
+            let w = Pay::new([7; 32], 400);
+            let stopped = w.state.disk.stall();
+            let (state, ledger, hash) = (w.state.clone(), w.ledger.clone(), w.hash);
+            let ln: Arc<dyn LightningBackend> = w.ln.clone();
+            let job = PayJob::resumed(&state.pays.lock().unwrap()[&hash]).unwrap();
+            tokio::spawn(drive_pay(state, ln, ledger, job));
+            let end = Instant::now() + Duration::from_secs(60);
+            while !matches!(w.now(), PayState::Paying { .. }) {
+                assert!(Instant::now() < end, "{:?}", w.now());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(w.sent(), 0, "not on disk, not paid");
+            w.ln.0.lock().unwrap().tip = tip;
+            drop(stopped);
+            while w.sent() == 0 && !matches!(w.now(), PayState::Failed(_)) {
+                assert!(Instant::now() < end, "{:?}", w.now());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let sent: Vec<u32> = w.ln.0.lock().unwrap().pays.iter().map(|p| p.2).collect();
+            assert_eq!(sent, limits);
+        }
+    }
+
+    /// A wallet that heard nothing asks again: the same invoice, once it is on disk. In other
+    /// terms, or once the HTLC is held, the hash is spent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_receive_asked_for_again_is_the_same_invoice() {
+        let preimage = [8u8; 32];
+        let r = Receive::new(preimage, ReceiveState::AwaitingHtlc);
+        let hash = sha256_of(&preimage);
+        r.state.seen_hashes.lock().unwrap().insert(hash);
+        let ln: Arc<dyn LightningBackend> = r.ln.clone();
+        let ask = |amount: u64| {
+            let (state, ln) = (r.state.clone(), ln.clone());
+            async move {
+                let params = serde_json::json!({
+                    "ledger_id": LEDGER, "deposit_id": hex::encode([2; 16]),
+                    "amount_msats": amount, "payment_hash": hex::encode(hash),
+                });
+                handle_issue_hold_invoice(&state, &ln, &params).await
+            }
+        };
+        {
+            let _stopped = r.state.disk.stall();
+            let early = tokio::time::timeout(Duration::from_millis(500), ask(4_000_000)).await;
+            assert!(early.is_err(), "no invoice that is not on disk");
+        }
+        let again = ask(4_000_000).await;
+        assert_eq!(again["result"]["bolt11"], "lnbcrt-hold", "{again}");
+        assert_eq!(ask(4_000_001).await["success"], false);
+        r.state.receives.lock().unwrap()[0].state = Receive::locked();
+        assert_eq!(ask(4_000_000).await["success"], false);
+        assert_eq!(r.state.receives.lock().unwrap().len(), 1);
     }
 }

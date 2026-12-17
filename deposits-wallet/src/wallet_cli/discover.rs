@@ -287,8 +287,11 @@ pub async fn ledger_info(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         .await?
         .ok_or_else(|| format!("No advertisement of ledger {full_ledger_id} by its own operator"))?;
 
-    println!("Ledger Information");
-    println!("==================");
+    println!("Ledger Information (as advertised)");
+    println!("==================================");
+    if super::is_unverified(&transport, &full_ledger_id) {
+        println!("UNVERIFIED: the ledger's chain could not be read, and anybody may have advertised this.");
+    }
     println!();
     println!(
         "Operator: {}",

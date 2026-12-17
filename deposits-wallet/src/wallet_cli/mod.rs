@@ -8,6 +8,7 @@ pub mod keys;
 pub mod ledger;
 pub mod locks;
 pub mod payments;
+pub mod proof;
 pub mod regtest;
 pub mod sent;
 pub mod swap;
@@ -104,6 +105,7 @@ pub fn print_usage(program: &str) {
     eprintln!();
     eprintln!("Funding (pick one; combine freely):");
     eprintln!("  offer <alias> <sats>             Request an on-chain funding address");
+    eprintln!("  prove-payment <alias> <txid>     Prove a payment to an offer that was never credited");
     eprintln!("  make_invoice <alias> <sats>      Get a BOLT11 invoice to fund via Lightning");
     eprintln!("  spread <total> [--count N]       Open + offer across N discovered operators");
     eprintln!();
@@ -568,22 +570,6 @@ impl Bill<'_> {
     }
 }
 
-/// The ledger's own fee for a transfer of `msats`, by the schedule deposits are opened under.
-pub fn ledger_fee(msats: u64) -> u64 {
-    let fee = deposits_core::types::TransferFeeSchedule::default();
-    (fee.fixed_msats).saturating_add(msats.saturating_mul(fee.rate_bps as u64) / 10_000)
-}
-
-/// The longest another party may have our money locked for a payment: a week of blocks.
-pub const MAX_LOCK_BLOCKS: u32 = 1008;
-
-/// Whether to lock for `blocks`, as `whose` asks, else why not.
-pub fn lock_allowed(whose: &str, blocks: u64) -> Result<u32, String> {
-    (u32::try_from(blocks).ok().filter(|b| *b <= MAX_LOCK_BLOCKS)).ok_or_else(|| {
-        format!("nothing sent: {whose} wants the money locked for {blocks} blocks; {MAX_LOCK_BLOCKS} is the most.")
-    })
-}
-
 /// Whether `ledger_id` was read over `transport` and could not be verified: what an operator
 /// said of it is then kept and shown as unverified.
 pub fn is_unverified(transport: &deposits_nostr::NostrTransport, ledger_id: &str) -> bool {
@@ -711,6 +697,33 @@ async fn operator_tip(
         .unwrap_or(0)
 }
 
+/// The ledger whose id starts with `prefix`. Anybody can open a ledger whose id starts with the few
+/// digits a user typed, and advertise it: with more than one, the user has to say which.
+pub fn the_one_ledger(
+    ids: impl IntoIterator<Item = String>,
+    prefix: &str,
+) -> Result<Option<String>, String> {
+    let prefix = prefix.to_lowercase();
+    let found: std::collections::BTreeSet<String> =
+        ids.into_iter().filter(|id| id.starts_with(&prefix)).collect();
+    if found.len() > 1 {
+        let all: Vec<String> = found.into_iter().take(20).collect();
+        return Err(format!(
+            "More than one ledger's id starts with {prefix}. Give the whole of the one you mean:\n  {}",
+            all.join("\n  ")
+        ));
+    }
+    Ok(found.into_iter().next())
+}
+
+#[test]
+fn a_prefix_two_ledgers_share_names_neither() {
+    let ids = || ["ab01", "ab02", "cd01", "ab01"].map(String::from);
+    assert!(the_one_ledger(ids(), "ab").is_err());
+    assert_eq!(the_one_ledger(ids(), "AB01"), Ok(Some("ab01".to_string())));
+    assert_eq!(the_one_ledger(ids(), "ef"), Ok(None));
+}
+
 /// The ledger's advertisement: the newest its operator (as the verified chain names it) signed.
 /// Anyone can publish one under a ledger's tag, with any fees, capabilities, delegate and block height,
 /// so for an unverified ledger there is none, and the caller was warned.
@@ -730,8 +743,7 @@ pub async fn operator_ad(
     }
 }
 
-/// The ledger whose id begins with `prefix`, among those advertised. Anyone can advertise one that
-/// begins the same, so two are not chosen between.
+/// The ledger whose id begins with `prefix`, among those advertised. [`the_one_ledger`]
 pub async fn ledger_named(
     transport: &deposits_nostr::NostrTransport,
     network: &str,
@@ -741,13 +753,8 @@ pub async fn ledger_named(
         return Ok(prefix.into());
     }
     let ads = transport.fetch_ledger_advertisements(network).await?;
-    let ids = ads.into_iter().map(|ad| ad.ledger_id).filter(|id| id.starts_with(prefix));
-    let ids: Vec<String> = ids.collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-    match &ids[..] {
-        [] => Err(format!("No ledger found matching: {prefix}").into()),
-        [id] => Ok(id.clone()),
-        _ => Err(format!("{} ledgers begin with {prefix}; give more of the id: {}", ids.len(), ids.join(", ")).into()),
-    }
+    Ok(the_one_ledger(ads.into_iter().map(|ad| ad.ledger_id), prefix)?
+        .ok_or_else(|| format!("No ledger found matching: {prefix}"))?)
 }
 
 /// Read `ledger_id` ([`view::LedgerView`]) and say on stderr when it could not be verified.
@@ -946,7 +953,7 @@ pub fn verify_quorum_membership(view: &view::LedgerView, cosigner_pubkey: &Publi
 
 #[cfg(test)]
 mod fee_tests {
-    use super::{lock_allowed, Bill};
+    use super::Bill;
 
     /// The table cl's wallet is held to as well.
     #[test]
@@ -992,11 +999,5 @@ mod fee_tests {
         let bill = Bill { payment: 1_000_000, arrives: 1_000_000, asked: &[] };
         assert!(bill.sign(lock(1_040_000, 10_000), &key).is_ok());
         assert!(bill.sign(lock(1_040_000, 10_001), &key).is_err());
-    }
-
-    #[test]
-    fn no_one_has_our_money_locked_for_months() {
-        assert_eq!(lock_allowed("x", 1008), Ok(1008));
-        assert!(lock_allowed("x", 1009).is_err() && lock_allowed("x", 1 << 32).is_err());
     }
 }

@@ -35,7 +35,7 @@ pre { background: var(--surface); border: 1px solid var(--border); border-radius
 <section aria-live="polite">
   <p id="found">This page needs JavaScript to look for a wallet in this browser.</p>
   <button id="save" hidden>Save the wallet to a file</button>
-  <p id="saved" hidden>Saved. <strong>Whoever has this file can take your deposits.</strong> Keep it off shared folders and cloud drives, and delete it after the last step.</p>
+  <p id="saved" hidden>Saved. <strong>Whoever has this file can take your deposits.</strong> Keep it off shared folders and cloud drives, and delete it when the last step says so.</p>
 </section>
 
 <h2>Moving your deposits</h2>
@@ -57,7 +57,9 @@ pre { background: var(--surface); border: 1px solid var(--border); border-radius
   <li>Check that the money has arrived:
     <pre>deposits-wallet balance --data-dir new-wallet</pre>
     Go by each deposit's own line. The total below them can say 0 although the money is there.</li>
-  <li>Only then delete <code>deposits-wallet-state.json</code> and the folder <code>old-wallet</code>, and clear this site's data in the browser's settings.</li>
+  <li>Did you pay a deposit address in this wallet, and the money never came? Keep the folder <code>old-wallet</code>: the offers in it prove the payment. Once the credit is overdue:
+    <pre>deposits-wallet prove-payment deposit-1 TXID --explorer URL --data-dir old-wallet</pre></li>
+  <li>If nothing is owed to you, delete <code>deposits-wallet-state.json</code> and the folder <code>old-wallet</code>, and clear this site's data in the browser's settings.</li>
 </ol>
 <p class="muted">Lost this browser's data? The recovery phrase still holds your key, but the command-line wallet cannot find deposits from a phrase yet. Keep the phrase.</p>
 </main>

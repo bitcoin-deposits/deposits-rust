@@ -45,6 +45,18 @@ test('the saved state becomes a wallet directory only its owner can read', () =>
   assert.match(r.stdout, /--network signet --relay wss:\/\/r\.example\n/);
   assert.doesNotMatch(r.stdout, /rm -rf|\u001b/);
 });
+test('an offer goes along with its deposit, and one whose deposit is gone goes in a file of its own', () => {
+  const at = (offer_id, pubkey) => ({ type: 'offer', offer_id, ledger_id: LEDGER, descriptor: `pk(${pubkey})`, funding_address: 'bc1q' + offer_id, operator_signature: 'bb', settled: true });
+  const other = '03' + 'ef'.repeat(32), evidence = [at('a1', KEY), at('a2', KEY), at('b1', other), { type: 'invoice', payment_hash: 'cc', preimage: 'dd', ledger_id: LEDGER }];
+  const r = convert({ seed: '11'.repeat(32), evidence, deposits: [{ alias: 'a', ledger_id: LEDGER, deposit_pubkey: KEY }, { alias: 'b', ledger_id: 'ee'.repeat(32), deposit_pubkey: KEY }] });
+  assert.equal(r.status, 0, r.stderr);
+  const read = f => JSON.parse(readFileSync(join(r.dir, 'out', f), 'utf8')), [a, b] = read('deposits.json');
+  assert.deepEqual([a.offers, a.offer], [evidence.slice(0, 2), evidence[1]]);
+  assert.ok(!('offers' in b) && !('offer' in b));
+  assert.deepEqual([read('offer-1.json'), read('web-evidence.json')], [evidence[2], evidence]);
+  for (const f of ['offer-1.json', 'web-evidence.json']) assert.equal(statSync(join(r.dir, 'out', f)).mode & 0o077, 0, f);
+  assert.match(r.stdout, /a +has 2 offers/);
+});
 test('a file without a seed, and a directory that is there, are refused', () => {
   assert.notEqual(convert({ deposits: [] }).status, 0);
   const r = convert({ seed: '11'.repeat(32), deposits: [] });

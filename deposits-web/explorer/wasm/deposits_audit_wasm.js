@@ -1,24 +1,27 @@
 /**
- * Audit a ledger from its base64 TLV update blobs.
+ * Audit the ledger `ledger_id` (hex) from its base64 TLV update blobs.
  *
  * `updates_b64_json` is a JSON array of base64 strings (the `content` field of
  * each kind:9100 event). Returns the `AuditReport` serialized as JSON. On
  * malformed input returns a JSON object with an `error` field.
+ * @param {string} ledger_id
  * @param {string} updates_b64_json
  * @returns {string}
  */
-export function audit(updates_b64_json) {
-    let deferred2_0;
-    let deferred2_1;
+export function audit(ledger_id, updates_b64_json) {
+    let deferred3_0;
+    let deferred3_1;
     try {
-        const ptr0 = passStringToWasm0(updates_b64_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const ptr0 = passStringToWasm0(ledger_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.audit(ptr0, len0);
-        deferred2_0 = ret[0];
-        deferred2_1 = ret[1];
+        const ptr1 = passStringToWasm0(updates_b64_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.audit(ptr0, len0, ptr1, len1);
+        deferred3_0 = ret[0];
+        deferred3_1 = ret[1];
         return getStringFromWasm0(ret[0], ret[1]);
     } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
     }
 }
 
@@ -42,28 +45,42 @@ export function audit_version() {
 /**
  * Per-deposit rows for the "all deposits" view (id, descriptor, balance,
  * locked, available), sorted by descending balance. Same input shape as
- * `audit`. Returns a JSON array, or `{"error": ...}` on malformed input.
+ * `audit`. Returns a JSON array, or `{"error": ...}` on malformed
+ * input and when the ledger's chain is not verified to its end.
+ * @param {string} ledger_id
  * @param {string} updates_b64_json
  * @returns {string}
  */
-export function deposits(updates_b64_json) {
-    let deferred2_0;
-    let deferred2_1;
+export function deposits(ledger_id, updates_b64_json) {
+    let deferred3_0;
+    let deferred3_1;
     try {
-        const ptr0 = passStringToWasm0(updates_b64_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const ptr0 = passStringToWasm0(ledger_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.deposits(ptr0, len0);
-        deferred2_0 = ret[0];
-        deferred2_1 = ret[1];
+        const ptr1 = passStringToWasm0(updates_b64_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.deposits(ptr0, len0, ptr1, len1);
+        deferred3_0 = ret[0];
+        deferred3_1 = ret[1];
         return getStringFromWasm0(ret[0], ret[1]);
     } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
     }
+}
+
+/**
+ * A panic reaches the page as `RuntimeError: unreachable`; the console says what it was.
+ */
+export function start() {
+    wasm.start();
 }
 
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
+        __wbg_error_a5341831b794ff51: function(arg0, arg1) {
+            console.error(getStringFromWasm0(arg0, arg1));
+        },
         __wbindgen_init_externref_table: function() {
             const table = wasm.__wbindgen_externrefs;
             const offset = table.grow(4);
