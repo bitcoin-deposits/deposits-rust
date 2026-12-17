@@ -2,10 +2,27 @@
 //! request_handlers.rs. See the sibling mod.rs.
 
 use super::super::*;
+use crate::node::consent_bounds::ConsentVerdict;
+
+/// [`ConsentVerdict::Refuse`], to the asker.
+const TOO_MANY_JOINS: &str =
+    "not now: we joined as many new quorums as we do in a day; ask again in 144 blocks";
 
 /// Least time between two relay reads of one ledger that consent requests cause (cl-deposits'
 /// `*consent-catchup-min-interval-ms*`).
 const CONSENT_FETCH_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+/// For how many blocks we join a quorum (about a week).
+const JOIN_BLOCKS: u32 = 1000;
+/// How long our own quorum may take to cosign a `QuorumJoin` before other requests pass it over.
+const JOIN_PATIENCE: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 8 });
+/// How much longer the request that asked waits: within the 30 s a request is given.
+const JOIN_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 16 });
+/// After this a join we stopped waiting for is recorded or never will be (a cosign round is 30 s).
+const JOIN_SETTLES: std::time::Duration = std::time::Duration::from_secs(45);
+/// How long a ledger of ours that failed to take one is passed over.
+const JOIN_STALL: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl Node {
     pub(crate) async fn process_quorum_add_request(
@@ -408,6 +425,153 @@ impl Node {
         true
     }
 
+    /// Follow the custody of the ledger a consent request is about to who asks, before the request
+    /// takes its turn on our ledger's worker. Winners ask at about the same time, at the same
+    /// ledger of ours, and each may stand on a deep one: read in turn on that worker, the requests
+    /// behind the first few ran out of their askers' time. Nothing is answered or recorded here.
+    ///
+    /// Anyone can name any ledger we hold, a deep one under dispute included, which takes far longer
+    /// than 30 s to read. So a place is kept for a few seconds at a time, the pages read staying for
+    /// the next turn; a ledger takes one place however many ask about it, and who asks while it is
+    /// read waits for what that finds.
+    pub(crate) async fn follow_asker(&self, request: &crate::nostr::LedgerRequest) {
+        let param = |k| request.params.get(k).and_then(|v| v.as_str());
+        let (Some(theirs), Some(asker)) = (param("operator_ledger_id"), param("operator_pubkey"))
+        else {
+            return;
+        };
+        // One we do not hold arrives with the request itself.
+        let moved = || {
+            let held = self.handler.ledgers.lock().unwrap().get(theirs).cloned();
+            held.is_some_and(|l| l.read().unwrap().state.operator_key.to_string() != asker)
+        };
+        if !self.is_operator_of_ledger(&self.resolve_ledger_id(&request.ledger_id)) || !moved() {
+            return;
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let _only = self.relay_walks.follow(theirs).await;
+            if !moved() || !self.admit_consent_fetch(theirs) {
+                return;
+            }
+            loop {
+                let _place = self.relay_walks.askers.acquire().await;
+                let turn = self.reimport_joined_ledger(theirs);
+                match tokio::time::timeout(crate::node::relay_walk::ASKER_TURN, turn).await {
+                    Ok(Ok(())) => return,
+                    Ok(Err(e)) => return tracing::warn!("consent_request: following {theirs}: {e}"),
+                    Err(_) if !self.relay_walks.unfinished(theirs) => return,
+                    Err(_) => {}
+                }
+            }
+        })
+        .await;
+        // Where that did not find the asker, the worker does not read it all again.
+        let mut read = self.consent_fetches.lock().unwrap();
+        if let Some(at) = read.get_mut(theirs) {
+            *at = std::time::Instant::now();
+        }
+    }
+
+    /// Our `QuorumJoin` for the ledger `theirs`, on the ledger of ours `asked` or, where that one's
+    /// quorum does not cosign, on another that takes it: the ledger it is on, and when it expires.
+    ///
+    /// A ledger whose quorum keeps us waiting is passed over for a while: other winners' requests
+    /// are behind this one (signet rehearsal: two of ref6's three ledgers had silent quorums, and
+    /// each request at them held the rest for 30 s and was then given up without an answer).
+    ///
+    /// One seat, one join. One we hold is used, or renewed where it stands; and while a ledger of
+    /// ours may still commit one, the asker is told to come back, and no other is tried.
+    ///
+    /// What a day may bring (DEP-05 §Joining) is counted on the ledger the join would go on, by the
+    /// joins recorded there: one a silent quorum never cosigned counts nowhere. Refused, or on record
+    /// already, nothing is asked of a quorum and nobody waits. `Err` is for the asker.
+    async fn record_join_on_one_of_ours(
+        &self,
+        asked: &str,
+        operator: PublicKey,
+        theirs: &str,
+        height: u32,
+    ) -> Result<(String, u32), String> {
+        let expires = height + JOIN_BLOCKS;
+        let no = |why: String| Err(format!("Failed to record QuorumJoin: {why}"));
+        let mut failed = String::from("their quorums do not cosign at present");
+        loop {
+            let held = self.held_join(operator, theirs, height);
+            let asked_at = |ours: &str| {
+                self.consent_asked(ours, &operator, theirs, &[], height, expires)
+            };
+            if let Some((ours, until)) = &held {
+                if asked_at(ours).0 == ConsentVerdict::OnRecord {
+                    self.joins_under_way.lock().unwrap().remove(theirs);
+                    return Ok((ours.clone(), *until));
+                }
+            }
+            if let Some(since) = self.joins_under_way.lock().unwrap().get(theirs) {
+                if since.elapsed() < JOIN_SETTLES {
+                    return no("not yet: our quorum is still asked to cosign our join; retry".into());
+                }
+            }
+            let ours = held.map_or_else(|| self.joining_ledger(asked), |(ours, _)| ours);
+            if self.joins_stall(&ours) {
+                return no(format!("no ledger of ours takes a join now: {failed}"));
+            }
+            if asked_at(&ours).0 == ConsentVerdict::Refuse {
+                return Err(TOO_MANY_JOINS.to_string());
+            }
+            // Left standing when we are cut off below or by the request's own limit.
+            let now = std::time::Instant::now();
+            (self.joins_under_way.lock().unwrap()).insert(theirs.to_string(), now);
+            let stalls = || {
+                let now = std::time::Instant::now();
+                self.stalled_joins.lock().unwrap().insert(ours.clone(), now);
+            };
+            let mut join = Box::pin(self.record_quorum_join(&ours, operator, theirs, expires));
+            let done = match tokio::time::timeout(JOIN_PATIENCE, &mut join).await {
+                Ok(done) => done,
+                Err(_) => {
+                    stalls();
+                    match tokio::time::timeout(JOIN_WAIT, &mut join).await {
+                        Ok(done) => done,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            self.joins_under_way.lock().unwrap().remove(theirs);
+            match done {
+                Ok(_) => {
+                    self.stalled_joins.lock().unwrap().remove(&ours);
+                    return Ok((ours.clone(), expires));
+                }
+                Err(e) => {
+                    stalls();
+                    tracing::warn!("QuorumJoin on our ledger {ours:.16}: {e}");
+                    failed = e.to_string();
+                }
+            }
+        }
+    }
+
+    /// The ledger of ours that holds an unexpired `QuorumJoin` of ours for `theirs`, with its expiry.
+    fn held_join(&self, operator: PublicKey, theirs: &str, height: u32) -> Option<(String, u32)> {
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        (ledgers.iter().filter(|(id, _)| id.len() == 64))
+            .filter_map(|(id, l)| {
+                let l = l.read().unwrap();
+                let ours = l.state.operator_key == self.node_id
+                    && l.state.dispute_state == deposits_core::types::DisputeState::Normal;
+                let join = (l.state.joined_quorums.iter())
+                    .find(|j| j.operator_id == operator && j.ledger_id == theirs)
+                    .filter(|j| ours && j.membership_expires > height)?;
+                Some((id.clone(), join.membership_expires))
+            })
+            .max_by_key(|(_, until)| *until)
+    }
+
+    /// Whether `ours` failed to take a join lately.
+    pub(crate) fn joins_stall(&self, ours: &str) -> bool {
+        (self.stalled_joins.lock().unwrap().get(ours)).is_some_and(|t| t.elapsed() < JOIN_STALL)
+    }
+
     /// Handle a consent_request from an operator wanting us to join their quorum.
     ///
     /// Auto-consents: signs the consent content, records QuorumJoin on our ledger,
@@ -457,6 +621,11 @@ impl Node {
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
 
+        let claimed_tip = match crate::node::acquisition_checks::asked_sequence(&request.params) {
+            Ok(tip) => tip,
+            Err(e) => return (false, None, Some(e)),
+        };
+
         let operator_pubkey_hex = match request
             .params
             .get("operator_pubkey")
@@ -490,6 +659,19 @@ impl Node {
             Ok(pk) => pk,
             Err(e) => return (false, None, Some(format!("Invalid operator_pubkey: {}", e))),
         };
+        // The operator's word (DEP-04 §Who may ask): a consent puts a `QuorumJoin` on our ledger, and
+        // what we write for askers is bounded. Anyone's word would use that up in others' names.
+        let attestation = request
+            .subkey_account
+            .as_deref()
+            .zip(request.subkey_attestation.as_deref());
+        if !crate::node::request_auth::speaks_for(&operator_pubkey, &request.sender, attestation) {
+            return (
+                false,
+                None,
+                Some("consent_request is for the operator it names".to_string()),
+            );
+        }
 
         if operator_ledger_id.len() != 64
             || !operator_ledger_id.chars().all(|c| c.is_ascii_hexdigit())
@@ -606,6 +788,20 @@ impl Node {
             }
 
             let block_height = self.wallet.get_block_height().unwrap_or(0);
+            // Before we hold and store a ledger for an asker we would refuse.
+            if !self.handler.ledgers.lock().unwrap().contains_key(&operator_ledger_id) {
+                let (verdict, _) = self.consent_asked(
+                    &self.joining_ledger(&request.ledger_id),
+                    &operator_pubkey,
+                    &operator_ledger_id,
+                    &updates,
+                    block_height,
+                    block_height + JOIN_BLOCKS,
+                );
+                if verdict == ConsentVerdict::Refuse {
+                    return (false, None, Some(TOO_MANY_JOINS.to_string()));
+                }
+            }
             let export = LedgerExport::new(
                 computed_ledger_id,
                 genesis_block,
@@ -630,10 +826,6 @@ impl Node {
             }
             // A long ledger arrives as a LedgerOpen-rooted prefix plus
             // `ledger_sequence` (see request_consent); the rest gap-fills.
-            let claimed_tip = request
-                .params
-                .get("ledger_sequence")
-                .and_then(|v| v.as_u64());
             tracing::info!(
                 "Validated and imported operator ledger {}... before consenting ({} updates sent, operator tip {:?})",
                 &operator_ledger_id[..16],
@@ -733,8 +925,6 @@ impl Node {
             }
         };
 
-        let our_ledger_id = self.joining_ledger(&request.ledger_id);
-
         // Q1: build + sign the canonical QuorumMemberResponse blob carrying
         // chosen ruleset and member terms. Operator-proposed terms are echoed
         // straight back; future Q2 work lets the member negotiate them.
@@ -760,6 +950,29 @@ impl Node {
                 )),
             );
         }
+        // Record QuorumJoin on a ledger of ours: the response names it.
+        let current_block = self.wallet.get_block_height().unwrap_or(0);
+        let (our_ledger_id, membership_expires) = match self
+            .record_join_on_one_of_ours(
+                &request.ledger_id,
+                operator_pubkey,
+                &operator_ledger_id,
+                current_block,
+            )
+            .await
+        {
+            Ok(join) => join,
+            Err(e) => {
+                tracing::warn!(
+                    "consent refused to {}... for ledger {}...: {}",
+                    &operator_pubkey_hex[..16.min(operator_pubkey_hex.len())],
+                    &operator_ledger_id[..16],
+                    e
+                );
+                return (false, None, Some(e));
+            }
+        };
+
         let proposed_min_fee_bps = request
             .params
             .get("min_fee_bps")
@@ -825,50 +1038,26 @@ impl Node {
             }
         };
 
-        // Record QuorumJoin on our own ledger
-        let current_block = self.wallet.get_block_height().unwrap_or(0);
-        let membership_expires = current_block + 1000; // ~1 week at 10 min/block
+        // Subscribe to the operator's ledger so future cosign requests
+        // (kind 20101 with #l = operator_ledger_id) aren't dropped by
+        // the interested-ledgers filter before they reach the handler.
+        self.nostr.add_interested_ledger(operator_ledger_id.clone());
 
-        match self
-            .record_quorum_join(
-                &our_ledger_id,
-                operator_pubkey,
-                &operator_ledger_id,
-                membership_expires,
-            )
-            .await
-        {
-            Ok(_event_id) => {
-                // Subscribe to the operator's ledger so future cosign requests
-                // (kind 20101 with #l = operator_ledger_id) aren't dropped by
-                // the interested-ledgers filter before they reach the handler.
-                self.nostr.add_interested_ledger(operator_ledger_id.clone());
-
-                tracing::info!(
-                    "Consent granted: recorded QuorumJoin for operator {}... on our ledger {}...",
-                    &operator_pubkey_hex[..16.min(operator_pubkey_hex.len())],
-                    &our_ledger_id[..16]
-                );
-                use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-                let result = serde_json::json!({
-                    "status": "CONSENT_GRANTED",
-                    "consent_signature": hex::encode(signature),
-                    "membership_expires": membership_expires,
-                    "member_ledger_id": our_ledger_id,
-                    "member_response": BASE64.encode(&response_blob),
-                    "member_signature": hex::encode(response_signature),
-                });
-                (true, Some(result.to_string()), None)
-            }
-            Err(e) => {
-                tracing::error!("Failed to record QuorumJoin: {}", e);
-                (
-                    false,
-                    None,
-                    Some(format!("Failed to record QuorumJoin: {}", e)),
-                )
-            }
-        }
+        tracing::info!(
+            "Consent granted: recorded QuorumJoin for operator {}... on our ledger {}...",
+            &operator_pubkey_hex[..16.min(operator_pubkey_hex.len())],
+            &our_ledger_id[..16]
+        );
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let result = serde_json::json!({
+            "status": "CONSENT_GRANTED",
+            "consent_signature": hex::encode(signature),
+            "membership_expires": membership_expires,
+            "member_ledger_id": our_ledger_id,
+            "member_response": BASE64.encode(&response_blob),
+            "member_signature": hex::encode(response_signature),
+        });
+        (true, Some(result.to_string()), None)
     }
 
     /// DEP-18 off-chain consensus-version upgrade. Builds a `QuorumUpgrade`

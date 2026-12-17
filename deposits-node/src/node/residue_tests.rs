@@ -355,3 +355,337 @@ async fn a_migration_whose_output_is_not_read_is_undecided() {
     w.net.chain.forget(made.txid);
     assert_eq!(owed(&conf), (vec![], 0), "never made: nothing");
 }
+
+/// An operator that lost its ledger and goes on as if it had not (signet F, regtest 0d3cffdf), with
+/// a former member that still cosigns for it: what is paid to an address it sells is not the
+/// winner's debt, however it is put on record. (As cl-deposits' `inspect/acquire-test.lisp`, "a
+/// deposed operator that goes on"; what a wallet makes of it: `wallet_verify_tests`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposed_operator_that_goes_on_sells_nothing_of_the_winners() {
+    use deposits_core::fraud::{self, FraudBroadcast};
+    const ACQUIRED: u32 = 1990;
+    let w = World::new(4, OWED, 49_000_000).await;
+    let (deposed, bad) = (kp(1), &w.ms[2]);
+    let (id, net) = (w.id.clone(), &w.net);
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap() - 1;
+    let open = |seed: u8| {
+        let descriptor = format!("pk({})", kp(seed).public_key());
+        LedgerOperation::DepositOpen {
+            deposit_id: deposits_core::compute_deposit_id(&descriptor),
+            descriptor,
+            fees: None,
+            transfer_fees: None,
+            payment_hash: None,
+            invoice: None,
+            cosigner_guarantee_signature: None,
+            receive_requires_sig: false,
+            fee_change_after_blocks: None,
+            fee_change_notice_blocks: None,
+            fee_change_limit_bps: None,
+            commitment: None,
+        }
+    };
+
+    // Its branch outgrows the winner's.
+    let mut dead = w.chain.clone();
+    dead.updates.truncate(lvs + 1);
+    for i in 0..40 {
+        let by: &[&Keypair] = if i % 2 == 0 { &[&bad.kp] } else { &[] };
+        dead.push(&deposed, open(150 + i), 2000, by);
+        w.publish(bad, dead.updates.last().unwrap()).await;
+    }
+    // It sells an address after the acquire, the member cosigns the offer, and somebody pays.
+    let at = ACQUIRED + 5;
+    let paid = net.chain.fund_at(at, offered().script_pubkey(), 3000);
+    let accuse = |whom: &Keypair, seq: u64| {
+        let mut p = offer_proof_of(&w.chain, &deposed, &bad.kp, *paid.txid.as_ref(), seq, 95, 3000);
+        if let FraudEvidence::UncreditedOnchain {
+            deadline_block,
+            confirmed_at_block_hash,
+            ..
+        } = &mut p.evidence
+        {
+            *deadline_block = 2100;
+            *confirmed_at_block_hash = test_net::FakeChain::hash_at(at);
+        }
+        super::super::offer_evidence_tests::sign_offer_evidence(&mut p, &deposed, &bad.kp, true);
+        p.accused = whom.public_key().to_string();
+        p
+    };
+    let acquired = w.chain.updates.len() as u64 - 1;
+    let proofs = [
+        accuse(&deposed, lvs as u64),
+        accuse(&deposed, acquired - 1),
+        accuse(&deposed, acquired),
+        accuse(&deposed, acquired + 4),
+        accuse(&w.w.kp, acquired + 4),
+    ];
+    for (n, p) in proofs.iter().enumerate() {
+        let said = FraudBroadcast {
+            embedding: None,
+            causal_chain: vec![],
+            proof: p.clone(),
+        };
+        spread(bad, &said, n + 1).await;
+    }
+    // The member has it on record as well, on a fork of the dispute dated before the acquire.
+    let mut fork = w.chain.clone();
+    fork.updates.truncate(lvs + 1);
+    let mut steps = vec![w.chain.ops()[lvs + 1].clone()];
+    steps.extend(proofs.iter().map(|p| LedgerOperation::ObligationRecord {
+        source_notice_update: None,
+        source_qb_update: None,
+        uncredited_proof: Some(serde_json::to_vec(p).unwrap()),
+    }));
+    let arms = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeArmed { .. });
+    steps.push(w.chain.ops().into_iter().find(arms).unwrap());
+    for op in steps {
+        fork.push(&bad.kp, op, 1800, &[]);
+    }
+    for n in [&w.w, &w.ms[0], &w.ms[1]] {
+        let l = deposits_core::Ledger::from_export(deposits_core::validation::LedgerExport::new(
+            fork.id,
+            0,
+            fork.opener,
+            fork.reserves.clone(),
+            fork.updates.clone(),
+            1800,
+        ))
+        .unwrap();
+        let key = format!("{id}:{}", bad.pk());
+        let l = std::sync::Arc::new(std::sync::RwLock::new(l));
+        n.node.handler.ledgers.lock().unwrap().insert(key, l);
+        let (duty, noted) = n
+            .node
+            .payment_records(&w.chain.updates, w.chain.updates.last().unwrap(), &n.node.held_forks(&id))
+            .unwrap();
+        assert_eq!(duty.len() + noted.len(), proofs.len(), "the member's word is read");
+    }
+
+    let begun = w.settle(6).await.unwrap();
+    in_step(&w).await;
+    let (owed, conf) = w.w.node.residue_owed(&id).await.unwrap().unwrap();
+    assert!(owed.items.is_empty() && owed.undecided.is_empty(), "{owed:?}");
+    w.drive(6).await;
+    assert_eq!(w.credits().0, [0u64; 0]);
+
+    // Long past every deadline, the payment uncredited: nobody convicts the winner.
+    w.mine(120);
+    let mut on = w.chain.clone();
+    on.updates = w.w.ledger(&id).history;
+    let LedgerOperation::QuorumBegin { quorum_members, .. } = &begun else {
+        panic!("not a quorum")
+    };
+    assert!(quorum_members.iter().any(|m| m.pubkey == bad.pk()), "it is seated still");
+    let seated = |m: &&TestNode| quorum_members.iter().any(|q| q.pubkey == m.pk());
+    let all: Vec<&Keypair> = w.ms.iter().filter(seated).map(|m| &m.kp).collect();
+    on.push(&w.w.kp, open(94), w.net.chain.tip(), &all);
+    let (later, acquire) = (on.updates.last().unwrap(), &w.chain.updates[acquired as usize]);
+    w.publish(&w.w, later).await;
+    for n in [&w.w, &w.ms[0], &w.ms[1]] {
+        n.hold(&on);
+        // all of it, counted by the claim or not: none is the winner's debt
+        let (mut records, noted) =
+            n.node.payment_records(&on.updates, acquire, &n.node.held_forks(&id)).unwrap();
+        records.extend(noted);
+        assert_eq!(records.len(), proofs.len());
+        for p in proofs
+            .iter()
+            .cloned()
+            .chain([accuse(&deposed, later.sequence_number), accuse(&w.w.kp, later.sequence_number)])
+        {
+            let json = serde_json::to_string(&p).unwrap();
+            let body = FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof: p,
+            };
+            let why = n.node.verify_fraud_grounds(&body, later.sequence_number).await.expect_err("not owed");
+            assert!(!why.is_empty());
+            let eleven = fraud::unhonoured_obligation_proof(
+                &on.updates, acquire, &conf, None, None, Some(&json), &records,
+            );
+            let Some(eleven) = eleven else { continue };
+            let body = FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof: eleven,
+            };
+            let why = n.node.verify_fraud_grounds(&body, later.sequence_number).await.expect_err("no debt of the winner's");
+            assert!(why.contains("does not verify before the custody change"), "{why}");
+        }
+        assert_eq!(n.ledger(&id).state.operator_key, w.w.pk());
+    }
+}
+
+/// A winner owes what is on record beneath the arms its lottery drew among, as its claim names them,
+/// and no more: any member could date a fork back, with a payment on it, and convict a winner that
+/// never saw it (ruled 2026-12-16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_winner_owes_what_is_beneath_the_arms_its_lottery_counted() {
+    use deposits_core::tapscript_reserves::{build_claim_body, LotteryParticipant};
+    use deposits_core::SignedLedgerUpdate;
+    let w = World::owing(4, OWED, 49_000_000, &[], |_| Vec::new()).await;
+    let history = w.w.ledger(&w.id).history;
+    let is_enter = |u: &&SignedLedgerUpdate| {
+        matches!(
+            LedgerOperation::tlv_decode(&u.message),
+            Ok(LedgerOperation::DisputeEnter { .. })
+        )
+    };
+    let enter = history.iter().find(is_enter).unwrap();
+    let enter_op = LedgerOperation::tlv_decode(&enter.message).unwrap();
+    let json = b"{\"a\":\"payment\"}".to_vec();
+    let arm = |commitment: u8| LedgerOperation::DisputeArmed {
+        armed_block: 1802,
+        commitment_hash: [commitment; 20],
+        target_reserves: "t".into(),
+        replacement_collateral: None,
+        rearm_round: None,
+    };
+    // member `i`'s fork, with the payment on record or without, armed with `commitment`
+    let fork = |i: usize, recorded: bool, commitment: u8| {
+        let mut c = w.chain.clone();
+        c.updates
+            .retain(|u| u.sequence_number < enter.sequence_number);
+        let from = c.updates.len();
+        c.push(&w.ms[i].kp, enter_op.clone(), 1800, &[]);
+        if recorded {
+            let record = LedgerOperation::ObligationRecord {
+                source_notice_update: None,
+                source_qb_update: None,
+                uncredited_proof: Some(json.clone()),
+            };
+            c.push(&w.ms[i].kp, record, 1800, &[]);
+        }
+        c.push(&w.ms[i].kp, arm(commitment), 1802, &[]);
+        c.updates.split_off(from)
+    };
+    // a claim of a lottery drawn among the winner (1) and members 0 (2) and 1 (3)
+    let drew = [(&w.w.kp, 1), (&w.ms[0].kp, 2), (&w.ms[1].kp, 3)]
+        .map(|(k, c)| LotteryParticipant::new(k.x_only_public_key().0, [c; 20], String::new()));
+    let leaf = build_claim_body(&drew);
+    let all = w.net.chain.confirmed();
+    let mut claim = all
+        .into_iter()
+        .find(|(t, _)| t.compute_txid() == w.claim.txid)
+        .unwrap()
+        .0;
+    claim.input[0].witness =
+        bitcoin::Witness::from_slice(&[&[7; 64][..], leaf.as_bytes(), &[0xc0; 33][..]]);
+    claim.lock_time = bitcoin::absolute::LockTime::from_consensus(7);
+    let mut acquire = history
+        .iter()
+        .rfind(|u| {
+            u.sequence_number > enter.sequence_number
+                && matches!(
+                    LedgerOperation::tlv_decode(&u.message),
+                    Ok(LedgerOperation::DisputeAcquire { .. })
+                )
+        })
+        .unwrap()
+        .clone();
+    let Ok(LedgerOperation::DisputeAcquire {
+        new_custodian,
+        new_reserves_address,
+        confiscation_txid,
+        ..
+    }) = LedgerOperation::tlv_decode(&acquire.message)
+    else {
+        unreachable!()
+    };
+    acquire.message = LedgerOperation::DisputeAcquire {
+        new_custodian,
+        claim_txid: *claim.compute_txid().as_ref(),
+        new_reserves_address,
+        confiscation_txid,
+    }
+    .tlv_encode();
+    let records = |forks: &[Vec<SignedLedgerUpdate>]| {
+        let all =
+            w.w.node
+                .payment_records(&history, &acquire, &forks.concat());
+        all.map(|(duty, noted)| (duty.len(), noted.len()))
+    };
+    let unread = records(&[fork(0, true, 2)]).unwrap_err();
+    assert!(unread.contains("is not on our chain"), "{unread}");
+    assert_eq!(
+        records(&[fork(0, false, 2)]),
+        Ok((0, 0)),
+        "nothing to ask the claim for"
+    );
+    w.net.chain.confirm(claim);
+    assert_eq!(records(&[fork(0, true, 2)]), Ok((1, 0)));
+    assert_eq!(records(&[fork(2, true, 2)]), Ok((0, 1)), "not drawn among");
+    assert_eq!(records(&[fork(0, true, 9)]), Ok((0, 1)), "another arm");
+    let two = [fork(0, false, 2), fork(0, true, 2)];
+    assert_eq!(records(&two), Ok((0, 1)), "a second fork of the same arm");
+    let mut gapped = fork(0, true, 2);
+    gapped.remove(0);
+    assert_eq!(records(&[gapped]), Ok((0, 1)), "it reaches no entry");
+}
+
+/// What only an arm the claim does not name has on record is no duty. The depositor of that payment did
+/// nothing wrong, and our own winner credits it (DEP-06 §Residue).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_winner_credits_what_only_a_silent_arm_has_on_record() {
+    let w = World::owing(4, OWED, 49_000_000, &[], |_| Vec::new()).await;
+    let acquired = w.chain.updates.last().unwrap().clone();
+    let (at, entry, lvs) = w
+        .chain
+        .updates
+        .iter()
+        .find_map(|u| {
+            let op = LedgerOperation::tlv_decode(&u.message).unwrap();
+            let LedgerOperation::DisputeEnter {
+                last_valid_sequence,
+                ..
+            } = op
+            else {
+                return None;
+            };
+            Some((u.sequence_number, op, last_valid_sequence))
+        })
+        .unwrap();
+    let mut fork = w.chain.clone();
+    fork.updates.retain(|u| u.sequence_number < at);
+    let paid = w.net.chain.fund_at(40, offered().script_pubkey(), 300);
+    let member = w.ms[1].kp;
+    let proof = offer_proof_of(&fork, &kp(1), &w.ms[0].kp, *paid.txid.as_ref(), lvs, 95, 300);
+    let record = LedgerOperation::ObligationRecord {
+        source_notice_update: None,
+        source_qb_update: None,
+        uncredited_proof: Some(serde_json::to_vec(&proof).unwrap()),
+    };
+    let arm = LedgerOperation::DisputeArmed {
+        armed_block: 1802,
+        commitment_hash: [2; 20],
+        target_reserves: "t".into(),
+        replacement_collateral: None,
+        rearm_round: None,
+    };
+    for (op, h) in [(entry, 1800), (record, 1800), (arm, 1802)] {
+        fork.push(&member, op, h, &[]);
+    }
+    let held = deposits_core::Ledger::from_export(deposits_core::validation::LedgerExport::new(
+        fork.id,
+        0,
+        fork.opener,
+        fork.reserves.clone(),
+        fork.updates.clone(),
+        1802,
+    ))
+    .unwrap();
+    w.w.node.handler.ledgers.lock().unwrap().insert(
+        format!("{}{}", w.id, member.public_key()),
+        std::sync::Arc::new(std::sync::RwLock::new(held)),
+    );
+    let forks = w.w.node.held_forks(&w.id);
+    let history = w.w.ledger(&w.id).history;
+    let (duty, noted) = w.w.node.payment_records(&history, &acquired, &forks).unwrap();
+    assert_eq!((duty.len(), noted.len()), (0, 1));
+    w.settle(6).await.unwrap();
+    w.drive(6).await;
+    assert_eq!(w.credits(), (vec![300_000], true));
+}

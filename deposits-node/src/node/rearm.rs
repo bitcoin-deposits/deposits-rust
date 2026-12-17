@@ -264,7 +264,7 @@ impl Node {
         // the armers' collateral at its window's close by replaying the ledger, which a
         // `t`-filtered fetch cannot ("replay failed at seq 8: DepositNotFound", rearm-mixed).
         // A sign request is rare; the claim task's periodic keeps the filtered fetch.
-        let updates = self.fetch_settled_updates(ledger_id).await;
+        let updates = self.fetch_dispute_whole(ledger_id).await?;
         if updates.is_empty() {
             return Err("no ledger updates on the relay".into());
         }
@@ -489,9 +489,14 @@ impl Node {
         // range to the tip longer than that, so a dispute armed at 582 failed every pass and
         // every lottery_rearm_sign at tip 19166 (regtest rearm-rust 1119-013201).
         let settled = self.acquisition_confs().max(1);
+        // Nor can it precede the vault it spends: an arm's height is its signer's word, and anybody's
+        // arm at 0 kept a bitcoind scan short of the confiscation until the chunked search found it.
         let landed = super::lottery_recovery::confiscation_height(&*chain, &view.updates, settled)
-            .or_else(|| super::armers::first_arm_height(&view.updates))
-            .unwrap_or(0);
+            .unwrap_or_else(|| {
+                let arm = super::armers::first_arm_height(&view.updates).unwrap_or(0);
+                let made = chain.get_tx_block_height(&vault.txid).ok().flatten();
+                arm.max(made.unwrap_or(0))
+            });
         let confiscation = match round1_confiscation(&*chain, ledger_id, &vault, landed)? {
             Round1::NotYet(why) => return Ok(RoundState::NotYet(why)),
             Round1::Found(tx) => tx,
@@ -986,7 +991,7 @@ pub(crate) fn next_rearm_target(
 }
 
 /// (ledger, round, what): reveals published and yields made, once each.
-fn rearm_done() -> &'static std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>
+pub(super) fn rearm_done() -> &'static std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>
 {
     static P: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>,
@@ -1478,17 +1483,18 @@ impl Node {
             .lottery
             .recovery_witness(tier, &sigs)
             .map_err(|e| e.to_string())?;
-        let txid = self
-            .wallet
-            .broadcast(&spend)
-            .map_err(|e| format!("broadcast: {}", e))?;
-        pending_rearms().lock().unwrap().remove(ledger_id);
+        // before anyone can hold the spend
         if let Some(arms) =
             self.rearm_round_arm_set(view, cur.round + 1, cur.height, cur.revealed, tip)
         {
             self.publish_arm_manifest(ledger_id, &spend, cur.round + 1, &arms)
                 .await;
         }
+        let txid = self
+            .wallet
+            .broadcast(&spend)
+            .map_err(|e| format!("broadcast: {}", e))?;
+        pending_rearms().lock().unwrap().remove(ledger_id);
         tracing::info!(
             "re-arm {}: lottery round {} unclaimed; spent into round {}'s lottery (tier {}): {}",
             pfx,

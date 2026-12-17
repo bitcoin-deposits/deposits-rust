@@ -219,13 +219,13 @@ impl crate::Node {
             w.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
         for (faulted_ledger_id, watch) in watches {
-            let (members, chain, custody_start) = {
+            let (members, custody_start) = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 match ledgers.get(&faulted_ledger_id) {
                     Some(arc) => {
                         let l = arc.read().unwrap();
                         let start = l.state.custody_start();
-                        (l.state.quorum_members.clone(), l.history.clone(), start)
+                        (l.state.quorum_members.clone(), start)
                     }
                     None => continue,
                 }
@@ -233,26 +233,38 @@ impl crate::Node {
             if members.is_empty() {
                 continue;
             }
-            // Who acted, to the end: a member whose DisputeEnter we did not get to did not sit idle.
-            let acts = match self.nostr.fetch_dispute_acts(&faulted_ledger_id).await {
-                Ok(acts) => acts,
+            let chain = self.whole_replica(&faulted_ledger_id).await;
+            let mut updates = self
+                .fetch_all_ledger_updates_paginated(&faulted_ledger_id)
+                .await;
+            // In this dispute: what a member did in one the ledger has left behind is no answer.
+            let acting = |updates: &[SignedLedgerUpdate]| {
+                let current: Vec<SignedLedgerUpdate> = updates
+                    .iter()
+                    .filter(|u| custody_start == 0 || u.sequence_number > custody_start)
+                    .cloned()
+                    .collect();
+                collect_acting_members(&current)
+            };
+            // That read may have been cut short. Those it does not show are asked for by name, to
+            // the end: a member whose DisputeEnter we did not get to did not sit idle.
+            let shown = acting(&updates);
+            let silent: Vec<[u8; 32]> = members
+                .iter()
+                .filter(|m| m.pubkey != self.node_id && !shown.contains(&m.pubkey))
+                .map(|m| m.pubkey.x_only_public_key().0.serialize())
+                .collect();
+            match self.nostr.fetch_dispute_acts(&faulted_ledger_id, &silent).await {
+                Ok(acts) => {
+                    let seen: HashSet<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
+                    updates.extend(acts.into_iter().filter(|u| !seen.contains(&u.chain_hash())));
+                }
                 Err(e) => {
                     tracing::warn!("who acted on {}: {}; asking again", faulted_ledger_id, e);
                     continue;
                 }
-            };
-            let mut updates = self
-                .fetch_all_ledger_updates_paginated(&faulted_ledger_id)
-                .await;
-            let seen: HashSet<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
-            updates.extend(acts.into_iter().filter(|u| !seen.contains(&u.chain_hash())));
-            // In this dispute: what a member did in one the ledger has left behind is no answer.
-            let current: Vec<SignedLedgerUpdate> = updates
-                .iter()
-                .filter(|u| custody_start == 0 || u.sequence_number > custody_start)
-                .cloned()
-                .collect();
-            let acted = collect_acting_members(&current);
+            }
+            let acted = acting(&updates);
             let mut all = chain.clone();
             all.extend(updates.iter().cloned());
             let hash_hex = hex::encode(watch.original.proof_hash());

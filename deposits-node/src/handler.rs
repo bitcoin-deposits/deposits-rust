@@ -135,6 +135,22 @@ impl StateRowStrip {
 /// (`DepositsHandler::read_persisted_quorum_begins_at`).
 pub(crate) const QUORUM_BEGIN_ROW_MARK: &str = "\"message\":[0,1,12,";
 
+/// Whether an operation says whose a ledger is, which vault it has or what a confiscation owes:
+/// `LedgerOpen`, `QuorumBegin`, a dispute's (`DisputeEnter`, `DisputeAcquire`, `DisputeYield`,
+/// `DisputeArmed`) and its `ObligationRecord`s.
+fn is_custody_row(message: &[u8]) -> bool {
+    matches!(message, [0, 1, 1 | 12 | 54..=57 | 106, ..])
+}
+
+/// [`is_custody_row`] of a persisted `Update` row (see [`QUORUM_BEGIN_ROW_MARK`]).
+fn is_custody_line(line: &str) -> bool {
+    const MARK: &str = "\"message\":[0,1,";
+    line.find(MARK).is_some_and(|at| {
+        let rest = &line[at + MARK.len()..];
+        ["1,", "12,", "54,", "55,", "56,", "57,", "106,"].iter().any(|t| rest.starts_with(t))
+    })
+}
+
 /// JSONL row for append-only ledger log format
 /// - First line: Role variant (LedgerRole)
 /// - Second line: State variant (current LedgerState)
@@ -397,6 +413,12 @@ pub struct DepositsHandler {
     /// Per ledger whose latest `QuorumBegin` has left the in-memory history: that update, read
     /// once from the disk log (a newer one would be in memory).
     pub latest_quorum_begins: Mutex<HashMap<String, Option<SignedLedgerUpdate>>>,
+    /// [`Self::custody_rows_held`]'s memory: per ledger longer than the in-memory history, every
+    /// `QuorumBegin` below the sequence named, read from the disk log once.
+    old_custody_rows: Mutex<HashMap<String, (u64, Vec<SignedLedgerUpdate>)>>,
+    /// How often [`Self::complete_history`] parsed a log.
+    #[cfg(test)]
+    pub(crate) whole_reads: std::sync::atomic::AtomicUsize,
     /// Rung-0 txids of recorded rotations a rung of which has the confirmations a QuorumBegin's
     /// spend is asked for (executed, for good).
     pub executed_rotations: Mutex<std::collections::HashSet<bitcoin::Txid>>,
@@ -676,6 +698,9 @@ impl DepositsHandler {
             pending_rotation_plans: Mutex::new(HashMap::new()),
             rung_signatures: Mutex::new(HashMap::new()),
             latest_quorum_begins: Mutex::new(HashMap::new()),
+            old_custody_rows: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            whole_reads: Default::default(),
             executed_rotations: Mutex::new(std::collections::HashSet::new()),
             rotation_backoff: Mutex::new(HashMap::new()),
             republished_for_refusal: Mutex::new(HashMap::new()),
@@ -772,7 +797,8 @@ impl DepositsHandler {
                     DisputeState::Normal => 3,
                     DisputeState::Tombstoned => 4,
                 };
-                let over = crate::node::dispute_era::left_behind(k, start);
+                let over = crate::node::dispute_era::left_behind(k, start)
+                    || crate::node::dispute_era::superseded(&ledgers, k, &self.our_node_id);
                 ((!k.ends_with(ours), over, rank, k.clone()), k)
             })
             .min_by(|a, b| a.0.cmp(&b.0))
@@ -2209,6 +2235,8 @@ impl DepositsHandler {
         if first == 0 {
             return history;
         }
+        #[cfg(test)]
+        self.whole_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self.read_persisted_history_prefix(ledger_id, first) {
             Some(mut older) => {
                 older.retain(|u| u.sequence_number < first);
@@ -2226,6 +2254,111 @@ impl DepositsHandler {
             }
             None => history,
         }
+    }
+
+    /// Our replica of `ledger_id`, whole ([`Self::complete_history`]); empty if we hold none. What a
+    /// judge reads: one that read memory alone found no LedgerOpen on a ledger longer than it, and
+    /// called honest confiscations of ledgers A and C thefts (signet rehearsal, 2026-12-17).
+    pub(crate) fn whole_replica(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
+        let Some(l) = self.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return Vec::new();
+        };
+        let held = l.read().unwrap().history.clone();
+        self.complete_history(ledger_id, held)
+    }
+
+    /// The first update of our replica of `ledger_id`, in memory or in the log (its first row).
+    pub(crate) fn ledger_open(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
+        let Some(l) = self.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return Vec::new();
+        };
+        let first = l.read().unwrap().history.first().cloned();
+        match first {
+            Some(u) if u.sequence_number > 0 => self
+                .read_persisted_history_prefix(ledger_id, 1)
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| vec![u]),
+            u => u.into_iter().collect(),
+        }
+    }
+
+    /// Every `QuorumBegin` of our replica of `ledger_id`, oldest first, also those older than the
+    /// in-memory history.
+    pub(crate) fn quorum_begins_held(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
+        use deposits_core::vault_spend::{op_is, QUORUM_BEGIN};
+        let mut qbs = self.custody_rows_held(ledger_id);
+        qbs.retain(|u| op_is(&u.message, QUORUM_BEGIN));
+        qbs.dedup_by_key(|u| u.sequence_number);
+        qbs
+    }
+
+    /// `history` (in memory, capped) with, before it, what decides whose the ledger is and which
+    /// vault it has: the `LedgerOpen`, every `QuorumBegin` and every dispute's rows of its own
+    /// chain. For a check that reads nothing else. [`Self::complete_history`] parses the whole log
+    /// for it: 57 to 79 s for one of 3.3 GB, at every request to cosign a rotation, while the
+    /// operator waits 30 s and the ledger's other requests wait behind it (signet rehearsal,
+    /// 2026-12-17).
+    pub(crate) fn custody_history(
+        &self,
+        ledger_id: &str,
+        history: Vec<SignedLedgerUpdate>,
+    ) -> Vec<SignedLedgerUpdate> {
+        let first = match history.first().map(|u| u.sequence_number) {
+            None | Some(0) => return history,
+            Some(first) => first,
+        };
+        let mut all = self.custody_rows_held(ledger_id);
+        all.retain(|u| u.sequence_number < first);
+        let below = all.len();
+        all.extend(history);
+        // A log written across a custody change holds the deposed operator's rows too.
+        let Some(custody) = deposits_core::custody::Custody::of(&all) else {
+            return all;
+        };
+        // A custodian that has seated no quorum yet is not among them: it wrote what is in memory.
+        let tip = all.last().map(|u| u.operator_id);
+        let unseated = tip.filter(|by| *by != custody.operator());
+        let mut at = 0;
+        all.retain(|u| {
+            at += 1;
+            at > below || custody.on_chain(u) || unseated == Some(u.operator_id)
+        });
+        all
+    }
+
+    /// The rows of our replica of `ledger_id` that [`Self::custody_history`] keeps, oldest first.
+    /// The log is read when a ledger longer than the in-memory history is first asked about, and
+    /// again only if updates left memory unseen.
+    fn custody_rows_held(&self, ledger_id: &str) -> Vec<SignedLedgerUpdate> {
+        let Some(l) = self.ledgers.lock().unwrap().get(ledger_id).cloned() else {
+            return Vec::new();
+        };
+        let (first, next, recent) = {
+            let l = l.read().unwrap();
+            let rows = l.history.iter().filter(|u| is_custody_row(&u.message));
+            (
+                l.history.first().map_or(0, |u| u.sequence_number),
+                Self::next_seq_after(&l.history),
+                rows.cloned().collect::<Vec<_>>(),
+            )
+        };
+        if first == 0 {
+            return recent;
+        }
+        let known = self.old_custody_rows.lock().unwrap().get(ledger_id).cloned();
+        let (below, mut rows) = match known.filter(|(below, _)| *below >= first) {
+            Some(k) => k,
+            None => match Self::read_persisted_custody_rows_at(&self.data_dir, ledger_id, first) {
+                Some(old) => (first, old),
+                None => return recent,
+            },
+        };
+        rows.extend(recent.into_iter().filter(|u| u.sequence_number >= below));
+        self.old_custody_rows
+            .lock()
+            .unwrap()
+            .insert(ledger_id.to_string(), (next, rows.clone()));
+        rows
     }
 
     /// [`Self::complete_history`] of `held`, our in-memory updates below `seq`. When more than the
@@ -2376,33 +2509,89 @@ impl DepositsHandler {
         after: u64,
         below: u64,
     ) -> Option<Vec<SignedLedgerUpdate>> {
-        use deposits_core::messages::LedgerOperation;
-        use deposits_core::tlv::TlvDecode;
-        use std::io::BufRead;
-        let ledger_file = data_dir
-            .join("ledgers")
-            .join(format!("{}.jsonl", ledger_id));
-        let reader = std::io::BufReader::new(fs::File::open(&ledger_file).ok()?);
+        let rows = Self::read_persisted_ops_at(data_dir, ledger_id, &[12])?;
         let mut by_seq: std::collections::BTreeMap<u64, SignedLedgerUpdate> = Default::default();
-        for line in reader.lines() {
-            let line = line.ok()?;
-            if !line.starts_with("{\"type\":\"Update\"") || !line.contains(QUORUM_BEGIN_ROW_MARK) {
-                continue;
-            }
-            if let Ok(LedgerLogRow::Update(u)) = serde_json::from_str::<LedgerLogRow>(&line) {
-                if u.sequence_number > after
-                    && u.sequence_number < below
-                    && matches!(
-                        LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::QuorumBegin { .. })
-                    )
-                    && u.verify_authentic().is_ok()
-                {
-                    by_seq.entry(u.sequence_number).or_insert(u);
-                }
+        for u in rows {
+            if u.sequence_number > after && u.sequence_number < below {
+                by_seq.entry(u.sequence_number).or_insert(u);
             }
         }
         Some(by_seq.into_values().collect())
+    }
+
+    /// The rows below sequence `below` that [`is_custody_row`] names, by sequence, in the log's order
+    /// where two share one. Streamed and pre-filtered as [`Self::read_persisted_quorum_begins_at`].
+    pub(crate) fn read_persisted_custody_rows_at(
+        data_dir: &std::path::Path,
+        ledger_id: &str,
+        below: u64,
+    ) -> Option<Vec<SignedLedgerUpdate>> {
+        use std::io::BufRead;
+        let ledger_file = data_dir.join("ledgers").join(format!("{}.jsonl", ledger_id));
+        let mut reader =
+            std::io::BufReader::with_capacity(1 << 20, fs::File::open(&ledger_file).ok()?);
+        let (mut rows, mut seen, mut line) = (Vec::new(), std::collections::HashSet::new(), String::new());
+        while reader.read_line(&mut line).ok()? > 0 {
+            if line.starts_with("{\"type\":\"Update\"") && is_custody_line(&line) {
+                if let Ok(LedgerLogRow::Update(u)) = serde_json::from_str::<LedgerLogRow>(&line) {
+                    if u.sequence_number < below
+                        && is_custody_row(&u.message)
+                        && u.verify_authentic().is_ok()
+                        && seen.insert(u.chain_hash())
+                    {
+                        rows.push(u);
+                    }
+                }
+            }
+            line.clear();
+        }
+        rows.sort_by_key(|u: &SignedLedgerUpdate| u.sequence_number);
+        Some(rows)
+    }
+
+    /// The authentic updates of a ledger's persisted log whose operation is one of `ops` (by
+    /// discriminant), in the log's order: one sequential read, decoding only those rows
+    /// ([`QUORUM_BEGIN_ROW_MARK`]).
+    pub fn read_persisted_ops_at(
+        data_dir: &std::path::Path,
+        ledger_id: &str,
+        ops: &[u8],
+    ) -> Option<Vec<SignedLedgerUpdate>> {
+        let log = format!("{}.jsonl", ledger_id);
+        Self::read_persisted_rows_at(&data_dir.join("ledgers").join(log), ops, &[])
+    }
+
+    /// The authentic updates of the log `ledger_file` whose operation is one of `ops`, or whose
+    /// sequence is one of `seqs`.
+    pub fn read_persisted_rows_at(
+        ledger_file: &std::path::Path,
+        ops: &[u8],
+        seqs: &[u64],
+    ) -> Option<Vec<SignedLedgerUpdate>> {
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::tlv::TlvDecode;
+        use std::io::BufRead;
+        let mut marks: Vec<String> =
+            ops.iter().map(|o| format!("\"message\":[0,1,{o},")).collect();
+        marks.extend(seqs.iter().map(|n| format!("\"sequence_number\":{n},")));
+        let reader = std::io::BufReader::new(fs::File::open(ledger_file).ok()?);
+        let mut out = Vec::new();
+        for line in reader.lines() {
+            let line = line.ok()?;
+            if !line.starts_with("{\"type\":\"Update\"") || !marks.iter().any(|m| line.contains(m)) {
+                continue;
+            }
+            if let Ok(LedgerLogRow::Update(u)) = serde_json::from_str::<LedgerLogRow>(&line) {
+                let op = LedgerOperation::tlv_decode(&u.message);
+                if (seqs.contains(&u.sequence_number)
+                    || op.is_ok_and(|o| ops.contains(&o.discriminant())))
+                    && u.verify_authentic().is_ok()
+                {
+                    out.push(u);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// The first `n` updates (sequence 0..n) of a ledger's persisted chain,
@@ -2595,8 +2784,6 @@ impl DepositsHandler {
     /// Write-ahead (DEP-02 §Signing): an update we signed is persisted through this, and
     /// published only when it returns `Ok`.
     pub fn persist_ledger_durable(&self, ledger_id: &str, sync: bool) -> Result<(), String> {
-        let t0 = std::time::Instant::now();
-
         // One persist at a time for this ledger, held across the I/O. Only
         // persists take it, and a persist takes no other lock while holding a
         // ledger lock, so it cannot deadlock with compaction or the actor.
@@ -2608,7 +2795,12 @@ impl DepositsHandler {
             .or_default()
             .clone();
         let _persisting = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.persist_locked(ledger_id, sync)
+    }
 
+    /// [`Self::persist_ledger_durable`], for a caller holding the ledger's persist lock.
+    fn persist_locked(&self, ledger_id: &str, sync: bool) -> Result<(), String> {
+        let t0 = std::time::Instant::now();
         let next_seq = self
             .persisted_next_seq
             .lock()
@@ -2941,6 +3133,33 @@ impl DepositsHandler {
         self.persisted_next_seq.lock().unwrap().remove(ledger_id);
         // The chain is being replaced: the QuorumBegin remembered for it may not be on the new one.
         self.latest_quorum_begins.lock().unwrap().remove(ledger_id);
+        self.old_custody_rows.lock().unwrap().remove(ledger_id);
+        crate::node::acquire_binding::forget_deep_vaults(ledger_id);
+    }
+
+    /// Another chain takes the place of `key`'s in memory: its next persist rewrites the log. The
+    /// log as it is stays there until then, and beside it as `.jsonl.void`. Returns how far it was
+    /// written, for [`Self::put_log_back`].
+    pub(crate) fn set_log_aside(&self, key: &str) -> Option<u64> {
+        let log = self.data_dir.join("ledgers").join(format!("{key}.jsonl"));
+        if let Err(e) = fs::copy(&log, log.with_extension("jsonl.void")) {
+            tracing::warn!("{key}: no copy of its log kept: {e}");
+        }
+        let written = self.persisted_next_seq.lock().unwrap().get(key).copied();
+        self.forget_persisted(key);
+        written
+    }
+
+    /// Undo [`Self::set_log_aside`]; `written` is what it returned.
+    pub(crate) fn put_log_back(&self, key: &str, written: Option<u64>) {
+        self.forget_persisted(key);
+        let Some(written) = written else { return };
+        let log = self.data_dir.join("ledgers").join(format!("{key}.jsonl"));
+        match fs::rename(log.with_extension("jsonl.void"), &log) {
+            Ok(()) => self.mark_persisted(key, written),
+            // the next persist writes it whole, from memory
+            Err(e) => tracing::warn!("{key}: its log not put back: {e}"),
+        }
     }
 
     /// A `State` row is a snapshot of the whole ledger state (6.4 MB on a soaked signet ledger)
@@ -3279,6 +3498,9 @@ impl DepositsHandler {
             let _ = fs::remove_file(&tmp_file);
             return Err(format!("Failed to flush ledger file {}: {}", ledger_id, e));
         }
+        // Over a file that holds something, the new one is on the disk before it takes its place.
+        let replaces = fs::metadata(&ledger_file).is_ok_and(|m| m.len() > 0);
+        let sync = sync || replaces;
         if sync {
             if let Err(e) = writer.get_ref().sync_all() {
                 let _ = fs::remove_file(&tmp_file);
@@ -3286,6 +3508,16 @@ impl DepositsHandler {
             }
         }
         drop(writer);
+        if replaces {
+            if let Err(e) = Self::set_aside_cut(&ledger_file, &tmp_file) {
+                let _ = fs::remove_file(&tmp_file);
+                return Err(format!(
+                    "{}: rewriting its log would lose updates, and the old log could not be set \
+                     aside: {}",
+                    ledger_id, e
+                ));
+            }
+        }
 
         // Atomic rename
         if let Err(e) = fs::rename(&tmp_file, &ledger_file) {
@@ -3306,6 +3538,99 @@ impl DepositsHandler {
             );
         }
         Ok(())
+    }
+
+    /// Before the log at `new` takes the place of the one at `path`: the updates only the old one
+    /// holds are set aside, with their `CreatedAt` rows, as `<id>.jsonl.cut-<first>-<last>-<hash of
+    /// the file>`, whatever the reason for the rewrite. The old log is, at each sequence, the row
+    /// set aside, else the new log's. (A replica of 722 081 updates was once rewritten as its first
+    /// 12 423: signet, 2026-12-15.) Only those rows, not the whole old log: every member that
+    /// follows a winner rewrites one, 50 GB over signet's nodes at once.
+    fn set_aside_cut(path: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
+        use bitcoin::hashes::{sha256, Hash, HashEngine};
+        use std::io::{BufRead, Write};
+        const UPDATE: &str = "{\"type\":\"Update\"";
+        fn field<'l>(line: &'l str, key: &str) -> Option<&'l str> {
+            let rest = &line[line.find(key)? + key.len()..];
+            rest.split(['"', ',', '}']).next()
+        }
+        fn seq(line: &str) -> Option<u64> {
+            field(line, "\"sequence_number\":")?.parse().ok()
+        }
+        let lines = |p: &std::path::Path| -> std::io::Result<_> {
+            let f = std::io::BufReader::with_capacity(1 << 20, fs::File::open(p)?);
+            Ok(f.lines())
+        };
+        let tmp = path.with_extension("jsonl.cut.tmp");
+        let mut out = std::io::BufWriter::new(fs::File::create(&tmp)?);
+        let mut hash = sha256::Hash::engine();
+        let mut put = |line: &str| -> std::io::Result<()> {
+            hash.input(line.as_bytes());
+            hash.input(b"\n");
+            writeln!(out, "{line}")
+        };
+        // Both are in sequence order; a row of the old one out of order is set aside too.
+        let mut written = lines(new)?.filter(|l| !matches!(l, Ok(l) if !l.starts_with(UPDATE)));
+        let mut at = written.next().transpose()?;
+        let mut cut: Option<(u64, u64)> = None;
+        let mut hashes = std::collections::HashSet::new();
+        for line in lines(path)? {
+            let line = line?;
+            if !line.starts_with(UPDATE) {
+                continue;
+            }
+            // a torn last row is no update
+            let Some(s) = seq(&line) else { continue };
+            while at.as_deref().is_some_and(|l| seq(l) < Some(s)) {
+                at = written.next().transpose()?;
+            }
+            if at.as_deref() == Some(line.as_str()) {
+                continue;
+            }
+            let update = |l: &str| match serde_json::from_str(l) {
+                Ok(LedgerLogRow::Update(u)) => Some(u),
+                _ => None,
+            };
+            let Some(u) = update(&line) else { continue };
+            // The same update, written with its cosignatures in another order.
+            if at
+                .as_deref()
+                .and_then(update)
+                .is_some_and(|n| n.chain_hash() == u.chain_hash())
+            {
+                continue;
+            }
+            hashes.insert(hex::encode(u.content_hash));
+            cut = Some(cut.map_or((s, s), |(a, b)| (a.min(s), b.max(s))));
+            put(&line)?;
+        }
+        let Some((first, last)) = cut else {
+            drop(out);
+            return fs::remove_file(&tmp);
+        };
+        for line in lines(path)? {
+            let line = line?;
+            if line.starts_with("{\"type\":\"CreatedAt\"")
+                && field(&line, "\"content_hash\":\"").is_some_and(|h| hashes.contains(h))
+            {
+                put(&line)?;
+            }
+        }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        let id = hex::encode(&sha256::Hash::from_engine(hash).to_byte_array()[..8]);
+        let kept = path.with_extension(format!("jsonl.cut-{first}-{last}-{id}"));
+        tracing::error!(
+            "{}: the log being written lacks {} update(s) of the one on disk, seqs {}..{}: set aside \
+             as {}",
+            path.display(),
+            hashes.len(),
+            first,
+            last,
+            kept.display()
+        );
+        fs::rename(&tmp, &kept)?;
+        path.parent().map_or(Ok(()), sync_dir)
     }
 
     // Keep old signature for callers that pass owned data
@@ -3573,6 +3898,35 @@ impl DepositsHandler {
         self.persist_ledger_to_disk(&ledger_id_for_persist)?;
 
         Ok((report, ledger_arc))
+    }
+
+    /// Put `export`'s chain in the place of the replica we hold, in memory and on disk. The caller
+    /// has judged that it may. In place: the ledger's actor and every reader hold this `Arc`, and
+    /// no one finds the ledger missing meanwhile (a consent request then imported its short prefix).
+    pub(crate) fn replace_ledger(&self, export: LedgerExport) -> Result<(), String> {
+        let ledger_id = hex::encode(LedgerState::compute_ledger_id(
+            &export.operator_id,
+            &export.reserves_id,
+            export.genesis_block,
+        ));
+        LedgerConformanceValidator::validate(&export)
+            .map_err(|e| format!("Validation failed: {}", e))?;
+        let ledger = Ledger::from_export(export)
+            .map_err(|e| format!("Failed to reconstruct ledger: {}", e))?;
+        let arc = self.ledgers.lock().unwrap().get(&ledger_id).cloned();
+        let arc = arc.ok_or_else(|| format!("Ledger not found: {}", ledger_id))?;
+        let persist_lock = self
+            .persist_locks
+            .lock()
+            .unwrap()
+            .entry(ledger_id.clone())
+            .or_default()
+            .clone();
+        let _persisting = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Forgotten first: until it is written, no trim may take the new chain for on disk.
+        self.forget_persisted(&ledger_id);
+        *arc.write().unwrap() = ledger;
+        self.persist_locked(&ledger_id, true)
     }
 
     /// Apply new updates to an existing ledger.
@@ -4743,6 +5097,64 @@ mod tests {
                 Some(pinned_ts),
                 "created_at should survive restart so re-broadcast reuses it"
             );
+        }
+    }
+
+    /// A log rewritten without some of its updates (its end, its beginning, or a branch of it) loses
+    /// none: those set aside and the new log make the old one again, exactly.
+    #[test]
+    fn what_a_rewritten_log_lacks_is_set_aside() {
+        let sk = SecretKey::from_slice(&[2u8; 32]).unwrap();
+        let op = PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &sk);
+        // `branch`: where the updates become others than the first log's
+        let ledger = |r: std::ops::Range<u64>, branch: u64| {
+            let mut l = Ledger::new_as_partner(op, "tb1qtest".to_string(), 100);
+            l.history = r.map(|s| mk_update(op, s, u8::from(s >= branch))).collect();
+            for u in &l.history {
+                l.created_at.insert(u.content_hash, 7 + u.sequence_number);
+            }
+            l
+        };
+        let updates = |p: &std::path::Path| -> Vec<SignedLedgerUpdate> {
+            let rows = std::fs::read_to_string(p).unwrap();
+            rows.lines()
+                .filter_map(|l| match serde_json::from_str(l) {
+                    Ok(LedgerLogRow::Update(u)) => Some(u),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (r, branch, lost) in [
+            (0..3, 99, 7),
+            (3..10, 99, 3),
+            (0..8, 6, 4),
+            (0..14, 6, 4),
+            (0..10, 99, 0),
+            (0..12, 99, 0),
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let dir = temp_dir.path().to_path_buf();
+            let log = dir.join("ledgers/ab.jsonl");
+            let save = |l: &Ledger| {
+                DepositsHandler::save_ledger_to_disk_checked("ab", l, &dir, None, false).unwrap()
+            };
+            save(&ledger(0..10, 99));
+            let old = updates(&log);
+            save(&ledger(r.clone(), branch));
+            save(&ledger(r.clone(), branch));
+            let cut: Vec<_> = std::fs::read_dir(dir.join("ledgers"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| *p != log)
+                .collect();
+            assert_eq!(cut.len(), usize::from(lost > 0), "{r:?} {branch}: {cut:?}");
+            let aside = cut.first().map(|p| updates(p)).unwrap_or_default();
+            assert_eq!(aside.len(), lost);
+            let mut again: std::collections::BTreeMap<u64, SignedLedgerUpdate> =
+                updates(&log).into_iter().map(|u| (u.sequence_number, u)).collect();
+            again.extend(aside.into_iter().map(|u| (u.sequence_number, u)));
+            again.retain(|s, _| *s < 10);
+            assert_eq!(again.into_values().collect::<Vec<_>>(), old);
         }
     }
 

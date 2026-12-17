@@ -1,0 +1,17 @@
+{"window": 144, "per_asker": 8, "total_no_vault": 32, "total": 128,
+ "cases": [
+  {"name": "a new ledger asks", "tip": 1000, "expires": 2000, "held": null, "seated": false, "vault": false, "by_asker": 0, "joins": 0, "verdict": "write"},
+  {"name": "asked again at once: the join on record will do", "tip": 1001, "expires": 2001, "held": 2000, "seated": false, "vault": false, "by_asker": 1, "joins": 1, "verdict": "on-record"},
+  {"name": "a renewal one block short of the window", "tip": 1143, "expires": 2143, "held": 2000, "seated": true, "vault": true, "by_asker": 0, "joins": 0, "verdict": "on-record"},
+  {"name": "a renewal that adds a window", "tip": 1144, "expires": 2144, "held": 2000, "seated": true, "vault": true, "by_asker": 0, "joins": 0, "verdict": "write"},
+  {"name": "less is asked than is on record", "tip": 1900, "expires": 1950, "held": 2000, "seated": false, "vault": true, "by_asker": 0, "joins": 0, "verdict": "on-record"},
+  {"name": "a little more, and what is on record ends within the window", "tip": 1900, "expires": 2050, "held": 2000, "seated": false, "vault": true, "by_asker": 0, "joins": 0, "verdict": "write"},
+  {"name": "the same, and the asker had its share", "tip": 1900, "expires": 2050, "held": 2000, "seated": false, "vault": true, "by_asker": 8, "joins": 8, "verdict": "refuse"},
+  {"name": "one asker's eighth", "tip": 1000, "expires": 2000, "held": null, "seated": false, "vault": true, "by_asker": 7, "joins": 7, "verdict": "write"},
+  {"name": "and its ninth", "tip": 1000, "expires": 2000, "held": null, "seated": false, "vault": true, "by_asker": 8, "joins": 8, "verdict": "refuse"},
+  {"name": "the last for a ledger with no vault", "tip": 1000, "expires": 2000, "held": null, "seated": false, "vault": false, "by_asker": 0, "joins": 31, "verdict": "write"},
+  {"name": "one too many with no vault", "tip": 1000, "expires": 2000, "held": null, "seated": false, "vault": false, "by_asker": 0, "joins": 32, "verdict": "refuse"},
+  {"name": "which leaves room for one with a vault", "tip": 1000, "expires": 2000, "held": null, "seated": false, "vault": true, "by_asker": 0, "joins": 32, "verdict": "write"},
+  {"name": "one too many for anybody", "tip": 1000, "expires": 2000, "held": null, "seated": false, "vault": true, "by_asker": 0, "joins": 128, "verdict": "refuse"},
+  {"name": "but a ledger we sit in", "tip": 1000, "expires": 2000, "held": 1100, "seated": true, "vault": true, "by_asker": 8, "joins": 128, "verdict": "write"}
+ ]}

@@ -130,6 +130,54 @@ impl Node {
             .collect()
     }
 
+    /// The arms the lottery that `acquire`'s claim settled drew among, from the claim on our chain
+    /// (DEP-06 §Residue); why, while our chain has not shown it.
+    pub(crate) fn claimed_members(
+        &self,
+        acquire: &SignedLedgerUpdate,
+    ) -> Result<Vec<(bitcoin::XOnlyPublicKey, [u8; 20])>, String> {
+        let Ok(LedgerOperation::DisputeAcquire { claim_txid, .. }) =
+            LedgerOperation::tlv_decode(&acquire.message)
+        else {
+            return Err("no DisputeAcquire".into());
+        };
+        let txid = Txid::from_byte_array(claim_txid);
+        let chain = self.wallet.chain_backend();
+        let unread = |why: String| {
+            format!("the claim {txid}, which says whose records bind its winner, is not on our chain{why}")
+        };
+        match (chain.get_tx_block_height(&txid), chain.get_tx(&txid)) {
+            (Ok(Some(_)), Ok(Some(tx))) => Ok(tx
+                .input
+                .first()
+                .map(|i| deposits_core::tapscript_reserves::claim_members(&i.witness))
+                .unwrap_or_default()),
+            (Err(e), _) | (_, Err(e)) => Err(unread(format!(": {e}"))),
+            _ => Err(unread(String::new())),
+        }
+    }
+
+    /// The payments on record for `acquire` ([`deposits_core::fraud::recorded_payments`]), then what
+    /// else the members recorded on `forks`, which binds nobody. The claim is read only when a
+    /// member recorded something the custodian's own chain has not.
+    pub(crate) fn payment_records(
+        &self,
+        history: &[SignedLedgerUpdate],
+        acquire: &SignedLedgerUpdate,
+        forks: &[SignedLedgerUpdate],
+    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), String> {
+        use deposits_core::fraud::{noted_payments, recorded_payments};
+        let at = acquire.sequence_number;
+        let mut records = recorded_payments(history, at, &[], &[]);
+        let mut noted = noted_payments(history, at, forks);
+        noted.retain(|j| !records.contains(j));
+        if !noted.is_empty() {
+            records = recorded_payments(history, at, forks, &self.claimed_members(acquire)?);
+            noted.retain(|j| !records.contains(j));
+        }
+        Ok((records, noted))
+    }
+
     fn confiscation_of(&self, txid: Txid) -> Result<Transaction, String> {
         self.wallet
             .chain_backend()
@@ -348,16 +396,20 @@ impl Node {
                 found
             }
         };
-        let records =
-            deposits_core::fraud::recorded_payments(&history, acquire.sequence_number, &forks);
+        let (records, noted, unread) = match self.payment_records(&history, &acquire, &forks) {
+            Ok((r, n)) => (r, n, None),
+            Err(why) => (Vec::new(), Vec::new(), Some(why)),
+        };
         let before: Vec<_> = history
             .iter()
             .filter(|u| u.sequence_number < acquire.sequence_number)
             .cloned()
             .collect();
-        let proven = self
-            .fetch_uncredited_payment_proofs(ledger_id, &before)
-            .await;
+        let mut proven = noted;
+        proven.extend(
+            self.fetch_uncredited_payment_proofs(ledger_id, &before)
+                .await,
+        );
         let mut r = self.residue_of(
             &state,
             &history,
@@ -369,6 +421,7 @@ impl Node {
             u64::MAX,
         );
         r.undecided.extend(missing);
+        r.undecided.extend(unread);
         Ok(Some((r, conf)))
     }
 
@@ -472,8 +525,10 @@ impl Node {
         forks: &[SignedLedgerUpdate],
         through: u64,
     ) -> Residue {
-        let records =
-            deposits_core::fraud::recorded_payments(history, acquire.sequence_number, forks);
+        let (records, noted, unclaimed) = match self.payment_records(history, acquire, forks) {
+            Ok((r, n)) => (r, n, None),
+            Err(why) => (Vec::new(), Vec::new(), Some(why)),
+        };
         let source = state
             .accept_taken_over()
             .filter(|a| !a.resolved)
@@ -490,16 +545,10 @@ impl Node {
             Err(why) => (None, Some(why)),
         };
         let mut r = self.residue_of(
-            state,
-            history,
-            acquire,
-            conf,
-            source,
-            &records,
-            &[],
-            through,
+            state, history, acquire, conf, source, &records, &noted, through,
         );
         r.undecided.extend(unread);
+        r.undecided.extend(unclaimed);
         r
     }
 

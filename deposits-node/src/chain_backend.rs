@@ -54,6 +54,12 @@ pub trait ChainBackend: Send + Sync {
     /// pruning).
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error>;
 
+    /// The time in the header of the block at `height` (unix seconds). `Ok(None)` when the backend
+    /// cannot say.
+    fn block_time(&self, _height: u32) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
+
     /// Height of a block hash IF the backend recognizes the hash AND it's
     /// in the best chain. `Ok(None)` for unknown hashes and for known
     /// hashes on a stale fork — both mean "this block isn't confirming
@@ -159,6 +165,16 @@ pub trait ChainBackend: Send + Sync {
         scan_from_height: u32,
     ) -> Result<Option<Transaction>, Error>;
 
+    /// The unconfirmed transaction that spends `outpoint`, if any: for backends whose
+    /// [`Self::find_spending_tx`] reads the mempool, that.
+    fn unconfirmed_spend(
+        &self,
+        outpoint: &OutPoint,
+        script: &Script,
+    ) -> Result<Option<Transaction>, Error> {
+        self.find_spending_tx(outpoint, script, self.get_tip_height()?)
+    }
+
     /// How far the chain behind this backend is, where it says: `None` from one that does not.
     fn chain_state(&self) -> Result<Option<ChainState>, Error> {
         self.get_tip_height().map(|_| None)
@@ -204,6 +220,16 @@ pub trait ChainBackend: Send + Sync {
             },
             None => Ok(ConfirmedSpend::SpentBefore(scan_from)),
         }
+    }
+
+    /// Whether a block holds a spend of `outpoint`, for a caller that does not need to know which:
+    /// [`Self::confirmed_spend`], where a backend that answers that by reading blocks reads none.
+    fn spent_in_a_block(
+        &self,
+        outpoint: &OutPoint,
+        script: &Script,
+    ) -> Result<ConfirmedSpend, Error> {
+        self.confirmed_spend(outpoint, script, self.get_tip_height()?.saturating_sub(1008))
     }
 
     /// The height of a confirmed spend of `outpoint` in blocks `from..=to`, or
@@ -389,9 +415,10 @@ impl deposits_core::fraud::BlockOracle for ChainOracle<'_> {
             let Some(height) = self.0.get_tx_block_height(&txid)? else {
                 return Ok(ChainOutput::Absent);
             };
-            let tx = self.0.get_tx(&txid)?.ok_or_else(|| {
-                Error::Wallet(format!("{txid} is confirmed and was not served"))
-            })?;
+            let tx = self
+                .0
+                .get_tx(&txid)?
+                .ok_or_else(|| Error::Wallet(format!("{txid} is confirmed and was not served")))?;
             Ok(tx
                 .output
                 .into_iter()
@@ -671,6 +698,22 @@ pub(crate) fn off_budget<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     }
 }
 
+/// `read`, asked again up to three times where it fails within two seconds, a moment apart. A judge's or
+/// a voter's answer rests on some forty reads: with one in twenty failing, as a busy bitcoind's may,
+/// hardly any vote got through, and each was asked for again only with the next proposal, two minutes on.
+pub(crate) fn asked_again<R>(mut read: impl FnMut() -> Result<R, Error>) -> Result<R, Error> {
+    for wait in [50, 200, 500] {
+        let asked = std::time::Instant::now();
+        match read() {
+            Err(_) if asked.elapsed() < std::time::Duration::from_secs(2) => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            answer => return answer,
+        }
+    }
+    read()
+}
+
 /// A scripted [`ChainBackend`] for tests: `find_unspent_output_at` returns
 /// the queued results in order (then `Ok(None)`); everything else is empty.
 #[cfg(test)]
@@ -875,8 +918,14 @@ mod missing_output_tests {
     fn a_never_existing_outpoint_is_not_spent() {
         assert_eq!(missing_output_verdict(None, 1000), ConfirmedSpend::Unknown);
         // confirmed inside the scanned range, no spend in it, not in the UTXO set: no such output
-        assert_eq!(missing_output_verdict(Some(1000), 1000), ConfirmedSpend::Unknown);
-        assert_eq!(missing_output_verdict(Some(1500), 1000), ConfirmedSpend::Unknown);
+        assert_eq!(
+            missing_output_verdict(Some(1000), 1000),
+            ConfirmedSpend::Unknown
+        );
+        assert_eq!(
+            missing_output_verdict(Some(1500), 1000),
+            ConfirmedSpend::Unknown
+        );
         // confirmed before the range and gone: spent before it
         assert_eq!(
             missing_output_verdict(Some(999), 1000),

@@ -1402,15 +1402,8 @@ pub fn claim_claimant(witness: &bitcoin::Witness) -> Option<XOnlyPublicKey> {
 pub fn claim_claimant_commitment(
     witness: &bitcoin::Witness,
 ) -> Option<(XOnlyPublicKey, Option<[u8; 20]>)> {
-    let mut items: Vec<&[u8]> = witness.iter().collect();
-    // BIP-341: a last element starting 0x50 is the annex
-    if items.len() >= 2 && items.last().is_some_and(|l| l.first() == Some(&0x50)) {
-        items.pop();
-    }
-    let [stack @ .., leaf, _control] = items.as_slice() else {
-        return None;
-    };
-    if let [0x20, key @ .., last] = leaf {
+    let (stack, leaf) = claim_leaf(witness)?;
+    if let [0x20, key @ .., last] = &leaf[..] {
         if key.len() == 32 && *last == OP_CHECKSIG.to_u8() {
             return (!stack.is_empty())
                 .then(|| XOnlyPublicKey::from_slice(key).ok())
@@ -1418,7 +1411,7 @@ pub fn claim_claimant_commitment(
                 .map(|key| (key, None));
         }
     }
-    let keys = claim_body_members(after_attestation(leaf)?)?;
+    let keys = claim_body_members(after_attestation(&leaf)?)?;
     // <sig> <preimage_{m-1}> .. <preimage_0>, then any attestations
     let preimages: Vec<Vec<u8>> = stack
         .get(1..=keys.len())?
@@ -1428,6 +1421,28 @@ pub fn claim_claimant_commitment(
     let winner = LotteryOutput::calculate_winner(&preimages).ok()?;
     keys.get(winner)
         .map(|(key, commitment)| (*key, Some(*commitment)))
+}
+
+/// The members the claim leaf `witness` (input 0's) reveals names, each key with its commitment, in
+/// order: the arms its lottery drew among, as the chain fixes them. None for a sole participant's
+/// leaf, which holds a key and no commitment, and for any other script. Shared with cl-deposits'
+/// `claim-members`; vector `unhonoured_obligation.txt`.
+pub fn claim_members(witness: &bitcoin::Witness) -> Vec<(XOnlyPublicKey, [u8; 20])> {
+    claim_leaf(witness)
+        .and_then(|(_, leaf)| claim_body_members(after_attestation(&leaf)?))
+        .unwrap_or_default()
+}
+
+/// The leaf `witness` reveals, after what stands before it.
+fn claim_leaf(witness: &bitcoin::Witness) -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
+    let mut items: Vec<Vec<u8>> = witness.iter().map(<[u8]>::to_vec).collect();
+    // BIP-341: a last element starting 0x50 is the annex
+    if items.len() >= 2 && items.last().is_some_and(|l| l.first() == Some(&0x50)) {
+        items.pop();
+    }
+    items.pop()?; // the control block
+    let leaf = items.pop()?;
+    Some((items, leaf))
 }
 
 /// `leaf` past a subset leaf's CSV and voters' attestation; `leaf` itself without one.

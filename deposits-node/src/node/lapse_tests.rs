@@ -214,3 +214,32 @@ fn expired_replica_vector() {
         assert_eq!(says, c["then"].as_str().unwrap(), "{}", c["name"]);
     }
 }
+
+/// The two waits together, against the quorum's own tiers: `expired_replica.json`, `waits`.
+#[test]
+fn the_waits_together_stay_within_the_bound() {
+    use super::expiry_watch::{expiry_dispute_bound, late_after};
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/expired_replica.json")).unwrap();
+    let waits = v["waits"].as_array().unwrap();
+    assert_eq!(waits.len(), 9);
+    for c in waits {
+        let n = |k: &str| c[k].as_u64().unwrap() as u32;
+        let declared = c["declared_arm_blocks"].as_array().unwrap();
+        let members: Vec<deposits_core::types::QuorumMember> = (11..)
+            .zip(declared)
+            .map(|(i, blocks)| {
+                serde_json::from_value(serde_json::json!({
+                    "pubkey": kp(i).public_key().serialize().to_vec(),
+                    "ledger_id": "cd".repeat(32),
+                    "dispute_arm_blocks": blocks,
+                }))
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(members.len() as u32, n("members"));
+        let ruleset = deposits_core::ruleset::CURRENT;
+        assert_eq!(late_after(n("wait"), ruleset, &members), n("late"), "{}", c["name"]);
+        assert!(n("late") <= expiry_dispute_bound(ruleset, &members).unwrap());
+    }
+}

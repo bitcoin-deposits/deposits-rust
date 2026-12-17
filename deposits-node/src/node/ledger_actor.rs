@@ -755,6 +755,19 @@ impl LedgerActor {
                     not_after,
                     reply,
                 } => {
+                    // The pass that pays withdrawals asks again after each cut-off, and each ask may
+                    // wait out a whole cosigning round: one whose asker is gone, or whose withdrawal
+                    // is fulfilled by now, would hold up the ledger and record a second fulfilment.
+                    if let LedgerOperation::OnchainFulfill { withdrawal_id, .. } = &operation {
+                        let ledger = self.ledger.read().unwrap();
+                        if !ledger.state.pending_withdrawals.contains_key(withdrawal_id) {
+                            let _ = reply.send(Err("that withdrawal is not pending".to_string()));
+                            continue;
+                        }
+                        if reply.is_closed() {
+                            continue;
+                        }
+                    }
                     let res = self
                         .handle_commit(operation, block_height, block_hash, tier_floor, not_after)
                         .await;

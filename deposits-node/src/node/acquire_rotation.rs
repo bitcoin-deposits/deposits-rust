@@ -306,12 +306,15 @@ impl Node {
         let takes = |arc: &Arc<std::sync::RwLock<deposits_core::Ledger>>| {
             takes_join(&arc.read().unwrap().state, &self.node_id, height)
         };
-        if ledgers.get(asked).map_or(true, takes) {
+        let takes = |id: &str, arc: &Arc<std::sync::RwLock<deposits_core::Ledger>>| {
+            takes(arc) && !self.joins_stall(id)
+        };
+        if ledgers.get(asked).map_or(true, |arc| takes(asked, arc)) {
             return asked.to_string();
         }
         ledgers
             .iter()
-            .filter(|(id, arc)| id.len() == 64 && takes(arc))
+            .filter(|(id, arc)| id.len() == 64 && takes(id, arc))
             .map(|(id, _)| id.clone())
             .min()
             .unwrap_or_else(|| asked.to_string())
@@ -551,10 +554,47 @@ impl Node {
         let at = OutPoint::new(claim, 0);
         match self.wallet.unspent_output_paying(at, &self.own_script())? {
             Some((sats, confs)) if confs > 0 => Ok(sats),
-            Some(_) => Err(Error::Protocol(format!("our claim {claim} is unconfirmed"))),
-            None => Err(Error::Protocol(format!(
-                "our claim's output {at} is not an unspent output at our key"
-            ))),
+            Some(_) => {
+                self.resend_claim(claim);
+                Err(Error::Protocol(format!("our claim {claim} is unconfirmed")))
+            }
+            None => {
+                self.resend_claim(claim);
+                Err(Error::Protocol(format!(
+                    "our claim's output {at} is not an unspent output at our key"
+                )))
+            }
+        }
+    }
+
+    fn claim_path(&self, claim: Txid) -> std::path::PathBuf {
+        self.data_dir.join(format!("lottery_claim_{claim}.hex"))
+    }
+
+    /// Keep a lottery claim of ours, before it is broadcast: our acquire names its txid.
+    pub(super) fn keep_claim(&self, tx: &bitcoin::Transaction) -> Result<(), Error> {
+        let path = self.claim_path(tx.compute_txid());
+        std::fs::File::create(&path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(bitcoin::consensus::encode::serialize_hex(tx).as_bytes())?;
+                f.sync_all()
+            })
+            .map_err(|e| Error::Wallet(format!("{}: {e}; not claiming", path.display())))
+    }
+
+    /// Send our unconfirmed claim again. The claim pass is done with a lottery once it has
+    /// broadcast the claim (`lottery_completed`), so one that fell out of the mempool was gone for
+    /// good, and the win with it.
+    fn resend_claim(&self, claim: Txid) {
+        let Ok(kept) = std::fs::read_to_string(self.claim_path(claim)) else {
+            return;
+        };
+        let sent = bitcoin::consensus::encode::deserialize_hex(&kept)
+            .map_err(|e| Error::Wallet(e.to_string()))
+            .and_then(|tx| self.wallet.broadcast(&tx));
+        if let Err(e) = sent {
+            tracing::debug!("our claim {claim}, sent again: {e}");
         }
     }
 
