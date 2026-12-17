@@ -267,6 +267,50 @@ async fn a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute() {
     assert_eq!(signed(&s.net, &m, &accused).await, (1, 1));
 }
 
+/// Memory keeps a ledger's newest updates only, and a relay may have lost the old ones: whoever builds a
+/// confiscation or signs one reads what is older from its own log. Nobody confiscated a ledger of 50,000.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ledger_longer_than_memory_is_confiscated() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(1);
+    super::test_net::lose(&s.net.relay, |e| {
+        e.tags.iter().any(|t| t.as_slice() == ["t", "20"]) // DepositOpen
+    });
+    for m in &s.ms {
+        m.keep_only_the_newest(&s.id);
+        let whole = m.node.fetch_dispute_whole(&s.id).await.unwrap();
+        let ups = m.node.with_held(&s.id, whole);
+        let built = m.node.dispute_to_confiscate(&ups).await;
+        assert_eq!(built.map(|b| b.2.len()), Ok(3));
+    }
+    let (tx, h) = s.confiscate(0).await;
+    assert!(s.excused(&s.ms[1], &tx, h).await);
+}
+
+/// A member publishes what its entry rests on and the relays lack. A read that did not finish does not say
+/// what they lack: it published the whole ledger again, every minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_cut_short_has_nobody_publish_the_ledger_again() {
+    let s = Spread::deep(300).await;
+    s.dispute(0, s.tip).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let tip = s.tip.to_string();
+    let tip_here = |e: &nostr_sdk::Event| e.tags.iter().any(|t| t.as_slice() == ["n", &tip]);
+    super::test_net::lose(&s.net.relay, tip_here);
+    let held = || super::test_net::stored(&s.net.relay);
+    let before = held().len();
+    refuse(&s.net.relay, Some(Box::new(|f| !of_sequences(f))), false);
+    s.ms[0].node.auto_rearm_disputes().await;
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    assert!(held().iter().any(tip_here), "the one they lack is published");
+    let more = held().len() - before;
+    assert!(more < 5, "{more} updates published again");
+}
+
 /// A missed proof gets 30 seconds. One that took longer was counted as handled, and lost till a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missed_proof_that_took_too_long_is_judged_again() {

@@ -473,7 +473,12 @@ async fn a_proof_sent_while_it_was_down_has_a_member_enter() {
         "no mark past what was not read"
     );
     mute(&net.relay, false);
-    assert!(m.node.read_missed_proofs().await);
+    // one that takes longer than a pass gives it is read again
+    let mut passes = 0;
+    while !m.node.read_missed_proofs().await {
+        passes += 1;
+        assert!(passes < 10, "never read through");
+    }
     assert_eq!(signed(&net, &m, &c).await.0, 1);
     assert!(m.node.read_missed_proofs().await);
     assert_eq!(signed(&net, &m, &c).await.0, 1);

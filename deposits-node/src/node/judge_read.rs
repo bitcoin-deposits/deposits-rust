@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Sequences asked for at once.
-const WINDOW: usize = 200;
+pub(super) const WINDOW: usize = 200;
 /// A relay whose windows come this fast is asked for whole pages from the start.
 const QUICK: Duration = Duration::from_secs(2);
 /// How long one call reads. The chain of 32,000 events takes some 160 requests.
@@ -350,7 +350,7 @@ impl Node {
     /// what `who` published, whom no stranger can crowd out, then for what that leaves what anyone did
     /// (a ledger's operator need not publish under its own key). Where strangers crowd those, for fewer
     /// sequences at once: they hide only the ones they fill.
-    async fn read_window(
+    pub(super) async fn read_window(
         &self,
         ledger_id: &str,
         some: &[u64],

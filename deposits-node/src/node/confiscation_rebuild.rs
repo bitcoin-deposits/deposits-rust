@@ -1053,7 +1053,8 @@ impl crate::node::Node {
         fetched
     }
 
-    /// What our replica holds of `ledger_id`'s chain that `fetched` does not, oldest first.
+    /// What our replica holds of `ledger_id`'s chain that `fetched` does not, oldest first: from our log
+    /// too, where memory keeps the newest only and `fetched` does not reach the ledger's start.
     pub(crate) fn held_beyond(
         &self,
         ledger_id: &str,
@@ -1064,12 +1065,12 @@ impl crate::node::Node {
         };
         let have: std::collections::HashSet<[u8; 32]> =
             fetched.iter().map(|u| u.chain_hash()).collect();
-        let l = l.read().unwrap();
-        l.history
-            .iter()
-            .filter(|u| !have.contains(&u.chain_hash()))
-            .cloned()
-            .collect()
+        let mut held = l.read().unwrap().history.clone();
+        if !reaches_the_start(fetched, held.first()) {
+            held = self.handler.complete_history(ledger_id, held);
+        }
+        held.retain(|u| !have.contains(&u.chain_hash()));
+        held
     }
 
     /// Why we do not sign yet, or `None`: `reading` leaves our own entry behind, and

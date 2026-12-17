@@ -1440,10 +1440,27 @@ impl Node {
 
     async fn enter_again(&self, ledger_id: &str, lvs: u64, expiry: bool) -> Result<(), Error> {
         use deposits_core::fork_support::dispute_readings;
-        let mut updates = self.fetch_settled_updates(ledger_id).await;
-        // Nobody can stand behind an entry on updates nobody else has.
+        let read = self.read_updates(ledger_id, &[], None).await;
+        let mut updates = self.settled_updates(ledger_id, read.updates).await;
         let unpublished = self.held_beyond(ledger_id, &updates);
-        for u in unpublished.iter().filter(|u| u.sequence_number <= lvs) {
+        // Nobody can stand behind an entry on updates nobody else has. What a read that did not finish
+        // lacks the relays may have: of that, only the newest, and asked for by number first.
+        let mut lack: Vec<&deposits_core::SignedLedgerUpdate> = (unpublished.iter())
+            .filter(|u| u.sequence_number <= lvs)
+            .collect();
+        if read.end != super::missed::Walk::Done && !lack.is_empty() {
+            let from = lack.len().saturating_sub(super::judge_read::WINDOW);
+            lack.drain(..from);
+            let numbers: Vec<u64> = lack.iter().map(|u| u.sequence_number).collect();
+            let who = lack.iter().map(|u| u.operator_id).collect();
+            let (there, asked) = self
+                .read_window(ledger_id, &numbers, &who, true, || false)
+                .await;
+            let there: std::collections::HashSet<_> =
+                there.iter().map(|u| u.chain_hash()).collect();
+            lack.retain(|u| asked && !there.contains(&u.chain_hash()));
+        }
+        for u in lack {
             tracing::info!(
                 "Dispute on {}: publishing the operator's update {}, which the relays lack and our \
                  entry rests on",
