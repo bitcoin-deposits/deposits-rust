@@ -2466,7 +2466,7 @@ impl Node {
         // 2026, ref7 every two to three minutes.
         if !broadcast.proof.proof_type.is_respectful() {
             let exact =
-                DepositsHandler::fork_tracking_key(ledger_id, last_valid_seq, &self.node_id);
+                crate::handler::DepositsHandler::fork_tracking_key(ledger_id, last_valid_seq, &self.node_id);
             let ours = self.our_fork_kinds(ledger_id);
             if let super::dispute::ForkChoice::Refuse(why) =
                 super::dispute::fork_for_dispute(&exact, true, &ours)

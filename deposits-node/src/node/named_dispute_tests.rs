@@ -2918,3 +2918,78 @@ async fn a_restarted_node_with_hundreds_of_old_disputes_arms_the_open_round_firs
     println!("the next pass: {:?}", start.elapsed());
     assert!(start.elapsed() < all / 4);
 }
+
+/// A member that entered for the expiry and has no coin to arm with is sent a proof against the operator
+/// that starts the dispute at the same update. It can't enter there twice, and says so at once, however
+/// often the proof comes: it used to read the whole dispute first, each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proof_our_unarmed_entry_stands_in_the_way_of_costs_no_read() {
+    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+    let s = Spread::new().await;
+    let m = &s.ms[0];
+    let coins: Vec<OutPoint> = (s.net.chain.confirmed().iter())
+        .flat_map(|(t, _)| {
+            let id = t.compute_txid();
+            let own = |(i, _): &(usize, &bitcoin::TxOut)| t.output[*i].script_pubkey == m.script();
+            let outs: Vec<_> = t.output.iter().enumerate().filter(own).collect();
+            outs.into_iter().map(move |(i, _)| OutPoint::new(id, i as u32)).collect::<Vec<_>>()
+        })
+        .collect();
+    let mut gone = s.net.chain.confirmed()[0].0.clone();
+    for c in coins {
+        gone.input[0].previous_output = c;
+        gone.output[0].script_pubkey = bitcoin::ScriptBuf::new();
+        s.net.chain.confirm(gone.clone());
+    }
+    let at = m.node.wallet.fetch_block_info().unwrap();
+    let dispute = m
+        .node
+        .auto_arm_for_dispute_with_anchor(&s.id, s.tip, Some((at.1, at.0)));
+    dispute.await.expect_err("no coin to arm with");
+    let fork = m.node.handler.find_our_fork(&s.id).expect("entered");
+    let length = || m.node.handler.ledgers.lock().unwrap()[&fork].read().unwrap().history.len();
+    let before = length();
+    assert_eq!(before as u64, s.tip + 2, "entered, and not armed");
+    let of = |n: u8| {
+        let mut c = s.chain.clone();
+        let join = LedgerOperation::QuorumJoin {
+            operator_id: kp(n).public_key(),
+            ledger_id: "ab".repeat(32),
+            membership_expires: 9000,
+        };
+        c.push(&kp(1), join, 990, &[]);
+        hex::encode(deposits_core::TlvEncode::tlv_encode(c.updates.last().unwrap()))
+    };
+    let broadcast = FraudBroadcast {
+        proof: FraudProof {
+            proof_type: FraudProofType::Equivocation,
+            accused: hex::encode(kp(1).public_key().serialize()),
+            ledger_id: s.id.clone(),
+            evidence: FraudEvidence::Equivocation {
+                sequence: s.tip + 1,
+                update_a_hex: of(50),
+                update_b_hex: of(51),
+            },
+        },
+        embedding: None,
+        causal_chain: vec![],
+    };
+    assert_eq!(m.node.verify_fraud_broadcast_locally(&broadcast).await, Ok(()));
+    for n in 0..3 {
+        // after the first, a read of the relay takes as long as a node waits for one
+        if n == 1 {
+            super::test_net::stall(&s.net.relay, Some(|_| false), false);
+        }
+        let t = std::time::Instant::now();
+        let sent = crate::nostr::FraudProofEvent {
+            event_id: "ab".repeat(32),
+            broadcast: broadcast.clone(),
+            sender: "ab".repeat(32),
+        };
+        m.node.handle_fraud_proof(sent).await;
+        println!("answered in {:?}", t.elapsed());
+        assert!(n == 0 || t.elapsed() < std::time::Duration::from_secs(3));
+    }
+    super::test_net::stall(&s.net.relay, None, false);
+    assert_eq!(length(), before);
+}
