@@ -142,7 +142,7 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
     };
 
     println!("Opening deposit account...");
-    println!("  Ledger: {}...", &ledger_id[..16.min(ledger_id.len())]);
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     if let Some(ref a) = alias {
         println!("  Alias: {}", a);
     }
@@ -197,7 +197,7 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
             "Refusing to open deposit: ledger {}... has no QuorumBegin on record. \
              The operator hasn't activated a quorum yet — try again once they've \
              published one, or pick a different operator from `discover`.",
-            &ledger_id[..16.min(ledger_id.len())],
+            deposits_core::short(&ledger_id, 16),
         )
         .into());
     }
@@ -263,7 +263,7 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
             )
             .await?;
 
-        println!("  Request ID: {}...", &open_request_id[..16]);
+        println!("  Request ID: {}...", deposits_core::short(&open_request_id, 16));
 
         // Forgery shield: accept any response — success OR error — so
         // long as it was signed by the operator (or its delegate) we
@@ -424,7 +424,7 @@ async fn run_verification_flow(
     println!("Operator requires a lightning-verify attestation.");
     println!(
         "  verifier:  {}...",
-        &verifier_pubkey[..16.min(verifier_pubkey.len())]
+        deposits_core::short(&verifier_pubkey, 16)
     );
     if !allowed_domains.is_empty() {
         println!("  domains:   {}", allowed_domains.join(", "));
@@ -466,7 +466,7 @@ async fn run_verification_flow(
         Some("verified") => {
             println!("Verified via NIP-05.");
             if let Some(id) = resp.get("attestation_event_id").and_then(|v| v.as_str()) {
-                println!("  attestation: {}...", &id[..16.min(id.len())]);
+                println!("  attestation: {}...", deposits_core::short(&id, 16));
             }
             return Ok(());
         }
@@ -565,7 +565,7 @@ async fn run_verification_flow(
         Some("verified") => {
             println!("Verified.");
             if let Some(id) = vresp.get("attestation_event_id").and_then(|v| v.as_str()) {
-                println!("  attestation: {}...", &id[..16.min(id.len())]);
+                println!("  attestation: {}...", deposits_core::short(&id, 16));
             }
             Ok(())
         }
@@ -639,7 +639,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 
     println!("Adding funds to deposit...");
     println!("  Alias: {}", alias);
-    println!("  Ledger: {}...", &ledger_id[..16.min(ledger_id.len())]);
+    println!("  Ledger: {}...", deposits_core::short(&ledger_id, 16));
     println!("  Amount: {} sats", amount_sats);
     println!();
 
@@ -707,7 +707,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         .request(ledger_id, "make_offer", request_params)
         .await?;
 
-    println!("  Request ID: {}...", &request_id[..16]);
+    println!("  Request ID: {}...", deposits_core::short(&request_id, 16));
     println!();
 
     // Poll for response
@@ -861,7 +861,7 @@ pub async fn list_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
         println!("    Descriptor:  {}", descriptor);
         println!(
             "    Ledger:      {}...",
-            &ledger_id[..16.min(ledger_id.len())]
+            deposits_core::short(&ledger_id, 16)
         );
         println!("    Amount:      {} sats", amount);
         println!("    Status:      {}", status);
@@ -955,7 +955,7 @@ pub async fn show_balance(args: &[String]) -> Result<(), Box<dyn std::error::Err
             _ => "?",
         };
 
-        let id_short = &id_hex[..8.min(id_hex.len())];
+        let id_short = deposits_core::short(&id_hex, 8);
         let unverified = match deposit.get("unverified").and_then(|v| v.as_bool()) {
             Some(true) => "  UNVERIFIED (the ledger's chain could not be checked)",
             _ => "",
@@ -1115,7 +1115,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 let request_id = transport
                     .request(ledger_id, "balance_query", params)
                     .await?;
-                eprintln!("  {} sent balance_query ({}...)", alias, &request_id[..16]);
+                eprintln!("  {} sent balance_query ({}...)", alias, deposits_core::short(&request_id, 16));
 
                 // Use wait_for_response — relay-side subscription with the
                 // operator-pubkey-gated filter — instead of the older

@@ -29,7 +29,7 @@ async fn current_block_for(
 ) -> Result<u32, Box<dyn std::error::Error>> {
     let ad = super::operator_ad(transport, ledger_id)
         .await?
-        .ok_or_else(|| format!("No advertisement for {}", &ledger_id[..16]))?;
+        .ok_or_else(|| format!("No advertisement for {}", deposits_core::short(&ledger_id, 16)))?;
     if ad.current_block == 0 {
         return Err("Operator does not advertise current_block".into());
     }
@@ -183,7 +183,7 @@ pub async fn watch_for_lock(
         if std::time::Instant::now() >= deadline {
             return Err(format!(
                 "timeout waiting for transfer_lock on {} ({})",
-                &ledger_id[..16],
+                deposits_core::short(&ledger_id, 16),
                 view.standing()
             )
             .into());
@@ -210,7 +210,7 @@ pub async fn watch_for_reveal(
         if std::time::Instant::now() >= deadline {
             return Err(format!(
                 "timeout waiting for TransferComplete on {} ({})",
-                &ledger_id[..16],
+                deposits_core::short(&ledger_id, 16),
                 view.standing()
             )
             .into());
@@ -396,14 +396,14 @@ pub async fn swap_advertise(args: &[String]) -> Result<(), Box<dyn std::error::E
         .await?;
 
     println!("Publishing swap advertisement...");
-    println!("  From:     {} on {}...", alias, &ledger_id[..16]);
+    println!("  From:     {} on {}...", alias, deposits_core::short(&ledger_id, 16));
     println!("  Offering: {} sats", available_sats);
     if desired_ledgers.is_empty() {
         println!("  Desired:  (no preference)");
     } else {
         println!("  Desired:  {} ledger(s)", desired_ledgers.len());
         for lid in &desired_ledgers {
-            println!("            {}...", &lid[..16.min(lid.len())]);
+            println!("            {}...", deposits_core::short(&lid, 16));
         }
     }
     if fee_fixed_msats > 0 || fee_rate_bps > 0 {
@@ -515,15 +515,15 @@ pub async fn swap_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             "{}. {} sats on {}...",
             i + 1,
             avail_sats,
-            &ad.source_ledger[..16.min(ad.source_ledger.len())]
+            deposits_core::short(&ad.source_ledger, 16)
         );
         println!(
             "   Maker:   {}...",
-            &ad.maker_pubkey[..16.min(ad.maker_pubkey.len())]
+            deposits_core::short(&ad.maker_pubkey, 16)
         );
         println!(
             "   Deposit: {}",
-            &ad.source_deposit_id[..16.min(ad.source_deposit_id.len())]
+            deposits_core::short(&ad.source_deposit_id, 16)
         );
         if ad.desired_ledgers.is_empty() {
             println!("   Wants:   any ledger");
@@ -531,7 +531,7 @@ pub async fn swap_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             let short: Vec<String> = ad
                 .desired_ledgers
                 .iter()
-                .map(|l| format!("{}...", &l[..8.min(l.len())]))
+                .map(|l| format!("{}...", deposits_core::short(&l, 8)))
                 .collect();
             println!("   Wants:   {}", short.join(", "));
         }
@@ -693,8 +693,8 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         return Err(format!(
             "--receive-on '{}' is on ledger {}..., but the ad's source ledger is {}...",
             receive_alias,
-            &recv_ledger[..16],
-            &ad.source_ledger[..16]
+            deposits_core::short(&recv_ledger, 16),
+            deposits_core::short(&ad.source_ledger, 16)
         )
         .into());
     }
@@ -766,16 +766,16 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     println!("============");
     println!(
         "  Ad:       {} ({} sats available)",
-        &ad.event_id[..16],
+        deposits_core::short(&ad.event_id, 16),
         ad.available_msats / 1000
     );
-    println!("  Maker:    {}...", &ad.maker_pubkey[..16]);
+    println!("  Maker:    {}...", deposits_core::short(&ad.maker_pubkey, 16));
     println!(
         "  Swap:     {} sats on {}... → {} sats on {}...",
         amount_sats,
-        &from_ledger[..12],
+        deposits_core::short(&from_ledger, 12),
         amount_sats,
-        &ad.source_ledger[..12]
+        deposits_core::short(&ad.source_ledger, 12)
     );
     println!("  Preimage: (generated, kept locally)");
     println!(
@@ -795,7 +795,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let req_event_id = transport
         .publish_swap_request(&ad.maker_pubkey, &req)
         .await?;
-    println!("Published request: {}", &req_event_id[..16]);
+    println!("Published request: {}", deposits_core::short(&req_event_id, 16));
     println!("Waiting for maker response (timeout {}ms)...", timeout_ms);
 
     let resp = transport
@@ -833,7 +833,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     println!();
     println!(
         "[1/3] waiting for maker to lock on source ledger ({}...)",
-        &ad.source_ledger[..12]
+        deposits_core::short(&ad.source_ledger, 12)
     );
     let left_transfer_id = watch_for_lock(
         &transport,
@@ -854,7 +854,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     println!(
         "[2/3] locking {} sats on our source ledger ({}...)",
         (amount_msats + resp.fee_msats) / 1000,
-        &from_ledger[..12]
+        deposits_core::short(&from_ledger, 12)
     );
     let right_amount = amount_msats.saturating_add(resp.fee_msats);
     let right_operator_fee = default_operator_fee(right_amount);
@@ -880,7 +880,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     // ── 3/3: reveal preimage on source ledger, claiming maker's lock ──
     println!(
         "[3/3] revealing preimage on source ledger ({}...)",
-        &ad.source_ledger[..12]
+        deposits_core::short(&ad.source_ledger, 12)
     );
     submit_transfer_complete(&transport, &ad.source_ledger, left_transfer_id, preimage).await?;
 
@@ -888,9 +888,9 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     println!(
         "Swap complete: sent {} sats on {}..., received {} sats on {}....",
         right_amount / 1000,
-        &from_ledger[..12],
+        deposits_core::short(&from_ledger, 12),
         amount_msats / 1000,
-        &ad.source_ledger[..12]
+        deposits_core::short(&ad.source_ledger, 12)
     );
     println!("(maker will claim right leg using the revealed preimage)");
 
@@ -969,7 +969,7 @@ pub async fn swap_listen(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     println!(
         "swap-listen: {} of our ad(s) visible, listening for requests as {}...",
         our_ads.len(),
-        &our_pubkey_hex[..16]
+        deposits_core::short(&our_pubkey_hex, 16)
     );
 
     // For --once: short bounded wait. Otherwise: long wait, loop forever.
@@ -1003,14 +1003,14 @@ async fn handle_swap_request(
     println!();
     println!(
         "[request {}] from {}...",
-        &req.event_id[..16],
-        &req.taker_pubkey[..16]
+        deposits_core::short(&req.event_id, 16),
+        deposits_core::short(&req.taker_pubkey, 16)
     );
-    println!("  ad:     {}...", &req.swap_ad_event_id[..16]);
+    println!("  ad:     {}...", deposits_core::short(&req.swap_ad_event_id, 16));
     println!("  amount: {} msats", req.amount_msats);
     println!(
         "  taker source ledger: {}...",
-        &req.taker_source_ledger[..16]
+        deposits_core::short(&req.taker_source_ledger, 16)
     );
 
     let reject = |reason: &str| {
@@ -1143,7 +1143,7 @@ async fn handle_swap_request(
             fee_msats,
             timeout_left_blocks,
             timeout_right_blocks,
-            &rid[..16]
+            deposits_core::short(&rid, 16)
         ),
         Err(e) => {
             println!("  → ACCEPT failed to publish: {}", e);
@@ -1204,11 +1204,11 @@ async fn handle_swap_request(
         {
             println!(
                 "  maker execution failed ({}...): {}",
-                &req.event_id[..16],
+                deposits_core::short(&req.event_id, 16),
                 e
             );
         } else {
-            println!("  swap {} completed on maker side", &req.event_id[..16]);
+            println!("  swap {} completed on maker side", deposits_core::short(&req.event_id, 16));
         }
     });
 }
@@ -1274,7 +1274,7 @@ async fn execute_maker_swap(
     .map_err(|e| format!("lock left: {}", e))?;
     println!(
         "  [{}...] maker locked left leg {} sats, tx {}...",
-        &req.event_id[..16],
+        deposits_core::short(&req.event_id, 16),
         req.amount_msats / 1000,
         &hex::encode(left_transfer_id)[..16]
     );
@@ -1299,7 +1299,7 @@ async fn execute_maker_swap(
     .map_err(|e| format!("watch right lock: {}", e))?;
     println!(
         "  [{}...] taker locked right leg {} sats, tx {}...",
-        &req.event_id[..16],
+        deposits_core::short(&req.event_id, 16),
         right_amount / 1000,
         &hex::encode(right_transfer_id)[..16]
     );
@@ -1310,7 +1310,7 @@ async fn execute_maker_swap(
         .map_err(|e| format!("watch left reveal: {}", e))?;
     println!(
         "  [{}...] taker revealed preimage, claiming right leg",
-        &req.event_id[..16]
+        deposits_core::short(&req.event_id, 16)
     );
 
     // ── 4/4: claim right leg using the revealed preimage ──

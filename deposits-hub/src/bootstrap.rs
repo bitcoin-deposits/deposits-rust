@@ -1081,7 +1081,7 @@ pub async fn run(rest: &[String]) -> Result<(), String> {
                 .ok_or_else(|| {
                     format!("{}: no Ledger ID in `ledger open` output:\n{}", name, out)
                 })?;
-            println!("  {} ledger {}…", name, &lid[..16.min(lid.len())]);
+            println!("  {} ledger {}…", name, deposits_protocol::short(&lid, 16));
             st.ledgers.insert(name.clone(), lid);
             st.save(&args.data_dir);
         }
@@ -1270,7 +1270,7 @@ pub async fn run(rest: &[String]) -> Result<(), String> {
                             "  note: node{} still behind on {}… — the begin's cosign \
                              retry will pull it current",
                             m,
-                            &lid[..16.min(lid.len())]
+                            deposits_protocol::short(&lid, 16)
                         );
                         break;
                     }

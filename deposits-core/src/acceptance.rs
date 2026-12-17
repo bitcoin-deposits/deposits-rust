@@ -121,7 +121,7 @@ pub fn not_vouched(ledger_id: &str, seq: u64) -> String {
     format!(
         "our log of {}... holds seq {seq} short of its cosignatures (DEP-05 §Lifecycle); we vouch \
          for nothing on it",
-        &ledger_id[..16.min(ledger_id.len())]
+        deposits_protocol::short(&ledger_id, 16)
     )
 }
 

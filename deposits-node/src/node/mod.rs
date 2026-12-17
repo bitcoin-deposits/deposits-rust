@@ -32,7 +32,7 @@ fn pubkey_hex(pk: &PublicKey) -> String {
     hex::encode(pk.serialize())
 }
 use crate::metrics;
-use crate::nostr::{InboundMessage, NostrTransport};
+use crate::nostr::NostrTransport;
 use crate::wallet::Wallet;
 use crate::Error;
 

@@ -501,13 +501,6 @@ pub struct NostrTransport {
     #[cfg(feature = "signer")]
     signer: std::sync::Mutex<Option<std::sync::Arc<dyn deposits_signer_api::Signer>>>,
 
-    /// Pending inbound messages (encrypted DMs).
-    /// Wrapped in Mutex so try_recv can take &self (enables per-ledger parallel dispatch).
-    inbound_rx: std::sync::Mutex<mpsc::UnboundedReceiver<InboundMessage>>,
-
-    /// Sender for inbound messages (used by subscription task)
-    inbound_tx: mpsc::UnboundedSender<InboundMessage>,
-
     /// Pending inbound ledger updates (broadcasts).
     /// Wrapped in Mutex so try_recv can take &self.
     ledger_rx: std::sync::Mutex<mpsc::UnboundedReceiver<InboundLedgerUpdate>>,
@@ -610,19 +603,6 @@ pub struct NostrTransport {
     /// Populated by publish_ledger_advertisement(), read by fetch_ledger_advertisement()
     /// to avoid unnecessary relay round-trips when processing deposit requests.
     ad_cache: RwLock<HashMap<String, LedgerAdvertisement>>,
-}
-
-/// An inbound message from a peer
-#[derive(Debug, Clone)]
-pub struct InboundMessage {
-    /// The deposits protocol message
-    pub message: DepositsMessage,
-
-    /// Sender's secp256k1 public key
-    pub sender: PublicKey,
-
-    /// Timestamp
-    pub timestamp: u64,
 }
 
 /// An inbound ledger update from a broadcast
@@ -1823,7 +1803,6 @@ impl NostrTransport {
             .await;
 
         // Create channels for inbound messages, ledger updates, requests, responses, and disputes
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (ledger_tx, ledger_rx) = mpsc::unbounded_channel();
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let (priority_request_tx, priority_request_rx) = mpsc::unbounded_channel();
@@ -1875,8 +1854,6 @@ impl NostrTransport {
             mirror_tx,
             keys,
             our_pubkey,
-            inbound_rx: std::sync::Mutex::new(inbound_rx),
-            inbound_tx,
             ledger_rx: std::sync::Mutex::new(ledger_rx),
             ledger_tx,
             request_rx: std::sync::Mutex::new(request_rx),
@@ -5466,29 +5443,9 @@ impl NostrTransport {
 
     /// Start listening for inbound messages
     pub async fn start_listening(&self) -> Result<(), Error> {
-        // Subscribe to DMs addressed to us. Post-cutover `self.keys` is the
-        // delegate, but legacy wallets still address by operator pubkey, so
-        // when we have a registered operator pubkey we add a second filter
-        // covering its `#p` tag too. The dual-decrypt path in
-        // `nip04_decrypt_with_fallback` then unwraps either kind.
-        let mut filters = vec![Filter::new()
-            .kind(Kind::EncryptedDirectMessage)
-            .pubkey(self.keys.public_key())];
-
-        if let Some(op_pk) = self.operator_pubkey.lock().ok().and_then(|g| *g) {
-            if op_pk != self.keys.public_key() {
-                filters.push(
-                    Filter::new()
-                        .kind(Kind::EncryptedDirectMessage)
-                        .pubkey(op_pk),
-                );
-            }
-        }
-
-        self.client
-            .subscribe(filters, None)
-            .await
-            .map_err(|e| Error::Nostr(format!("Subscribe failed: {}", e)))?;
+        // No subscription to direct messages (kind 4): the binary `DepositsMessage` they carried
+        // was answered by nothing (every variant was dropped), while decoding one let anyone who
+        // knew our key abort the process (2026-12-16).
 
         // Create persistent notification receiver for the daemon run loop.
         // Must be created AFTER subscriptions are set up, BEFORE any events arrive.
@@ -5789,11 +5746,7 @@ impl NostrTransport {
             }
             drop(interested);
 
-            if event.kind == Kind::EncryptedDirectMessage {
-                if let Ok(msg) = self.process_dm(&event) {
-                    let _ = self.inbound_tx.send(msg);
-                }
-            } else if kind_num == KIND_LEDGER_UPDATE {
+            if kind_num == KIND_LEDGER_UPDATE {
                 if let Ok(update) = self.process_ledger_update(&event) {
                     let _ = self.ledger_tx.send(update);
                 }
@@ -5864,39 +5817,6 @@ impl NostrTransport {
         if seen.len() > 10_000 {
             *self.seen_events_prev.lock().unwrap() = std::mem::take(&mut *seen);
         }
-    }
-
-    /// Process an encrypted DM event
-    fn process_dm(&self, event: &Event) -> Result<InboundMessage, Error> {
-        // Decrypt the content using NIP-04 — try delegate first, fall back
-        // to operator key (via Signer) so legacy wallets still work.
-        let content = self
-            .nip04_decrypt_with_fallback(&event.pubkey, &event.content)
-            .map_err(|e| Error::Nostr(format!("Failed to decrypt DM: {}", e)))?;
-
-        // Decode from hex
-        let bytes = hex::decode(&content)
-            .map_err(|e| Error::Serialization(format!("Invalid hex in message: {}", e)))?;
-
-        // Parse as DepositsMessage
-        let msg = DepositsMessage::decode(&bytes)
-            .map_err(|e| Error::Serialization(format!("Failed to parse message: {:?}", e)))?;
-
-        // Convert sender nostr pubkey to secp256k1
-        // Note: This is lossy - we lose the y-coordinate parity
-        // In production, messages should include the full sender pubkey
-        let sender_bytes = event.pubkey.to_bytes();
-        let mut full_pubkey = [0u8; 33];
-        full_pubkey[0] = 0x02; // Assume even y
-        full_pubkey[1..].copy_from_slice(&sender_bytes);
-        let sender = PublicKey::from_slice(&full_pubkey)
-            .map_err(|e| Error::Nostr(format!("Invalid sender pubkey: {}", e)))?;
-
-        Ok(InboundMessage {
-            message: msg,
-            sender,
-            timestamp: event.created_at.as_u64(),
-        })
     }
 
     /// Process a ledger update event
@@ -6283,11 +6203,6 @@ impl NostrTransport {
             event_id: event.id.to_hex(),
             sender: event.pubkey.to_hex(),
         })
-    }
-
-    /// Receive the next inbound message (non-blocking)
-    pub fn try_recv(&self) -> Option<InboundMessage> {
-        self.inbound_rx.lock().unwrap().try_recv().ok()
     }
 
     /// Receive the next ledger update (non-blocking)

@@ -291,7 +291,7 @@ pub async fn send_already_approved_ack(transport: &HubTransport, sender_pk: &str
 
 fn short_pk(pk: &str) -> String {
     if pk.len() > 12 {
-        format!("{}…{}", &pk[..6], &pk[pk.len() - 4..])
+        format!("{}…{}", deposits_protocol::short(&pk, 6), &pk[pk.len() - 4..])
     } else {
         pk.to_string()
     }

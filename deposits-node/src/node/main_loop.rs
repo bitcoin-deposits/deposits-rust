@@ -2786,11 +2786,6 @@ impl Node {
                 .await;
             metrics::record_run_loop_phase("process_events", process_events_start.elapsed());
 
-            // Handle P2P messages
-            while let Some(inbound) = self.nostr.try_recv() {
-                self.handle_inbound(inbound);
-            }
-
             // Handle ledger requests — persistent per-ledger worker dispatch.
             //
             // Each ledger gets a dedicated mpsc channel and a persistent tokio task.

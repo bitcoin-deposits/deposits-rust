@@ -805,7 +805,7 @@ mod tests {
         let chain = make_chain(lid, pk, 5);
 
         let mut store = EventStore::new();
-        for u in &chain[..3] {
+        for u in deposits_protocol::short(&chain, 3) {
             store.insert(u.clone());
         }
 
@@ -908,7 +908,7 @@ mod tests {
         assert_eq!(store.evicted_total(), 5);
 
         // Oldest events (seq 0-4) should be gone
-        for u in &chain[..5] {
+        for u in deposits_protocol::short(&chain, 5) {
             assert!(store.get(&u.content_hash).is_none());
         }
         // Newest events (seq 5-9) should remain

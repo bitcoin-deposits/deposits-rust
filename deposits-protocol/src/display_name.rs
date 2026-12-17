@@ -63,7 +63,7 @@ pub fn pubkey_display_name(pubkey: &[u8]) -> String {
 pub fn pubkey_display_name_hex(pubkey_hex: &str) -> String {
     match hex::decode(pubkey_hex) {
         Ok(bytes) if !bytes.is_empty() => pubkey_display_name(&bytes),
-        _ => format!("{}…", &pubkey_hex[..8.min(pubkey_hex.len())]),
+        _ => format!("{}…", crate::short(&pubkey_hex, 8)),
     }
 }
 

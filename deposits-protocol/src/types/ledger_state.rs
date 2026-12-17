@@ -2036,7 +2036,7 @@ impl LedgerState {
                 if next.credited_payments.contains(&hash_hex) {
                     return Err(crate::DepositsError::ProtocolViolation {
                         violation_type: "duplicate_credit".to_string(),
-                        details: format!("Payment {} already credited", &hash_hex[..16]),
+                        details: format!("Payment {} already credited", crate::short(&hash_hex, 16)),
                     });
                 }
                 next.check_reservation(*amount, apply_ctx().height)?;

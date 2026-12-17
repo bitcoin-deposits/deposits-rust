@@ -128,7 +128,7 @@ pub async fn attest_subkey(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("  account:      {}", account_hex);
     println!("  subkey:       {}", subkey_hex);
     println!("  attestation:  {}", sig);
-    println!("  10301 event:  {}...", &event_id[..16]);
+    println!("  10301 event:  {}...", deposits_core::short(&event_id, 16));
     println!();
     println!("Share the attestation signature with the subkey holder.");
     println!("Their events should carry these two tags to verify as you:");
@@ -189,9 +189,9 @@ pub async fn revoke_subkey(args: &[String]) -> Result<(), Box<dyn std::error::Er
         } else {
             "marked revoked (was already inactive)"
         },
-        &subkey_hex[..16]
+        deposits_core::short(&subkey_hex, 16)
     );
-    println!("  10301 event: {}...", &event_id[..16]);
+    println!("  10301 event: {}...", deposits_core::short(&event_id, 16));
     Ok(())
 }
 
@@ -235,7 +235,7 @@ pub async fn list_subkeys(args: &[String]) -> Result<(), Box<dyn std::error::Err
         .await?;
     let (inbox, revoked) = transport.fetch_subkey_list(&account_hex).await?;
 
-    println!("Subkey list for {}", &account_hex[..16]);
+    println!("Subkey list for {}", deposits_core::short(&account_hex, 16));
     if inbox.is_empty() && revoked.is_empty() {
         println!("  (no 10301 event published)");
         return Ok(());

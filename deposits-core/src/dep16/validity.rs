@@ -58,12 +58,12 @@ pub fn descriptor_violation(text: &str) -> Option<String> {
         let w = &text[start..i];
         let hex = w.bytes().all(|c| c.is_ascii_hexdigit());
         if hex && w.len() == 130 {
-            return Some(format!("`{}…` is an uncompressed key", &w[..8]));
+            return Some(format!("`{}…` is an uncompressed key", deposits_protocol::short(&w, 8)));
         }
         if hex && w.len() == 66 {
             match PublicKey::from_str(w) {
                 Ok(k) if k.compressed => {}
-                _ => return Some(format!("`{}…` is not a compressed secp256k1 key", &w[..8])),
+                _ => return Some(format!("`{}…` is not a compressed secp256k1 key", deposits_protocol::short(&w, 8))),
             }
         }
         let mut j = i;

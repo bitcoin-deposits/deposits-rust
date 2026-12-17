@@ -94,7 +94,7 @@ pub async fn discover(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
             "{}. {} ({}...)",
             i + 1,
             operator_name,
-            &ad.operator_pubkey[..8.min(ad.operator_pubkey.len())]
+            deposits_core::short(&ad.operator_pubkey, 8)
         );
         println!("   Ledger: {}", ad.ledger_id);
         println!(
@@ -167,14 +167,14 @@ pub async fn discover(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         // Helper: "Operator/abcd" label to disambiguate multiple ledgers per operator
         let ledger_label = |lid: &str| -> String {
             let op = ledger_to_operator.get(lid).copied().unwrap_or("?");
-            let prefix = &lid[..4.min(lid.len())];
+            let prefix = deposits_core::short(&lid, 4);
             format!("{}/{}", op, prefix)
         };
 
         for ad in &agent_ads {
             println!(
                 "Agent: {}...",
-                &ad.agent_pubkey[..16.min(ad.agent_pubkey.len())]
+                deposits_core::short(&ad.agent_pubkey, 16)
             );
             println!("  Service: {}", ad.service);
             println!("  Ledgers:");

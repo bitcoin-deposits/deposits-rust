@@ -1786,7 +1786,7 @@ pub fn verify_equivocation_rooted(
     if outer_ledger_bytes.len() != 32 || outer_ledger_bytes[..] != update_a.ledger_id[..] {
         return Err(format!(
             "outer ledger_id {} ≠ updates' ledger_id {}",
-            &proof.ledger_id[..16.min(proof.ledger_id.len())],
+            crate::short(&proof.ledger_id, 16),
             hex::encode(&update_a.ledger_id[..8])
         ));
     }
@@ -1832,7 +1832,7 @@ pub fn verify_equivocation_rooted(
         return Err(format!(
             "outer accused {} ≠ updates' operator_id {} — impersonation \
              check",
-            &proof.accused[..16.min(proof.accused.len())],
+            crate::short(&proof.accused, 16),
             hex::encode(&update_a.operator_id.serialize()[..8])
         ));
     }
@@ -1984,7 +1984,7 @@ pub fn verify_non_conforming_cosignature_rooted(
     if fault_ledger_bytes != fault_update.ledger_id {
         return Err(format!(
             "fault_ledger_id {} ≠ inline update.ledger_id {}",
-            &fault_ledger_id[..16.min(fault_ledger_id.len())],
+            crate::short(&fault_ledger_id, 16),
             hex::encode(&fault_update.ledger_id[..8])
         ));
     }
@@ -2014,7 +2014,7 @@ pub fn verify_non_conforming_cosignature_rooted(
             return Err(format!(
                 "accused {} is not operator nor cosigner on fault update at seq {} \
                  — proof doesn't tie them to the non-conforming work",
-                &proof.accused[..16.min(proof.accused.len())],
+                crate::short(&proof.accused, 16),
                 fault_sequence
             ));
         };
@@ -2264,7 +2264,7 @@ pub fn verify_non_conforming_update_rooted(
     if outer_ledger_bytes.len() != 32 || outer_ledger_bytes[..] != fault.ledger_id[..] {
         return Err(format!(
             "outer ledger_id {} ≠ fault update's ledger_id {}",
-            &proof.ledger_id[..16.min(proof.ledger_id.len())],
+            crate::short(&proof.ledger_id, 16),
             hex::encode(&fault.ledger_id[..8])
         ));
     }
@@ -2276,7 +2276,7 @@ pub fn verify_non_conforming_update_rooted(
     if accused_bytes != fault.operator_id.serialize() {
         return Err(format!(
             "outer accused {} ≠ fault update's operator_id {} — impersonation check",
-            &proof.accused[..16.min(proof.accused.len())],
+            crate::short(&proof.accused, 16),
             hex::encode(&fault.operator_id.serialize()[..8])
         ));
     }
@@ -4971,7 +4971,7 @@ fn verify_embedding_and_causal_chain(
         .ok_or_else(|| {
             format!(
                 "embedding ledger {} not available to verifier",
-                &embedding.ledger_id[..16.min(embedding.ledger_id.len())]
+                crate::short(&embedding.ledger_id, 16)
             )
         })?;
     if !embedding.verify_in_history(&embed_history, &proof_hash) {
@@ -4979,7 +4979,7 @@ fn verify_embedding_and_causal_chain(
             "proof_hash {} not embedded at seq {} on ledger {}",
             hex::encode(&proof_hash[..8]),
             embedding.sequence,
-            &embedding.ledger_id[..16.min(embedding.ledger_id.len())]
+            crate::short(&embedding.ledger_id, 16)
         ));
     }
 
@@ -4988,7 +4988,7 @@ fn verify_embedding_and_causal_chain(
         let history = ledgers.ledger_history(&link.ledger_id).ok_or_else(|| {
             format!(
                 "link ledger {} not available to verifier",
-                &link.ledger_id[..16.min(link.ledger_id.len())]
+                crate::short(&link.ledger_id, 16)
             )
         })?;
         let link_ok = history.iter().any(|u| {
@@ -5004,7 +5004,7 @@ fn verify_embedding_and_causal_chain(
             return Err(format!(
                 "causal link not found at seq {} on ledger {}",
                 link.sequence,
-                &link.ledger_id[..16.min(link.ledger_id.len())]
+                crate::short(&link.ledger_id, 16)
             ));
         }
     }
@@ -5030,13 +5030,13 @@ pub fn verify_fraud_evidence(
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
                 format!(
                     "accused ledger {} not available",
-                    &proof.ledger_id[..16.min(proof.ledger_id.len())]
+                    crate::short(&proof.ledger_id, 16)
                 )
             })?;
             let member_history = ledgers.ledger_history(member_ledger_id).ok_or_else(|| {
                 format!(
                     "member ledger {} not available",
-                    &member_ledger_id[..16.min(member_ledger_id.len())]
+                    crate::short(&member_ledger_id, 16)
                 )
             })?;
             verify_stale_cosignature(proof, &accused_history, &member_history)?;
@@ -5045,7 +5045,7 @@ pub fn verify_fraud_evidence(
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
                 format!(
                     "accused ledger {} not available",
-                    &proof.ledger_id[..16.min(proof.ledger_id.len())]
+                    crate::short(&proof.ledger_id, 16)
                 )
             })?;
             verify_uncredited_lightning(proof, &accused_history)?;
@@ -5062,7 +5062,7 @@ pub fn verify_fraud_evidence(
             let member_history = ledgers.ledger_history(member_ledger_id).ok_or_else(|| {
                 format!(
                     "member ledger {} not available",
-                    &member_ledger_id[..16.min(member_ledger_id.len())]
+                    crate::short(&member_ledger_id, 16)
                 )
             })?;
             let mut defrauded = ledgers
@@ -5084,7 +5084,7 @@ pub fn verify_fraud_evidence(
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
                 format!(
                     "accused ledger {} not available",
-                    &proof.ledger_id[..16.min(proof.ledger_id.len())]
+                    crate::short(&proof.ledger_id, 16)
                 )
             })?;
             if matches!(proof.evidence, FraudEvidence::UncreditedMigration { .. }) {
@@ -5102,7 +5102,7 @@ pub fn verify_fraud_evidence(
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
                 format!(
                     "accused ledger {} not available",
-                    &proof.ledger_id[..16.min(proof.ledger_id.len())]
+                    crate::short(&proof.ledger_id, 16)
                 )
             })?;
             let root = ledgers.ledger_checkpoint(&proof.ledger_id);
@@ -5117,7 +5117,7 @@ pub fn verify_fraud_evidence(
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
                 format!(
                     "accused ledger {} not available",
-                    &proof.ledger_id[..16.min(proof.ledger_id.len())]
+                    crate::short(&proof.ledger_id, 16)
                 )
             })?;
             let forks = ledgers.ledger_forks(&proof.ledger_id);
@@ -5127,7 +5127,7 @@ pub fn verify_fraud_evidence(
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
                 format!(
                     "accused ledger {} not available",
-                    &proof.ledger_id[..16.min(proof.ledger_id.len())]
+                    crate::short(&proof.ledger_id, 16)
                 )
             })?;
             verify_quorum_expired(proof, &accused_history, block_oracle)?;
@@ -5147,7 +5147,7 @@ pub fn verify_fraud_evidence(
             let accused_history = ledgers.ledger_history(&proof.ledger_id).ok_or_else(|| {
                 format!(
                     "accused ledger {} not available",
-                    &proof.ledger_id[..16.min(proof.ledger_id.len())]
+                    crate::short(&proof.ledger_id, 16)
                 )
             })?;
             let root = ledgers.ledger_checkpoint(&proof.ledger_id);
@@ -5169,7 +5169,7 @@ pub fn verify_fraud_evidence(
             ledgers.ledger_history(spent_ledger_id).ok_or_else(|| {
                 format!(
                     "spent ledger {} not available",
-                    &spent_ledger_id[..16.min(spent_ledger_id.len())]
+                    crate::short(&spent_ledger_id, 16)
                 )
             })?;
             block_oracle
@@ -5186,7 +5186,7 @@ pub fn verify_fraud_evidence(
             let fault_history = ledgers.ledger_history(fault_ledger_id).ok_or_else(|| {
                 format!(
                     "fault ledger {} not available",
-                    &fault_ledger_id[..16.min(fault_ledger_id.len())]
+                    crate::short(&fault_ledger_id, 16)
                 )
             })?;
             // Conformance runs with the caller's `authorizer`: a node passes
