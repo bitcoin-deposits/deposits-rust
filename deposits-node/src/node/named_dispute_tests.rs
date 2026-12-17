@@ -792,6 +792,8 @@ impl Recorded {
 
 const PROPOSAL: &str = include_str!("../../tests/vectors/confiscation_proposal.json");
 const PROPOSAL_CL: &str = include_str!("../../tests/vectors/confiscation_proposal_cl.json");
+const PROPOSAL_UNPROVED: &str =
+    include_str!("../../tests/vectors/confiscation_unproved_entry.json");
 const PROPOSAL_BEFORE: &str = include_str!("../../tests/vectors/confiscation_proposal_before.json");
 
 /// The accused signs a `QuorumBegin` of its own keys beside its chain, cosigned by nobody, while its
@@ -871,7 +873,7 @@ async fn strange_quorum_during(beside: u64, after: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn confiscation_proposal_vector() {
     if let Ok(file) = std::env::var("WRITE_PROPOSAL") {
-        return write_proposal(&file).await;
+        return write_proposal(&file, false).await;
     }
     for text in [PROPOSAL, PROPOSAL_CL] {
         let r = Recorded::read(text).await;
@@ -1012,14 +1014,126 @@ async fn a_challenge_brings_an_old_manifest_back_by_digest() {
     }
 }
 
-async fn write_proposal(file: &str) {
-    use nostr_sdk::{Filter, Kind, RelayPoolNotification};
+/// Member `i` enters at `lvs` on a fault it gives no proof of, and arms: it has no grounds.
+async fn enter_unproved(s: &Spread, i: usize, lvs: u64) {
+    let by = &s.ms[i].kp;
+    let mut c = Chain {
+        updates: s.chain.updates[..=lvs as usize].to_vec(),
+        ..s.chain.clone()
+    };
+    let at = s.net.chain.tip();
+    let coin = s.net.chain.fund(s.ms[i].script(), 70_000_000);
+    c.push(
+        by,
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: lvs,
+            reason: "equivocation".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        at,
+        &[],
+    );
+    c.push(
+        by,
+        LedgerOperation::DisputeArmed {
+            armed_block: at,
+            commitment_hash: [7; 20],
+            target_reserves: "bcrt1qunproved".into(),
+            replacement_collateral: Some(deposits_core::messages::ReplacementCollateral {
+                txid: coin.txid.to_byte_array(),
+                vout: coin.vout,
+                amount: 70_000_000,
+            }),
+            rearm_round: None,
+        },
+        at,
+        &[],
+    );
+    for u in &c.updates[lvs as usize + 1..] {
+        s.publish(&s.ms[i], u).await;
+    }
+}
+
+/// A builder's anchor and what it pays the operator's depositors are read at one sequence. Over a
+/// member's older entry with no proof, naming 6, and two at 8, a build of November took the anchor at
+/// 6 and the sum at 8: no judge rebuilds that (regtest c25946c6, 8f85e70f). The same proposal in both
+/// repositories; `WRITE_UNPROVED=<file>` records it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unproved_lower_entry_moves_neither_the_anchor_nor_the_sum() {
+    if let Ok(file) = std::env::var("WRITE_UNPROVED") {
+        return write_proposal(&file, true).await;
+    }
+    let r = Recorded::read(PROPOSAL_UNPROVED).await;
+    assert_eq!(r.v["request"]["arms"].as_array().unwrap().len(), 2);
+    let opener = r
+        .ups
+        .iter()
+        .find(|u| u.sequence_number == 0)
+        .unwrap()
+        .operator_id;
+    let at = |q: u64| {
+        let mut of = r.ups.iter().filter(|u| u.operator_id == opener);
+        of.find(|u| u.sequence_number == q).unwrap()
+    };
+    for tx in r.rungs() {
+        let anchor = deposits_core::tapscript_reserves::anchor_of(&tx).unwrap();
+        assert_eq!(
+            anchor,
+            deposits_core::rotation_order::fork_point_anchor(at(8)),
+            "the anchor is 8's"
+        );
+        assert_ne!(
+            anchor,
+            deposits_core::rotation_order::fork_point_anchor(at(6))
+        );
+        assert_eq!(tx.output[0].value.to_sat(), 8_000, "and so is the sum");
+    }
+    assert!(r.excused(false).await);
+    let (ok, _, e) = r.vote(2).await;
+    assert!(ok, "{e:?}");
+
+    // and what our own builder makes of the same today
     let s = Spread::new().await;
-    for (i, lvs) in [(0, s.low), (1, s.tip), (2, s.tip)] {
-        s.dispute(i, lvs).await;
+    enter_unproved(&s, 0, s.low).await;
+    for i in [1, 2] {
+        s.dispute(i, s.tip).await;
     }
     s.settle().await;
-    s.ms[0].node.auto_rearm_disputes().await;
+    s.mine(720);
+    let (tx, h) = s.confiscate(1).await;
+    let of = |q: u64| {
+        let u = &s.chain.updates[q as usize];
+        deposits_core::rotation_order::fork_point_anchor(u)
+    };
+    let anchor = deposits_core::tapscript_reserves::anchor_of(&tx).unwrap();
+    assert_eq!(
+        (anchor == of(s.tip), anchor == of(s.low)),
+        (true, false),
+        "the tip's anchor"
+    );
+    assert_eq!(tx.output[0].value.to_sat(), 8_000, "and the tip's sum");
+    let judge = s.net.node(77).await;
+    assert!(s.excused(&judge, &tx, h).await);
+}
+
+async fn write_proposal(file: &str, unproved: bool) {
+    use nostr_sdk::{Filter, Kind, RelayPoolNotification};
+    let s = Spread::new().await;
+    if unproved {
+        enter_unproved(&s, 0, s.low).await;
+    } else {
+        s.dispute(0, s.low).await;
+    }
+    for i in [1, 2] {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    if !unproved {
+        s.ms[0].node.auto_rearm_disputes().await;
+    }
     s.settle().await;
     let ear = s.net.node(78).await;
     let client = ear.node.nostr.client();
@@ -1055,10 +1169,17 @@ async fn write_proposal(file: &str) {
         s.ms.iter()
             .map(|m| hex::encode(m.kp.secret_bytes()))
             .collect();
+    let note = if unproved {
+        "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): of a lapsed \
+         quorum of three the first entered naming 6 on a fault it gives no proof of, and armed; the \
+         others entered at 8. Proposed by the second. Its anchor and its sum are both 8's."
+    } else {
+        "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): a \
+         lapsed quorum of three that entered naming sequences 6, 8 and 8, the first again at \
+         8, proposed by the second member. A voter of either implementation signs it, and builds the same."
+    };
     let v = serde_json::json!({
-        "note": "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): a \
-                 lapsed quorum of three that entered naming sequences 6, 8 and 8, the first again at \
-                 8, proposed by the second member. A voter of either implementation signs it, and builds the same.",
+        "note": note,
         "ledger": s.id, "height": height, "proposer": 1, "member_keys": keys,
         "fork_point": s.tip, "transactions": txs, "updates": hexes, "request": params,
     });
