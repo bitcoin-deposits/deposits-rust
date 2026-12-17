@@ -29,7 +29,7 @@
 
 use axum::{
     extract::{Host, Path, Query, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{Html, IntoResponse, Json, Redirect},
     routing::get,
     Router,
@@ -313,6 +313,11 @@ async fn keep_the_wallet_apart(
     let path = request.uri().path();
     match site(&host, &state.domain) {
         Site::Both => next.run(request).await,
+        // A password manager saves the seed from a form the page posts, which its service worker is to
+        // catch. One that gets here is refused, its body unread.
+        Site::Wallet if !matches!(*request.method(), Method::GET | Method::HEAD) => {
+            StatusCode::METHOD_NOT_ALLOWED.into_response()
+        }
         Site::Wallet => match path {
             "/" | "/wallet" | "/index.html" => Html(assets().wallet_index).into_response(),
             _ if is_script(path) => next.run(request).await,
@@ -1465,6 +1470,18 @@ mod one_site_a_host_tests {
             let lnurl = ["/shared.js", "/request-payment", "/api/request-payment", "/.well-known/lnurlp/x", "/lnurl/callback/x"];
             for path in PAGES.iter().chain(&lnurl).chain(&ODD) {
                 assert_eq!(at(&app, host, path).await, "404", "{host}{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nobody_posts_to_the_wallets_host() {
+        let app = gateway("example.com");
+        for path in WALLET.iter().chain(&["/sw.js", "/ledger", "/api/request-payment", "/nothing"]) {
+            for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+                let ask = Request::builder().method(method).uri(*path).header("host", "wallet.example.com");
+                let r = app.clone().oneshot(ask.body(Body::from("password=seed")).unwrap()).await.unwrap();
+                assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
             }
         }
     }
