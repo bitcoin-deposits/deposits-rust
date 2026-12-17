@@ -2577,6 +2577,23 @@ impl NostrTransport {
         update: &SignedLedgerUpdate,
         override_created_at: Option<u64>,
     ) -> Result<(String, u64), Error> {
+        self.broadcast_update_as(update, override_created_at, false)
+            .await
+    }
+
+    /// Another member's update under our operator key, for who asks for what we published by that
+    /// key: the arm a confiscation we propose names, which its own author's flood may hide.
+    pub async fn broadcast_update_of_another(&self, update: &SignedLedgerUpdate) -> Result<(), Error> {
+        self.broadcast_update_as(update, None, true).await?;
+        Ok(())
+    }
+
+    async fn broadcast_update_as(
+        &self,
+        update: &SignedLedgerUpdate,
+        override_created_at: Option<u64>,
+        as_operator: bool,
+    ) -> Result<(String, u64), Error> {
         // Use the hashed ledger_id as the identifier
         let ledger_id = update.ledger_id_hex();
 
@@ -2634,8 +2651,9 @@ impl NostrTransport {
         // Our own goes out under our operator key. Who entered a dispute, armed in it or changed a
         // quorum is asked for by that key, or any stranger's flood could hide it
         // ([`Self::fetch_dispute_acts`]), and whoever asks does not know our messaging key.
-        let own = self.operator_author_pubkey()?.to_bytes()
-            == update.operator_id.x_only_public_key().0.serialize();
+        let own = as_operator
+            || self.operator_author_pubkey()?.to_bytes()
+                == update.operator_id.x_only_public_key().0.serialize();
         let event = if own {
             self.sign_as_operator(builder).await?
         } else {

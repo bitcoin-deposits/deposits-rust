@@ -477,7 +477,9 @@ impl Node {
         &self,
         ledger_id: &str,
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
-        let updates = self.fetch_lottery_updates_raw(ledger_id).await;
+        // with the arms that came attached: the lottery may be drawn over one the relays keep from us
+        let read = self.fetch_lottery_updates_raw(ledger_id).await;
+        let updates = self.with_attached(ledger_id, read);
         self.settled_updates(ledger_id, updates).await
     }
 
@@ -510,7 +512,16 @@ impl Node {
             &ledger_id[..16.min(ledger_id.len())],
             updates.len()
         );
-        self.fetch_all_ledger_updates_paginated(ledger_id).await
+        let all = self.fetch_all_ledger_updates_paginated(ledger_id).await;
+        if lottery_updates_complete(&all) {
+            return all;
+        }
+        // That walk ends after a few pages with nothing of the ledger in them, as one member can
+        // fill by itself: nobody could then claim, or arm a later round. This one asks by name.
+        match self.fetch_dispute_whole(ledger_id).await {
+            Ok(dispute) => self.with_held(ledger_id, dispute),
+            Err(_) => all,
+        }
     }
 
     /// The base ledger's updates at `seqs`, from the ledger we hold (its in-memory history,

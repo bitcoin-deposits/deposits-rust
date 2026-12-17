@@ -524,7 +524,7 @@ impl Node {
                 .collect()
         };
         for u in due {
-            if let Err(e) = self.nostr.broadcast_ledger_update_at(&u, None).await {
+            if let Err(e) = self.nostr.broadcast_update_of_another(&u).await {
                 let mut ex = self.arms_exchange.lock().unwrap();
                 ex.published.remove(&u.chain_hash());
                 tracing::warn!("an arm of {}: {e}", &ledger_id[..8.min(ledger_id.len())]);
