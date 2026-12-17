@@ -311,6 +311,9 @@ impl Node {
                 let Some(total) = p.get("total_msats").and_then(|v| v.as_u64()) else {
                     return err("total_msats required");
                 };
+                if let Err(e) = self.check_migration_terms(&self.complete_ledger_history(&ledger_id)) {
+                    return err(e);
+                }
                 // The accept it took over may still wait for what the confiscation left (DEP-06
                 // §Residue).
                 if self.residue_held(&ledger_id) != Ok(0) {
@@ -493,6 +496,9 @@ impl Node {
                     source_qb_update: qu.tlv_encode(),
                     confiscation_tx: None,
                 };
+                if let Err(e) = self.credit_depth_refusal(&state, &op) {
+                    return err(e);
+                }
                 match self.commit_operation(&ledger_id, op).await {
                     Ok(_) => (
                         true,

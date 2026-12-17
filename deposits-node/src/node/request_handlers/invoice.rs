@@ -136,6 +136,10 @@ impl Node {
         // NOTE: do not reconstruct amount_msat from amount_sats here — that would
         // re-floor sub-sat requests. amount_msat already holds the exact value.
 
+        if let Some(why) = self.promised_descriptor_refusal(&request.ledger_id, &descriptor) {
+            return (false, None, Some(format!("invoice refused: {why}")));
+        }
+
         // What we may promise (DEP-10 §Obligation Limits, and this operator's policy on it).
         let by_owner = self.requester_owns(request, &descriptor).await;
         if let Some(err) = self.check_promise_room(

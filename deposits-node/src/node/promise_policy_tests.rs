@@ -231,8 +231,8 @@ async fn a_strangers_offer_does_not_block_a_depositor() {
         why.as_deref(),
         Some("offer refused: open for 100000 blocks, the most is 1008")
     );
-    // for a day: not all of it (all but the sat of slack no promise may take)
-    let why = ask(60, 60, 15_999_999, 144).await.unwrap();
+    // for a day: not all of it (all but the 1000 sats of slack no promise may take)
+    let why = ask(60, 60, 15_999_000, 144).await.unwrap();
     assert!(
         why.contains("would be held for deposits that do not hold as much"),
         "{why}"
@@ -269,7 +269,7 @@ async fn a_strangers_offer_does_not_block_a_depositor() {
     );
     // an operator's own credit may not take promised room either, nor the slack kept for
     // payments nobody was promised
-    const SLACK: u64 = crate::node::promise_policy::REPEAT_CREDIT_SLACK_MSAT;
+    const SLACK: u64 = crate::node::promise_policy::DEFAULT_REPEAT_CREDIT_SLACK_MSAT;
     assert!(m
         .node
         .check_direct_credit_room(&hex::encode(mine.id), 4_000_000_001 - SLACK)
@@ -326,4 +326,130 @@ async fn only_its_deadline_frees_an_offers_room() {
     net.mine(1, &[&m]); // tip 117, and the watch has read past 110
     m.node.auto_complete_deposits().await;
     assert_eq!(held(), 0, "past the deadline, read by the watch, none does");
+}
+
+/// The slack is a setting, and the operator is told when half of it is gone, then at each half of
+/// what was left. Mirrors cl-deposits' inspect/offer-evidence-test.lisp.
+#[test]
+fn the_slack_is_a_setting_and_said_to_run_out_at_half() {
+    use crate::node::promise_policy::{note_slack, slack_alarm, slack_setting, SAID};
+    for t in [
+        None,
+        Some(""),
+        Some("x"),
+        Some("-1"),
+        Some("18446744073709551616"),
+    ] {
+        assert_eq!(slack_setting(t), 1_000_000, "{t:?}");
+    }
+    for n in [0, 1000, u64::MAX] {
+        assert_eq!(slack_setting(Some(&n.to_string())), n);
+    }
+    let (mut last, mut said) = (None, vec![]);
+    for left in (0..=10).rev() {
+        if slack_alarm(10, left, last) {
+            last = Some(left);
+            said.push(left);
+        }
+    }
+    assert_eq!(said, [5, 2, 1, 0]);
+    assert!(!slack_alarm(0, 0, None));
+
+    let id = "a ledger of this test's own";
+    let says: Vec<bool> = [500_001, 500_000, 499_999, 250_000, 600_000, 500_000]
+        .map(|left| note_slack(id, left))
+        .into();
+    // room made in between: it starts again
+    assert_eq!(says, [false, true, false, true, false, true]);
+    assert_eq!(SAID.lock().unwrap().get(id), Some(&500_000));
+}
+
+/// Raised under a promise already made (or an upgrade from 1000 msat): whoever pays what was
+/// promised is credited it, not 999 sats less, and the operator is told what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slack_raised_after_a_promise_does_not_cut_it_short() {
+    paid_on_a_full_ledger(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payment_read_after_its_offer_closed_is_credited_whole() {
+    paid_on_a_full_ledger(true).await;
+}
+
+async fn paid_on_a_full_ledger(late: bool) {
+    use deposits_core::types::DepositOfferStatus::Pending;
+    const RES: u64 = 20_000_000_000;
+    let net = TestNet::new(100).await;
+    let mut m = net.node(10).await;
+    let mine = Chain::open(&m.kp, "bcrt1qmine", RES, 30_000_000_000);
+    m.hold(&mine);
+    m.start().await;
+    let id = hex::encode(mine.id);
+    let open = super::offer_evidence_tests::offered(&m, &mine, [5; 32], Pending);
+    // the rest of the room, as 1000 msat of slack allowed it
+    let other = format!("pk({})", super::acquisition_tests::kp(98).public_key());
+    m.node
+        .open_deposit(&id, &other, None, None, false)
+        .await
+        .unwrap();
+    m.node
+        .credit_deposit_onchain(
+            &id,
+            &other,
+            RES - 50_000_000 - 1000,
+            [7; 32],
+            0,
+            String::new(),
+        )
+        .await
+        .unwrap();
+    let deposit = deposits_core::compute_deposit_id(&format!(
+        "pk({})",
+        super::acquisition_tests::kp(99).public_key()
+    ));
+    let balance = || m.ledger(&id).state.deposits[&deposit].balance;
+    net.mine(1, &[&m]);
+    if late {
+        // Its credit failed when it was read, and is tried again after the offer closed (deadline
+        // 110): the payment is held as a promise, and that room is its own to use.
+        let paid = net.chain.fund(open.script_pubkey(), 50_000);
+        let height = net.chain.tip();
+        net.mine(60, &[&m]);
+        let offer_id = hex::encode(m.node.list_deposit_offers()[0].0.offer_id);
+        m.node
+            .save_offer_watch(&super::auto_tasks::OfferWatch {
+                scanned: Some(net.chain.tip()),
+                owed: vec![super::auto_tasks::OwedPayment {
+                    offer_id,
+                    txid: paid.txid.to_string(),
+                    vout: paid.vout,
+                    sats: 50_000,
+                    height,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        m.node.auto_complete_deposits().await;
+        assert_eq!(
+            balance(),
+            50_000_000,
+            "a late payment counted against itself"
+        );
+        return;
+    }
+    net.chain.fund(open.script_pubkey(), 50_000);
+    m.node.auto_complete_deposits().await;
+    assert_eq!(balance(), 50_000_000, "the first payment is cut short");
+    let said = || {
+        crate::node::promise_policy::SAID
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+    };
+    assert_eq!(said(), Some(1000));
+    net.mine(1, &[&m]);
+    net.chain.fund(open.script_pubkey(), 50_000);
+    m.node.auto_complete_deposits().await;
+    assert_eq!(balance(), 50_000_001, "a second takes 1 msat of the slack");
 }
