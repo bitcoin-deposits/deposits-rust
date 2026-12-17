@@ -39,7 +39,7 @@ if (process.env.LEDGERS) {
     const out = [];
     for (const id of readFileSync(process.env.LEDGERS, 'utf8').trim().split('\n')) {
       const { who, why, ms } = await read(page, id);
-      const heap = await page.evaluate(() => Math.round(performance.memory.usedJSHeapSize / 1e6));
+      const heap = await page.evaluate(() => Math.round((performance.memory?.usedJSHeapSize ?? 0) / 1e6));
       out.push(`${id.slice(0, 16)} ${who ? `${who.operator} ${who.members.map(m => m.slice(0, 10)).sort().join(',')}` : `UNREAD ${why}`} ${ms} ms ${heap} MB`);
       writeFileSync(process.env.OUT, out.join('\n') + '\n');
     }

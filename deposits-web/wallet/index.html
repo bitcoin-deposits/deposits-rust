@@ -1143,6 +1143,17 @@ let pendingRequests = new Map(); // eventId -> {resolve, reject, timeout}
 window._ledgerRelays = {};
 let cachedBlockHeight = 0; // updated during sync
 
+// DEP-05 §Operation expiry window: the block up to which an operation signed now holds. A ledger takes
+// none whose expiry is further off than its quorum's window (1,008 blocks by default).
+async function opExpiryNow() {
+  if (!cachedBlockHeight) await syncAll();
+  if (!cachedBlockHeight) {
+    log('Block height unknown: nothing signed. Refresh the balances and try again.', 'error');
+    throw new Error('block height unknown');
+  }
+  return cachedBlockHeight + 144;
+}
+
 function saveState() {
   const s = {
     seed: bytesToHex(state.seed),
@@ -1960,14 +1971,10 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
     ['action', action],
   ];
 
-  // Gift-wrap the request if we know the operator's pubkey.
-  //
-  // Encrypt to the daemon's *delegate* Nostr pubkey when present
-  // (DEP-04 §Operator → Delegate Delegation): the daemon decrypts
-  // inbound NIP-04 with its delegate secret, while the operator
-  // pubkey stays inside the signer. Fall back to operator_pubkey
-  // for advertisements from older daemons that don't carry a
-  // delegate field.
+  // Gift-wrap the request to the *delegate* Nostr pubkey the operator's advertisement names
+  // (DEP-04 §Operator → Delegate Delegation): the daemon decrypts inbound NIP-04 with its
+  // delegate secret. An operator that names none may read no wrapped request (cl-deposits does
+  // not) and gets it in the clear, as from the command-line wallets.
   const who = await ledgerResponders(ledgerId);
   if (!who && !WALLET_QUESTIONS.includes(action)) {
     throw new Error(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED: ${window._ledgerUnverified[ledgerId]}. ${action} not sent.`);
@@ -1975,15 +1982,11 @@ async function sendRequest(ledgerId, action, params, timeoutMs = 30000) {
   if (!who) log(`Ledger ${ledgerId.slice(0, 12)}... is UNVERIFIED (${window._ledgerUnverified[ledgerId]}): the answer to ${action} is whoever's that sends one`, 'error');
   // The operator's own advertisement; for an unverified ledger, whatever one was discovered.
   const ad = who ? who.ad : (window._discoveredAds || {})[ledgerId];
-  const operatorPubkey = who ? who.operator : ad?.operator_pubkey;
-  const messagingPubkey = (ad?.delegate_pubkey && ad.delegate_pubkey.length > 0)
-    ? ad.delegate_pubkey
-    : operatorPubkey;
+  const messagingPubkey = ad?.delegate_pubkey || null;
   let event;
   if (messagingPubkey) {
     event = await giftWrap(nostrKey, messagingPubkey, 20101, content, tags);
   } else {
-    // Fallback to plaintext (pre-discovery or no ad)
     event = await createEvent(nostrKey, 20101, content, tags);
   }
 
@@ -2950,7 +2953,7 @@ window.doAutoSpread = async function() {
       const pubkey = getCompressedPubkey(secretKey);
       const depositId = computeDepositId(pubkey);
       const opNonce = dep17.freshOpNonce();
-      const opExpiry = 0xffffffff;
+      const opExpiry = await opExpiryNow();
       const witness = dep17.signOpAsWitness(
         dep17.buildInvoiceLockOp({
           deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -3048,7 +3051,7 @@ window.doRebalance = async function() {
       const pubkey = getCompressedPubkey(secretKey);
       const depositId = computeDepositId(pubkey);
       const opNonce = dep17.freshOpNonce();
-      const opExpiry = 0xffffffff;
+      const opExpiry = await opExpiryNow();
       const witness = dep17.signOpAsWitness(
         dep17.buildInvoiceLockOp({
           deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -3408,7 +3411,7 @@ window.doWalletTransfer = async function() {
   const transferId = new Uint8Array(32);
   crypto.getRandomValues(transferId);
   const opNonce = dep17.freshOpNonce();
-  const opExpiry = 0xffffffff;
+  const opExpiry = await opExpiryNow();
 
   const witness = dep17.signOpAsWitness(
     dep17.buildTransferLockOp({
@@ -3680,7 +3683,7 @@ window.doWalletPayInvoice = async function() {
     const pubkey = getCompressedPubkey(secretKey);
     const depositId = computeDepositId(pubkey);
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = await opExpiryNow();
     const witness = dep17.signOpAsWitness(
       dep17.buildInvoiceLockOp({
         deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -3731,7 +3734,7 @@ window.doWalletWithdraw = async function() {
     crypto.getRandomValues(withdrawalId);
     const feeSats = 500;
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = await opExpiryNow();
     const witness = dep17.signOpAsWitness(
       dep17.buildOnchainLockOp({
         deposit_id: depositId,
@@ -4244,7 +4247,7 @@ window.doWithdraw = async function() {
     crypto.getRandomValues(withdrawalId);
     const feeSats = 500;
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = await opExpiryNow();
 
     const witness = dep17.signOpAsWitness(
       dep17.buildOnchainLockOp({
@@ -4487,7 +4490,7 @@ window.doPayInvoiceSubmit = async function() {
     const depositId = computeDepositId(pubkey);
 
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = await opExpiryNow();
     const witness = dep17.signOpAsWitness(
       dep17.buildInvoiceLockOp({
         deposit_id: depositId, amount_msats: amountMsat, payment_id: paymentHash,
@@ -4639,7 +4642,7 @@ window.doTransferLock = async function() {
     const transferId = new Uint8Array(32);
     crypto.getRandomValues(transferId);
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = await opExpiryNow();
 
     const witness = dep17.signOpAsWitness(
       dep17.buildTransferLockOp({
@@ -4903,7 +4906,7 @@ window.doRoutedTransfer = async function() {
       : 2000; // fallback: 2 sats
 
     const opNonce = dep17.freshOpNonce();
-    const opExpiry = 0xffffffff;
+    const opExpiry = await opExpiryNow();
     const agentDepositId = hexToBytes(agentDepositIdHex);
     const witness = dep17.signOpAsWitness(
       dep17.buildTransferLockOp({
@@ -5214,7 +5217,7 @@ async function bridgePayInvoice(deposit, bolt11, bridge) {
   const transferId = new Uint8Array(32);
   crypto.getRandomValues(transferId);
   const opNonce = dep17.freshOpNonce();
-  const opExpiry = 0xffffffff;
+  const opExpiry = await opExpiryNow();
 
   const witness = dep17.signOpAsWitness(
     dep17.buildTransferLockOp({
