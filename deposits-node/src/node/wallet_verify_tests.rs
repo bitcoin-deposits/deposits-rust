@@ -2019,21 +2019,43 @@ fn recorded_events(path: &str, take: usize) -> (String, Vec<(u64, String, String
     (id, events)
 }
 
-/// A relay of those events alone: at most 500 an answer, by `#d`, `#n`, `since` and `until`.
+/// A relay of those events: at most 500 an answer, by `#d`, and by `#n` or `since` and `until`. What
+/// is published to it is found by `#n`.
 async fn serve_recorded(
     addr: &str,
     ledgers: std::sync::Arc<std::collections::HashMap<String, Vec<(u64, String, String)>>>,
 ) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as Ws;
+    // where each sequence is, and what was published since
+    let mut places: std::collections::HashMap<(&str, &str), Vec<usize>> = Default::default();
+    for (id, events) in ledgers.iter() {
+        for (i, e) in events.iter().enumerate() {
+            places.entry((id, &e.1)).or_default().push(i);
+        }
+    }
+    let places: std::collections::HashMap<(String, String), Vec<usize>> = places
+        .into_iter()
+        .map(|((id, seq), at)| ((id.to_string(), seq.to_string()), at))
+        .collect();
+    let places = std::sync::Arc::new(places);
+    let later = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     while let Ok((tcp, _)) = listener.accept().await {
-        let ledgers = ledgers.clone();
+        let (ledgers, places, later) = (ledgers.clone(), places.clone(), later.clone());
         tokio::spawn(async move {
             let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
             while let Some(Ok(m)) = ws.next().await {
                 let Ws::Text(text) = m else { continue };
                 let m: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                if m[0] == "EVENT" {
+                    println!("took {}", m[1]["tags"]);
+                    let ok = format!("[\"OK\",{},true,\"\"]", m[1]["id"]);
+                    later.lock().unwrap().push(m[1].clone());
+                    if ws.send(Ws::Text(ok.into())).await.is_err() {
+                        return;
+                    }
+                }
                 if m[0] != "REQ" {
                     continue;
                 }
@@ -2042,11 +2064,23 @@ async fn serve_recorded(
                     let from = events.partition_point(|e| e.0 < f["since"].as_u64().unwrap_or(0));
                     let to = events.partition_point(|e| e.0 <= f["until"].as_u64().unwrap_or(u64::MAX));
                     let most = f["limit"].as_u64().unwrap_or(500).min(500) as usize;
-                    let seqs: Option<Vec<&str>> = f["#n"].as_array().map(|n| n.iter().filter_map(|n| n.as_str()).collect());
-                    let wanted = events[from..to.max(from)].iter().rev();
-                    let wanted = wanted.filter(|e| seqs.as_ref().is_none_or(|s| s.contains(&e.1.as_str())));
-                    for e in wanted.take(most) {
-                        let m = format!("[\"EVENT\",{},{}]", m[1], e.2);
+                    let wanted: Vec<String> = if let Some(seqs) = f["#n"].as_array() {
+                        let d = f["#d"][0].as_str().unwrap().to_string();
+                        let seqs: Vec<String> = seqs.iter().map(|n| n.as_str().unwrap().into()).collect();
+                        let at = seqs.iter().filter_map(|n| places.get(&(d.clone(), n.clone())));
+                        let old = at.flatten().map(|i| events[*i].2.clone());
+                        let later = later.lock().unwrap();
+                        let of = |e: &&serde_json::Value| {
+                            let tag = |k: &str| e["tags"].as_array().unwrap().iter().find(|t| t[0] == k).map(|t| t[1].clone());
+                            tag("d") == Some(d.clone().into()) && tag("n").is_some_and(|n| seqs.iter().any(|s| n == s.as_str()))
+                        };
+                        old.chain(later.iter().filter(of).map(|e| e.to_string())).take(most).collect()
+                    } else {
+                        let newest = events[from..to.max(from)].iter().rev().take(most);
+                        newest.map(|e| e.2.clone()).collect()
+                    };
+                    for e in wanted {
+                        let m = format!("[\"EVENT\",{},{}]", m[1], e);
                         if ws.feed(Ws::Text(m.into())).await.is_err() {
                             return;
                         }
