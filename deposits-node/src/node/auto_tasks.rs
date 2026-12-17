@@ -77,8 +77,16 @@ impl Node {
     /// offers with no scan on record, starts it at the earliest watched offer's own height; at
     /// most [`Self::OFFER_WATCH_BLOCKS_PER_PASS`] blocks a pass. A scanned block the chain no
     /// longer has is a reorganisation: the scan goes back to the fork. A payment whose credit
-    /// failed is kept and tried again at each new block, without holding the scan back.
+    /// failed is kept and tried again at each new block, without holding the scan back. A block is
+    /// read once it is [`Self::deposit_depth`] deep (DEP-10 §Depth), so nothing is noted of a
+    /// payment that a shallower reorganisation may still take back.
     pub async fn auto_complete_deposits(&self) {
+        self.watch_offers(false).await
+    }
+
+    /// One pass of the watch. `again`: what could not be credited is tried again now, though the
+    /// tip has not moved, and a pass already running is waited for.
+    pub(crate) async fn watch_offers(&self, again: bool) {
         // The tip, and nothing else of the wallet: the payments are read from the chain backend.
         if let Err(e) = self.wallet.sync_block_height() {
             tracing::warn!("Chain tip not read in auto_complete_deposits: {}", e);
@@ -92,7 +100,15 @@ impl Node {
             return self.auto_complete_deposits_by_script(tip).await;
         }
         // One pass at a time for this node: the main loop and an inbound nudge both come here.
-        let Some(_pass) = OfferWatchPass::begin(&self.data_dir) else {
+        let mut pass = OfferWatchPass::begin(&self.data_dir);
+        for _ in 0..if again { 100 } else { 0 } {
+            if pass.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            pass = OfferWatchPass::begin(&self.data_dir);
+        }
+        let Some(_pass) = pass else {
             return;
         };
         let mut st = self.load_offer_watch();
@@ -140,7 +156,7 @@ impl Node {
         }
 
         // What an earlier pass read and could not credit.
-        if !st.owed.is_empty() && st.tried_at != Some(tip) {
+        if !st.owed.is_empty() && (again || st.tried_at != Some(tip)) {
             st.tried_at = Some(tip);
             dirty = true;
             for p in std::mem::take(&mut st.owed) {
@@ -182,7 +198,8 @@ impl Node {
                 .min()
                 .unwrap_or(tip);
             let from = st.scanned.map_or(first_made, |s| (s + 1).max(first_made));
-            let to = tip.min(from.saturating_add(Self::OFFER_WATCH_BLOCKS_PER_PASS - 1));
+            let deep = (tip + 1).saturating_sub(self.deposit_depth());
+            let to = deep.min(from.saturating_add(Self::OFFER_WATCH_BLOCKS_PER_PASS - 1));
             for h in from..=to {
                 let block = match backend.block_outputs(h) {
                     Ok(b) => b,

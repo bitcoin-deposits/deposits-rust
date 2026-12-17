@@ -13,8 +13,8 @@
 //! Valid means: the text is in the descriptor character set, every 66-hex-digit
 //! word is a compressed secp256k1 key and no word is 130 hex digits (an
 //! uncompressed key), it parses, no `with(...)` name is bound twice, it passes
-//! admission (polarity, every name resolves, depth), and every `thresh(k, ...)`
-//! has `1 <= k <= n`. Capability is not part of validity: it is the operator's
+//! admission (polarity, every name resolves, depth), every count is one a u32 holds,
+//! and every `thresh(k, ...)` has `1 <= k <= n`. Capability is not part of validity: it is the operator's
 //! own advertisement, which a judge of the ledger cannot see.
 
 use core::str::FromStr;
@@ -69,6 +69,25 @@ pub fn descriptor_violation(text: &str) -> Option<String> {
         let mut j = i;
         while j < b.len() && is_ws(b[j]) {
             j += 1;
+        }
+        // A count is 0 to 2^32 - 1. The parser keeps the low bits of any other: `multi(2^64 + 1, ..)`
+        // was one signature here and one no number of keys could reach in cl-deposits.
+        if matches!(w, "thresh" | "multi" | "pk_threshold" | "price_schema")
+            && j < b.len()
+            && b[j] == b'('
+        {
+            let mut n = j + 1;
+            while n < b.len() && is_ws(b[n]) {
+                n += 1;
+            }
+            let end = (n..b.len())
+                .find(|&e| !(b[e].is_ascii_digit() || (e == n && b[e] == b'-')))
+                .unwrap_or(b.len());
+            let count = &text[n..end];
+            let holds = |n: i128| u32::try_from(n).is_ok(); // `-0` is 0, as the parser has it
+            if !count.is_empty() && !count.parse::<i128>().is_ok_and(holds) {
+                return Some(format!("`{w}` takes a count of 0 to 2^32 - 1"));
+            }
         }
         if j < b.len() && b[j] == b'=' {
             bindings += 1;

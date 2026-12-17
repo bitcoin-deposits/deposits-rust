@@ -105,7 +105,7 @@ pub(super) fn funded(c: &mut Chain, quorum: &[&Keypair]) {
 }
 
 /// What the cosigner `m` answers the operator asking it to cosign `op` next on `c`.
-async fn cosign(m: &super::test_net::TestNode, c: &Chain, op: &Op) -> Result<(), String> {
+pub(super) async fn cosign(m: &super::test_net::TestNode, c: &Chain, op: &Op) -> Result<(), String> {
     let mut next = c.clone();
     next.push(&kp(OP), op.clone(), H, &[]);
     let u = last(&next);
