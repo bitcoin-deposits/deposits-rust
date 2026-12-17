@@ -846,7 +846,7 @@ fn update_acceptance_vector() {
         SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
     };
     let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() >= 24);
+    assert!(cases.len() >= 27);
     for c in cases {
         let chain = v["chains"][c["after"].as_str().unwrap()]
             .as_array()
@@ -1009,6 +1009,25 @@ async fn write_update_acceptance_vector() {
         ("on a member's fork, with no cosignature", "fork", adds(&fork, &ms[1], 1101, &[])),
         ("on a member's fork, cosigned by another member", "fork", adds(&fork, &ms[1], 1101, &[&ms[0]])),
     ]).collect::<Vec<_>>();
+    // What one implementation read and the other did not: cosigned, it split their replicas.
+    let of_bytes = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut f = active.clone();
+        let mut message = add(&f, &kp(OP), &kp(50), &"ab".repeat(32), None).tlv_encode();
+        change(&mut message);
+        f.push_bytes(&kp(OP), message, 30, &[&ms[0], &ms[1]]);
+        last(&f)
+    };
+    let record = |t: u16| [&[0xfd][..], &t.to_be_bytes(), &[1, b'x']].concat();
+    let not_a_point = |m: &mut Vec<u8>| {
+        let key = kp(50).public_key().serialize();
+        let at = m.windows(33).position(|w| w == key).unwrap();
+        m[at + 1..at + 33].fill(0xff);
+    };
+    let cases = cases.into_iter().chain([
+        ("cosigned, its operation with an unknown odd type", "active", of_bytes(&|m| m.extend(record(9999)))),
+        ("cosigned, its operation with an unknown even type", "active", of_bytes(&|m| m.extend(record(9998)))),
+        ("cosigned, its operation naming a key that is no point", "active", of_bytes(&not_a_point)),
+    ]).collect::<Vec<_>>();
     let hexes = |us: &[SignedLedgerUpdate]| -> Vec<String> {
         us.iter().map(|u| hex::encode(u.tlv_encode())).collect()
     };
@@ -1037,6 +1056,39 @@ async fn write_update_acceptance_vector() {
         "/tests/vectors/update_acceptance.json"
     );
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}
+
+/// The vector's last cases, live: the operator publishes an update its quorum cosigned whose
+/// operation does not decode, and one that follows it. A member takes neither and stays where it
+/// was. Before both decoders were strict, deposits-rust followed the one with an unknown even type
+/// and cl-deposits the one with a key that is no point, and each refused the other's: one ledger,
+/// two tips.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operation_that_does_not_decode_moves_no_replica() {
+    for (even, taken) in [(false, true), (true, false)] {
+        let net = TestNet::new(100).await;
+        let (mut m, mut c) = member(&net, 3, 0).await;
+        m.start().await;
+        let mut message = super::reader_poison_tests::open(50).tlv_encode();
+        message.extend([0xfd, 0x27, 0x0f - even as u8, 1, b'x']);
+        let before = c.updates.len() as u64;
+        c.push_bytes(&kp(OP), message, 100, &[&kp(11), &kp(12)]);
+        let op = super::reader_poison_tests::open(51);
+        c.push(&kp(OP), op, 100, &[&kp(11), &kp(12)]);
+        let p = publisher(&net).await;
+        for u in &c.updates[before as usize..] {
+            p.broadcast_ledger_update(u).await.unwrap();
+        }
+        let seq = || {
+            let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+            let s = l.read().unwrap().state.sequence;
+            s
+        };
+        assert_eq!(until(6, || seq() == before + 1).await, taken, "even: {even}");
+        if !taken {
+            assert_eq!(seq(), before - 1, "it stays at the last it could read");
+        }
+    }
 }
 
 /// A catch-up goes on from the pages an earlier one left when its time ran out, and ends where one

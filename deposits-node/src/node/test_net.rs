@@ -719,10 +719,21 @@ impl Chain {
 
     /// Append `op` at `height`, signed by `by` and cosigned by `cosigners`.
     pub fn push(&mut self, by: &Keypair, op: LedgerOperation, height: u32, cosigners: &[&Keypair]) {
+        self.push_bytes(by, op.tlv_encode(), height, cosigners)
+    }
+
+    /// [`Self::push`] of a message as it stands, an operation or not.
+    pub fn push_bytes(
+        &mut self,
+        by: &Keypair,
+        message: Vec<u8>,
+        height: u32,
+        cosigners: &[&Keypair],
+    ) {
         let secp = Secp256k1::new();
         let mut u = SignedLedgerUpdate {
-            message: op.tlv_encode(),
-            message_type: op.message_type(),
+            message_type: LedgerOperation::message_type_from_bytes(&message),
+            message,
             operator_id: by.public_key(),
             ledger_id: self.id,
             sequence_number: self.updates.last().map_or(0, |u| u.sequence_number + 1),
