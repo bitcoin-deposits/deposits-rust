@@ -597,7 +597,7 @@ impl ChainBackend for BitcoindRpcBackend {
         // avoids depending on the verbose JSON's field shapes.
         //
         // Mempool-only spends are NOT found (we don't trawl getrawmempool
-        // — unbounded on mainnet). For the forfeit-sweep caller this is
+        // — unbounded on mainnet). Here this is
         // fine: the claim TX it hunts for is necessarily older than the
         // CSV delay, hence confirmed.
         let tip = self.get_tip_height()?;

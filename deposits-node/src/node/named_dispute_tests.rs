@@ -1705,12 +1705,10 @@ fn resigned_as(s: &Spread, tx: &Transaction, change: impl Fn(&mut Transaction)) 
     theft
 }
 
-/// DEP-06 §"Arm-and-reveal forfeiture" has a punitive confiscation pay each armer a share, and
-/// `recovery confiscate` builds one. No node does, and no judge reads one: whoever signs it is convicted.
-/// At the tier where one signature is enough, that command needs nobody else's.
+/// A punitive confiscation that pays each armer a share of the remainder, as earlier drafts had it and a
+/// command once built: no judge reads one, and whoever signs it is convicted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_confiscation_that_pays_armer_shares_convicts_its_signers() {
-    use deposits_core::tapscript_reserves::build_armer_share_output;
     let s = Spread::new().await;
     for i in 0..3 {
         s.dispute(i, s.tip).await;
@@ -1725,12 +1723,12 @@ async fn a_confiscation_that_pays_armer_shares_convicts_its_signers() {
         t.output.truncate(1);
         t.output[0].value = owed;
         for (_, p) in &ctx.participants {
+            let secp = bitcoin::secp256k1::Secp256k1::new();
             let net = bitcoin::Network::Regtest;
-            let (voters, of) = (&ctx.recovery_voters, ctx.recovery_threshold);
-            let o = build_armer_share_output(&p.pubkey, &p.commitment_hash, voters, of, net).unwrap();
+            let to = bitcoin::Address::p2tr(&secp, p.pubkey, None, net);
             t.output.push(bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(each),
-                script_pubkey: o.script_pubkey(),
+                script_pubkey: to.script_pubkey(),
             });
         }
     };

@@ -89,7 +89,6 @@ pub(crate) const REQUESTS: &[(&str, Caller, About)] = {
         ("rotation_sign", Evidence, Any),
         ("acquisition_sign", Evidence, Any),
         ("confiscation_sign", Evidence, Any),
-        ("forfeit_sweep_sign", Evidence, Any),
         ("lottery_subset_attest", Evidence, Any),
         ("lottery_rearm_sign", Evidence, Any),
         ("cooperative_refund_sign", Evidence, Held),

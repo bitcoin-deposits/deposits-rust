@@ -144,7 +144,7 @@ pub trait ChainBackend: Send + Sync {
     }
 
     /// Find the transaction that SPENDS `outpoint`, if the backend can
-    /// see one. Used by the forfeit-sweep flow to locate the lottery
+    /// see one. Used to locate the lottery
     /// claim TX (the spender of the confiscation TX's vout 0) so the
     /// revealer set can be extracted from its witness.
     ///

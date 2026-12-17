@@ -185,7 +185,6 @@ impl Node {
             "exit_cancel" => self.process_exit_request(&request, true).await,
             "transfer_complete" => self.process_transfer_complete_request(&request).await,
             "confiscation_sign" => self.process_confiscation_sign_request(&request).await,
-            "forfeit_sweep_sign" => self.process_forfeit_sweep_sign_request(&request).await,
             "lottery_subset_attest" => self.process_lottery_subset_attest_request(&request).await,
             "lottery_rearm_sign" => self.process_lottery_rearm_sign_request(&request).await,
             "rotation_sign" => self.process_rotation_sign_request(&request).await,

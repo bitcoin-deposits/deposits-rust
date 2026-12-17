@@ -7,7 +7,7 @@ use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use bitcoin::Network;
 use deposits_core::tapscript_reserves::{
-    build_armer_share_output, LotteryOutput, LotteryParticipant, LotteryScriptBuilder,
+    LotteryOutput, LotteryParticipant, LotteryScriptBuilder,
 };
 
 fn xonly(seed: u8) -> bitcoin::secp256k1::XOnlyPublicKey {
@@ -128,9 +128,6 @@ fn render() -> String {
             ));
         }
     }
-    let share =
-        build_armer_share_output(&xonly(1), &[1u8; 20], &voters, 2, Network::Signet).unwrap();
-    lines.push(format!("VEC armer_share={}", share.address));
     lines.join("\n") + "\n"
 }
 
