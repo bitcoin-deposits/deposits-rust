@@ -315,7 +315,7 @@ async fn a_cheating_custodians_confiscation_is_rebuilt() {
     for (name, ups, tip) in
         [("then", f.then("dispute"), landed), ("later", f.all.clone(), u32::MAX - 1)]
     {
-        let scope = super::confiscation_rebuild::before_custody_left(&ups, &tx).into_owned();
+        let scope = super::confiscation_rebuild::before_custody_left(&ups, &tx, Some(landed)).into_owned();
         let grounds = judge.node.grounds_verdicts(&scope).await;
         let rebuild = |t: &Transaction| {
             rebuild_arm_set(&f.at(tip), &lid, &ups, Network::Signet, t, Some(landed), &grounds)
