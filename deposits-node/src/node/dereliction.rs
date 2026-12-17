@@ -233,16 +233,37 @@ impl crate::Node {
             if members.is_empty() {
                 continue;
             }
-            let updates = self
+            let mut updates = self
                 .fetch_all_ledger_updates_paginated(&faulted_ledger_id)
                 .await;
             // In this dispute: what a member did in one the ledger has left behind is no answer.
-            let current: Vec<SignedLedgerUpdate> = updates
+            let acting = |updates: &[SignedLedgerUpdate]| {
+                let current: Vec<SignedLedgerUpdate> = updates
+                    .iter()
+                    .filter(|u| custody_start == 0 || u.sequence_number > custody_start)
+                    .cloned()
+                    .collect();
+                collect_acting_members(&current)
+            };
+            // That read may have been cut short. Those it does not show are asked for by name, to
+            // the end: a member whose DisputeEnter we did not get to did not sit idle.
+            let shown = acting(&updates);
+            let silent: Vec<[u8; 32]> = members
                 .iter()
-                .filter(|u| custody_start == 0 || u.sequence_number > custody_start)
-                .cloned()
+                .filter(|m| m.pubkey != self.node_id && !shown.contains(&m.pubkey))
+                .map(|m| m.pubkey.x_only_public_key().0.serialize())
                 .collect();
-            let acted = collect_acting_members(&current);
+            match self.nostr.fetch_dispute_acts(&faulted_ledger_id, &silent).await {
+                Ok(acts) => {
+                    let seen: HashSet<[u8; 32]> = updates.iter().map(|u| u.chain_hash()).collect();
+                    updates.extend(acts.into_iter().filter(|u| !seen.contains(&u.chain_hash())));
+                }
+                Err(e) => {
+                    tracing::warn!("who acted on {}: {}; asking again", faulted_ledger_id, e);
+                    continue;
+                }
+            }
+            let acted = acting(&updates);
             let mut all = chain.clone();
             all.extend(updates.iter().cloned());
             let hash_hex = hex::encode(watch.original.proof_hash());

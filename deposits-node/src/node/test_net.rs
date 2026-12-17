@@ -454,6 +454,11 @@ pub(crate) async fn spawn_relay() -> String {
 
 /// A relay that holds `events` already.
 pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
+    spawn_slow_relay(events, u64::MAX).await
+}
+
+/// One that holds `events` and sends `rate` bytes a second on each connection.
+pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
@@ -498,7 +503,7 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
                                                 .filter(|e| f.match_event(e)).collect();
                                             if let Some(n) = f.limit {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
-                                                hits.truncate(n);
+                                                hits.truncate(n.min(500)); // and none gives more
                                             }
                                             take.extend(hits.into_iter().map(|e| e.id));
                                         }
@@ -506,6 +511,10 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
                                     };
                                     for e in had {
                                         let m = RelayMessage::event(subscription_id.clone(), e);
+                                        let wait = m.as_json().len() as u64 * 1000 / rate;
+                                        if wait > 0 {
+                                            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                                        }
                                         if out.send(Ws::Text(m.as_json().into())).await.is_err() { return }
                                     }
                                     let eose = RelayMessage::eose(subscription_id.clone());
