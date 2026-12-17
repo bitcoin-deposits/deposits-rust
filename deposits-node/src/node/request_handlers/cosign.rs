@@ -1357,9 +1357,12 @@ impl Node {
                         };
                         let judged = match held {
                             Some((history, state)) => {
-                                let history =
-                                    self.handler.complete_history(&request.ledger_id, history);
-                                self.check_new_vault(&operation, &state, &history)
+                                self.check_new_vault_of(
+                                    &request.ledger_id,
+                                    &operation,
+                                    &state,
+                                    history,
+                                )
                             }
                             None => Err("not yet: no replica of this ledger".into()),
                         };

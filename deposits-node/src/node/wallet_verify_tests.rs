@@ -1340,7 +1340,7 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
             };
             us.iter().map(one).collect()
         };
-        let kept = |u: &&SignedLedgerUpdate| matches!(u.message[2], 1 | 12 | 54..=57) || **u == held[0];
+        let kept = |u: &&SignedLedgerUpdate| matches!(u.message[2], 1 | 12 | 54..=57 | 106) || **u == held[0];
         let ours: Vec<_> = c.updates.iter().filter(kept).cloned().collect();
         assert_eq!(seen(&rows), seen(&ours), "seated {seated}");
         let of = |us: &[SignedLedgerUpdate]| {

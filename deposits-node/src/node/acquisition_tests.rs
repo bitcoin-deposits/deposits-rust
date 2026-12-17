@@ -812,7 +812,8 @@ async fn cosign_refusal(w: &World, op: &LedgerOperation) -> Option<String> {
         "content_hash_hex": hex::encode(u.content_hash),
         "message_type": u.message_type,
     });
-    let req = request("cosign_update", &w.id, params);
+    let mut req = request("cosign_update", &w.id, params);
+    req.sender = w.w.kp.x_only_public_key().0.to_string();
     let (ok, _, e) = m.node.process_cosign_request(&req).await;
     (!ok).then(|| e.unwrap_or_default())
 }
@@ -882,6 +883,24 @@ async fn members_cosign_only_the_claims_own_vault_whole() {
     );
     let honest = drafted(&w, vault, sats);
     assert_eq!(cosign_refusal(&w, &honest).await, None);
+
+    // A ledger longer than memory, from its DisputeAcquire on: the member reads no whole log to
+    // sign (55 to 65 s of one of 2.4 GB, for a custodian that waits 30).
+    {
+        let l = w.ms[0].node.handler.ledgers.lock().unwrap()[&w.id].clone();
+        let mut l = l.write().unwrap();
+        let acquire = deposits_core::vault_spend::DISPUTE_ACQUIRE;
+        let at = |u: &deposits_core::SignedLedgerUpdate| {
+            deposits_core::vault_spend::op_is(&u.message, acquire)
+        };
+        let cut = l.history.iter().rposition(at).unwrap();
+        assert!(cut > 0);
+        l.history.drain(..cut);
+    }
+    let reads = &w.ms[0].node.handler.whole_reads;
+    let before = reads.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(cosign_refusal(&w, &honest).await, None);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), before);
 
     let change = |f: &dyn Fn(&mut LedgerOperation)| {
         let mut op = honest.clone();
@@ -1334,7 +1353,8 @@ async fn a_loser_gets_no_signature_for_a_vault_of_its_own() {
         });
         for m in ms {
             m.hold(&c);
-            let req = request("cosign_update", &w.id, params.clone());
+            let mut req = request("cosign_update", &w.id, params.clone());
+            req.sender = thief.kp.x_only_public_key().0.to_string();
             let (ok, _, e) = m.node.process_cosign_request(&req).await;
             let e = e.unwrap_or_default();
             assert!(!ok && e.contains("does not bind") && e.contains(why), "{e}");
@@ -1938,7 +1958,8 @@ async fn a_rotation_goes_into_the_declared_quorums_vault() {
             "content_hash_hex": hex::encode(u.content_hash),
             "message_type": u.message_type,
         });
-        let req = request("cosign_update", &id, params);
+        let mut req = request("cosign_update", &id, params);
+        req.sender = op.x_only_public_key().0.to_string();
         let cosign = m.node.process_cosign_request(&req).await.2.unwrap();
         let tx = net.chain.get_tx(&c_vault(&c)).unwrap().unwrap();
         let params = serde_json::json!({

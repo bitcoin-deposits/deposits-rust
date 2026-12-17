@@ -135,10 +135,11 @@ impl StateRowStrip {
 /// (`DepositsHandler::read_persisted_quorum_begins_at`).
 pub(crate) const QUORUM_BEGIN_ROW_MARK: &str = "\"message\":[0,1,12,";
 
-/// Whether an operation says whose a ledger is or which vault it has: `LedgerOpen`, `QuorumBegin`,
-/// and a dispute's (`DisputeEnter`, `DisputeAcquire`, `DisputeYield`, `DisputeArmed`).
+/// Whether an operation says whose a ledger is, which vault it has or what a confiscation owes:
+/// `LedgerOpen`, `QuorumBegin`, a dispute's (`DisputeEnter`, `DisputeAcquire`, `DisputeYield`,
+/// `DisputeArmed`) and its `ObligationRecord`s.
 fn is_custody_row(message: &[u8]) -> bool {
-    matches!(message, [0, 1, 1 | 12 | 54..=57, ..])
+    matches!(message, [0, 1, 1 | 12 | 54..=57 | 106, ..])
 }
 
 /// [`is_custody_row`] of a persisted `Update` row (see [`QUORUM_BEGIN_ROW_MARK`]).
@@ -146,7 +147,7 @@ fn is_custody_line(line: &str) -> bool {
     const MARK: &str = "\"message\":[0,1,";
     line.find(MARK).is_some_and(|at| {
         let rest = &line[at + MARK.len()..];
-        ["1,", "12,", "54,", "55,", "56,", "57,"].iter().any(|t| rest.starts_with(t))
+        ["1,", "12,", "54,", "55,", "56,", "57,", "106,"].iter().any(|t| rest.starts_with(t))
     })
 }
 
@@ -415,6 +416,9 @@ pub struct DepositsHandler {
     /// [`Self::custody_rows_held`]'s memory: per ledger longer than the in-memory history, every
     /// `QuorumBegin` below the sequence named, read from the disk log once.
     old_custody_rows: Mutex<HashMap<String, (u64, Vec<SignedLedgerUpdate>)>>,
+    /// How often [`Self::complete_history`] parsed a log.
+    #[cfg(test)]
+    pub(crate) whole_reads: std::sync::atomic::AtomicUsize,
     /// Rung-0 txids of recorded rotations a rung of which has the confirmations a QuorumBegin's
     /// spend is asked for (executed, for good).
     pub executed_rotations: Mutex<std::collections::HashSet<bitcoin::Txid>>,
@@ -682,6 +686,8 @@ impl DepositsHandler {
             rung_signatures: Mutex::new(HashMap::new()),
             latest_quorum_begins: Mutex::new(HashMap::new()),
             old_custody_rows: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            whole_reads: Default::default(),
             executed_rotations: Mutex::new(std::collections::HashSet::new()),
             rotation_backoff: Mutex::new(HashMap::new()),
             republished_for_refusal: Mutex::new(HashMap::new()),
@@ -2211,6 +2217,8 @@ impl DepositsHandler {
         if first == 0 {
             return history;
         }
+        #[cfg(test)]
+        self.whole_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self.read_persisted_history_prefix(ledger_id, first) {
             Some(mut older) => {
                 older.retain(|u| u.sequence_number < first);
