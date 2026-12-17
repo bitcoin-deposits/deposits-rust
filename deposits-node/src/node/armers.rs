@@ -721,9 +721,21 @@ pub fn required_sats(
         .ok_or_else(|| "QuorumBegin reserves were zero".to_string())
 }
 
-/// Why a pledge fails the cut, or `None` if it passes.
+/// Whether `script` is `key`'s own address: its P2WPKH, or its x-only key's P2TR key path with no
+/// script tree (BIP-86). An armer pledges a coin it can spend without anybody else (DEP-03
+/// §Eligibility snapshot).
+pub fn own_address(key: &PublicKey, script: &bitcoin::Script) -> bool {
+    let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+    let wpkh = bitcoin::CompressedPublicKey(*key).wpubkey_hash();
+    *script == *bitcoin::ScriptBuf::new_p2wpkh(&wpkh)
+        || *script == *bitcoin::ScriptBuf::new_p2tr(&secp, key.x_only_public_key().0, None)
+}
+
+/// Why a pledge fails the cut, or `None` if it passes; `key`, its armer, whose own address it must
+/// be at, when that is asked.
 pub fn pledge_failure(
     chain: &dyn ChainBackend,
+    key: Option<&PublicKey>,
     rc: &ReplacementCollateral,
     snapshot: u32,
     required: u64,
@@ -735,20 +747,21 @@ pub fn pledge_failure(
         )));
     }
     let txid = Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array(rc.txid));
-    let key = (txid, rc.vout, rc.amount, snapshot);
-    if let Some(v) = cache().lock().unwrap().get(&key) {
+    let cached = (key.copied(), txid, rc.vout, rc.amount, snapshot);
+    if let Some(v) = cache().lock().unwrap().get(&cached) {
         return Ok(v.clone());
     }
-    let verdict = pledge_failure_uncached(chain, txid, rc, snapshot)?;
+    let verdict = pledge_failure_uncached(chain, key, txid, rc, snapshot)?;
     let tip = chain.get_tip_height().map_err(|e| e.to_string())?;
     if tip >= snapshot.saturating_add(BURIED) {
-        cache().lock().unwrap().insert(key, verdict.clone());
+        cache().lock().unwrap().insert(cached, verdict.clone());
     }
     Ok(verdict)
 }
 
 fn pledge_failure_uncached(
     chain: &dyn ChainBackend,
+    key: Option<&PublicKey>,
     txid: Txid,
     rc: &ReplacementCollateral,
     snapshot: u32,
@@ -779,6 +792,9 @@ fn pledge_failure_uncached(
             rc.amount
         )));
     }
+    if key.is_some_and(|k| !own_address(k, &output.script_pubkey)) {
+        return Ok(Some("pledge is not at the armer's own address".into()));
+    }
     let outpoint = OutPoint::new(txid, rc.vout);
     // Only blocks created..=snapshot decide it, a fixed range: walking to the
     // tip grew every block and starved the lottery claim's 10 s periodic.
@@ -794,7 +810,7 @@ fn pledge_failure_uncached(
     }
 }
 
-type VerdictKey = (Txid, u32, u64, u32);
+type VerdictKey = (Option<PublicKey>, Txid, u32, u64, u32);
 
 fn cache() -> &'static Mutex<HashMap<VerdictKey, Option<String>>> {
     static CACHE: OnceLock<Mutex<HashMap<VerdictKey, Option<String>>>> = OnceLock::new();
@@ -807,21 +823,24 @@ pub fn split(
     armers: Vec<Armer>,
     required: u64,
 ) -> Result<ArmerSet, String> {
-    split_at(chain, armers, required, None)
+    split_at(chain, armers, required, None, false)
 }
 
 /// [`split`] once the confiscation has confirmed in block `confiscated_at`: an arm above it
-/// does not count (DEP-03 "When the set is final"); it neither moves E nor joins.
+/// does not count (DEP-03 "When the set is final"); it neither moves E nor joins. `any_script`: the
+/// reading a judge keeps of earlier rulesets, with any coin as a pledge ([`GroundsVerdicts::members_lottery`]).
 pub fn split_at(
     chain: &dyn ChainBackend,
     armers: Vec<Armer>,
     required: u64,
     confiscated_at: Option<u32>,
+    any_script: bool,
 ) -> Result<ArmerSet, String> {
-    let armers: Vec<Armer> = armers
+    let mut armers: Vec<Armer> = armers
         .into_iter()
         .filter(|a| confiscated_at.is_none_or(|c| a.arm_height <= c))
         .collect();
+    armers.sort_by_key(|a| (a.xonly().serialize(), a.key.serialize()));
     let snapshot = snapshot_height(&armers);
     let mut set = ArmerSet {
         snapshot,
@@ -831,7 +850,14 @@ pub fn split_at(
     for a in armers {
         let failure = match &a.collateral {
             None => Some("declared no replacement collateral".to_string()),
-            Some(rc) => pledge_failure(chain, rc, snapshot, required)?,
+            // One key, one share: a quorum that seats both parities of a key gives it one.
+            Some(_) if !any_script && set.participants.iter().any(|p| p.xonly() == a.xonly()) => {
+                Some("its key is in the lottery already".to_string())
+            }
+            Some(rc) => {
+                let key = (!any_script).then_some(&a.key);
+                pledge_failure(chain, key, rc, snapshot, required)?
+            }
         };
         match failure {
             None => set.participants.push(a),
@@ -959,6 +985,7 @@ fn cut_armers(
     grounds: &GroundsVerdicts,
 ) -> Result<ArmerSet, String> {
     let required = required_sats(updates, last_valid_sequence)?;
+    let (arms, unseated) = grounds.seated(arms);
     let (armers, ungrounded) = grounds.filter(arms)?;
     // DEP-03 §Lottery: a key the dispute's own grounds convict never wins. Dropped before the
     // cut, so the lottery is the cut of a subset of the arms, which every judge already accepts.
@@ -974,7 +1001,8 @@ fn cut_armers(
     let (armers, convicted): (Vec<Armer>, Vec<Armer>) = armers
         .into_iter()
         .partition(|a| !accused.contains(&a.xonly()));
-    let mut set = split_at(chain, armers, required, confiscated_at)?;
+    let mut set = split_at(chain, armers, required, confiscated_at, false)?;
+    set.excluded.extend(unseated);
     set.excluded.extend(ungrounded);
     set.excluded.extend(
         convicted
@@ -1333,6 +1361,9 @@ pub struct GroundsVerdicts {
     /// each one's reason, verdict and the keys its proof convicts. They still give the shape and
     /// the accused, so a manifest cannot leave out the proof against its own signers.
     pub others: Vec<(String, Verdict, Vec<XOnlyPublicKey>)>,
+    /// The members the `QuorumBegin` governing at the dispute's fork point seats, as it lists them;
+    /// `None` before `strict-lottery-v8`, or with no `QuorumBegin` there.
+    pub members: Option<Vec<PublicKey>>,
 }
 
 impl GroundsVerdicts {
@@ -1369,6 +1400,7 @@ impl GroundsVerdicts {
         let lvs = dispute_last_valid_sequence(&scoped);
         let mut v = GroundsVerdicts {
             ruleset: lvs.map(|s| ruleset_at(&scoped, s)).unwrap_or_default(),
+            members: entrants(updates),
             ..Default::default()
         };
         for (k, reason, verdict) in judged {
@@ -1484,6 +1516,35 @@ impl GroundsVerdicts {
             }
         }
         out
+    }
+
+    /// The armers the disputed vault's quorum seats, and the others (DEP-03 §"Only a member's arm
+    /// counts"). Anybody can sign an arm: strangers' arms outnumbered the members' in a lottery and
+    /// took the vault (found 2026-12-16). By the key as the `QuorumBegin` lists it, its parity too:
+    /// a copy of a member's fork under the other parity is a stranger's.
+    pub fn seated(&self, armers: Vec<Armer>) -> (Vec<Armer>, Vec<(Armer, String)>) {
+        let (kept, out): (Vec<Armer>, Vec<Armer>) = armers
+            .into_iter()
+            .partition(|a| self.members.as_ref().is_none_or(|m| m.contains(&a.key)));
+        let why = "no member of the disputed vault's quorum";
+        (kept, out.into_iter().map(|a| (a, why.into())).collect())
+    }
+
+    /// Whether a judge convicts for a lottery with a stranger's arm, or a pledge not at its armer's
+    /// own address (proposed, with confirmed-vault-v10). Builders and voters refuse both under every
+    /// ruleset: their cut is one of a subset of the arms, which every judge accepts. Before it, honest
+    /// signers drew among both (13 recorded confiscations of v8 and v9 ledgers with a member their
+    /// last `QuorumBegin` left out).
+    pub fn members_lottery(&self) -> bool {
+        self.ruleset == "confirmed-vault-v10"
+    }
+
+    /// The arms a judge counts, as [`Self::members_lottery`].
+    pub fn judged_seats(&self, armers: Vec<Armer>) -> Vec<Armer> {
+        match self.members_lottery() {
+            true => self.seated(armers).0,
+            false => armers,
+        }
     }
 
     /// The armers with grounds (the cut's grounds step), and those without.
@@ -2176,22 +2237,43 @@ mod tests {
         }
     }
 
+    fn member(seed: u8) -> PublicKey {
+        let sk = bitcoin::secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
+        sk.public_key(&bitcoin::secp256k1::Secp256k1::new())
+    }
+
+    /// `key`'s own P2TR address, or with `wpkh` its P2WPKH.
+    fn script_of(key: &PublicKey, wpkh: bool) -> ScriptBuf {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let a = if wpkh {
+            let c = bitcoin::CompressedPublicKey(*key);
+            bitcoin::Address::p2wpkh(&c, bitcoin::Network::Regtest)
+        } else {
+            let x = key.x_only_public_key().0;
+            bitcoin::Address::p2tr(&secp, x, None, bitcoin::Network::Regtest)
+        };
+        a.script_pubkey()
+    }
+
+    /// A coin of member 1's.
     fn tx(value: u64, tag: u32) -> Transaction {
+        tx_to(value, tag, script_of(&member(1), false))
+    }
+
+    fn tx_to(value: u64, tag: u32, script_pubkey: ScriptBuf) -> Transaction {
         Transaction {
             version: transaction::Version::TWO,
             lock_time: absolute::LockTime::from_consensus(tag),
             input: vec![],
             output: vec![TxOut {
                 value: Amount::from_sat(value),
-                script_pubkey: ScriptBuf::new(),
+                script_pubkey,
             }],
         }
     }
 
     fn armer(seed: u8, arm_height: u32, rc: Option<ReplacementCollateral>) -> Armer {
-        let secp = bitcoin::secp256k1::Secp256k1::new();
-        let sk = bitcoin::secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
-        let key = PublicKey::from_secret_key(&secp, &sk);
+        let key = member(seed);
         Armer {
             key,
             participant: LotteryParticipant::new(key.x_only_public_key().0, [seed; 20], "t".into()),
@@ -2306,7 +2388,7 @@ mod tests {
     fn spent_short_late_or_missing_pledges_exclude_only_their_armer() {
         let mut txs = HashMap::new();
         let mut rc = |value: u64, created: u32, spent: Option<u32>, tag: u32, amount: u64| {
-            let t = tx(value, tag);
+            let t = tx_to(value, tag, script_of(&member(tag as u8), false));
             let id = t.compute_txid();
             txs.insert(id, (created, t, spent));
             Some(ReplacementCollateral {
@@ -2358,10 +2440,13 @@ mod tests {
             txs: HashMap::from([(id, (90, t, Some(135)))]),
         };
         assert_eq!(
-            pledge_failure_uncached(&before, id, &rc, 120).unwrap(),
+            pledge_failure_uncached(&before, Some(&member(1)), id, &rc, 120).unwrap(),
             None
         );
-        assert_eq!(pledge_failure_uncached(&after, id, &rc, 120).unwrap(), None);
+        assert_eq!(
+            pledge_failure_uncached(&after, Some(&member(1)), id, &rc, 120).unwrap(),
+            None
+        );
     }
     /// The eligibility cut never asks the chain about blocks past the snapshot:
     /// walking to the tip for a pledge spent after it (the winner's, by design)
@@ -2445,7 +2530,7 @@ mod tests {
             txs: HashMap::from([(id, (90, t.clone(), Some(4_000)))]),
         });
         assert_eq!(
-            pledge_failure_uncached(&spent_after, id, &rc, 120).unwrap(),
+            pledge_failure_uncached(&spent_after, Some(&member(1)), id, &rc, 120).unwrap(),
             None
         );
         assert_eq!(
@@ -2456,9 +2541,11 @@ mod tests {
             tip: 5_000,
             txs: HashMap::from([(id, (90, t, Some(110)))]),
         });
-        assert!(pledge_failure_uncached(&spent_before, id, &rc, 120)
-            .unwrap()
-            .is_some());
+        assert!(
+            pledge_failure_uncached(&spent_before, Some(&member(1)), id, &rc, 120)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             outpoint_at_snapshot(&spent_before, id, 0, 120).unwrap(),
             None
@@ -2547,7 +2634,19 @@ mod tests {
                     None
                 } else {
                     let p = &a["pledge"];
-                    let t = tx(p["value"].as_u64().unwrap(), 1000 + i as u32);
+                    // whose address the coin is at: the armer's own, unless `at` says
+                    let own = member(10 + i as u8);
+                    let script = match p["at"].as_str() {
+                        None => script_of(&own, false),
+                        Some("own p2wpkh") => script_of(&own, true),
+                        Some("another's") => script_of(&member(99), false),
+                        Some("own and another's") => {
+                            let both = [own, member(99)].map(|k| k.to_string()).join(",");
+                            ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::hash(both.as_bytes()))
+                        }
+                        Some(x) => panic!("{x}"),
+                    };
+                    let t = tx_to(p["value"].as_u64().unwrap(), 1000 + i as u32, script);
                     let id = t.compute_txid();
                     if let Some(created) = p["created"].as_u64() {
                         txs.insert(
@@ -2571,6 +2670,7 @@ mod tests {
                 armers,
                 case["required_sats"].as_u64().unwrap(),
                 case["confiscation_height"].as_u64().map(|c| c as u32),
+                false,
             )
             .unwrap();
             let mut got: Vec<String> = set

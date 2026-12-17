@@ -1,5 +1,5 @@
 {
-  "description": "DEP-03 replacement-collateral eligibility cut. E = max arm_height over armers. A participant has declared >= required, a pledge confirmed at <= E, unspent through E (spent_at null or > E), and value >= declared. Pledge null = no declaration; created null = unconfirmed.",
+  "description": "DEP-03 replacement-collateral eligibility cut. E = max arm_height over armers. A participant has declared >= required, a pledge confirmed at <= E, unspent through E (spent_at null or > E), and value >= declared. Pledge null = no declaration; created null = unconfirmed. A pledge is at its armer's own P2TR key-path address unless `at` says otherwise, and only a coin at the armer's own P2TR or P2WPKH address counts (found 2026-12-16).",
   "cases": [
     {
       "name": "veto attempt: one armer pledged a coin spent before E",
@@ -265,6 +265,62 @@
         "participants": [
           "a",
           "b"
+        ]
+      }
+    },
+    {
+      "name": "a coin that is not at the armer's own address",
+      "required_sats": 10000,
+      "armers": [
+        {
+          "id": "p2tr",
+          "arm_height": 100,
+          "declared": 50000,
+          "pledge": {
+            "created": 90,
+            "value": 50000,
+            "spent_at": null
+          }
+        },
+        {
+          "id": "p2wpkh",
+          "arm_height": 101,
+          "declared": 50000,
+          "pledge": {
+            "created": 90,
+            "value": 50000,
+            "spent_at": null,
+            "at": "own p2wpkh"
+          }
+        },
+        {
+          "id": "borrowed",
+          "arm_height": 102,
+          "declared": 50000,
+          "pledge": {
+            "created": 90,
+            "value": 50000,
+            "spent_at": null,
+            "at": "another's"
+          }
+        },
+        {
+          "id": "shared",
+          "arm_height": 103,
+          "declared": 50000,
+          "pledge": {
+            "created": 90,
+            "value": 50000,
+            "spent_at": null,
+            "at": "own and another's"
+          }
+        }
+      ],
+      "expect": {
+        "snapshot": 103,
+        "participants": [
+          "p2tr",
+          "p2wpkh"
         ]
       }
     }

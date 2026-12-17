@@ -428,6 +428,9 @@ impl Node {
                 ) else {
                     continue;
                 };
+                if view.grounds.judged_seats(named.clone()).len() != named.len() {
+                    continue;
+                }
                 let participants: Vec<LotteryParticipant> =
                     named.into_iter().map(|a| a.participant).collect();
                 if let Ok(l) = lottery_over(

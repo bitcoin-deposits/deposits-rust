@@ -1118,6 +1118,135 @@ async fn a_custodian_that_rotated_again_and_cheats_is_confiscated() {
 /// The custodian signs two updates of one sequence; its members dispute it and confiscate the vault
 /// of `qb`: that confiscation, once any judge has rebuilt it with all three armed.
 async fn cheats_and_is_confiscated(w: &World, qb: &LedgerOperation) -> bitcoin::Transaction {
+    let (tx, arms) = cheats_with(w, qb, &[]).await;
+    assert_eq!(arms.len(), 3);
+    tx
+}
+
+/// Strangers with no seat arm on a member's grounds, each pledging that member's own coin, or one of
+/// its own. They were participants: the members confiscated the operator's vault into a lottery that a
+/// stranger drew, and one signature took all of it (found 2026-12-16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_arms_win_no_vault() {
+    for own in [false, true] {
+        let w = World::new(4, 2_000_000_000, 49_000_000).await;
+        let qb = rotates_again(&w).await;
+        let strangers: Vec<(Keypair, bool)> = (180..183).map(|i| (kp(i), own)).collect();
+        let (tx, arms) = cheats_with(&w, &qb, &strangers).await;
+        let strangers: Vec<Keypair> = strangers.iter().map(|s| s.0).collect();
+        let drawn = (arms.iter()).any(|a| strangers.iter().any(|s| s.public_key() == a.key));
+        let stolen = match drawn {
+            false => None,
+            true => Some(strangers_claim(&w, &tx, &arms, &strangers).await),
+        };
+        assert_eq!(
+            (arms.len(), stolen),
+            (3, None),
+            "(arms in the lottery, sats a stranger took), with coins of their own: {own}"
+        );
+    }
+}
+
+/// A stranger's preimage: `n` bytes.
+fn strangers_preimage(s: &Keypair, n: usize) -> Vec<u8> {
+    s.x_only_public_key().0.serialize().repeat(3)[..n].to_vec()
+}
+
+/// What the `strangers` among `arms` take of the vault `tx` confiscated: every participant has
+/// revealed, the draw falls to one of them (of every three lengths of their own preimages one
+/// does), and its claim of the lottery's output pays itself. With `STRANGER_CLAIM_FILE` the claim
+/// goes there too, for a consensus check of its script: "<tx> <spent script> <spent sats>".
+async fn strangers_claim(
+    w: &World,
+    tx: &bitcoin::Transaction,
+    arms: &[super::armers::Armer],
+    strangers: &[Keypair],
+) -> u64 {
+    use bitcoin::hashes::{hash160, Hash};
+    use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+    let m = &w.ms[0];
+    let ups =
+        deposits_core::rotation_order::dispute_scope(&m.node.fetch_settled_updates(&w.id).await);
+    let grounds = m.node.grounds_verdicts(&ups).await;
+    let (voters, threshold) = super::armers::lottery_voters_with(&ups, &grounds).unwrap();
+    let mut participants: Vec<_> = arms.iter().map(|a| a.participant.clone()).collect();
+    participants.sort_by_key(|p| p.pubkey.serialize());
+    let lottery = deposits_core::tapscript_reserves::LotteryScriptBuilder::new(
+        participants.clone(),
+        voters,
+        threshold,
+        bitcoin::Network::Regtest,
+    )
+    .build()
+    .unwrap();
+    let spent = tx.output[0].clone();
+    assert_eq!(spent.script_pubkey, lottery.script_pubkey());
+    let known: Vec<Vec<u8>> = (w.ms.iter())
+        .filter_map(|m| m.node.own_lottery_preimage(&w.id))
+        .chain((17..=76).flat_map(|n| strangers.iter().map(move |s| strangers_preimage(s, n))))
+        .collect();
+    let preimages: Vec<Vec<u8>> = participants
+        .iter()
+        .map(|p| {
+            let opens = |x: &&Vec<u8>| hash160::Hash::hash(x).to_byte_array() == p.commitment_hash;
+            known.iter().find(opens).expect("revealed").clone()
+        })
+        .collect();
+    let drawn = preimages.iter().map(|p| p.len() - 16).sum::<usize>() % participants.len();
+    let Some(thief) = strangers
+        .iter()
+        .find(|s| s.x_only_public_key().0 == participants[drawn].pubkey)
+    else {
+        return 0;
+    };
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let own = ScriptBuf::new_p2tr(&secp, thief.x_only_public_key().0, None);
+    let mut claim = deposits_core::tapscript_reserves::build_lottery_claim_tx(
+        OutPoint::new(tx.compute_txid(), 0),
+        spent.value.to_sat(),
+        None,
+        own,
+        5_000,
+        false,
+    );
+    let leaf = bitcoin::taproot::TapLeafHash::from_script(
+        &lottery.lottery_script,
+        bitcoin::taproot::LeafVersion::TapScript,
+    );
+    let sighash = SighashCache::new(&claim)
+        .taproot_script_spend_signature_hash(
+            0,
+            &Prevouts::All(&[spent.clone()]),
+            leaf,
+            TapSighashType::Default,
+        )
+        .unwrap();
+    let sig = secp.sign_schnorr_no_aux_rand(
+        &bitcoin::secp256k1::Message::from_digest(sighash.to_byte_array()),
+        thief,
+    );
+    claim.input[0].witness = lottery
+        .create_claim_witness(&sig.serialize(), &preimages)
+        .unwrap();
+    if let Ok(f) = std::env::var("STRANGER_CLAIM_FILE") {
+        let line = format!(
+            "{} {} {}\n",
+            bitcoin::consensus::encode::serialize_hex(&claim),
+            spent.script_pubkey.to_hex_string(),
+            spent.value.to_sat()
+        );
+        std::fs::write(f, line).unwrap();
+    }
+    claim.output[0].value.to_sat()
+}
+
+/// [`cheats_and_is_confiscated`], with the arms of `strangers` published once the members have
+/// armed; and the arms the confiscation rebuilds from.
+async fn cheats_with(
+    w: &World,
+    qb: &LedgerOperation,
+    strangers: &[(Keypair, bool)],
+) -> (bitcoin::Transaction, Vec<super::armers::Armer>) {
     let held = w.w.ledger(&w.id);
     let seated = w.vault_of(qb).3;
     let members: Vec<&TestNode> = w.ms.iter().filter(|m| seated.contains(&m.pk())).collect();
@@ -1147,7 +1276,10 @@ async fn cheats_and_is_confiscated(w: &World, qb: &LedgerOperation) -> bitcoin::
         w.publish(&w.w, c.updates.last().unwrap()).await;
         // The second once everyone holds the first: what they compare it with.
         for _ in 0..500 {
-            if w.ms.iter().all(|m| m.ledger(&w.id).state.sequence > fork_point) {
+            if w.ms
+                .iter()
+                .all(|m| m.ledger(&w.id).state.sequence > fork_point)
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1171,7 +1303,13 @@ async fn cheats_and_is_confiscated(w: &World, qb: &LedgerOperation) -> bitcoin::
         let mut fork = seen.unwrap_or_else(|| {
             panic!(
                 "no dispute of {fork_point}: {:?}",
-                m.node.handler.ledgers.lock().unwrap().keys().collect::<Vec<_>>()
+                m.node
+                    .handler
+                    .ledgers
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>()
             )
         });
         // Whole: a node holds the newest updates only.
@@ -1195,6 +1333,62 @@ async fn cheats_and_is_confiscated(w: &World, qb: &LedgerOperation) -> bitcoin::
             m.node.dispute_vault_spent(&w.id, fork_point).await,
             Some(false)
         );
+    }
+    if !strangers.is_empty() {
+        let ups = members[0].node.fetch_settled_updates(&w.id).await;
+        let mut own: Vec<_> = (ups.iter())
+            .filter(|u| u.operator_id == members[0].pk() && u.sequence_number > fork_point)
+            .collect();
+        own.sort_by_key(|u| u.sequence_number);
+        // Lengths that make the draw a stranger's: its chance is the strangers' share of the keys.
+        let mut keys: Vec<[u8; 32]> = members
+            .iter()
+            .map(|m| m.pk())
+            .chain(strangers.iter().map(|s| s.0.public_key()))
+            .map(|k| k.x_only_public_key().0.serialize())
+            .collect();
+        keys.sort();
+        let at = |k: &Keypair| {
+            keys.iter()
+                .position(|x| *x == k.x_only_public_key().0.serialize())
+                .unwrap()
+        };
+        let theirs: usize = (members.iter())
+            .map(|m| m.node.own_lottery_preimage(&w.id).unwrap().len() - 16)
+            .sum();
+        let len = (1..=60)
+            .find(|n| (theirs + n + (strangers.len() - 1)) % keys.len() == at(&strangers[0].0))
+            .unwrap();
+        for (i, (s, with_coin)) in strangers.iter().enumerate() {
+            let preimage = strangers_preimage(s, 16 + if i == 0 { len } else { 1 });
+            let mut c = Chain {
+                updates: held.history.clone(),
+                ..w.chain.clone()
+            };
+            for u in &own {
+                let mut op = ops(&[(*u).clone()]).remove(0);
+                if let LedgerOperation::DisputeArmed {
+                    commitment_hash,
+                    replacement_collateral: Some(pledge),
+                    ..
+                } = &mut op
+                {
+                    if *with_coin {
+                        let secp = bitcoin::secp256k1::Secp256k1::new();
+                        let at = ScriptBuf::new_p2tr(&secp, s.x_only_public_key().0, None);
+                        let coin = w.net.chain.fund_at(u.block_height - 1, at, pledge.amount);
+                        pledge.txid = bitcoin::hashes::Hash::to_byte_array(coin.txid);
+                        pledge.vout = coin.vout;
+                    }
+                    *commitment_hash = bitcoin::hashes::Hash::to_byte_array(
+                        <bitcoin::hashes::hash160::Hash as bitcoin::hashes::Hash>::hash(&preimage),
+                    );
+                }
+                c.push(s, op, u.block_height, &[]);
+                w.publish(members[0], c.updates.last().unwrap()).await;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     // Its quorum confiscates that vault.
     for _ in 0..60 {
@@ -1232,8 +1426,9 @@ async fn cheats_and_is_confiscated(w: &World, qb: &LedgerOperation) -> bitcoin::
         at,
         &grounds,
     );
-    assert_eq!(arms.map(|a| a.len()), Ok(3));
-    tx
+    let named = arms.unwrap();
+    let arms = super::armers::collect_manifest_armers(&ups, &named, 1, -1, u32::MAX).unwrap();
+    (tx, arms)
 }
 
 /// A loser of the lottery that names the winner's claim (and pays a vault out of it, as it could

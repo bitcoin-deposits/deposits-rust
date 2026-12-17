@@ -1942,7 +1942,7 @@ impl Node {
                 let rc = *rc;
                 let check = tokio::task::spawn_blocking(move || {
                     let tip = chain.get_tip_height().unwrap_or(0);
-                    super::armers::pledge_failure(&*chain, &rc, tip, 0)
+                    super::armers::pledge_failure(&*chain, Some(&our_pubkey), &rc, tip, 0)
                 });
                 let custody_rearm = {
                     let chain = self.wallet.chain_backend();
