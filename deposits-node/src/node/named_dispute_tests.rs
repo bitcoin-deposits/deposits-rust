@@ -2358,3 +2358,107 @@ async fn entries_a_few_blocks_ahead_are_waited_for_in_both() {
         );
     }
 }
+
+/// Every member reveals, and the one the draw picks never claims: its machine is gone, or its coin is.
+/// Who the draw picked, and the confiscation and its height.
+async fn unclaimed(s: &Spread) -> (usize, Transaction, u32) {
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (tx, h) = s.confiscate(0).await;
+    s.mine(3);
+    for m in &s.ms {
+        m.node.auto_reveal_on_confiscation().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ctx = s.ms[0].node.lottery_context(&s.id).await.unwrap();
+    let path = super::lottery_recovery::lottery_claim_path(&ctx.preimages, false);
+    let super::lottery_recovery::LotteryClaimPath::Full(pre) = path else {
+        panic!("all have revealed");
+    };
+    let w = deposits_core::tapscript_reserves::LotteryOutput::calculate_winner(&pre).unwrap();
+    let w = ctx.participants[w].0.x_only_public_key().0;
+    let w = (s.ms.iter()).position(|m| m.pk().x_only_public_key().0 == w);
+    (w.unwrap(), tx, h)
+}
+
+/// The drawn winner can't claim: it goes away after revealing, or the coin it pledged is gone (it may
+/// have pledged another's: nothing asks for the owner's signature). DEP-06 gives the others a new arm
+/// round 144 blocks after the confiscation, and by the steps of `drive_rearm` they win and claim it. But
+/// a node of ours takes none of them unless `DEPOSITS_REARM_DRIVE=1`, so the lottery of a quorum of ours
+/// stays where it is for as long as the winner doesn't come back (found 2026-12-17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lottery_its_winner_cannot_claim_is_armed_again() {
+    for coin_gone in [false, true] {
+        let s = Spread::new().await;
+        let (w, tx, h) = unclaimed(&s).await;
+        let lottery = bitcoin::OutPoint::new(tx.compute_txid(), 0);
+        let others: Vec<usize> = (0..3).filter(|i| *i != w).collect();
+        if coin_gone {
+            let ups = s.ms[w].node.fetch_dispute_whole(&s.id).await.unwrap();
+            let arm =
+                ups.iter()
+                    .find_map(|u| match deposits_core::TlvDecode::tlv_decode(&u.message) {
+                        Ok(LedgerOperation::DisputeArmed {
+                            replacement_collateral: Some(c),
+                            ..
+                        }) if u.operator_id == s.ms[w].pk() => Some(c),
+                        _ => None,
+                    });
+            let c = arm.unwrap();
+            let coin = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array(c.txid), c.vout);
+            let mut spend = tx.clone();
+            spend.input.truncate(1);
+            spend.input[0].previous_output = coin;
+            s.net.chain.confirm(spend);
+            s.ms[w].node.auto_lottery_claim_or_yield().await;
+            s.mine(1);
+        }
+        for i in &others {
+            s.ms[*i].node.auto_lottery_claim_or_yield().await;
+        }
+        s.mine(h + 145 - s.net.chain.tip());
+        assert!(s.net.chain.spender(lottery).is_none(), "{coin_gone}");
+        // as it runs
+        for i in &others {
+            s.ms[*i].node.drive_rearms().await;
+            s.ms[*i].node.auto_lottery_claim_or_yield().await;
+        }
+        s.mine(7);
+        for i in &others {
+            s.ms[*i].node.drive_rearms().await;
+        }
+        let armed = s.ms[w].node.fetch_dispute_whole(&s.id).await.unwrap();
+        let again = |u: &&SignedLedgerUpdate| {
+            matches!(
+                deposits_core::TlvDecode::tlv_decode(&u.message),
+                Ok(LedgerOperation::DisputeArmed {
+                    rearm_round: Some(_),
+                    ..
+                })
+            )
+        };
+        assert!(armed.iter().find(again).is_none(), "nobody arms round 2");
+        // with the driver on; its windows recur
+        let mut claimed = false;
+        s.mine(140);
+        for _ in 0..40 {
+            for i in &others {
+                let _ = s.ms[*i].node.drive_rearm(&s.id).await;
+                // kept per process, which here is every node's
+                super::rearm::rearm_done().lock().unwrap().clear();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            s.mine(1);
+            let round2 = s.net.chain.spender(lottery);
+            let round2 = round2.map(|t| bitcoin::OutPoint::new(t.compute_txid(), 0));
+            if let Some(claim) = round2.and_then(|o| s.net.chain.spender(o)) {
+                assert_eq!(claim.input.len(), 2, "with the claimant's own coin");
+                claimed = true;
+                break;
+            }
+        }
+        assert!(claimed, "{coin_gone}");
+    }
+}

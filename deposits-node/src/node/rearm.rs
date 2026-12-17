@@ -983,7 +983,7 @@ pub(crate) fn next_rearm_target(
 }
 
 /// (ledger, round, what): reveals published and yields made, once each.
-fn rearm_done() -> &'static std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>
+pub(super) fn rearm_done() -> &'static std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>
 {
     static P: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>,
