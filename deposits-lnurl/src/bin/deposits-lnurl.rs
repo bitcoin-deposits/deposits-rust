@@ -1632,12 +1632,15 @@ mod one_site_a_host_tests {
         "127.0.0.1:3000", "localhost:3000",
     ];
 
-    fn gateway(domain: &str) -> Router {
+    async fn gateway(domain: &str) -> Router {
         let web = concat!(env!("CARGO_MANIFEST_DIR"), "/../deposits-web");
         ASSETS.get_or_init(|| StaticAssets::load(std::path::Path::new(web)));
         let keys = Keys::generate();
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&keys.secret_key().to_secret_bytes());
+        let reader = deposits_nostr::NostrTransportBuilder::new(key.unwrap()).build().await.unwrap();
         routes(Arc::new(AppState {
             client: Client::new(keys.clone()),
+            reader,
             keys,
             domain: domain.into(),
             explorer_host: explorer_host(None, domain).unwrap(),
@@ -1697,7 +1700,7 @@ mod one_site_a_host_tests {
 
     #[tokio::test]
     async fn the_wallets_host_has_its_page_and_nothing_else() {
-        let app = gateway("example.com");
+        let app = gateway("example.com").await;
         for host in ["wallet.example.com", "WALLET.example.com:443", "wallet.localhost:3000"] {
             has_the_wallets_page(&app, host).await;
             assert_eq!(at(&app, host, "/").await, "wallet", "{host}");
@@ -1710,7 +1713,7 @@ mod one_site_a_host_tests {
     /// No page but the wallet's runs where a seed may be, and its owner finds it there.
     #[tokio::test]
     async fn an_old_name_has_the_wallets_page_and_sends_the_explorers_on() {
-        let app = gateway("example.com");
+        let app = gateway("example.com").await;
         for host in OLD {
             has_the_wallets_page(&app, host).await;
             assert_eq!(at(&app, host, "/").await, "//ledgers.example.com/", "{host}");
@@ -1733,7 +1736,7 @@ mod one_site_a_host_tests {
     /// What an LNURL path answers there is no page, whatever it was asked.
     #[tokio::test]
     async fn an_lnurl_answer_on_an_old_name_is_json() {
-        let app = gateway("example.com");
+        let app = gateway("example.com").await;
         let html = "%3Cscript%3Ealert(1)%3C/script%3E";
         let asked = [
             format!("/.well-known/lnurlp/{html}"),
@@ -1757,7 +1760,7 @@ mod one_site_a_host_tests {
 
     #[tokio::test]
     async fn the_explorers_host_has_no_wallet() {
-        let app = gateway("example.com");
+        let app = gateway("example.com").await;
         for host in ["ledgers.example.com", "Ledgers.example.com:443"] {
             for path in WALLET.iter().chain(&["/wallet/"]) {
                 assert_eq!(at(&app, host, path).await, "//wallet.example.com/", "{host}{path}");
@@ -1788,7 +1791,7 @@ mod one_site_a_host_tests {
 
     #[tokio::test]
     async fn in_development_localhost_has_both() {
-        let app = gateway("localhost:3000");
+        let app = gateway("localhost:3000").await;
         for host in ["localhost:3000", "127.0.0.1:3000"] {
             assert_eq!(at(&app, host, "/wallet").await, "wallet");
             assert_eq!(at(&app, host, "/ledger").await, "other page");
