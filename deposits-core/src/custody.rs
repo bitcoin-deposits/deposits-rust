@@ -596,39 +596,55 @@ fn by_chain_hash(updates: &[SignedLedgerUpdate]) -> HashMap<[u8; 32], &SignedLed
     updates.iter().map(|u| (u.chain_hash(), u)).collect()
 }
 
-/// A `DisputeEnter`'s links: who signed it, its fork point, the lowest sequence they reach, and the
-/// `QuorumBegin`s they pass (chain hashes).
-struct EntryPath {
+/// Where a `DisputeEnter` stands: the operator's updates its links pass at the sequences of its
+/// `QuorumBegin`s.
+struct EntryPath<'a> {
     by: XOnlyPublicKey,
-    lvs: u64,
-    floor: u64,
-    passes: HashSet<[u8; 32]>,
+    at: HashMap<u64, ([u8; 32], &'a SignedLedgerUpdate)>,
 }
 
-fn entry_paths(
-    updates: &[SignedLedgerUpdate],
-    by: &HashMap<[u8; 32], &SignedLedgerUpdate>,
+impl EntryPath<'_> {
+    fn passes(&self, u: &SignedLedgerUpdate, hash: &[u8; 32]) -> bool {
+        self.at
+            .get(&u.sequence_number)
+            .is_some_and(|(h, _)| h == hash)
+    }
+}
+
+/// Only an entry that chains to the update it names says where it stands: its parent is the
+/// operator's, at exactly the sequence the entry gives. One appended to its signer's own fork (as
+/// both implementations did until 2026-12-16), or whose parent is not held, says nothing: read as
+/// beside, it dropped the very `QuorumBegin` it named, for a judge that held no more entries on it
+/// (vector `entry_chains.txt`).
+fn entry_paths<'a>(
+    updates: &'a [SignedLedgerUpdate],
+    by: &HashMap<[u8; 32], &'a SignedLedgerUpdate>,
     begins: &[&SignedLedgerUpdate],
-) -> Vec<EntryPath> {
-    let low = begins.iter().map(|u| u.sequence_number).min().unwrap_or(0);
-    let begins: HashSet<[u8; 32]> = begins.iter().map(|u| u.chain_hash()).collect();
+) -> Vec<EntryPath<'a>> {
+    let seqs: HashSet<u64> = begins.iter().map(|u| u.sequence_number).collect();
+    let low = seqs.iter().copied().min().unwrap_or(0);
+    let operators: HashSet<XOnlyPublicKey> =
+        begins.iter().map(|u| x_only(&u.operator_id)).collect();
     updates
         .iter()
         .filter_map(|e| {
+            let lvs = enter_lvs(e)?;
+            let parent = by.get(&e.previous_hash)?;
+            if parent.sequence_number != lvs || !operators.contains(&x_only(&parent.operator_id)) {
+                return None;
+            }
             let mut path = EntryPath {
                 by: x_only(&e.operator_id),
-                lvs: enter_lvs(e)?,
-                floor: e.sequence_number,
-                passes: HashSet::new(),
+                at: HashMap::new(),
             };
-            let mut prev = e.previous_hash;
+            let (mut prev, mut floor) = (e.previous_hash, lvs + 1);
             while let Some(at) = by
                 .get(&prev)
-                .filter(|at| at.sequence_number < path.floor && at.sequence_number >= low)
+                .filter(|at| at.sequence_number < floor && at.sequence_number >= low)
             {
-                path.floor = at.sequence_number;
-                if begins.contains(&prev) {
-                    path.passes.insert(prev);
+                floor = at.sequence_number;
+                if seqs.contains(&floor) {
+                    path.at.insert(floor, (prev, *at));
                 }
                 prev = at.previous_hash;
             }
@@ -639,8 +655,8 @@ fn entry_paths(
 
 fn members_in(
     qb: &SignedLedgerUpdate,
-    paths: &[EntryPath],
-    on: impl Fn(&EntryPath) -> bool,
+    paths: &[EntryPath<'_>],
+    on: impl Fn(&EntryPath<'_>) -> bool,
 ) -> usize {
     let members = members(qb);
     paths
@@ -652,17 +668,27 @@ fn members_in(
 }
 
 /// How many members of `qb`'s quorum entered on a chain that holds `qb`.
-fn entered_onto(qb: &SignedLedgerUpdate, paths: &[EntryPath]) -> usize {
+fn entered_onto(qb: &SignedLedgerUpdate, paths: &[EntryPath<'_>]) -> usize {
     let h = qb.chain_hash();
-    members_in(qb, paths, |p| p.passes.contains(&h))
+    members_in(qb, paths, |p| p.passes(qb, &h))
 }
 
-/// Whether more of `quorum`'s members entered past `u`'s sequence on a chain that does not hold `u`
-/// than on one that does.
-fn beside(u: &SignedLedgerUpdate, quorum: &SignedLedgerUpdate, paths: &[EntryPath]) -> bool {
-    let (h, seq) = (u.chain_hash(), u.sequence_number);
-    let off = |p: &EntryPath| p.lvs >= seq && p.floor < seq && !p.passes.contains(&h);
-    members_in(quorum, paths, off) > members_in(quorum, paths, |p| p.passes.contains(&h))
+/// More of `quorum`'s members entered on a chain that holds another update at `u`'s sequence, cosigned
+/// by `quorum` as `u` was, than on one that holds `u`. One nobody cosigned is no chain to stand on:
+/// the accused signs as many as it likes, and the few members it has could drop an honest
+/// `QuorumBegin` by them.
+fn beside(
+    u: &SignedLedgerUpdate,
+    quorum: &SignedLedgerUpdate,
+    paths: &[EntryPath<'_>],
+    tip: Option<u32>,
+) -> bool {
+    let h = u.chain_hash();
+    let off = |p: &EntryPath<'_>| {
+        p.at.get(&u.sequence_number)
+            .is_some_and(|(hash, at)| *hash != h && follows(at, quorum, tip))
+    };
+    members_in(quorum, paths, off) > members_in(quorum, paths, |p| p.passes(u, &h))
 }
 
 /// `updates` without those whose chain hashes `gone` holds, nor the disputes entered on them.
@@ -761,7 +787,7 @@ fn quorum_begins<'a>(
             .iter()
             .rev()
             .find(|v| {
-                onto[**v].is_some() && follows(u, all[**v], tip) && !beside(u, all[**v], &paths)
+                onto[**v].is_some() && follows(u, all[**v], tip) && !beside(u, all[**v], &paths, tip)
             })
         {
             onto[i] = onto[*v];
