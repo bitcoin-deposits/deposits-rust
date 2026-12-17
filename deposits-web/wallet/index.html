@@ -3,6 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<!-- The second lock: no script runs but this page's own files and the one below, known by its hash
+     (tests/policy.mjs writes it; `npm test` fails when it is out of date). A wallet's relays are its
+     user's choice, so it may connect to any of them. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-t4Os0H7TgYF+J45a1KwXzpZ2Injmh93Wmq3+mpfITPM='; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss: ws:; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'">
 <title>Deposits Wallet</title>
 <style>
 :root {
@@ -146,14 +150,14 @@ body.hide-amounts .amt { visibility: hidden; }
           <input id="setup-ledger-relay" type="text" placeholder="wss://relay.example.com" value="wss://relay.bitcoindeposits.net">
         </div>
       </details>
-      <button class="primary" onclick="initWallet()" style="width:100%; margin-top:8px;">Create New Wallet</button>
+      <button class="primary" data-click="initWallet" style="width:100%; margin-top:8px;">Create New Wallet</button>
       <label style="font-size:11px; color:var(--muted); margin-top:8px; cursor:pointer;">
         <input type="checkbox" id="setup-save-keychain" checked style="margin:0; vertical-align:middle;"> Save to browser password manager
       </label>
 
       <div style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px;">
         <div style="color:var(--muted); font-size:11px; margin-bottom:8px;">Import existing wallet</div>
-        <form onsubmit="event.preventDefault(); importWallet();" autocomplete="on">
+        <form data-submit="importWallet" autocomplete="on">
           <input type="text" name="username" autocomplete="username" value="deposits-wallet" style="display:none;">
           <div class="form-group">
             <label>Recovery phrase or hex seed</label>
@@ -176,7 +180,7 @@ body.hide-amounts .amt { visibility: hidden; }
         <button data-tab="settings">Settings</button>
       </div>
       <span class="nav-tools">
-        <button id="sync-btn" style="border:none; color:var(--muted); font-size:11px;" onclick="syncAll()">Sync</button>
+        <button id="sync-btn" style="border:none; color:var(--muted); font-size:11px;" data-click="syncAll">Sync</button>
         <span id="conn-status" class="disconnected" style="font-size:11px; padding:3px 8px; border-radius:10px;">disconnected</span>
       </span>
     </nav>
@@ -187,7 +191,7 @@ body.hide-amounts .amt { visibility: hidden; }
       <!-- Empty state: no deposits -->
       <div id="wallet-empty" style="display:none; text-align:center; padding:40px 0;">
         <div style="color:var(--muted); margin-bottom:16px;">No deposits yet</div>
-        <button class="primary" style="padding:10px 28px; font-size:14px;" onclick="showWalletOpen()">Open Deposit</button>
+        <button class="primary" style="padding:10px 28px; font-size:14px;" data-click="showWalletOpen">Open Deposit</button>
         <div id="wallet-open-panel" class="card" style="display:none; margin-top:16px; text-align:left;">
           <h3>Choose a ledger</h3>
           <div id="wallet-open-list" style="color:var(--muted);">Loading...</div>
@@ -197,7 +201,7 @@ body.hide-amounts .amt { visibility: hidden; }
       <!-- Active state: has deposits -->
       <div id="wallet-active" style="display:none;">
         <!-- Balance display -->
-        <div style="text-align:center; padding:24px 0 16px;" onclick="toggleBalanceVisibility()">
+        <div style="text-align:center; padding:24px 0 16px;" data-click="toggleBalanceVisibility">
           <div style="color:var(--muted); font-size:11px; margin-bottom:4px;">
             <span id="wallet-deposit-count">0</span> deposit(s)
           </div>
@@ -210,8 +214,8 @@ body.hide-amounts .amt { visibility: hidden; }
 
         <!-- Action buttons -->
         <div style="display:flex; gap:10px; justify-content:center; margin-bottom:20px;">
-          <button class="primary" style="padding:10px 28px; font-size:14px;" onclick="showWalletReceive()">Receive</button>
-          <button class="primary" style="padding:10px 28px; font-size:14px;" onclick="showWalletSend()">Send</button>
+          <button class="primary" style="padding:10px 28px; font-size:14px;" data-click="showWalletReceive">Receive</button>
+          <button class="primary" style="padding:10px 28px; font-size:14px;" data-click="showWalletSend">Send</button>
         </div>
       </div>
 
@@ -229,15 +233,15 @@ body.hide-amounts .amt { visibility: hidden; }
           </div>
         </div>
         <div style="display:flex; gap:8px; margin-top:8px;">
-          <button onclick="doWalletRecvLightning()">Lightning Invoice</button>
-          <button onclick="doWalletRecvOnchain()">On-Chain Address</button>
+          <button data-click="doWalletRecvLightning">Lightning Invoice</button>
+          <button data-click="doWalletRecvOnchain">On-Chain Address</button>
         </div>
         <div id="wallet-recv-result" style="display:none; margin-top:10px; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:4px;">
           <div style="display:flex; gap:12px; align-items:flex-start;">
-            <canvas id="wallet-recv-qr" style="cursor:pointer; image-rendering:pixelated; border-radius:4px;" onclick="showQRFullscreenFrom('wallet')"></canvas>
+            <canvas id="wallet-recv-qr" style="cursor:pointer; image-rendering:pixelated; border-radius:4px;" data-click="showQRFullscreenFrom" data-arg="wallet"></canvas>
             <div style="flex:1;">
               <div id="wallet-recv-text" style="word-break:break-all; font-size:11px;"></div>
-              <button style="margin-top:6px; font-size:11px; padding:2px 8px;" onclick="copyWalletResult()">&#128203; Copy</button>
+              <button style="margin-top:6px; font-size:11px; padding:2px 8px;" data-click="copyWalletResult">&#128203; Copy</button>
             </div>
           </div>
         </div>
@@ -251,17 +255,17 @@ body.hide-amounts .amt { visibility: hidden; }
           <select id="wallet-send-deposit"></select>
         </div>
         <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
-          <button onclick="startQRScan()">Scan QR</button>
-          <button onclick="showWalletSendInvoice()">Pay Invoice</button>
-          <button onclick="showWalletSendAddress()">Withdraw to Address</button>
-          <button onclick="showWalletSendTransfer()">Transfer</button>
+          <button data-click="startQRScan">Scan QR</button>
+          <button data-click="showWalletSendInvoice">Pay Invoice</button>
+          <button data-click="showWalletSendAddress">Withdraw to Address</button>
+          <button data-click="showWalletSendTransfer">Transfer</button>
         </div>
         <div id="wallet-send-invoice-input" style="display:none; margin-top:10px;">
           <div class="form-group">
             <label>BOLT11 Invoice</label>
             <input id="wallet-send-bolt11" type="text" placeholder="lnbcrt...">
           </div>
-          <button class="primary" onclick="doWalletPayInvoice()">Pay</button>
+          <button class="primary" data-click="doWalletPayInvoice">Pay</button>
         </div>
         <div id="wallet-send-address-input" style="display:none; margin-top:10px;">
           <div class="row">
@@ -274,7 +278,7 @@ body.hide-amounts .amt { visibility: hidden; }
               <input id="wallet-send-amount" type="number" value="10000">
             </div>
           </div>
-          <button class="primary" onclick="doWalletWithdraw()">Withdraw</button>
+          <button class="primary" data-click="doWalletWithdraw">Withdraw</button>
         </div>
         <div id="wallet-send-transfer-input" style="display:none; margin-top:10px;">
           <div class="row">
@@ -287,13 +291,13 @@ body.hide-amounts .amt { visibility: hidden; }
               <input id="wallet-send-transfer-amount" type="number" value="1000">
             </div>
           </div>
-          <button class="primary" onclick="doWalletTransfer()">Transfer</button>
+          <button class="primary" data-click="doWalletTransfer">Transfer</button>
         </div>
       </div>
 
       <!-- History section (collapsed) -->
       <div style="margin-top:20px;">
-        <div style="display:flex; justify-content:space-between; align-items:center; cursor:pointer;" onclick="toggleHistory()">
+        <div style="display:flex; justify-content:space-between; align-items:center; cursor:pointer;" data-click="toggleHistory">
           <span style="color:var(--muted); font-size:12px;" id="history-toggle">History &#9654;</span>
         </div>
         <div id="history-panel" style="display:none; margin-top:8px;">
@@ -308,8 +312,8 @@ body.hide-amounts .amt { visibility: hidden; }
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
         <span style="color:var(--muted)">Your deposits</span>
         <div style="display:flex; gap:6px;">
-          <button style="font-size:11px; padding:4px 10px;" onclick="doAutoSpread()">Spread</button>
-          <button style="font-size:11px; padding:4px 10px;" onclick="doRebalance()">Rebalance</button>
+          <button style="font-size:11px; padding:4px 10px;" data-click="doAutoSpread">Spread</button>
+          <button style="font-size:11px; padding:4px 10px;" data-click="doRebalance">Rebalance</button>
         </div>
       </div>
       <div id="deposits-list" style="display:flex; flex-wrap:wrap; gap:8px;"></div>
@@ -318,7 +322,7 @@ body.hide-amounts .amt { visibility: hidden; }
           <h3>Open New Deposit</h3>
           <div id="new-deposit-list" style="color:var(--muted);">Loading...</div>
           <div style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
-            <button onclick="doAutoSpread()" style="font-size:11px;">Auto-spread across 4 operators</button>
+            <button data-click="doAutoSpread" style="font-size:11px;">Auto-spread across 4 operators</button>
           </div>
         </div>
       </div>
@@ -343,9 +347,9 @@ body.hide-amounts .amt { visibility: hidden; }
               <input id="action-amount" type="number" value="10000">
             </div>
             <div class="actions" style="flex-wrap:wrap;">
-              <button onclick="doFundLightning()">Receive Lightning</button>
-              <button onclick="doAddOffer()">Receive On-Chain</button>
-              <button onclick="doPayInvoice2()">Pay Invoice</button>
+              <button data-click="doFundLightning">Receive Lightning</button>
+              <button data-click="doAddOffer">Receive On-Chain</button>
+              <button data-click="doPayInvoice2">Pay Invoice</button>
             </div>
           </div>
           <div>
@@ -353,15 +357,15 @@ body.hide-amounts .amt { visibility: hidden; }
               <label>Withdraw to address</label>
               <input id="withdraw-address" type="text" placeholder="bc1q...">
             </div>
-            <button class="primary" onclick="doWithdraw()">Withdraw</button>
+            <button class="primary" data-click="doWithdraw">Withdraw</button>
           </div>
         </div>
         <div id="invoice-display" style="display:none; margin-top:10px; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:4px;">
           <div style="display:flex; gap:12px; align-items:flex-start;">
-            <canvas id="invoice-qr" style="cursor:pointer; image-rendering:pixelated; border-radius:4px;" onclick="showQRFullscreenFrom('invoice')"></canvas>
+            <canvas id="invoice-qr" style="cursor:pointer; image-rendering:pixelated; border-radius:4px;" data-click="showQRFullscreenFrom" data-arg="invoice"></canvas>
             <div style="flex:1;">
               <div id="invoice-text" style="word-break:break-all; font-size:11px;"></div>
-              <button style="margin-top:6px; font-size:11px; padding:2px 8px;" onclick="copyInvoice()">&#128203; Copy</button>
+              <button style="margin-top:6px; font-size:11px; padding:2px 8px;" data-click="copyInvoice">&#128203; Copy</button>
             </div>
           </div>
         </div>
@@ -370,7 +374,7 @@ body.hide-amounts .amt { visibility: hidden; }
             <label>BOLT11 Invoice</label>
             <input id="action-bolt11" type="text" placeholder="lnbc...">
           </div>
-          <button class="primary" onclick="doPayInvoiceSubmit()">Send Payment</button>
+          <button class="primary" data-click="doPayInvoiceSubmit">Send Payment</button>
         </div>
         <div id="outstanding-invoices" style="display:none; margin-top:10px; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:4px;">
           <div style="font-size:11px; color:var(--muted); margin-bottom:6px;">Outstanding invoices</div>
@@ -386,18 +390,18 @@ body.hide-amounts .amt { visibility: hidden; }
         <div class="row">
           <div class="form-group">
             <label>From</label>
-            <select id="transfer-from" onchange="onTransferFromChange()"></select>
+            <select id="transfer-from" data-change="onTransferFromChange"></select>
           </div>
           <div class="form-group">
             <label>To</label>
-            <select id="transfer-to" onchange="onTransferToChange()"></select>
+            <select id="transfer-to" data-change="onTransferToChange"></select>
             <input id="transfer-dest" type="text" placeholder="32 hex deposit ID" style="display:none; margin-top:4px;">
           </div>
         </div>
         <div class="row">
           <div class="form-group">
             <label>Amount (₿)</label>
-            <input id="transfer-amount" type="number" value="1000" oninput="updateTransferFee()">
+            <input id="transfer-amount" type="number" value="1000" data-input="updateTransferFee">
           </div>
           <div class="form-group">
             <label>Fee (₿)</label>
@@ -411,14 +415,14 @@ body.hide-amounts .amt { visibility: hidden; }
         <div class="row">
           <div class="form-group">
             <label>Timeout (blocks from now)</label>
-            <input id="transfer-timeout" type="number" value="144" oninput="updateTimeoutEstimate()">
+            <input id="transfer-timeout" type="number" value="144" data-input="updateTimeoutEstimate">
           </div>
           <div class="form-group">
             <label>Estimated time</label>
             <input id="transfer-timeout-est" type="text" readonly value="~1 day" style="color:var(--muted);">
           </div>
         </div>
-        <button class="primary" onclick="doTransferLock()">Lock Transfer</button>
+        <button class="primary" data-click="doTransferLock">Lock Transfer</button>
       </div>
 
       <div class="card" style="margin-top: 12px;">
@@ -427,21 +431,21 @@ body.hide-amounts .amt { visibility: hidden; }
         <div class="row">
           <div class="form-group">
             <label>From (your deposit)</label>
-            <select id="routed-from" onchange="onRoutedFromChange()"></select>
+            <select id="routed-from" data-change="onRoutedFromChange"></select>
           </div>
           <div class="form-group">
             <label>To (your deposit)</label>
-            <select id="routed-to" onchange="onRoutedToChange()"></select>
+            <select id="routed-to" data-change="onRoutedToChange"></select>
           </div>
         </div>
         <div class="row">
           <div class="form-group">
             <label>Amount (sats)</label>
-            <input id="routed-amount" type="number" value="100000" oninput="updateRoutedQuote()">
+            <input id="routed-amount" type="number" value="100000" data-input="updateRoutedQuote">
           </div>
           <div class="form-group">
             <label>Agent</label>
-            <select id="routed-agent" onchange="updateRoutedQuote()"></select>
+            <select id="routed-agent" data-change="updateRoutedQuote"></select>
           </div>
         </div>
         <div id="routed-quote" style="font-size:12px; color:var(--muted); margin:8px 0; display:none;">
@@ -450,13 +454,13 @@ body.hide-amounts .amt { visibility: hidden; }
         <div id="routed-progress" style="font-size:12px; margin:8px 0; display:none;">
           <div id="routed-progress-text"></div>
         </div>
-        <button id="routed-send-btn" class="primary" onclick="doRoutedTransfer()" disabled>Send via Agent</button>
+        <button id="routed-send-btn" class="primary" data-click="doRoutedTransfer" disabled>Send via Agent</button>
       </div>
 
       <div class="card" style="margin-top: 12px;">
         <div style="display:flex; justify-content:space-between; align-items:center;">
           <h3>Routing Agents</h3>
-          <button onclick="refreshAgentAds()" style="font-size:11px;">Refresh</button>
+          <button data-click="refreshAgentAds" style="font-size:11px;">Refresh</button>
         </div>
         <div id="agent-ads-list" style="color:var(--muted); font-size:12px;">Loading...</div>
       </div>
@@ -465,17 +469,17 @@ body.hide-amounts .amt { visibility: hidden; }
         <h3>Complete Transfer (Reveal Preimage)</h3>
         <div class="form-group">
           <label>Ledger ID</label>
-          <input id="complete-ledger" type="text" placeholder="64 hex chars" oninput="resetCompleteBtn()">
+          <input id="complete-ledger" type="text" placeholder="64 hex chars" data-input="resetCompleteBtn">
         </div>
         <div class="form-group">
           <label>Transfer ID (64 hex)</label>
-          <input id="complete-transfer-id" type="text" oninput="resetCompleteBtn()">
+          <input id="complete-transfer-id" type="text" data-input="resetCompleteBtn">
         </div>
         <div class="form-group">
           <label>Preimage (64 hex)</label>
-          <input id="complete-preimage" type="text" oninput="resetCompleteBtn()">
+          <input id="complete-preimage" type="text" data-input="resetCompleteBtn">
         </div>
-        <button id="complete-btn" class="primary" onclick="doTransferComplete()">Complete Transfer</button>
+        <button id="complete-btn" class="primary" data-click="doTransferComplete">Complete Transfer</button>
       </div>
     </div>
 
@@ -503,20 +507,20 @@ body.hide-amounts .amt { visibility: hidden; }
           </div>
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
-          <button onclick="toggleBackupReveal()" style="flex:1;" id="backup-reveal-btn">Reveal</button>
-          <button onclick="copyBackup()" style="flex:1;">Copy</button>
-          <button onclick="downloadBackup()" style="flex:1;">Download</button>
-          <button onclick="saveToKeychain()" style="flex:1;">Keychain</button>
-          <button id="backup-check-btn" onclick="checkKeychain()" style="flex:1;">Check</button>
+          <button data-click="toggleBackupReveal" style="flex:1;" id="backup-reveal-btn">Reveal</button>
+          <button data-click="copyBackup" style="flex:1;">Copy</button>
+          <button data-click="downloadBackup" style="flex:1;">Download</button>
+          <button data-click="saveToKeychain" style="flex:1;">Keychain</button>
+          <button id="backup-check-btn" data-click="checkKeychain" style="flex:1;">Check</button>
         </div>
         <div id="keychain-check" style="display:none; margin-top:10px; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:4px; font-size:11px;">
           <div style="margin-bottom:8px;">Verify your saved backup matches this wallet.</div>
-          <form onsubmit="event.preventDefault(); verifyKeychainFill();" autocomplete="on">
+          <form data-submit="verifyKeychainFill" autocomplete="on">
             <input id="keychain-check-user" type="text" name="username" autocomplete="username" style="display:none;">
             <input id="keychain-check-pass" type="password" name="password" autocomplete="current-password" placeholder="Click here to autofill from Keychain" style="margin-bottom:6px;">
             <div style="display:flex; gap:6px;">
               <button type="submit" class="primary" style="flex:1;">Verify</button>
-              <button type="button" onclick="document.getElementById('keychain-check').style.display='none'" style="flex:1;">Cancel</button>
+              <button type="button" data-click="hideKeychainCheck" style="flex:1;">Cancel</button>
             </div>
           </form>
           <div id="keychain-check-result" style="margin-top:6px;"></div>
@@ -532,8 +536,8 @@ body.hide-amounts .amt { visibility: hidden; }
             Safari will reload without prompting.
           </div>
           <div style="display:flex; gap:6px;">
-            <button class="primary" onclick="keychainConfirmSave()" style="flex:1;">Save to Keychain</button>
-            <button onclick="keychainConfirmCancel()" style="flex:1;">Cancel</button>
+            <button class="primary" data-click="keychainConfirmSave" style="flex:1;">Save to Keychain</button>
+            <button data-click="keychainConfirmCancel" style="flex:1;">Cancel</button>
           </div>
         </div>
       </div>
@@ -544,31 +548,31 @@ body.hide-amounts .amt { visibility: hidden; }
             <label>Ledger relay</label>
             <input id="settings-ledger-relay-input" type="text">
           </div>
-          <button onclick="changeRelays()">Reconnect</button>
+          <button data-click="changeRelays">Reconnect</button>
         </div>
       </details>
       <div class="card">
         <div style="color:var(--muted); font-size:11px; margin-bottom:8px;">Back up your recovery phrase before resetting.</div>
-        <button class="danger" onclick="resetWallet()">Reset Wallet</button>
+        <button class="danger" data-click="resetWallet">Reset Wallet</button>
       </div>
     </div>
 
     <!-- Activity log (collapsed by default) -->
     <div style="margin-top: 16px;">
-      <div style="display:flex; justify-content:space-between; align-items:center; cursor:pointer;" onclick="toggleActivityLog()">
+      <div style="display:flex; justify-content:space-between; align-items:center; cursor:pointer;" data-click="toggleActivityLog">
         <span style="color:var(--muted); font-size:11px;" id="activity-toggle">Activity &#9654;</span>
-        <button id="activity-clear-btn" style="font-size:10px; padding:2px 8px; display:none;" onclick="event.stopPropagation(); document.getElementById('activity-log').innerHTML=''">Clear</button>
+        <button id="activity-clear-btn" style="font-size:10px; padding:2px 8px; display:none;" data-click="clearActivityLog">Clear</button>
       </div>
       <div id="activity-log" class="log" style="display:none;"></div>
     </div>
   </div>
 
   <!-- Error modal -->
-  <div id="error-modal" class="modal-overlay" onclick="if(event.target===this)dismissError()">
+  <div id="error-modal" class="modal-overlay" data-click="dismissError" data-self>
     <div class="modal">
       <h3>Error</h3>
       <pre id="error-modal-msg"></pre>
-      <button onclick="dismissError()" style="width:100%">Dismiss</button>
+      <button data-click="dismissError" style="width:100%">Dismiss</button>
     </div>
   </div>
 
@@ -578,15 +582,15 @@ body.hide-amounts .amt { visibility: hidden; }
       <video id="scan-video" style="width:100%; border-radius:8px; background:#000;" autoplay playsinline></video>
       <canvas id="scan-canvas" style="display:none;"></canvas>
       <div id="scan-status" style="color:var(--muted); font-size:12px;">Accessing camera...</div>
-      <button onclick="stopQRScan()" style="width:100%;">Cancel</button>
+      <button data-click="stopQRScan" style="width:100%;">Cancel</button>
     </div>
   </div>
 
   <!-- QR fullscreen modal -->
-  <div id="qr-modal" class="modal-overlay" onclick="dismissQR()" style="background:rgba(0,0,0,0.85);">
+  <div id="qr-modal" class="modal-overlay" data-click="dismissQR" style="background:rgba(0,0,0,0.85);">
     <div style="display:flex; flex-direction:column; align-items:center; gap:16px;">
       <canvas id="qr-modal-canvas" style="image-rendering:pixelated; border-radius:8px;"></canvas>
-      <div id="qr-modal-text" style="color:var(--muted); font-size:11px; max-width:90vw; text-align:center; word-break:break-all; cursor:pointer;" onclick="event.stopPropagation(); copyQRText()"></div>
+      <div id="qr-modal-text" style="color:var(--muted); font-size:11px; max-width:90vw; text-align:center; word-break:break-all; cursor:pointer;" data-click="copyQRText"></div>
     </div>
   </div>
 
@@ -595,27 +599,27 @@ body.hide-amounts .amt { visibility: hidden; }
     <div class="modal" style="max-width:380px;">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
         <h3 style="color:var(--fg); margin:0; font-size:14px;">Verify Lightning Address</h3>
-        <a href="#" onclick="event.preventDefault(); dismissVerifyModal()" style="color:var(--muted); font-size:18px; text-decoration:none;">&times;</a>
+        <a href="#" data-click="dismissVerifyModal" style="color:var(--muted); font-size:18px; text-decoration:none;">&times;</a>
       </div>
 
       <!-- Step 1: Enter address -->
       <div id="verify-step-address">
         <div style="font-size:12px; color:var(--muted); margin-bottom:8px;" id="verify-domain-hint"></div>
-        <input id="verify-address-input" type="text" placeholder="you@wallet.com" style="width:100%; box-sizing:border-box; margin-bottom:8px;" onkeydown="if(event.key==='Enter')verifySubmitAddress()">
+        <input id="verify-address-input" type="text" placeholder="you@wallet.com" style="width:100%; box-sizing:border-box; margin-bottom:8px;" data-enter="verifySubmitAddress">
         <div style="display:flex; gap:6px;">
-          <button id="verify-address-btn" onclick="verifySubmitAddress()" style="flex:1;">Verify</button>
+          <button id="verify-address-btn" data-click="verifySubmitAddress" style="flex:1;">Verify</button>
         </div>
       </div>
 
       <!-- Step 2: Pay invoice -->
       <div id="verify-step-invoice" style="display:none;">
         <div style="text-align:center; margin-bottom:8px;">
-          <canvas id="verify-invoice-qr" style="cursor:pointer; image-rendering:pixelated; border-radius:4px;" onclick="showQRFullscreenFrom('verify')"></canvas>
+          <canvas id="verify-invoice-qr" style="cursor:pointer; image-rendering:pixelated; border-radius:4px;" data-click="showQRFullscreenFrom" data-arg="verify"></canvas>
         </div>
         <div style="font-size:12px; color:var(--muted); margin-bottom:4px;" id="verify-invoice-amount"></div>
         <div style="display:flex; gap:6px; align-items:center; margin-bottom:8px;">
           <code id="verify-invoice-text" style="flex:1; font-size:10px; word-break:break-all; max-height:40px; overflow:hidden; text-overflow:ellipsis;"></code>
-          <a href="#" id="verify-invoice-copy" onclick="event.preventDefault(); copyVerifyInvoice()" style="font-size:11px; white-space:nowrap;">[copy]</a>
+          <a href="#" id="verify-invoice-copy" data-click="copyVerifyInvoice" style="font-size:11px; white-space:nowrap;">[copy]</a>
         </div>
         <div id="verify-invoice-status" style="font-size:11px; color:var(--muted); text-align:center;"></div>
       </div>
@@ -623,9 +627,9 @@ body.hide-amounts .amt { visibility: hidden; }
       <!-- Step 3: Enter challenge amounts -->
       <div id="verify-step-amounts" style="display:none;">
         <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">Check your lightning wallet for incoming payments. Enter the amounts you received (comma-separated, in sats):</div>
-        <input id="verify-amounts-input" type="text" placeholder="e.g. 42, 17, 99" style="width:100%; box-sizing:border-box; margin-bottom:8px;" onkeydown="if(event.key==='Enter')verifySubmitAmounts()">
+        <input id="verify-amounts-input" type="text" placeholder="e.g. 42, 17, 99" style="width:100%; box-sizing:border-box; margin-bottom:8px;" data-enter="verifySubmitAmounts">
         <div id="verify-amounts-error" style="font-size:11px; color:var(--red); margin-bottom:6px; display:none;"></div>
-        <button id="verify-amounts-btn" onclick="verifySubmitAmounts()" style="width:100%;">Submit</button>
+        <button id="verify-amounts-btn" data-click="verifySubmitAmounts" style="width:100%;">Submit</button>
       </div>
 
       <!-- Step 4: Result -->
@@ -888,24 +892,24 @@ function descLeafKind(tok) {
 
 // Render a descriptor as parsed, indented name/value rows (the explorer's
 // decoded-sub-field style). A fragment whose args are all leaves shows them
-// inline; otherwise its children break onto indented rows. esc() escapes HTML.
-function renderDescriptorRows(desc, esc) {
+// inline; otherwise its children break onto indented rows.
+function renderDescriptorRows(desc) {
   let root;
-  try { root = parseDescriptorTree(desc); } catch { return `<div class="desc-row">${esc(desc)}</div>`; }
-  let html = '';
+  try { root = parseDescriptorTree(desc); } catch { return markup`<div class="desc-row">${desc}</div>`; }
+  let html = markup``;
   const walk = (n, depth) => {
     const pad = `padding-left:${depth * 14}px`;
     if (n.leaf !== undefined) {
-      html += `<div class="desc-row" style="${pad}"><span class="desc-k">${descLeafKind(n.leaf)}</span><span class="desc-v">${esc(n.leaf)}</span></div>`;
+      html = html.and`<div class="desc-row" style="${pad}"><span class="desc-k">${descLeafKind(n.leaf)}</span><span class="desc-v">${n.leaf}</span></div>`;
       return;
     }
     const leafKids = (n.args || []).filter((a) => a.leaf !== undefined);
     const allLeaves = (n.args || []).length > 0 && leafKids.length === n.args.length;
     if (allLeaves) {
-      const inline = n.args.map((a) => esc(a.leaf)).join(', ');
-      html += `<div class="desc-row" style="${pad}"><span class="desc-name">${esc(n.name || 'tree')}</span><span class="desc-v">${inline}</span></div>`;
+      const inline = n.args.map((a) => a.leaf).join(', ');
+      html = html.and`<div class="desc-row" style="${pad}"><span class="desc-name">${n.name || 'tree'}</span><span class="desc-v">${inline}</span></div>`;
     } else {
-      html += `<div class="desc-row" style="${pad}"><span class="desc-name">${esc(n.name || 'tree')}</span></div>`;
+      html = html.and`<div class="desc-row" style="${pad}"><span class="desc-name">${n.name || 'tree'}</span></div>`;
       (n.args || []).forEach((a) => walk(a, depth + 1));
     }
   };
@@ -1110,6 +1114,8 @@ if (typeof window !== 'undefined' &&
     (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')) {
   window._test = {
     setState: (s) => Object.assign(state, s),
+    readAd: (content) => readAd(content),
+    markup: (parts, ...values) => markup(parts, ...values).text,
     getState: () => state,
     maybeBuildReceiveWitness: (d, t) => maybeBuildReceiveWitness(d, t),
     deriveSecretKey: (seed, i) => deriveSecretKey(seed, i),
@@ -1428,7 +1434,7 @@ async function recoverDeposits() {
           return dTag && dTag[1] === ledgerId.slice(0, 16);
         });
         if (match) {
-          try { operatorName = JSON.parse(match.content).operator_name || ''; } catch {}
+          try { operatorName = readAd(match.content).operator_name || ''; } catch {}
         }
       } catch {}
 
@@ -2339,36 +2345,36 @@ function renderDeposits() {
   const container = document.getElementById('deposits-list');
   renderWalletTab();
   if (state.deposits.length === 0) {
-    container.innerHTML = '<div class="deposit-tile" onclick="toggleNewDeposit()" style="display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:24px;">+</div>';
+    show(container, markup`<div class="deposit-tile" data-click="toggleNewDeposit" style="display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:24px;">+</div>`);
     return;
   }
 
-  let html = '';
+  let html = markup``;
   for (const d of state.deposits) {
     const hasBal = balanceVisible && d.amount_sats != null;
     const bal = d.amount_sats || 0;
     const selected = selectedDeposit && selectedDeposit.alias === d.alias ? ' selected' : '';
-    const opLabel = d.operator_name ? `<div style="color:var(--muted); font-size:9px; margin-top:1px;">${esc(d.operator_name)}</div>` : '';
-    html += `
-      <div class="deposit-tile${selected}" onclick="selectDeposit('${esc(d.alias)}')">
-        <div class="alias">${esc(d.alias)}</div>
+    const opLabel = d.operator_name ? markup`<div style="color:var(--muted); font-size:9px; margin-top:1px;">${d.operator_name}</div>` : '';
+    html = html.and`
+      <div class="deposit-tile${selected}" data-click="selectDeposit" data-arg="${d.alias}">
+        <div class="alias">${d.alias}</div>
         <div class="bal${hasBal && bal > 0 ? '' : ' zero'}"><span class="amt">${hasBal ? '₿' + bal.toLocaleString() : d.status}</span></div>
         ${opLabel}
       </div>`;
   }
-  html += `<div class="deposit-tile" onclick="toggleNewDeposit()" style="display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:24px;">+</div>`;
-  container.innerHTML = html;
+  html = html.and`<div class="deposit-tile" data-click="toggleNewDeposit" style="display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:24px;">+</div>`;
+  show(container, html);
 
   // Update transfer dropdowns
   function depositLabel(d) {
-    return (balanceVisible && d.amount_sats != null) ? `${esc(d.alias)} (₿${d.amount_sats})` : esc(d.alias);
+    return (balanceVisible && d.amount_sats != null) ? `${d.alias} (₿${d.amount_sats})` : d.alias;
   }
   const fromSel = document.getElementById('transfer-from');
   if (fromSel) {
-    fromSel.innerHTML = state.deposits.map(d => {
+    show(fromSel, state.deposits.map(d => {
       const ledger = d.ledger_id ? ` [${d.ledger_id.slice(0, 8)}]` : '';
-      return `<option value="${esc(d.alias)}">${depositLabel(d)}${ledger}</option>`;
-    }).join('');
+      return markup`<option value="${d.alias}">${depositLabel(d)}${ledger}</option>`;
+    }));
   }
   const toSel = document.getElementById('transfer-to');
   if (toSel) {
@@ -2377,9 +2383,8 @@ function renderDeposits() {
     const fromLedger = fromDep?.ledger_id;
     const opts = state.deposits
       .filter(d => d.alias !== fromVal && d.ledger_id === fromLedger)
-      .map(d => `<option value="${esc(d.alias)}">${depositLabel(d)}</option>`)
-      .join('');
-    toSel.innerHTML = opts + '<option value="__other__">Other (enter ID)</option>';
+      .map(d => markup`<option value="${d.alias}">${depositLabel(d)}</option>`);
+    show(toSel, markup`${opts}<option value="__other__">Other (enter ID)</option>`);
   }
 
   // Update wallet tab
@@ -2388,12 +2393,12 @@ function renderDeposits() {
   // Update wallet tab dropdowns, sorted by balance (largest first)
   const sorted = [...state.deposits].sort((a, b) => (b.amount_sats || 0) - (a.amount_sats || 0));
   const depositOpts = sorted.map(d => {
-    const label = (balanceVisible && d.amount_sats != null) ? `${esc(d.alias)} (₿${d.amount_sats})` : esc(d.alias);
-    return `<option value="${esc(d.alias)}">${label}</option>`;
-  }).join('');
+    const label = (balanceVisible && d.amount_sats != null) ? `${d.alias} (₿${d.amount_sats})` : d.alias;
+    return markup`<option value="${d.alias}">${label}</option>`;
+  });
   for (const id of ['wallet-recv-deposit', 'wallet-send-deposit']) {
     const el = document.getElementById(id);
-    if (el) el.innerHTML = depositOpts;
+    if (el) show(el, depositOpts);
   }
   // Transfer-to dropdown excludes the currently selected send deposit
   updateWalletTransferTo();
@@ -2420,7 +2425,7 @@ async function fetchPrice() {
     if (events.length === 0) return;
     // Use the most recent event by created_at.
     const newest = events.reduce((best, ev) => ev.created_at > best.created_at ? ev : best, events[0]);
-    const data = JSON.parse(newest.content);
+    const data = readAd(newest.content);
     if (data.price > 0) btcPriceUsd = data.price;
     if (Number.isFinite(data.block_height) && data.block_height > 0) {
       btcChainTip = data.block_height;
@@ -2491,10 +2496,10 @@ function renderWalletTab() {
       const [topOp, topAmt] = entries[0];
       const pct = Math.round(topAmt / totalSats * 100);
       if (entries.length === 1) {
-        concEl.innerHTML = 'All funds with one operator — <a href="#" style="color:var(--accent);" onclick="event.preventDefault(); doAutoSpread()">auto-spread</a>';
+        show(concEl, markup`All funds with one operator — <a href="#" style="color:var(--accent);" data-click="doAutoSpread">auto-spread</a>`);
         concEl.style.display = 'block';
       } else if (pct > 75) {
-        concEl.innerHTML = `${pct}% with ${topOp} — <a href="#" style="color:var(--accent);" onclick="event.preventDefault(); doRebalance()">rebalance</a>`;
+        show(concEl, markup`${pct}% with ${topOp} — <a href="#" style="color:var(--accent);" data-click="doRebalance">rebalance</a>`);
         concEl.style.display = 'block';
       } else {
         concEl.style.display = 'none';
@@ -2520,7 +2525,7 @@ window.showWalletOpen = async function() {
   const panel = document.getElementById('wallet-open-panel');
   if (panel.style.display !== 'none') { panel.style.display = 'none'; return; }
   panel.style.display = 'block';
-  document.getElementById('wallet-open-list').innerHTML = '<div style="color:var(--muted)">Discovering ledgers...</div>';
+  show(document.getElementById('wallet-open-list'), markup`<div style="color:var(--muted)">Discovering ledgers...</div>`);
 
   const filter = { kinds: [39100] };
   const events = await fetchEvents(filter);
@@ -2528,14 +2533,14 @@ window.showWalletOpen = async function() {
   const ads = [];
   for (const event of events) {
     try {
-      const ad = JSON.parse(event.content);
-      if (ad.network && ad.network !== state.network) continue;
+      const ad = readAd(event.content);
+      if (!ad.ledger_id || (ad.network && ad.network !== state.network)) continue;
       ads.push(ad);
     } catch {}
   }
 
   if (ads.length === 0) {
-    document.getElementById('wallet-open-list').innerHTML = '<div class="empty">No ledgers found.</div>';
+    show(document.getElementById('wallet-open-list'), markup`<div class="empty">No ledgers found.</div>`);
     return;
   }
 
@@ -2552,7 +2557,7 @@ window.showWalletOpen = async function() {
 
   const groupEntries = [...groups.values()];
   const singleGroup = groupEntries.length === 1;
-  let html = '';
+  let html = markup``;
   let groupIdx = 0;
   window._adGroups = window._adGroups || {};
 
@@ -2572,18 +2577,18 @@ window.showWalletOpen = async function() {
     const gid = 'open-group-' + groupIdx;
     window._adGroups[gid] = groupAds;
 
-    html += `<div style="padding:8px 0;${singleGroup ? '' : ' border-bottom:1px solid var(--border);'}">
+    html = html.and`<div style="padding:8px 0;${singleGroup ? '' : ' border-bottom:1px solid var(--border);'}">
       <div style="display:flex; justify-content:space-between; align-items:center;">
         <div style="flex:1">
           <div style="font-size:12px;">${(annualBps/100).toFixed(2)}%/yr + ₿${Math.floor(minFee * 52560 / feePeriod).toLocaleString()}/yr, xfer ₿${tfFixed}+${(tfRate/100).toFixed(2)}%</div>
           <div style="color:var(--muted); font-size:11px;">${groupAds.length} ledger(s), ₿${Math.floor(totalReserves/1000).toLocaleString()} reserves</div>
         </div>
-        <button class="primary" style="margin-left:10px;" onclick="openFromGroup('${gid}')">Open</button>
+        <button class="primary" style="margin-left:10px;" data-click="openFromGroup" data-arg="${gid}">Open</button>
       </div>`;
 
     if (groupAds.length > 1) {
-      html += `<div style="margin-top:4px;">
-        <span style="color:var(--accent); font-size:11px; cursor:pointer;" onclick="document.getElementById('${gid}').style.display = document.getElementById('${gid}').style.display === 'none' ? 'flex' : 'none'">All ledgers &#9660;</span>
+      html = html.and`<div style="margin-top:4px;">
+        <span style="color:var(--accent); font-size:11px; cursor:pointer;" data-click="toggleGroup" data-arg="${gid}">All ledgers &#9660;</span>
         <div id="${gid}" style="display:none; margin-top:4px; flex-wrap:wrap; gap:4px;">`;
       for (const ad of sorted) {
         const name = ad.operator_name || 'Anon';
@@ -2591,15 +2596,15 @@ window.showWalletOpen = async function() {
         const adRelay = ad.relay_url || '';
         const reserves = Math.floor((ad.reserves_amount_msats || 0) / 1000).toLocaleString();
         const quorum = ad.quorum_size || 0;
-        html += `<button style="font-size:10px; padding:2px 6px;" onclick="event.stopPropagation(); doWalletQuickOpen('${adLid}','${esc(adRelay)}')" title="${adLid}">${esc(name)} (${adLid.slice(0,8)}...) ${reserves}s q=${quorum}</button>`;
+        html = html.and`<button style="font-size:10px; padding:2px 6px;" data-click="doWalletQuickOpen" data-arg="${adLid}" data-arg2="${adRelay}" title="${adLid}">${name} (${adLid.slice(0,8)}...) ${reserves}s q=${quorum}</button>`;
       }
-      html += `</div></div>`;
+      html = html.and`</div></div>`;
     }
 
-    html += `</div>`;
+    html = html.and`</div>`;
     groupIdx++;
   }
-  document.getElementById('wallet-open-list').innerHTML = html;
+  show(document.getElementById('wallet-open-list'), html);
 };
 
 // In-memory blacklist of ledgers whose deposit_open recently failed.
@@ -2668,7 +2673,7 @@ window.doWalletQuickOpen = async function(ledgerId, relayUrl) {
   if (!ad) {
     try {
       const adEvents = await fetchEvents({ kinds: [39100], '#d': [ledgerTag(ledgerId)] }, 5000);
-      if (adEvents.length > 0) ad = JSON.parse(adEvents[0].content);
+      if (adEvents.length > 0) ad = readAd(adEvents[0].content);
     } catch {}
   }
   let feeFixed = 0, feeBps = 0, feeFreq = 2016, operatorName = '';
@@ -2731,7 +2736,7 @@ window.doAutoSpread = async function() {
   const events = await fetchEvents({ kinds: [39100] }, 10000);
   const adMap = {};
   for (const ev of events) {
-    try { const ad = JSON.parse(ev.content); if (!ad.network || ad.network === state.network) adMap[ad.ledger_id] = ad; } catch {}
+    try { const ad = readAd(ev.content); if (ad.ledger_id && (!ad.network || ad.network === state.network)) adMap[ad.ledger_id] = ad; } catch {}
   }
 
   // Count how many more shards we need (don't count funded deposits on same operator twice)
@@ -2969,12 +2974,12 @@ window.toggleHistory = function() {
   const toggle = document.getElementById('history-toggle');
   const show = panel.style.display === 'none';
   panel.style.display = show ? 'block' : 'none';
-  toggle.innerHTML = show ? 'History &#9660;' : 'History &#9654;';
+  toggle.textContent = show ? 'History ▼' : 'History ▶';
   if (show && historyEvents.length === 0) fetchHistory();
 };
 
 async function fetchHistory() {
-  document.getElementById('history-list').innerHTML = '<div style="color:var(--muted); text-align:center; padding:10px;">Loading...</div>';
+  show(document.getElementById('history-list'), markup`<div style="color:var(--muted); text-align:center; padding:10px;">Loading...</div>`);
 
   // Compute deposit IDs for all our deposits
   const depositIds = state.deposits
@@ -2985,7 +2990,7 @@ async function fetchHistory() {
     });
 
   if (depositIds.length === 0) {
-    document.getElementById('history-list').innerHTML = '<div style="color:var(--muted); text-align:center; padding:10px;">No deposits to query.</div>';
+    show(document.getElementById('history-list'), markup`<div style="color:var(--muted); text-align:center; padding:10px;">No deposits to query.</div>`);
     return;
   }
 
@@ -3047,8 +3052,8 @@ function buildHistoryRows(decoded, idToAlias) {
 function renderHistory() {
   const container = document.getElementById('history-list');
   if (historyEvents.length === 0) {
-    container.innerHTML = '<div style="color:var(--muted); text-align:center; padding:10px;">No history found.</div>';
-    document.getElementById('history-pager').innerHTML = '';
+    show(container, markup`<div style="color:var(--muted); text-align:center; padding:10px;">No history found.</div>`);
+    show(document.getElementById('history-pager'), markup``);
     return;
   }
 
@@ -3083,24 +3088,22 @@ function renderHistory() {
   if (historyPage < 0) historyPage = 0;
   const slice = rows.slice(historyPage * HISTORY_PAGE_SIZE, historyPage * HISTORY_PAGE_SIZE + HISTORY_PAGE_SIZE);
 
-  container.innerHTML = slice.map(e => {
+  show(container, slice.map(e => {
     const amtSats = Math.round(e.amount / 1000);
     // Settled ops carry their sign; informative ops (lock/fail) show the amount
     // neutrally (no sign), labelled by the op name beside it.
     const amtStr = amtSats > 0 ? `${e.sign}₿${amtSats.toLocaleString()}` : '';
-    return `<div style="display:flex; align-items:baseline; gap:8px; padding:4px 0 4px 4px; border-bottom:1px solid var(--border); font-size:11px; cursor:pointer;" onclick="openLedgerEntry('${e.ledgerId}', ${e.seq})">
-      <span style="color:var(--text); min-width:64px; max-width:64px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(e.who)}">${esc(e.who)}</span>
-      <span style="color:${e.color}; font-weight:600; min-width:92px;">${esc(e.opName)}</span>
+    return markup`<div style="display:flex; align-items:baseline; gap:8px; padding:4px 0 4px 4px; border-bottom:1px solid var(--border); font-size:11px; cursor:pointer;" data-click="openLedgerEntry" data-arg="${e.ledgerId}" data-arg2="${e.seq}">
+      <span style="color:var(--text); min-width:64px; max-width:64px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${e.who}">${e.who}</span>
+      <span style="color:${e.color}; font-weight:600; min-width:92px;">${e.opName}</span>
       <span class="amt" style="flex:1; color:${e.color};">${amtStr}</span>
-      <span style="color:var(--muted); white-space:nowrap;">${esc(e.timeAgo)}</span>
+      <span style="color:var(--muted); white-space:nowrap;">${e.timeAgo}</span>
     </div>`;
-  }).join('');
+  }));
 
-  document.getElementById('history-pager').innerHTML = pages > 1
-    ? `<button ${historyPage === 0 ? 'disabled' : ''} onclick="historyPrev()" style="font-size:11px; padding:2px 10px;">‹ newer</button>`
-      + `<span style="color:var(--muted); font-size:11px; align-self:center;">${historyPage + 1} / ${pages}</span>`
-      + `<button ${historyPage >= pages - 1 ? 'disabled' : ''} onclick="historyNext()" style="font-size:11px; padding:2px 10px;">older ›</button>`
-    : '';
+  show(document.getElementById('history-pager'), pages > 1
+    ? markup`<button ${historyPage === 0 ? 'disabled' : ''} data-click="historyPrev" style="font-size:11px; padding:2px 10px;">‹ newer</button><span style="color:var(--muted); font-size:11px; align-self:center;">${historyPage + 1} / ${pages}</span><button ${historyPage >= pages - 1 ? 'disabled' : ''} data-click="historyNext" style="font-size:11px; padding:2px 10px;">older ›</button>`
+    : markup``);
 }
 
 window.historyPrev = function() { if (historyPage > 0) { historyPage--; renderHistory(); } };
@@ -3233,10 +3236,10 @@ function updateWalletTransferTo() {
   const opts = state.deposits
     .filter(d => d.alias !== fromAlias && d.ledger_id === fromLedger)
     .map(d => {
-      const label = d.amount_sats != null ? `${esc(d.alias)} (₿${d.amount_sats})` : esc(d.alias);
-      return `<option value="${esc(d.alias)}">${label}</option>`;
-    }).join('');
-  toSel.innerHTML = opts || '<option disabled>No other deposits on this ledger</option>';
+      const label = d.amount_sats != null ? `${d.alias} (₿${d.amount_sats})` : d.alias;
+      return markup`<option value="${d.alias}">${label}</option>`;
+    });
+  show(toSel, opts.length ? opts : markup`<option disabled>No other deposits on this ledger</option>`);
 }
 
 window.doWalletTransfer = async function() {
@@ -3414,7 +3417,7 @@ window.doWalletRecvOnchain = async function() {
     let feeFixed = 0, feeBps = 0, feeFreq = 2016;
     if (adEvents.length > 0) {
       try {
-        const ad = JSON.parse(adEvents[0].content);
+        const ad = readAd(adEvents[0].content);
         const period = ad.fee_period_blocks > 0 ? ad.fee_period_blocks : 2016;
         feeFixed = (ad.min_fee_sats || 0) * 1000 * Math.floor(52560 / period);
         feeBps = ad.annual_fee_bps || 0;
@@ -3626,15 +3629,15 @@ window.toggleNewDeposit = async function() {
   const pane = document.getElementById('new-deposit-pane');
   if (pane.style.display !== 'none') { pane.style.display = 'none'; return; }
   pane.style.display = 'block';
-  document.getElementById('new-deposit-list').innerHTML = '<div style="color:var(--muted)">Discovering ledgers...</div>';
+  show(document.getElementById('new-deposit-list'), markup`<div style="color:var(--muted)">Discovering ledgers...</div>`);
 
   const events = await fetchEvents({ kinds: [39100] }, 10000);
   const ads = [];
   for (const ev of events) {
-    try { const ad = JSON.parse(ev.content); if (!ad.network || ad.network === state.network) ads.push(ad); } catch {}
+    try { const ad = readAd(ev.content); if (ad.ledger_id && (!ad.network || ad.network === state.network)) ads.push(ad); } catch {}
   }
   if (ads.length === 0) {
-    document.getElementById('new-deposit-list').innerHTML = '<div class="empty">No ledgers found.</div>';
+    show(document.getElementById('new-deposit-list'), markup`<div class="empty">No ledgers found.</div>`);
     return;
   }
 
@@ -3648,7 +3651,7 @@ window.toggleNewDeposit = async function() {
 
   const groupEntries = [...groups.values()];
   const singleGroup = groupEntries.length === 1;
-  let html = '';
+  let html = markup``;
   let gIdx = 0;
   window._adGroups = window._adGroups || {};
   for (const groupAds of groupEntries) {
@@ -3662,30 +3665,30 @@ window.toggleNewDeposit = async function() {
     const gid = 'newdep-group-' + gIdx;
     window._adGroups[gid] = groupAds;
 
-    html += `<div style="padding:8px 0;${singleGroup ? '' : ' border-bottom:1px solid var(--border);'}">
+    html = html.and`<div style="padding:8px 0;${singleGroup ? '' : ' border-bottom:1px solid var(--border);'}">
       <div style="display:flex; justify-content:space-between; align-items:center;">
         <div style="flex:1">
           <div style="font-size:12px;">${(annualBps/100).toFixed(2)}%/yr + ₿${Math.floor(minFee*52560/feePeriod).toLocaleString()}/yr, xfer ₿${tfFixed}+${(tfRate/100).toFixed(2)}%</div>
           <div style="color:var(--muted); font-size:11px;">${groupAds.length} ledger(s), ₿${Math.floor(totalReserves/1000).toLocaleString()} reserves</div>
         </div>
-        <button class="primary" style="margin-left:10px;" onclick="openFromGroup('${gid}')">Open</button>
+        <button class="primary" style="margin-left:10px;" data-click="openFromGroup" data-arg="${gid}">Open</button>
       </div>`;
     if (groupAds.length > 1) {
-      html += `<div style="margin-top:4px;">
-        <span style="color:var(--accent); font-size:11px; cursor:pointer;" onclick="document.getElementById('${gid}').style.display = document.getElementById('${gid}').style.display === 'none' ? 'flex' : 'none'">All ledgers &#9660;</span>
+      html = html.and`<div style="margin-top:4px;">
+        <span style="color:var(--accent); font-size:11px; cursor:pointer;" data-click="toggleGroup" data-arg="${gid}">All ledgers &#9660;</span>
         <div id="${gid}" style="display:none; margin-top:4px; flex-wrap:wrap; gap:4px;">`;
       for (const ad of sorted) {
         const name = ad.operator_name || 'Anon';
         const lid = ad.ledger_id || '';
         const reserves = Math.floor((ad.reserves_amount_msats||0) / 1000).toLocaleString();
-        html += `<button style="font-size:10px; padding:2px 6px;" onclick="event.stopPropagation(); doWalletQuickOpen('${lid}','${esc(ad.relay_url||'')}')" title="${lid}">${esc(name)} · ₿${reserves}</button>`;
+        html = html.and`<button style="font-size:10px; padding:2px 6px;" data-click="doWalletQuickOpen" data-arg="${lid}" data-arg2="${ad.relay_url || ''}" title="${lid}">${name} · ₿${reserves}</button>`;
       }
-      html += `</div></div>`;
+      html = html.and`</div></div>`;
     }
-    html += `</div>`;
+    html = html.and`</div>`;
     gIdx++;
   }
-  document.getElementById('new-deposit-list').innerHTML = html;
+  show(document.getElementById('new-deposit-list'), html);
 };
 
 window.selectDeposit = function(alias) {
@@ -3711,21 +3714,20 @@ window.selectDeposit = function(alias) {
   document.getElementById('detail-balance').textContent = hasBal ? `₿ ${bal.toLocaleString()}${locked}` : 'sync to check';
   document.getElementById('detail-balance').style.color = hasBal && bal > 0 ? 'var(--balance)' : 'var(--muted)';
 
-  let info = `Ledger: <a href="${ledgerExternalUrl(d.ledger_id)}" target="_blank" rel="noopener noreferrer">${d.ledger_id}</a>`;
+  let info = markup`Ledger: <a href="${ledgerExternalUrl(d.ledger_id)}" target="_blank" rel="noopener noreferrer">${d.ledger_id}</a>`;
   const lnAddr = lnurlAddressFor(d);
   if (lnAddr) {
-    info += `<br>Lightning address: <span style="color:var(--fg); word-break:break-all;">${esc(lnAddr)}</span>` +
-      ` <button style="font-size:10px; padding:1px 6px; margin-left:4px;" onclick="event.stopPropagation(); copyLnurlAddress('${esc(lnAddr)}')">copy</button>`;
+    info = info.and`<br>Lightning address: <span style="color:var(--fg); word-break:break-all;">${lnAddr}</span> <button style="font-size:10px; padding:1px 6px; margin-left:4px;" data-click="copyLnurlAddress" data-arg="${lnAddr}">copy</button>`;
   }
-  if (d.deposit_pubkey) info += `<br>Deposit pubkey: ${esc(d.deposit_pubkey)}`;
+  if (d.deposit_pubkey) info = info.and`<br>Deposit pubkey: ${d.deposit_pubkey}`;
   const descIdent = depositIdentity(d);
   if (descIdent && descIdent.descriptor) {
-    info += `<br>Descriptor:<div class="desc-tree">${renderDescriptorRows(descIdent.descriptor, esc)}</div>`;
+    info = info.and`<br>Descriptor:<div class="desc-tree">${renderDescriptorRows(descIdent.descriptor)}</div>`;
   }
-  if (d.funding_address) info += `<br>Funding address: ${esc(d.funding_address)}`;
-  if (d.offer_id) info += `<br>Offer ID: ${esc(d.offer_id)}`;
-  if (d.key_index != null) info += `<br>Key index: ${d.key_index}`;
-  document.getElementById('detail-info').innerHTML = info;
+  if (d.funding_address) info = info.and`<br>Funding address: ${d.funding_address}`;
+  if (d.offer_id) info = info.and`<br>Offer ID: ${d.offer_id}`;
+  if (d.key_index != null) info = info.and`<br>Key index: ${d.key_index}`;
+  show(document.getElementById('detail-info'), info);
 
   document.getElementById('deposit-detail').style.display = 'block';
   document.getElementById('deposit-actions').style.display = 'block';
@@ -4146,7 +4148,7 @@ window.doAddOffer = async function() {
     let feeFixed = 0, feeBps = 0, feeFreq = 2016;
     if (adEvents.length > 0) {
       try {
-        const ad = JSON.parse(adEvents[0].content);
+        const ad = readAd(adEvents[0].content);
         const period = ad.fee_period_blocks > 0 ? ad.fee_period_blocks : 2016;
         const periodsPerYear = Math.floor(52560 / period);
         feeFixed = (ad.min_fee_sats || 0) * periodsPerYear;
@@ -4282,24 +4284,24 @@ function renderOutstandingInvoices() {
   if (outstanding.length === 0) { container.style.display = 'none'; return; }
 
   container.style.display = 'block';
-  let html = '';
+  let html = markup``;
   for (const ev of outstanding) {
     const hashShort = ev.payment_hash.slice(0, 16);
     const hasPreimage = !!ev.preimage;
     const amount = ev.amount_sats || '?';
-    html += `<div style="padding:4px 0; border-bottom:1px solid var(--border); font-size:11px;">`;
-    html += `<div>₿${amount} — hash: ${hashShort}...</div>`;
+    html = html.and`<div style="padding:4px 0; border-bottom:1px solid var(--border); font-size:11px;">`;
+    html = html.and`<div>₿${amount} — hash: ${hashShort}...</div>`;
     if (hasPreimage) {
-      html += `<div style="color:var(--balance);">Preimage provided — ready for fraud proof</div>`;
+      html = html.and`<div style="color:var(--balance);">Preimage provided — ready for fraud proof</div>`;
     } else {
-      html += `<div style="margin-top:2px;">`;
-      html += `<input id="preimage-${hashShort}" type="text" placeholder="Paste preimage (64 hex)" style="font-size:10px; width:200px; padding:2px 4px;">`;
-      html += ` <button style="font-size:10px; padding:1px 6px;" onclick="submitPreimage('${ev.payment_hash}', '${hashShort}')">Verify</button>`;
-      html += `</div>`;
+      html = html.and`<div style="margin-top:2px;">`;
+      html = html.and`<input id="preimage-${hashShort}" type="text" placeholder="Paste preimage (64 hex)" style="font-size:10px; width:200px; padding:2px 4px;">`;
+      html = html.and` <button style="font-size:10px; padding:1px 6px;" data-click="submitPreimage" data-arg="${ev.payment_hash}" data-arg2="${hashShort}">Verify</button>`;
+      html = html.and`</div>`;
     }
-    html += `</div>`;
+    html = html.and`</div>`;
   }
-  list.innerHTML = html;
+  show(list, html);
 }
 
 window.submitPreimage = function(paymentHash, hashShort) {
@@ -4416,10 +4418,10 @@ window.onTransferFromChange = async function() {
     const opts = state.deposits
       .filter(d => d.alias !== alias && d.ledger_id === fromLedger)
       .map(d => {
-        const label = d.amount_sats != null ? `${esc(d.alias)} (₿${d.amount_sats})` : esc(d.alias);
-        return `<option value="${esc(d.alias)}">${label}</option>`;
-      }).join('');
-    toSel.innerHTML = opts + '<option value="__other__">Other (enter ID)</option>';
+        const label = d.amount_sats != null ? `${d.alias} (₿${d.amount_sats})` : d.alias;
+        return markup`<option value="${d.alias}">${label}</option>`;
+      });
+    show(toSel, markup`${opts}<option value="__other__">Other (enter ID)</option>`);
     // Restore previous selection if still valid
     if ([...toSel.options].some(o => o.value === prevTo)) toSel.value = prevTo;
   }
@@ -4431,7 +4433,7 @@ window.onTransferFromChange = async function() {
     const adFilter = { kinds: [39100], '#d': [ledgerTag(deposit.ledger_id)] };
     const adEvents = await fetchEvents(adFilter, 5000);
     if (adEvents.length > 0) {
-      const ad = JSON.parse(adEvents[0].content);
+      const ad = readAd(adEvents[0].content);
       transferFeeSchedule = {
         fixed: ad.transfer_fee_fixed_msats || 0,
         bps: ad.transfer_fee_rate_bps || 0,
@@ -4611,9 +4613,8 @@ function populateRoutedTo() {
   const prev = toSel.value;
   const opts = state.deposits
     .filter(d => d.ledger_id !== fromDep.ledger_id)
-    .map(d => `<option value="${esc(d.alias)}">${esc(d.alias)} (${(d.ledger_id || '').slice(0, 8)}...)</option>`)
-    .join('');
-  toSel.innerHTML = opts || '<option value="">No deposits on other ledgers</option>';
+    .map(d => markup`<option value="${d.alias}">${d.alias} (${(d.ledger_id || '').slice(0, 8)}...)</option>`);
+  show(toSel, opts.length ? opts : markup`<option value="">No deposits on other ledgers</option>`);
   if ([...toSel.options].some(o => o.value === prev)) toSel.value = prev;
 }
 
@@ -4623,15 +4624,13 @@ function populateRoutedDropdowns() {
   if (!fromSel) return;
 
   const prevFrom = fromSel.value;
-  fromSel.innerHTML = state.deposits
-    .map(d => `<option value="${esc(d.alias)}">${esc(d.alias)} (${(d.ledger_id || '').slice(0, 8)}...)</option>`)
-    .join('');
+  show(fromSel, state.deposits
+    .map(d => markup`<option value="${d.alias}">${d.alias} (${(d.ledger_id || '').slice(0, 8)}...)</option>`));
   if ([...fromSel.options].some(o => o.value === prevFrom)) fromSel.value = prevFrom;
 
   // Populate agents dropdown
-  agentSel.innerHTML = cachedAgents
-    .map((a, i) => `<option value="${i}">Agent ${(a.agent_pubkey || '').slice(0, 12)}...</option>`)
-    .join('') || '<option value="">No agents</option>';
+  show(agentSel, !cachedAgents.length ? markup`<option value="">No agents</option>` : cachedAgents
+    .map((a, i) => markup`<option value="${i}">Agent ${(a.agent_pubkey || '').slice(0, 12)}...</option>`));
 
   populateRoutedTo();
 }
@@ -4679,11 +4678,7 @@ window.updateRoutedQuote = function() {
     return;
   }
 
-  quoteText.innerHTML =
-    `Fee: ${totalFee} msats (in: ${feeIn}, out: ${feeOut})<br>` +
-    `Arrives: ${forward} msats (${Math.floor(forward / 1000)} sats)<br>` +
-    `Agent deposit on source: ${srcEntry.deposit_id.slice(0, 16)}...<br>` +
-    `Agent liquidity on dest: ${Math.floor((dstEntry.balance_msats || 0) / 1000)} sats`;
+  show(quoteText, markup`Fee: ${totalFee} msats (in: ${feeIn}, out: ${feeOut})<br>Arrives: ${forward} msats (${Math.floor(forward / 1000)} sats)<br>Agent deposit on source: ${srcEntry.deposit_id.slice(0, 16)}...<br>Agent liquidity on dest: ${Math.floor((dstEntry.balance_msats || 0) / 1000)} sats`);
   quoteEl.style.display = 'block';
   btn.disabled = false;
 };
@@ -4697,7 +4692,7 @@ window.doRoutedTransfer = async function() {
   progress.style.display = 'block';
 
   function setProgress(msg, color) {
-    progressText.innerHTML = `<span style="color:${color || 'var(--fg)'}">${msg}</span>`;
+    show(progressText, markup`<span style="color:${color || 'var(--fg)'}">${msg}</span>`);
   }
 
   try {
@@ -4919,7 +4914,7 @@ async function ledgerTransferFee(ledgerId, amountMsats) {
     const adEvents = await fetchEvents(
       { kinds: [39100], '#d': [ledgerId, ledgerTag(ledgerId)] }, 5000);
     if (adEvents.length > 0) {
-      const ad = JSON.parse(adEvents[0].content);
+      const ad = readAd(adEvents[0].content);
       fixed = ad.transfer_fee_fixed_msats || 0;
       bps = ad.transfer_fee_rate_bps || 0;
     }
@@ -4937,7 +4932,7 @@ async function discoverBridges(ledgerId) {
   const out = [];
   for (const ev of events) {
     try {
-      const ad = JSON.parse(ev.content);
+      const ad = readAd(ev.content);
       const pk = ad.bridge_pubkey || ev.pubkey;
       if (seen.has(pk)) continue;
       seen.add(pk);
@@ -5072,7 +5067,7 @@ async function bridgePayInvoice(deposit, bolt11, bridge) {
   try {
     const adEvents = await fetchEvents(
       { kinds: [39100], '#d': [deposit.ledger_id, ledgerTag(deposit.ledger_id)] }, 5000);
-    if (adEvents.length > 0) tip = JSON.parse(adEvents[0].content).current_block || 0;
+    if (adEvents.length > 0) tip = readAd(adEvents[0].content).current_block || 0;
   } catch {}
   if (!tip) { await syncAll(); tip = cachedBlockHeight; }
   if (!tip) throw new Error('Chain tip unknown — no advertisement and sync failed');
@@ -5150,7 +5145,7 @@ window.refreshAgentAds = async function() {
     if (!window._discoveredAds) window._discoveredAds = {};
     for (const ev of opEvents) {
       try {
-        const ad = JSON.parse(ev.content);
+        const ad = readAd(ev.content);
         if (ad.network && ad.network !== state.network) continue;
         if (ad.ledger_id) {
           window._discoveredAds[ad.ledger_id] = ad;
@@ -5167,9 +5162,11 @@ window.refreshAgentAds = async function() {
     const agents = [];
     for (const ev of agentEvents) {
       try {
-        const ad = JSON.parse(ev.content);
+        const ad = readAd(ev.content);
         if (ad.network && ad.network !== state.network) continue;
-        if (ad.service && ad.ledgers) agents.push(ad);
+        if (!ad.service || !ad.agent_pubkey) continue;
+        ad.ledgers = ad.ledgers.filter(l => l.ledger_id && l.deposit_id);
+        agents.push(ad);
       } catch {}
     }
 
@@ -5190,28 +5187,22 @@ window.refreshAgentAds = async function() {
       return `${op}/${prefix}`;
     }
 
-    let html = '';
+    let html = markup``;
     for (const agent of agents) {
       const pk = (agent.agent_pubkey || '').slice(0, 16) + '...';
-      html += `<div style="margin-bottom:10px;">`;
-      html += `<div style="font-weight:600; color:var(--fg); margin-bottom:4px;">Agent ${pk}</div>`;
-      html += `<table style="width:100%; font-size:11px; border-collapse:collapse;">`;
-      html += `<tr style="color:var(--muted);"><th style="text-align:left; padding:2px 6px;">Ledger</th>` +
-              `<th style="text-align:right; padding:2px 6px;">Balance</th>` +
-              `<th style="text-align:right; padding:2px 6px;">Fee In</th>` +
-              `<th style="text-align:right; padding:2px 6px;">Fee Out</th></tr>`;
+      html = html.and`<div style="margin-bottom:10px;">`;
+      html = html.and`<div style="font-weight:600; color:var(--fg); margin-bottom:4px;">Agent ${pk}</div>`;
+      html = html.and`<table style="width:100%; font-size:11px; border-collapse:collapse;">`;
+      html = html.and`<tr style="color:var(--muted);"><th style="text-align:left; padding:2px 6px;">Ledger</th><th style="text-align:right; padding:2px 6px;">Balance</th><th style="text-align:right; padding:2px 6px;">Fee In</th><th style="text-align:right; padding:2px 6px;">Fee Out</th></tr>`;
 
       for (const l of agent.ledgers) {
         const name = ledgerLabel(l.ledger_id);
         const bal = (l.balance_msats / 1000).toLocaleString();
         const feeIn = `${l.fee_in_fixed_msats}+${l.fee_in_rate_bps}bp`;
         const feeOut = `${l.fee_out_fixed_msats}+${l.fee_out_rate_bps}bp`;
-        html += `<tr><td style="padding:2px 6px;">${esc(name)}</td>` +
-                `<td style="text-align:right; padding:2px 6px;">${bal} sat</td>` +
-                `<td style="text-align:right; padding:2px 6px;">${feeIn}</td>` +
-                `<td style="text-align:right; padding:2px 6px;">${feeOut}</td></tr>`;
+        html = html.and`<tr><td style="padding:2px 6px;">${name}</td><td style="text-align:right; padding:2px 6px;">${bal} sat</td><td style="text-align:right; padding:2px 6px;">${feeIn}</td><td style="text-align:right; padding:2px 6px;">${feeOut}</td></tr>`;
       }
-      html += `</table>`;
+      html = html.and`</table>`;
 
       // Show route cost estimates — only between different operators (skip same-operator pairs)
       if (agent.ledgers.length >= 2) {
@@ -5235,18 +5226,18 @@ window.refreshAgentAds = async function() {
           }
         }
         if (pairs.length > 0) {
-          html += `<div style="margin-top:4px; font-size:11px; color:var(--muted);">Routes:</div>`;
-          html += `<div style="font-size:11px; display:flex; flex-wrap:wrap; gap:4px 12px;">`;
+          html = html.and`<div style="margin-top:4px; font-size:11px; color:var(--muted);">Routes:</div>`;
+          html = html.and`<div style="font-size:11px; display:flex; flex-wrap:wrap; gap:4px 12px;">`;
           for (const p of pairs) {
-            html += `<span>${esc(p.key)}: ${p.fixed}+${p.bps}bp</span>`;
+            html = html.and`<span>${p.key}: ${p.fixed}+${p.bps}bp</span>`;
           }
-          html += `</div>`;
+          html = html.and`</div>`;
         }
       }
-      html += `</div>`;
+      html = html.and`</div>`;
     }
 
-    el.innerHTML = html;
+    show(el, html);
   } catch (e) {
     el.textContent = 'Error fetching agents: ' + e.message;
   }
@@ -5313,7 +5304,57 @@ window.doPayInvoice = async function() {
 // ============================================================
 // UI helpers
 // ============================================================
-function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+// The page's only way to write markup. markup`...` makes text of every value in it, except markup made the
+// same way; show() takes that, or a list of it, and nothing else. So no value that came from elsewhere is
+// ever read as markup.
+const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+class Markup {
+  constructor(text) { this.text = text; }
+  and(parts, ...values) { return new Markup(this.text + markup(parts, ...values).text); }
+}
+function markup(parts, ...values) {
+  const put = v => v instanceof Markup ? v.text : Array.isArray(v) ? v.map(put).join('') : esc(v ?? '');
+  return new Markup(parts.reduce((all, p, i) => all + put(values[i - 1]) + p));
+}
+function show(el, made) {
+  if (![made].flat().every(m => m instanceof Markup)) throw new Error('not markup');
+  el.innerHTML = markup`${made}`.text;
+}
+
+// What somebody published about themselves: anybody, anything. By the name of a field: a number is a
+// number, an id is hex, an address is a wss:// or https:// one (ws:// and http:// on a page served so),
+// or the field is not there. The rest is text, to be shown as text.
+const AD_NUMBER = /(_(msats|sats|bps|blocks?|size|height|at)|^price)$/;
+const AD_HEX = /(^|_)(ledger_id|deposit_id|pubkey|operator_id|event_id)$/;
+const AD_URL = /(^|_)(url|relay)s?$/;
+function readAd(content) {
+  const plain = location.protocol === 'http:';
+  const url = v => { try { return (plain ? /^(wss?|https?):$/ : /^(wss|https):$/).test(new URL(v).protocol); } catch { return false; } };
+  return JSON.parse(content, (k, v) => {
+    if (AD_NUMBER.test(k)) { const n = v === null || v === '' ? NaN : Number(v); return Number.isFinite(n) ? n : undefined; }
+    if (AD_HEX.test(k)) return typeof v === 'string' && /^([0-9a-f]{2})+$/i.test(v) ? v : undefined;
+    if (AD_URL.test(k) && typeof v === 'string') return url(v) ? v : undefined;
+    return v;
+  });
+}
+
+// What the page's elements do. The policy at the top of the page lets no handler run that stands in the
+// markup, so an element names one of these instead, in data-click and its like, with data-arg and data-arg2.
+// Only the names the page was served with, and those its own lists add.
+const NAMED = new Set(['toggleNewDeposit', 'selectDeposit', 'doAutoSpread', 'doRebalance', 'openFromGroup', 'toggleGroup',
+  'doWalletQuickOpen', 'openLedgerEntry', 'historyPrev', 'historyNext', 'copyLnurlAddress', 'submitPreimage']);
+for (const kind of ['click', 'input', 'change', 'submit', 'enter']) {
+  for (const el of document.querySelectorAll(`[data-${kind}]`)) NAMED.add(el.dataset[kind]);
+  document.addEventListener(kind === 'enter' ? 'keydown' : kind, e => {
+    const el = e.target.closest?.(`[data-${kind}]`);
+    if (!el || (kind === 'enter' && e.key !== 'Enter') || ('self' in el.dataset && e.target !== el)) return;
+    if (kind === 'submit' || el.matches('a[href="#"]')) e.preventDefault();
+    if (NAMED.has(el.dataset[kind])) window[el.dataset[kind]](...[el.dataset.arg, el.dataset.arg2].filter(a => a !== undefined));
+  });
+}
+window.clearActivityLog = () => document.getElementById('activity-log').replaceChildren();
+window.hideKeychainCheck = () => { document.getElementById('keychain-check').style.display = 'none'; };
+window.toggleGroup = id => { const g = document.getElementById(id); g.style.display = g.style.display === 'none' ? 'flex' : 'none'; };
 
 function formatTimeAgo(unixSeconds) {
   const diff = Math.floor(Date.now() / 1000) - unixSeconds;
@@ -5384,7 +5425,7 @@ window.toggleActivityLog = function() {
   const show = el.style.display === 'none';
   el.style.display = show ? 'block' : 'none';
   clearBtn.style.display = show ? 'inline-block' : 'none';
-  toggle.innerHTML = show ? 'Activity &#9660;' : 'Activity &#9654;';
+  toggle.textContent = show ? 'Activity ▼' : 'Activity ▶';
 };
 
 window.dismissError = function() {
@@ -5733,7 +5774,7 @@ window.checkKeychain = async function() {
   const npub2 = getPublicKeyHex(nostrKey2);
   document.getElementById('keychain-check-user').value = 'deposits-wallet:' + npub2.slice(0, 8);
   document.getElementById('keychain-check').style.display = 'block';
-  document.getElementById('keychain-check-result').innerHTML = '';
+  show(document.getElementById('keychain-check-result'), markup``);
   document.getElementById('keychain-check-pass').value = '';
   document.getElementById('keychain-check-pass').focus();
 };
@@ -5769,7 +5810,7 @@ function updateCheckBtn() {
 
 function showCheckResult(msg, color) {
   const el = document.getElementById('keychain-check-result');
-  el.innerHTML = `<span style="color:${color}; font-weight:600;">${esc(msg)}</span>`;
+  show(el, markup`<span style="color:${color}; font-weight:600;">${msg}</span>`);
 }
 
 window.copyBackup = async function() {

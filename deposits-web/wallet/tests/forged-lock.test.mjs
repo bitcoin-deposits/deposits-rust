@@ -17,11 +17,11 @@ test('receiving through a bridge is refused before anything is asked', async () 
 
 test('paying through a courier is refused before anything is locked', async () => {
   const said = [], asked = [];
-  const element = () => ({ style: {}, set innerHTML(v) { said.push(v); } });
+  const element = () => ({ style: {} });
   const window = {};
-  new Function('window', 'document', 'log', 'sendRequest', 'sendAgentRequest', 'waitForTransferLock',
+  new Function('show', 'markup', 'window', 'document', 'log', 'sendRequest', 'sendAgentRequest', 'waitForTransferLock',
     `${body('function refuseUncheckedLock(')}\n${body('window.doRoutedTransfer = async function() {')};`)(
-    window, { getElementById: element }, m => said.push(m), (...a) => asked.push(a), (...a) => asked.push(a), (...a) => asked.push(a));
+    (el, m) => said.push(m), (parts, ...values) => String.raw({ raw: parts }, ...values), window, { getElementById: element }, m => said.push(m), (...a) => asked.push(a), (...a) => asked.push(a), (...a) => asked.push(a));
   await window.doRoutedTransfer();
   assert.ok(said.some(m => /switched off.*Nothing was sent/.test(m)), said.join());
   assert.deepEqual(asked, []);
