@@ -822,6 +822,110 @@ async fn a_proposal_from_before_the_rule_is_excused_but_not_signed() {
     assert!(!ok && e.as_ref().unwrap().contains("participants"), "{e:?}");
 }
 
+/// A confiscation from before arms were named by digest: the only manifest published for it has
+/// none. Once somebody challenges the spend, a member publishes the arms again by digest, and an
+/// armer that then signs another arm at the sequence named takes nothing from it. Without the
+/// answer that arm convicts the honest signers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_challenge_brings_an_old_manifest_back_by_digest() {
+    for answered in [true, false] {
+        let r = Recorded::read(PROPOSAL).await;
+        let id = r.v["ledger"].as_str().unwrap().to_string();
+        let member = r.member(1).await;
+        let tx = r.rungs()[0].clone();
+        r.net.chain.confirm_at(tx.clone(), r.height);
+        let txid = bitcoin::hashes::Hash::to_byte_array(tx.compute_txid());
+        let anchor = deposits_core::tapscript_reserves::anchor_of(&tx).unwrap();
+        let mut arms = r.v["request"]["arms"].as_array().unwrap().clone();
+        for a in &mut arms {
+            a.as_object_mut().unwrap().remove("digest").unwrap();
+        }
+        let (t, a) = (hex::encode(txid), hex::encode(anchor));
+        let old = member
+            .node
+            .nostr
+            .publish_arm_manifest_event(&id, &t, &a, 1, &arms);
+        old.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if answered {
+            let n = &member.node;
+            assert!(
+                n.answer_confiscation_challenge(&id, &txid, &anchor[..])
+                    .await
+            );
+        }
+
+        // the third member signs another arm at the sequence named
+        let guilty = r.member(2).await;
+        let of = |q| {
+            let mut us = r.ups.iter().filter(|u| u.operator_id == guilty.pk());
+            us.rfind(|u| u.sequence_number == q).unwrap().clone()
+        };
+        let (enter, arm) = (of(9), of(10));
+        let Ok::<LedgerOperation, _>(op) = deposits_core::TlvDecode::tlv_decode(&arm.message)
+        else {
+            unreachable!()
+        };
+        let late = (0u8..=255)
+            .find_map(|n| {
+                let mut op = op.clone();
+                if let LedgerOperation::DisputeArmed {
+                    commitment_hash, ..
+                } = &mut op
+                {
+                    *commitment_hash = [n; 20];
+                }
+                let mut f = Chain {
+                    id: enter.ledger_id,
+                    opener: enter.operator_id,
+                    reserves: String::new(),
+                    updates: vec![enter.clone()],
+                };
+                f.push(&guilty.kp, op, arm.block_height, &[]);
+                let u = f.updates.pop().unwrap();
+                (u.operator_digest() < arm.operator_digest()).then_some(u)
+            })
+            .unwrap();
+        assert_eq!(late.sequence_number, arm.sequence_number);
+        guilty
+            .node
+            .nostr
+            .broadcast_ledger_update_at(&late, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let judge = r.net.node(77).await;
+        let heard = judge.node.judge_updates(&id).await;
+        let is_late = |u: &SignedLedgerUpdate| u.chain_hash() == late.chain_hash();
+        assert!(heard.iter().any(is_late));
+        // a relay returns the two arms in either order; with no digest the verdict hangs on it
+        let mut excused = Vec::new();
+        for late_first in [true, false] {
+            let mut ups = heard.clone();
+            ups.sort_by_key(|u| is_late(u) != late_first);
+            let cache = Default::default();
+            let ok = judge.node.judge_with(
+                &id,
+                enter.ledger_id,
+                ups,
+                judge.node.wallet.chain_backend(),
+                bitcoin::Network::Regtest,
+                tx.clone(),
+                Some(r.height),
+                tx.compute_txid(),
+                &cache,
+            );
+            excused.push(ok.await);
+        }
+        assert_eq!(
+            excused.iter().all(|e| *e),
+            answered,
+            "{answered}: {excused:?}"
+        );
+    }
+}
+
 async fn write_proposal(file: &str) {
     use nostr_sdk::{Filter, Kind, RelayPoolNotification};
     let s = Spread::new().await;
