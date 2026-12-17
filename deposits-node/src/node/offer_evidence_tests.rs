@@ -444,7 +444,7 @@ pub(super) fn offered(
         None,
         Network::Regtest,
     );
-    let offer = deposits_core::types::DepositOffer {
+    let mut offer = deposits_core::types::DepositOffer {
         operator_id: m.pk(),
         ledger_id: hex::encode(ledger.id),
         deposit_id: deposits_core::compute_deposit_id(&descriptor),
@@ -459,6 +459,9 @@ pub(super) fn offered(
         fees: None,
         transfer_fees: None,
     };
+    offer.operator_signature = Secp256k1::new()
+        .sign_schnorr_no_aux_rand(&Message::from_digest(offer.digest()), &m.kp)
+        .serialize();
     m.node
         .deposit_offers
         .lock()
@@ -734,7 +737,7 @@ async fn an_offer_paid_past_the_room_is_credited_what_the_room_holds() {
         .collect();
     assert_eq!(
         credits,
-        [9_000_000, 6_599_000, 1, 1],
+        [9_000_000, 5_600_000, 1, 1],
         "one in full, what the room had left, then 1 msat each from the slack"
     );
     for p in &paid {

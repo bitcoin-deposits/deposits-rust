@@ -284,7 +284,7 @@ impl Node {
                 );
                 let advertisement = match self
                     .nostr
-                    .fetch_ledger_advertisement(&request.ledger_id)
+                    .fetch_own_ledger_advertisement(&request.ledger_id)
                     .await
                 {
                     Ok(Some(ad)) => ad,
@@ -407,31 +407,8 @@ impl Node {
             }
         };
 
-        // Validate descriptor size against quorum's max_descriptor_bytes
-        {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            if let Some(ledger_arc) = ledgers.get(&ledger_id) {
-                let ledger = ledger_arc.read().unwrap();
-                let max_bytes = ledger
-                    .state
-                    .quorum_members
-                    .iter()
-                    .filter_map(|m| m.max_descriptor_bytes)
-                    .min();
-                if let Some(limit) = max_bytes {
-                    if descriptor.len() as u32 > limit {
-                        return (
-                            false,
-                            None,
-                            Some(format!(
-                                "Descriptor size {} bytes exceeds quorum limit of {} bytes",
-                                descriptor.len(),
-                                limit
-                            )),
-                        );
-                    }
-                }
-            }
+        if let Some(why) = self.promised_descriptor_refusal(&ledger_id, &descriptor) {
+            return (false, None, Some(format!("deposit refused: {why}")));
         }
 
         // Open the deposit with co-signing
@@ -511,6 +488,9 @@ impl Node {
             Ok(parts) => parts,
             Err(msg) => return (false, None, Some(msg)),
         };
+        if let Some(why) = self.promised_descriptor_refusal(&resolved_ledger_id, &descriptor) {
+            return (false, None, Some(format!("offer refused: {why}")));
+        }
 
         // Extract required parameters
         let max_sats = match request.params.get("max_sats").and_then(|v| v.as_u64()) {
@@ -545,7 +525,7 @@ impl Node {
         // Fetch the advertisement to get fee minimums
         let advertisement = match self
             .nostr
-            .fetch_ledger_advertisement(&resolved_ledger_id)
+            .fetch_own_ledger_advertisement(&resolved_ledger_id)
             .await
         {
             Ok(Some(ad)) => ad,
@@ -736,6 +716,7 @@ impl Node {
                                 "funding_address": offer.funding_address,
                                 "deadline_block": offer.deadline_block,
                                 "created_at_block": offer.created_at_block,
+                                "credit_confirmations": self.deposit_depth(),
                                 "max_sats": max_sats,
                                 "min_sats": min_sats,
                                 "deposit_id": hex::encode(offer.deposit_id),
@@ -772,6 +753,7 @@ impl Node {
                         "funding_address": offer.funding_address,
                         "deadline_block": offer.deadline_block,
                         "created_at_block": offer.created_at_block,
+                        "credit_confirmations": self.deposit_depth(),
                         "max_sats": max_sats,
                         "min_sats": min_sats,
                         "deposit_id": hex::encode(offer.deposit_id),

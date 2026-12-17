@@ -732,6 +732,8 @@ pub struct Node {
     chain_health: chain_health::ChainHealth,
     /// Last block the vault-spend watch has scanned (`node::vault_watch`).
     pub(crate) vault_scanned: Mutex<Option<u32>>,
+    /// Migration proofs whose accused may still answer ([`accusations`]).
+    pub(crate) accusations: Mutex<accusations::Accusations>,
     /// Ledgers whose vault theft we already reported: once each.
     pub(crate) reported_vault_spends: Mutex<std::collections::HashSet<String>>,
     /// Thefts (`ledger:txid`) whose proofs we still owe; persisted with the scan height.
@@ -855,6 +857,10 @@ mod acquisition_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod recovery_command_tests;
+#[cfg(test)]
+mod deposit_depth_tests;
+#[cfg(test)]
 mod recorded_spends;
 #[cfg(test)]
 mod offer_evidence_tests;
@@ -876,6 +882,12 @@ mod rule_break_tests;
 mod reader_poison_tests;
 #[cfg(test)]
 mod repeat_proof_tests;
+#[cfg(test)]
+mod credit_window_tests;
+#[cfg(test)]
+mod fault_search_tests;
+#[cfg(test)]
+mod ledger_stop_tests;
 #[cfg(test)]
 mod sweep_3_tests;
 #[cfg(test)]
@@ -911,6 +923,7 @@ pub mod main_loop;
 pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;
+pub(crate) mod accusations;
 pub mod parked_proofs;
 pub mod rearm;
 pub mod residue;

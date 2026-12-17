@@ -847,6 +847,38 @@ fn chain_payment(
     }
 }
 
+/// DEP-10 §Depth: the confirmations at which a payment on `network` is credited, and its credit
+/// cosigned.
+pub const fn deposit_depth(network: bitcoin::Network) -> u32 {
+    match network {
+        bitcoin::Network::Bitcoin => 6,
+        bitcoin::Network::Regtest => 1,
+        _ => 3,
+    }
+}
+
+/// [`deposit_depth`] of the network an offer's `funding_address` is written for: what a judge, who
+/// is told no network, has to go by.
+fn address_deposit_depth(address: &str) -> u32 {
+    deposit_depth(match address {
+        a if a.starts_with("bcrt1") => bitcoin::Network::Regtest,
+        a if a.starts_with("bc1") => bitcoin::Network::Bitcoin,
+        _ => bitcoin::Network::Signet,
+    })
+}
+
+/// DEP-06 §The payment: how long past the depth a credit waits for an operator always has: the
+/// blocks a member's tip may be behind or ahead of its own (DEP-02).
+pub const CREDIT_MARGIN_BLOCKS: u32 = 6;
+
+/// DEP-06 §The payment: the blocks after a payment confirmed by which its credit must be on the
+/// ledger: the ledger's own `terms`, never fewer than its `depth` and [`CREDIT_MARGIN_BLOCKS`].
+/// Terms shorter than that would convict an operator for waiting as DEP-10 §Depth has it wait.
+/// Mirrors cl-deposits' `credit-terms`.
+pub fn credit_terms(terms: u32, depth: u32) -> u32 {
+    terms.max(depth + CREDIT_MARGIN_BLOCKS)
+}
+
 /// The scriptPubKey of an offer's `funding_address`: a segwit address, as DEP-10 writes one.
 pub fn offer_address_script(address: &str) -> Result<Vec<u8>, String> {
     let segwit = ["bc1", "tb1", "bcrt1"]
@@ -1585,6 +1617,8 @@ pub fn verify_inactive_quorum_member_rooted(
         })
         .flatten()
         .unwrap_or(DEFAULT_DISPUTE_RESPONSE_BLOCKS);
+    // Whoever was shown it first left the accused its time to answer.
+    let required = required.saturating_add(answer_window(original_proof, &chain));
     let deadline = vis.block_height.saturating_add(required);
     if active.block_height < deadline {
         return Err(format!(
@@ -2876,44 +2910,78 @@ pub fn proves_non_conformance(v: &crate::types::ConformanceViolation) -> bool {
     }
 }
 
-/// Why `fault` may not follow `state`: `Some(reason)` when the state machine
-/// refuses its operation or conformance reports a violation that
-/// [`proves_non_conformance`], `None` when it applies cleanly. `Err` when its
-/// operation does not decode (not judged: fail closed). Conformance runs with
-/// `authorizer` (see [`verify_non_conforming_update`]).
+/// What [`judge_in_place`] made of an update.
+enum Judged {
+    Conforms,
+    /// Applied, and it breaks a rule.
+    Breaks(String),
+    /// The state machine refuses it: the state is as it was.
+    Refused(String),
+}
+
+/// The one judgment of `update`, after `predecessor`, whose state `state` is: DEP-02's header rule,
+/// what the state machine refuses, and every conformance violation that [`proves_non_conformance`],
+/// at the update's own height. `state` becomes the state after it. The verifiers ([`fault_rejection`])
+/// and the searches ([`first_rule_break`]) both judge by this, so one finds what the other proves.
+/// `Err` when its operation does not decode (not judged: fail closed).
+fn judge_in_place(
+    state: &mut crate::types::LedgerState,
+    predecessor: Option<&crate::types::SignedLedgerUpdate>,
+    update: &crate::types::SignedLedgerUpdate,
+    authorizer: &impl crate::types::Authorizer,
+) -> Result<Judged, String> {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+
+    // DEP-02 §Block height and hash: judged before the state machine sees it.
+    let header = header_violation(
+        predecessor,
+        update,
+        signed_header_applies(Some(state), update),
+    );
+    let op = match LedgerOperation::tlv_decode(&update.message) {
+        Ok(op) => op,
+        Err(_) if header.is_some() => return Ok(Judged::Refused(header.unwrap_or_default())),
+        Err(e) => {
+            return Err(format!(
+                "fault update at seq {} does not decode ({}) — not judged, fail closed",
+                update.sequence_number, e
+            ))
+        }
+    };
+    let before = state.before(&op);
+    if let Err(e) = state.apply_update_in_place(update) {
+        return Ok(Judged::Refused(
+            header.unwrap_or_else(|| format!("state machine refuses it: {}", e)),
+        ));
+    }
+    if let Some(v) = header {
+        return Ok(Judged::Breaks(v));
+    }
+    let proving: Vec<_> = state
+        .check_conformance(&op, &before, authorizer, update.block_height)
+        .into_iter()
+        .filter(proves_non_conformance)
+        .collect();
+    Ok(if proving.is_empty() {
+        Judged::Conforms
+    } else {
+        Judged::Breaks(format!("conformance violations: {:?}", proving))
+    })
+}
+
+/// Why `fault` may not follow `state`, or `None` when it applies cleanly ([`judge_in_place`]).
+/// `authorizer`: see [`verify_non_conforming_update`].
 fn fault_rejection(
     state: &crate::types::LedgerState,
     predecessor: Option<&crate::types::SignedLedgerUpdate>,
     fault: &crate::types::SignedLedgerUpdate,
     authorizer: &impl crate::types::Authorizer,
 ) -> Result<Option<String>, String> {
-    use crate::messages::LedgerOperation;
-    use crate::tlv::TlvDecode;
-
-    if let Some(v) = header_violation(
-        predecessor,
-        fault,
-        signed_header_applies(Some(state), fault),
-    ) {
-        return Ok(Some(v));
-    }
-
-    let op = LedgerOperation::tlv_decode(&fault.message).map_err(|e| {
-        format!(
-            "fault update at seq {} does not decode ({}) — not judged, fail closed",
-            fault.sequence_number, e
-        )
-    })?;
     Ok(
-        match state.apply_with_verifier(&op, authorizer, fault.block_height) {
-            Err(e) => Some(format!("state machine refuses it: {}", e)),
-            Ok((_, violations)) => {
-                let proving: Vec<_> = violations
-                    .into_iter()
-                    .filter(proves_non_conformance)
-                    .collect();
-                (!proving.is_empty()).then(|| format!("conformance violations: {:?}", proving))
-            }
+        match judge_in_place(&mut state.clone(), predecessor, fault, authorizer)? {
+            Judged::Conforms => None,
+            Judged::Breaks(why) | Judged::Refused(why) => Some(why),
         },
     )
 }
@@ -2928,9 +2996,7 @@ fn fault_rejection(
 /// of the signed updates before them, then one forward replay along the chain
 /// ending at the newest signed update that reaches genesis, checking each
 /// update on it (and any signed sibling linking into it) against the state
-/// before it. The replay applies in place and checks conformance without the
-/// pre-state (a subset of the full check, so no clone per update); siblings,
-/// which are rare, get the full check on a clone. Whatever it finds is
+/// before it, by the same judgment as the verifier ([`judge_in_place`]). Whatever it finds is
 /// confirmed with [`verify_non_conforming_update`] before it is returned.
 /// Structural faults are preferred, newest first; otherwise the first rule
 /// break in sequence order.
@@ -2999,9 +3065,9 @@ pub fn find_non_conforming_update(
 /// signed sibling linking into that chain) that is `eligible`, that the
 /// state before it refuses or flags with a violation that
 /// [`proves_non_conformance`], and that `confirm` accepts. One forward
-/// replay: each chain update is applied in place and checked on the
-/// post-state without the pre-state (a subset of the full check, so no clone
-/// per update); siblings, which are rare, get the full check on a clone.
+/// replay: each chain update is judged in place, as a verifier judges it
+/// ([`judge_in_place`]), with a copy of the few entries of the state before it that it is
+/// judged by; siblings, which are rare, on a clone of the state.
 /// The caller's `confirm` runs the full verifier on a candidate.
 fn first_rule_break<'a>(
     index: &OperatorIndex<'a>,
@@ -3048,42 +3114,17 @@ fn first_rule_break<'a>(
             }
         }
         let u = chain[seq];
-        // DEP-02 §Block height and hash: judged before the state machine sees it.
-        if let Some(reason) = header_violation(
-            Some(chain[seq - 1]),
-            u,
-            signed_header_applies(Some(&state), u),
-        ) {
-            if eligible(u) && confirm(u) {
-                return Some((u, reason));
+        // Refused, or not decoded, it ends the search: the chain can't be replayed past it.
+        match judge_in_place(&mut state, Some(chain[seq - 1]), u, authorizer).ok()? {
+            Judged::Conforms => {}
+            Judged::Breaks(reason) => {
+                if eligible(u) && confirm(u) {
+                    return Some((u, reason));
+                }
             }
-        }
-        // What is judged from the state before it: a Batch (its inner operations, one by one)
-        // and the depositor-signed operations (the nonce a replay reuses is in that state).
-        let before = matches!(
-            u.message.get(..3),
-            Some([0, 1, 23 | 31 | 36 | 70 | 90 | 100 | 101])
-        )
-        .then(|| state.clone());
-        let op = match state.apply_update_in_place(u) {
-            Ok(op) => op,
-            Err(e) => {
-                // Refused by the state machine (nothing was mutated); the
-                // chain can't be replayed past it.
-                let reason = format!("state machine refuses it: {}", e);
+            Judged::Refused(reason) => {
                 return (eligible(u) && confirm(u)).then_some((u, reason));
             }
-        };
-        if !eligible(u) {
-            continue;
-        }
-        let proving: Vec<_> = state
-            .check_conformance(&op, before.as_ref(), authorizer, u.block_height)
-            .into_iter()
-            .filter(proves_non_conformance)
-            .collect();
-        if !proving.is_empty() && confirm(u) {
-            return Some((u, format!("conformance violations: {:?}", proving)));
         }
     }
     None
@@ -3714,8 +3755,12 @@ pub fn judge_uncredited_onchain(
     }
 
     // (4) the payment, from our own chain, and the ledger's own terms (governing
-    //     service_response_blocks at proof_sequence) after the block it confirmed in.
-    let terms = governing_service_response_blocks(accused_history, *proof_sequence);
+    //     service_response_blocks at proof_sequence) after the block it confirmed in, or the
+    //     time a credit takes when they are shorter.
+    let terms = credit_terms(
+        governing_service_response_blocks(accused_history, *proof_sequence),
+        address_deposit_depth(funding_address),
+    );
     let (confirmed, paid_script, sats) = chain_payment(
         block_oracle,
         &txid_bytes,
@@ -3832,6 +3877,40 @@ pub fn governing_service_response_blocks(
         .filter_map(|m| declared.get(m).copied())
         .max()
         .unwrap_or(DEFAULT_SERVICE_RESPONSE_BLOCKS)
+}
+
+/// Whether `proof` is of a migration its receiver did not credit.
+pub fn is_migration_proof(proof: &FraudProof) -> bool {
+    matches!(proof.evidence, FraudEvidence::UncreditedMigration { .. })
+}
+
+/// The blocks whoever judges `proof` leaves the accused, whose `history` this is, to answer it, from
+/// when it could first judge it (cl-deposits docs/RULINGS.md 16): for migration evidence the
+/// accused's own `service_response_blocks` at the accept, for any other none.
+pub fn answer_window(proof: &FraudProof, history: &[crate::types::SignedLedgerUpdate]) -> u32 {
+    use crate::messages::LedgerOperation;
+    use crate::tlv::TlvDecode;
+    let FraudEvidence::UncreditedMigration {
+        source_notice_update,
+        ..
+    } = &proof.evidence
+    else {
+        return 0;
+    };
+    let dec = |b: &[u8]| crate::types::SignedLedgerUpdate::tlv_decode(b).ok();
+    let accept = hex::decode(source_notice_update)
+        .ok()
+        .and_then(|b| dec(&b))
+        .and_then(|n| LedgerOperation::tlv_decode(&n.message).ok())
+        .and_then(|op| match op {
+            LedgerOperation::DormancyNotice {
+                dormancy_accept, ..
+            } => dec(&dormancy_accept?),
+            _ => None,
+        });
+    accept.map_or(DEFAULT_SERVICE_RESPONSE_BLOCKS, |a| {
+        governing_service_response_blocks(history, a.sequence_number)
+    })
 }
 
 /// `history` resolves the migration with a `MigrationCredit` (DEP-20 §8.3) naming a source
@@ -4665,7 +4744,7 @@ pub fn on_source_chain(
 /// the accused, as the verifier's own chain bears out ([`migration_fault`]); both are on the source
 /// ledger's verified chain, the ledger the accept names; and the accused signed `proof_update` (in
 /// its history) at least its own `service_response_blocks` after the payment, with no
-/// `MigrationCredit` of it by then.
+/// `MigrationCredit` of it, then or since ([`LedgerProvider::answers_through`]).
 pub fn verify_uncredited_migration(
     proof: &FraudProof,
     accused_history: &[crate::types::SignedLedgerUpdate],
@@ -4711,6 +4790,10 @@ pub fn verify_uncredited_migration(
     if !ours(au) {
         return Err("the accept is not in the accused's history".into());
     }
+    // cl-deposits docs/RULINGS.md 15: any ledger could stand for its source.
+    if accept.source.is_none() {
+        return Err("the accept names no source ledger: it is evidence against nobody".into());
+    }
     if !ev.to_us {
         return Err("the source QuorumBegin migrates nothing to the accused".into());
     }
@@ -4729,7 +4812,7 @@ pub fn verify_uncredited_migration(
     if migration_credited(
         &ev.migrated,
         accused_history,
-        pu.sequence_number,
+        pu.sequence_number.max(ledgers.answers_through()),
         ev.txid,
         ev.vout,
     ) {
@@ -4905,6 +4988,13 @@ pub trait LedgerProvider {
         _carried: &[crate::types::SignedLedgerUpdate],
     ) -> Vec<Vec<crate::types::SignedLedgerUpdate>> {
         Vec::new()
+    }
+    /// The last sequence at which a `MigrationCredit` answers a migration proof (cl-deposits
+    /// docs/RULINGS.md 16): any, except that a `DisputeEnter` is judged on the chain it forked from.
+    /// What is signed after it answers nothing, or the accused and a majority could undo a dispute
+    /// that was right when it was entered.
+    fn answers_through(&self) -> u64 {
+        u64::MAX
     }
     /// The script of the vault `quorum_begin` declares under its signer's key (DEP-03; built in
     /// deposits-core, `vault_spend::quorum_begin_vault_script`).

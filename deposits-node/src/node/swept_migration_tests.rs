@@ -9,7 +9,7 @@ use deposits_core::{TlvDecode, TlvEncode};
 
 /// A source's chain whose `DormancyNotice` carries `accept`, and whose `QuorumBegin`, its last
 /// update, migrates `entry` to `to`, at output 0 of `made`; both around `height`.
-pub(super) fn migrated(
+pub(in crate::node) fn migrated(
     accept: &SignedLedgerUpdate,
     to: bitcoin::secp256k1::PublicKey,
     manifest_hash: [u8; 32],
@@ -156,6 +156,7 @@ async fn a_winner_credits_and_splices_a_migration_of_its_own() {
         serde_json::json!({
             "manifest": hex::encode(encode_manifest(std::slice::from_ref(&e))),
             "total_msats": e.amount,
+            "source": hex::encode(src.id),
         }),
     )
     .await;
@@ -307,4 +308,129 @@ async fn a_confiscation_pays_the_recorded_migration_whatever_stands_beside_it() 
         seen.push(paid[0]);
     }
     assert!(seen[0] > 0 && seen.iter().all(|s| *s == seen[0]), "{seen:?}");
+}
+
+/// cl-deposits docs/RULINGS.md 15: an accept names its source, at the receiver's door and before its
+/// members' signatures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accept_that_names_no_source_is_refused() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    rotates_again(&w).await;
+    let e = entry(94);
+    let params = serde_json::json!({
+        "manifest": hex::encode(encode_manifest(std::slice::from_ref(&e))),
+        "total_msats": e.amount,
+    });
+    let no = own(&w, "dormancy_accept", params).await.unwrap_err();
+    assert!(no.contains("source"), "{no}");
+    let state = w.w.ledger(&w.id).state;
+    assert!(state.dormancy_accept.is_none());
+    let vault = state.reserves_key.parse::<bitcoin::Address<_>>().unwrap();
+    let accept = LedgerOperation::DormancyAccept {
+        premium_deposit: None,
+        exit_address: vault.assume_checked().script_pubkey().to_bytes(),
+        expires_at_height: w.net.chain.tip() + 288,
+        manifest_hash: manifest_hash(&e),
+        offer_event_id: [0; 32],
+        accepted_total: e.amount,
+        source_ledger_id: None,
+    };
+    let no = cosign_refusal(&w, &accept).await.unwrap();
+    assert!(no.contains("source ledger"), "{no}");
+}
+
+/// A source that pays its migration and keeps its `QuorumBegin` to itself until its receiver's
+/// deadline has passed: shown the proof, the receiver credits the migration, and no member enters.
+/// Left unanswered, every member does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_answers_a_migration_kept_from_it() {
+    use super::super::sweep_3_tests as s3;
+    use deposits_core::fraud::{FraudBroadcast, FraudEvidence, FraudProof, FraudProofType};
+    for answers in [true, false] {
+        let w = World::new(4, 2_000_000_000, 49_000_000).await;
+        let began = rotates_again(&w).await;
+        w.mine(3);
+        let e = s3::entry(94, 420_000);
+        let mut src = s3::source(&w.net, &kp(40), &e);
+        let params = serde_json::json!({
+            "manifest": hex::encode(encode_manifest(std::slice::from_ref(&e))),
+            "total_msats": e.amount,
+            "source": hex::encode(src.id),
+        });
+        own(&w, "dormancy_accept", params).await.unwrap();
+        let l = w.w.ledger(&w.id);
+        let accept = l.history.last().unwrap().clone();
+        let is_qb = |u: &&deposits_core::SignedLedgerUpdate| {
+            matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::QuorumBegin { .. }))
+        };
+        let rqb = l.history.iter().rfind(is_qb).unwrap();
+        s3::migrates(&w.net, &mut src, &kp(40), &accept, rqb, &e);
+        let paid = w.net.chain.tip();
+        w.mine(80);
+        // anything it signs past its deadline
+        let goes_on = LedgerOperation::QuorumJoin {
+            operator_id: w.w.pk(),
+            ledger_id: "x".into(),
+            membership_expires: 5000,
+        };
+        w.w.node.commit_operation(&w.id, goes_on).await.unwrap();
+        in_step(&w).await;
+        let history = w.w.ledger(&w.id).history;
+        let (notice, qb) = s3::pair(&src);
+        let proof = FraudProof {
+            proof_type: FraudProofType::UncreditedOnchainPayment,
+            accused: w.w.pk().to_string(),
+            ledger_id: w.id.clone(),
+            evidence: FraudEvidence::UncreditedMigration {
+                source_notice_update: hex::encode(notice),
+                source_qb_update: hex::encode(qb),
+                proof_update: hex::encode(history.last().unwrap().tlv_encode()),
+                confirmed_at_block_hash: super::super::test_net::FakeChain::hash_at(paid),
+                source_chain: Vec::new(),
+            },
+        }
+        .with_source_chain(&src.updates);
+        let said = || crate::nostr::FraudProofEvent {
+            broadcast: FraudBroadcast {
+                embedding: None,
+                causal_chain: vec![],
+                proof: proof.clone(),
+            },
+            event_id: String::new(),
+            sender: String::new(),
+        };
+        let seated = w.vault_of(&began).3;
+        let members: Vec<_> = w.ms.iter().filter(|m| seated.contains(&m.pk())).collect();
+        let entered = || {
+            let on = |m: &&&super::super::test_net::TestNode| {
+                m.node.entered_own_fork(&w.id, history.last().unwrap().sequence_number)
+            };
+            members.iter().filter(on).count()
+        };
+        for m in &members {
+            m.node.handle_fraud_proof(said()).await;
+            assert!(m.node.accusations.lock().unwrap().as_ref().is_some_and(|a| a.len() == 1));
+        }
+        assert_eq!(entered(), 0);
+        if answers {
+            w.w.node.handle_fraud_proof(said()).await;
+            for _ in 0..50 {
+                if w.w.ledger(&w.id).state.deposits.contains_key(&e.deposit_id) {
+                    break;
+                }
+                // the relay took what the proof carried, and serves it over another socket
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                w.mine(1);
+                w.w.node.drive_accusations().await;
+            }
+            let state = w.w.ledger(&w.id).state;
+            assert_eq!(state.deposits[&e.deposit_id].balance, e.amount);
+            in_step(&w).await;
+        }
+        w.mine(deposits_core::fraud::answer_window(&proof, &history));
+        for m in &members {
+            m.node.drive_accusations().await;
+        }
+        assert_eq!(entered(), if answers { 0 } else { members.len() }, "answers: {answers}");
+    }
 }
