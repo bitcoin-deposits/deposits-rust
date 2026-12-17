@@ -459,6 +459,15 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
 
 /// One that holds `events` and sends `rate` bytes a second on each connection.
 pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -> String {
+    spawn_small_relay(events, rate, 500).await
+}
+
+/// One that also gives no more than `page` events for a filter.
+pub(crate) async fn spawn_small_relay(
+    events: Vec<nostr_sdk::Event>,
+    rate: u64,
+    page: usize,
+) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
@@ -503,7 +512,7 @@ pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -
                                                 .filter(|e| f.match_event(e)).collect();
                                             if let Some(n) = f.limit {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
-                                                hits.truncate(n.min(500)); // and none gives more
+                                                hits.truncate(n.min(page)); // and none gives more
                                             }
                                             take.extend(hits.into_iter().map(|e| e.id));
                                         }
