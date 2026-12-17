@@ -13,6 +13,21 @@ cd "$(dirname "$0")/.."
 IMAGE=deposits-wasm-builder
 OUT=deposits-web/explorer/wasm
 
+# The workspace's own versions: without them cargo takes the kaitai runtime's newest commit, where
+# the package has another name, and stops.
+cp Cargo.lock deposits-audit-wasm/Cargo.lock
+
+# NO_DOCKER=1: with the host's own clang, rustc and wasm-bindgen. The committed module was built so
+# with rustc 1.95.0, clang 16.0.6 and wasm-bindgen 0.2.114 (the bytes depend on them and on the path).
+if [ "${NO_DOCKER:-}" = 1 ]; then
+  export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
+  cargo build --release --manifest-path deposits-audit-wasm/Cargo.toml \
+    --target wasm32-unknown-unknown
+  wasm-bindgen --target web --no-typescript --out-dir "$OUT" \
+    "${CARGO_TARGET_DIR:-deposits-audit-wasm/target}/wasm32-unknown-unknown/release/deposits_audit_wasm.wasm"
+  exit
+fi
+
 docker build -t "$IMAGE" deposits-audit-wasm/
 
 docker run --rm \

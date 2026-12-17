@@ -185,14 +185,13 @@ impl Spread {
     }
 
     /// Member `by` confiscates and the others sign, until the vault is spent and the spend
-    /// confirmed.
+    /// confirmed. On a starved host a member signs half a minute after it is asked, and a proposal
+    /// made before the third arm was read is refused, and made again two minutes later.
     pub async fn confiscate(&self, by: usize) -> (Transaction, u32) {
         // once the arm window has closed, six blocks after the first entry
         self.mine(5);
-        for _ in 0..300 {
-            if self.net.chain.spender(self.vault).is_some() {
-                break;
-            }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while self.net.chain.spender(self.vault).is_none() && std::time::Instant::now() < until {
             self.ms[by].node.initiate_confiscations().await;
             self.ms[by].node.collect_confiscation_signatures().await;
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -250,7 +249,7 @@ impl Spread {
     async fn drawn(&self, judge: &TestNode, tx: &Transaction, h: u32) -> usize {
         let n = &judge.node;
         let ups = n.fetch_settled_updates(&self.id).await;
-        let manifests = n.arm_manifests(&self.id, 1, &ups).await;
+        let manifests = n.arm_manifests(&self.id, 1, &ups, None).await.unwrap();
         let named = n.named_disputes(&ups, &manifests, Some(h)).await;
         let i = super::confiscation_rebuild::rebuild_matching_manifest(
             &*n.wallet.chain_backend(),
@@ -292,8 +291,28 @@ async fn a_member_behind_enters_again_and_may_win() {
     }
 }
 
+/// The others wait for a member left behind from when it saw that, not from when it is first asked to
+/// sign: that is after the arm window, and they would wait through a second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_time_to_enter_again_counts_from_when_it_is_seen() {
+    let s = Spread::new().await;
+    for (i, lvs) in [(0, s.low), (1, s.tip), (2, s.tip)] {
+        s.dispute(i, lvs).await;
+    }
+    s.settle().await;
+    let seen = s.net.chain.tip();
+    s.ms[0].node.auto_rearm_disputes().await;
+    let kept = std::fs::read(s.ms[0].node.data_dir.join("outrun_waits.json")).expect("noted");
+    let kept: std::collections::BTreeMap<String, Vec<(String, u32)>> =
+        serde_json::from_slice(&kept).unwrap();
+    let since: Vec<u32> = kept.values().flatten().map(|w| w.1).collect();
+    assert_eq!(since, [seen]);
+}
+
 /// The same member never enters again: its low entry moves nothing and is in no draw. It signs
-/// nothing for `dispute_arm_blocks`, the time it would need, and then it does.
+/// nothing for `dispute_arm_blocks`, the time it would need, and then it does. Its own pass never runs
+/// here, so it sees that it was left behind when it is first asked: the test asks once the arm window
+/// has closed, and mines past that wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_stays_behind_loses_and_holds_nobody_up_for_good() {
     let s = Spread::new().await;
@@ -328,7 +347,7 @@ async fn a_member_that_stays_behind_loses_and_holds_nobody_up_for_good() {
     // every entry it does not (the register's "A node from before the rule")
     let chain = s.ms[2].node.wallet.chain_backend();
     let ups = s.ms[2].node.fetch_settled_updates(&s.id).await;
-    let manifests = s.ms[2].node.arm_manifests(&s.id, 1, &ups).await;
+    let manifests = s.ms[2].node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     let mut named = s.ms[2].node.named_disputes(&ups, &manifests, Some(h)).await;
     named.retain(|d| !d.reading.supported);
     let net = bitcoin::Network::Regtest;
@@ -520,7 +539,7 @@ async fn an_uncosigned_sibling_takes_no_deposit_out() {
 pub(super) async fn judged(s: &Spread, judge: &TestNode, tx: &Transaction, h: u32) -> (bool, bool) {
     let n = &judge.node;
     let ups = n.fetch_settled_updates(&s.id).await;
-    let manifests = n.arm_manifests(&s.id, 1, &ups).await;
+    let manifests = n.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     let named = n.named_disputes(&ups, &manifests, Some(h)).await;
     let scope = deposits_core::rotation_order::dispute_scope_final(&ups, Some(h));
     let grounds = n.grounds_verdicts(&scope).await;
@@ -776,6 +795,13 @@ impl Recorded {
             "params": self.v["request"],
         }))
         .unwrap();
+        // a member that could not read the ledger in time refuses for now: a busy host, not its vote
+        for _ in 0..9 {
+            let vote = m.node.process_confiscation_sign_request(&request).await;
+            if vote.2.as_deref() != Some("could not find ledger genesis") {
+                return vote;
+            }
+        }
         m.node.process_confiscation_sign_request(&request).await
     }
 
@@ -1102,7 +1128,7 @@ async fn a_challenge_brings_an_old_manifest_back_by_digest() {
         for late_first in [true, false] {
             let mut ups = heard.clone();
             ups.sort_by_key(|u| is_late(u) != late_first);
-            let manifests = judge.node.arm_manifests(&id, 1, &ups).await;
+            let manifests = judge.node.arm_manifests(&id, 1, &ups, None).await.unwrap();
             let published = (ups, manifests);
             let h = Some(r.height);
             let v = judge
@@ -1922,7 +1948,7 @@ async fn a_pledge_the_chain_does_not_answer_for_is_no_verdict() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_whose_chains_drop_calls_leave_nobody_out() {
     use std::sync::atomic::Ordering::Relaxed;
-    for flaky in [0, 1, 2] {
+    for flaky in [0, 5, 20] {
         super::armers::forget_pledge_verdicts();
         let s = Spread::new().await;
         for i in 0..3 {
@@ -2155,6 +2181,66 @@ async fn the_cost_of_the_most_outcomes() {
             &last[..last.len().min(120)]
         );
     }
+}
+
+/// What a member takes for the end of a lottery (`lottery_completed`, which keeps it from disputing
+/// and from trying again) is the chain's word: nothing while the confiscation is unconfirmed. And
+/// the winner's own claim, marked so once broadcast, is sent again when it falls out of the mempool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.mine(6); // the arm window closes
+    let marked = || s.ms.iter().filter(|m| m.node.lottery_completed(&s.id)).count();
+    let claim_pass = async || {
+        for m in &s.ms {
+            m.node.auto_reveal_on_confiscation().await;
+            m.node.auto_lottery_claim_or_yield().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    for _ in 0..60 {
+        if s.net.chain.spender(s.vault).is_some() {
+            break;
+        }
+        s.ms[0].node.initiate_confiscations().await;
+        s.ms[0].node.collect_confiscation_signatures().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let confiscation = s.net.chain.spender(s.vault).expect("confiscated").compute_txid();
+    for _ in 0..3 {
+        claim_pass().await;
+    }
+    assert_eq!(marked(), 0, "over while the confiscation is in the mempool");
+    for m in &s.ms {
+        assert_ne!(m.node.dispute_vault_spent(&s.id, s.tip).await, Some(true));
+    }
+
+    let output = OutPoint::new(confiscation, 0);
+    let mut claim = None;
+    for _ in 0..40 {
+        s.mine(1);
+        claim_pass().await;
+        claim = s.net.chain.spender(output);
+        if claim.is_some() {
+            break;
+        }
+    }
+    let claim = claim.expect("somebody won").compute_txid();
+    let path = format!("lottery_claim_{claim}.hex");
+    let w = s.ms.iter().find(|m| m.node.data_dir.join(&path).exists()).unwrap();
+    assert!(w.node.lottery_completed(&s.id));
+    w.node.auto_post_win_cleanup().await;
+    s.net.chain.evict(claim);
+    let e = w.node.drive_acquired(&s.id).await.unwrap_err();
+    assert_eq!(
+        s.net.chain.spender(output).map(|t| t.compute_txid()),
+        Some(claim),
+        "the win is lost: {e}"
+    );
 }
 
 /// Member `i` enters the lapsed quorum at `lvs` by hand and arms, both dated `at`.

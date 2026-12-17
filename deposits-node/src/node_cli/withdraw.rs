@@ -316,8 +316,11 @@ async fn withdraw_complete(args: &[String]) -> Result<(), Box<dyn std::error::Er
     let mut config_args = Vec::new();
 
     let mut i = 0;
+    let mut never_paid = false;
     while i < args.len() {
-        if args[i].starts_with("--") {
+        if args[i] == "--never-paid" {
+            never_paid = true;
+        } else if args[i].starts_with("--") {
             config_args.push(args[i].clone());
             if i + 1 < args.len() && !args[i + 1].starts_with("--") {
                 config_args.push(args[i + 1].clone());
@@ -330,7 +333,8 @@ async fn withdraw_complete(args: &[String]) -> Result<(), Box<dyn std::error::Er
     }
 
     if positional.len() < 2 {
-        eprintln!("Usage: deposits-node withdraw complete <reserves_id> <withdrawal_id> [options]");
+        eprintln!("Usage: deposits-node withdraw complete <reserves_id> <withdrawal_id> [--never-paid] [options]");
+        eprintln!("\n--never-paid: you looked, and the older build that locked it did not pay it.");
         return Ok(());
     }
 
@@ -353,6 +357,9 @@ async fn withdraw_complete(args: &[String]) -> Result<(), Box<dyn std::error::Er
     node.sync_wallet()?;
 
     println!("Completing withdrawal {}...", &withdrawal_id_hex[..16]);
+    if never_paid {
+        node.withdrawal_never_paid(&withdrawal_id)?;
+    }
 
     let result = node.complete_withdrawal(&ledger_id, &withdrawal_id).await?;
 
@@ -409,7 +416,7 @@ async fn withdraw_cancel(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     node.cancel_withdrawal(&withdrawal_id, reason)?;
 
     println!("Withdrawal cancelled!");
-    println!("Funds have been unlocked and returned to the deposit.");
+    println!("It will not be paid. The ledger still locks its funds: no OnchainFail is recorded.");
 
     Ok(())
 }
@@ -431,12 +438,25 @@ async fn withdraw_list(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 
     for (withdrawal, status) in withdrawals {
         let status_str = match &status {
-            deposits_core::OnChainWithdrawalStatus::Locked { locked_at_block } => {
-                format!("Locked at block {}", locked_at_block)
-            }
+            deposits_core::OnChainWithdrawalStatus::Locked {
+                locked_at_block,
+                unpaid: true,
+            } => format!("Locked at block {}", locked_at_block),
+            deposits_core::OnChainWithdrawalStatus::Locked {
+                locked_at_block, ..
+            } => format!(
+                "Locked at block {} by an older build, which may have paid it",
+                locked_at_block
+            ),
+            deposits_core::OnChainWithdrawalStatus::Signed {
+                txid,
+                signed_at_block,
+                ..
+            } => format!("Being paid by {} since block {}", txid, signed_at_block),
             deposits_core::OnChainWithdrawalStatus::Broadcast {
                 txid,
                 broadcast_at_block,
+                ..
             } => {
                 format!(
                     "Broadcast at block {} (txid: {})",

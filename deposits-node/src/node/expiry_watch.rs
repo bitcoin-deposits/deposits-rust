@@ -111,7 +111,7 @@ pub(crate) fn operator_tip_seq(
 /// A replica whose tip is below the operator's newest update on the relay has
 /// not seen everything the operator committed (a rotation among it), so its
 /// `quorum_expiry` is no ground for a dispute. No relay tip (relay down or
-/// empty) proves nothing either way.
+/// empty) proves nothing either way ([`Node::behind_operator`] asks on).
 pub(crate) fn replica_behind_relay(local_seq: u64, relay_tip: Option<u64>) -> bool {
     relay_tip.is_some_and(|tip| tip > local_seq)
 }
@@ -435,6 +435,55 @@ impl Node {
             .filter_map(|tlv| SignedLedgerUpdate::decode_authentic(&tlv).ok())
             .collect();
         operator_tip_seq(&updates, &ledger_id_bytes, operator)
+    }
+
+    /// Whether the relays hold an update of `operator`'s past our tip `seq` of `ledger_id`, so that
+    /// we are behind it and its quorum may not have lapsed at all; `None`, and no dispute, while we
+    /// cannot tell. The newest updates alone do not say: large ones of a stranger's run out the
+    /// time before the operator's come. So all of those at the next sequence are read, however many
+    /// passes that takes.
+    pub(crate) async fn behind_operator(
+        &self,
+        ledger_id: &str,
+        operator: &bitcoin::secp256k1::PublicKey,
+        seq: u64,
+    ) -> Option<bool> {
+        let running = self.handler.lapse_reads.lock().unwrap().remove(ledger_id);
+        let mut read = match running {
+            Some((at, read)) if at == seq => read,
+            _ => {
+                let client = self.nostr.fetch_client().clone();
+                let (id, operator) = (ledger_id.to_string(), *operator);
+                tokio::spawn(async move {
+                    let (updates, all) =
+                        crate::nostr::updates_at_seq(&client, &id, seq + 1, 2_000, 32 << 20)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    if !all {
+                        tracing::warn!("{}: more at seq {} than we read", &id[..16], seq + 1);
+                    }
+                    Ok(updates.iter().any(|u| u.operator_id == operator))
+                })
+            }
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(4), &mut read).await {
+            Ok(Ok(Ok(true))) => Some(true),
+            // asked last: a page of large ones that we give up on holds up what is asked after it
+            Ok(Ok(Ok(false))) => {
+                let newest = self.relay_tip_seq(ledger_id, operator).await;
+                Some(replica_behind_relay(seq, newest))
+            }
+            Ok(Ok(Err(e))) => {
+                tracing::warn!("is {} past its expiry? {}", &ledger_id[..16], e);
+                None
+            }
+            Ok(Err(_)) => None,
+            Err(_) => {
+                let mut reads = self.handler.lapse_reads.lock().unwrap();
+                reads.insert(ledger_id.to_string(), (seq, read));
+                None
+            }
+        }
     }
 
     /// Periodic: withdraw each `quorum_expired` dispute we opened whose

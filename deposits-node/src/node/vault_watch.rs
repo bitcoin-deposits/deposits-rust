@@ -325,6 +325,13 @@ pub(crate) struct OwedTheft {
     pub tier: usize,
 }
 
+/// Answering updates of one ledger we keep of what one key published: several disputes' worth.
+const UPDATES_PER_PUBLISHER: usize = 512;
+
+/// Challenges of one ledger's spends we keep to answer, the newest: a QuorumChallenge costs a
+/// stranger nothing, and one we cannot answer yet is tried again every pass.
+const MAX_OPEN_CHALLENGES: usize = 4096;
+
 impl OwedTheft {
     pub(crate) fn from_theft(t: &VaultTheft, tip: u32) -> Self {
         OwedTheft {
@@ -960,15 +967,28 @@ impl crate::Node {
                     }
                 }
             }
-            let forks = self.held_forks(&id);
-            for json in
-                deposits_core::fraud::recorded_payments(&history, acquire.sequence_number, &forks)
-            {
+            let mut forks = self.held_forks(&id);
+            let mut records = match self.payment_records(&history, &acquire, &forks) {
+                Ok((r, _)) => r,
+                Err(why) => {
+                    tracing::info!("obligation watch on {}: not yet: {why}", &id[..8]);
+                    Vec::new()
+                }
+            };
+            // A record of another's may stand on one of two forks it signed, and the relays have both.
+            if !records.is_empty() {
+                forks.extend(self.fetch_all_ledger_updates_paginated(&id).await);
+                match self.payment_records(&history, &acquire, &forks) {
+                    Ok((all, _)) => records.retain(|j| all.contains(j)),
+                    Err(_) => records.clear(),
+                }
+            }
+            for json in &records {
                 let key = format!(
                     "obligation:{id}:{}",
-                    hex::encode(bitcoin::hashes::sha256::Hash::hash(&json).to_byte_array())
+                    hex::encode(bitcoin::hashes::sha256::Hash::hash(json).to_byte_array())
                 );
-                owed.push((key, None, String::from_utf8(json).ok()));
+                owed.push((key, None, String::from_utf8(json.clone()).ok()));
             }
             // A payment's cosigner is looked up in the quorums since the chain's start.
             let history = if owed.iter().any(|(_, _, p)| p.is_some()) {
@@ -987,7 +1007,7 @@ impl crate::Node {
                     mig.as_ref().map(|(n, _)| n),
                     mig.as_ref().map(|(_, q)| q),
                     payment.as_deref(),
-                    &forks,
+                    &records,
                 );
                 let Some(proof) = proof else {
                     continue;
@@ -995,7 +1015,7 @@ impl crate::Node {
                 if let Err(e) = verify_unhonoured_obligation(
                     &proof,
                     &history,
-                    &forks,
+                    &|_| Ok(records.clone()),
                     &*self.wallet,
                     &super::request_handlers::dormancy::MigrationView(Vec::new()),
                 ) {
@@ -1051,15 +1071,17 @@ impl crate::Node {
         let history = self.whole_replica(&theft.ledger_id).await;
         let mut pool = history.clone();
         pool.extend(relay);
+        let parties = self.parties_known(&theft.ledger_id, &pool);
         match self
             .nostr
             .fetch_challenge_answers(
                 &theft.ledger_id,
-                &super::confiscation_rebuild::ledger_parties(&history),
+                &parties,
+                Some(&hex::encode(theft.spend.tx.compute_txid().to_byte_array())),
             )
             .await
         {
-            Ok(answers) => self.keep_challenge_answers(&theft.ledger_id, &answers),
+            Ok(answers) => self.keep_challenge_answers(&theft.ledger_id, &answers, &parties),
             Err(_) => readable = false,
         }
         pool.extend(self.handler.spend_answers_for(&theft.ledger_id));
@@ -1116,25 +1138,36 @@ impl crate::Node {
         out
     }
 
-    /// Kind 9112 contents: keep the answering updates of `ledger_id`, the newest 64 of each key
-    /// seated on or operating it and 64 of everyone else's together. One bound for all let any
-    /// key push an honest member's out.
-    pub(crate) fn keep_challenge_answers<A>(
+    /// Those, and whom the chain that `read`, what a relay gave of it, proves has seated. A judge that
+    /// holds no replica of the spent ledger knew nobody to ask for by name, and the thief's 32 answers,
+    /// or anyone's, kept it from ever saying that nobody had answered (found 2026-12-17, on a recorded
+    /// spend).
+    pub(crate) fn parties_known(&self, ledger_id: &str, read: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
+        let mut out = self.parties_held(ledger_id);
+        for p in super::confiscation_rebuild::ledger_parties(read) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Kind 9112 contents, each with who published it: keep the answering updates of `ledger_id`,
+    /// the last heard [`UPDATES_PER_PUBLISHER`] of each of `parties` ([`Self::parties_known`]) and as many
+    /// of everyone else's together. By who published them, not who signed them: a stranger can
+    /// publish an honest signer's own old updates, and those pushed its answer out.
+    pub(crate) fn keep_challenge_answers(
         &self,
         ledger_id: &str,
-        answers: &[(A, serde_json::Value)],
+        answers: &[(nostr_sdk::PublicKey, serde_json::Value)],
+        parties: &[[u8; 32]],
     ) {
         use base64::Engine;
-        let parties = self.parties_held(ledger_id);
         let mut map = self.handler.spend_answers.lock().unwrap();
         let have = map.entry(ledger_id.to_string()).or_default();
-        for (_, a) in answers {
-            for b in a
-                .get("updates")
-                .and_then(|u| u.as_array())
-                .into_iter()
-                .flatten()
-            {
+        for (by, a) in answers {
+            let by = by.to_bytes();
+            for b in a.get("updates").and_then(|u| u.as_array()).into_iter().flatten() {
                 let Some(u) = b
                     .as_str()
                     .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
@@ -1142,20 +1175,18 @@ impl crate::Node {
                 else {
                     continue;
                 };
-                if hex::encode(u.ledger_id) == ledger_id
-                    && !have.iter().any(|h| {
-                        h.content_hash == u.content_hash
-                            && h.operator_signature == u.operator_signature
-                    })
-                {
-                    have.push(u);
+                if hex::encode(u.ledger_id) == ledger_id {
+                    // Heard again, it is the last heard.
+                    have.retain(|(p, h)| {
+                        *p != by
+                            || h.content_hash != u.content_hash
+                            || h.operator_signature != u.operator_signature
+                    });
+                    have.push((by, u));
                 }
             }
         }
-        keep_newest(have, 64, |u| {
-            let x = u.operator_id.x_only_public_key().0.serialize();
-            parties.contains(&x).then_some(x)
-        });
+        keep_newest(have, UPDATES_PER_PUBLISHER, |(by, _)| parties.contains(by).then_some(*by));
     }
 
     /// DEP-06 §Spend challenge: record a `QuorumChallenge` of `theft`'s spend on a ledger we
@@ -1230,14 +1261,19 @@ impl crate::Node {
             *last = Some(std::time::Instant::now());
         }
         for (id, begins) in self.all_quorum_begins().await.unwrap_or_default() {
-            let Ok(challenges) = self
-                .nostr
-                .fetch_spend_challenge_events(deposits_nostr::KIND_SPEND_CHALLENGE, &id)
-                .await
-            else {
-                continue;
+            let (since, mut open) = match self.handler.challenges_read.lock().unwrap().get(&id) {
+                Some((at, open)) => (Some(*at), open.clone()),
+                None => (None, Vec::new()),
             };
-            for c in challenges {
+            let began = nostr_sdk::Timestamp::now().as_u64();
+            let (challenges, all) = match self.nostr.fetch_spend_challenges(&id, since).await {
+                Ok(read) => read,
+                Err(e) => {
+                    tracing::debug!("challenges of {}: {}", &id[..8], e);
+                    continue;
+                }
+            };
+            for c in &challenges {
                 let (Some(txid), Some(anchor)) = (
                     c.get("txid")
                         .and_then(|v| v.as_str())
@@ -1248,6 +1284,21 @@ impl crate::Node {
                 ) else {
                     continue;
                 };
+                if txid.len() == 32 && anchor.len() == 32 && !open.contains(&(txid.clone(), anchor.clone())) {
+                    open.push((txid, anchor));
+                }
+            }
+            let extra = open.len().saturating_sub(MAX_OPEN_CHALLENGES);
+            open.drain(..extra);
+            // The next pass asks for what came since, with an hour for other clocks. One we have
+            // no answer to yet (our rebuild may still lack an update) we keep, and try again.
+            if all {
+                let mut read = self.handler.challenges_read.lock().unwrap();
+                read.insert(id.clone(), (began.saturating_sub(3600), open.clone()));
+            } else {
+                tracing::warn!("more challenges of {} than we read", &id[..8]);
+            }
+            for (txid, anchor) in open {
                 let key = format!("{}:{}", id, hex::encode(&txid));
                 if self
                     .handler

@@ -70,6 +70,7 @@ async fn recorded_spends() {
             });
             let Some(id) = id else { return Vec::new() };
             let here = net.beside(events).await;
+            super::test_net::uncap(&here.relay);
             let judge = here.node(77).await;
             let mut vaults: HashSet<OutPoint> = HashSet::new();
             let updates = judge.node.judge_updates(&id).await;

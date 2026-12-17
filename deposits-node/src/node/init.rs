@@ -183,6 +183,17 @@ impl Node {
 
         // Load existing withdrawals from disk
         let withdrawals = Self::load_withdrawals(&config.data_dir)?;
+        for (id, (w, status)) in &withdrawals {
+            if matches!(status, OnChainWithdrawalStatus::Locked { unpaid: false, .. }) {
+                tracing::warn!(
+                    "withdrawal {} of {} sats to {}: an older build locked it and may have paid it. We \
+                     do not pay it; see `withdraw complete --never-paid`",
+                    hex::encode(id),
+                    w.amount_sats,
+                    w.destination_address
+                );
+            }
+        }
 
         // Set response filter for relay-side #l tag filtering (reduces fan-out ~75%)
         // Collect owned ledger IDs from already-loaded handler ledgers
@@ -276,6 +287,8 @@ impl Node {
             staging_locks: Mutex::new(HashMap::new()),
             rotating_ledgers: Arc::new(Mutex::new(std::collections::HashSet::new())),
             consent_fetches: Mutex::new(HashMap::new()),
+            stalled_joins: Mutex::new(HashMap::new()),
+            joins_under_way: Mutex::new(HashMap::new()),
             acquisition_asked: Mutex::new(HashMap::new()),
             residue_passes: Mutex::new(HashMap::new()),
             acquisition_answers: Mutex::new(HashMap::new()),
@@ -351,6 +364,7 @@ impl Node {
             parked_fraud_proofs: Mutex::new(Default::default()),
             recent_verified_proofs: Mutex::new(Default::default()),
             pending_fork_publications: Mutex::new(std::collections::HashSet::new()),
+            forks_to_look_for: Mutex::new(std::collections::HashSet::new()),
             pending_dereliction_watches: Mutex::new(HashMap::new()),
             reported_derelictions: Mutex::new(std::collections::HashSet::new()),
             chain_health: Default::default(),
@@ -361,6 +375,7 @@ impl Node {
             vault_watch_loaded: std::sync::atomic::AtomicBool::new(false),
             migrations_done: Mutex::new(std::collections::HashSet::new()),
             known_confiscation_txids: Mutex::new(std::collections::HashSet::new()),
+            relay_walks: Default::default(),
             seen_lottery_reveals: Mutex::new(HashMap::new()),
             last_relay_fetch_times: Mutex::new(HashMap::new()),
             auto_dispute_grace_blocks: super::expiry_watch::auto_dispute_grace_blocks().into(),
