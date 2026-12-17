@@ -113,3 +113,21 @@ async fn every_client_of_ours_reads_a_large_event() {
     assert_eq!(read(crate::nostr::client(keys.clone())).await, 1);
     assert_eq!(read(nostr_sdk::Client::new(keys)).await, 0, "the library's limit");
 }
+
+/// A ledger id is hex. One cut inside a longer character was a panic in eight handlers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_for_no_ledger_is_dropped() {
+    let net = TestNet::new(100).await;
+    let m = net.node(10).await;
+    let who = nostr_sdk::Keys::generate();
+    let ask = |l: &str| {
+        nostr_sdk::EventBuilder::new(nostr_sdk::Kind::Custom(20101), "{}")
+            .tag(nostr_sdk::Tag::parse(["l", l]).unwrap())
+            .tag(nostr_sdk::Tag::parse(["action", "consent_request"]).unwrap())
+            .sign_with_keys(&who)
+            .unwrap()
+    };
+    let read = |l: &str| m.node.nostr.process_ledger_request(&ask(l)).is_ok();
+    assert!(read(&"ab".repeat(32)));
+    assert!(!read(&format!("{}€{}", "a".repeat(15), "b".repeat(46))));
+}

@@ -6091,7 +6091,7 @@ impl NostrTransport {
     }
 
     /// Process a ledger request event
-    fn process_ledger_request(&self, event: &Event) -> Result<LedgerRequest, Error> {
+    pub fn process_ledger_request(&self, event: &Event) -> Result<LedgerRequest, Error> {
         // Try gift-unwrap first: if content isn't valid JSON, try to decrypt
         let (tags, content_str, real_sender, is_wrapped) = match serde_json::from_str::<
             serde_json::Value,
