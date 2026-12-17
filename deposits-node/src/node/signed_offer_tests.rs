@@ -236,6 +236,32 @@ async fn an_offer_is_cosigned_by_a_member_alone() {
     assert_eq!(others.len() + 1, members.len());
     let why = taken(&others).err().unwrap().to_string();
     assert!(why.contains("not in the ledger's quorum"), "{why}");
+
+    // and one that holds the ledger and is not seated on it signs nothing: its operator itself here
+    let request = crate::nostr::LedgerRequest {
+        action: "cosign_offer".into(),
+        ledger_id: q.id.clone(),
+        params: serde_json::json!({
+            "offer_id": hex::encode(offer.offer_id),
+            "deposit_id": hex::encode(offer.deposit_id),
+            "operator_id": offer.operator_id.to_string(),
+            "funding_address": offer.funding_address,
+            "deadline_block": offer.deadline_block,
+            "min_sats": offer.min_amount_sats,
+            "max_sats": offer.max_amount_sats,
+            "operator_signature": hex::encode(offer.operator_signature),
+        }),
+        event_id: String::new(),
+        sender: String::new(),
+        timestamp: 0,
+        addressee: None,
+        gift_wrap_sender: None,
+        subkey_account: None,
+        subkey_attestation: None,
+    };
+    let (signed, _, why) = q.op.node.process_cosign_offer_request(&request).await;
+    assert!(!signed && why.as_deref() == Some("not a quorum member"), "{why:?}");
+    assert!(q.ms[0].node.process_cosign_offer_request(&request).await.0);
 }
 
 /// An offer made before 2026-12-16 and open at the upgrade: stored with its hash for an id and a

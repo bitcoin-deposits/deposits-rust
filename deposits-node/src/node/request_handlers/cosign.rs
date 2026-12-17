@@ -1610,6 +1610,10 @@ impl Node {
                         )),
                     );
                 }
+                let seated = &ledger.state.quorum_members;
+                if !seated.iter().any(|m| m.pubkey == self.node_id) {
+                    return (false, None, Some("not a quorum member".to_string()));
+                }
             }
         }
 
