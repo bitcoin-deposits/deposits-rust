@@ -256,7 +256,7 @@ impl Node {
             "PROC cosign_update: ledger={}...",
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
-        if let Some(f) = self.chain_fault().filter(|f| f.cosign_too) {
+        if let Some(f) = self.chain_fault_known().filter(|f| f.cosign_too) {
             return (false, None, Some(format!("not yet: {}", f.why)));
         }
 
@@ -1543,7 +1543,7 @@ impl Node {
             "Processing cosign_offer request for ledger {}...",
             &request.ledger_id[..16.min(request.ledger_id.len())]
         );
-        if let Some(f) = self.chain_fault().filter(|f| f.cosign_too) {
+        if let Some(f) = self.chain_fault_known().filter(|f| f.cosign_too) {
             return (false, None, Some(format!("not yet: {}", f.why)));
         }
 

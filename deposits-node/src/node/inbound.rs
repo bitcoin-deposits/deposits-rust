@@ -1832,7 +1832,12 @@ impl Node {
                     );
                     if let deposits_core::fraud::ChainOutput::Paid { height, .. } = &read {
                         let verdict = self
-                            .confiscation_verdict(spent_ledger_id, &tx, Some(*height))
+                            .confiscation_verdict(
+                                spent_ledger_id,
+                                &tx,
+                                Some(*height),
+                                super::confiscation_rebuild::Asker::Proof,
+                            )
                             .await;
                         confiscation_answer = verdict == Some(true);
                         // it may be the answer: no lapse is judged until we can say
