@@ -10,6 +10,8 @@ use deposits_core::fraud::{answer_window, is_migration_proof, FraudBroadcast, Fr
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
 use serde::{Deserialize, Serialize};
 
+use super::inbound::Judged;
+
 /// A verified proof whose accused may still answer it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Accusation {
@@ -24,12 +26,15 @@ pub(crate) struct Accusation {
     /// The tip we last tried to answer it at.
     #[serde(default)]
     tried: Option<u32>,
+    /// The proof held was judged once its window had closed.
+    #[serde(default)]
+    judged: bool,
 }
 
 /// By proof hash, hex. `None` until read from disk.
 pub(crate) type Accusations = Option<HashMap<String, Accusation>>;
 
-/// Blocks an accusation is kept once its window has closed: acted on, or nothing of ours.
+/// Blocks an accusation is kept once its window has closed, if it was judged since.
 const KEPT: u32 = 144;
 
 impl crate::node::Node {
@@ -63,15 +68,14 @@ impl crate::node::Node {
     }
 
     /// The height the accused has to answer `b`, verified here; its window runs from the first time.
-    fn note_accusation(&self, b: &FraudBroadcast, tip: u32, mine: bool) -> u32 {
-        let history = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            let held = ledgers.get(&b.proof.ledger_id);
-            held.map(|l| l.read().unwrap().history.clone())
-                .unwrap_or_default()
-        };
+    async fn note_accusation(&self, b: &FraudBroadcast, tip: u32, mine: bool) -> u32 {
+        let key = hex::encode(b.proof.proof_hash());
+        if let Some(until) = self.with_accusations(|held| (held.get(&key).map(|a| a.until), false)) {
+            return until;
+        }
+        // the terms that governed the accept, which memory may hold no longer
+        let history = self.whole_replica(&b.proof.ledger_id).await;
         self.with_accusations(|held| {
-            let key = hex::encode(b.proof.proof_hash());
             if let Some(a) = held.get(&key) {
                 return (a.until, false);
             }
@@ -82,6 +86,7 @@ impl crate::node::Node {
                 mine,
                 published: false,
                 tried: None,
+                judged: false,
             };
             held.insert(key, a);
             (until, true)
@@ -94,7 +99,7 @@ impl crate::node::Node {
     }
 
     /// Whether `b`, verified here, still waits for the accused's answer.
-    pub(crate) fn awaits_answer(&self, b: &FraudBroadcast) -> bool {
+    pub(crate) async fn awaits_answer(&self, b: &FraudBroadcast) -> bool {
         if !is_migration_proof(&b.proof) {
             return false;
         }
@@ -102,7 +107,7 @@ impl crate::node::Node {
         let tip = self.wallet.get_block_height().unwrap_or(0);
         let until = match tip {
             0 => return true,
-            tip => self.note_accusation(b, tip, false),
+            tip => self.note_accusation(b, tip, false).await,
         };
         if tip < until {
             tracing::warn!(
@@ -129,7 +134,7 @@ impl crate::node::Node {
             return;
         };
         let tip = self.wallet.get_block_height().unwrap_or(0);
-        self.note_accusation(b, tip, true);
+        self.note_accusation(b, tip, true).await;
         let key = hex::encode(b.proof.proof_hash());
         let published = self.with_accusations(|held| {
             let Some(a) = held.get_mut(&key) else {
@@ -164,7 +169,9 @@ impl crate::node::Node {
     }
 
     /// Each proof whose window has closed is judged again, and acted on now if it still stands; one
-    /// against us is answered, once a block.
+    /// against us is answered, once a block. Nothing but this ends a wait (DEP-06 §The migration,
+    /// *A late credit answers*): the proof held is judged false, or it was acted on. One not judged
+    /// since (we were down, or cannot yet) is held until it is.
     pub(crate) async fn drive_accusations(&self) {
         if self.with_accusations(|held| (held.is_empty(), false)) {
             return;
@@ -175,7 +182,10 @@ impl crate::node::Node {
         }
         let due: Vec<Accusation> = self.with_accusations(|held| {
             let before = held.len();
-            held.retain(|_, a| tip <= a.until.saturating_add(KEPT));
+            held.retain(|_, a| {
+                let done = if a.mine { a.tried.is_some() } else { a.judged };
+                !done || tip <= a.until.saturating_add(KEPT)
+            });
             let mut due = Vec::new();
             for a in held.values_mut() {
                 if a.tried != Some(tip) && (a.mine || tip >= a.until) {
@@ -190,12 +200,22 @@ impl crate::node::Node {
             if a.mine {
                 self.answer_accusation(&a.broadcast).await;
             } else {
-                self.handle_fraud_proof(crate::nostr::FraudProofEvent {
+                let key = hex::encode(a.broadcast.proof.proof_hash());
+                let held = crate::nostr::FraudProofEvent {
                     broadcast: a.broadcast,
-                    event_id: String::new(),
+                    event_id: key.clone(),
                     sender: String::new(),
-                })
-                .await;
+                };
+                let judged = self.judge_fraud_proof(held).await;
+                self.with_accusations(|held| match judged {
+                    Judged::Refused => ((), held.remove(&key).is_some()),
+                    _ => {
+                        let Some(a) = held.get_mut(&key) else {
+                            return ((), false);
+                        };
+                        ((), std::mem::replace(&mut a.judged, judged == Judged::Done) != a.judged)
+                    }
+                });
             }
         }
     }

@@ -354,13 +354,18 @@ impl Node {
 
     /// Auto-complete locked withdrawals by broadcasting their transactions
     pub async fn auto_complete_withdrawals(&self) {
-        // Get all locked withdrawals
+        self.follow_withdrawal_payments();
+        // Those to pay, and those whose payment is signed and not recorded yet
         let locked_withdrawals: Vec<([u8; 32], OnChainWithdrawal)> = {
             let withdrawals = self.withdrawals.lock().unwrap();
             withdrawals
                 .iter()
                 .filter_map(|(id, (w, status))| {
-                    if matches!(status, OnChainWithdrawalStatus::Locked { .. }) {
+                    if matches!(
+                        status,
+                        OnChainWithdrawalStatus::Locked { unpaid: true, .. }
+                            | OnChainWithdrawalStatus::Signed { .. }
+                    ) {
                         Some((*id, w.clone()))
                     } else {
                         None

@@ -99,28 +99,39 @@ async fn each_relay_is_walked_by_itself() {
     );
 }
 
+impl Spread {
+    /// All three enter and arm; then the third puts 3,000 junk events under its own key and the
+    /// ledger's tag, at a relay that gives 500 at a time.
+    async fn flood_by_the_third(&self) {
+        let s = self;
+        for i in 0..3 {
+            s.dispute(i, s.tip).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let keys = Keys::new(s.ms[2].kp.secret_key().into());
+        let now = Timestamp::now().as_u64();
+        let junk = |n: u64| {
+            EventBuilder::new(Kind::Custom(9100), format!("{n}"))
+                .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
+                .tag(Tag::parse(["t", "57"]).unwrap())
+                .custom_created_at(Timestamp::from(now + 10 + n / 600))
+                .sign_with_keys(&keys)
+                .unwrap()
+        };
+        give(&s.net.relay, (0..3_000).map(junk).collect());
+        // a page is what a relay gives, not what is asked for
+        cap(&s.net.relay, 500);
+        s.mine(1);
+    }
+}
+
 /// A member that publishes without end under its own key kept every read of the dispute unfinished, and
 /// nobody confiscated. Past a limit its arm counts for nothing, for builder and voters alike; its entry
 /// still does, and what the others confiscate a judge excuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
     let s = Spread::new().await;
-    for i in 0..3 {
-        s.dispute(i, s.tip).await;
-    }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let keys = Keys::new(s.ms[2].kp.secret_key().into());
-    let now = Timestamp::now().as_u64();
-    let junk = |n: u64| {
-        EventBuilder::new(Kind::Custom(9100), format!("{n}"))
-            .tag(Tag::parse(["d", &s.id[..16]]).unwrap())
-            .tag(Tag::parse(["t", "57"]).unwrap())
-            .custom_created_at(Timestamp::from(now + 10 + n / 600))
-            .sign_with_keys(&keys)
-            .unwrap()
-    };
-    give(&s.net.relay, (0..3_000).map(junk).collect());
-    s.mine(1);
+    s.flood_by_the_third().await;
     let armed = |ups: &[deposits_core::SignedLedgerUpdate]| {
         let mut who: Vec<_> = ups
             .iter()
@@ -136,6 +147,35 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
         let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
         assert_eq!(armed(&ups), honest, "one reading for all");
     }
+    // what a ruleset whose entries need no grounds asks for
+    let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
+    assert!(found.await.is_some());
+    let (tx, h) = s.confiscate(0).await;
+    // the spend, judged on the dispute read whole
+    let judge = s.net.node(77).await;
+    judge.hold(&s.chain);
+    let whole = judge.node.fetch_dispute_whole(&s.id).await.unwrap();
+    let ups = judge.node.with_held(&s.id, whole);
+    let manifests = judge.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
+    assert!(!manifests.is_empty(), "the spend's manifest is published");
+    let named = judge.node.named_disputes(&ups, &manifests, Some(h)).await;
+    super::confiscation_rebuild::rebuild_matching_manifest(
+        &*judge.node.wallet.chain_backend(),
+        &s.chain.id,
+        bitcoin::Network::Regtest,
+        &tx,
+        Some(h),
+        &named,
+    )
+    .unwrap();
+}
+
+/// And a judge that holds no replica reads past the flood by itself: it used to stop there, and to
+/// hold an honest confiscation against its signers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_judge_without_a_replica_reads_past_a_members_flood() {
+    let s = Spread::new().await;
+    s.flood_by_the_third().await;
     let (tx, h) = s.confiscate(0).await;
     let judge = s.net.node(77).await;
     assert!(s.excused(&judge, &tx, h).await);
@@ -341,11 +381,7 @@ async fn a_member_that_was_down_confiscates_with_everyone() {
     for m in &s.ms {
         assert!(s.excused(m, &tx, h).await);
     }
-    let named = s.ms[0]
-        .node
-        .arm_manifests(&s.id, 1, &ups, None)
-        .await
-        .unwrap();
+    let named = s.ms[0].node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
     assert!(named.iter().all(|m| m.len() == 3), "{named:?}");
     assert!(!named.is_empty());
 }

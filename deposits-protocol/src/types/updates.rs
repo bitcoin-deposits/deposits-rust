@@ -1305,12 +1305,22 @@ impl TlvDecode for SignedLedgerUpdate {
             None => [0u8; 32],
         };
 
+        // Nothing can follow it, and whoever asks for the one after it would count past the end: it
+        // is refused here, once, and no reader has to think of it (DEP-02, `sequence_bounds.json`).
+        let sequence_number = reader.read_u64(signed_update_fields::SEQUENCE_NUMBER)?;
+        if sequence_number == u64::MAX {
+            return Err(TlvError::InvalidFieldValue {
+                field_type: signed_update_fields::SEQUENCE_NUMBER,
+                reason: "sequence_number 2^64 - 1 is no sequence".to_string(),
+            });
+        }
+
         let mut update = Self {
             message,
             message_type,
             operator_id: reader.read_pubkey(signed_update_fields::OPERATOR_ID)?,
             ledger_id: reader.read_bytes(signed_update_fields::LEDGER_ID)?,
-            sequence_number: reader.read_u64(signed_update_fields::SEQUENCE_NUMBER)?,
+            sequence_number,
             previous_hash: reader.read_bytes(signed_update_fields::PREVIOUS_HASH)?,
             content_hash: [0u8; 32],
             block_height,

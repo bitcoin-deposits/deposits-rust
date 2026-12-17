@@ -644,7 +644,10 @@ impl Node {
     /// DEP-05 `min_member_collateral`: the msats `operator` has at stake on ledgers of its own, as
     /// our chain view shows them: over the newest `QuorumBegin` of each ledger we hold that it
     /// operates or that the relays advertise as its, what the vault holds beyond the reserves.
-    /// Never `except`'s.
+    /// One only advertised has to prove that `QuorumBegin` by its whole chain: its operator's
+    /// signature alone let it declare depositors' reserves to be its own stake, in a `QuorumBegin`
+    /// of a ledger that does not exist copied from the real one. A vault counts once, however many
+    /// ledgers name it, at the least any of them shows. Never `except`'s.
     pub(crate) async fn operator_collateral(&self, operator: &PublicKey, except: &str) -> u64 {
         let mut vaults: HashMap<String, LedgerOperation> = HashMap::new();
         let mut held: std::collections::HashSet<String> = Default::default();
@@ -667,6 +670,7 @@ impl Node {
             .fetch_ledger_ids_operated_by(&operator.to_string())
             .await
             .unwrap_or_default()
+            .0
         {
             if id == except || held.contains(&id) {
                 continue;
@@ -677,20 +681,41 @@ impl Node {
                     &[deposits_core::vault_spend::QUORUM_BEGIN],
                 )
                 .await;
-            if let Some(op) = newest_quorum_begin(&begins, Some(operator)) {
-                vaults.insert(id, op);
+            // its whole chain is read only where the newest it signed shows something at stake
+            let lead = newest_quorum_begin(&begins, Some(operator))
+                .and_then(|op| self.vault_collateral(operator, &op));
+            if lead.is_none_or(|(_, msats)| msats == 0) {
+                continue;
+            }
+            let all = self.fetch_all_ledger_updates_paginated(&id).await;
+            let Ok(proven) = deposits_core::chain::verified_ledger(&all, &id) else {
+                continue;
+            };
+            if proven.state.operator_key == *operator {
+                if let Some(op) = newest_quorum_begin(&proven.history, None) {
+                    vaults.insert(id, op);
+                }
             }
         }
-        vaults
+        let mut coins: HashMap<OutPoint, u64> = HashMap::new();
+        for (at, msats) in vaults
             .values()
             .filter_map(|op| self.vault_collateral(operator, op))
-            .sum()
+        {
+            let least = coins.entry(at).or_insert(msats);
+            *least = msats.min(*least);
+        }
+        coins.values().sum()
     }
 
     /// The collateral behind a `QuorumBegin` of `operator`'s: a rung of it is confirmed and unspent
     /// at the script the operator's key and its own fields give, and what that output holds beyond
-    /// the reserves, at most what is declared.
-    fn vault_collateral(&self, operator: &PublicKey, op: &LedgerOperation) -> Option<u64> {
+    /// the reserves, at most what is declared. That output, and the msats.
+    fn vault_collateral(
+        &self,
+        operator: &PublicKey,
+        op: &LedgerOperation,
+    ) -> Option<(OutPoint, u64)> {
         let LedgerOperation::QuorumBegin {
             new_outpoint_vout,
             amount,
@@ -715,8 +740,12 @@ impl Node {
                     .ok()
                     .flatten()
                     .filter(|(_, confs)| *confs >= need)
+                    .map(|(sats, _)| (at, sats))
             })
-            .map(|(sats, _)| (*collateral_amount).min((sats * 1000).saturating_sub(*amount)))
+            .map(|(at, sats)| {
+                let beyond = (sats * 1000).saturating_sub(*amount);
+                (at, beyond.min(*collateral_amount))
+            })
     }
 
     /// The staged members whose commitment runs past the margin.

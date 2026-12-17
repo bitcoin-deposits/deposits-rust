@@ -582,6 +582,60 @@ async fn strangers_fill_only_what_the_old_quorum_leaves_short_of_three() {
     assert_eq!((members.len(), strange(&members)), (3, 1));
 }
 
+/// An operator signs, for ledgers that do not exist, `QuorumBegin`s of its real vault that call its
+/// depositors' reserves its own collateral: each id added the whole vault to its stake (found
+/// 2026-12-17). Only the ledger's own chain says what a vault holds, and it counts once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stake_is_what_the_ledgers_own_chain_declares() {
+    let w = World::new(2, 2_000_000_000, 49_000_000).await;
+    let k = kp(60);
+    let quorum: Vec<_> = (100..103).map(|s| (kp(s), "cd".repeat(32))).collect();
+    let (reserves, stake) = (4_000_000_000, 4_000_000_000);
+    let real = with_vault(&w.net, &k, "bcrt1qreal", &quorum, 9000, reserves, stake);
+    let advertise = |id: [u8; 32]| {
+        crate::nostr::LedgerAdvertisement::new(
+            hex::encode(id),
+            k.public_key().to_string(),
+            String::new(),
+            "regtest".into(),
+        )
+    };
+    let nostr = &w.w.node.nostr;
+    let begin = real.updates.iter().rev().find_map(|u| {
+        let op = LedgerOperation::tlv_decode(&u.message).ok()?;
+        matches!(op, LedgerOperation::QuorumBegin { .. }).then_some(op)
+    });
+    for seed in 1..4 {
+        let mut op = begin.clone().unwrap();
+        if let LedgerOperation::QuorumBegin {
+            amount,
+            collateral_amount,
+            ..
+        } = &mut op
+        {
+            (*amount, *collateral_amount) = (0, reserves + stake);
+        }
+        let mut made_up = Chain::open(&k, "bcrt1qno", 0, 0);
+        made_up.id = [seed; 32];
+        made_up.push(&k, op, 1000, &[]);
+        w.publish(&w.w, made_up.updates.last().unwrap()).await;
+        let ad = advertise(made_up.id);
+        nostr.publish_ledger_advertisement(&ad).await.unwrap();
+    }
+    let proven = deposits_core::chain::verified_ledger(&real.updates, &hex::encode(real.id));
+    let proven = proven.unwrap().history;
+    assert_eq!(proven.len(), real.updates.len());
+    let pk = k.public_key();
+    let counted = || w.w.node.operator_collateral(&pk, "");
+    assert_eq!(counted().await, 0, "no such ledgers");
+    for u in &real.updates {
+        w.publish(&w.w, u).await;
+    }
+    let ad = advertise(real.id);
+    nostr.publish_ledger_advertisement(&ad).await.unwrap();
+    assert_eq!(counted().await, stake, "what its own chain declares");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn strangers_without_collateral_on_chain_or_without_a_former_member_are_not_seated() {
     let mut w = World::new(2, 2_000_000_000, 49_000_000).await;
@@ -790,7 +844,7 @@ async fn the_dormancy_terms_are_carried() {
     );
 }
 
-pub(super) fn request(
+pub(crate) fn request(
     action: &str,
     ledger_id: &str,
     params: serde_json::Value,
@@ -825,7 +879,8 @@ async fn cosign_refusal(w: &World, op: &LedgerOperation) -> Option<String> {
         "content_hash_hex": hex::encode(u.content_hash),
         "message_type": u.message_type,
     });
-    let req = request("cosign_update", &w.id, params);
+    let mut req = request("cosign_update", &w.id, params);
+    req.sender = w.w.kp.x_only_public_key().0.to_string();
     let (ok, _, e) = m.node.process_cosign_request(&req).await;
     (!ok).then(|| e.unwrap_or_default())
 }
@@ -895,6 +950,24 @@ async fn members_cosign_only_the_claims_own_vault_whole() {
     );
     let honest = drafted(&w, vault, sats);
     assert_eq!(cosign_refusal(&w, &honest).await, None);
+
+    // A ledger longer than memory, from its DisputeAcquire on: the member reads no whole log to
+    // sign (55 to 65 s of one of 2.4 GB, for a custodian that waits 30).
+    {
+        let l = w.ms[0].node.handler.ledgers.lock().unwrap()[&w.id].clone();
+        let mut l = l.write().unwrap();
+        let acquire = deposits_core::vault_spend::DISPUTE_ACQUIRE;
+        let at = |u: &deposits_core::SignedLedgerUpdate| {
+            deposits_core::vault_spend::op_is(&u.message, acquire)
+        };
+        let cut = l.history.iter().rposition(at).unwrap();
+        assert!(cut > 0);
+        l.drop_history(cut);
+    }
+    let reads = &w.ms[0].node.handler.whole_reads;
+    let before = reads.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(cosign_refusal(&w, &honest).await, None);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), before);
 
     let change = |f: &dyn Fn(&mut LedgerOperation)| {
         let mut op = honest.clone();
@@ -1347,7 +1420,8 @@ async fn a_loser_gets_no_signature_for_a_vault_of_its_own() {
         });
         for m in ms {
             m.hold(&c);
-            let req = request("cosign_update", &w.id, params.clone());
+            let mut req = request("cosign_update", &w.id, params.clone());
+            req.sender = thief.kp.x_only_public_key().0.to_string();
             let (ok, _, e) = m.node.process_cosign_request(&req).await;
             let e = e.unwrap_or_default();
             assert!(!ok && e.contains("does not bind") && e.contains(why), "{e}");
@@ -1516,16 +1590,16 @@ async fn a_replica_is_never_cut_to_the_beginning_a_relay_returns() {
     assert!(why.contains("not replacing"), "{why}");
     // Nor does the next save write the file anew from the window in memory.
     let arc = m.node.handler.ledgers.lock().unwrap()[&id].clone();
-    arc.write().unwrap().history.drain(..4);
+    arc.write().unwrap().drop_history(4);
     m.node.handler.persist_ledger_to_disk(&id).unwrap();
     let on_disk = m.node.handler.read_persisted_history_prefix(&id, 10_000);
     assert_eq!(on_disk.unwrap(), c.updates);
 }
 
 /// Custody moved: the replica follows the winner, in memory and on disk, on top of what it held,
-/// though the relay has lost the ledger's middle; its longer log is kept.
+/// though it reached further; what its log held past the fork point is set aside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_longer_replica_follows_the_winner_and_its_log_is_kept() {
+async fn a_longer_replica_follows_the_winner_and_the_rest_is_set_aside() {
     let mut w = World::new(4, 2_000_000_000, 49_000_000).await;
     let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
     let lvs = w.chain.ops().iter().position(enters).unwrap();
@@ -1544,6 +1618,8 @@ async fn a_longer_replica_follows_the_winner_and_its_log_is_kept() {
     let _ = std::fs::remove_file(dir.join(format!("{}.jsonl", w.id)));
     m.node.handler.forget_persisted(&w.id);
     m.node.handler.persist_ledger_to_disk(&w.id).unwrap();
+    let replica = || m.node.handler.ledgers.lock().unwrap()[&w.id].clone();
+    let before = replica();
     for _ in 0..20 {
         let _ = m.node.reimport_joined_ledger(&w.id).await;
         if m.ledger(&w.id).state.operator_key == w.w.pk() {
@@ -1551,17 +1627,82 @@ async fn a_longer_replica_follows_the_winner_and_its_log_is_kept() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    // The ledger's actor holds this very replica: on another, what it applied showed nowhere, and
+    // the member refused every later cosign as stale (signet's A, G and K in a rehearsal).
+    assert!(std::sync::Arc::ptr_eq(&before, &replica()));
     let chain = |us: &[deposits_core::SignedLedgerUpdate]| -> Vec<[u8; 32]> {
         us.iter().map(|u| u.chain_hash()).collect()
     };
     let on_disk = m.node.handler.read_persisted_history_prefix(&w.id, 10_000);
     assert_eq!(chain(&m.ledger(&w.id).history), chain(&w.chain.updates));
     assert_eq!(chain(&on_disk.unwrap()), chain(&w.chain.updates));
-    let kept = format!("{}.jsonl.kept-{}-", w.id, deposed.updates.len() - 1);
-    assert!(std::fs::read_dir(dir).unwrap().any(|e| {
-        let name = e.unwrap().file_name();
-        name.to_string_lossy().starts_with(&kept)
-    }));
+    let cut = format!("{}.jsonl.cut-{lvs}-{}-", w.id, deposed.updates.len() - 1);
+    let mut names = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name());
+    assert!(names.any(|n| n.to_string_lossy().starts_with(&cut)));
+}
+
+/// A member's `DisputeEnter` on the winner's own chain, at its acquire and again at its
+/// `QuorumBegin`, stops nobody: the winner seats its quorum, the others cosign it, and one that held
+/// only the deposed operator's chain follows. (On regtest 0d3cffdf an old build's winner entered a
+/// dispute on its own fork, and never took the ledger it had won.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_dispute_on_the_winners_chain_stops_nobody_following_it() {
+    let mut w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let late = w.ms.pop().unwrap();
+    let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
+    let lvs = w.chain.ops().iter().position(enters).unwrap();
+    let mut deposed = w.chain.clone();
+    deposed.updates.truncate(lvs);
+    late.hold(&deposed);
+    let attack = |on: &[deposits_core::SignedLedgerUpdate], reason: &str, height: u32| {
+        let mut c = w.chain.clone();
+        c.updates = on.to_vec();
+        let op = LedgerOperation::DisputeEnter {
+            last_valid_sequence: on.last().unwrap().sequence_number,
+            reason: reason.into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        };
+        c.push(&w.ms[2].kp, op, height, &[]);
+        c.updates.pop().unwrap()
+    };
+    let won = w.chain.updates.len();
+    for (on, reason) in [
+        (won, "quorum_expired"),
+        (won, "fraud"),
+        (won - 1, "quorum_expired"),
+        (lvs + 1, "quorum_expired"),
+    ] {
+        let u = attack(&w.chain.updates[..on], reason, 1996);
+        w.publish(&w.ms[2], &u).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    w.settle(6).await.unwrap();
+    let chain = w.w.ledger(&w.id).history;
+    for reason in ["quorum_expired", "fraud"] {
+        w.publish(&w.ms[2], &attack(&chain, reason, 2010)).await;
+    }
+    let quorum = chain.last().unwrap();
+    for _ in 0..40 {
+        let _ = late.node.reimport_joined_ledger(&w.id).await;
+        if late.ledger(&w.id).history.iter().any(|u| u.chain_hash() == quorum.chain_hash()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    for m in w.ms[..2].iter().chain([&late, &w.w]) {
+        let l = m.ledger(&w.id);
+        assert_eq!(l.state.operator_key, w.w.pk());
+        assert_eq!(l.state.dispute_state, deposits_core::types::DisputeState::Normal);
+        assert_eq!(l.history.last().unwrap().chain_hash(), quorum.chain_hash());
+    }
+    // and what the winner does next is cosigned
+    let next = add(&w.chain, &w.w.kp, &kp(99), &"ef".repeat(32), None);
+    assert_eq!(cosign_refusal(&w, &next).await, None);
 }
 
 /// What may replace a replica: one that goes on from it, one that custody moved to by an acquire
@@ -1800,6 +1941,39 @@ async fn a_member_signs_no_other_spend_of_a_lapsed_vault() {
     says(ask(a, b, c, d).await, "has not lapsed");
 }
 
+/// The `ledger_sequence` of a request is anybody's word: one no ledger has is refused before anything
+/// is read, where 1 was added to it. The highest there is goes on into the checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_names_no_sequence_a_ledger_cannot_have() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let m = &w.ms[0];
+    let own = hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id);
+    let no = Some("ledger_sequence is no sequence".to_string());
+    for (named, refused) in [
+        ("18446744073709551615", true),
+        ("1000000000000000000000000000000", true),
+        ("-1", true),
+        ("\"7\"", true),
+        ("18446744073709551614", false),
+        ("null", false),
+    ] {
+        let seq: serde_json::Value = serde_json::from_str(named).unwrap();
+        let consent = serde_json::json!({
+            "operator_pubkey": w.w.pk().to_string(),
+            "operator_ledger_id": w.id,
+            "ledger_sequence": seq,
+        });
+        let req = request("consent_request", &own, consent);
+        let (ok, _, e) = m.node.process_consent_request(&req).await;
+        assert_eq!(!ok && e == no, refused, "consent_request naming {named}: {e:?}");
+        let sign = serde_json::json!({"ledger_sequence": seq});
+        let req = request("acquisition_sign", &w.id, sign);
+        let (ok, _, e) = m.node.process_acquisition_sign_request(&req).await;
+        assert!(!ok);
+        assert_eq!(e == no, refused, "acquisition_sign naming {named}: {e:?}");
+    }
+}
+
 /// A stranger asking about one ledger again and again reads the relays for it once in a while.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_requests_do_not_each_read_the_relays() {
@@ -1814,7 +1988,7 @@ async fn consent_requests_do_not_each_read_the_relays() {
     };
     let mut said = Vec::new();
     for _ in 0..3 {
-        let req = request(
+        let mut req = request(
             "consent_request",
             &own,
             serde_json::json!({
@@ -1823,6 +1997,7 @@ async fn consent_requests_do_not_each_read_the_relays() {
                 "ledger_history": history,
             }),
         );
+        req.sender = kp(77).x_only_public_key().0.to_string();
         let (_, _, e) = m.node.process_consent_request(&req).await;
         said.push(e.unwrap_or_default());
     }
@@ -1884,7 +2059,8 @@ async fn a_rotation_goes_into_the_declared_quorums_vault() {
             "content_hash_hex": hex::encode(u.content_hash),
             "message_type": u.message_type,
         });
-        let req = request("cosign_update", &id, params);
+        let mut req = request("cosign_update", &id, params);
+        req.sender = op.x_only_public_key().0.to_string();
         let cosign = m.node.process_cosign_request(&req).await.2.unwrap();
         let tx = net.chain.get_tx(&c_vault(&c)).unwrap().unwrap();
         let params = serde_json::json!({
@@ -2186,6 +2362,17 @@ async fn a_credit_older_than_memory_is_still_a_credit() {
         let late = add(&base, &kp(1), &kp(13), &"ab".repeat(32), None);
         base.push(&kp(1), late, 900, &signers.iter().collect::<Vec<_>>());
         spread(m, &cast(proof(&base, enter)), 2).await;
+        // and what anyone published beside it since hides it from nobody
+        let junk = |n: u64| {
+            use nostr_sdk::{EventBuilder, Keys, Kind, Tag, Timestamp};
+            EventBuilder::new(Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF), "{}")
+                .tag(Tag::parse(["d", &w.id[..16]]).unwrap())
+                .custom_created_at(Timestamp::from(Timestamp::now().as_u64() + 10 + n))
+                .sign_with_keys(&Keys::new(kp(96).secret_key().into()))
+                .unwrap()
+        };
+        super::test_net::give(&w.net.relay, (0..600).map(junk).collect());
+        super::test_net::cap(&w.net.relay, 500);
         let obligations = |t: &TestNode| -> usize {
             let all = t.node.handler.ledgers.lock().unwrap().clone();
             all.iter()
@@ -2560,6 +2747,13 @@ async fn our_old_updates_go_out_once_under_our_operator_key() {
     assert_eq!(by("54").await, was + 2);
     assert_eq!(m.node.republish_under_our_operator_key().await, Ok(0), "once");
     assert_eq!(by("54").await, was + 2);
+    // nor does it matter that we dropped the fork since
+    let logs = m.node.data_dir.join("wallet").join("ledgers");
+    m.node.void_fork(&key, "a test");
+    assert!(logs.join(format!("{key}.jsonl.void")).exists());
+    let again = m.node.data_dir.join("own-updates-under-operator-key");
+    std::fs::remove_file(&again).unwrap();
+    assert_eq!(m.node.republish_under_our_operator_key().await, Ok(1), "a dropped one");
     // a ledger we operate: its newest QuorumBegin
     let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
     let some = m.ledger(&w.id).history.iter().find_map(|u| {
@@ -2577,7 +2771,7 @@ async fn our_old_updates_go_out_once_under_our_operator_key() {
     own.push(&m.kp, begin(1100), 10, &[]);
     own.push(&m.kp, begin(1200), 20, &[]);
     m.hold(&own);
-    std::fs::remove_file(m.node.data_dir.join("own-updates-under-operator-key")).unwrap();
+    std::fs::remove_file(&again).unwrap();
     assert_eq!(m.node.republish_under_our_operator_key().await, Ok(2), "the entry and one QuorumBegin");
     assert_eq!(by("12").await, 1);
 }
@@ -2758,7 +2952,9 @@ async fn a_winners_custody_is_followed_before_its_request_takes_its_turn() {
             "operator_ledger_id": w.id,
             "ledger_history": history,
         });
-        request("consent_request", at, params)
+        let mut req = request("consent_request", at, params);
+        req.sender = by.x_only_public_key().0.to_string();
+        req
     };
     let pages = || (m.node.relay_walks.pages_read).load(std::sync::atomic::Ordering::Relaxed);
     let operator = || m.ledger(&w.id).state.operator_key;
@@ -2816,7 +3012,9 @@ async fn a_join_goes_on_a_ledger_of_ours_that_takes_it() {
             "ledger_history":
                 c.updates.iter().map(|u| STANDARD.encode(u.tlv_encode())).collect::<Vec<_>>(),
         });
-        request("consent_request", &silent_id, params)
+        let mut req = request("consent_request", &silent_id, params);
+        req.sender = by.x_only_public_key().0.to_string();
+        req
     };
     let answer = async |req: &crate::nostr::LedgerRequest| {
         let began = std::time::Instant::now();
@@ -2876,4 +3074,77 @@ async fn a_join_goes_on_a_ledger_of_ours_that_takes_it() {
     let (said, took) = answer(&fourth).await;
     assert!(said.unwrap_err().contains("no ledger of ours takes a join"));
     assert!(took < 1.0, "{took}");
+}
+
+/// The day's bound on joins and the passing over of a silent ledger, together. Each of our ledgers
+/// counts the joins recorded on it: what a silent one was asked for, or holds, uses up no other's
+/// room. An ask that is refused, or whose join is on record, asks no quorum and starts no wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_days_joins_are_counted_where_they_are_and_a_refusal_waits_for_nobody() {
+    use super::consent_bounds::PER_ASKER;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    let w = World::new(3, 2_000_000_000, 49_000_000).await;
+    let m = &w.ms[0];
+    let own_id = hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id);
+    let quorum: Vec<_> = (11..14).map(|s| (kp(s), "cd".repeat(32))).collect();
+    let mut silent = with_vault(&w.net, &m.kp, "bcrt1qsilent", &quorum, 9000, RES, COL);
+    let silent_id = hex::encode(silent.id);
+    let asker = kp(60);
+    let theirs = |i: usize| Chain::open(&asker, &format!("bcrt1qtheirs{i}"), 0, 0);
+    // the silent ledger has taken the asker's full share today
+    for i in 100..100 + PER_ASKER {
+        let join = LedgerOperation::QuorumJoin {
+            operator_id: asker.public_key(),
+            ledger_id: hex::encode(theirs(i).id),
+            membership_expires: m.node.wallet.get_block_height().unwrap() + 1000,
+        };
+        let h = m.node.wallet.get_block_height().unwrap();
+        silent.push(&m.kp, join, h, &quorum.iter().map(|(k, _)| k).collect::<Vec<_>>());
+    }
+    m.hold(&silent);
+    let answer = async |i: usize| {
+        let c = theirs(i);
+        let params = serde_json::json!({
+            "operator_pubkey": asker.public_key().to_string(),
+            "operator_ledger_id": hex::encode(c.id),
+            "ledger_history":
+                c.updates.iter().map(|u| STANDARD.encode(u.tlv_encode())).collect::<Vec<_>>(),
+        });
+        let mut req = request("consent_request", &silent_id, params);
+        req.sender = asker.x_only_public_key().0.to_string();
+        let began = std::time::Instant::now();
+        let (ok, result, e) = m.node.process_consent_request(&req).await;
+        let at = result.map(|r| serde_json::from_str::<serde_json::Value>(&r).unwrap());
+        let at = at.map(|r| r["member_ledger_id"].as_str().unwrap().to_string());
+        assert_eq!(ok, at.is_some());
+        (at.ok_or(e.unwrap_or_default()), began.elapsed().as_secs_f32())
+    };
+    let waits = |i: usize| {
+        let id = hex::encode(theirs(i).id);
+        m.node.joins_under_way.lock().unwrap().contains_key(&id)
+    };
+    let seq = || m.node.get_ledger(&own_id).unwrap().state.sequence;
+
+    // over the bound there: refused at once, and its quorum is not asked
+    let (said, took) = answer(0).await;
+    assert!(said.unwrap_err().starts_with("not now"));
+    assert!(took < 1.0 && !waits(0) && !m.node.joins_stall(&silent_id), "{took}");
+    // passed over, its eight count for nothing on our other ledger, which takes a full share too
+    let now = std::time::Instant::now();
+    m.node.stalled_joins.lock().unwrap().insert(silent_id.clone(), now);
+    for i in 0..PER_ASKER {
+        assert_eq!(answer(i).await.0.as_ref(), Ok(&own_id), "{i}");
+    }
+    let before = seq();
+    let (said, took) = answer(PER_ASKER).await;
+    assert!(said.unwrap_err().starts_with("not now"));
+    assert!(took < 1.0 && !waits(PER_ASKER) && !m.node.joins_stall(&own_id), "{took}");
+    // one on record is granted as it stands, the bound reached and its ledger silent since
+    m.node.stalled_joins.lock().unwrap().insert(own_id.clone(), now);
+    let (said, took) = answer(3).await;
+    assert_eq!(said.as_ref(), Ok(&own_id));
+    assert!(took < 1.0 && !waits(3), "{took}");
+    assert_eq!(answer(101).await.0.as_ref(), Ok(&silent_id));
+    assert_eq!(seq(), before);
 }

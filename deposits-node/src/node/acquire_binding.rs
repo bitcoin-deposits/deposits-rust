@@ -467,7 +467,7 @@ pub(crate) fn min_round_for<'a>(
 /// 0 first. Rung 0 names it.
 pub(crate) type Vault = Vec<OutPoint>;
 
-fn qb_vault(op: &deposits_core::messages::LedgerOperation) -> Option<Vault> {
+pub(crate) fn qb_vault(op: &deposits_core::messages::LedgerOperation) -> Option<Vault> {
     use bitcoin::hashes::Hash;
     match op {
         deposits_core::messages::LedgerOperation::QuorumBegin {
@@ -920,11 +920,16 @@ impl crate::node::Node {
         updates: Vec<deposits_core::SignedLedgerUpdate>,
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
         let updates = self.custody_settled(ledger_id, updates).await;
+        // All it reads of our chain: where it starts, and its QuorumBegins, however old.
         let held = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            let held = ledgers.get(ledger_id);
-            held.map(|l| l.read().unwrap().history.clone())
-                .unwrap_or_default()
+            let (handler, id) = (std::sync::Arc::clone(&self.handler), ledger_id.to_string());
+            tokio::task::spawn_blocking(move || {
+                let mut held = handler.ledger_open(&id);
+                held.extend(handler.quorum_begins_held(&id));
+                held
+            })
+            .await
+            .unwrap_or_default()
         };
         deposits_core::custody::of_held_vault(&updates, &held, self.tip()).into_owned()
     }

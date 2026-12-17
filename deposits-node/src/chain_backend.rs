@@ -212,6 +212,16 @@ pub trait ChainBackend: Send + Sync {
         }
     }
 
+    /// Whether a block holds a spend of `outpoint`, for a caller that does not need to know which:
+    /// [`Self::confirmed_spend`], where a backend that answers that by reading blocks reads none.
+    fn spent_in_a_block(
+        &self,
+        outpoint: &OutPoint,
+        script: &Script,
+    ) -> Result<ConfirmedSpend, Error> {
+        self.confirmed_spend(outpoint, script, self.get_tip_height()?.saturating_sub(1008))
+    }
+
     /// The height of a confirmed spend of `outpoint` in blocks `from..=to`, or
     /// `None` (unspent, mempool-only, or spent after `to`). The answer for a
     /// fixed range never changes, so a caller asking "spent at or before a

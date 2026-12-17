@@ -850,9 +850,6 @@ impl Node {
     /// bounds how long one slow request holds up the next.
     pub(crate) const COSIGN_WORKER_BUDGET_SECS: u64 = 10;
 
-    /// Most invalid updates a full reimport excludes before it gives up on a ledger: each one is
-    /// a fork branch (or the tail of one) that fails its state transition.
-    pub(crate) const REIMPORT_MAX_EXCLUSIONS: usize = deposits_core::chain::MAX_EXCLUSIONS;
     /// Maximum updates re-broadcast per resync request.
     const RESYNC_BATCH_CAP: usize = 500;
 }
@@ -860,11 +857,17 @@ impl Node {
 pub mod acquire_binding;
 pub mod acquire_rotation;
 pub(crate) mod acquisition_checks;
+#[cfg(test)]
+mod amount_overflow_tests;
+mod withdraw_once;
+#[cfg(test)]
+mod withdraw_once_tests;
 pub(crate) mod acquisition_rules;
 pub mod armers;
 pub mod auto_tasks;
 pub(crate) mod chain_health;
 pub mod confiscation_rebuild;
+pub(crate) mod consent_bounds;
 pub mod coordination;
 pub mod cosign_policy;
 pub mod cosign_restage;
@@ -874,6 +877,8 @@ mod cosign_restage_tests;
 pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
+#[cfg(test)]
+mod huge_sequence_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]

@@ -1,0 +1,81 @@
+{
+ "description": "DEP-02: the highest sequence an update can have, and a field can name, is 2^64 - 2; a decoder refuses 2^64 - 1. cases: whole updates, each signed by its operator; sequence_number is written as a string. operations: the five operations with a field that names a sequence.",
+ "cases": [
+  {
+   "name": "an ordinary one",
+   "sequence_number": "7",
+   "decodes": true,
+   "update": "0021020789dee922a809e21365f515c10b61bdc44f18eb5cf7e4f71d492ac8be1575760220bceef655b5a034911f1c3718ce056531b45ef03b4c7b1f15629e867294011a7d040800000000000000070620cbecda1c7d37d4c0aa5466243bb4a0018c31bf06d74fa7338290dd3068db4fed0815000115c8106806410eb6fdcf2da239cde05a8e51a40a04000000640c201dd8312636f6a0bf3d21fa2855e63072507453e93a5ced4301b364e91c9d87d61440b05c143008e8dd33ad031b9a38c363254a46189dc720149cee5464ded067c071ce43656b7bd43eaff4786f8631c2b7d7b0db82ebe35220f503afa185d3941ff2"
+  },
+  {
+   "name": "2^63",
+   "sequence_number": "9223372036854775808",
+   "decodes": true,
+   "update": "0021020789dee922a809e21365f515c10b61bdc44f18eb5cf7e4f71d492ac8be1575760220bceef655b5a034911f1c3718ce056531b45ef03b4c7b1f15629e867294011a7d040880000000000000000620cbecda1c7d37d4c0aa5466243bb4a0018c31bf06d74fa7338290dd3068db4fed0815000115c8106806410eb6fdcf2da239cde05a8e51a40a04000000640c201dd8312636f6a0bf3d21fa2855e63072507453e93a5ced4301b364e91c9d87d61440bb796527b27a5ec34feb0261f19c2dec0ef999d6f08a208eaff751f369e97ce09bd230a82b6e3c8066cbf775f4411118bbb9286f11dcbef6b03a1b04d07224f8"
+  },
+  {
+   "name": "2^64 - 2, the highest there is",
+   "sequence_number": "18446744073709551614",
+   "decodes": true,
+   "update": "0021020789dee922a809e21365f515c10b61bdc44f18eb5cf7e4f71d492ac8be1575760220bceef655b5a034911f1c3718ce056531b45ef03b4c7b1f15629e867294011a7d0408fffffffffffffffe0620cbecda1c7d37d4c0aa5466243bb4a0018c31bf06d74fa7338290dd3068db4fed0815000115c8106806410eb6fdcf2da239cde05a8e51a40a04000000640c201dd8312636f6a0bf3d21fa2855e63072507453e93a5ced4301b364e91c9d87d6144081f06b2e0b1f79c4160e3d72ad92da37e7d5c9a46ac86fe36b5b0b6374f39d7edd9d4b1fa343761f3a12ea9be58761a5dc5d9252981bdf19df5a57fc813547d7"
+  },
+  {
+   "name": "2^64 - 1",
+   "sequence_number": "18446744073709551615",
+   "decodes": false,
+   "update": "0021020789dee922a809e21365f515c10b61bdc44f18eb5cf7e4f71d492ac8be1575760220bceef655b5a034911f1c3718ce056531b45ef03b4c7b1f15629e867294011a7d0408ffffffffffffffff0620cbecda1c7d37d4c0aa5466243bb4a0018c31bf06d74fa7338290dd3068db4fed0815000115c8106806410eb6fdcf2da239cde05a8e51a40a04000000640c201dd8312636f6a0bf3d21fa2855e63072507453e93a5ced4301b364e91c9d87d614400f8d40abc63ac67a67d63050ba9cd992a0cdf47e6d231e780688f20f976b027670a9f7905f5600b33a7514000bfc034c80457fe8e53e2dcd813f791821df4f04"
+  }
+ ],
+ "operations": [
+  {
+   "name": "DisputeEnter naming 2^64 - 2",
+   "decodes": true,
+   "operation": "000136640e71756f72756d5f657870697265646608fffffffffffffffe"
+  },
+  {
+   "name": "DisputeEnter naming 2^64 - 1",
+   "decodes": false,
+   "operation": "000136640e71756f72756d5f657870697265646608ffffffffffffffff"
+  },
+  {
+   "name": "InvoiceCredit naming 2^64 - 2",
+   "decodes": true,
+   "operation": "00011e020800000000000000010e204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a1a01781c08fffffffffffffffec8106806410eb6fdcf2da239cde05a8e51a4"
+  },
+  {
+   "name": "InvoiceCredit naming 2^64 - 1",
+   "decodes": false,
+   "operation": "00011e020800000000000000010e204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a1a01781c08ffffffffffffffffc8106806410eb6fdcf2da239cde05a8e51a4"
+  },
+  {
+   "name": "InvoiceLock naming 2^64 - 2",
+   "decodes": true,
+   "operation": "00011f020800000000000000011c08fffffffffffffffe1e204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459ac8106806410eb6fdcf2da239cde05a8e51a4cc0100fd0120080000000000000001fd0122040000000a"
+  },
+  {
+   "name": "InvoiceLock naming 2^64 - 1",
+   "decodes": false,
+   "operation": "00011f020800000000000000011c08ffffffffffffffff1e204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459ac8106806410eb6fdcf2da239cde05a8e51a4cc0100fd0120080000000000000001fd0122040000000a"
+  },
+  {
+   "name": "InvoiceFail naming 2^64 - 2",
+   "decodes": true,
+   "operation": "0001201c08fffffffffffffffe1e204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459ac8106806410eb6fdcf2da239cde05a8e51a4"
+  },
+  {
+   "name": "InvoiceFail naming 2^64 - 1",
+   "decodes": false,
+   "operation": "0001201c08ffffffffffffffff1e204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459ac8106806410eb6fdcf2da239cde05a8e51a4"
+  },
+  {
+   "name": "InvoiceFulfill naming 2^64 - 2",
+   "decodes": true,
+   "operation": "000121020800000000000000011c08fffffffffffffffe1e204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a22204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459ac8106806410eb6fdcf2da239cde05a8e51a4cc0100"
+  },
+  {
+   "name": "InvoiceFulfill naming 2^64 - 1",
+   "decodes": false,
+   "operation": "000121020800000000000000011c08ffffffffffffffff1e204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a22204bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459ac8106806410eb6fdcf2da239cde05a8e51a4cc0100"
+  }
+ ]
+}

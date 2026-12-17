@@ -556,7 +556,13 @@ impl Node {
         };
 
         // Durable Kind 9106 reveals.
-        match self.nostr.fetch_custody_lottery_reveals(ledger_id).await {
+        let parties: std::collections::BTreeSet<String> = updates
+            .iter()
+            .filter(|u| deposits_core::vault_spend::op_is(&u.message, 57))
+            .map(|u| u.operator_id.x_only_public_key().0.to_string())
+            .collect();
+        let parties: Vec<String> = parties.into_iter().collect();
+        match self.nostr.fetch_custody_lottery_reveals(ledger_id, &parties).await {
             Ok(reveals) => {
                 for r in reveals {
                     if let Ok(p) = hex::decode(&r.preimage_hex) {

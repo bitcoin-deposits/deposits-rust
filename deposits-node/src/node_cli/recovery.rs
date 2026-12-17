@@ -4764,7 +4764,7 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         .build()
         .await?;
     let reveals = reveal_transport
-        .fetch_custody_lottery_reveals(&ledger_id)
+        .fetch_custody_lottery_reveals(&ledger_id, &[])
         .await
         .map_err(|e| format!("Failed to fetch reveals: {:?}", e))?;
 

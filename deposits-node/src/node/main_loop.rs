@@ -1240,7 +1240,7 @@ impl Node {
             if relay_transfers_custody_away {
                 let ours = whole();
                 held = Some(Held::of(&ours));
-                all_fetched.extend(ours);
+                prefer(ours, &mut all_fetched);
             }
             if relay_transfers_custody_away && ledger_open_of(&all_fetched, ledger_id).is_none() {
                 return Err(Error::Protocol(format!(
@@ -1326,7 +1326,7 @@ impl Node {
                 );
                 let ours = whole();
                 held = Some(Held::of(&ours));
-                all_fetched.extend(ours);
+                prefer(ours, &mut all_fetched);
                 followed = followed_by();
                 need_full_reimport = true;
             } else {
@@ -3350,6 +3350,17 @@ pub(crate) fn relay_fetch_backoff(base: std::time::Duration, failures: u32) -> s
         .min(RELAY_FETCH_MAX_BACKOFF)
 }
 
+/// `ours` added to `fetched`, in the place of its copies of the same updates: a copy may list the
+/// cosignatures in another order, or carry a key's other parity byte.
+fn prefer(
+    ours: Vec<deposits_core::SignedLedgerUpdate>,
+    fetched: &mut Vec<deposits_core::SignedLedgerUpdate>,
+) {
+    let hashes: std::collections::HashSet<[u8; 32]> = ours.iter().map(|u| u.chain_hash()).collect();
+    fetched.retain(|u| !hashes.contains(&u.chain_hash()));
+    fetched.extend(ours);
+}
+
 /// What a replica holds, as far as a chain that would replace it is compared with it.
 pub(crate) struct Held {
     /// (sequence, chain hash), oldest first.
@@ -4068,7 +4079,7 @@ mod reimport_branch_tests {
     /// Red team (check-invalid-branch.sh): 20 deeper sibling branches, each validly self-signed
     /// by a STRANGER and starting with an ordinary (non-DisputeEnter) update, chained off the
     /// honest genesis. The walk linked them on previous_hash, each failed validation and cost an
-    /// exclusion, and 17 exhausted REIMPORT_MAX_EXCLUSIONS. With operator continuity none is a
+    /// exclusion, and 17 exhausted the 16 a walk allowed. With operator continuity none is a
     /// candidate: the valid chain comes back from the first walk, with no exclusion.
     #[test]
     fn stranger_branches_are_not_walked() {

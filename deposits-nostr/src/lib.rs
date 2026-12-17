@@ -2879,7 +2879,7 @@ impl NostrTransport {
         action: &str,
         params: serde_json::Value,
     ) -> Result<String, Error> {
-        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, |_| ())
+        self.send_agent_request_noted(agent_pubkey, ledger_id, action, params, None, |_| ())
             .await
     }
 
@@ -2891,6 +2891,7 @@ impl NostrTransport {
         ledger_id: &str,
         action: &str,
         params: serde_json::Value,
+        subkey_credential: Option<(&str, &str)>,
         note: impl FnOnce(&str),
     ) -> Result<String, Error> {
         let content = serde_json::to_string(&params)
@@ -2905,7 +2906,7 @@ impl NostrTransport {
             agent_pubkey.to_string()
         };
 
-        let event = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
+        let mut builder = EventBuilder::new(Kind::Custom(KIND_LEDGER_REQUEST), &content)
             .tag(Tag::custom(
                 TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::P)),
                 [p_tag_value.as_str()],
@@ -2914,7 +2915,16 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_REQ),
                 [ledger_id],
             ))
-            .tag(Tag::custom(TagKind::custom("action"), [action]))
+            .tag(Tag::custom(TagKind::custom("action"), [action]));
+        if let Some((account_xonly, attestation_sig)) = subkey_credential {
+            builder = builder
+                .tag(Tag::custom(
+                    TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::V)),
+                    [account_xonly],
+                ))
+                .tag(Tag::custom(TagKind::custom("va"), [attestation_sig]));
+        }
+        let event = builder
             .sign_with_keys(&self.keys)
             .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
 
@@ -3861,9 +3871,17 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_REQ),
                 [ledger_id],
             ))
-            .tag(Tag::custom(TagKind::custom("member"), [member_pubkey_hex]))
-            .sign_with_keys(&self.keys)
-            .map_err(|e| Error::Nostr(format!("Failed to sign reveal event: {}", e)))?;
+            .tag(Tag::custom(TagKind::custom("member"), [member_pubkey_hex]));
+        // Under the member's own key where it is ours: whoever looks for it among a stranger's asks
+        // for it by that name.
+        let own = member_pubkey_hex.get(2..) == Some(&self.operator_author_pubkey()?.to_hex());
+        let event = if own {
+            self.sign_as_operator(event).await?
+        } else {
+            event
+                .sign_with_keys(&self.keys)
+                .map_err(|e| Error::Nostr(format!("Failed to sign reveal event: {}", e)))?
+        };
 
         let event_id = event.id.to_hex();
 
@@ -3882,6 +3900,41 @@ impl NostrTransport {
         Ok(event_id)
     }
 
+    /// The stored events matching `base`: everyone's, newest first, as far as a bounded read goes, then
+    /// those of each of `parties` by its name (x-only hex), since anyone can publish under a ledger's
+    /// tag and a relay gives its newest few hundred. And whether nothing of the parties' can be missing.
+    async fn read_with_parties(&self, base: Filter, parties: &[String]) -> (Vec<Event>, bool) {
+        let client = self.fetch_client();
+        let (mut events, mut whole) = match read_whole(client, &base, 2_000, 8_000_000).await {
+            Ok(r) => (r.events, r.finished),
+            Err(e) => {
+                tracing::debug!("{e}");
+                (Vec::new(), false)
+            }
+        };
+        if !whole && !parties.is_empty() {
+            whole = true;
+            let mut seen: std::collections::HashSet<_> = events.iter().map(|e| e.id).collect();
+            for p in parties {
+                let Ok(author) = p.parse::<nostr_sdk::PublicKey>() else {
+                    continue;
+                };
+                let theirs = base.clone().author(author);
+                match read_whole(client, &theirs, 2_000, 8_000_000).await {
+                    Ok(r) => {
+                        whole &= r.finished;
+                        events.extend(r.events.into_iter().filter(|e| seen.insert(e.id)));
+                    }
+                    Err(e) => {
+                        tracing::debug!("{e}");
+                        whole = false;
+                    }
+                }
+            }
+        }
+        (events, whole)
+    }
+
     /// Fetch all custody-lottery reveals for a given ledger: those tagged
     /// `d` with the ledger tag and those tagged `l` with the full id
     /// (cl-deposits), de-duplicated by event.
@@ -3891,24 +3944,20 @@ impl NostrTransport {
     /// against its `member_pubkey`, or match each preimage to a
     /// participant's commitment hash, before passing the preimages to
     /// `LotteryOutput::calculate_winner`.
+    /// Each of `parties` (x-only hex) is asked for by name where there are too many to read.
     pub async fn fetch_custody_lottery_reveals(
         &self,
         ledger_id: &str,
+        parties: &[String],
     ) -> Result<Vec<CustodyLotteryReveal>, Error> {
-        let filters = vec![
-            Filter::new()
-                .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
-                .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]),
-            Filter::new()
-                .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
-                .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
-        ];
-
-        let events = self
-            .client
-            .fetch_events(filters, Some(std::time::Duration::from_secs(10)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch reveals: {}", e)))?;
+        // every version of either implementation tags `l`
+        let base = Filter::new()
+            .kind(Kind::Custom(KIND_CUSTODY_LOTTERY_REVEAL))
+            .custom_tag(TAG_LEDGER_REQ, [ledger_id]);
+        let (events, whole) = self.read_with_parties(base, parties).await;
+        if events.is_empty() && !whole {
+            return Err(Error::Nostr("the reveals were not read to the end".to_string()));
+        }
 
         let mut reveals = Vec::new();
         for event in events.iter() {
@@ -3928,19 +3977,13 @@ impl NostrTransport {
     /// The signed rotations published for `ledger_id` (Kind 9107, DEP-03
     /// §"Rotation ordering"), as transaction hex, by anyone.
     pub async fn fetch_rotation_txs(&self, ledger_id: &str) -> Result<Vec<String>, Error> {
-        let filters = vec![
-            Filter::new()
-                .kind(Kind::Custom(KIND_ROTATION_TX))
-                .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]),
-            Filter::new()
-                .kind(Kind::Custom(KIND_ROTATION_TX))
-                .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
-        ];
-        let events = self
-            .client
-            .fetch_events(filters, Some(std::time::Duration::from_secs(10)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch rotations: {}", e)))?;
+        let base = Filter::new()
+            .kind(Kind::Custom(KIND_ROTATION_TX))
+            .custom_tag(TAG_LEDGER_REQ, [ledger_id]);
+        let (events, whole) = self.read_with_parties(base, &[]).await;
+        if events.is_empty() && !whole {
+            return Err(Error::Nostr("the rotations were not read to the end".to_string()));
+        }
         Ok(events
             .iter()
             .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.content).ok())
@@ -4728,21 +4771,19 @@ impl NostrTransport {
     /// de-duplicated, whoever mirrored it. An ad outlives a confiscation, so
     /// a listed ledger may since have moved to a new custodian; a fraud
     /// proof's receivers check the current operator before acting.
+    /// And whether those the operator itself advertises are all among them.
     pub async fn fetch_ledger_ids_operated_by(
         &self,
         operator_pubkey_hex: &str,
-    ) -> Result<Vec<String>, Error> {
-        let filter = Filter::new()
+    ) -> Result<(Vec<String>, bool), Error> {
+        let base = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_ADVERTISE))
             .custom_tag(
                 SingleLetterTag::lowercase(Alphabet::O),
                 [operator_pubkey_hex],
             );
-        let events = self
-            .client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch advertisements: {}", e)))?;
+        let own = operator_pubkey_hex.get(2..).unwrap_or_default().to_string();
+        let (events, whole) = self.read_with_parties(base, &[own]).await;
         let mut ids: Vec<String> = Vec::new();
         for event in events.iter() {
             let d = event.tags.iter().find_map(|t| {
@@ -4757,7 +4798,7 @@ impl NostrTransport {
                 }
             }
         }
-        Ok(ids)
+        Ok((ids, whole))
     }
 
     /// Fetch agent service advertisements (Kind 39102)

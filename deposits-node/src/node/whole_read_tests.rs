@@ -425,3 +425,76 @@ async fn our_own_updates_are_published_under_our_operator_key() {
     assert_eq!(got(all.clone()).await, 3);
     assert_eq!(got(all.author(own)).await, 2, "ours, and not the other's");
 }
+
+/// Anyone can publish under a ledger's id, or say a ledger is somebody's. It hides neither the reveal
+/// the winner of a lottery needs (or an honest participant loses its share) nor a ledger its operator
+/// advertises (or no proof reaches it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_hide_neither_a_reveal_nor_an_operators_ledger() {
+    use super::test_net::{cap, give};
+    let l = "ab".repeat(32);
+    let net = TestNet::new(100).await;
+    let m = net.node(10).await;
+    let (member, stranger) = (net.node(12).await.kp, Keys::generate());
+    let compressed = member.public_key().to_string();
+    let reveal = |p: &str| {
+        serde_json::json!({"member_pubkey": compressed, "ledger_id": l, "preimage_hex": p,
+            "signature": ""})
+        .to_string()
+    };
+    let keys = Keys::new(member.secret_key().into());
+    let ad = |keys: &Keys, of: String, at: u64| {
+        EventBuilder::new(Kind::Custom(39100), "{}")
+            .tag(Tag::parse(["o", &compressed]).unwrap())
+            .tag(Tag::parse(["d", &of]).unwrap())
+            .custom_created_at(at.into())
+            .sign_with_keys(keys)
+            .unwrap()
+    };
+    let mut held = vec![
+        dated(&keys, 9106, &l, 0, 1_000, reveal("01")),
+        ad(&keys, l.clone(), 1_000),
+    ];
+    for i in 0..2_500u64 {
+        held.push(dated(&stranger, 9106, &l, 0, 5_000 + i, reveal("02")));
+        held.push(ad(&stranger, format!("{i:064x}"), 5_000 + i));
+    }
+    give(&net.relay, held);
+    cap(&net.relay, 500);
+    let us = [member.x_only_public_key().0.to_string()];
+    let got = m.node.nostr.fetch_custody_lottery_reveals(&l, &us).await.unwrap();
+    assert!(got.iter().any(|r| r.preimage_hex == "01"), "{}", got.len());
+    let (ids, whole) = m.node.nostr.fetch_ledger_ids_operated_by(&compressed).await.unwrap();
+    assert!(ids.contains(&l), "{}", ids.len());
+    assert!(whole, "the strangers' hold nothing off");
+}
+
+/// A reveal of ours is under our operator key, the name it is asked for by, also where the daemon talks
+/// under another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_reveal_is_published_under_our_operator_key() {
+    let net = TestNet::new(100).await;
+    let (n, l) = (net.node(10).await, "ab".repeat(32));
+    let messaging = bitcoin::secp256k1::SecretKey::from_slice(&[0x5a; 32]).unwrap();
+    let nostr = crate::nostr::NostrTransportBuilder::new(messaging)
+        .relay(&net.relay)
+        .build()
+        .await
+        .unwrap();
+    nostr.set_signer(std::sync::Arc::new(deposits_signer_api::LocalSigner::new(
+        n.kp.secret_key(),
+    )));
+    let us = n.kp.public_key().to_string();
+    nostr.publish_signed_custody_lottery_reveal(&l, &[1], &us, &[0; 64]).await.unwrap();
+    let own = Keys::new(n.kp.secret_key().into()).public_key();
+    let f = Filter::new().kind(Kind::Custom(9106)).author(own);
+    for _ in 0..50 {
+        let wait = Some(std::time::Duration::from_secs(5));
+        let got = n.node.nostr.fetch_client().fetch_events(vec![f.clone()], wait).await.unwrap();
+        if got.len() == 1 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("none under the operator's key");
+}

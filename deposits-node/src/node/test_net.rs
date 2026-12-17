@@ -799,9 +799,44 @@ impl TestNet {
         }
     }
 
+    /// [`Self::node`], its key held by a signer of its own, as a `deposits-signer` process holds it:
+    /// with the signer's memory on disk, so that the same call again is both of them restarted.
+    pub async fn node_with_signer(&self, seed: u8) -> TestNode {
+        use deposits_signer::{policy::SeqPolicy, server};
+        let mut config = self.config(seed);
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let secp = Secp256k1::new();
+        let daemon = Node::load_or_init_transport_secret(&config.data_dir).unwrap();
+        let transport = Keypair::from_seckey_slice(&secp, &[0x77; 32]).unwrap();
+        let ctx = Arc::new(server::ServerCtx {
+            transport,
+            allowlist: vec![daemon.public_key(&secp)],
+            signer: Arc::new(deposits_signer_api::LocalSigner::random()),
+            seed: Some(config.seed),
+            policy: Arc::new(SeqPolicy::load(config.data_dir.join("anti_equivocation.json")).unwrap()),
+        });
+        let socket_path = config.data_dir.join("signer.sock");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let ctx = ctx.clone();
+                tokio::spawn(async move { server::serve_connection(&mut stream, &ctx).await });
+            }
+        });
+        config.signer = Some(crate::node::RemoteSignerConfig {
+            socket_path,
+            signer_pubkey: transport.public_key(),
+        });
+        self.node_of(config).await
+    }
+
     /// A node of this net, listening.
     pub async fn node(&self, seed: u8) -> TestNode {
-        let config = self.config(seed);
+        self.node_of(self.config(seed)).await
+    }
+
+    async fn node_of(&self, config: NodeConfig) -> TestNode {
         std::fs::create_dir_all(&config.data_dir).unwrap();
         let secret = crate::node_cli::derive_operator_secret(&config.seed, config.network).unwrap();
         let node = Arc::new(Node::new(config).await.unwrap());
@@ -875,6 +910,16 @@ impl TestNode {
             .insert(id.clone(), Arc::new(RwLock::new(l)));
         self.node.handler.persist_ledger_to_disk(&id).unwrap();
         self.node.ensure_actor_for(&id);
+    }
+
+    /// `id` as a ledger longer than the in-memory history is held: its last update in memory, all
+    /// of it in the log.
+    pub fn keep_only_the_newest(&self, id: &str) {
+        let l = self.node.handler.ledgers.lock().unwrap()[id].clone();
+        let mut l = l.write().unwrap();
+        let cut = l.history.len() - 1;
+        l.drop_history(cut);
+        assert_ne!(l.history[0].sequence_number, 0);
     }
 
     pub fn ledger(&self, id: &str) -> Ledger {

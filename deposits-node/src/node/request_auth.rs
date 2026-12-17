@@ -18,6 +18,9 @@ pub(crate) enum Caller {
     OperatorKey,
     /// The operator of the ledger the request names: its key, or one it attests (`v`/`va`).
     LedgerOperator,
+    /// The same, judged by the handler once our replica has caught up: after a custody change the
+    /// request may be what brings us the custodian (`process_cosign_request`).
+    UpdatesOperator,
     /// Anyone: the operation inside carries its depositor's authorisation, bound to the deposit
     /// and to one use, and every cosigner checks it.
     Depositor,
@@ -77,9 +80,8 @@ pub(crate) const REQUESTS: &[(&str, Caller, About)] = {
         ("liquidity_pause", Admin, Node),
         ("liquidity_resume", Admin, Node),
         ("liquidity_remove", Admin, Node),
-        // An operator asking its quorum. A cosigned update carries the operator's signature; an
-        // offer and an invoice carry nothing of its, so there the asker has to be the operator.
-        ("cosign_update", Evidence, Cosigned),
+        // An operator asking its quorum.
+        ("cosign_update", UpdatesOperator, Cosigned),
         ("cosign_offer", LedgerOperator, Cosigned),
         ("cosign_invoice", LedgerOperator, Cosigned),
         ("consent_request", Evidence, Operated),
@@ -204,7 +206,9 @@ impl Node {
                 }
             }
             Caller::LedgerOperator => return self.check_asked_by_operator(request),
-            Caller::Depositor | Caller::Evidence | Caller::Anyone => return Ok(()),
+            Caller::UpdatesOperator | Caller::Depositor | Caller::Evidence | Caller::Anyone => {
+                return Ok(())
+            }
         }
         self.take_authorized(request)
     }
@@ -256,7 +260,7 @@ impl Node {
     /// DEP-10: a member signs an offer or an invoice only at the request of the ledger's operator.
     /// Its signature is evidence of a debt: given to anyone, it lets them make the operator owe,
     /// or a wallet pay, an address of their own.
-    fn check_asked_by_operator(&self, request: &LedgerRequest) -> Result<(), String> {
+    pub(crate) fn check_asked_by_operator(&self, request: &LedgerRequest) -> Result<(), String> {
         let operator = self
             .operator_of_cosigned(&request.ledger_id)
             .ok_or("not a quorum member")?;

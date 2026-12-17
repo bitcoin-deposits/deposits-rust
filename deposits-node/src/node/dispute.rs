@@ -1453,7 +1453,7 @@ impl Node {
             let _ = self.nostr.broadcast_ledger_update_at(u, None).await;
         }
         updates.extend(unpublished);
-        let Some((seq, hash)) = dispute_readings(&updates, None, None, self.tip())
+        let Some((seq, hash)) = dispute_readings(&updates, None, self.tip(), self.tip())
             .ok()
             .and_then(|r| r.into_iter().next())
             .filter(|r| r.supported && r.fork.0 > lvs)
@@ -2534,7 +2534,8 @@ impl Node {
         // Our durable Kind 9106 reveal (the request below is ephemeral and
         // a relay that drops ephemerals never returns it).
         let our_member = hex::encode(self.node_id.serialize());
-        if let Ok(reveals) = self.nostr.fetch_custody_lottery_reveals(ledger_id).await {
+        let us = [self.node_id.x_only_public_key().0.to_string()];
+        if let Ok(reveals) = self.nostr.fetch_custody_lottery_reveals(ledger_id, &us).await {
             if reveals.iter().any(|r| {
                 r.member_pubkey == our_member
                     && this_dispute.as_ref().is_none_or(|p| {
@@ -3811,16 +3812,25 @@ impl Node {
             .custom_tag(
                 deposits_nostr::TAG_LEDGER_ID,
                 [deposits_nostr::ledger_tag(ledger_id)],
-            )
-            .limit(200);
-        let Ok(events) = self
-            .nostr
-            .fetch_client()
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
-            .await
-        else {
-            return Vec::new();
-        };
+            );
+        // Anyone may have proved one, so there is no name to ask for.
+        let events =
+            match deposits_nostr::read_whole(self.nostr.fetch_client(), &filter, 10_000, 32_000_000).await {
+                Ok(r) => {
+                    if !r.finished {
+                        tracing::warn!(
+                            "more fraud proofs on {}... than we read: an uncredited payment proved there may \
+                             be missing from our claim",
+                            &ledger_id[..16.min(ledger_id.len())]
+                        );
+                    }
+                    r.events
+                }
+                Err(e) => {
+                    tracing::warn!("{e}");
+                    return Vec::new();
+                }
+            };
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut seen: Vec<(String, u32)> = Vec::new();
         for e in events.iter() {
@@ -3907,6 +3917,28 @@ impl Node {
         None
     }
 
+    /// What fault the relays hold evidence of, for the shape of a confiscation under a ruleset whose
+    /// entries need no grounds: a Kind 9101 proof, else what the ledger's own updates show. A builder
+    /// and a voter ask for the same, in the same order, or they would build different shapes.
+    pub(crate) async fn fault_evidence(
+        &self,
+        ledger_id: &str,
+    ) -> Option<deposits_core::fraud::FraudProofType> {
+        if let Some(fault) = self.fetch_fraud_proof_type_for_ledger(ledger_id).await {
+            return Some(fault);
+        }
+        if let Some(fault) = self.fetch_quorum_expired_inline_evidence(ledger_id).await {
+            return Some(fault);
+        }
+        if let Some(fault) = self.fetch_equivocation_inline_evidence(ledger_id).await {
+            return Some(fault);
+        }
+        if let Some(fault) = (self.fetch_non_conforming_cosig_inline_evidence(ledger_id)).await {
+            return Some(fault);
+        }
+        self.fetch_non_conforming_update_inline_evidence(ledger_id).await
+    }
+
     /// Fallback evidence path for the QuorumExpired-in-DisputeEnter
     /// scheme: a deadline-miss dispute is not embedded into a kind:9101
     /// `FraudBroadcast` (the embedding step needs cosigning, which an
@@ -3940,8 +3972,11 @@ impl Node {
         //    — both main-chain (operator-authored) and fork-branch
         //    (disputant-authored). Paginated; bloated forks
         //    overflow a single 500-event window.
-        let mut updates: Vec<SignedLedgerUpdate> =
-            self.fetch_evidence_updates(ledger_id).await;
+        //    Read whole, its members' by name, and the chain from our own
+        //    replica: a flood hid both from a read that gave up after four
+        //    pages of nothing, and no voter signed (found 2026-12-17).
+        let whole = self.fetch_dispute_whole(ledger_id).await.ok()?;
+        let mut updates: Vec<SignedLedgerUpdate> = self.with_held(ledger_id, whole);
         if updates.is_empty() {
             return None;
         }
@@ -3952,6 +3987,16 @@ impl Node {
         //    extends it). A custodian that has seated no quorum has none.
         let custody = deposits_core::custody::Custody::of(&updates)?;
         let ledger_quorum_expiry = super::armers::governing_expiry_at(&updates, u64::MAX)?;
+
+        // The fork point of the dispute as builders and voters read it. The operator's own last update
+        // was taken for it, and one that nobody cosigned left every entry stale: no voter signed
+        // (found 2026-12-17).
+        use deposits_core::fork_support::dispute_readings;
+        let fork_point = dispute_readings(&updates, None, self.tip(), self.tip())
+            .ok()?
+            .first()?
+            .fork
+            .0;
 
         // 3. Build a block oracle that consults our own wallet's
         //    chain view — same pattern as the inbound DisputeEnter
@@ -3981,20 +4026,18 @@ impl Node {
             if reason != "quorum_expired" || last_valid_sequence < custody.start() {
                 continue;
             }
-            // Find the main-chain tip sequence to satisfy validate_*'s fork-point
-            // predicate.
-            let main_tip_seq = updates
-                .iter()
-                .filter(|u| custody.on_chain(u))
-                .map(|u| u.sequence_number)
-                .max()
-                .unwrap_or(0);
+            // The ledger may have gone on since a member entered, by an update the quorum stands
+            // behind or by one the operator signed alone; whether an entry still counts is for the
+            // dispute's reading, and one past its fork point names nothing.
+            if last_valid_sequence > fork_point {
+                continue;
+            }
             if deposits_core::operation_validation::validate_dispute_enter_quorum_expired(
                 &hash,
                 height,
                 last_valid_sequence,
                 ledger_quorum_expiry,
-                main_tip_seq,
+                last_valid_sequence,
                 oracle,
             )
             .is_ok()
@@ -4699,10 +4742,11 @@ impl Node {
             // fails are excluded from the lottery rather than stalling it.
             let armer_set: super::armers::ArmerSet;
             let participants: Vec<LotteryParticipant> =
-                match super::armers::eligible_armers_grounded(
+                match super::armers::eligible_armers_grounded_at(
                     &*self.wallet.chain_backend(),
                     &paginated_updates,
                     None,
+                    self.tip(),
                     &grounds,
                 ) {
                     Ok(set) if !set.participants.is_empty() => {
@@ -4836,19 +4880,6 @@ impl Node {
                 quorum_members.len() + 1,
                 deposits_core::tapscript_reserves::CONFISCATION_DEFAULT_FEERATE_SAT_VB,
             );
-            let proof_type = match self.fetch_fraud_proof_type_for_ledger(&ledger_id).await {
-                Some(pt) => Some(pt),
-                None => match self.fetch_quorum_expired_inline_evidence(&ledger_id).await {
-                    Some(pt) => Some(pt),
-                    None => match self.fetch_equivocation_inline_evidence(&ledger_id).await {
-                        Some(pt) => Some(pt),
-                        None => {
-                            self.fetch_non_conforming_cosig_inline_evidence(&ledger_id)
-                                .await
-                        }
-                    },
-                },
-            };
             let is_respectful = match grounds.respectful() {
                 // DEP-03 §Grounded arms: the shape from the grounded DisputeEnters alone.
                 Some(Ok(r)) => r,
@@ -4856,7 +4887,8 @@ impl Node {
                     tracing::info!("Confiscation of {}: {}; waiting", ledger_prefix, e);
                     continue;
                 }
-                None => proof_type.map(|pt| pt.is_respectful()).unwrap_or(false),
+                None => (self.fault_evidence(&ledger_id).await)
+                    .is_some_and(|fault| fault.is_respectful()),
             };
 
             // DEP-06: the state at the dispute's fork point, as the judge replays it; our own
