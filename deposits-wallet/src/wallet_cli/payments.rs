@@ -720,7 +720,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     // TransferLock. Fail fast with a message that points the user at the HTLC fallback.
     if use_ptlc {
         for (which, ledger_id) in [("source", from_ledger), ("destination", to_ledger)] {
-            let ad = op_ads.iter().find(|a| a.ledger_id == ledger_id).ok_or_else(|| {
+            let ad = super::operator_ad(&transport, ledger_id).await?.ok_or_else(|| {
                 format!(
                     "--ptlc requires advertised capabilities, but no Kind 39100 ad found for {} ledger {}",
                     which,

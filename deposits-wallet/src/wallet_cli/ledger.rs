@@ -219,38 +219,22 @@ async fn find_ledger_id(
     client: &Client,
     prefix: &str,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    // Fetch all updates to find matching ledger_id.
-    let filter = Filter::new().kind(Kind::Custom(KIND_LEDGER_UPDATE));
-    let events = fetch_all_events_paginated(client, filter).await?;
-
-    for event in events {
-        // The `TAG_LEDGER_ID` tag is only a 16-hex *prefix* (relay-filterable),
-        // so a full 64-hex ledger_id would never `starts_with` it. The full id
-        // lives in the event's TLV content — decode it and match the caller's
-        // prefix (which may itself be a full 64-hex id) against the full id.
-        // Falls back to the tag prefix for a truncated caller prefix that the
-        // tag can still satisfy.
-        if let Ok(tlv_bytes) = BASE64.decode(&event.content) {
-            if let Ok(update) = SignedLedgerUpdate::tlv_decode(&tlv_bytes) {
-                let full = update.ledger_id_hex();
-                if full.starts_with(prefix) || prefix.starts_with(&full) {
-                    return Ok(Some(full));
-                }
-            }
-        }
-        if let Some(lid) = event.tags.iter().find_map(|tag| {
-            if tag.kind() == TagKind::SingleLetter(TAG_LEDGER_ID) {
-                tag.content().map(|s| s.to_string())
-            } else {
-                None
-            }
-        }) {
-            if lid.starts_with(prefix) || prefix.starts_with(&lid) {
-                return Ok(Some(lid));
-            }
-        }
+    // A whole id needs no looking up, and what anybody tagged cannot change it.
+    if prefix.len() == 64 {
+        return Ok(Some(prefix.to_lowercase()));
     }
-    Ok(None)
+    let mut filter = Filter::new().kind(Kind::Custom(KIND_LEDGER_UPDATE));
+    if prefix.len() >= 16 {
+        filter = filter.custom_tag(TAG_LEDGER_ID, [ledger_tag(prefix)]);
+    }
+    let events = fetch_all_events_paginated(client, filter).await?;
+    // The tag holds 16 digits of it only; the whole id is in the update.
+    let ids = events
+        .iter()
+        .filter_map(|e| BASE64.decode(&e.content).ok())
+        .filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok())
+        .map(|u| u.ledger_id_hex());
+    Ok(super::the_one_ledger(ids, prefix)?)
 }
 
 /// Show all updates for a specific ledger

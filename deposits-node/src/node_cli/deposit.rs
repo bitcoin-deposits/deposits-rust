@@ -109,19 +109,9 @@ async fn deposit_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     // Sync wallet to get current block height
     node.sync_wallet()?;
 
-    // Fetch the advertisement to get fee structure
-    let relay_url = config
-        .relays
-        .first()
-        .ok_or("No relay configured. Use --relay <url>")?
-        .clone();
-    let secret_key = super::derive_operator_secret(&config.seed, config.network)?;
-    let transport = NostrTransportBuilder::new(secret_key)
-        .relay(&relay_url)
-        .build()
-        .await?;
-
-    let fees = match transport.fetch_ledger_advertisement(ledger_id).await? {
+    // The fees of our own advertisement: the newest by anyone may be a stranger's, and the offer
+    // signs them.
+    let fees = match node.nostr.fetch_own_ledger_advertisement(ledger_id).await? {
         Some(ad) => {
             let fee_struct = ad.to_fee_structure();
             println!("  Using fees from advertisement:");
