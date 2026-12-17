@@ -98,6 +98,31 @@ async fn who_lacks_an_arm_is_sent_it() {
     }
 }
 
+/// A member left behind enters again, and the relays keep that from the builder, which would draw
+/// without it from the same fork point. A voter sends it. The arm window ends where it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_entered_again_unseen_is_in_the_next_proposal() {
+    let s = Spread::new().await;
+    for (i, lvs) in [(0, s.low), (1, s.tip), (2, s.tip)] {
+        s.dispute(i, lvs).await;
+    }
+    s.settle().await;
+    let first = chain_by(&s, 0).await;
+    let n = &s.ms[2].node;
+    let closes = n.arm_window_closes(&s.id, &n.fetch_settled_updates(&s.id).await);
+    assert!(closes.is_some());
+    s.ms[0].node.auto_rearm_disputes().await;
+    s.settle().await;
+    let mut again = chain_by(&s, 0).await;
+    again.retain(|u| first.iter().all(|f| f.chain_hash() != u.chain_hash()));
+    assert!(again.iter().any(|u| op_is(&u.message, 57)));
+    let after = n.arm_window_closes(&s.id, &n.fetch_settled_updates(&s.id).await);
+    assert_eq!(after, closes);
+    hide(&s, 1, &again);
+    s.mine(6);
+    all_three(&s, 1, 2).await;
+}
+
 /// One member signs two arms at one sequence, and shows the builder one and a voter the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_arms_of_one_member_hold_nobody_up() {
@@ -299,6 +324,9 @@ async fn a_later_round_after_a_flood_counts_every_arm() {
             Ok(LedgerOperation::DisputeArmed { rearm_round: Some(2), .. })
         )
     };
+    let before = s.ms[w].node.fetch_dispute_whole(&s.id).await.unwrap();
+    let closes = s.ms[w].node.arm_window_closes(&s.id, &before);
+    assert!(closes.is_some());
     let until = std::time::Instant::now() + Duration::from_secs(500);
     let (mut arms, mut proposed) = (Vec::new(), None);
     while proposed.is_none() && std::time::Instant::now() < until {
@@ -322,6 +350,11 @@ async fn a_later_round_after_a_flood_counts_every_arm() {
     let round2 = proposed.expect("the round is drawn");
     assert_eq!(arms.len(), 2);
     let ups = s.ms[w].node.fetch_dispute_whole(&s.id).await.unwrap();
+    assert_eq!(
+        s.ms[w].node.arm_window_closes(&s.id, &ups),
+        closes,
+        "an arm of a later round does not open the dispute's own window again"
+    );
     let named = (s.ms[w].node)
         .arm_manifests(&s.id, 2, &ups, Some(round2.compute_txid()))
         .await
