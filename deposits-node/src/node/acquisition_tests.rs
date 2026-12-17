@@ -1606,6 +1606,39 @@ async fn a_member_signs_no_other_spend_of_a_lapsed_vault() {
     says(ask(a, b, c, d).await, "has not lapsed");
 }
 
+/// The `ledger_sequence` of a request is anybody's word: one no ledger has is refused before anything
+/// is read, where 1 was added to it. The highest there is goes on into the checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_names_no_sequence_a_ledger_cannot_have() {
+    let w = World::new(4, 2_000_000_000, 49_000_000).await;
+    let m = &w.ms[0];
+    let own = hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id);
+    let no = Some("ledger_sequence is no sequence".to_string());
+    for (named, refused) in [
+        ("18446744073709551615", true),
+        ("1000000000000000000000000000000", true),
+        ("-1", true),
+        ("\"7\"", true),
+        ("18446744073709551614", false),
+        ("null", false),
+    ] {
+        let seq: serde_json::Value = serde_json::from_str(named).unwrap();
+        let consent = serde_json::json!({
+            "operator_pubkey": w.w.pk().to_string(),
+            "operator_ledger_id": w.id,
+            "ledger_sequence": seq,
+        });
+        let req = request("consent_request", &own, consent);
+        let (ok, _, e) = m.node.process_consent_request(&req).await;
+        assert_eq!(!ok && e == no, refused, "consent_request naming {named}: {e:?}");
+        let sign = serde_json::json!({"ledger_sequence": seq});
+        let req = request("acquisition_sign", &w.id, sign);
+        let (ok, _, e) = m.node.process_acquisition_sign_request(&req).await;
+        assert!(!ok);
+        assert_eq!(e == no, refused, "acquisition_sign naming {named}: {e:?}");
+    }
+}
+
 /// A stranger asking about one ledger again and again reads the relays for it once in a while.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_requests_do_not_each_read_the_relays() {
