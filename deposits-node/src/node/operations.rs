@@ -10,6 +10,12 @@ pub(crate) fn ledger_obligation_msats(state: &deposits_core::LedgerState) -> u64
     state.deposits.values().map(|d| d.balance).sum()
 }
 
+tokio::task_local! {
+    /// Set while this task is crediting what our offers were paid: the commits it makes are the
+    /// credits [`Node::offer_sign_limit`] waits for.
+    pub(crate) static CREDITING: ();
+}
+
 impl Node {
     /// Check if crediting `additional_msats` to `deposit_id` on `ledger_id` would
     /// exceed the per-deposit balance limit (MAX_DEPOSIT_BALANCE_MSATS).
@@ -137,6 +143,135 @@ impl Node {
         self.commit_operation_floored(ledger_id, None, build).await
     }
 
+    /// The greatest block_height we may sign on `ledger_id`, `None` when our offers set none. An
+    /// update dated `credit_terms` after a payment confirmed, by a ledger that has not credited it,
+    /// is the whole proof that it was left out (DEP-06 §The payment), whatever we were doing at
+    /// the time: blocks may come faster than our passes, and the first thing signed after them be
+    /// a wallet's transfer. So the earliest payment that may be uncredited sets the limit: one the
+    /// watch read and could not credit, or one in the first block it has not read that an offer
+    /// still open at it may have been paid in. `height` is the one about to be signed at: below
+    /// the least limit any terms give, the ledger's own are not looked up. Mirrors cl-deposits'
+    /// `offer-sign-limit`.
+    pub(crate) fn offer_sign_limit(&self, ledger_id: &str, height: u32) -> Option<u32> {
+        use bitcoin::hashes::Hash;
+        let offers: Vec<_> = self
+            .list_deposit_offers()
+            .into_iter()
+            .map(|(o, _)| o)
+            .filter(|o| o.ledger_id == ledger_id)
+            .collect();
+        if offers.is_empty()
+            || !self.wallet.chain_backend().reads_blocks()
+            || !self.is_operator_of_ledger(ledger_id)
+        {
+            return None;
+        }
+        let st = self.load_offer_watch();
+        let unread = offers
+            .iter()
+            .filter(|o| {
+                height <= o.deadline_block.saturating_add(Self::OFFER_WATCH_PAST_DEADLINE)
+                    || st.scanned.is_none_or(|s| s < o.deadline_block)
+            })
+            .filter_map(|o| {
+                let from = st
+                    .scanned
+                    .map_or(o.created_at_block, |s| o.created_at_block.max(s + 1));
+                (from <= o.deadline_block).then_some((from, o))
+            });
+        let credited = |p: &super::auto_tasks::OwedPayment| {
+            let Ok(txid) = p.txid.parse::<bitcoin::Txid>() else {
+                return false;
+            };
+            let ledger = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+            ledger.is_some_and(|l| {
+                l.read()
+                    .unwrap()
+                    .onchain_credit_seq(&txid.to_byte_array(), p.vout)
+                    .is_some()
+            })
+        };
+        let owed = st.owed.iter().filter_map(|p| {
+            let o = offers
+                .iter()
+                .find(|o| hex::encode(o.offer_id) == p.offer_id)?;
+            (!credited(p)).then_some((p.height, o))
+        });
+        // Only what would convict us: an offer we did not sign is no evidence (DEP-10), and one from
+        // before operators signed theirs, paid and never creditable, would stop us for nothing.
+        let mut at: Vec<_> = unread.chain(owed).collect();
+        at.sort_by_key(|(h, _)| *h);
+        let (first, _) = at.into_iter().find(|(_, o)| {
+            deposits_core::signature_utils::schnorr_verifies(
+                &o.operator_id,
+                &o.digest(),
+                &o.operator_signature,
+            )
+        })?;
+        // What was paid before we took custody is the residue's, whose own credits come first.
+        if self.older_than_custody(ledger_id, first) {
+            return None;
+        }
+        let limit =
+            |terms| (first + deposits_core::fraud::credit_terms(terms, self.deposit_depth())) - 1;
+        if height <= limit(0) {
+            return Some(limit(0));
+        }
+        let history = self.complete_ledger_history(ledger_id);
+        Some(limit(
+            deposits_core::fraud::governing_service_response_blocks(&history, u64::MAX),
+        ))
+    }
+
+    /// `ledger_id`'s whole history, as we hold it.
+    pub(crate) fn complete_ledger_history(
+        &self,
+        ledger_id: &str,
+    ) -> Vec<deposits_core::SignedLedgerUpdate> {
+        let held = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .get(ledger_id)
+                .map(|l| l.read().unwrap().history.clone())
+        };
+        held.map(|h| self.handler.complete_history(ledger_id, h))
+            .unwrap_or_default()
+    }
+
+    /// Credit what `ledger_id`'s offers were paid, when an update dated at our tip would leave a
+    /// payment out. Boxed: a credit is itself a commit.
+    fn credit_before_signing<'a>(
+        &'a self,
+        ledger_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if CREDITING.try_with(|_| ()).is_ok() {
+                return;
+            }
+            let late = || {
+                let tip = self.wallet.get_block_height().unwrap_or(0);
+                self.offer_sign_limit(ledger_id, tip)
+                    .is_some_and(|limit| tip > limit)
+            };
+            for _ in 0..200 {
+                if !late() {
+                    return;
+                }
+                // Our caller may hold the credit lock itself (an invoice's credit, the residue's):
+                // a pass would wait on it for ever. It is told "not yet", and the main loop's
+                // own pass credits the payment.
+                if self.credit_lock(ledger_id).try_lock().is_err() {
+                    return;
+                }
+                let before = self.load_offer_watch().scanned;
+                self.watch_offers(true).await;
+                if self.load_offer_watch().scanned == before {
+                    return;
+                }
+            }
+        })
+    }
+
     /// As [`Self::commit_operation_with`], with a DEP-06 answer floor `(keys, need)`: the update
     /// must also carry `need` valid cosignatures by `keys`, or nothing is committed (a rotating
     /// QuorumBegin, whose rungs it answers).
@@ -146,6 +281,8 @@ impl Node {
         tier_floor: Option<(Vec<bitcoin::secp256k1::XOnlyPublicKey>, usize)>,
         build: impl FnOnce([u8; 32]) -> Result<deposits_core::messages::LedgerOperation, Error>,
     ) -> Result<String, Error> {
+        // Before the lock: each credit takes it.
+        self.credit_before_signing(ledger_id).await;
         let _lock = self.acquire_staging_lock(ledger_id).await;
         let tip = {
             let ledgers = self.handler.ledgers.lock().unwrap();
@@ -155,9 +292,40 @@ impl Node {
                 .unwrap_or([0; 32])
         };
         let operation = build(tip)?;
+        // The offers we signed outlive the quorum that would have opened their deposits: no member
+        // is seated that takes less than we promise credits under.
+        if let deposits_core::messages::LedgerOperation::QuorumAddMember {
+            max_descriptor_bytes: Some(max),
+            ..
+        } = &operation
+        {
+            if (*max as usize) < Self::MAX_PROMISED_DESCRIPTOR_BYTES {
+                return Err(Error::Protocol(format!(
+                    "a member that takes descriptors of {max} bytes at most: we promise credits under {}",
+                    Self::MAX_PROMISED_DESCRIPTOR_BYTES
+                )));
+            }
+        }
 
         let block_height = self.wallet.get_block_height().unwrap_or(0);
         let block_hash = self.wallet.get_block_hash().unwrap_or([0u8; 32]);
+        // The quorum's own operations go through: past quorum_expiry no credit can be cosigned
+        // until a QuorumBegin is, so nothing else could ever be signed again. So do the credits.
+        use deposits_core::messages::LedgerOperation as Op;
+        let exempt = CREDITING.try_with(|_| ()).is_ok()
+            || matches!(
+                operation,
+                Op::QuorumAddMember { .. }
+                    | Op::QuorumRemoveMember { .. }
+                    | Op::QuorumBegin { .. }
+                    | Op::OnchainCredit { .. }
+                    | Op::MigrationCredit { .. }
+            );
+        let not_after = if exempt {
+            None
+        } else {
+            self.offer_sign_limit(ledger_id, block_height)
+        };
 
         // Lazy-spawn the actor if it doesn't exist yet. Several
         // request-handler paths (`QuorumJoin`, etc.) commit on a
@@ -182,6 +350,7 @@ impl Node {
                 block_height,
                 block_hash,
                 tier_floor,
+                not_after,
                 reply: tx,
             })
             .await

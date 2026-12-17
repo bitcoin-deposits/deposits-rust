@@ -1496,6 +1496,7 @@ impl DepositsHandler {
             history: updates,
             created_at,
             pre_quorum_begin: None,
+            credits_dropped: Default::default(),
             verified_checkpoint: Default::default(),
         };
 
@@ -2923,7 +2924,7 @@ impl DepositsHandler {
         let retain = Self::history_retain();
         let len = fresh.history.len();
         if len > retain {
-            fresh.history.drain(..len - retain);
+            fresh.drop_history(len - retain);
         }
         let arc = self
             .ledgers
@@ -3177,7 +3178,7 @@ impl DepositsHandler {
                 .take(len - retain)
                 .take_while(|u| u.sequence_number < written_below)
                 .count();
-            ledger.history.drain(..written);
+            ledger.drop_history(written);
         }
         ledger.history.len()
     }
