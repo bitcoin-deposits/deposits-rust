@@ -4081,7 +4081,7 @@ mod reimport_branch_tests {
     /// Red team (check-invalid-branch.sh): 20 deeper sibling branches, each validly self-signed
     /// by a STRANGER and starting with an ordinary (non-DisputeEnter) update, chained off the
     /// honest genesis. The walk linked them on previous_hash, each failed validation and cost an
-    /// exclusion, and 17 exhausted REIMPORT_MAX_EXCLUSIONS. With operator continuity none is a
+    /// exclusion, and 17 exhausted the 16 a walk allowed. With operator continuity none is a
     /// candidate: the valid chain comes back from the first walk, with no exclusion.
     #[test]
     fn stranger_branches_are_not_walked() {

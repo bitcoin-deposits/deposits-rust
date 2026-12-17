@@ -433,7 +433,7 @@ fn verified_chain_vector() {
     use deposits_core::TlvDecode;
     let v: serde_json::Value = serde_json::from_str(CHAIN_VECTOR).unwrap();
     let cases = v["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 10);
+    assert_eq!(cases.len(), 15);
     for c in cases {
         let updates: Vec<SignedLedgerUpdate> = c["updates"]
             .as_array()
@@ -545,16 +545,7 @@ async fn write_verified_chain_vector() {
     );
 
     // A member disputed and acquired the ledger (update_acceptance.json's `acquired`).
-    let ua: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/vectors/update_acceptance.json")).unwrap();
-    let acquired: Vec<SignedLedgerUpdate> = ua["chains"]["acquired"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| {
-            SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
-        })
-        .collect();
+    let acquired = acquired_chain();
     let acquired_id = acquired[0].ledger_id_hex();
     case(
         "a ledger a member disputed and acquired",
@@ -590,6 +581,9 @@ async fn write_verified_chain_vector() {
         &acquired_id,
         all,
     );
+    for (name, updates) in forged_custody(&net) {
+        case(name, &acquired_id, updates);
+    }
 
     let v = serde_json::json!({
         "_doc": "DEP-02 §Co-signing (What a replica takes; A reader without a replica): which of the updates published under a ledger's tag are the ledger. Shared cl-deposits / deposits-rust vector. Each case gives `updates` (TLV hex, in no particular order: everything a relay returned under the tag) and `ledger_id`. `verified` says whether a chain can be built from the LedgerOpen the id derives from; if so `chain` is the chain hashes of the best valid chain, oldest first, and `operator` who operates the ledger at its end. Every update on the chain is authentic, written by whoever could write it, cosigned at its tier's threshold, and applies; anything else under the tag is absent.",
@@ -707,14 +701,7 @@ async fn a_deposed_operator_that_goes_on_is_nobodys_operator() {
     use deposits_core::{signature_utils as sigs, TlvDecode};
     use deposits_wallet::wallet_cli::offer_vouched;
     let net = TestNet::new(100).await;
-    let ua: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/vectors/update_acceptance.json")).unwrap();
-    let acquired: Vec<SignedLedgerUpdate> = ua["chains"]["acquired"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
-        .collect();
+    let acquired = acquired_chain();
     let ops = super::test_net::ops(&acquired);
     let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
     let fork = ops.iter().position(enters).unwrap();
@@ -789,14 +776,7 @@ async fn a_deposed_operator_that_goes_on_is_nobodys_operator() {
 async fn a_strangers_enter_below_the_acquire_hides_it_from_nobody() {
     use deposits_core::TlvDecode;
     let net = TestNet::new(100).await;
-    let ua: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/vectors/update_acceptance.json")).unwrap();
-    let acquired: Vec<SignedLedgerUpdate> = ua["chains"]["acquired"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
-        .collect();
+    let acquired = acquired_chain();
     let ops = super::test_net::ops(&acquired);
     let enters = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeEnter { .. });
     let acquires = |o: &LedgerOperation| matches!(o, LedgerOperation::DisputeAcquire { .. });
@@ -831,6 +811,96 @@ async fn a_strangers_enter_below_the_acquire_hides_it_from_nobody() {
                 assert_eq!(who, winner, "{} cosigners, on seq {on}, by {seed}", by.len());
             }
         }
+    }
+}
+
+/// `update_acceptance.json`'s `acquired`: a ledger a member disputed and acquired.
+fn acquired_chain() -> Vec<SignedLedgerUpdate> {
+    use deposits_core::TlvDecode;
+    let ua: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/update_acceptance.json")).unwrap();
+    let chain = ua["chains"]["acquired"].as_array().unwrap();
+    let bytes = |h: &serde_json::Value| hex::decode(h.as_str().unwrap()).unwrap();
+    chain.iter().map(|h| SignedLedgerUpdate::tlv_decode(&bytes(h)).unwrap()).collect()
+}
+
+/// [`acquired_chain`] beside what its deposed operator goes on to write, longer and cosigned, and
+/// forged custody changes, one more than a reader used to step around: read first, so they win
+/// any tie. `(case, updates)`.
+fn forged_custody(net: &TestNet) -> Vec<(&'static str, Vec<SignedLedgerUpdate>)> {
+    const N: u8 = 66;
+    let acquired = acquired_chain();
+    let ops = super::test_net::ops(&acquired);
+    let pos = |f: fn(&LedgerOperation) -> bool| ops.iter().position(f).unwrap();
+    let fork = pos(|o| matches!(o, LedgerOperation::DisputeEnter { .. }));
+    let won = pos(|o| matches!(o, LedgerOperation::DisputeAcquire { .. }));
+    let (op, m) = (kp(OP), members());
+    let mut dead = funded(net);
+    dead.id = acquired[0].ledger_id;
+    dead.updates = acquired[..fork].to_vec();
+    for seed in 50..56 {
+        dead.push(&op, open(seed), 400, &[&m[0], &m[1]]);
+    }
+    let take = |by: &Keypair, n: u8| LedgerOperation::DisputeAcquire {
+        new_custodian: by.public_key(),
+        claim_txid: [n; 32],
+        new_reserves_address: "bcrt1qforged".into(),
+        confiscation_txid: Some([n; 32]),
+    };
+    let deposeds = |n: u8| -> Vec<SignedLedgerUpdate> {
+        let mut c = dead.clone();
+        let mut one = |i| {
+            c.push(&op, take(&op, i), 400, &[&m[0], &m[1]]);
+            c.updates.pop().unwrap()
+        };
+        (0..n).map(&mut one).collect()
+    };
+    // a stranger's whole dispute off `on`
+    let strangers = |on: &[SignedLedgerUpdate]| -> Vec<SignedLedgerUpdate> {
+        let custody = |n: u8| {
+            let (by, mut c) = (kp(120 + n), dead.clone());
+            c.updates = on.to_vec();
+            let mut enter = ops[fork].clone();
+            if let LedgerOperation::DisputeEnter { last_valid_sequence, .. } = &mut enter {
+                *last_valid_sequence = on.len() as u64 - 1;
+            }
+            c.push(&by, enter, 1100, &[]);
+            c.push(&by, ops[won - 1].clone(), 1100, &[]);
+            c.push(&by, take(&by, n), 1100, &[]);
+            c.updates.split_off(on.len())
+        };
+        (0..N).flat_map(custody).collect()
+    };
+    let beside = |mut forged: Vec<SignedLedgerUpdate>| {
+        forged.extend(dead.updates[fork..].iter().chain(&acquired).cloned());
+        forged
+    };
+    vec![
+        (
+            "its deposed operator goes on, cosigned, and signs itself a DisputeAcquire with no dispute",
+            beside(deposeds(1)),
+        ),
+        ("the same, 66 of them", beside(deposeds(N))),
+        (
+            "66 strangers' custody changes at the fork point of the member's",
+            beside(strangers(&acquired[..fork])),
+        ),
+        (
+            "66 strangers' custody changes on the member's fork, below its acquire",
+            beside(strangers(&acquired[..=fork])),
+        ),
+    ]
+}
+
+/// A forged custody change wins no reader, and neither do many: only a member of the disputed
+/// quorum can write one a reader without a chain view takes for the ledger's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forged_acquires_win_no_reader() {
+    let net = TestNet::new(100).await;
+    let acquired = acquired_chain();
+    for (name, updates) in forged_custody(&net) {
+        let v = verdict(&updates, &acquired[0].ledger_id_hex());
+        assert_eq!(v["chain"], serde_json::json!(acquired.iter().map(|u| hex::encode(u.chain_hash())).collect::<Vec<_>>()), "{name}");
     }
 }
 
