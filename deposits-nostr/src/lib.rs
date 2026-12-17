@@ -4327,10 +4327,12 @@ impl NostrTransport {
     }
 
     /// Get the timestamp of an existing advertisement for a ledger
+    /// Of our own ad: a stranger's, dated far ahead, would date ours where relays refuse it.
     async fn get_advertisement_timestamp(&self, ledger_id: &str) -> Option<u64> {
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_ADVERTISE))
             .custom_tag(TAG_LEDGER_ID, [ledger_id])
+            .author(self.operator_author_pubkey().ok()?)
             .limit(1);
 
         let events = self
@@ -4339,8 +4341,9 @@ impl NostrTransport {
             .await
             .ok()?;
 
-        // Extract timestamp from first event
-        events.first().map(|event| event.created_at.as_u64())
+        let own = self.operator_author_pubkey().ok()?;
+        let ours = events.iter().filter(|e| e.pubkey == own);
+        ours.map(|event| event.created_at.as_u64()).max()
     }
 
     /// Fetch all ledger advertisements for a network
@@ -4946,6 +4949,21 @@ impl NostrTransport {
             .collect();
         updates.sort_by_key(|u| u.sequence_number);
         Ok((updates, newest))
+    }
+
+    /// The ad we published for a ledger of ours: what an operator reads its own terms from, and
+    /// what it signs again. Never [`Self::fetch_ledger_advertisement`], which is the newest by
+    /// anyone: an operator signed a stranger's copy of its ad, with the stranger's delegate key,
+    /// fees and reserves address in it (found 2026-12-16).
+    pub async fn fetch_own_ledger_advertisement(
+        &self,
+        ledger_id: &str,
+    ) -> Result<Option<LedgerAdvertisement>, Error> {
+        if let Some(ad) = self.ad_cache.read().unwrap().get(ledger_id) {
+            return Ok(Some(ad.clone()));
+        }
+        self.fetch_ledger_advertisement_by(ledger_id, self.operator_author_pubkey()?)
+            .await
     }
 
     /// The newest advertisement of `ledger_id` that `author` itself signed. Anyone may publish

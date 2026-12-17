@@ -527,3 +527,40 @@ async fn a_strangers_custody_change_does_not_move_the_chain_read() {
     let hashes = |c: &[SignedLedgerUpdate]| c.iter().map(|u| u.chain_hash()).collect::<Vec<_>>();
     assert_eq!(hashes(&w.m.node.receiver_history(&id).await), hashes(&w.src.updates));
 }
+
+/// An operator signs its own ad again at every start. It took the newest ad anyone had published for
+/// its ledger and signed that, with the stranger's delegate key (whose answers wallets then take as the
+/// operator's), reserves address and fees in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_signs_no_strangers_ad_for_its_ledger() {
+    let net = TestNet::new(1010).await;
+    let mut n = net.node(1).await;
+    let c = with_vault(&net, &n.kp, "bcrt1qad", &seats(), 9000, RES, COL);
+    n.hold(&c);
+    n.start().await;
+    let (id, stranger) = (hex::encode(c.id), kp(88));
+    let by_anyone = |k: Keypair| crate::nostr::NostrTransport::new(k.secret_key(), vec![net.relay.clone()]);
+    let theirs = by_anyone(stranger).await.unwrap();
+    let mut ad = crate::nostr::LedgerAdvertisement::new(
+        id.clone(),
+        n.pk().to_string(),
+        "bcrt1qstranger".into(),
+        "regtest".into(),
+    );
+    ad.delegate_pubkey = hex::encode(stranger.public_key().serialize());
+    ad.deposit_fee_bps = 9_999;
+    ad.description = Some("pay here".into());
+    theirs.publish_ledger_advertisement(&ad).await.unwrap();
+
+    assert!(crate::node_cli::republish_ledger_advertisements(&n.node).await >= 1);
+
+    let author = nostr_sdk::PublicKey::from_slice(&n.pk().x_only_public_key().0.serialize()).unwrap();
+    let reader = by_anyone(kp(89)).await.unwrap();
+    let signed = reader.fetch_ledger_advertisement_by(&id, author).await.unwrap().unwrap();
+    let ours = n.node.nostr.delegate_pubkey().expect("a delegate key");
+    assert_eq!(signed.delegate_pubkey, hex::encode(ours.serialize()));
+    assert_eq!(signed.operator_pubkey, n.pk().to_string());
+    assert_ne!(signed.reserves_address, "bcrt1qstranger");
+    assert_ne!(signed.deposit_fee_bps, 9_999);
+    assert_eq!(signed.description, None);
+}
