@@ -2057,20 +2057,7 @@ fn offer_proof_of(
     let descriptor = format!("pk({})", kp(to).public_key());
     let deposit_id = deposits_core::compute_deposit_id(&descriptor);
     let ledger_id = hex::encode(c.id);
-    let digest = deposits_core::signature_utils::offer_cosign_signing_message(
-        &ledger_id,
-        &[3; 32],
-        &deposit_id,
-        &accused.public_key(),
-        &offered().to_string(),
-        600,
-        &[0xdd; 32],
-    );
-    let sig = bitcoin::secp256k1::Secp256k1::new().sign_schnorr_no_aux_rand(
-        &bitcoin::secp256k1::Message::from_digest(digest),
-        cosigner,
-    );
-    FraudProof {
+    let mut proof = FraudProof {
         proof_type: FraudProofType::UncreditedOnchainPayment,
         accused: accused.public_key().to_string(),
         ledger_id,
@@ -2081,17 +2068,22 @@ fn offer_proof_of(
             funding_address: offered().to_string(),
             accused_operator_pubkey: accused.public_key().to_string(),
             deadline_block: 600,
-            cosigner_pubkey: cosigner.public_key().to_string(),
+            cosigner_pubkey: String::new(),
             cosigner_ledger_hash: hex::encode([0xdd; 32]),
-            cosign_signature: hex::encode(sig.serialize()),
+            cosign_signature: String::new(),
             txid: hex::encode(txid),
             vout: 0,
             amount_sats: sats,
             confirmed_at_block_hash: super::test_net::FakeChain::hash_at(40),
             required_confirmations: 6,
             proof_sequence,
+            min_sats: None,
+            max_sats: None,
+            operator_signature: None,
         },
-    }
+    };
+    super::offer_evidence_tests::sign_offer_evidence(&mut proof, accused, cosigner, true);
+    proof
 }
 
 /// Publish `said`, until the relay holds `n` proofs.

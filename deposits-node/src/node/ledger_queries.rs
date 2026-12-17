@@ -1716,43 +1716,7 @@ impl Node {
         // The descriptor is the source of identity; deposit_id is its hash.
         let deposit_id = compute_deposit_id(descriptor);
 
-        // Get the signing message and compute offer ID
-        let signing_message = DepositOffer::signing_message(
-            &self.node_id,
-            ledger_id,
-            &deposit_id,
-            &funding_address_str,
-            max_amount_sats,
-            min_amount_sats,
-            deadline_block,
-        );
-        let offer_id = DepositOffer::compute_offer_id(&signing_message);
-
-        // Sign the offer through the Signer (digest construction stays in
-        // deposits-core; signing goes through the trait so RemoteSigner /
-        // anti-equivocation policy can intercept).
-        let offer_digest = deposits_core::signing::deposit_offer_signing_digest(
-            &self.node_id,
-            ledger_id,
-            &deposit_id,
-            &funding_address_str,
-            max_amount_sats,
-            min_amount_sats,
-            deadline_block,
-        );
-        let signature = self
-            .handler
-            .signer
-            .bip340_sign(
-                &deposits_signer_api::SignContext::no_ledger(
-                    deposits_signer_api::SigPurpose::DepositOffer,
-                ),
-                &offer_digest,
-            )
-            .map_err(|e| Error::Protocol(format!("Failed to sign offer: {}", e)))?;
-
-        // Create the offer
-        let offer = DepositOffer {
+        let mut offer = DepositOffer {
             operator_id: self.node_id,
             ledger_id: ledger_id.to_string(),
             deposit_id,
@@ -1762,16 +1726,28 @@ impl Node {
             min_amount_sats,
             deadline_block,
             created_at_block: current_block,
-            offer_id,
-            operator_signature: signature,
+            offer_id: rand::random(),
+            operator_signature: [0; 64],
             fees,
             transfer_fees: None,
         };
+        offer.operator_signature = self
+            .handler
+            .signer
+            .bip340_sign(
+                &deposits_signer_api::SignContext::no_ledger(
+                    deposits_signer_api::SigPurpose::DepositOffer,
+                ),
+                &offer.digest(),
+            )
+            .map_err(|e| Error::Protocol(format!("Failed to sign offer: {}", e)))?;
 
-        // Store the offer
+        // Stored, on disk too, before anyone sees our signature: with it any member we ever seat can
+        // cosign the offer, whether or not it answers us, and a payment to it is then owed (DEP-10
+        // §Completion).
         {
             let mut offers = self.deposit_offers.lock().unwrap();
-            offers.insert(offer_id, (offer.clone(), DepositOfferStatus::Pending));
+            offers.insert(offer.offer_id, (offer.clone(), DepositOfferStatus::Pending));
         }
 
         // Persist to disk
@@ -1779,7 +1755,7 @@ impl Node {
 
         tracing::info!(
             "Created deposit offer {} for {} sats to {}",
-            hex::encode(&offer_id[..8]),
+            hex::encode(&offer.offer_id[..8]),
             max_amount_sats,
             offer.funding_address
         );

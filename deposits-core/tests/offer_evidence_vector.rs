@@ -66,5 +66,90 @@ fn offer_evidence_matches_cl() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert_eq!(v["cases"].as_array().unwrap().len(), 62);
+    assert_eq!(v["cases"].as_array().unwrap().len(), 83);
+}
+
+/// DEP-06 §Recorded offers. `recorded_offers.json` is cl-deposits' file: the offers that convicted
+/// an operator before operators signed theirs convict still, and only because they are listed.
+#[test]
+fn recorded_offers_match_cl() {
+    use deposits_core::fraud::{check_offer_signatures, RECORDED_UNSIGNED_OFFERS};
+    let v: Value = serde_json::from_str(include_str!("vectors/recorded_offers.json")).unwrap();
+    let offers = v["offers"].as_array().unwrap();
+    let digests: Vec<&str> = offers.iter().map(|o| o["digest"].as_str().unwrap()).collect();
+    assert_eq!(digests, RECORDED_UNSIGNED_OFFERS);
+    for o in offers {
+        let proof: FraudProof = serde_json::from_value(o["proof"].clone()).unwrap();
+        let history: Vec<SignedLedgerUpdate> = v["histories"][&proof.ledger_id]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| {
+                SignedLedgerUpdate::tlv_decode(&hex::decode(u.as_str().unwrap()).unwrap()).unwrap()
+            })
+            .collect();
+        let FraudEvidence::UncreditedOnchain {
+            offer_id,
+            deposit_id,
+            funding_address,
+            accused_operator_pubkey,
+            deadline_block,
+            cosigner_ledger_hash,
+            ..
+        } = &proof.evidence
+        else {
+            panic!("not offer evidence")
+        };
+        let bytes = |h: &str| hex::decode(h).unwrap();
+        let digest = deposits_core::signature_utils::offer_cosign_signing_message(
+            &proof.ledger_id,
+            &bytes(offer_id).try_into().unwrap(),
+            &bytes(deposit_id).try_into().unwrap(),
+            &accused_operator_pubkey.parse().unwrap(),
+            funding_address,
+            *deadline_block,
+            &bytes(cosigner_ledger_hash).try_into().unwrap(),
+        );
+        assert_eq!(hex::encode(digest), o["digest"].as_str().unwrap());
+        let script = funding_address
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .unwrap()
+            .assume_checked()
+            .script_pubkey();
+        let paid = serde_json::json!({
+            "answer": "paid", "height": o["height"], "sats": o["sats"], "script": script.to_hex_string(),
+        });
+        let got = verify_uncredited_onchain(&proof, &history, &Says(&paid));
+        assert_eq!(got.ok(), o["sats"].as_u64());
+        // the same evidence of any other offer: one block longer, say, and cosigned again
+        let mut other = proof.clone();
+        let FraudEvidence::UncreditedOnchain {
+            deadline_block,
+            cosigner_pubkey,
+            cosign_signature,
+            ..
+        } = &mut other.evidence
+        else {
+            unreachable!()
+        };
+        *deadline_block += 1;
+        let digest = deposits_core::signature_utils::offer_cosign_signing_message(
+            &proof.ledger_id,
+            &bytes(offer_id).try_into().unwrap(),
+            &bytes(deposit_id).try_into().unwrap(),
+            &accused_operator_pubkey.parse().unwrap(),
+            funding_address,
+            *deadline_block,
+            &bytes(cosigner_ledger_hash).try_into().unwrap(),
+        );
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let key = bitcoin::secp256k1::Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+        *cosigner_pubkey = key.public_key().to_string();
+        let msg = bitcoin::secp256k1::Message::from_digest(digest);
+        *cosign_signature =
+            hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &key).serialize());
+        let e = check_offer_signatures(&other, false).unwrap_err();
+        assert!(e.contains("did not sign"), "{e}");
+        check_offer_signatures(&other, true).unwrap();
+    }
 }
