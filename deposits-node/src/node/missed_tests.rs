@@ -339,7 +339,7 @@ async fn a_read_the_relay_did_not_finish_confiscates_nothing() {
         s.dispute(i, s.tip).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    s.mine(1);
+    s.mine(6); // the arm window has closed
     // what it gives leaves out the arms the others signed: half a dispute passed for the whole
     stall(
         &s.net.relay,

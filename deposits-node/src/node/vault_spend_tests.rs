@@ -279,7 +279,7 @@ fn rotated_long_ago(
         ledger_id: "y".into(),
         membership_expires: 5000,
     };
-    w.chain.push(&kp(1), join, 200, &seats);
+    w.chain.push(&kp(1), join, 200, &[]); // the QuorumBegin promoted nobody: nobody is left to cosign
     w.m.hold(&w.chain);
     w.m.keep_only_the_newest(&hex::encode(w.chain.id));
     (tx, prevouts, seq, answer)

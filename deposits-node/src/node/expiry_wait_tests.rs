@@ -195,6 +195,61 @@ async fn a_prepared_spend_lets_the_operators_rotation_go_first() {
     assert!(s.taken().is_some());
 }
 
+/// The spend held ready for + 720 is built over the dispute as it stands a block before. The operator
+/// and the dishonest member date a quorum change at + 720, where its one cosignature is enough, and it
+/// enters on that: from that block on the dispute starts one update later. What was prepared is sent all
+/// the same, and a judge excuses it. The entry dated as it was signed, and as the change is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_dated_at_the_tier_moves_no_prepared_spend() {
+    const LAST: u32 = EXPIRY + 720;
+    for dated_as_the_change in [false, true] {
+        let s = Spread::new().await;
+        s.to(EXPIRY + 145);
+        s.honest().await;
+        assert!(s.entered(0) && s.entered(1));
+        let colluder = &s.ms[2].kp;
+        let mut beside = s.chain.clone();
+        let out = LedgerOperation::QuorumRemoveMember {
+            quorum_member: s.ms[0].pk(),
+            operator_signature: [0; 64],
+        };
+        beside.push(&kp(1), out, LAST, &[colluder]);
+        let enter = LedgerOperation::DisputeEnter {
+            last_valid_sequence: s.tip + 1,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        };
+        let at = if dated_as_the_change { LAST } else { s.net.chain.tip() };
+        beside.push(colluder, enter, at, &[]);
+        for u in &beside.updates[s.tip as usize + 1..] {
+            s.publish(&s.ms[2], u).await;
+        }
+        s.to(LAST - 1);
+        s.honest().await;
+        assert_eq!(s.taken(), None);
+        let ladder = ready(&s.ms[0], &s.id);
+        println!("as the change: {dated_as_the_change}: {} rungs ready", ladder.len());
+        assert!(!ladder.is_empty(), "as the change: {dated_as_the_change}");
+        s.to(LAST);
+        s.ms[0].node.send_prepared_confiscations().await;
+        let tx = s.taken().expect("sent with the block that opens the tier");
+        assert!(one_of(&ladder, &tx));
+        s.mine(1);
+        let h = s.net.chain.tip();
+        let judge = s.net.node(77).await;
+        let ups = judge.node.fetch_all_ledger_updates_paginated(&s.id).await;
+        let start = |closes| {
+            let r = deposits_core::fork_support::dispute_readings(&ups, None, Some(closes), None);
+            r.unwrap()[0].fork.0
+        };
+        assert_eq!((start(LAST - 1), start(h)), (s.tip, s.tip + 1));
+        assert!(s.excused(&judge, &tx, h).await, "as the change: {dated_as_the_change}");
+    }
+}
+
 /// Who wins when both sides look for the block equally often and send at once: a measurement.
 /// RUNS=100 cargo test -p deposits-node --lib -- race_at_one_signature --ignored --nocapture
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
