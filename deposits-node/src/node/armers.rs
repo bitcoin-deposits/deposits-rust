@@ -1422,6 +1422,11 @@ impl GroundsVerdicts {
         self
     }
 
+    /// Whether `key`'s is a stranger's ground not judged yet.
+    pub(crate) fn unjudged_stranger(&self, key: &PublicKey) -> bool {
+        self.strangers.contains(key) && matches!(self.by_key.get(key), Some((Verdict::Unknown, _)))
+    }
+
     /// These verdicts with the members' `Unknown` ones decided, once for each outcome that differs:
     /// the shape, and which members they accuse. Never one per way of judging them, which grows with
     /// the entries signed: at most 2 x 2^members, 256 for the largest quorum. In each, every entry

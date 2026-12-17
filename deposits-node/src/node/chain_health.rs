@@ -14,6 +14,7 @@ use crate::chain_backend::ChainState;
 const SILENT: Duration = Duration::from_secs(120);
 /// How old the newest block may be. Blocks come every ten minutes: one in e^18 waits is this long.
 const OLD_SECS: u64 = 3 * 3600;
+const FUTURE_SECS: u64 = 2 * 3600;
 
 /// Why the chain view is not to be judged by.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,21 +47,29 @@ pub(crate) fn chain_fault_of(
         return None;
     }
     if s.first_sync {
+        // It says so after a restart too, while its newest block is a day old; and a height far from a
+        // draft's refuses the draft by itself (DEP-02). So it does not stop cosigning.
         let b = s.blocks;
         return fault(
-            format!("bitcoind is still in its first sync, at block {b}"),
-            true,
-        );
-    }
-    let age = now.saturating_sub(s.tip_time?);
-    if age > OLD_SECS {
-        let (b, h) = (s.blocks, age as f64 / 3600.0);
-        return fault(
-            format!("bitcoind's newest block, {b}, is {h:.1} hours old"),
+            format!("bitcoind says it is in its first sync, at block {b}"),
             false,
         );
     }
-    None
+    let (b, at) = (s.blocks, s.tip_time?);
+    let hours = now.abs_diff(at) as f64 / 3600.0;
+    let why = match at > now {
+        // bitcoind takes no block more than two hours ahead of its clock
+        true if at - now > FUTURE_SECS => format!(
+            "bitcoind's newest block, {b}, is {hours:.1} hours in the future by this host's clock, \
+             which is wrong: whether the chain is old cannot be told"
+        ),
+        false if now - at > OLD_SECS => format!(
+            "bitcoind's newest block, {b}, is {hours:.1} hours old by this host's clock (no block was \
+             found since, bitcoind is stuck, or the clock is wrong)"
+        ),
+        _ => return None,
+    };
+    fault(why, false)
 }
 
 struct Asked {
@@ -123,6 +132,11 @@ impl super::Node {
     /// The fault of our chain view, if any, asked of at most every 20 s. Said at once, every ten minutes
     /// while it lasts, and when it is over.
     pub(crate) fn chain_fault(&self) -> Option<ChainFault> {
+        self.ask_chain_state();
+        self.chain_fault_known()
+    }
+
+    fn ask_chain_state(&self) {
         let now = Instant::now();
         let due = {
             let a = self.chain_health.asked.lock().unwrap();
@@ -139,6 +153,11 @@ impl super::Node {
                 }
             }
         }
+    }
+
+    /// [`Self::chain_fault`] as it was last asked: for a cosigner, who does not wait for the chain.
+    pub(crate) fn chain_fault_known(&self) -> Option<ChainFault> {
+        let now = Instant::now();
         let mut a = self.chain_health.asked.lock().unwrap();
         let unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -203,11 +222,11 @@ mod tests {
     #[test]
     fn an_old_or_syncing_chain_view_is_noticed() {
         let now = 1_800_000_000u64;
-        let st = |headers, first_sync, age: u64| ChainState {
+        let st = |headers, first_sync, age: i64| ChainState {
             blocks: 900,
             headers,
             first_sync,
-            tip_time: Some(now - age),
+            tip_time: Some(now.checked_add_signed(-age).unwrap()),
         };
         for (what, silent, regtest, state, want) in [
             ("at the tip", 0, false, st(900, false, 1200), None),
@@ -219,9 +238,17 @@ mod tests {
                 st(902, false, 30),
                 Some(true),
             ),
-            ("in its first sync", 0, false, st(900, true, 30), Some(true)),
+            (
+                "in its first sync",
+                0,
+                false,
+                st(900, true, 30),
+                Some(false),
+            ),
             ("stuck two hours", 0, false, st(900, false, 7200), None),
             ("stuck four", 0, false, st(900, false, 14400), Some(false)),
+            ("one hour ahead", 0, false, st(900, false, -3600), None),
+            ("a day ahead", 0, false, st(900, false, -86400), Some(false)),
             ("an idle regtest", 0, true, st(900, true, 999_999), None),
             ("a regtest behind", 0, true, st(1400, false, 0), Some(true)),
             ("silent a minute", 60, false, st(900, false, 0), None),

@@ -7,6 +7,7 @@
 //! `RELAY=dir` (a file of events per ledger, and needs.txt: each disputed ledger and those its
 //! proofs rest on), `TXS=file` ("block height hash" and "height txid hex" lines), `CHAIN=regtest|signet`, `ONLY=prefix,prefix` of ledger ids.
 
+use super::confiscation_rebuild::Asker;
 use super::test_net::TestNet;
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Transaction, Txid};
@@ -88,11 +89,11 @@ async fn recorded_spends() {
             let mut out = Vec::new();
             for (tx, h) in found {
                 // no verdict while the outcomes of unjudged grounds are being tried: ask again after
-                let mut ok = judge.node.confiscation_verdict(&id, tx, Some(*h)).await;
+                let mut ok = judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch).await;
                 for _ in 0..3 {
                     if ok.is_none() {
                         super::confiscation_rebuild::outcomes_judged().await;
-                        ok = judge.node.confiscation_verdict(&id, tx, Some(*h)).await;
+                        ok = judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch).await;
                     }
                 }
                 println!(

@@ -427,6 +427,8 @@ fn keep_newest<T, K: std::hash::Hash + Eq>(have: &mut Vec<T>, cap: usize, owner:
     });
 }
 
+use super::confiscation_rebuild::Asker;
+
 impl crate::Node {
     /// Scan the blocks that are now `VAULT_SPEND_GRACE_BLOCKS` deep for spends
     /// of any replicated ledger's vault, and report each theft found.
@@ -690,20 +692,6 @@ impl crate::Node {
                 if entry.challenge_update.is_none() {
                     entry.challenge_update = self.open_spend_challenge(&theft, &anchor).await;
                 }
-                let relay = self
-                    .fetch_ledger_updates_paginated_filtered(&theft.ledger_id, &[])
-                    .await;
-                let (answered, readable) = self.spend_answered_read(&theft, &anchor, relay).await;
-                if answered {
-                    tracing::info!(
-                        "the challenge of {}'s spend is answered; nothing to prove",
-                        key
-                    );
-                    self.verdict_reached(&format!("vault spend {key}"));
-                    self.owed_vault_spends.lock().unwrap().remove(&key);
-                    self.reported_vault_spends.lock().unwrap().insert(key);
-                    continue;
-                }
                 if let Some(cu) = entry.challenge_update.as_ref().and_then(|h| {
                     hex::decode(h)
                         .ok()
@@ -723,6 +711,27 @@ impl crate::Node {
                             lapsed = Some((entry.challenge_update.clone().unwrap(), b));
                         }
                     }
+                }
+                // At the lapse it is judged on what is published by then, not on an earlier pass's.
+                let asker = match lapsed {
+                    Some(_) => Asker::Lapse,
+                    None => Asker::Watch,
+                };
+                let relay = self
+                    .fetch_ledger_updates_paginated_filtered(&theft.ledger_id, &[])
+                    .await;
+                let (answered, readable) = self
+                    .spend_answered_read(&theft, &anchor, relay, asker)
+                    .await;
+                if answered {
+                    tracing::info!(
+                        "the challenge of {}'s spend is answered; nothing to prove",
+                        key
+                    );
+                    self.verdict_reached(&format!("vault spend {key}"));
+                    self.owed_vault_spends.lock().unwrap().remove(&key);
+                    self.reported_vault_spends.lock().unwrap().insert(key);
+                    continue;
                 }
                 // DEP-06: a lapse asserts that no answer exists, which only a judge that reads
                 // where answers go can say. One that cannot reaches no verdict and judges again
@@ -1032,7 +1041,9 @@ impl crate::Node {
         anchor: &[u8; 32],
         relay: Vec<SignedLedgerUpdate>,
     ) -> bool {
-        self.spend_answered_read(theft, anchor, relay).await.0
+        self.spend_answered_read(theft, anchor, relay, Asker::Watch)
+            .await
+            .0
     }
 
     /// [`Self::spend_answered`], and whether we could read the places answers go: the relay holds
@@ -1043,6 +1054,7 @@ impl crate::Node {
         theft: &VaultTheft,
         anchor: &[u8; 32],
         relay: Vec<SignedLedgerUpdate>,
+        asker: Asker,
     ) -> (bool, bool) {
         let mut readable = !relay.is_empty();
         let history = {
@@ -1080,7 +1092,12 @@ impl crate::Node {
             return (true, readable);
         }
         match self
-            .confiscation_verdict(&theft.ledger_id, &theft.spend.tx, Some(theft.spend.height))
+            .confiscation_verdict(
+                &theft.ledger_id,
+                &theft.spend.tx,
+                Some(theft.spend.height),
+                asker,
+            )
             .await
         {
             Some(answered) => (answered, readable),
