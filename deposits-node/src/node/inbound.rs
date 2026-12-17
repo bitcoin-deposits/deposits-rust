@@ -1458,17 +1458,7 @@ impl Node {
 
         // Verify the cited anchor evidence. The oracle uses our wallet's
         // esplora client (same one `verify_fraud_broadcast` uses).
-        struct WalletOracle<'a> {
-            wallet: &'a crate::wallet::Wallet,
-        }
-        impl<'a> deposits_core::fraud::BlockOracle for WalletOracle<'a> {
-            fn confirms(&self, h: &[u8; 32]) -> Option<u32> {
-                self.wallet.confirms_block(h)
-            }
-        }
-        let oracle = WalletOracle {
-            wallet: &self.wallet,
-        };
+        let oracle = &*self.wallet;
         if let Err(reason) =
             deposits_core::operation_validation::validate_dispute_enter_quorum_expired(
                 &anchor_block_hash,
@@ -1476,7 +1466,7 @@ impl Node {
                 last_valid_sequence,
                 quorum_expiry,
                 tip_seq,
-                &oracle,
+                oracle,
             )
         {
             tracing::warn!(
@@ -1504,7 +1494,14 @@ impl Node {
         // height as our own anchor produces an anchor < quorum_expiry —
         // the very predicate we just verified the disputer's anchor
         // satisfies — and peers refuse to arm against our fork.
-        let (our_height, our_hash) = self.wallet.fetch_block_info().unwrap_or((0, [0u8; 32]));
+        // An entry anchored at no block has no grounds, and would keep us out of the lottery.
+        let (our_height, our_hash) = match self.wallet.fetch_block_info() {
+            Ok(tip) => tip,
+            Err(e) => {
+                tracing::warn!("not entering {ledger_prefix}'s dispute yet: no tip read ({e})");
+                return;
+            }
+        };
         match self
             .auto_arm_for_dispute_with_anchor(
                 ledger_id,
@@ -1653,6 +1650,9 @@ impl Node {
         broadcast: &deposits_core::fraud::FraudBroadcast,
         evidence_only: bool,
     ) -> Result<(), String> {
+        if let Some(f) = self.chain_fault() {
+            return Err(format!("{}{}", deposits_core::fraud::NO_VERDICT, f.why));
+        }
         // A log we keep but do not vouch for proves nothing.
         let id = &broadcast.proof.ledger_id;
         let before = fraud_proof_last_valid_seq(&broadcast.proof.evidence, id, u64::MAX);
@@ -2285,6 +2285,10 @@ impl Node {
             }
             // DEP-06 §The payment: our chain did not answer, or is not there yet. Not a verdict.
             if deposits_core::fraud::is_no_verdict(&e) {
+                self.await_verdict(
+                    &super::parked_proofs::parked_name(ledger_id, &broadcast.proof.proof_hash()),
+                    &e,
+                );
                 let outcome = self.parked_fraud_proofs.lock().unwrap().park_for_chain(
                     ledger_id,
                     broadcast.proof.proof_hash(),

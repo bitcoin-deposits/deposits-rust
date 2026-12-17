@@ -978,6 +978,121 @@ async fn a_pledge_the_chain_does_not_answer_for_is_no_verdict() {
     assert_eq!(verdict, Some(true), "read again");
 }
 
+/// Members whose chains fail some lookups leave nobody out of the lottery: one unanswered call took an
+/// honest armer's pledge for none in cl-deposits (found 2026-12-16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_whose_chains_drop_calls_leave_nobody_out() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for flaky in [0, 5, 10] {
+        super::armers::forget_pledge_verdicts();
+        let s = Spread::new().await;
+        for i in 0..3 {
+            s.dispute(i, s.tip).await;
+        }
+        s.mine(1);
+        s.net.chain.flaky.store(flaky, Relaxed);
+        for pass in 0..300 {
+            if s.net.chain.spender(s.vault).is_some() {
+                break;
+            }
+            for m in &s.ms {
+                m.node.initiate_confiscations().await;
+                m.node.collect_confiscation_signatures().await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // A proposal its voters could not judge yet is made again after two minutes.
+            for m in s.ms.iter().filter(|_| pass % 5 == 4) {
+                for p in m.node.pending_confiscations.lock().unwrap().values_mut() {
+                    p.created_at -= std::time::Duration::from_secs(121);
+                }
+            }
+        }
+        s.net.chain.flaky.store(0, Relaxed);
+        let tx = s.net.chain.spender(s.vault).expect("confiscated");
+        s.mine(1);
+        let h = s.net.chain.tip();
+        let ups = s.ms[0].node.fetch_settled_updates(&s.id).await;
+        let grounds = s.ms[0].node.grounds_verdicts(&ups).await;
+        let arms = super::confiscation_rebuild::rebuild_arm_set(
+            &*s.net.chain,
+            &s.chain.id,
+            &ups,
+            bitcoin::Network::Regtest,
+            &tx,
+            Some(h),
+            &grounds,
+        );
+        assert_eq!(arms.map(|a| a.len()), Ok(3), "{flaky} in a hundred fail");
+    }
+}
+
+/// A block the chain does not give neither hides the spend in it nor those after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_not_read_hides_no_spend() {
+    use super::vault_watch::spends_in_blocks;
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (_, h) = s.confiscate(0).await;
+    s.mine(5);
+    let watched = std::collections::HashSet::from([s.vault]);
+    let scan = |missing, tip| {
+        s.net.chain.missing.store(missing, Relaxed);
+        let of = spends_in_blocks(&*s.net.chain, (h - 2, h + 2, tip), &watched);
+        let at = |b: Option<(u32, String)>| b.map(|b| b.0);
+        (of.spends.len(), at(of.hold), at(of.blind))
+    };
+    assert_eq!(scan(0, h + 5), (1, None, None));
+    assert_eq!(scan(h - 1, h + 5), (1, Some(h - 1), None));
+    assert_eq!(scan(h, h + 5), (0, Some(h), None));
+    // pruned for good: said, and not waited for
+    assert_eq!(scan(h - 1, h + 400), (1, None, Some(h - 1)));
+    // a chain that gives nothing is waited for, however far back the scan is
+    s.net.chain.flaky.store(100, Relaxed);
+    assert_eq!(scan(0, h + 400), (0, Some(h - 2), None));
+}
+
+/// A syncing bitcoind answers every question without an error, of a chain long past.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_chain_is_syncing_holds_back() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = Spread::new().await;
+    let sync = |ahead| {
+        s.net.chain.ahead.store(ahead, Relaxed);
+        s.ms.iter().for_each(|m| m.node.ask_chain_again());
+    };
+    let at = s.ms[0].node.wallet.fetch_block_info().unwrap();
+    sync(50);
+    let dispute = s.ms[0]
+        .node
+        .auto_arm_for_dispute_with_anchor(&s.id, s.tip, Some((at.1, at.0)));
+    let refused = dispute.await.unwrap_err().to_string();
+    assert!(refused.contains("bitcoind is syncing"), "{refused}");
+    sync(0);
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    sync(50);
+    for _ in 0..5 {
+        s.ms[0].node.initiate_confiscations().await;
+        s.ms[0].node.collect_confiscation_signatures().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(s.ms[0]
+        .node
+        .pending_confiscations
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(s.net.chain.spender(s.vault).is_none());
+    sync(0);
+    s.confiscate(0).await;
+}
+
 /// What judging a theft costs under the most outcomes entries can have, with `arms` that count in all of
 /// them: run it with --release --ignored --nocapture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -990,20 +1105,31 @@ async fn the_cost_of_the_most_outcomes() {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let lvs = c.updates.len() as u64 - 1;
     let enters = |by: &Keypair, accused: Option<&Keypair>| {
-        let proof = accused.map(|a| FraudProof {
-            proof_type: FraudProofType::UncreditedOnchainPayment,
-            accused: a.public_key().to_string(),
-            ledger_id: hex::encode([0x0b; 32]),
-            evidence: FraudEvidence::UncreditedMigration {
-                source_notice_update: String::new(),
-                source_qb_update: "00".into(),
-                proof_update: String::new(),
-                confirmed_at_block_hash: [1; 32],
-                source_chain: Vec::new(),
-            },
+        // the operator's two updates at one sequence, both cosigned by the accused
+        let proof = accused.map(|a| {
+            let of = |n: u8| {
+                let mut f = Chain::open(&kp(1), "bcrt1qother", 0, 0);
+                let join = LedgerOperation::QuorumJoin {
+                    operator_id: kp(n).public_key(),
+                    ledger_id: "ab".repeat(32),
+                    membership_expires: 9000,
+                };
+                f.push(&kp(1), join, 1000, &[a]);
+                hex::encode(deposits_core::TlvEncode::tlv_encode(&f.updates[1]))
+            };
+            FraudProof {
+                proof_type: FraudProofType::Equivocation,
+                accused: kp(1).public_key().to_string(),
+                ledger_id: hex::encode(c.id),
+                evidence: FraudEvidence::Equivocation {
+                    sequence: 1,
+                    update_a_hex: of(50),
+                    update_b_hex: of(51),
+                },
+            }
         });
         let reason = match accused {
-            Some(_) => "uncredited_onchain_payment",
+            Some(_) => "equivocation",
             None => "quorum_expired",
         };
         let mut f = c.clone();

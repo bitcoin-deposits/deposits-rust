@@ -40,6 +40,12 @@ pub(crate) struct FakeChain {
     pub hidden: Mutex<std::collections::HashSet<Txid>>,
     /// Transactions it fails to look up: an error, where a hidden one is unknown.
     pub unread: Mutex<std::collections::HashSet<Txid>>,
+    /// How many of its lookups in a hundred fail, as they happen to come.
+    pub flaky: std::sync::atomic::AtomicU32,
+    /// How many headers it holds of blocks it has not got: it is syncing.
+    pub ahead: std::sync::atomic::AtomicU32,
+    /// The height whose block it cannot give (0: it gives them all).
+    pub missing: std::sync::atomic::AtomicU32,
     /// Whether it reads no block's transactions (a pruned block, a backend that is down).
     pub blind: std::sync::atomic::AtomicBool,
     /// Heights whose block was replaced by another (a reorganisation), and how many times.
@@ -52,6 +58,19 @@ pub(crate) struct FakeChain {
 }
 
 impl FakeChain {
+    /// Fails as often as `flaky` says.
+    fn answers(&self) -> Result<(), Error> {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static ASKED: AtomicU64 = AtomicU64::new(1);
+        let mut x = ASKED
+            .fetch_add(1, Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        if (x >> 33) % 100 < u64::from(self.flaky.load(Relaxed)) {
+            return Err(Error::Wallet("no answer".into()));
+        }
+        Ok(())
+    }
     /// Mine `n` blocks; the first confirms everything waiting.
     pub fn mine(&self, n: u32) {
         let mut s = self.state.lock().unwrap();
@@ -164,12 +183,24 @@ impl FakeChain {
 
 impl ChainBackend for FakeChain {
     fn get_tip_height(&self) -> Result<u32, Error> {
+        self.answers()?;
         Ok(self.tip())
     }
+    fn chain_state(&self) -> Result<Option<crate::chain_backend::ChainState>, Error> {
+        self.answers()?;
+        Ok(Some(crate::chain_backend::ChainState {
+            blocks: self.tip(),
+            headers: self.tip() + self.ahead.load(std::sync::atomic::Ordering::Relaxed),
+            first_sync: false,
+            tip_time: None,
+        }))
+    }
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
+        self.answers()?;
         Ok(BlockHash::from_byte_array(self.hash_now(height)))
     }
     fn get_block_height_if_in_best_chain(&self, hash: &BlockHash) -> Result<Option<u32>, Error> {
+        self.answers()?;
         let h: [u8; 32] = hash.to_byte_array();
         Ok((0..=self.tip()).rev().find(|n| self.hash_now(*n) == h))
     }
@@ -206,6 +237,7 @@ impl ChainBackend for FakeChain {
         })
     }
     fn get_tx(&self, txid: &Txid) -> Result<Option<Transaction>, Error> {
+        self.answers()?;
         if self.unread.lock().unwrap().contains(txid) {
             return Err(Error::Wallet("no answer".into()));
         }
@@ -216,6 +248,7 @@ impl ChainBackend for FakeChain {
         Ok(s.txs.get(txid).map(|(t, _)| t.clone()))
     }
     fn get_tx_block_height(&self, txid: &Txid) -> Result<Option<u32>, Error> {
+        self.answers()?;
         if self.unread.lock().unwrap().contains(txid) {
             return Err(Error::Wallet("no answer".into()));
         }
@@ -234,6 +267,7 @@ impl ChainBackend for FakeChain {
         Ok(self.get_tx(txid)?.filter(|_| at == Some(height)))
     }
     fn is_output_unspent(&self, txid: &Txid, vout: u32) -> Result<Option<bool>, Error> {
+        self.answers()?;
         if self.get_tx(txid)?.is_none() {
             return Ok(None);
         }
@@ -286,6 +320,11 @@ impl ChainBackend for FakeChain {
         to: u32,
         watched: &std::collections::HashSet<OutPoint>,
     ) -> Result<Vec<crate::chain_backend::ScannedSpend>, Error> {
+        self.answers()?;
+        let missing = self.missing.load(std::sync::atomic::Ordering::Relaxed);
+        if missing != 0 && (from..=to).contains(&missing) {
+            return Err(Error::Wallet(format!("block {missing} was not given")));
+        }
         let s = self.state.lock().unwrap();
         let mut found = Vec::new();
         for (tx, h) in s.txs.values() {
@@ -496,6 +535,9 @@ impl TestNet {
             block_reads: Default::default(),
             script_scans: Default::default(),
             broadcasts: Default::default(),
+            flaky: Default::default(),
+            ahead: Default::default(),
+            missing: Default::default(),
             blind: Default::default(),
         });
         let chain_url = format!(

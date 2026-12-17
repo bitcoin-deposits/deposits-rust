@@ -127,6 +127,50 @@ pub(crate) fn spent_histories(
         .collect()
 }
 
+/// How far back the vault watch waits for a block its chain does not give: what a pruned node keeps.
+const VAULT_UNREAD_BLOCKS: u32 = 288;
+
+/// What a scan of some blocks for spends found, and what it did not read.
+#[derive(Default)]
+pub(crate) struct BlockScan {
+    pub spends: Vec<ScannedSpend>,
+    /// The lowest block not read that the chain should still give: the scan waits there.
+    pub hold: Option<(u32, String)>,
+    /// The highest block not read that a pruned chain no longer gives: a theft in it goes unseen.
+    pub blind: Option<(u32, String)>,
+}
+
+/// The spends of `watched` in blocks `from..=to` of a chain at `tip`. One block not read stopped the
+/// watch for good, and every theft after it went unseen. A chain that does not give its tip's block
+/// either answers nothing: all of them wait.
+pub(crate) fn spends_in_blocks(
+    chain: &dyn crate::chain_backend::ChainBackend,
+    (from, to, tip): (u32, u32, u32),
+    watched: &HashSet<OutPoint>,
+) -> BlockScan {
+    let mut scan = BlockScan::default();
+    let scan_of = |from, to| chain.scan_outpoint_spends(from, to, watched);
+    match scan_of(from, to) {
+        Ok(spends) => scan.spends = spends,
+        Err(_) => {
+            if let Err(e) = scan_of(tip, tip) {
+                scan.hold = Some((from, e.to_string()));
+                return scan;
+            }
+            for h in from..=to {
+                match scan_of(h, h) {
+                    Ok(s) => scan.spends.extend(s),
+                    Err(e) if h > tip.saturating_sub(VAULT_UNREAD_BLOCKS) => {
+                        scan.hold.get_or_insert((h, e.to_string()));
+                    }
+                    Err(e) => scan.blind = Some((h, e.to_string())),
+                }
+            }
+        }
+    }
+    scan
+}
+
 /// A theft found by the scan: which ledger's vault, the governing
 /// `QuorumBegin`, the spend, and the keys that signed it.
 #[derive(Debug)]
@@ -394,9 +438,15 @@ impl crate::Node {
         {
             self.load_vault_watch();
         }
-        let Ok(tip) = backend.get_tip_height() else {
-            return;
+        let fault = self.chain_fault(); // asked whether or not anything needs judging, and said
+        let tip = match backend.get_tip_height() {
+            Ok(tip) => tip,
+            Err(e) => {
+                let why = fault.map_or(e.to_string(), |f| f.why);
+                return self.await_verdict("the vault watch", &format!("no height read: {why}"));
+            }
         };
+        self.verdict_reached("the vault watch");
         // DEP-06 §Phase 4 (strict-lottery-v8): an acquire moves custody once its claim confirms
         // and spends the dispute's lottery outpoint. Judged here, off the co-sign path, which
         // only reads the verdicts.
@@ -407,6 +457,9 @@ impl crate::Node {
         crate::node::acquire_binding::note_verdicts(backend.as_ref(), &acquires);
         // Retry what we still owe even when there is nothing new to scan.
         self.publish_owed_vault_spends(tip).await;
+        if !backend.reads_blocks() {
+            return; // it can scan none
+        }
         let Some(to) = tip.checked_sub(VAULT_SPEND_GRACE_BLOCKS) else {
             return;
         };
@@ -429,18 +482,32 @@ impl crate::Node {
             let scan = {
                 let watched = watched.clone();
                 tokio::task::spawn_blocking(move || {
-                    backend.scan_outpoint_spends(from, to, &watched)
+                    spends_in_blocks(&*backend, (from, to, tip), &watched)
                 })
                 .await
             };
-            let spends = match scan {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    tracing::debug!("vault watch: scan {}..={} failed: {}", from, to, e);
-                    return;
-                }
-                Err(_) => return,
+            let Ok(scan) = scan else {
+                return;
             };
+            if let Some((block, why)) = scan.blind {
+                tracing::error!(
+                    "VAULT WATCH BLIND: block {block} cannot be read ({why}) and is {} below the tip; a \
+                     theft in it goes unseen",
+                    tip - block
+                );
+            }
+            match scan.hold {
+                // what was found above it is owed all the same
+                Some((block, why)) => {
+                    self.await_verdict(
+                        "the spends of our vaults",
+                        &format!("block {block} is not read: {why}"),
+                    );
+                    hold = Some(block);
+                }
+                None => self.verdict_reached("the spends of our vaults"),
+            }
+            let spends = scan.spends;
             // Only the replicas whose vault a spend touches are judged: clone those, so the
             // judging below can await without the lock.
             let histories: HashMap<String, Vec<SignedLedgerUpdate>> = {
@@ -595,11 +662,8 @@ impl crate::Node {
             };
             // DEP-06: its block was reorganised out. Not a fault, and not proof: forget it and
             // rescan from below it, so the spend is judged again where it confirms.
-            if self
-                .wallet
-                .confirms_block(&theft.spend.block_hash.to_byte_array())
-                .is_none()
-            {
+            let block = theft.spend.block_hash.to_byte_array();
+            if matches!(self.wallet.confirms_block(&block), Ok(None)) {
                 tracing::warn!(
                     "vault spend {}: its block was reorganised out; re-checking",
                     key
@@ -635,6 +699,7 @@ impl crate::Node {
                         "the challenge of {}'s spend is answered; nothing to prove",
                         key
                     );
+                    self.verdict_reached(&format!("vault spend {key}"));
                     self.owed_vault_spends.lock().unwrap().remove(&key);
                     self.reported_vault_spends.lock().unwrap().insert(key);
                     continue;
@@ -663,9 +728,9 @@ impl crate::Node {
                 // where answers go can say. One that cannot reaches no verdict and judges again
                 // later (regtest confiscation-answer, 2026-11-04).
                 if lapsed.is_some() && !readable {
-                    tracing::warn!(
-                        "the challenge of {}'s spend has lapsed, but we cannot read where its answers go: no verdict",
-                        key
+                    self.await_verdict(
+                        &format!("vault spend {key}"),
+                        "its challenge has lapsed, but whether it was answered cannot be judged yet",
                     );
                     lapsed = None;
                 }
@@ -674,6 +739,12 @@ impl crate::Node {
                     continue;
                 }
             }
+            if let Some(f) = self.chain_fault() {
+                self.await_verdict(&format!("vault spend {key}"), &f.why);
+                self.owed_vault_spends.lock().unwrap().insert(key, entry);
+                continue;
+            }
+            self.verdict_reached(&format!("vault spend {key}"));
             let complete = self
                 .report_vault_spend(&theft, &mut entry.published, lapsed.as_ref())
                 .await;

@@ -741,6 +741,12 @@ impl FraudProof {
 pub trait BlockOracle {
     fn confirms(&self, block_hash: &[u8; 32]) -> Option<u32>;
 
+    /// [`Self::confirms`], or why the chain did not say. No block known is an answer; no answer is
+    /// not "no such block", which refused a true proof for good.
+    fn confirms_read(&self, block_hash: &[u8; 32]) -> Result<Option<u32>, String> {
+        Ok(self.confirms(block_hash))
+    }
+
     /// Output `vout` of `txid` (internal byte order) in the block `block_hash`, read from the
     /// verifier's own chain (DEP-06 §The payment). An oracle that reads no transactions answers
     /// `Unread`: a verdict that rests on a payment is then never reached, not guessed.
@@ -1644,7 +1650,8 @@ pub fn verify_quorum_expired(
     };
 
     // (1) anchor block confirmed.
-    let anchor_height = block_oracle.confirms(anchor_block_hash).ok_or_else(|| {
+    let anchor_height = block_oracle.confirms_read(anchor_block_hash);
+    let anchor_height = anchor_height.map_err(|e| format!("{NO_VERDICT}{e}"))?.ok_or_else(|| {
         format!(
             "anchor_block_hash {} not in verifier's confirmed chain",
             hex::encode(&anchor_block_hash[..8])

@@ -292,6 +292,20 @@ impl ChainBackend for BitcoindRpcBackend {
         self.call("getblockcount", serde_json::json!([]))
     }
 
+    fn chain_state(&self) -> Result<Option<crate::chain_backend::ChainState>, Error> {
+        let v: serde_json::Value = self.call("getblockchaininfo", serde_json::json!([]))?;
+        let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
+        let (Some(blocks), Some(headers)) = (n("blocks"), n("headers")) else {
+            return Err(Error::Wallet("getblockchaininfo named no height".into()));
+        };
+        Ok(Some(crate::chain_backend::ChainState {
+            blocks: blocks as u32,
+            headers: headers as u32,
+            first_sync: v.get("initialblockdownload").and_then(|x| x.as_bool()) == Some(true),
+            tip_time: n("time").or_else(|| n("mediantime")),
+        }))
+    }
+
     fn block_feerate(&self, height: u32) -> Result<Option<u64>, Error> {
         let v: serde_json::Value =
             self.call("getblockstats", serde_json::json!([height, ["avgfeerate"]]))?;
