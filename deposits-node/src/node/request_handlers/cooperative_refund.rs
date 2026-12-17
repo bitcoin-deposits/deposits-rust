@@ -124,7 +124,7 @@ impl Node {
         //    is unpredictable when both share a prefix), so normalize
         //    to the first 64 chars before looking up the fork.
         let main_ledger_id = if request.ledger_id.len() > 64 {
-            deposits_core::short(&request.ledger_id, 64).to_string()
+            crate::nostr::short(&request.ledger_id, 64).to_string()
         } else {
             request.ledger_id.clone()
         };

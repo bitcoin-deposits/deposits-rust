@@ -653,9 +653,9 @@ impl Node {
 
             // Verify preimage: hash it and check against completion_script
             // completion_script is like "sha256(abc123...)"
-            if pending.completion_script.starts_with("sha256(") {
-                let expected_hash_hex =
-                    pending.completion_script.get(7..pending.completion_script.len() - 1).unwrap_or_default();
+            if let Some(rest) = pending.completion_script.strip_prefix("sha256(") {
+                // (the script is the payer's string: "sha256(" alone is one too)
+                let expected_hash_hex = rest.strip_suffix(')').unwrap_or(rest);
                 let expected_hash = match hex::decode(expected_hash_hex) {
                     Ok(h) => h,
                     Err(_) => {

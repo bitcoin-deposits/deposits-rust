@@ -1716,7 +1716,7 @@ impl Node {
                                 Ok(verdict) => return verdict,
                                 Err(why) => tracing::debug!(
                                     "checkpoint cannot judge the proof on {}… ({}); full history",
-                                    deposits_core::short(&broadcast.proof.ledger_id, 16),
+                                    crate::nostr::short(&broadcast.proof.ledger_id, 16),
                                     why
                                 ),
                             }

@@ -8,8 +8,23 @@ fn no_string_is_cut_where_it_can_panic() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
     let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| format!("{root}/target"));
     let out = Command::new(env!("CARGO"))
-        .args(["clippy", "--locked", "--workspace", "--lib", "--bins", "--no-deps", "--", "-A"])
-        .args(["clippy::all", "-A", "warnings", "-D", "clippy::string_slice"])
+        .args([
+            "clippy",
+            "--locked",
+            "--workspace",
+            "--lib",
+            "--bins",
+            "--no-deps",
+            "--",
+            "-A",
+        ])
+        .args([
+            "clippy::all",
+            "-A",
+            "warnings",
+            "-D",
+            "clippy::string_slice",
+        ])
         .current_dir(root)
         // its own folder: the tests' is locked while `cargo test` builds
         .env("CARGO_TARGET_DIR", format!("{target}/no-string-slices"))

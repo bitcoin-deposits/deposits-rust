@@ -2366,7 +2366,7 @@ impl NostrTransport {
     /// compressed input.
     pub fn is_self_addressed(&self, addressee_hex: &str) -> bool {
         let xonly = if addressee_hex.len() == 66 {
-            deposits_protocol::x_only(&addressee_hex)
+            addressee_hex.get(2..).unwrap_or(addressee_hex)
         } else {
             addressee_hex
         };
@@ -2882,7 +2882,7 @@ impl NostrTransport {
         // Advertisements sometimes carry 33-byte compressed secp256k1 form
         // (0x02/0x03 prefix + x); strip the prefix so strfry accepts the tag.
         let p_tag_value: String = if agent_pubkey.len() == 66 {
-            deposits_protocol::x_only(&agent_pubkey).to_string()
+            agent_pubkey.get(2..).unwrap_or(agent_pubkey).to_string()
         } else {
             agent_pubkey.to_string()
         };
@@ -3071,7 +3071,7 @@ impl NostrTransport {
         // 64 hex). Accept compressed (33 bytes / 66 hex) too — strip the
         // prefix for the recipient key and #p tag.
         let xonly_hex: String = if verifier_pubkey_hex.len() == 66 {
-            deposits_protocol::x_only(&verifier_pubkey_hex).to_string()
+            verifier_pubkey_hex.get(2..).unwrap_or(verifier_pubkey_hex).to_string()
         } else {
             verifier_pubkey_hex.to_string()
         };
@@ -6267,7 +6267,7 @@ impl NostrTransport {
     }
 
     /// Process a ledger request event
-    fn process_ledger_request(&self, event: &Event) -> Result<LedgerRequest, Error> {
+    pub fn process_ledger_request(&self, event: &Event) -> Result<LedgerRequest, Error> {
         decoding(event, || self.decode_ledger_request(event))
     }
 

@@ -29,7 +29,10 @@ mod tests {
         for n in 0..70 {
             assert!(euros.ends_with(tail(&euros, n)) && tail(&euros, n).len() <= n);
         }
-        assert_eq!((tail("abcdef", 4), tail("ab", 4), tail("", 4)), ("cdef", "ab", ""));
+        assert_eq!(
+            (tail("abcdef", 4), tail("ab", 4), tail("", 4)),
+            ("cdef", "ab", "")
+        );
         assert_eq!(x_only(&euros), euros);
         assert_eq!(x_only(&"02".repeat(33)), "02".repeat(32));
     }

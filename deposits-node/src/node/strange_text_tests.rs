@@ -12,8 +12,8 @@ use std::time::Duration;
 const CUT: &str = "€€€€€€€€€€€€€€€€€€€€€€";
 
 const KINDS: [u16; 17] = [
-    4, 9100, 9101, 9102, 9103, 9104, 9105, 9106, 9107, 9110, 9111, 9112, 20101, 20102, 20103, 39100,
-    39101,
+    4, 9100, 9101, 9102, 9103, 9104, 9105, 9106, 9107, 9110, 9111, 9112, 20101, 20102, 20103,
+    39100, 39101,
 ];
 
 /// Events of `kind` about the ledger `lid`, some addressed to `to`, with text in them that is not
@@ -46,9 +46,16 @@ fn strange_events(kind: u16, lid: &str, to: &str) -> Vec<nostr_sdk::Event> {
     ];
     let mut out = Vec::new();
     for content in contents {
-        for (id, p) in [(lid.to_string(), CUT), (lid[..16].to_string(), CUT), (CUT.into(), to), (CUT.into(), CUT)] {
+        for (id, p) in [
+            (lid.to_string(), CUT),
+            (lid[..16].to_string(), CUT),
+            (CUT.into(), to),
+            (CUT.into(), CUT),
+        ] {
             let mut tags = vec![tag(&["l", &id]), tag(&["d", &id]), tag(&["p", p])];
-            tags.extend(["e", "action", "t", "n", "i", "r", "status", "v", "va"].map(|n| tag(&[n, CUT])));
+            tags.extend(
+                ["e", "action", "t", "n", "i", "r", "status", "v", "va"].map(|n| tag(&[n, CUT])),
+            );
             out.push(
                 EventBuilder::new(Kind::Custom(kind), &content)
                     .tags(tags)
@@ -119,7 +126,10 @@ async fn no_text_in_an_event_takes_a_node_down() {
         .try_init();
     assert_eq!(lives_beside(|_, _| Vec::new()).await, [true; 2], "alone");
     let of_no_ledger = || vec![serde_json::from_str(OF_NO_LEDGER).unwrap()];
-    let mut runs = vec![("of no ledger".to_string(), tokio::spawn(lives_beside(move |_, _| of_no_ledger())))];
+    let mut runs = vec![(
+        "of no ledger".to_string(),
+        tokio::spawn(lives_beside(move |_, _| of_no_ledger())),
+    )];
     runs.extend(KINDS.map(|k| {
         let run = tokio::spawn(lives_beside(move |lid, to| strange_events(k, lid, to)));
         (format!("kind {k}"), run)
@@ -128,7 +138,10 @@ async fn no_text_in_an_event_takes_a_node_down() {
     for (what, run) in runs {
         let lived = run.await.unwrap();
         if lived != [true; 2] {
-            died.push(format!("{what}: lived {}, started again {}", lived[0], lived[1]));
+            died.push(format!(
+                "{what}: lived {}, started again {}",
+                lived[0], lived[1]
+            ));
         }
     }
     assert!(died.is_empty(), "ended by\n{}", died.join("\n"));
