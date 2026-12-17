@@ -1015,7 +1015,7 @@ async fn write_update_acceptance_vector() {
 /// its own chain. A stranger's acquire turned "do not deposit" into "it is safe to create deposits".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stranger_neither_opens_nor_settles_a_dispute() {
-    use crate::node_cli::nostr_commands::dispute_standing;
+    use crate::node_cli::nostr_commands::dispute_report;
     let net = TestNet::new(100).await;
     let members = [kp(10), kp(11), kp(12)];
     let c = ledger(&net, &members, 1);
@@ -1043,13 +1043,14 @@ async fn a_stranger_neither_opens_nor_settles_a_dispute() {
         confiscation_txid: None,
     };
     let theirs = branch(&stranger, vec![enter.clone(), takes_over]);
-    let standing = |more: &[SignedLedgerUpdate]| {
-        dispute_standing(&[c.updates.clone(), more.to_vec()].concat(), &id(&c))
+    let says = |updates: &[SignedLedgerUpdate]| {
+        dispute_report(deposits_core::standing::standing(updates, &id(&c))).join("\n")
     };
-    assert_eq!(standing(&theirs), Ok((vec![], None)), "no dispute of a member's");
-    let disputed = [theirs, branch(&kp(11), vec![enter])].concat();
+    let with = |more: &[SignedLedgerUpdate]| says(&[c.updates.clone(), more.to_vec()].concat());
+    assert!(with(&theirs).contains("NONE SEEN"), "no dispute of a member's");
+    let disputed = with(&[theirs, branch(&kp(11), vec![enter])].concat());
     let who = kp(11).public_key().to_string();
-    assert_eq!(standing(&disputed), Ok((vec![who], None)), "and it is not settled");
-    let part = dispute_standing(&c.updates[1..], &id(&c));
-    assert!(part.is_err(), "without its beginning nothing is said");
+    assert!(disputed.contains("STATUS: DISPUTED") && disputed.contains(&who), "{disputed}");
+    assert!(!disputed.contains("changed hands"), "{disputed}");
+    assert!(says(&c.updates[1..]).contains("UNKNOWN"), "without its beginning nothing is said");
 }

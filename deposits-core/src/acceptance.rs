@@ -139,7 +139,8 @@ pub fn first_unauthentic(updates: &[SignedLedgerUpdate]) -> Option<(usize, Strin
             .find_map(|(i, u)| u.verify_authentic().err().map(|e| (base + i, e)))
     };
     const ALONE: usize = 256;
-    if updates.len() <= ALONE {
+    // A browser has no threads to give.
+    if updates.len() <= ALONE || cfg!(target_arch = "wasm32") {
         return scan(0, updates);
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));

@@ -1092,6 +1092,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("Syncing deposit statuses...");
 
     let mut updated = false;
+    let mut unanswered = 0usize;
 
     for deposit in &mut deposits {
         let alias = deposit
@@ -1247,6 +1248,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 })
             };
 
+            let mut answered = false;
             let request_id = transport.request(ledger_id, "offer_status", params).await?;
 
             // Wait for response (with timeout)
@@ -1258,6 +1260,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 match transport.fetch_response(&request_id).await {
                     Ok(Some(response)) => {
                         if response.success {
+                            answered = true;
                             if let Some(result) = &response.result {
                                 // Get status from response
                                 if let Some(status_obj) = result.get("status") {
@@ -1297,6 +1300,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                     }
                 }
             }
+            unanswered += usize::from(!answered);
         }
     }
 
@@ -1305,8 +1309,11 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
         let data = serde_json::to_string_pretty(&deposits)?;
         std::fs::write(&deposits_file, data)?;
         println!("Deposits updated.");
-    } else {
+    } else if unanswered == 0 {
         println!("All deposits up to date.");
+    }
+    if unanswered > 0 {
+        println!("{unanswered} offer(s) got no answer: what is shown of them is as it was.");
     }
 
     Ok(())
