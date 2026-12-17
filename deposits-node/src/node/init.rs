@@ -345,6 +345,7 @@ impl Node {
             pending_fork_publications: Mutex::new(std::collections::HashSet::new()),
             pending_dereliction_watches: Mutex::new(HashMap::new()),
             reported_derelictions: Mutex::new(std::collections::HashSet::new()),
+            chain_health: Default::default(),
             vault_scanned: Mutex::new(None),
             reported_vault_spends: Mutex::new(std::collections::HashSet::new()),
             owed_vault_spends: Mutex::new(std::collections::HashMap::new()),

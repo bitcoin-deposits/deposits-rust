@@ -2346,8 +2346,9 @@ impl Node {
                                         }
                                     }
                                     let _done = Done;
-                                    node.drive_vault_watch().await;
+                                    // First: the watch may wait long on a chain that does not answer.
                                     node.answer_spend_challenges().await;
+                                    node.drive_vault_watch().await;
                                     node.drive_migration_watch().await;
                                     node.drive_obligation_watch().await;
                                 });

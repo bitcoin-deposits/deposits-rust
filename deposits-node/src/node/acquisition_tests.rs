@@ -13,7 +13,7 @@ use deposits_core::messages::{LedgerOperation, QuorumMemberRef};
 #[path = "residue_tests.rs"]
 mod residue_tests;
 #[path = "swept_migration_tests.rs"]
-mod swept_migration_tests;
+pub(super) mod swept_migration_tests;
 
 const RES: u64 = 20_000_000_000;
 const COL: u64 = 30_000_000_000;
@@ -689,11 +689,24 @@ async fn a_coin_of_ours_pays_what_the_claim_cannot_spare() {
     let qb = w.settle(6).await.unwrap();
     let (vault, reserves, collateral, _) = w.vault_of(&qb);
     // the least vault for it: what it owes and the slack are 80% of it, the floor 20%
-    assert_eq!(reserves + collateral, 25_000_002_000);
-    assert!(reserves >= RES + super::promise_policy::REPEAT_CREDIT_SLACK_MSAT && collateral * 5 >= reserves + collateral);
+    assert_eq!(reserves + collateral, 25_001_250_000);
+    assert!(
+        reserves >= RES + super::promise_policy::repeat_credit_slack_msat()
+            && collateral * 5 >= reserves + collateral
+    );
     assert_eq!(
         w.net.chain.spender(coin).map(|t| t.compute_txid()),
         Some(vault.txid)
+    );
+    // The slack is wanted, not owed: a coin that pays the fee and not the slack settles it all the
+    // same.
+    let w = World::new(4, RES, 25_000_000).await;
+    w.net.chain.fund(w.w.script(), 1_000);
+    let qb = w.settle(6).await.unwrap();
+    let (_, reserves, _, _) = w.vault_of(&qb);
+    assert!(
+        (RES..RES + super::promise_policy::repeat_credit_slack_msat()).contains(&reserves),
+        "{reserves}"
     );
     // Short of the least vault, the coin brings that too.
     let w = World::new(4, RES, 24_990_000).await;
@@ -895,7 +908,7 @@ async fn members_cosign_only_the_claims_own_vault_whole() {
         };
         let cut = l.history.iter().rposition(at).unwrap();
         assert!(cut > 0);
-        l.history.drain(..cut);
+        l.drop_history(cut);
     }
     let reads = &w.ms[0].node.handler.whole_reads;
     let before = reads.load(std::sync::atomic::Ordering::Relaxed);
@@ -1523,7 +1536,7 @@ async fn a_replica_is_never_cut_to_the_beginning_a_relay_returns() {
     assert!(why.contains("not replacing"), "{why}");
     // Nor does the next save write the file anew from the window in memory.
     let arc = m.node.handler.ledgers.lock().unwrap()[&id].clone();
-    arc.write().unwrap().history.drain(..4);
+    arc.write().unwrap().drop_history(4);
     m.node.handler.persist_ledger_to_disk(&id).unwrap();
     let on_disk = m.node.handler.read_persisted_history_prefix(&id, 10_000);
     assert_eq!(on_disk.unwrap(), c.updates);

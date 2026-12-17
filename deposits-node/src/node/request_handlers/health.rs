@@ -261,6 +261,9 @@ impl Node {
             "subscriptions": subs.len(),
             "pending_invoices": pending_invoices,
             "ledgers": ledger_info,
+            "chain_fault": self.chain_fault().map(|f| f.why),
+            // what has no verdict yet, for how many seconds, and why
+            "awaited": self.awaited(),
             "uptime_secs": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
