@@ -620,3 +620,65 @@ async fn an_accusation_is_held_until_it_is_judged() {
     w.net.chain.blind.store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(w.driven(&p).await);
 }
+
+/// A proof that takes longer than the loop has for it is verified beside the loop and then acted
+/// on. It was dropped, each time it came. The source's chain is what takes long, and is asked for
+/// last: a proof false on its face, which anyone can make of any long ledger, reads none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proof_that_takes_long_is_judged_beside_the_loop() {
+    use std::time::Duration;
+    let mut w = Receiver::new().await;
+    w.migrates();
+    w.goes_on();
+    let p = w.proof(pair(&w.src)).with_source_chain(&w.src.updates);
+    let node = &w.m.node;
+    node.aside.lock().unwrap().in_loop = Some(Duration::ZERO);
+    let event = |proof: &FraudProof| crate::nostr::FraudProofEvent {
+        broadcast: FraudBroadcast {
+            embedding: None,
+            causal_chain: vec![],
+            proof: proof.clone(),
+        },
+        event_id: "e".into(),
+        sender: String::new(),
+    };
+    let held = |node: &crate::Node| node.with_accusations(|held| (held.len(), false));
+
+    let mut false_one = p.clone();
+    let FraudEvidence::UncreditedMigration {
+        confirmed_at_block_hash,
+        ..
+    } = &mut false_one.evidence
+    else {
+        unreachable!()
+    };
+    *confirmed_at_block_hash = [9; 32];
+    node.judge_in_time(event(&false_one)).await;
+    assert_eq!(node.beside_the_loop(), 0, "refused, and nothing read for it");
+
+    node.judge_in_time(event(&p)).await;
+    assert_eq!(node.beside_the_loop(), 1);
+    assert_eq!(held(node), 0);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while held(node) == 0 {
+        assert!(std::time::Instant::now() < until);
+        node.drive_aside();
+        match node.next_fraud_proof() {
+            Some(fp) => node.judge_in_time(fp).await,
+            None => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+}
+
+/// However many proofs come, the loop has three quarters of its time for all else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn judging_proofs_takes_a_quarter_of_the_loop() {
+    use std::time::Duration;
+    let w = Receiver::new().await;
+    assert!(!w.m.node.rests_from_judging());
+    w.m.node.rest_from_judging(Duration::from_millis(400));
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(w.m.node.rests_from_judging());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!w.m.node.rests_from_judging());
+}

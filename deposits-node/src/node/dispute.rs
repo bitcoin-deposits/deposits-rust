@@ -448,6 +448,9 @@ fn waits_to_arm(e: &Error) -> bool {
     e.contains("not arming ") && e.contains(" yet: ")
 }
 
+/// Why a reading of a ledger's fraud proofs is no answer.
+const TOO_MANY_PROOFS: &str = "there are more fraud proofs on the relays than are read at once";
+
 impl Node {
     /// [`own_fork_kinds`] over what we hold.
     pub(crate) fn our_fork_kinds(&self, ledger_id: &str) -> Vec<(String, OwnForkKind)> {
@@ -3585,16 +3588,9 @@ impl Node {
         Ok(())
     }
 
-    /// Fetch the most recent kind:9101 fraud broadcast for `ledger_id`
-    /// from the relay and return its `proof_type`. Used by
-    /// `initiate_confiscations` and the cosigner-side verifier to
-    /// decide whether the confiscation should bifurcate (respectful
-    /// proofs) or send the full UTXO to the lottery (punitive).
-    ///
-    /// Returns `None` if no broadcast is on the relay or none decode
-    /// cleanly. Callers fall back to punitive shape in that case.
     /// DEP-06: the proven-uncredited offer payments against `ledger_id` on the relays whose
     /// evidence verifies against `history` (the operator's), as proof JSON — owed at confiscation.
+    /// Second, why there may be more, when not all were read.
     pub(crate) async fn fetch_uncredited_payment_proofs(
         &self,
         ledger_id: &str,
@@ -3605,14 +3601,11 @@ impl Node {
         let mut unread = None;
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut seen: Vec<(String, u32)> = Vec::new();
-        loop {
+        let cut = loop {
             let page = match pages.next().await {
                 Ok(Some(page)) => page,
-                Ok(None) => break,
-                Err(e) => {
-                    unread = Some(format!("the relays' proofs were not read: {e}"));
-                    break;
-                }
+                Ok(None) => break pages.is_cut().then(|| TOO_MANY_PROOFS.to_string()),
+                Err(e) => break Some(format!("the fraud proofs on the relays: {e}")),
             };
             for b in page.into_iter().map(|e| e.broadcast) {
                 let FraudEvidence::UncreditedOnchain { txid, vout, .. } = &b.proof.evidence else {
@@ -3638,8 +3631,8 @@ impl Node {
                     Err(_) => {}
                 }
             }
-        }
-        (out, unread)
+        };
+        (out, unread.or(cut))
     }
 
     /// Whether our arm on `ledger_id` can still wait for what `unread` says was not read: until a
@@ -3682,10 +3675,17 @@ impl Node {
         false
     }
 
+    /// The `proof_type` of a fraud broadcast about `ledger_id` that verifies: one this node has
+    /// verified or entered on, else the newest on the relays. Used by `initiate_confiscations` and
+    /// the cosigner-side verifier to decide whether the confiscation should bifurcate (respectful
+    /// proofs) or send the full UTXO to the lottery (punitive).
+    ///
+    /// Without one: why there may yet be, when not all on the relays were read or judged. That is
+    /// no verdict, never "there is none": anyone can publish more than are read.
     pub(crate) async fn fetch_fraud_proof_type_for_ledger(
         &self,
         ledger_id: &str,
-    ) -> Option<deposits_core::fraud::FraudProofType> {
+    ) -> Result<deposits_core::fraud::FraudProofType, Option<String>> {
         // A relay kind:9101 is only a SIGNAL — anyone can publish a
         // well-formed-looking FraudBroadcast with any proof_type. Independently
         // verify each before trusting it, or a bogus notice could drive an
@@ -3695,41 +3695,62 @@ impl Node {
         // evidence + on-chain steps, plus structural + embedding + causal
         // chain for embedding-required types: the same checks the inbound
         // receive path runs.
-        // Those that verified here before come first: behind a crowd of false ones a true one would
-        // wait for each of them to be judged.
-        let known = |b: &deposits_core::fraud::FraudBroadcast| {
-            super::inbound::known_broadcast_json(&b.proof.proof_hash())
-                .is_some_and(|k| Some(k) == serde_json::to_string(b).ok())
-        };
+        // Those that verified here before, and what our own forks entered on, come first: behind a
+        // crowd of false ones a true one would wait for each of them to be judged, or be past the
+        // last page.
+        let mut known = super::inbound::known_broadcasts_about(ledger_id);
+        known.extend(self.held_forks(ledger_id).iter().filter_map(|u| {
+            use deposits_core::tlv::TlvDecode;
+            let op = deposits_core::messages::LedgerOperation::tlv_decode(&u.message).ok()?;
+            match op {
+                deposits_core::messages::LedgerOperation::DisputeEnter { fraud_proof, .. }
+                    if u.operator_id == self.node_id =>
+                {
+                    serde_json::from_str(&fraud_proof?).ok()
+                }
+                _ => None,
+            }
+        }));
         // Once the ledger has changed hands, the proofs against whoever it was taken from ground
         // nothing of the custodian's (and their type would give its confiscation their shape).
         let custodian = self
             .get_ledger(ledger_id)
             .filter(|l| l.state.custody_fork_sequence.is_some())
             .map(|l| hex::encode(l.state.operator_key.serialize()));
-        for known_ones in [true, false] {
-            let mut pages = self.nostr.fraud_proof_pages(ledger_id);
-            while let Some(page) = pages.next().await.ok()? {
-                for broadcast in page.into_iter().map(|e| e.broadcast) {
-                    if custodian
+        let mut pages = self.nostr.fraud_proof_pages(ledger_id);
+        let mut page = known;
+        let mut unread = None;
+        loop {
+            for broadcast in page {
+                // A proof bears the tag of the ledger it names; anyone can give it another's.
+                if broadcast.proof.ledger_id != ledger_id
+                    || custodian
                         .as_ref()
                         .is_some_and(|c| !broadcast.proof.accused.eq_ignore_ascii_case(c))
-                        || known(&broadcast) != known_ones
-                    {
-                        continue;
-                    }
-                    match self.verify_fraud_broadcast_locally(&broadcast).await {
-                        Ok(()) => return Some(broadcast.proof.proof_type),
-                        Err(e) => tracing::debug!(
+                {
+                    continue;
+                }
+                match self.verify_fraud_broadcast_locally(&broadcast).await {
+                    Ok(()) => return Ok(broadcast.proof.proof_type),
+                    Err(e) => {
+                        tracing::debug!(
                             "Ignoring unverifiable fraud broadcast for {}...: {}",
                             &ledger_id[..16.min(ledger_id.len())],
                             e
-                        ),
+                        );
+                        if deposits_core::fraud::is_no_verdict(&e) {
+                            unread = Some(e);
+                        }
                     }
                 }
             }
+            page = match pages.next().await {
+                Ok(Some(next)) => next.into_iter().map(|e| e.broadcast).collect(),
+                Ok(None) if pages.is_cut() => return Err(Some(TOO_MANY_PROOFS.into())),
+                Ok(None) => return Err(unread),
+                Err(e) => return Err(Some(format!("the fraud proofs on the relays: {e}"))),
+            };
         }
-        None
     }
 
     /// Fallback evidence path for the QuorumExpired-in-DisputeEnter
@@ -4805,7 +4826,9 @@ impl Node {
                 quorum_members.len() + 1,
                 deposits_core::tapscript_reserves::CONFISCATION_DEFAULT_FEERATE_SAT_VB,
             );
-            let proof_type = match self.fetch_fraud_proof_type_for_ledger(&ledger_id).await {
+            let on_relays = self.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
+            let unread = on_relays.as_ref().err().cloned().flatten();
+            let proof_type = match on_relays.ok() {
                 Some(pt) => Some(pt),
                 None => match self.fetch_quorum_expired_inline_evidence(&ledger_id).await {
                     Some(pt) => Some(pt),
@@ -4825,7 +4848,14 @@ impl Node {
                     tracing::info!("Confiscation of {}: {}; waiting", ledger_prefix, e);
                     continue;
                 }
-                None => proof_type.map(|pt| pt.is_respectful()).unwrap_or(false),
+                None => match (proof_type, unread) {
+                    (Some(pt), _) => pt.is_respectful(),
+                    (None, Some(why)) => {
+                        tracing::warn!("Confiscation of {ledger_prefix}: no verdict yet: {why}");
+                        continue;
+                    }
+                    (None, None) => false,
+                },
             };
 
             // DEP-06: the state at the dispute's fork point, as the judge replays it; our own

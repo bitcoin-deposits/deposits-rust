@@ -725,6 +725,8 @@ pub struct Node {
     /// Received fraud broadcasts that verified here recently, by content hash: a re-sent copy
     /// skips the verification (see `inbound::RecentVerified`).
     recent_verified_proofs: Mutex<inbound::RecentVerified>,
+    /// Proofs whose verification takes long, and how long the loop rests from judging.
+    aside: Mutex<judge_aside::Aside>,
 
     /// Our dispute forks whose own updates did not all reach the relay;
     /// retried every periodic (see `fork_publish`).
@@ -942,6 +944,7 @@ pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;
 pub(crate) mod accusations;
+pub(crate) mod judge_aside;
 pub mod parked_proofs;
 pub mod proof_visitors;
 pub mod rearm;

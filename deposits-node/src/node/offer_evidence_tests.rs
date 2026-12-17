@@ -414,10 +414,12 @@ async fn false_proofs_crowd_no_true_one_out() {
         crowd.push(f);
     }
     let ledger_id = hex::encode(w.chain.id);
-    let (owed, _) = w.m.node.fetch_uncredited_payment_proofs(&ledger_id, &w.chain.updates).await;
+    let (owed, unread) =
+        w.m.node.fetch_uncredited_payment_proofs(&ledger_id, &w.chain.updates).await;
+    assert_eq!(unread, None);
     assert_eq!(owed.len(), 1, "what the confiscation owes is found behind them");
     let of = w.m.node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
-    assert!(matches!(of, Some(FraudProofType::UncreditedOnchainPayment)));
+    assert!(matches!(of, Ok(FraudProofType::UncreditedOnchainPayment)));
 
     // it has cosigned this ledger all along
     let ours = w.m.node.cosigned_replicas();
@@ -623,6 +625,172 @@ async fn a_true_proof_among_more_than_wait_is_found() {
     panic!("not found");
 }
 
+/// Copies of a true proof take every place a proof of its hash has, before it comes, and more of them
+/// come all the time. They put off neither the reading of the relays nor its judgement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_of_spoiled_copies_holds_off_no_true_proof() {
+    use super::parked_proofs::PARK_VARIANTS;
+    let mut w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    w.net.mine(80, &[&w.m]);
+    w.m.start().await;
+    let stranger = w.net.node(77).await;
+    // of the same hash, and waiting for an update that never comes
+    let spoiled = |i: u64| {
+        let mut f = p.clone();
+        let FraudEvidence::UncreditedOnchain { proof_sequence, .. } = &mut f.evidence else {
+            unreachable!()
+        };
+        *proof_sequence = 1_000_000 + i;
+        assert_eq!(f.proof_hash(), p.proof_hash());
+        f
+    };
+    let publish = |proof: FraudProof| {
+        let b = FraudBroadcast {
+            proof,
+            embedding: None,
+            causal_chain: vec![],
+        };
+        let nostr = &stranger.node.nostr;
+        async move { nostr.broadcast_fraud_proof(&b).await.unwrap() }
+    };
+    let every = std::time::Duration::from_secs(1);
+    {
+        let ours = w.m.node.cosigned_replicas();
+        let mut parked = w.m.node.parked_fraud_proofs.lock().unwrap();
+        parked.note_members(ours, None);
+        parked.progress_rejudge = every;
+    }
+    w.net.chain.blind.store(true, Ordering::Relaxed);
+    let mut sent = 0;
+    for _ in 0..PARK_VARIANTS {
+        assert!(!w.receives(&spoiled(sent)).await);
+        publish(spoiled(sent)).await;
+        sent += 1;
+    }
+    let truth = publish(p.clone()).await;
+    // it comes while the chain cannot show the payment, and is let go
+    loop {
+        w.m.node.nostr.process_events_with_timeout(200).await.unwrap();
+        let Some(fp) = w.m.node.nostr.try_recv_fraud_proof() else { continue };
+        let last = fp.event_id == truth;
+        w.m.node.handle_fraud_proof(fp).await;
+        if last {
+            break;
+        }
+    }
+    assert!(!w.disputing());
+    assert_eq!(w.parked(), PARK_VARIANTS, "the true one found no room");
+    w.net.chain.blind.store(false, Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    while !w.disputing() {
+        assert!(began.elapsed() < 20 * every, "held off by {sent} copies");
+        publish(spoiled(sent)).await;
+        sent += 1;
+        w.m.node.nostr.process_events_with_timeout(20).await.unwrap();
+        while let Some(fp) = w.m.node.nostr.try_recv_fraud_proof() {
+            w.m.node.handle_fraud_proof(fp).await;
+        }
+        w.m.node.rejudge_parked_fraud_proofs().await;
+    }
+    eprintln!("judged after {:?}, {sent} copies", began.elapsed());
+}
+
+/// What a false proof costs the member that judges it, of each kind that anyone can make. By hand:
+/// `cargo test --release -p deposits-node --lib what_a_false_proof_costs -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn what_a_false_proof_costs() {
+    use base64::Engine;
+    use deposits_core::TlvEncode;
+    use nostr_sdk::prelude::*;
+    for long in [10u64, 1_000, 5_000] {
+        let mut w = World::new().await;
+        // a ledger of somebody's, on the relay
+        let mut other = Chain::open(&kp(50), "bcrt1qother", 0, 0);
+        let pad = LedgerOperation::QuorumJoin {
+            operator_id: kp(1).public_key(),
+            ledger_id: "x".into(),
+            membership_expires: 5000,
+        };
+        for i in 0..long {
+            other.push(&kp(50), pad.clone(), 20 + i as u32 / 100, &[]);
+        }
+        let keys = Keys::generate();
+        let events = other.updates.iter().map(|u| {
+            let tag = hex::encode(&u.ledger_id[..8]);
+            let body = base64::engine::general_purpose::STANDARD.encode(u.tlv_encode());
+            EventBuilder::new(Kind::Custom(9100), body)
+                .tag(Tag::custom(TagKind::custom("d"), [tag]))
+                .custom_created_at(Timestamp::from(1_700_000_000 + u.sequence_number / 10))
+                .sign_with_keys(&keys)
+                .unwrap()
+        });
+        w.net = w.net.beside(events.collect()).await;
+        let m = w.net.node(10).await;
+        for _ in 0..long {
+            w.chain.push(&kp(1), pad.clone(), 180, &[&w.m.kp, &kp(11), &kp(12)]);
+        }
+        m.hold(&w.chain);
+        w.m = m;
+        let payment = w.proof(&kp(11), OutPoint::new(Txid::from_byte_array([0xde; 32]), 0), 9000);
+        let spend = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::ZERO,
+                script_pubkey: bitcoin::ScriptBuf::new_op_return([7; 32]),
+            }],
+        };
+        let spend = |spent: &Chain| FraudProof {
+            proof_type: FraudProofType::UnauthorizedVaultSpend,
+            evidence: FraudEvidence::UnauthorizedVaultSpend {
+                spent_ledger_id: hex::encode(spent.id),
+                governing_quorumbegin_seq: 1,
+                spend_tx_hex: bitcoin::consensus::encode::serialize_hex(&spend),
+                spend_block_hash: FakeChain::hash_at(100),
+                prevouts: vec![],
+                challenge_update: None,
+                lapse_block_hash: None,
+            },
+            ..payment.clone()
+        };
+        let hex_of = |u: &deposits_core::SignedLedgerUpdate| hex::encode(u.tlv_encode());
+        let carried: Vec<String> = other.updates.iter().take(300).map(hex_of).collect();
+        let migration = FraudProof {
+            proof_type: FraudProofType::UncreditedOnchainPayment,
+            evidence: FraudEvidence::UncreditedMigration {
+                source_notice_update: hex_of(&other.updates[0]),
+                source_qb_update: hex_of(&other.updates[1]),
+                proof_update: hex_of(&w.chain.updates[1]),
+                confirmed_at_block_hash: FakeChain::hash_at(100),
+                source_chain: carried,
+            },
+            ..payment.clone()
+        };
+        for (what, p) in [
+            ("a payment that never was", payment.clone()),
+            ("a spend that never was, of a ledger not held", spend(&other)),
+            ("a migration that never was", migration),
+        ] {
+            let b = FraudBroadcast {
+                proof: p,
+                embedding: None,
+                causal_chain: vec![],
+            };
+            let size = serde_json::to_vec(&b).unwrap().len();
+            for turn in 1..=2 {
+                let began = std::time::Instant::now();
+                let said = w.m.node.verify_fraud_grounds(&b, u64::MAX).await;
+                let took = began.elapsed().as_secs_f64() * 1000.0;
+                let said = said.map_or_else(|e| e.chars().take(90).collect(), |_| "ok".to_string());
+                eprintln!("COST {long:5} updates, {size:6} bytes, {what}, {turn}: {took:8.1} ms ({said})");
+            }
+        }
+    }
+}
+
 /// `n` proofs, ten to a second from `from` on, as events: the ids tell them apart.
 fn proof_events(p: &FraudProof, n: u64, from: u64) -> Vec<nostr_sdk::Event> {
     use nostr_sdk::prelude::*;
@@ -681,6 +849,49 @@ async fn all_come(
             missed.remove(&fp.event_id);
         }
     }
+}
+
+/// The judge of a confiscation reads so many proofs and no more, since it is waited for. Where
+/// there are more, or the relay does not finish, it has no verdict: never that there is no proof.
+/// One it verified before needs no relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confiscations_judge_that_has_not_read_every_proof_says_so() {
+    let mut w = World::new().await;
+    let p = w.proof(&kp(11), w.pay(9000), 9000);
+    let crowded = hex::encode([0; 32]);
+    let quiet = hex::encode([1; 32]);
+    let crowd = proof_events(&p, 20_500, 1_800_000_000);
+    w.net = w.net.beside(crowd).await;
+    let m = w.net.node(10).await;
+    m.hold(&w.chain);
+    w.m = m;
+    w.net.mine(80, &[&w.m]);
+    let of = w.m.node.fetch_fraud_proof_type_for_ledger(&quiet).await;
+    assert!(matches!(of, Err(None)), "{of:?}");
+    let of = w.m.node.fetch_fraud_proof_type_for_ledger(&crowded).await;
+    assert!(matches!(&of, Err(Some(why)) if why.contains("more fraud proofs")), "{of:?}");
+    let (_, unread) = w.m.node.fetch_uncredited_payment_proofs(&crowded, &w.chain.updates).await;
+    assert!(unread.is_some());
+
+    // the relay, from now on, finishes no answer
+    let (url, keep_back) = super::test_net::unfinishing(&w.net.relay).await;
+    keep_back.store(1000, Ordering::SeqCst);
+    w.net.relay = url;
+    let cut_off = w.net.node(13).await;
+    let of = cut_off.node.fetch_fraud_proof_type_for_ledger(&quiet).await;
+    assert!(matches!(of, Err(Some(_))), "{of:?}");
+
+    // what it verified itself it knows without one
+    let ledger_id = hex::encode(w.chain.id);
+    let b = FraudBroadcast {
+        proof: p,
+        embedding: None,
+        causal_chain: vec![],
+    };
+    cut_off.hold(&w.chain);
+    cut_off.node.verify_fraud_broadcast_locally(&b).await.unwrap();
+    let of = cut_off.node.fetch_fraud_proof_type_for_ledger(&ledger_id).await;
+    assert!(matches!(of, Ok(FraudProofType::UncreditedOnchainPayment)), "{of:?}");
 }
 
 /// Nor does a crowd at one ledger hide a proof about it, when the ledger's are read again.

@@ -355,7 +355,7 @@ impl Node {
             .filter(|u| u.sequence_number < acquire.sequence_number)
             .cloned()
             .collect();
-        let (proven, _) = self
+        let (proven, unread) = self
             .fetch_uncredited_payment_proofs(ledger_id, &before)
             .await;
         let mut r = self.residue_of(
@@ -369,6 +369,7 @@ impl Node {
             u64::MAX,
         );
         r.undecided.extend(missing);
+        r.undecided.extend(unread);
         Ok(Some((r, conf)))
     }
 

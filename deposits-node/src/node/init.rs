@@ -346,6 +346,7 @@ impl Node {
             })),
             proof_visitors: Mutex::new(Vec::new()),
             recent_verified_proofs: Mutex::new(Default::default()),
+            aside: Mutex::new(Default::default()),
             pending_fork_publications: Mutex::new(std::collections::HashSet::new()),
             pending_dereliction_watches: Mutex::new(HashMap::new()),
             reported_derelictions: Mutex::new(std::collections::HashSet::new()),

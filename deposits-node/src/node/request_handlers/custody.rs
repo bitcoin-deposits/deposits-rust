@@ -1228,10 +1228,9 @@ impl Node {
         //    Either is sufficient for the verifier to know the
         //    confiscation is grounded; we refuse only if neither is
         //    on the relay.
-        let proof_type = match self
-            .fetch_fraud_proof_type_for_ledger(&request.ledger_id)
-            .await
-        {
+        let on_relays = self.fetch_fraud_proof_type_for_ledger(&request.ledger_id).await;
+        let unread = on_relays.as_ref().err().cloned().flatten();
+        let proof_type = match on_relays.ok() {
             Some(pt) => pt,
             None => match self
                 .fetch_quorum_expired_inline_evidence(&request.ledger_id)
@@ -1251,11 +1250,12 @@ impl Node {
                         None => self
                             .fetch_non_conforming_update_inline_evidence(&request.ledger_id)
                             .await
-                            .ok_or_else(|| {
-                                "no kind:9101 fraud broadcast, or fork-branch QuorumExpired / \
+                            .ok_or_else(|| match unread {
+                                Some(why) => format!("{}{why}", deposits_core::fraud::NO_VERDICT),
+                                None => "no kind:9101 fraud broadcast, or fork-branch QuorumExpired / \
                                  equivocation / non-conforming-cosignature / \
                                  non-conforming-update evidence for this ledger"
-                                    .to_string()
+                                    .to_string(),
                             })?,
                     },
                 },

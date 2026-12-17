@@ -3211,10 +3211,13 @@ impl Node {
             }
 
             // Handle fraud proofs
-            {
+            let judging = !self.rests_from_judging();
+            let judged_from = std::time::Instant::now();
+            if judging {
+                self.drive_aside();
                 let phase_start = std::time::Instant::now();
                 while phase_start.elapsed() < std::time::Duration::from_secs(2) {
-                    let Some(fp) = self.nostr.try_recv_fraud_proof() else {
+                    let Some(fp) = self.next_fraud_proof() else {
                         break;
                     };
                     tracing::info!(
@@ -3222,21 +3225,11 @@ impl Node {
                         &fp.sender[..12.min(fp.sender.len())],
                         &fp.event_id[..16.min(fp.event_id.len())]
                     );
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        self.handle_fraud_proof(fp),
-                    )
-                    .await
-                    {
-                        Ok(()) => {}
-                        Err(_) => {
-                            tracing::error!("handle_fraud_proof timed out after 5s");
-                            break;
-                        }
-                    }
+                    self.judge_in_time(fp).await;
                 }
                 metrics::record_run_loop_phase("drain_fraud_proofs", phase_start.elapsed());
             }
+            let judged_for = judged_from.elapsed();
 
             // Handle responses (for auto-recording attestations)
             {
@@ -3283,8 +3276,12 @@ impl Node {
 
             // Fraud proofs parked while our replica was behind, judged again
             // once the updates they rest on have arrived.
-            self.rejudge_parked_fraud_proofs().await;
-            self.drive_accusations().await;
+            if judging {
+                let again_from = std::time::Instant::now();
+                self.rejudge_parked_fraud_proofs().await;
+                self.drive_accusations().await;
+                self.rest_from_judging(judged_for + again_from.elapsed());
+            }
 
             // Check for outbound messages (non-blocking)
             while let Ok(outbound) = self.outbound_rx.lock().unwrap().try_recv() {
