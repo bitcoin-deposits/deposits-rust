@@ -866,6 +866,26 @@ fn dormancy_notice_blocks_default() -> u32 {
     DORMANCY_NOTICE_BLOCKS_DEFAULT
 }
 
+/// Why `operation`'s witness does not authorize it under `descriptor`, if it does not: refused, or not
+/// to be judged here.
+fn witness_refusal(
+    authorizer: &impl crate::types::Authorizer,
+    descriptor: &str,
+    op: &crate::messages::LedgerOperation,
+    operation: &'static str,
+    detail: &str,
+) -> Option<ConformanceViolation> {
+    use crate::types::Authority;
+    match authorizer.judge(descriptor, op) {
+        Authority::Granted => None,
+        Authority::Denied => Some(ConformanceViolation::InvalidWitness {
+            operation,
+            detail: detail.to_string(),
+        }),
+        Authority::Unjudged(detail) => Some(ConformanceViolation::Unjudged { operation, detail }),
+    }
+}
+
 /// DEP-20 §8: a pk(K) deposit's address, the key-path P2TR with K's x-only key internal.
 pub fn pk_key_path_spk(descriptor: &str) -> Option<bitcoin::ScriptBuf> {
     let hex_key = descriptor.strip_prefix("pk(")?.strip_suffix(')')?;
@@ -3482,12 +3502,13 @@ impl LedgerState {
         match operation {
             LedgerOperation::InvoiceLock { deposit_id, .. } => {
                 if let Some(deposit) = self.deposits.get(deposit_id) {
-                    if !authorizer.authorize(&deposit.descriptor, operation) {
-                        violations.push(ConformanceViolation::InvalidWitness {
-                            operation: "InvoiceLock",
-                            detail: "witness does not satisfy deposit descriptor".to_string(),
-                        });
-                    }
+                    violations.extend(witness_refusal(
+                        authorizer,
+                        &deposit.descriptor,
+                        operation,
+                        "InvoiceLock",
+                        "witness does not satisfy deposit descriptor",
+                    ));
                 }
             }
             LedgerOperation::InvoiceFulfill {
@@ -3510,12 +3531,13 @@ impl LedgerState {
             }
             LedgerOperation::OnchainLock { deposit_id, .. } => {
                 if let Some(deposit) = self.deposits.get(deposit_id) {
-                    if !authorizer.authorize(&deposit.descriptor, operation) {
-                        violations.push(ConformanceViolation::InvalidWitness {
-                            operation: "OnchainLock",
-                            detail: "witness does not satisfy deposit descriptor".to_string(),
-                        });
-                    }
+                    violations.extend(witness_refusal(
+                        authorizer,
+                        &deposit.descriptor,
+                        operation,
+                        "OnchainLock",
+                        "witness does not satisfy deposit descriptor",
+                    ));
                 }
             }
             LedgerOperation::TransferLock {
@@ -3525,13 +3547,13 @@ impl LedgerState {
                 // Since apply() already consumed the balance, we check against current state
                 // where the deposit still exists.
                 if let Some(deposit) = self.deposits.get(source_deposit_id) {
-                    if !authorizer.authorize(&deposit.descriptor, operation) {
-                        violations.push(ConformanceViolation::InvalidWitness {
-                            operation: "TransferLock",
-                            detail: "witness does not satisfy source deposit descriptor"
-                                .to_string(),
-                        });
-                    }
+                    violations.extend(witness_refusal(
+                        authorizer,
+                        &deposit.descriptor,
+                        operation,
+                        "TransferLock",
+                        "witness does not satisfy source deposit descriptor",
+                    ));
                 }
             }
             LedgerOperation::TransferComplete { .. } => {
@@ -3547,13 +3569,13 @@ impl LedgerState {
                 // required.
                 {
                     if let Some(pending) = &before.transfer {
-                        if !authorizer.authorize(&pending.completion_script, operation) {
-                            violations.push(ConformanceViolation::InvalidWitness {
-                                operation: "TransferComplete",
-                                detail: "script_witness does not satisfy lock's completion_script"
-                                    .to_string(),
-                            });
-                        }
+                        violations.extend(witness_refusal(
+                            authorizer,
+                            &pending.completion_script,
+                            operation,
+                            "TransferComplete",
+                            "script_witness does not satisfy lock's completion_script",
+                        ));
                     }
                 }
             }
@@ -3561,16 +3583,17 @@ impl LedgerState {
             | LedgerOperation::ExitCancel { deposit_id, .. } => {
                 // DEP-20 §3: depositor-signed like any spend (DEP-17 op `spend`, kind exit/exit_cancel).
                 if let Some(deposit) = self.deposits.get(deposit_id) {
-                    if !authorizer.authorize(&deposit.descriptor, operation) {
-                        violations.push(ConformanceViolation::InvalidWitness {
-                            operation: if matches!(operation, LedgerOperation::ExitRequest { .. }) {
-                                "ExitRequest"
-                            } else {
-                                "ExitCancel"
-                            },
-                            detail: "witness does not satisfy deposit descriptor".to_string(),
-                        });
-                    }
+                    violations.extend(witness_refusal(
+                        authorizer,
+                        &deposit.descriptor,
+                        operation,
+                        if matches!(operation, LedgerOperation::ExitRequest { .. }) {
+                            "ExitRequest"
+                        } else {
+                            "ExitCancel"
+                        },
+                        "witness does not satisfy deposit descriptor",
+                    ));
                 }
             }
             LedgerOperation::DepositKeyRotate { .. } => {
@@ -3584,13 +3607,13 @@ impl LedgerState {
                 // the full op shape, not just the candidate descriptor bytes.
                 {
                     if let Some(old_deposit) = &before.deposit {
-                        if !authorizer.authorize(&old_deposit.descriptor, operation) {
-                            violations.push(ConformanceViolation::InvalidWitness {
-                                operation: "DepositKeyRotate",
-                                detail: "witness does not satisfy old deposit descriptor"
-                                    .to_string(),
-                            });
-                        }
+                        violations.extend(witness_refusal(
+                            authorizer,
+                            &old_deposit.descriptor,
+                            operation,
+                            "DepositKeyRotate",
+                            "witness does not satisfy old deposit descriptor",
+                        ));
                     }
                 }
             }
