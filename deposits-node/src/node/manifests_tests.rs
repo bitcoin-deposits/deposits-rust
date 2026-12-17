@@ -4,6 +4,7 @@
 
 use super::named_dispute_tests::{enter_lower_late, judged, Spread};
 use super::test_net::{lose, mute};
+use super::verified_inbound_tests::kp;
 use super::*;
 use bitcoin::hashes::Hash;
 use std::time::Duration;
@@ -85,4 +86,55 @@ async fn a_manifest_the_relay_lost_comes_back_from_whoever_signed() {
         (true, false),
         "its signer answered with its manifest"
     );
+}
+
+/// Anyone signs an operation that does not decode, under any ledger's id: its type is its first bytes.
+/// In cl-deposits one made every judge fail, and an honest confiscation nobody could judge was taken for
+/// one nobody answered for. Here it changes nothing, whoever signed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_that_does_not_decode_stops_no_judge() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.mine(1);
+    let ups = s.ms[1].node.fetch_dispute_whole(&s.id).await.unwrap();
+    let mut n = 0;
+    for kind in [12u8, 54, 57, 32] {
+        let Some(like) = ups
+            .iter()
+            .find(|u| u.message.get(2) == Some(&kind) || u.message.first() == Some(&kind))
+        else {
+            continue;
+        };
+        for by in [kp(200), s.ms[2].kp, kp(1)] {
+            let mut u = like.clone();
+            u.operator_id = by.public_key();
+            u.message.truncate(6);
+            u.cosignatures.clear();
+            u.operator_signature = bitcoin::secp256k1::Secp256k1::new()
+                .sign_schnorr_no_aux_rand(
+                    &bitcoin::secp256k1::Message::from_digest(u.operator_digest()),
+                    &by,
+                )
+                .serialize();
+            u.content_hash = u.compute_hash();
+            assert!(
+                <deposits_core::messages::LedgerOperation as deposits_core::TlvDecode>::tlv_decode(
+                    &u.message
+                )
+                .is_err()
+            );
+            s.publish(&s.ms[1], &u).await;
+            n += 1;
+        }
+    }
+    assert!(n >= 9, "{n}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // it neither keeps the members from confiscating, nor a judge from excusing it
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    assert_eq!(judged(&s, &judge, &tx, h).await, (true, true));
+    assert!(s.excused(&judge, &tx, h).await);
 }
