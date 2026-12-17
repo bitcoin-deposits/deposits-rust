@@ -276,12 +276,15 @@ impl Node {
     ) -> Result<(), String> {
         use bitcoin::hashes::{sha256, Hash};
         use deposits_core::{TlvDecode, TlvEncode};
-        let accept = {
+        let state = {
             let ledgers = self.handler.ledgers.lock().unwrap();
-            let held = ledgers.get(ledger_id);
-            held.and_then(|l| l.read().unwrap().state.dormancy_accept.clone())
-        }
-        .ok_or("no accept to resolve")?;
+            ledgers.get(ledger_id).map(|l| l.read().unwrap().state.clone())
+        };
+        let state = state.ok_or("ledger gone")?;
+        let accept = state
+            .dormancy_accept
+            .as_ref()
+            .ok_or("no accept to resolve")?;
         let hist = self.receiver_history(source).await;
         let nu = hist.iter().rev().find(|u| {
             matches!(LedgerOperation::tlv_decode(&u.message),
@@ -299,6 +302,7 @@ impl Node {
             source_qb_update: qu.tlv_encode(),
             confiscation_tx: None,
         };
+        self.credit_depth_refusal(&state, &op)?;
         self.commit_operation(ledger_id, op)
             .await
             .map(|_| ())
@@ -374,6 +378,9 @@ impl Node {
                 else {
                     return err("source required: a DormancyAccept names its source ledger");
                 };
+                if let Err(e) = self.check_migration_terms(&self.complete_ledger_history(&ledger_id)) {
+                    return err(e);
+                }
                 // The accept it took over may still wait for what the confiscation left (DEP-06
                 // §Residue).
                 if self.residue_held(&ledger_id) != Ok(0) {

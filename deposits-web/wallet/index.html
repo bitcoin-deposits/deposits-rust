@@ -3578,6 +3578,7 @@ window.doWalletRecvOnchain = async function() {
         if (r.offer_id) deposit.offer_id = r.offer_id;
         saveState(); renderDeposits();
         showRecvResult(r.funding_address);
+        logCreditDepth(r);
         try { await navigator.clipboard.writeText(r.funding_address); log('Address copied to clipboard', 'success'); } catch {}
       }
     } else {
@@ -3585,6 +3586,12 @@ window.doWalletRecvOnchain = async function() {
     }
   } catch (e) { log(`Offer error: ${e.message}`, 'error'); }
 };
+
+// DEP-10 §Depth: how deep a payment to the offer must be before it is credited, as its answer says.
+function logCreditDepth(r) {
+  const n = r.credit_confirmations;
+  if (Number.isInteger(n)) log(`A payment is credited once it has ${n} confirmation${n === 1 ? '' : 's'}`);
+}
 
 // DEP-10: the operator signs an offer and a member of the ledger's quorum cosigns it; the answer
 // that carries it is only the word of whoever holds the operator's messaging key. An address is
@@ -3990,7 +3997,11 @@ function uncreditedLightningEvidenceBytes(paymentHash, preimage) {
 // Check stored evidence for uncredited payments and initiate fraud proofs.
 async function checkForFraud() {
   if (!state.evidence || state.evidence.length === 0) return;
-  const GRACE_BLOCKS = 6; // extra blocks beyond required confirmations
+  // An operator credits a payment once it is deep (DEP-10 §Depth) and has the ledger's
+  // service_response_blocks to do it (DEP-06 §The payment), 72 unless its members declare others.
+  // Before that nothing is overdue. This wallet does not read the chain: it cannot tell whether
+  // the address was paid.
+  const CREDIT_TERMS_BLOCKS = 72;
 
   for (const ev of state.evidence) {
     if (ev.settled || ev.fraud_proof_embedded) continue;
@@ -4006,10 +4017,10 @@ async function checkForFraud() {
 
       // Check if enough blocks have passed since the offer's deadline
       const deadlineBlock = ev.deadline_block || 0;
-      if (deadlineBlock === 0 || cachedBlockHeight < deadlineBlock + GRACE_BLOCKS) continue;
+      if (deadlineBlock === 0 || cachedBlockHeight < deadlineBlock + CREDIT_TERMS_BLOCKS) continue;
 
       if (!ev.fraud_proof_hash) {
-        log(`Uncredited on-chain payment for ${ev.deposit_alias} — deadline block ${deadlineBlock} passed at block ${cachedBlockHeight}`, 'error');
+        log(`No credit for ${ev.deposit_alias} ${cachedBlockHeight - deadlineBlock} blocks after its offer ended at block ${deadlineBlock}: if you paid its address by then, the credit is overdue`, 'error');
 
         const evidenceBytes = uncreditedOnchainEvidenceBytes(
           ev.offer_id, ev.funding_address || '', ev.max_sats || 0, deadlineBlock
@@ -4327,6 +4338,7 @@ window.doAddOffer = async function() {
       saveState();
       renderDeposits();
       log(`Funding address: ${addr}`, 'success');
+      logCreditDepth(r);
       document.getElementById('invoice-text').textContent = addr;
       document.getElementById('invoice-display').style.display = 'block';
       try { renderQR(document.getElementById('invoice-qr'), addr); } catch {}

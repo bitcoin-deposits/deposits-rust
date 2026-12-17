@@ -169,6 +169,13 @@ pub struct Ledger {
     /// longer hold on a long ledger. In memory only; after a restart, replay is the fallback.
     #[serde(skip, default)]
     pub pre_quorum_begin: Option<(u64, LedgerState)>,
+    /// The on-chain credits of the updates [`Ledger::drop_history`] took out of `history`: the
+    /// output and the address each names, and the first sequence that did. What was credited once
+    /// must not be forgotten with the update: a payment claimed again after its credit had left
+    /// memory was credited again, and its members cosigned it. In memory only; a restart reads
+    /// the whole log and drops what does not fit again. About 150 bytes a credit.
+    #[serde(skip, default)]
+    pub credits_dropped: std::collections::BTreeMap<([u8; 32], u32, String), u64>,
     /// The newest checkpoint: the state after `seq`, made by replaying the updates since the
     /// previous checkpoint from it, never copied from `state` (see [`Ledger::verify_checkpoint`]).
     /// Persisted beside the ledger log; in memory here.
@@ -398,6 +405,7 @@ impl Ledger {
             history: Vec::new(),
             created_at: std::collections::HashMap::new(),
             pre_quorum_begin: None,
+            credits_dropped: Default::default(),
             verified_checkpoint: None,
         }
     }
@@ -415,6 +423,7 @@ impl Ledger {
             history: Vec::new(),
             created_at: std::collections::HashMap::new(),
             pre_quorum_begin: None,
+            credits_dropped: Default::default(),
             verified_checkpoint: None,
         }
     }
@@ -436,6 +445,7 @@ impl Ledger {
             history: Vec::new(),
             created_at: std::collections::HashMap::new(),
             pre_quorum_begin: None,
+            credits_dropped: Default::default(),
             verified_checkpoint: None,
         }
     }
@@ -2052,6 +2062,7 @@ impl Ledger {
             history: updates,
             created_at: std::collections::HashMap::new(),
             pre_quorum_begin: None,
+            credits_dropped: Default::default(),
             verified_checkpoint: None,
         }
     }
@@ -2122,11 +2133,68 @@ impl Ledger {
         )
     }
 
+    /// Take the oldest `n` updates out of memory, remembering what they credited. Every cut of
+    /// `history` goes through here.
+    pub fn drop_history(&mut self, n: usize) {
+        if self.history.first().is_some_and(|u| u.sequence_number == 0) {
+            // a whole chain: what another had credited is not this one's
+            self.credits_dropped.clear();
+        }
+        for u in self.history.drain(..n) {
+            let Ok(op) = <LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message) else {
+                continue;
+            };
+            for leaf in op.leaves() {
+                if let LedgerOperation::OnchainCredit {
+                    txid,
+                    vout,
+                    funding_address,
+                    ..
+                } = leaf
+                {
+                    self.credits_dropped
+                        .entry((*txid, *vout, funding_address.clone()))
+                        .or_insert(u.sequence_number);
+                }
+            }
+        }
+    }
+
+    /// The first sequence at which this ledger credited output `vout` of `txid` (internal byte
+    /// order), however long ago: [`crate::fraud::onchain_credit_seq`] over the whole chain.
+    pub fn onchain_credit_seq(&self, txid: &[u8; 32], vout: u32) -> Option<u64> {
+        let mut shown = *txid;
+        shown.reverse();
+        let dropped = [*txid, shown].into_iter().filter_map(|t| {
+            self.credits_dropped
+                .range((t, vout, String::new())..)
+                .take_while(|((x, v, _), _)| (*x, *v) == (t, vout))
+                .map(|(_, seq)| *seq)
+                .min()
+        });
+        dropped
+            .min()
+            .or_else(|| crate::fraud::onchain_credit_seq(&self.history, txid, vout))
+    }
+
+    /// Whether an `OnchainCredit` on this ledger names `address`, however long ago.
+    pub fn credited_address(&self, address: &str) -> bool {
+        self.credits_dropped.keys().any(|(_, _, a)| a == address)
+            || self.history.iter().any(|u| {
+                <LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message).is_ok_and(|op| {
+                    op.leaves().iter().any(|leaf| {
+                        matches!(leaf, LedgerOperation::OnchainCredit { funding_address, .. }
+                            if funding_address == address)
+                    })
+                })
+            })
+    }
+
     /// Member policy, never judged (a repeated outpoint is no rule break: ledgers were seeded
     /// with hundreds of credits naming one): why we do not cosign `operation`, or `None`. An
     /// `OnchainCredit` that names a funding address is the credit of a payment to an offer
-    /// (DEP-10 §Completion), owed once; a second one for the same output and address, in the
-    /// history we hold, is an operator crediting one payment twice. A credit that names no
+    /// (DEP-10 §Completion), owed once; a second one for the same output and address,
+    /// however long ago, is an operator crediting one payment twice. A credit that names no
     /// address (the operator's own word, a seeded balance) is not looked at.
     pub fn repeat_credit_refusal(&self, operation: &LedgerOperation) -> Option<String> {
         fn key(op: &LedgerOperation) -> Option<(&[u8; 32], u32, &str)> {
@@ -2146,6 +2214,15 @@ impl Ledger {
         }
         if new.iter().enumerate().any(|(i, k)| new[..i].contains(k)) {
             return Some("refused: one payment credited twice in one update".to_string());
+        }
+        let dropped = new.iter().find_map(|(txid, vout, address)| {
+            self.credits_dropped
+                .get(&(**txid, *vout, address.to_string()))
+        });
+        if let Some(seq) = dropped {
+            return Some(format!(
+                "refused: the payment this credits was credited at sequence {seq}"
+            ));
         }
         self.history.iter().find_map(|u| {
             let op = <LedgerOperation as crate::tlv::TlvDecode>::tlv_decode(&u.message).ok()?;
