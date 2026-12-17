@@ -136,6 +136,14 @@ async fn nobody_else_puts_an_expiry_dispute_off() {
 /// nothing: no dispute on either. Once it answers, the dispute is entered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_chain_decides_for_a_replica_that_is_behind() {
+    // nor where the relays show nothing past our tip: they may not hold yet that we are behind
+    let s = Spread::new().await;
+    s.net.chain.unread.lock().unwrap().insert(s.vault.txid);
+    mine_to(&s, due());
+    assert_eq!(disputing(&s).await, 0, "current, and the chain does not answer");
+    s.net.chain.unread.lock().unwrap().clear();
+    assert_eq!(disputing(&s).await, 3);
+
     let s = Spread::new().await;
     put(&s, &one(&s, &kp(1), s.tip + 5_000_000, false)).await;
     mine_to(&s, due() + BEHIND_GRACE_BLOCKS);
@@ -182,7 +190,7 @@ fn expired_replica_vector() {
     let v: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/vectors/expired_replica.json")).unwrap();
     let cases = v["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 15);
+    assert_eq!(cases.len(), 17);
     for c in cases {
         let is = |k: &str| c[k].as_bool().unwrap();
         let linked = match c["next"].as_str().unwrap() {

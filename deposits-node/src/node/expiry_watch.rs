@@ -64,8 +64,9 @@ pub(crate) enum Lapse {
 /// past our tip. `linked`: they hold an update of its that follows our tip (`None`: the read did
 /// not finish). `late`: [`BEHIND_GRACE_BLOCKS`] have passed as well. `advancing`:
 /// [`Node::replica_advancing`]. A sequence nothing leads up to proves nothing: the operator of a
-/// lapsed quorum signed one far ahead, and no member disputed it, ever (found 2026-12-17). Vector
-/// `expired_replica.json`.
+/// lapsed quorum signed one far ahead, and no member disputed it, ever (found 2026-12-17). And the
+/// chain is asked whatever the relays show: they may not hold yet, or may hide, that we are behind.
+/// Vector `expired_replica.json`.
 pub(crate) fn judge_lapse(
     shown_current: bool,
     linked: Option<bool>,
@@ -75,8 +76,7 @@ pub(crate) fn judge_lapse(
 ) -> Lapse {
     match linked {
         None => Lapse::RelaysUnread,
-        Some(false) if shown_current => Lapse::Dispute,
-        _ if !late => Lapse::CatchUp,
+        Some(linked) if (linked || !shown_current) && !late => Lapse::CatchUp,
         Some(true) if advancing => Lapse::CatchUp,
         _ => match vault() {
             VaultSays::NotRenewed => Lapse::Dispute,

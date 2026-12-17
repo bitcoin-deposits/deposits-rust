@@ -7,7 +7,7 @@
    "next": "none",
    "late": false,
    "advancing": false,
-   "vault": "unread",
+   "vault": "unspent",
    "then": "dispute"
   },
   {
@@ -16,8 +16,26 @@
    "next": "none",
    "late": true,
    "advancing": false,
-   "vault": "spent",
+   "vault": "unspent",
    "then": "dispute"
+  },
+  {
+   "name": "current, nothing follows, the chain unread",
+   "shown_current": true,
+   "next": "none",
+   "late": false,
+   "advancing": false,
+   "vault": "unread",
+   "then": "chain unread"
+  },
+  {
+   "name": "current, nothing follows, the vault spent",
+   "shown_current": true,
+   "next": "none",
+   "late": false,
+   "advancing": false,
+   "vault": "spent",
+   "then": "catch up"
   },
   {
    "name": "the relays did not finish",
