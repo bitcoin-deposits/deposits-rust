@@ -510,7 +510,16 @@ impl Node {
             &ledger_id[..16.min(ledger_id.len())],
             updates.len()
         );
-        self.fetch_all_ledger_updates_paginated(ledger_id).await
+        let all = self.fetch_all_ledger_updates_paginated(ledger_id).await;
+        if lottery_updates_complete(&all) {
+            return all;
+        }
+        // That walk ends after four pages with nothing of the ledger in them, as anyone can fill: nobody
+        // could then claim the lottery, or arm a later round. This one asks the members by name.
+        match self.fetch_dispute_whole(ledger_id).await {
+            Ok(dispute) => self.with_held(ledger_id, dispute),
+            Err(_) => all,
+        }
     }
 
     /// The base ledger's updates at `seqs`, from the ledger we hold (its in-memory history,

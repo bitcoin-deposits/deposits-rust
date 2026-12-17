@@ -896,6 +896,8 @@ mod expiry_wait_tests;
 #[cfg(test)]
 mod huge_sequence_tests;
 #[cfg(test)]
+mod flood_stall_tests;
+#[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
 mod recovery_command_tests;

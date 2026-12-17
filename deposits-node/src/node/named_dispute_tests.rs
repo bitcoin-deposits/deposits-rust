@@ -1645,10 +1645,16 @@ async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
 
 /// `tx` paying one satoshi less, signed anew by whoever signed it: a theft its signers really made.
 fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
+    let less = |t: &mut Transaction| t.output[0].value -= bitcoin::Amount::from_sat(1);
+    resigned_as(s, tx, less)
+}
+
+/// `tx` as `change` makes it, signed anew by whoever signed it.
+fn resigned_as(s: &Spread, tx: &Transaction, change: impl Fn(&mut Transaction)) -> Transaction {
     use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
     use bitcoin::taproot::{LeafVersion, TapLeafHash};
     let mut theft = tx.clone();
-    theft.output[0].value -= bitcoin::Amount::from_sat(1);
+    change(&mut theft);
     let at = (tx.input.iter())
         .position(|i| i.previous_output == s.vault)
         .unwrap();
@@ -1695,6 +1701,45 @@ fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
     witness.push(&stack[n - 1]);
     theft.input[at].witness = witness;
     theft
+}
+
+/// DEP-06 §"Arm-and-reveal forfeiture" has a punitive confiscation pay each armer a share, and
+/// `recovery confiscate` builds one. No node does, and no judge reads one: whoever signs it is convicted.
+/// At the tier where one signature is enough, that command needs nobody else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confiscation_that_pays_armer_shares_convicts_its_signers() {
+    use deposits_core::tapscript_reserves::build_armer_share_output;
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (honest, _) = s.confiscate(0).await;
+    let ctx = s.ms[0].node.lottery_context(&s.id).await.unwrap();
+    let owed = bitcoin::Amount::from_sat(8_000);
+    let shares = |t: &mut Transaction| {
+        let (n, fee) = (ctx.participants.len() as u64, 400);
+        let each = ((RES + COL) / 1000 - fee - owed.to_sat()) / n;
+        t.output.truncate(1);
+        t.output[0].value = owed;
+        for (_, p) in &ctx.participants {
+            let net = bitcoin::Network::Regtest;
+            let (voters, of) = (&ctx.recovery_voters, ctx.recovery_threshold);
+            let o = build_armer_share_output(&p.pubkey, &p.commitment_hash, voters, of, net).unwrap();
+            t.output.push(bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(each),
+                script_pubkey: o.script_pubkey(),
+            });
+        }
+    };
+    let tx = resigned_as(&s, &honest, shares);
+    s.net.chain.swap(&honest, &tx);
+    let h = s.net.chain.tip();
+    let judge = s.net.node(77).await;
+    assert!(!s.excused(&judge, &tx, h).await);
+    for m in &s.ms {
+        assert!(convicts(&s, &judge, &tx, h, m).await);
+    }
 }
 
 /// The whole path, from the judge through the challenge watch to the accusation: a node that keeps the
@@ -2458,7 +2503,7 @@ async fn entries_a_few_blocks_ahead_are_waited_for_in_both() {
 
 /// Every member reveals, and the one the draw picks never claims: its machine is gone, or its coin is.
 /// Who the draw picked, and the confiscation and its height.
-async fn unclaimed(s: &Spread) -> (usize, Transaction, u32) {
+pub(super) async fn unclaimed(s: &Spread) -> (usize, Transaction, u32) {
     for i in 0..3 {
         s.dispute(i, s.tip).await;
     }
