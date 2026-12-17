@@ -1,4 +1,4 @@
 FROM nginx:alpine
-COPY index.html /usr/share/nginx/html/
-COPY vendor/ /usr/share/nginx/html/vendor/
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY index.html web-wallet-to-cli.py sw.js /usr/share/nginx/html/
 EXPOSE 80
