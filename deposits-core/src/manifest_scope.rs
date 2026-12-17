@@ -128,6 +128,7 @@ pub fn manifest_scope(
     manifest: &[NamedArm],
     closes: Option<u32>,
 ) -> Result<ManifestScope, String> {
+    let updates = &*crate::custody::cosigned(updates, closes);
     let custody = Custody::of(updates).ok_or("no LedgerOpen for this ledger")?;
     if manifest.is_empty() {
         return Err("empty manifest".into());

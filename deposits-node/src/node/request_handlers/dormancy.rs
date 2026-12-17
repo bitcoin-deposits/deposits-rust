@@ -100,7 +100,7 @@ impl Node {
         ledger_id: &str,
         updates: Vec<deposits_core::SignedLedgerUpdate>,
     ) -> Vec<deposits_core::SignedLedgerUpdate> {
-        let settled = self.settled_updates(ledger_id, updates).await;
+        let settled = self.custody_settled(ledger_id, updates).await;
         let id = ledger_id.to_string();
         tokio::task::spawn_blocking(move || proved_chain(&settled, &id))
             .await
