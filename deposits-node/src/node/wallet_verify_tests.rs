@@ -90,7 +90,7 @@ pub(super) fn lock(nonce: u8) -> LedgerOperation {
 }
 
 /// A ledger of a three-member quorum where a payer holds a balance and we hold a deposit.
-fn funded(net: &TestNet) -> Chain {
+pub(super) fn funded(net: &TestNet) -> Chain {
     let mut c = ledger(net, &members(), 1);
     let m = members();
     let all: Vec<&Keypair> = m.iter().collect();

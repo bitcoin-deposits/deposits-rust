@@ -342,6 +342,52 @@ async fn a_lock_counts_by_the_quorum_of_its_time() {
     let _ = first;
 }
 
+/// The whole chain, read once and kept: the next wallet adds what is new to it, though a stranger's
+/// update dated years ahead lay beside it, and reads it all again where the file was altered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_whole_chain_is_added_to() {
+    let net = TestNet::new(100).await;
+    let c = super::wallet_verify_tests::funded(&net);
+    let split = c.updates.len() - 3;
+    let id = hex::encode(c.id);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("chains").join(format!("{id}.log"));
+    let op = kp(OP);
+    let (early, late) = c.updates.split_at(split);
+    let stranger = kp(66);
+    let mut ahead = late[0].clone();
+    ahead.operator_id = stranger.public_key();
+    ahead.content_hash = ahead.compute_hash();
+    let ahead = event(&resign(&ahead, &stranger), &stranger, now + 100_000_000);
+    let old = |u: &SignedLedgerUpdate| event(u, &op, now - 5000 + u.sequence_number);
+    let read = |events: Vec<Event>| {
+        let (id, dir) = (id.clone(), dir.path().to_path_buf());
+        async move {
+            let url = spawn_relay_with(events).await;
+            let t = NostrTransport::new(kp(88).secret_key(), vec![url]).await.unwrap();
+            let v = LedgerView::read(&t, &id, Some(&dir)).await;
+            v.verified().map(|l| l.state.sequence)
+        }
+    };
+    let first: Vec<Event> = early.iter().map(old).chain([ahead]).collect();
+    assert_eq!(read(first).await, Some(split as u64 - 1));
+    // a relay that has only what came since
+    let since = late.iter().map(|u| event(u, &op, now)).collect();
+    let tip = c.updates.len() as u64 - 1;
+    assert_eq!(read(since).await, Some(tip));
+    assert_eq!(read(vec![]).await, Some(tip), "what was kept stands by itself");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    let cut = kept.lines().skip(3).map(|l| format!("{l}\n")).collect::<String>();
+    std::fs::write(&file, cut).unwrap();
+    assert_eq!(read(vec![]).await, None, "a file cut short is no chain");
+    let all: Vec<Event> = c.updates.iter().map(old).collect();
+    assert_eq!(read(all).await, Some(tip));
+}
+
 /// Write `custody_read.json`, shared with cl-deposits and the spec: what is read of a ledger off some
 /// of its updates. `cargo test -p deposits-node --lib write_custody_read -- --ignored`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
