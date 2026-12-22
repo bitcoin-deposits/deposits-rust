@@ -68,3 +68,7 @@ test('nothing is deleted while an old deposit can still be paid, and the phrase 
 test('the page says what becomes of the offers and invoices the web wallet kept', () => {
   assert.match(page, /holds what the web wallet kept of the offers and invoices[^<]*prove nothing by themselves/);
 });
+test('a send that ends with an error or a timeout is not run again before both balances are looked at', () => {
+  const send = steps.find(s => s.includes('deposits-wallet send'));
+  assert.match(send, /If the command ends with an error or a timeout, don't run it again at once: look at both balances first[^]*Run again, it is a second payment\./);
+});
