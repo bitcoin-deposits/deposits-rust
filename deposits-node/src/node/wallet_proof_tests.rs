@@ -164,9 +164,17 @@ async fn a_depositor_proves_with_its_wallet_that_it_was_never_credited() {
     args.remove(0);
     prove_payment(&args).await.unwrap();
 
-    // The web wallet's saved state, made a data directory by web-wallet-to-cli.py: the offer went along.
-    let mut kept = shown.clone();
-    kept["type"] = json!("offer");
+    // The web wallet's saved state, made a data directory by web-wallet-to-cli.py. Its last code
+    // (1925453^, storeEvidence) kept an offer without its descriptor and without the operator's
+    // signature, and an offer the operator did not sign proves nothing: the converter says so, and
+    // prove-payment finds nothing to prove with.
+    let kept = json!({
+        "type": "offer", "deposit_alias": "mine", "created": 1797000000, "offer_id": shown["offer_id"],
+        "funding_address": funding_address, "operator_id": shown["operator_id"],
+        "deadline_block": shown["deadline_block"], "cosigner_pubkey": shown["cosigner_pubkey"],
+        "cosigner_ledger_hash": shown["cosigner_ledger_hash"], "cosign_signature": shown["cosign_signature"],
+        "cosign_verified": true, "ledger_id": id,
+    });
     let web = json!({
         "seed": "42".repeat(32), "network": "regtest",
         "deposits": [{ "alias": "mine", "ledger_id": id, "descriptor": descriptor }],
@@ -178,7 +186,7 @@ async fn a_depositor_proves_with_its_wallet_that_it_was_never_credited() {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../deposits-web/wallet/web-wallet-to-cli.py");
     let out = std::process::Command::new("python3").args([script, saved.to_str().unwrap(), converted.to_str().unwrap()]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("has 1 offers"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 offers the web wallet kept carry no signature of their operator"));
     let from_web: Vec<String> = [
         "mine", &paid.txid.to_string(), "--explorer", &url, "--relay", &w.net.relay,
         "--network", "regtest", "--data-dir", converted.to_str().unwrap(),
@@ -186,18 +194,8 @@ async fn a_depositor_proves_with_its_wallet_that_it_was_never_credited() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    while w.m.node.nostr.try_recv_fraud_proof().is_some() {}
-    prove_payment(&from_web).await.unwrap();
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let again = loop {
-        if let Some(fp) = w.m.node.nostr.try_recv_fraud_proof() {
-            break fp;
-        }
-        assert!(std::time::Instant::now() < end, "the converted wallet's proof never arrived");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    };
-    let same = |p: &deposits_core::fraud::FraudProof| serde_json::to_value(&p.evidence).unwrap();
-    assert_eq!(same(&again.broadcast.proof), same(&proof), "the same evidence, from the web wallet's offer");
+    let why = prove_payment(&from_web).await.unwrap_err().to_string();
+    assert!(why.contains("holds no offer for that deposit"), "{why}");
 
     // What its arm is signed over names the payment: owed by the confiscation, or by the winner.
     let key = {

@@ -45,17 +45,46 @@ test('the saved state becomes a wallet directory only its owner can read', () =>
   assert.match(r.stdout, /--network signet --relay wss:\/\/r\.example\n/);
   assert.doesNotMatch(r.stdout, /rm -rf|\u001b/);
 });
-test('an offer goes along with its deposit, and one whose deposit is gone goes in a file of its own', () => {
-  const at = (offer_id, pubkey) => ({ type: 'offer', offer_id, ledger_id: LEDGER, descriptor: `pk(${pubkey})`, funding_address: 'bc1q' + offer_id, operator_signature: 'bb', settled: true });
-  const other = '03' + 'ef'.repeat(32), evidence = [at('a1', KEY), at('a2', KEY), at('b1', other), { type: 'invoice', payment_hash: 'cc', preimage: 'dd', ledger_id: LEDGER }];
-  const r = convert({ seed: '11'.repeat(32), evidence, deposits: [{ alias: 'a', ledger_id: LEDGER, deposit_pubkey: KEY }, { alias: 'b', ledger_id: 'ee'.repeat(32), deposit_pubkey: KEY }] });
+// What the web wallet's last code (1925453^, storeEvidence) kept: no descriptor, no operator signature.
+const stored = (offer_id, alias, ledger_id = LEDGER) => ({ type: 'offer', deposit_alias: alias, created: 1797000000, offer_id,
+  funding_address: 'bc1q' + offer_id, operator_id: '03' + '77'.repeat(32), deadline_block: 20700, cosigner_pubkey: '02' + '88'.repeat(32),
+  cosigner_ledger_hash: '99'.repeat(32), cosign_signature: 'aa'.repeat(64), cosign_verified: true, ledger_id });
+test('the offers the web wallet kept prove nothing, and are written apart with its invoices; the page says so', () => {
+  const evidence = [stored('a1', 'a'), stored('b1', 'gone', 'ee'.repeat(32)),
+    { type: 'invoice', deposit_alias: 'a', created: 1797000000, invoice: 'lnbc1', payment_hash: 'cc'.repeat(32), deposit_id: 'dd'.repeat(16), amount_sats: 5, ledger_id: LEDGER, cosign_verified: null }];
+  const r = convert({ seed: '11'.repeat(32), evidence, deposits: [{ alias: 'a', ledger_id: LEDGER, deposit_pubkey: KEY }] });
   assert.equal(r.status, 0, r.stderr);
-  const read = f => JSON.parse(readFileSync(join(r.dir, 'out', f), 'utf8')), [a, b] = read('deposits.json');
-  assert.deepEqual([a.offers, a.offer], [evidence.slice(0, 2), evidence[1]]);
-  assert.ok(!('offers' in b) && !('offer' in b));
-  assert.deepEqual([read('offer-1.json'), read('web-evidence.json')], [evidence[2], evidence]);
-  for (const f of ['offer-1.json', 'web-evidence.json']) assert.equal(statSync(join(r.dir, 'out', f)).mode & 0o077, 0, f);
-  assert.match(r.stdout, /a +has 2 offers/);
+  const read = f => JSON.parse(readFileSync(join(r.dir, 'out', f), 'utf8')), [a] = read('deposits.json');
+  assert.ok(!('offers' in a) && !('offer' in a), 'an unsigned offer goes along with nothing');
+  assert.throws(() => read('offer-1.json'));
+  assert.deepEqual(read('web-evidence.json'), evidence);
+  assert.equal(statSync(join(r.dir, 'out', 'web-evidence.json')).mode & 0o077, 0);
+  assert.match(r.stdout, /2 offers the web wallet kept carry no signature of their operator: they prove nothing/);
+  assert.match(page, /did not keep its operator's signature on the offers[^<]*prove nothing by themselves/);
+  assert.doesNotMatch(page, /prove-payment/);
+});
+test('an offer with its operator signature goes along with its deposit, found by its name', () => {
+  const signed = { ...stored('a2', 'a'), operator_signature: 'bb'.repeat(64) };
+  const r = convert({ seed: '11'.repeat(32), evidence: [stored('a1', 'a'), signed], deposits: [{ alias: 'a', ledger_id: LEDGER, deposit_pubkey: KEY }] });
+  assert.equal(r.status, 0, r.stderr);
+  const [a] = JSON.parse(readFileSync(join(r.dir, 'out', 'deposits.json'), 'utf8'));
+  assert.deepEqual(a.offers, [{ ...signed, descriptor: `pk(${KEY})` }]);
+  assert.match(r.stdout, /a +has 1 offers/);
+});
+
+// What the steps tell an owner to do (review, 2026-12-22).
+const steps = page.match(/<ol>([^]*)<\/ol>/)[1].split('<li>').slice(1);
+test('each new deposit gets a name of its own: an alias is refused the second time', () => {
+  const open = steps.find(s => s.includes('deposits-wallet open'));
+  assert.match(open, /a name of its own \(<code>new-1<\/code>, then <code>new-2<\/code>/);
+});
+test('nothing is deleted while an old deposit can still be paid, and the phrase is kept whatever is deleted', () => {
+  const last = steps[steps.length - 1];
+  assert.match(last, /Write down the recovery phrase and keep it, whatever you delete/);
+  assert.match(last, /only way back to the old key/);
+  assert.match(last, /only when every old deposit reads 0 sats with nothing pending and nothing more can arrive/);
+  assert.ok(steps.slice(0, -1).every(s => !/[Dd]elete/.test(s)), 'no earlier step deletes anything');
+  assert.match(steps[steps.length - 2], /comes back when its lock times out[^]*still be confirming[^]*for the fee/);
 });
 test('a file without a seed, and a directory that is there, are refused', () => {
   assert.notEqual(convert({ deposits: [] }).status, 0);
