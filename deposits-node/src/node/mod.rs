@@ -449,6 +449,9 @@ struct PendingConfiscation {
     /// DEP-03 §Confiscation ladder: a floor for the height the broadcast schedule counts from,
     /// which is our first broadcast of the ladder.
     h_c: u32,
+    /// The latest close a refusing voter named ("not yet: the arm window closes at C"): we propose
+    /// again once we are there.
+    again_at: Option<u32>,
 }
 
 /// A confiscation built and signed before the tier that one signature opens.

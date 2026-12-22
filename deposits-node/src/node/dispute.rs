@@ -30,6 +30,12 @@ pub(crate) fn ladder_rung_due(n: usize, h_c: u32, height: u32) -> usize {
     (((height - h_c) / 6) as usize).min(n - 1)
 }
 
+/// The height a voter's "not yet: the arm window closes at C, …" refusal names ([`crate::Node::arm_window_open`]).
+pub(crate) fn window_closes_named(error: &str) -> Option<u32> {
+    let rest = error.split("the arm window closes at ").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
 /// Blocks before the tier one signature opens at which a member builds and signs its spend there.
 pub(crate) const PREPARE_BLOCKS: u32 = 6;
 
@@ -4242,10 +4248,14 @@ impl Node {
             {
                 let pending = self.pending_confiscations.lock().unwrap();
                 if let Some(pc) = pending.get(&prefix) {
-                    if pc.created_at.elapsed() > std::time::Duration::from_secs(120) {
+                    // a voter that said when it signs: propose again then, not two minutes on
+                    let due = (pc.again_at)
+                        .is_some_and(|c| self.fresh_height() + Self::VOTER_WINDOW_SLACK >= c);
+                    if due || pc.created_at.elapsed() > std::time::Duration::from_secs(120) {
                         tracing::warn!(
-                            "Confiscation request for {} timed out, will re-initiate",
-                            prefix
+                            "Confiscation request for {} {}, will re-initiate",
+                            prefix,
+                            if due { "is due again: the voters' arm window closes" } else { "timed out" }
                         );
                         drop(pending);
                         self.pending_confiscations.lock().unwrap().remove(&prefix);
@@ -4309,6 +4319,9 @@ impl Node {
                     if let Ok(response) =
                         serde_json::from_str::<crate::nostr::LedgerResponse>(&event.content)
                     {
+                        if let Some(c) = response.error.as_deref().and_then(window_closes_named) {
+                            pc.again_at = Some(pc.again_at.map_or(c, |a| a.max(c)));
+                        }
                         if response.success {
                             if let Some(result) = &response.result {
                                 if let Some((signer, sigs)) =
@@ -5391,6 +5404,7 @@ impl Node {
                     ledger_prefix: ledger_prefix.to_string(),
                     created_at: std::time::Instant::now(),
                     h_c,
+                    again_at: None,
                 };
                 if ahead {
                     let rungs = self.assemble_confiscation(&pc);
@@ -5488,6 +5502,7 @@ impl Node {
                 ledger_prefix: ledger_prefix.to_string(),
                 created_at: std::time::Instant::now(),
                 h_c,
+                again_at: None,
             };
 
             {
