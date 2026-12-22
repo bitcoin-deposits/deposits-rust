@@ -54,15 +54,36 @@ pub(super) struct Lnd {
     pub(super) height: u32,
     /// Hold invoices by hash: their state, and the `expiry_height` of the HTLC once one is held.
     pub(super) holds: HashMap<String, (&'static str, u32)>,
+    /// Invoices added (`/v1/invoices`), by amount.
+    pub(super) invoices_added: Vec<u64>,
+    /// Requests it does not know: each fails the test that holds this fake ([`OneLnd`]).
+    pub(super) unknown: Vec<String>,
 }
 
 /// The backend is chosen by the environment, which the whole test binary shares: one test
 /// at a time has a fake LND.
 static ONE_LND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(super) async fn fake_lnd() -> (Arc<Mutex<Lnd>>, tokio::sync::MutexGuard<'static, ()>) {
+pub(super) async fn fake_lnd() -> (Arc<Mutex<Lnd>>, OneLnd) {
     let guard = ONE_LND.lock().await;
-    (start_fake_lnd(), guard)
+    let lnd = start_fake_lnd();
+    (lnd.clone(), OneLnd { lnd, _guard: guard })
+}
+
+/// The one fake LND of the process, held for a test: when the test lets go of it, a request the fake did
+/// not know fails the test, by its request line.
+pub(super) struct OneLnd {
+    lnd: Arc<Mutex<Lnd>>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for OneLnd {
+    fn drop(&mut self) {
+        let unknown = std::mem::take(&mut self.lnd.lock().unwrap().unknown);
+        if !unknown.is_empty() && !std::thread::panicking() {
+            panic!("the fake LND was sent requests it does not know: {unknown:?}");
+        }
+    }
 }
 
 fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
@@ -145,7 +166,17 @@ fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
                     } else {
                         (500, "{}".to_string())
                     }
-                } else if line.starts_with("POST") {
+                } else if line.starts_with("POST") && path == "/v1/invoices" {
+                    let req: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+                    let msats: u64 = req["value_msat"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let mut st = st.lock().unwrap();
+                    st.invoices_added.push(msats);
+                    let n = st.invoices_added.len() as u8;
+                    (200, serde_json::json!({"payment_request": invoice_for([n; 32], msats)}).to_string())
+                } else if line.starts_with("POST") && path == "/v2/router/route/estimatefee" {
+                    // No route here: the caller falls back to its heuristic.
+                    (200, serde_json::json!({"failure_reason": "FAILURE_REASON_NO_ROUTE"}).to_string())
+                } else if line.starts_with("POST") && path == "/v1/channels/transactions" {
                     let req: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
                     let hash = req["payment_request"]
                         .as_str()
@@ -200,7 +231,7 @@ fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
                         }
                         _ => (404, "{}".to_string()),
                     }
-                } else {
+                } else if path.starts_with("/v1/payments") {
                     let listed: Vec<_> = st
                         .lock()
                         .unwrap()
@@ -216,6 +247,11 @@ fn start_fake_lnd() -> Arc<Mutex<Lnd>> {
                         })
                         .collect();
                     (200, serde_json::json!({ "payments": listed }).to_string())
+                } else {
+                    // Not one of ours: a request this fake does not know was counted as a payment, and
+                    // another test's invoice once failed a bridge test that way (2026-12-22). Say whose.
+                    st.lock().unwrap().unknown.push(line.to_string());
+                    panic!("the fake LND was sent a request it does not know: {line}");
                 };
                 let _ = write!(
                     c,
