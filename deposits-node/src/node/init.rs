@@ -359,6 +359,7 @@ impl Node {
             outbox_weeded: Mutex::new(None),
             manifests_mended: Mutex::new(None),
             prepared_confiscations: Mutex::new(HashMap::new()),
+            rearm: Default::default(),
             pending_subset_claims: Mutex::new(HashMap::new()),
             wallet_sync_running: std::sync::atomic::AtomicBool::new(false),
             height_sync_running: std::sync::atomic::AtomicBool::new(false),
