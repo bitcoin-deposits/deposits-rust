@@ -4509,6 +4509,20 @@ impl Node {
         ledger_id: &str,
         updates: &[deposits_core::SignedLedgerUpdate],
     ) -> Option<String> {
+        let closes = self.arm_window_closes_for_us(ledger_id, updates);
+        let tip = self.fresh_height();
+        (tip + Self::VOTER_WINDOW_SLACK < closes)
+            .then(|| format!("not yet: the arm window closes at {closes}, we are at {tip}"))
+    }
+
+    /// When the arm window closes as we count it ([`Self::arm_window_open`]): from the entries we
+    /// hold, and never before our own entry's window has passed. The proposer waits for it too, or
+    /// its voters, which count the same, refuse it and it waits two minutes to propose again.
+    pub(crate) fn arm_window_closes_for_us(
+        &self,
+        ledger_id: &str,
+        updates: &[deposits_core::SignedLedgerUpdate],
+    ) -> u32 {
         use deposits_core::messages::LedgerOperation;
         use deposits_core::TlvDecode;
         let by_entries = self.arm_window_closes(ledger_id, updates).unwrap_or(0);
@@ -4530,10 +4544,7 @@ impl Node {
                 Some(h + super::rearm::arm_window_of(named))
             })
             .unwrap_or(0);
-        let closes = by_entries.max(own);
-        let tip = self.fresh_height();
-        (tip + Self::VOTER_WINDOW_SLACK < closes)
-            .then(|| format!("not yet: the arm window closes at {closes}, we are at {tip}"))
+        by_entries.max(own)
     }
 
     /// The height from which one member's signature spends `ledger_id`'s vault.
@@ -4814,7 +4825,8 @@ impl Node {
             // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
             // Of those, the ones our own arm set chains to give the fork point (§Arm manifests): what
             // every voter checks and every judge rebuilds from the manifest we send.
-            let closes = self.arm_window_closes(&ledger_id, &paginated_updates);
+            let closes = Some(self.arm_window_closes_for_us(&ledger_id, &paginated_updates))
+                .filter(|c| *c > 0);
             let (paginated_updates, grounds, manifest) =
                 match self.dispute_to_confiscate(&paginated_updates).await {
                     Ok(dispute) => dispute,
