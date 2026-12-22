@@ -426,7 +426,9 @@ use super::confiscation_rebuild::Asker;
 
 impl crate::Node {
     /// Every ledger we replicate (no fork) with all its `QuorumBegin`s, read off the async threads.
-    pub(crate) async fn all_quorum_begins(&self) -> Option<HashMap<String, Vec<SignedLedgerUpdate>>> {
+    pub(crate) async fn all_quorum_begins(
+        &self,
+    ) -> Option<HashMap<String, Vec<SignedLedgerUpdate>>> {
         let handler = std::sync::Arc::clone(&self.handler);
         tokio::task::spawn_blocking(move || {
             let mut ids: Vec<String> = handler.ledgers.lock().unwrap().keys().cloned().collect();
@@ -1142,7 +1144,11 @@ impl crate::Node {
     /// holds no replica of the spent ledger knew nobody to ask for by name, and the thief's 32 answers,
     /// or anyone's, kept it from ever saying that nobody had answered (found 2026-12-17, on a recorded
     /// spend).
-    pub(crate) fn parties_known(&self, ledger_id: &str, read: &[SignedLedgerUpdate]) -> Vec<[u8; 32]> {
+    pub(crate) fn parties_known(
+        &self,
+        ledger_id: &str,
+        read: &[SignedLedgerUpdate],
+    ) -> Vec<[u8; 32]> {
         let mut out = self.parties_held(ledger_id);
         for p in super::confiscation_rebuild::ledger_parties(read) {
             if !out.contains(&p) {
@@ -1167,7 +1173,12 @@ impl crate::Node {
         let have = map.entry(ledger_id.to_string()).or_default();
         for (by, a) in answers {
             let by = by.to_bytes();
-            for b in a.get("updates").and_then(|u| u.as_array()).into_iter().flatten() {
+            for b in a
+                .get("updates")
+                .and_then(|u| u.as_array())
+                .into_iter()
+                .flatten()
+            {
                 let Some(u) = b
                     .as_str()
                     .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
@@ -1186,7 +1197,9 @@ impl crate::Node {
                 }
             }
         }
-        keep_newest(have, UPDATES_PER_PUBLISHER, |(by, _)| parties.contains(by).then_some(*by));
+        keep_newest(have, UPDATES_PER_PUBLISHER, |(by, _)| {
+            parties.contains(by).then_some(*by)
+        });
     }
 
     /// DEP-06 §Spend challenge: record a `QuorumChallenge` of `theft`'s spend on a ledger we
@@ -1284,7 +1297,10 @@ impl crate::Node {
                 ) else {
                     continue;
                 };
-                if txid.len() == 32 && anchor.len() == 32 && !open.contains(&(txid.clone(), anchor.clone())) {
+                if txid.len() == 32
+                    && anchor.len() == 32
+                    && !open.contains(&(txid.clone(), anchor.clone()))
+                {
                     open.push((txid, anchor));
                 }
             }
@@ -1434,14 +1450,32 @@ impl crate::Node {
             .is_ok()
     }
 
-    async fn report_vault_spend(
+    pub(crate) async fn report_vault_spend(
         &self,
         theft: &VaultTheft,
         published: &mut std::collections::BTreeSet<String>,
         lapsed: Option<&(String, [u8; 32])>,
     ) -> bool {
         let mut complete = true;
+        // DEP-19 §10: each member's own ledger, as the vault's chain seated it. Found without any
+        // advertisement: a thief whose ledger nobody advertised was seen by every member and proven
+        // by none (regtest, 2026-12-22).
+        let seated: Vec<(bitcoin::secp256k1::PublicKey, String)> = {
+            let history = self.whole_replica(&theft.ledger_id).await;
+            history
+                .iter()
+                .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                    Ok(LedgerOperation::QuorumAddMember {
+                        quorum_member,
+                        member_ledger_id,
+                        ..
+                    }) if member_ledger_id.len() == 64 => Some((quorum_member, member_ledger_id)),
+                    _ => None,
+                })
+                .collect()
+        };
         for x in &theft.signers {
+            let mut targeted = false;
             // The operated ledgers are advertised under the full key; the
             // witness gives only its x coordinate, so try both parities.
             for parity in [0x02u8, 0x03] {
@@ -1464,10 +1498,17 @@ impl crate::Node {
                             &spend_txid[..16]
                         );
                     }
+                    targeted = true;
                     continue;
                 }
-                let (targets, ok) = self.ledgers_operated_by_checked(&pk).await;
+                let (mut targets, ok) = self.ledgers_operated_by_checked(&pk).await;
                 complete &= ok;
+                for (m, id) in &seated {
+                    if *m == pk && !targets.contains(id) {
+                        targets.push(id.clone());
+                    }
+                }
+                targeted |= !targets.is_empty();
                 for t in targets {
                     let pkey = format!("{}:{}", hex::encode(pk.serialize()), t);
                     if published.contains(&pkey) {
@@ -1492,6 +1533,17 @@ impl crate::Node {
                         }
                     }
                 }
+            }
+            if !targeted {
+                // Owed, never reported with nothing sent: said at every pass until a ledger is known.
+                complete = false;
+                tracing::error!(
+                    "VAULT SPEND UNPROVEN: {} signed {}'s spend {}, and no ledger of its is known \
+                     (none advertised, none held, none seated by the vault's chain); kept owed",
+                    hex::encode(&x.serialize()[..4]),
+                    &theft.ledger_id[..8.min(theft.ledger_id.len())],
+                    &theft.spend.tx.compute_txid().to_string()[..16],
+                );
             }
         }
         complete
@@ -1909,7 +1961,11 @@ mod tests {
             .into_iter()
             .map(|id| (id.clone(), all[&id].clone()))
             .collect();
-        assert_eq!(subset.keys().collect::<Vec<_>>(), vec![&theft_id], "only the spent replica");
+        assert_eq!(
+            subset.keys().collect::<Vec<_>>(),
+            vec![&theft_id],
+            "only the spent replica"
+        );
         let show = |t: Vec<VaultTheft>| {
             let mut v: Vec<String> = t.iter().map(|t| format!("{t:?}")).collect();
             v.sort();
@@ -1930,7 +1986,16 @@ mod tests {
             let after = show(find_vault_thefts(&subset, &spends, &known, &reported));
             assert_eq!(before, after);
         }
-        assert_eq!(show(find_vault_thefts(&subset, &spends, &HashSet::new(), &HashSet::new())).len(), 1);
+        assert_eq!(
+            show(find_vault_thefts(
+                &subset,
+                &spends,
+                &HashSet::new(),
+                &HashSet::new()
+            ))
+            .len(),
+            1
+        );
         assert!(spent_ledgers(&begins, &[]).is_empty());
     }
 

@@ -1795,6 +1795,66 @@ async fn a_reserves_spend_to_an_address_convicts_its_signers() {
     }
 }
 
+/// A theft on its face (no anchor) by members whose own ledgers nobody advertised and the watcher does
+/// not hold: it is proven against the ledger the vault's own `QuorumAddMember` seated each signer with
+/// (regtest 2026-12-22: every member saw such a theft and none proved it, and the owed record was
+/// counted complete with nothing sent).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_is_proven_against_the_ledger_its_signer_was_seated_with() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    assert_eq!(deposits_core::tapscript_reserves::anchor_of(&theft), None);
+    s.net.chain.swap(&tx, &theft);
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(h - 1);
+    let nodes: Vec<&TestNode> = s.ms.iter().chain([&w]).collect();
+    for _ in 0..3 {
+        s.net.mine(10, &nodes);
+        w.node.drive_vault_watch().await;
+    }
+    use nostr_sdk::{Filter, Kind};
+    let proofs = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF));
+    let wait = Some(std::time::Duration::from_secs(5));
+    let got = w
+        .node
+        .nostr
+        .client()
+        .fetch_events(vec![proofs], wait)
+        .await
+        .unwrap();
+    let mut against: Vec<String> = got
+        .iter()
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.content).ok())
+        .filter_map(|v| v["proof"]["ledger_id"].as_str().map(String::from))
+        .collect();
+    against.sort();
+    let mut seated: Vec<String> = (s.ms.iter())
+        .map(|m| hex::encode(Chain::open(&m.kp, "bcrt1qown", 0, 0).id))
+        .collect();
+    seated.sort();
+    assert_eq!(
+        against, seated,
+        "one proof against each signer's seated ledger"
+    );
+    // a signer of whom no ledger is known: its theft stays owed, never reported with nothing sent
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    let owed = (w.node.owed_vault_spends.lock().unwrap().get(&key).cloned()).expect("owed");
+    let mut stranger = owed.theft().unwrap();
+    stranger.signers = vec![kp(222).x_only_public_key().0];
+    let mut published = std::collections::BTreeSet::new();
+    let complete = w
+        .node
+        .report_vault_spend(&stranger, &mut published, None)
+        .await;
+    assert!(!complete && published.is_empty());
+}
+
 /// The whole path, from the judge through the challenge watch to the accusation: a node that keeps the
 /// watch challenges a spend it cannot judge, and accuses nobody when that lapses (it accused every
 /// honest signer, found 2026-12-16). A spend no way of judging it builds is still proven.
