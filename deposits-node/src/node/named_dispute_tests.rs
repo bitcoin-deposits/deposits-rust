@@ -2844,3 +2844,84 @@ async fn a_lottery_its_winner_cannot_claim_is_armed_again() {
         assert!(claimed, "{coin_gone}");
     }
 }
+
+/// The watch behind by hundreds of blocks (an outage, or blocks mined at once) reads them in one
+/// pass, not 50 a pass: on regtest a theft 720 blocks back waited 850 s (2026-12-22).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_deep_in_a_long_catch_up_is_found_in_one_pass() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    s.net.chain.swap(&tx, &theft);
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(h - 300);
+    s.net.mine(400, &[&w]);
+    w.node.drive_vault_watch().await;
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    assert!(
+        w.node.owed_vault_spends.lock().unwrap().contains_key(&key),
+        "the theft 300 blocks into the gap is owed after one pass"
+    );
+}
+
+/// Behind by hundreds of blocks with every vault unspent, the watch moves to the tip without reading
+/// a block: the vaults themselves say nothing in them is ours. Shown on a chain that gives no block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_over_unspent_vaults_reads_no_block() {
+    let s = Spread::new().await;
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    let start = s.net.chain.tip();
+    *w.node.vault_scanned.lock().unwrap() = Some(start);
+    s.net.mine(400, &[&w]);
+    (s.net.chain.blind).store(true, std::sync::atomic::Ordering::Relaxed);
+    w.node.drive_vault_watch().await;
+    let scanned = *w.node.vault_scanned.lock().unwrap();
+    assert_eq!(
+        scanned,
+        Some(s.net.chain.tip() - 3),
+        "caught up to the grace depth"
+    );
+    let marks = w.node.vault_scan_marks.lock().unwrap().clone();
+    assert!(marks.at.is_some(), "the block it stopped at is marked");
+}
+
+/// A reorganisation below the scan height puts a theft where the honest spend was. The watch had read
+/// those blocks, and never read them again: it now sees that the block it read is gone, and rereads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_a_reorganisation_puts_below_the_scan_is_found() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(h - 1);
+    for _ in 0..2 {
+        s.net.mine(10, &[&w]);
+        w.node.drive_vault_watch().await;
+    }
+    assert!(w.node.vault_scanned.lock().unwrap().unwrap() > h + 5);
+    assert!(
+        w.node.owed_vault_spends.lock().unwrap().is_empty(),
+        "the confiscation is no theft"
+    );
+    // the honest spend is reorganised out, and a theft confirms in its place
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    s.net.chain.forget(tx.compute_txid());
+    s.net.chain.reorg(h, Some(theft.clone()));
+    s.net.mine(1, &[&w]);
+    w.node.drive_vault_watch().await;
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    assert!(
+        w.node.owed_vault_spends.lock().unwrap().contains_key(&key),
+        "the theft the reorganisation confirmed below the scan height is owed"
+    );
+}

@@ -760,6 +760,8 @@ pub struct Node {
     chain_health: chain_health::ChainHealth,
     /// Last block the vault-spend watch has scanned (`node::vault_watch`).
     pub(crate) vault_scanned: Mutex<Option<u32>>,
+    /// The block it scanned last, and the vault spends it has read (`node::vault_watch`).
+    pub(crate) vault_scan_marks: Mutex<crate::node::vault_watch::ScanMarks>,
     /// Migration proofs whose accused may still answer ([`accusations`]).
     pub(crate) accusations: Mutex<accusations::Accusations>,
     /// Ledgers whose vault theft we already reported: once each.
