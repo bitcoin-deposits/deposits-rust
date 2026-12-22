@@ -2005,6 +2005,131 @@ async fn a_wallet_killed_after_signing_signs_no_second_request() {
     assert!(before_sending > 0 && after_sending > 0, "{before_sending} {after_sending}");
 }
 
+/// `send` makes up its secret, and a run that gets no answer, to its lock or to the secret it then gives,
+/// leaves the user to run it again (the paused page tells owners to). It made a new secret, transfer and
+/// nonce each time: two runs were two payments. Now the second run is the first payment, sent again, with
+/// a list or without; and `--again` is another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
+    use deposits_wallet::wallet_cli::{derive_secret_key_at_index, payments};
+    use nostr_sdk::{Client, Filter, Keys, Kind, RelayPoolNotification as Heard};
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    if let Ok(args) = std::env::var(ALONE) {
+        let args: Vec<String> = serde_json::from_str(&args).unwrap();
+        match args[0] == "transfer" {
+            true => payments::transfer_lock(&args[1..]).await.unwrap(),
+            false => payments::send(&args).await.unwrap(),
+        }
+        return;
+    }
+    let net = TestNet::new(100).await;
+    let (seed, regtest) = ("0a".repeat(32), bitcoin::Network::Regtest);
+    let key = derive_secret_key_at_index(&[10; 32], regtest, 0).unwrap();
+    let ours = format!("pk({})", key.public_key(&bitcoin::secp256k1::Secp256k1::new()));
+    let from = deposits_core::types::compute_deposit_id(&ours);
+    let mut c = funded_at(&net, "bcrt1qagain");
+    let mut op = open(1);
+    let LedgerOperation::DepositOpen { deposit_id, descriptor, .. } = &mut op else { unreachable!() };
+    (*deposit_id, *descriptor) = (from, ours.clone());
+    let m = members();
+    c.push(&kp(OP), op, 31, &[&m[0], &m[1]]);
+    publish_old(&net, &c.updates).await;
+    let lid = id(&c);
+
+    // The operator answers questions; locks once `answers` > 0, the secret once it is > 1. It puts nothing
+    // on the ledger: a lost answer, as the wallet sees it. What it was sent, by action.
+    let word = balance_word(&c, 0, 0);
+    let answers = std::sync::Arc::new(AtomicU8::new(0));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let by = crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()]).await.unwrap();
+    let client = Client::new(Keys::generate());
+    client.add_relay(&net.relay).await.unwrap();
+    client.connect().await;
+    let mut heard = client.notifications();
+    let requests = Filter::new().kind(Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST));
+    client.subscribe(vec![requests], None).await.unwrap();
+    let (answers2, asked2, lid2) = (answers.clone(), asked.clone(), lid.clone());
+    tokio::spawn(async move {
+        let mut done = std::collections::HashSet::new();
+        while let Ok(it) = heard.recv().await {
+            let Heard::Event { event, .. } = it else { continue };
+            if !done.insert(event.id) {
+                continue;
+            }
+            let action = event.tags.iter().find_map(|t| match t.as_slice() {
+                [k, v, ..] if k == "action" => Some(v.clone()),
+                _ => None,
+            });
+            let action = action.unwrap_or_default();
+            let at = answers2.load(Relaxed);
+            if action == "transfer_lock" || action == "transfer_complete" {
+                asked2.lock().unwrap().push((action.clone(), serde_json::from_str(&event.content).unwrap()));
+                if (action == "transfer_lock" && at < 1) || (action == "transfer_complete" && at < 2) {
+                    continue;
+                }
+            }
+            let said = Some(word.clone());
+            let _ = by.send_ledger_response(&event.id.to_hex(), &lid2, &action, true, said, None, None).await;
+        }
+        drop(client);
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let record = serde_json::json!([{ "alias": "a", "ledger_id": lid, "descriptor": ours, "key_index": 0 }]);
+    std::fs::write(dir.path().join("deposits.json"), record.to_string()).unwrap();
+    let to = hex::encode(deposit(US));
+    let run = |more: &[&str]| {
+        let args = [&["a", "5", "--to", &to, "--seed", &seed, "--network", "regtest", "--data-dir",
+            dir.path().to_str().unwrap(), "--relay", &net.relay][..], more].concat();
+        let args = serde_json::to_string(&args).unwrap();
+        let name = "wallet_verify_tests::the_same_send_run_again_after_a_lost_answer_is_one_payment";
+        alone(name, &args).stderr(std::process::Stdio::null()).status().unwrap().success()
+    };
+    let of = |action: &str| -> Vec<serde_json::Value> {
+        (asked.lock().unwrap().iter()).filter(|(a, _)| a == action).map(|(_, p)| p.clone()).collect()
+    };
+    let one = |all: Vec<serde_json::Value>| all.iter().all(|p| p == &all[0]);
+
+    // Nor does it lock for longer than the user allows: 288 blocks unless told (`--max-lock-blocks`).
+    assert!(!run(&["--timeout-blocks", "289"]));
+    let common = ["--seed", &seed, "--network", "regtest", "--data-dir", dir.path().to_str().unwrap(), "--relay", &net.relay];
+    let some_hash = "cd".repeat(32);
+    let transfer = [&["transfer", "a", "5", "--to", &to, "--hash", &some_hash, "--timeout", "400"][..], &common].concat();
+    let name = "wallet_verify_tests::the_same_send_run_again_after_a_lost_answer_is_one_payment";
+    let transfer = serde_json::to_string(&transfer).unwrap();
+    assert!(!alone(name, &transfer).stderr(std::process::Stdio::null()).status().unwrap().success());
+    pause(300).await;
+    assert!(of("transfer_lock").is_empty(), "a lock past what is allowed was sent");
+
+    assert!(!run(&[]), "nobody answered its lock");
+    answers.store(1, Relaxed);
+    assert!(!run(&[]), "nobody answered its secret");
+    pause(1100).await; // the same request in the same second is one event
+    // A wallet restored has no list: the secret and the nonce come from the payment all the same.
+    std::fs::remove_file(dir.path().join("sent.jsonl")).unwrap();
+    answers.store(2, Relaxed);
+    assert!(run(&[]), "and then both");
+    pause(300).await;
+    let (locks, secrets) = (of("transfer_lock"), of("transfer_complete"));
+    assert!(locks.len() >= 3 && secrets.len() >= 2, "{locks:#?} {secrets:#?}");
+    let same = |p: &serde_json::Value| {
+        let mut p = p.clone();
+        p.as_object_mut().unwrap().retain(|k, _| !["transfer_nonce", "transfer_id", "signature", "timeout_height", "op_expiry"].contains(&k.as_str()));
+        p
+    };
+    // Without the list, the request is signed anew for the same payment: one hash, one nonce.
+    assert!(one(locks.iter().map(same).collect()), "another payment: {locks:#?}");
+    assert!(one(locks[..2].to_vec()), "with the list it is the very request: {locks:#?}");
+    let ids: std::collections::BTreeSet<_> = secrets.iter().map(|p| p["preimage"].to_string()).collect();
+    assert_eq!(ids.len(), 1, "one secret: {secrets:#?}");
+
+    // Another of the same is another payment, when the user says so.
+    assert!(run(&["--again"]));
+    pause(300).await;
+    let locks = of("transfer_lock");
+    assert_ne!(locks.last().unwrap()["completion_script"], locks[0]["completion_script"]);
+}
+
 /// The process is killed (SIGKILL) while it writes its list, over and over: each payment it went on to
 /// send is there. And a last row that a crash of the machine cut short, at whatever byte, costs no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

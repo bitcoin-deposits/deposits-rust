@@ -811,6 +811,12 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
     );
     let from_key = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &from_sk);
     let script = format!("sha256({})", hex::encode(hash.as_byte_array()));
+    // From the payment itself, and only on a chain no shorter than its operator's (`current_view`).
+    let nonce = super::sent::fresh_nonce(
+        &transport, config.network, &from_ledger, &from_deposit_id, &from_sk,
+        super::sent::Paying::Hash(&hex::encode(hash.as_byte_array())), false,
+    )
+    .await?;
     let lock = sign_lock(
         &from_key,
         from_deposit_id,
@@ -821,6 +827,7 @@ pub async fn swap_request(args: &[String]) -> Result<(), Box<dyn std::error::Err
         right_timeout,
         (tip, clock.op_expiry.min(tip + crate::forward::LEG2_LANDS_WITHIN)),
         Some(&bill),
+        nonce,
     )?;
     let plan = super::sent::Plan {
         ledger: ad.source_ledger.clone(),

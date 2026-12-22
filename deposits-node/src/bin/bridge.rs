@@ -540,6 +540,8 @@ fn sign_receive_lock(
         t_ledger,
         (tip, t_ledger),
         None,
+        // The bridge keeps this request in its receive's state and sends it again as it is.
+        deposits_core::signing::fresh_op_nonce(),
     )?;
     lock.request["bridge_bolt11"] = rcv.bolt11.clone().into();
     Ok(ReceiveState::Locking {

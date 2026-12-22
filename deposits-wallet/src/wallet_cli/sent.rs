@@ -218,6 +218,20 @@ impl Sent {
         self.write()
     }
 
+    /// [`Sent::told`], keeping it.
+    pub fn told_now(mut self) -> std::io::Result<Sent> {
+        self.secret = false;
+        self.write()?;
+        Ok(self)
+    }
+
+    /// Only our own secret completes it, and nobody has been told it.
+    pub fn ours(mut self) -> std::io::Result<Sent> {
+        self.secret = true;
+        self.write()?;
+        Ok(self)
+    }
+
     /// Send the kept request, and wait for the answer.
     pub async fn send(
         &self,
@@ -433,6 +447,25 @@ pub fn nonce_for(key: &SecretKey, network: Network, ledger: &[u8; 32], pays: &st
     mac.input(pays.as_bytes());
     let mac = Hmac::<sha256::Hash>::from_engine(mac).to_byte_array();
     u64::from_be_bytes(mac[..8].try_into().expect("8 bytes")) >> 1
+}
+
+/// The secret of a payment of `msats` to the deposit `to` that the wallet makes up itself, from the
+/// deposit's key (`key`): the same for the same payment, list or no list, so that the same command run
+/// again is that payment and not a second one. The same in both wallets (vector `wallet_secret.json`).
+pub fn secret_for(key: &SecretKey, network: Network, ledger: &[u8; 32], to: &[u8; 16], msats: u64) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
+    let mut key = *key;
+    if key.x_only_public_key(&Secp256k1::new()).1 == Parity::Odd {
+        key = key.negate();
+    }
+    let mut mac = HmacEngine::<sha256::Hash>::new(&key.secret_bytes());
+    mac.input(b"deposits/wallet-secret/v1");
+    mac.input(network.to_string().as_bytes());
+    mac.input(&[0]);
+    mac.input(ledger);
+    mac.input(to);
+    mac.input(&msats.to_be_bytes());
+    Hmac::<sha256::Hash>::from_engine(mac).to_byte_array()
 }
 
 /// What a request pays, as its nonce has it.
@@ -804,6 +837,38 @@ pub async fn sent(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The secret of a payment the wallet makes up, as both wallets have it. `WRITE_WALLET_SECRET=<file>`
+    /// fills in the vector's `secret` and `hash`.
+    #[test]
+    fn a_payments_secret_is_the_vectors() {
+        use bitcoin::hashes::{sha256, Hash};
+        let text = std::env::var("WRITE_WALLET_SECRET").ok();
+        let v = match &text {
+            Some(f) => std::fs::read_to_string(f).unwrap(),
+            None => include_str!("../../../deposits-node/tests/vectors/wallet_secret.json").to_string(),
+        };
+        let mut v: serde_json::Value = serde_json::from_str(&v).unwrap();
+        for c in v["cases"].as_array_mut().unwrap() {
+            let s = |k: &str| c[k].as_str().unwrap().to_string();
+            let key = SecretKey::from_slice(&hex::decode(s("key")).unwrap()).unwrap();
+            let ledger = hex::decode(s("ledger_id")).unwrap().try_into().unwrap();
+            let to = hex::decode(s("to")).unwrap().try_into().unwrap();
+            let secret = secret_for(&key, s("network").parse().unwrap(), &ledger, &to, c["msats"].as_u64().unwrap());
+            let hash = hex::encode(sha256::Hash::hash(&secret).to_byte_array());
+            if text.is_some() {
+                c["secret"] = hex::encode(secret).into();
+                c["hash"] = hash.into();
+            } else {
+                assert_eq!((hex::encode(secret), hash), (s("secret"), s("hash")), "{}", s("name"));
+            }
+        }
+        if let Some(f) = text {
+            std::fs::write(f, serde_json::to_string_pretty(&v).unwrap().replace("  ", " ") + "\n").unwrap();
+        }
+        let all: std::collections::HashSet<String> = (v["cases"].as_array().unwrap().iter()).map(|c| c["secret"].to_string()).collect();
+        assert_eq!(all.len(), 6, "the odd key and its negation are one; every other case its own");
+    }
 
     #[test]
     fn both_wallets_sign_a_payment_with_one_nonce() {

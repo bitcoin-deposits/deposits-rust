@@ -230,6 +230,8 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
     use bitcoin::secp256k1::rand::rngs::OsRng;
     use bitcoin::secp256k1::rand::RngCore;
 
+    let (lock_opts, args) = super::locks::LockOptions::take(args)?;
+    let args = &args[..];
     let mut alias: Option<String> = None;
     let mut amount_sats: Option<u64> = None;
     let mut dest_deposit_id: Option<String> = None;
@@ -394,9 +396,16 @@ pub async fn transfer_lock(args: &[String]) -> Result<(), Box<dyn std::error::Er
             &transport, config.network, ledger_id, &source_id, &secret_key, super::sent::Paying::Hash(&hash_hex), false,
         )
         .await?;
-        let op_expiry = super::clock(&transport, ledger_id, &source_id)
-            .await?
-            .op_expiry;
+        let super::clock::Clock { tip, op_expiry } = super::clock(&transport, ledger_id, &source_id).await?;
+        if timeout_height.saturating_sub(tip) > lock_opts.max_blocks {
+            return Err(format!(
+                "nothing was locked: the funds could be held for {} blocks and the most we allow is {} \
+                 (--max-lock-blocks to allow more)",
+                timeout_height.saturating_sub(tip),
+                lock_opts.max_blocks
+            )
+            .into());
+        }
         let proto = deposits_core::messages::LedgerOperation::TransferLock {
             transfer_nonce,
             source_deposit_id: source_id,
@@ -954,7 +963,13 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut transfer_id = [0u8; 32];
     rng.fill_bytes(&mut transfer_id);
 
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
+    // From the payment itself, as every lock of ours; and the operator says how far its chain goes, or
+    // nothing is signed (`current_view`).
+    let op_nonce = super::sent::fresh_nonce(
+        &transport, config.network, from_ledger, &from_deposit_id, &from_secret,
+        super::sent::Paying::Hash(&hash_hex), false,
+    )
+    .await?;
     // It lands soon or not at all: the courier will not wait for it.
     let op_expiry = clock.op_expiry.min(block_height + crate::forward::LEG2_LANDS_WITHIN);
     let proto = deposits_core::messages::LedgerOperation::TransferLock {
@@ -2032,10 +2047,12 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use bitcoin::secp256k1::rand::RngCore;
     use deposits_core::types::compute_deposit_id;
 
+    let (again, args) = super::sent::take_again(args);
+    let (lock_opts, args) = super::locks::LockOptions::take(&args)?;
     let mut src_alias: Option<String> = None;
     let mut amount_sats: Option<u64> = None;
     let mut dst_arg: Option<String> = None;
-    let mut timeout_blocks: u32 = 500; // safely under default max 1008
+    let mut timeout_blocks: u32 = 144;
     let mut config_args = Vec::new();
 
     let mut i = 0;
@@ -2137,13 +2154,6 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     transport.set_response_ledger_filter(vec![ledger_id.clone()]);
 
-    // Synthesize preimage and hash.
-    let mut preimage = [0u8; 32];
-    OsRng.fill_bytes(&mut preimage);
-    let hash = sha256::Hash::hash(&preimage);
-    let hash_hex = hex::encode(hash.as_byte_array());
-    let completion_script = format!("sha256({})", hash_hex);
-
     // Source keypair.
     let src_key_index = src.get("key_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let src_sk = derive_secret_key_at_index(&config.seed, config.network, src_key_index)?;
@@ -2155,6 +2165,22 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let amount_msats = amount_sats * 1000;
 
+    // The secret comes from the payment itself, so the same command run again is the same payment: it
+    // finds the request it signed, sends it again, and goes on to the end (DEP-04 §Trying again).
+    // --again: another payment of the same, with a secret of its own.
+    let ledger_bytes: [u8; 32] =
+        (hex::decode(&ledger_id).ok().and_then(|b| b.try_into().ok())).ok_or("not a ledger id")?;
+    let preimage = if again {
+        let mut p = [0u8; 32];
+        OsRng.fill_bytes(&mut p);
+        p
+    } else {
+        super::sent::secret_for(&src_sk, config.network, &ledger_bytes, &dest_id, amount_msats)
+    };
+    let hash = sha256::Hash::hash(&preimage);
+    let hash_hex = hex::encode(hash.as_byte_array());
+    let completion_script = format!("sha256({})", hash_hex);
+
     // Auto-fee from default schedule.
     let fee_msats = {
         let default = deposits_core::types::TransferFeeSchedule::default();
@@ -2163,99 +2189,127 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             .saturating_add(amount_msats.saturating_mul(default.rate_bps as u64) / 10_000)
     };
 
-    // transfer_nonce (channel identifier) and transfer_id (application
-    // identifier) are wallet-picked random 32-byte values. The dep-17
-    // op_nonce / op_expiry are signed into the operation preimage by sign_op.
-    let mut transfer_nonce = [0u8; 32];
-    OsRng.fill_bytes(&mut transfer_nonce);
-    let mut transfer_id = [0u8; 32];
-    OsRng.fill_bytes(&mut transfer_id);
-
-    let op_nonce = deposits_core::signing::fresh_op_nonce();
-    let super::clock::Clock { tip, op_expiry } =
-        super::clock(&transport, &ledger_id, &source_id).await?;
-    let timeout_height = tip.saturating_add(timeout_blocks);
-    let proto = deposits_core::messages::LedgerOperation::TransferLock {
-        transfer_nonce,
-        source_deposit_id: source_id,
-        destination_deposit_id: dest_id,
-        amount: amount_msats,
-        fee: fee_msats,
-        completion_script: completion_script.clone(),
-        timeout_height,
-        transfer_id,
-        nonce: op_nonce,
-        expiry: op_expiry,
-        witness: deposits_core::types::DescriptorWitness::new(),
-        commitment: None,
-    };
-    let signed = deposits_core::signing::sign_op(proto, &src_sk)
-        .ok_or("sign_op failed: unsignable variant")?;
-    let signature_bytes = match &signed {
-        deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
-            witness.stack[0].clone()
+    let turn = super::sent::Turn::take().await?;
+    let earlier = super::sent::earlier(&transport, &config, &ledger_id, &hash_hex, "transfer_lock", None).await;
+    let earlier = earlier.map_err(|e| match e.to_string() {
+        why if why.contains("paid already") => {
+            format!("{why}. The same command pays it once: --again sends {amount_sats} sats to it once more")
         }
-        _ => unreachable!("sign_op preserves variant"),
-    };
+        why => why,
+    })?;
+    let (sent, taken) = if let Some(super::sent::Earlier { sent, taken }) = earlier {
+        sent.locks(&dest_id, amount_msats)?;
+        println!("This payment was signed before and is not settled: going on with the same request.");
+        (sent, taken)
+    } else {
+        // The operator says how far its chain goes, or nothing is signed (`current_view`).
+        let op_nonce = super::sent::fresh_nonce(
+            &transport, config.network, &ledger_id, &source_id, &src_sk, super::sent::Paying::Hash(&hash_hex), false,
+        )
+        .await?;
+        let super::clock::Clock { tip, op_expiry } =
+            super::clock(&transport, &ledger_id, &source_id).await?;
+        let timeout_height = tip.saturating_add(timeout_blocks);
+        let asked = [("the ledger", fee_msats)];
+        let bill = super::Bill { payment: amount_msats, arrives: amount_msats, asked: &asked };
+        let terms = super::locks::LockTerms {
+            amount_msats,
+            operator_fee_msats: fee_msats,
+            bill: &bill,
+            tip,
+            timeout: timeout_height,
+        };
+        terms.check(lock_opts.max_blocks)?;
 
-    println!("Send");
-    println!("====");
-    println!(
-        "  From:     {} ({})",
-        src_alias,
-        hex::encode(&source_id[..4])
-    );
-    println!("  To:       {}", hex::encode(dest_id));
-    println!("  Amount:   {} sats", amount_sats);
-    println!("  Fee:      {} msats", fee_msats);
-    println!("  Tip:      block {tip}");
-    println!(
-        "  Timeout:  block {} (+{} blocks)",
-        timeout_height, timeout_blocks
-    );
-    println!("  Transfer: {}", hex::encode(transfer_id));
-    println!();
+        // transfer_nonce (channel identifier) and transfer_id (application identifier) are
+        // wallet-picked; a try again keeps them, with the rest of the request.
+        let mut transfer_nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut transfer_nonce);
+        let mut transfer_id = [0u8; 32];
+        OsRng.fill_bytes(&mut transfer_id);
+        let proto = deposits_core::messages::LedgerOperation::TransferLock {
+            transfer_nonce,
+            source_deposit_id: source_id,
+            destination_deposit_id: dest_id,
+            amount: amount_msats,
+            fee: fee_msats,
+            completion_script: completion_script.clone(),
+            timeout_height,
+            transfer_id,
+            nonce: op_nonce,
+            expiry: op_expiry,
+            witness: deposits_core::types::DescriptorWitness::new(),
+            commitment: None,
+        };
+        let signed = deposits_core::signing::sign_op(proto, &src_sk)
+            .ok_or("sign_op failed: unsignable variant")?;
+        let signature_bytes = match &signed {
+            deposits_core::messages::LedgerOperation::TransferLock { witness, .. } => {
+                witness.stack[0].clone()
+            }
+            _ => unreachable!("sign_op preserves variant"),
+        };
+
+        println!("Send");
+        println!("====");
+        println!(
+            "  From:     {} ({})",
+            src_alias,
+            hex::encode(&source_id[..4])
+        );
+        println!("  To:       {}", hex::encode(dest_id));
+        println!("  Amount:   {} sats", amount_sats);
+        println!("  Fee:      {} msats", fee_msats);
+        println!("  Tip:      block {tip}");
+        println!(
+            "  Timeout:  block {} (+{} blocks)",
+            timeout_height, timeout_blocks
+        );
+        println!("  Transfer: {}", hex::encode(transfer_id));
+        println!();
+
+        let lock_params = serde_json::json!({
+            "transfer_nonce": hex::encode(transfer_nonce),
+            "source_deposit_id": hex::encode(source_id),
+            "destination_deposit_id": hex::encode(dest_id),
+            "amount": amount_msats,
+            "fee": fee_msats,
+            "completion_script": completion_script,
+            "timeout_height": timeout_height,
+            "transfer_id": hex::encode(transfer_id),
+            "op_nonce": op_nonce,
+            "op_expiry": op_expiry,
+            "signature": hex::encode(&signature_bytes),
+        });
+        let what = format!("{amount_sats} sats to {}, hash {hash_hex}", hex::encode(dest_id));
+        let sent = super::sent::Sent::keep_request(
+            &ledger_id, &signed, what, &hash_hex, "transfer_lock", lock_params, None,
+        )?
+        .ours()?;
+        (sent, false)
+    };
+    drop(turn);
+    let transfer_id = sent.locks(&dest_id, amount_msats)?;
+    let held_until = sent.held_until.unwrap_or(0);
 
     // ─── Phase 1: lock ───
-    let lock_params = serde_json::json!({
-        "transfer_nonce": hex::encode(transfer_nonce),
-        "source_deposit_id": hex::encode(source_id),
-        "destination_deposit_id": hex::encode(dest_id),
-        "amount": amount_msats,
-        "fee": fee_msats,
-        "completion_script": completion_script,
-        "timeout_height": timeout_height,
-        "transfer_id": hex::encode(transfer_id),
-        "op_nonce": op_nonce,
-        "op_expiry": op_expiry,
-        "signature": hex::encode(&signature_bytes),
-    });
-
-    let kept = super::sent::Sent::keep(
-        &ledger_id,
-        &signed,
-        format!("{amount_sats} sats to {}", hex::encode(dest_id)),
-        true,
-    )?;
-    println!("[1/2] Locking funds...");
-    let lock_req_id = transport
-        .request(&ledger_id, "transfer_lock", lock_params)
-        .await?;
-    let lock_resp = transport
-        .wait_for_response(&lock_req_id, 10_000)
-        .await
-        .map_err(|e| {
+    if taken {
+        println!("[1/2] The ledger holds the lock already");
+    } else {
+        println!("[1/2] Locking funds...");
+        let lock_resp = sent.send(&transport, 10_000).await.map_err(|e| {
             format!(
-                "NOT PAID: Timeout waiting for lock response: {e}. Nothing completes this payment \
-                 without us, so it may be sent again. {amount_sats} sats may be held until block \
-                 {timeout_height}; `deposits-wallet sent` tells."
+                "NOT PAID: {e}. Nothing completes this payment without us. {amount_sats} sats may be held \
+                 until block {held_until}; `deposits-wallet sent` tells. {}",
+                super::sent::AGAIN
             )
         })?;
-    if !lock_resp.success {
-        let err = lock_resp.error.as_deref().unwrap_or("unknown");
-        return Err(format!("transfer_lock rejected: {}", err).into());
+        if !lock_resp.success {
+            let err = lock_resp.error.as_deref().unwrap_or("unknown");
+            return Err(format!("transfer_lock rejected: {}", err).into());
+        }
+        println!("      locked");
     }
-    println!("      locked");
 
     // ─── Phase 2: reveal preimage ───
     let complete_params = serde_json::json!({
@@ -2264,9 +2318,7 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     println!("[2/2] Revealing preimage...");
-    if let Some(kept) = kept {
-        kept.told()?;
-    }
+    let sent = sent.told_now()?;
     let complete_req_id = transport
         .request(&ledger_id, "transfer_complete", complete_params)
         .await?;
@@ -2275,10 +2327,12 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|e| {
             format!(
-                "Timeout waiting for complete response: {e}. {}",
+                "Timeout waiting for complete response: {e}. {} The same command again goes on with this \
+                 payment, and pays it once.",
                 super::sent::ASK
             )
         })?;
+    drop(sent);
     if !complete_resp.success {
         let err = complete_resp.error.as_deref().unwrap_or("unknown");
         return Err(format!("transfer_complete rejected: {}", err).into());

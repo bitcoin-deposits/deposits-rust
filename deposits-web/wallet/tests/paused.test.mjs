@@ -91,3 +91,7 @@ test('a file without a seed, and a directory that is there, are refused', () => 
   const r = convert({ seed: '11'.repeat(32), deposits: [] });
   assert.notEqual(spawnSync('python3', [SCRIPT, r.file, join(r.dir, 'out')]).status, 0);
 });
+test('a send that ended with an error is run again as it was: the same payment, paid once', () => {
+  const send = steps.find(s => s.includes('deposits-wallet send'));
+  assert.match(send, /run the very same command again: it goes on with the same payment, and pays it once\. With another amount it is another payment/);
+});

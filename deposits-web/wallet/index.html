@@ -53,7 +53,8 @@ pre { background: var(--surface); border: 1px solid var(--border); border-radius
   <li>Find the new deposit's id, 32 letters and digits:
     <pre>grep -E 'alias|deposit_id' new-wallet/deposits.json</pre></li>
   <li>Send each deposit to the new one on the same ledger. Leave a little for the ledger's fee:
-    <pre>deposits-wallet send deposit-1 SATS --to NEW_ID --data-dir old-wallet</pre></li>
+    <pre>deposits-wallet send deposit-1 SATS --to NEW_ID --data-dir old-wallet</pre>
+    If it ends with an error or a timeout, run the very same command again: it goes on with the same payment, and pays it once. With another amount it is another payment, so look at both balances first.</li>
   <li>Check that the money has arrived:
     <pre>deposits-wallet balance --data-dir new-wallet</pre>
     Go by each deposit's own line. The total below them can say 0 although the money is there.</li>
