@@ -143,6 +143,11 @@ fn forged_locks(c: &Chain) -> Vec<SignedLedgerUpdate> {
 }
 
 async fn wallet(net: &TestNet) -> crate::nostr::NostrTransport {
+    // A wallet command run in this process kept chains in its directory, and the wallet's functions go on
+    // reading them: the chain of another test's ledger of the same id, longer than this one (a tip of 32 or
+    // 33 where this test's chain ends at 31). Such a test runs in a process of its own ([`alone`]).
+    let kept = deposits_wallet::wallet_cli::DATA_DIR.get();
+    assert!(kept.is_none() || std::env::var(ALONE).is_ok(), "a wallet command ran in this process: {kept:?}");
     crate::nostr::NostrTransport::new(kp(88).secret_key(), vec![net.relay.clone()])
         .await
         .unwrap()

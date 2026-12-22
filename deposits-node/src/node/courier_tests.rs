@@ -437,6 +437,9 @@ async fn a_courier_is_paid_for_a_point_locked_route() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_maker_is_paid_before_it_pays() {
     use deposits_wallet::wallet_cli::swap::{swap_advertise, swap_listen};
+    if std::env::var(ALONE).is_err() {
+        return assert!(alone("courier_tests::a_swap_maker_is_paid_before_it_pays", "").status().unwrap().success());
+    }
     let w = World::new().await;
     swap_advertise(&w.args(&w.dir, &["b", "10000", "--fee-fixed", "1000"]))
         .await

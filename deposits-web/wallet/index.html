@@ -47,7 +47,7 @@ pre { background: var(--surface); border: 1px solid var(--border); border-radius
     It lists your deposits with their ledgers, and prints the <code>--relay</code> and <code>--network</code> to add to every command below.</li>
   <li>See what is there:
     <pre>deposits-wallet balance --data-dir old-wallet</pre></li>
-  <li>For each ledger in the list, open a new deposit. The first one also makes the new key:
+  <li>For each ledger in the list, open a new deposit, each with a name of its own (<code>new-1</code>, then <code>new-2</code>, and so on). The first one also makes the new key:
     <pre>deposits-wallet open LEDGER --alias new-1 --data-dir new-wallet</pre>
     Back up <code>new-wallet/seed.hex</code>. It is the key to your new deposits.</li>
   <li>Find the new deposit's id, 32 letters and digits:
@@ -57,9 +57,10 @@ pre { background: var(--surface); border: 1px solid var(--border); border-radius
   <li>Check that the money has arrived:
     <pre>deposits-wallet balance --data-dir new-wallet</pre>
     Go by each deposit's own line. The total below them can say 0 although the money is there.</li>
-  <li>Did you pay a deposit address in this wallet, and the money never came? Keep the folder <code>old-wallet</code>: the offers in it prove the payment. Once the credit is overdue:
-    <pre>deposits-wallet prove-payment deposit-1 TXID --explorer URL --data-dir old-wallet</pre></li>
-  <li>If nothing is owed to you, delete <code>deposits-wallet-state.json</code> and the folder <code>old-wallet</code>, and clear this site's data in the browser's settings.</li>
+  <li>Did you pay a deposit address in this wallet, and the money never came? The web wallet did not keep its operator's signature on the offers it was given, so they prove nothing by themselves. What it kept of them, and of its invoices, is in <code>old-wallet/web-evidence.json</code>: keep that file and the saved one, and ask the operator about the payment, with its transaction id.</li>
+  <li>Money can still come to an old deposit after that: a payment that failed comes back when its lock times out, a payment on chain to an address it gave may still be confirming, and what you left for the fee stays there. Check the old wallet again later, and send on what arrives as in step 6:
+    <pre>deposits-wallet balance --data-dir old-wallet</pre></li>
+  <li>Write down the recovery phrase and keep it, whatever you delete. Until the command-line wallet can find deposits from a phrase, <code>deposits-wallet-state.json</code> and the folder <code>old-wallet</code> are the only way back to the old key. Delete them, and clear this site's data in the browser's settings, only when every old deposit reads 0 sats with nothing pending and nothing more can arrive, and nothing is owed to you.</li>
 </ol>
 <p class="muted">Lost this browser's data? The recovery phrase still holds your key, but the command-line wallet cannot find deposits from a phrase yet. Keep the phrase.</p>
 </main>

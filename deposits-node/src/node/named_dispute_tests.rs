@@ -778,6 +778,19 @@ impl Recorded {
                 .await
                 .unwrap();
         }
+        // Sent is not stored: a vote that reads the relay before it has them all finds no QuorumBegin
+        // (the full suite, 2026-12-22, once in 784; alone never).
+        for u in &self.ups {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let at = m.node.nostr.fetch_ledger_updates_at_seq(&u.ledger_id_hex(), u.sequence_number).await;
+                if at.is_ok_and(|at| at.iter().any(|v| v.chain_hash() == u.chain_hash())) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end, "the relay never stored seq {}", u.sequence_number);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
         m
     }
 

@@ -164,6 +164,39 @@ async fn a_depositor_proves_with_its_wallet_that_it_was_never_credited() {
     args.remove(0);
     prove_payment(&args).await.unwrap();
 
+    // The web wallet's saved state, made a data directory by web-wallet-to-cli.py. Its last code
+    // (1925453^, storeEvidence) kept an offer without its descriptor and without the operator's
+    // signature, and an offer the operator did not sign proves nothing: the converter says so, and
+    // prove-payment finds nothing to prove with.
+    let kept = json!({
+        "type": "offer", "deposit_alias": "mine", "created": 1797000000, "offer_id": shown["offer_id"],
+        "funding_address": funding_address, "operator_id": shown["operator_id"],
+        "deadline_block": shown["deadline_block"], "cosigner_pubkey": shown["cosigner_pubkey"],
+        "cosigner_ledger_hash": shown["cosigner_ledger_hash"], "cosign_signature": shown["cosign_signature"],
+        "cosign_verified": true, "ledger_id": id,
+    });
+    let web = json!({
+        "seed": "42".repeat(32), "network": "regtest",
+        "deposits": [{ "alias": "mine", "ledger_id": id, "descriptor": descriptor }],
+        "evidence": [kept],
+    });
+    let saved = dir.path().join("web-state.json");
+    std::fs::write(&saved, web.to_string()).unwrap();
+    let converted = dir.path().join("from-the-web");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../deposits-web/wallet/web-wallet-to-cli.py");
+    let out = std::process::Command::new("python3").args([script, saved.to_str().unwrap(), converted.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 offers the web wallet kept carry no signature of their operator"));
+    let from_web: Vec<String> = [
+        "mine", &paid.txid.to_string(), "--explorer", &url, "--relay", &w.net.relay,
+        "--network", "regtest", "--data-dir", converted.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let why = prove_payment(&from_web).await.unwrap_err().to_string();
+    assert!(why.contains("holds no offer for that deposit"), "{why}");
+
     // What its arm is signed over names the payment: owed by the confiscation, or by the winner.
     let key = {
         let ledgers = w.m.node.handler.ledgers.lock().unwrap();
