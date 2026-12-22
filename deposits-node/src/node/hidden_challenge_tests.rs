@@ -598,3 +598,41 @@ async fn a_member_that_waits_is_not_derelict() {
     let e = by.node.verify_fraud_grounds(&p, u64::MAX).await.unwrap_err();
     assert!(e.contains("the original proof does not verify"), "{e}");
 }
+
+/// Decision 45 as ruled: a judge with a ledger of its own whose quorum is active records the challenge
+/// there, cosigned, and counts the window from that update; each cosigner publishes the challenge as it
+/// signs (decision 48).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_judge_records_the_challenge_and_its_cosigners_publish_it() {
+    use deposits_core::TlvDecode;
+    let w = Hidden::new().await;
+    w.mine(80);
+    let p = w.proof(w.at);
+    let before = w.vault_challenges().await;
+    let tip = w.net.chain.tip();
+    let until = w.signer.node.may_still_answer(&p.broadcast.proof, 72).await;
+    let id = hex::encode(w.own.id);
+    let last = w.signer.ledger(&id).history.last().cloned().unwrap();
+    let recorded = matches!(
+        LedgerOperation::tlv_decode(&last.message),
+        Ok(LedgerOperation::QuorumChallenge { challenged_txid, .. })
+            if challenged_txid == w.tx.compute_txid().to_byte_array()
+    );
+    assert!(recorded, "it is recorded on the judge's ledger");
+    assert!(last.cosignatures.len() >= 2, "cosigned by its quorum");
+    assert_eq!(until, Some(last.block_height + 72), "the window runs from that update");
+    assert_eq!(last.block_height, tip);
+    w.signer.node.may_still_answer(&p.broadcast.proof, 72).await;
+    let history = w.signer.ledger(&id).history;
+    let challenges = history.iter().filter(|u| {
+        matches!(
+            LedgerOperation::tlv_decode(&u.message),
+            Ok(LedgerOperation::QuorumChallenge { .. })
+        )
+    });
+    assert_eq!(challenges.count(), 1, "asked again, it records no second one");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // the judge's own and one from each cosigner
+    let after = w.vault_challenges().await;
+    assert!(after >= before + 1 + last.cosignatures.len(), "{before} -> {after}");
+}
