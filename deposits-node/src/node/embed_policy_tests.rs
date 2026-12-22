@@ -192,3 +192,53 @@ async fn deposits_a_request_opens_have_a_budget() {
     assert!(why.contains("DepositOpenBudget") && why.contains(&format!("room from block {}", H + 144)), "{why}");
     assert_eq!(m.node.deposit_open_refusal(&id(&c)), None, "144 by default");
 }
+
+/// Sats that hop from sock to sock between looks age none of them: every look reads a ledger's
+/// deposits at one tip, so at each the sats are at one sock and the others are seen under the floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sats_that_hop_between_looks_age_no_sock() {
+    let net = TestNet::new(H).await;
+    let (mut c, ms) = vector_chain(&net);
+    let socks = [VICTIM + 2, VICTIM + 3, VICTIM + 4];
+    for s in socks {
+        let op = super::batch_rules_tests::declared(&c, super::batch_rules_tests::open(s));
+        c.push(&kp(OP), op, H, &[&ms[0], &ms[1], &ms[2]]);
+    }
+    let m = net.node(10).await;
+    let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+    own.push(
+        &m.kp,
+        Op::QuorumJoin { operator_id: kp(OP).public_key(), ledger_id: id(&c), membership_expires: 9500 },
+        H,
+        &[],
+    );
+    m.hold(&own);
+    m.hold(&c);
+    let put = |at: Option<usize>| {
+        let arc = m.node.handler.ledgers.lock().unwrap().get(&id(&c)).cloned().unwrap();
+        let mut l = arc.write().unwrap();
+        for (k, s) in socks.iter().enumerate() {
+            if let Some(d) = l.state.deposits.get_mut(&deposit_of(*s).1) {
+                d.balance = if Some(k) == at { 1_000_000 } else { 0 };
+            }
+        }
+    };
+    let aged = |tip: u32| {
+        socks
+            .iter()
+            .filter(|s| deposits_core::request_budgets::aged(m.node.embed_aged_since(&id(&c), &hex::encode(deposit_of(**s).1)), tip, 144))
+            .count()
+    };
+    for i in 0..300u32 {
+        put(Some(i as usize % 3));
+        m.node.note_aged(None);
+        net.mine(1, &[&m]);
+    }
+    assert_eq!(aged(H + 300), 0, "no sock is aged after 300 blocks of hops");
+    put(Some(0));
+    for _ in 0..145 {
+        m.node.note_aged(None);
+        net.mine(1, &[&m]);
+    }
+    assert_eq!(aged(H + 445), 1, "the sats held still for a window age the one sock they are in");
+}
