@@ -1,5 +1,5 @@
 {
- "description": "DEP-06 §Spend challenge, \"The window is the judge's own\": the height T until which a judge has no verdict on a lapsed proof that is otherwise valid. Each case is one judge and one spend; its steps are in order. `challenged`: the judge's own challenge of it, whose window ends at `end`. `proof`: it is shown such a proof at its tip `tip` and can publish the challenge the proof carries (`unpublished`: it cannot), the signers' window being `w`. `until` is the T kept after the step (null: none), `waits` whether it still has no verdict.",
+ "description": "DEP-06 §Spend challenge, \"The window is the judge's own\": the height T until which a judge has no verdict on a lapsed proof that is otherwise valid. Each case is one judge and one spend; its steps are in order. `challenged`: the judge's own challenge of it, whose window ends at `end`. `proof`: it is shown such a proof at its tip `tip` and can record a challenge of the spend on its own ledger, dated `tip`, or else publish the one the proof carries (`unpublished`: it can do neither), the signers' window being `w`. `until` is the T kept after the step (null: none), `waits` whether it still has no verdict.",
  "cases": [
   {
    "name": "shown a proof: the window runs from then",

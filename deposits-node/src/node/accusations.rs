@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 
 use deposits_core::fraud::{answer_window, is_migration_proof, FraudBroadcast, FraudEvidence};
+use deposits_core::messages::LedgerOperation;
 use deposits_core::{SignedLedgerUpdate, TlvDecode};
 use serde::{Deserialize, Serialize};
 
@@ -197,6 +198,80 @@ impl crate::node::Node {
         });
     }
 
+    /// DEP-06 §Spend challenge (decision 48): a member that cosigns a `QuorumChallenge` publishes it
+    /// (Kind 9111) tagged with the spent ledger, when it signs: its operator could keep the final update
+    /// off the relays, and a challenge only its cosigners saw is no challenge the spend's signers could
+    /// answer. Its `update` is the cosign_data we signed (DEP-04).
+    pub(crate) async fn publish_cosigned_challenge(&self, cosign_data: &[u8]) {
+        use base64::Engine;
+        let Ok(fields) = deposits_core::types::CosignData::parse(cosign_data) else {
+            return;
+        };
+        let Ok(LedgerOperation::QuorumChallenge {
+            challenged_ledger_id,
+            challenged_txid,
+            challenged_anchor,
+        }) = LedgerOperation::tlv_decode(fields.message)
+        else {
+            return;
+        };
+        let data = [base64::engine::general_purpose::STANDARD.encode(cosign_data)];
+        let (id, txid) = (hex::encode(challenged_ledger_id), hex::encode(challenged_txid));
+        let kind = deposits_nostr::KIND_SPEND_CHALLENGE;
+        let anchor = hex::encode(challenged_anchor);
+        let sent = self.nostr.publish_spend_challenge_event(kind, &id, &txid, &anchor, &data);
+        if let Err(e) = sent.await {
+            tracing::warn!("could not publish the challenge we cosigned: {e}");
+        }
+    }
+
+    /// The ledger we operate whose quorum is active, on which a challenge we record is cosigned.
+    pub(crate) fn own_challenge_ledger(&self) -> Option<String> {
+        let ledgers = self.handler.ledgers.lock().unwrap();
+        ledgers
+            .iter()
+            .filter(|(k, _)| k.len() == 64)
+            .find(|(_, arc)| {
+                let l = arc.read().unwrap();
+                l.state.operator_key == self.node_id
+                    && l.state.quorum_state == deposits_core::QuorumState::Active
+            })
+            .map(|(k, _)| k.clone())
+    }
+
+    /// Record a `QuorumChallenge` of `txid` (anchored at `anchor`), a spend of `spent`'s vault, on
+    /// [`Self::own_challenge_ledger`], cosigned, and publish it (Kind 9111). The recorded update, or
+    /// `None` when we have no such ledger or the commit failed.
+    pub(crate) async fn record_challenge(
+        &self,
+        spent: &str,
+        txid: [u8; 32],
+        anchor: [u8; 32],
+    ) -> Option<SignedLedgerUpdate> {
+        use base64::Engine;
+        use deposits_core::TlvEncode;
+        let own = self.own_challenge_ledger()?;
+        let op = LedgerOperation::QuorumChallenge {
+            challenged_ledger_id: hex::decode(spent).ok()?.try_into().ok()?,
+            challenged_txid: txid,
+            challenged_anchor: anchor,
+        };
+        if let Err(e) = self.commit_operation(&own, op).await {
+            tracing::warn!("recording the challenge failed (retrying): {e}");
+            return None;
+        }
+        let u = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(&own).and_then(|l| l.read().unwrap().history.last().cloned())?
+        };
+        let b64 = [base64::engine::general_purpose::STANDARD.encode(u.tlv_encode())];
+        let kind = deposits_nostr::KIND_SPEND_CHALLENGE;
+        let (txid, anchor) = (hex::encode(txid), hex::encode(anchor));
+        let sent = self.nostr.publish_spend_challenge_event(kind, spent, &txid, &anchor, &b64);
+        let _ = sent.await;
+        Some(u)
+    }
+
     /// DEP-06 §Spend challenge, DEP-19 §6: the height until which the accused of `proof`, which
     /// [`rests_on_silence`] and is otherwise valid here, may still answer, `w` blocks their window; `None`
     /// once it has passed. It runs from our own challenge of the spend, else from when we published
@@ -212,6 +287,22 @@ impl crate::node::Node {
         let (until, waits) = answer_by(kept, tip, w);
         if kept.is_some() {
             return waits.then_some(until);
+        }
+        // decision 45: a lapsed challenge is challenged again, by us, on a ledger of ours and cosigned
+        if let (Some((spent, txid, anchor)), Some(_)) = (lapsed_challenge(proof), self.own_challenge_ledger()) {
+            let Some(u) = self.record_challenge(spent, txid, anchor).await else {
+                // not recorded: no window has begun
+                return Some(until);
+            };
+            let until = u.block_height.saturating_add(w);
+            tracing::warn!(
+                "recorded a challenge of {}'s spend {} on our ledger at seq {}: its signers may answer until {until}",
+                &spent[..8.min(spent.len())],
+                &hex::encode(txid)[..16],
+                u.sequence_number
+            );
+            let until = self.with_answer_by(|held| (*held.entry(key).or_insert(until), true));
+            return (tip < until).then_some(until);
         }
         match self.publish_what_is_to_be_answered(proof).await {
             // a height we cannot read starts no window
