@@ -451,12 +451,21 @@ pub(super) fn rebuild_set_in(
     let ruleset = deposits_core::ruleset::resolve_or_current(qb_ruleset.as_deref());
     let tiers = (ruleset.tier_config_factory)(voters_n, qb_expiry).tiers;
     let lock_time = spend.lock_time.to_consensus_u32();
-    if !tiers
-        .iter()
-        .any(|t| !t.requires_tie_breaker && t.timelock_blocks == lock_time)
-    {
+    let Some(tier) = (tiers.iter())
+        .find(|t| !t.requires_tie_breaker && t.timelock_blocks == lock_time)
+    else {
         return Err(format!(
             "nLockTime {lock_time} is no confiscation tier's CLTV"
+        ));
+    };
+    // Decision 17 (option 3b): a manifest read by its own entries only excuses where two signers or
+    // more were needed. Where one is enough, a guilty member could leave out the entry that convicts
+    // it and take the vault alone.
+    if grounds.manifest_only && tier.threshold < 2 {
+        return Err(format!(
+            "read by its manifest's own entries only, it excuses only at a tier of two signers or \
+             more, and nLockTime {lock_time} is a tier of {}",
+            tier.threshold
         ));
     }
 
@@ -626,18 +635,39 @@ impl NamedDispute {
         closes: Option<u32>,
         mut grounds_of: impl FnMut(&[SignedLedgerUpdate]) -> crate::node::armers::GroundsVerdicts,
     ) -> Result<Vec<Self>, String> {
+        let armers: Vec<bitcoin::secp256k1::PublicKey> = manifest.iter().map(|a| a.0).collect();
         Ok(dispute_readings(updates, Some(manifest), closes, None)?
             .into_iter()
-            .map(|r| {
+            .flat_map(|r| {
                 let all = grounds_of(&r.counted);
-                Self {
-                    manifest: manifest.to_vec(),
-                    grounds: grounds_of(&r.entered).with_counted(&r.counted, &all),
-                    updates: r.updates.clone(),
-                    reading: r,
-                }
+                let own = grounds_of(&r.entered);
+                let counted = own.clone().with_counted(&r.counted, &all);
+                let only = own.manifest_only(&r.counted, &all, &armers);
+                Self::both(manifest, r, counted, only)
             })
             .collect())
+    }
+
+    /// A reading's manifest judged with every entry of the dispute beside it, and then, where that
+    /// differs, by its own entries only (decision 17, option 3b).
+    fn both(
+        manifest: &[NamedArm],
+        r: deposits_core::fork_support::Reading,
+        counted: crate::node::armers::GroundsVerdicts,
+        only: crate::node::armers::GroundsVerdicts,
+    ) -> Vec<Self> {
+        let differs = only.others.len() != counted.others.len();
+        let of = |grounds| Self {
+            manifest: manifest.to_vec(),
+            grounds,
+            updates: r.updates.clone(),
+            reading: r.clone(),
+        };
+        let mut out = vec![of(counted)];
+        if differs {
+            out.push(of(only));
+        }
+        out
     }
 }
 
@@ -905,17 +935,13 @@ impl crate::node::Node {
                     continue;
                 }
             };
+            let armers: Vec<bitcoin::secp256k1::PublicKey> = m.iter().map(|a| a.0).collect();
             for r in readings {
                 let all = Box::pin(self.grounds_verdicts(&r.counted)).await;
-                let grounds = Box::pin(self.grounds_verdicts(&r.entered))
-                    .await
-                    .with_counted(&r.counted, &all);
-                out.push(NamedDispute {
-                    manifest: m.clone(),
-                    updates: r.updates.clone(),
-                    grounds,
-                    reading: r,
-                });
+                let own = Box::pin(self.grounds_verdicts(&r.entered)).await;
+                let counted = own.clone().with_counted(&r.counted, &all);
+                let only = own.manifest_only(&r.counted, &all, &armers);
+                out.extend(NamedDispute::both(m, r, counted, only));
             }
         }
         out
@@ -2133,6 +2159,32 @@ mod tests {
         })
     }
 
+    /// The confiscation tiers of the quorum the dispute in `updates` accuses: (CLTV, signers needed).
+    fn confiscation_tiers(updates: &[SignedLedgerUpdate]) -> Vec<(u32, usize)> {
+        let custody = Custody::of(updates).unwrap();
+        let operator = custody.operator();
+        let (members, expiry, ruleset) = (updates.iter())
+            .filter(|u| custody.on_chain(u))
+            .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                Ok(LedgerOperation::QuorumBegin {
+                    quorum_members,
+                    quorum_expiry,
+                    protocol_version,
+                    ..
+                }) => Some((u.sequence_number, quorum_members, quorum_expiry, protocol_version)),
+                _ => None,
+            })
+            .max_by_key(|q| q.0)
+            .map(|(_, m, e, r)| (m, e, r))
+            .unwrap();
+        let voters = members.iter().filter(|m| m.pubkey != operator).count() + 1;
+        let rules = deposits_core::ruleset::resolve_or_current(ruleset.as_deref());
+        ((rules.tier_config_factory)(voters, expiry).tiers.iter())
+            .filter(|t| !t.requires_tie_breaker)
+            .map(|t| (t.timelock_blocks, t.threshold))
+            .collect()
+    }
+
     fn authorised_confiscation_cases(text: &str, expected_cases: usize) {
         use bitcoin::hashes::Hash;
         let mut kv: HashMap<&str, &str> = HashMap::new();
@@ -2252,9 +2304,60 @@ mod tests {
             if !manifests.is_empty() {
                 judged(&updates, None, "nothing", excused);
             }
+            // Decision 17 (option 3b): an honest confiscation is still right for its own manifest's
+            // arms when an entry nobody built it from turns up later, at a tier of two signers or
+            // more; at the one-signature tier the entry stands, or a guilty member could leave out
+            // the one that convicts it and take the vault alone.
+            let tiers = confiscation_tiers(&updates);
+            let needed = |tx: &Transaction| {
+                let t = tx.lock_time.to_consensus_u32();
+                tiers.iter().find(|(cltv, _)| *cltv == t).map_or(0, |(_, n)| *n)
+            };
             for (which, late) in &holes {
                 let with: Vec<SignedLedgerUpdate> = updates.iter().chain(late).cloned().collect();
-                judged(&with, None, which, false);
+                judged(&with, None, which, excused && needed(&tx) >= 2);
+                // the same spend at each other tier: a judge that holds the late entry and one that
+                // does not agree wherever two signers are needed
+                if excused && !manifests.is_empty() {
+                    assert!(tiers.iter().any(|t| t.1 == 1) && tiers.iter().any(|t| t.1 >= 2));
+                    for (cltv, n) in &tiers {
+                        let mut at = tx.clone();
+                        at.lock_time = bitcoin::absolute::LockTime::from_consensus(*cltv);
+                        let m = manifests.get(name).unwrap_or(&manifests["exact"]);
+                        let by = |ups: &[SignedLedgerUpdate]| {
+                            let d = NamedDispute::of(ups, m, Some(h), |u| vector_grounds(u, ups))
+                                .unwrap();
+                            let net = bitcoin::Network::Signet;
+                            rebuild_matching_manifest(&chain, &lid, net, &at, Some(h), &d).is_ok()
+                        };
+                        assert!(by(&updates), "{name} at the tier of {n}, holding nothing more");
+                        assert_eq!(by(&with), *n >= 2, "{name} at the tier of {n}, with {which}");
+                    }
+                    // had the late entry's signer been one of the manifest's armers, it plainly held
+                    // its entry: left out, it still gives the shape and the accused, at any tier
+                    let m = manifests.get(name).unwrap_or(&manifests["exact"]);
+                    let mut armers: Vec<bitcoin::secp256k1::PublicKey> =
+                        m.iter().map(|a| a.0).collect();
+                    armers.extend(late.iter().map(|u| u.operator_id));
+                    let theirs: Vec<NamedDispute> =
+                        (dispute_readings(&with, Some(m), Some(h), None).unwrap().into_iter())
+                            .map(|r| {
+                                let all = vector_grounds(&r.counted, &with);
+                                let own = vector_grounds(&r.entered, &with);
+                                NamedDispute {
+                                    manifest: m.clone(),
+                                    grounds: own.manifest_only(&r.counted, &all, &armers),
+                                    updates: r.updates.clone(),
+                                    reading: r,
+                                }
+                            })
+                            .collect();
+                    let net = bitcoin::Network::Signet;
+                    assert!(
+                        rebuild_matching_manifest(&chain, &lid, net, &tx, Some(h), &theirs).is_err(),
+                        "{name}, with {which} signed by one of its own armers"
+                    );
+                }
             }
             for (which, fork_named, fork_every, late) in &entries {
                 assert!(late.iter().all(|u| u.verify_authentic().is_ok()));

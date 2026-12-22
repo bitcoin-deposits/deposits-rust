@@ -1349,6 +1349,9 @@ pub struct GroundsVerdicts {
     /// each one's reason, verdict and the keys its proof convicts. They still give the shape and
     /// the accused, so a manifest cannot leave out the proof against its own signers.
     pub others: Vec<(String, Verdict, Vec<XOnlyPublicKey>)>,
+    /// Decision 17 (option 3b): the reading of a manifest by its own entries only, which leaves out
+    /// the shape and the accused the others give. It excuses only at a tier of two signers or more.
+    pub manifest_only: bool,
 }
 
 impl GroundsVerdicts {
@@ -1396,6 +1399,28 @@ impl GroundsVerdicts {
                 .filter(|k| !members.contains(k))
                 .collect();
         }
+        v
+    }
+
+    /// Decision 17 (option 3b): these verdicts on a manifest's own entries, with beside them only the
+    /// other entries of the dispute that its armers signed themselves (`counted`, judged in `all`):
+    /// an entry of its own an armer leaves out still gives the shape and the accused, since it
+    /// plainly held it. Another's entry plays no part, whenever it was signed.
+    pub fn manifest_only(
+        self,
+        counted: &[SignedLedgerUpdate],
+        all: &GroundsVerdicts,
+        armers: &[PublicKey],
+    ) -> Self {
+        let theirs: Vec<SignedLedgerUpdate> = (counted.iter())
+            .filter(|u| {
+                !deposits_core::vault_spend::op_is(&u.message, deposits_core::vault_spend::DISPUTE_ENTER)
+                    || armers.contains(&u.operator_id)
+            })
+            .cloned()
+            .collect();
+        let mut v = self.with_counted(&theirs, all);
+        v.manifest_only = true;
         v
     }
 
