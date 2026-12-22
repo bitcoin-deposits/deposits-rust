@@ -932,12 +932,17 @@ impl TestNode {
             LedgerRole::Partner
         };
         let id = hex::encode(chain.id);
-        self.node
-            .handler
-            .ledgers
-            .lock()
-            .unwrap()
-            .insert(id.clone(), Arc::new(RwLock::new(l)));
+        {
+            // Held again: into the Arc we hold already. The ledger's actor shares that one, and a new
+            // Arc would leave it committing to the old: a commit that succeeds and is never seen.
+            let mut ledgers = self.node.handler.ledgers.lock().unwrap();
+            match ledgers.get(&id) {
+                Some(arc) => *arc.write().unwrap() = l,
+                None => {
+                    ledgers.insert(id.clone(), Arc::new(RwLock::new(l)));
+                }
+            }
+        }
         self.node.handler.persist_ledger_to_disk(&id).unwrap();
         self.node.ensure_actor_for(&id);
     }
