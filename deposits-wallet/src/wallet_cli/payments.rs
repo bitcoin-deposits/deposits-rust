@@ -2198,10 +2198,19 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if !kept {
         let id = hex::encode(source_id);
         let view = super::sent::current_view(&transport, &ledger_id, std::slice::from_ref(&id)).await?;
-        let own = super::sent::own_lock(&view, &src_sk, config.network, &ledger_id, &source_id, &dest_id, amount_msats, &hash_hex);
+        let own = super::sent::own_lock(&view, &src_sk, config.network, &ledger_id, &source_id, &dest_id, amount_msats, fee_msats, &hash_hex);
         if let Some((transfer_id, timeout)) = own {
-            let tip = super::clock(&transport, &ledger_id, &source_id).await?.tip.max(view.height());
-            if timeout < tip.saturating_add(super::locks::LEG2_MIN_BLOCKS_LEFT) {
+            // How near the timeout is, by the chain: the ledger's newest update can be far behind it.
+            let told = super::told_tip(&transport, &ledger_id, &source_id).await;
+            if told == 0 {
+                return Err(format!(
+                    "nothing sent: the ledger holds our lock for this payment until block {timeout}, and how near \
+                     that is cannot be told: neither an explorer (--esplora) nor its operator says the height"
+                )
+                .into());
+            }
+            let tip = told.max(view.height());
+            if timeout <= tip.saturating_add(super::locks::LEG2_MIN_BLOCKS_LEFT) {
                 return Err(format!(
                     "nothing sent: the ledger holds our lock for this payment until block {timeout}, too near (block \
                      {tip}) to reveal its secret; it comes back after it"

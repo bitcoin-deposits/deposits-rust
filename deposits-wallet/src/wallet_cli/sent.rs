@@ -733,7 +733,7 @@ pub async fn earlier(
 
 /// Our own lock on `view`'s chain that is still held, of the payment of `msats` from `deposit` to `to` behind
 /// `hash`, whose secret is the wallet's and can be made again: every term is the payment's, and its nonce
-/// one of the payment's own (`nonce_for`), so a lock that merely shares the hash is not it. Its transfer id
+/// one of the payment's own (`nonce_for`), so a lock that merely shares the hash, or the terms but not the fee, is not it. Its transfer id
 /// and timeout. What a wallet without its list goes on with, to the reveal.
 #[allow(clippy::too_many_arguments)]
 pub fn own_lock(
@@ -744,6 +744,7 @@ pub fn own_lock(
     deposit: &[u8; 16],
     to: &[u8; 16],
     msats: u64,
+    fee: u64,
     hash: &str,
 ) -> Option<([u8; 32], u32)> {
     let ledger_bytes: [u8; 32] = hex::decode(ledger).ok()?.try_into().ok()?;
@@ -752,8 +753,8 @@ pub fn own_lock(
     let script = format!("sha256({hash})");
     let leaves = payments(view).ok()?;
     leaves.iter().enumerate().find_map(|(at, op)| match op {
-        Op::TransferLock { source_deposit_id, destination_deposit_id, amount, completion_script, timeout_height, transfer_id, nonce, .. }
-            if source_deposit_id == deposit && destination_deposit_id == to && *amount == msats
+        Op::TransferLock { source_deposit_id, destination_deposit_id, amount, fee: f, completion_script, timeout_height, transfer_id, nonce, .. }
+            if source_deposit_id == deposit && destination_deposit_id == to && *amount == msats && *f == fee
                 && completion_script.eq_ignore_ascii_case(&script) && ours(*nonce) && ended(&leaves[at..]).is_none() =>
         {
             Some((*transfer_id, *timeout_height))

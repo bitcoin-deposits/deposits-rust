@@ -2260,9 +2260,27 @@ async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
     };
     c.push(&kp(OP), taken, 32, &[&m[0], &m[1]]);
     publish_old(&net, &c.updates[c.updates.len() - 1..]).await;
-    *word.lock().unwrap() = balance_word(&c, 1_000_000, amount + fee);
+    let timeout = lock["timeout_height"].as_u64().unwrap();
+    let at = |height: u64| {
+        let mut w = balance_word(&c, 1_000_000, amount + fee);
+        if height > 0 {
+            w["block_height"] = height.into();
+        }
+        w
+    };
     std::fs::remove_file(dir.path().join("sent.jsonl")).unwrap();
     answers.store(2, Relaxed);
+    // How near its timeout is goes by the chain, not by the ledger's newest update (review, 2026-12-22): with
+    // no height said, or one within 6 blocks of it, the secret is not given.
+    let secrets_before = of("transfer_complete").len();
+    for (height, why) in [(0, "no height"), (timeout - 2, "two blocks left")] {
+        *word.lock().unwrap() = at(height);
+        pause(1100).await;
+        assert!(!run_of("6", &[]), "{why}");
+        pause(300).await;
+        assert_eq!(of("transfer_complete").len(), secrets_before, "{why}: the secret was given");
+    }
+    *word.lock().unwrap() = at(timeout - 7);
     pause(1100).await;
     let locks_before = of("transfer_lock").len();
     assert!(run_of("6", &[]), "it goes on");
