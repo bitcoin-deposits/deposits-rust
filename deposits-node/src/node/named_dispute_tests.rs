@@ -629,7 +629,31 @@ pub(super) async fn enter_lower_late(s: &Spread, ups: &[SignedLedgerUpdate]) {
         )
         .serialize();
     u.content_hash = u.compute_hash();
-    s.publish(&s.ms[0], late.updates.last().unwrap()).await;
+    let late = late.updates.last().unwrap().clone();
+    s.publish(&s.ms[0], &late).await;
+    // A send does not wait for the relay to store it (it is kept until confirmed): a judge that
+    // read at once could read without it (1 run in 5, batch 4, 2026-12-22).
+    relay_holds(&s.ms[1], &s.id, |ups| {
+        ups.iter().any(|u| u.content_hash == late.content_hash)
+    })
+    .await;
+}
+
+/// Until `by` reads, of `ledger_id` on the relay, what `holds` asks for (at most 30 s).
+pub(super) async fn relay_holds(
+    by: &TestNode,
+    ledger_id: &str,
+    holds: impl Fn(&[SignedLedgerUpdate]) -> bool,
+) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let ups = by.node.fetch_all_ledger_updates_paginated(ledger_id).await;
+        if holds(&ups) {
+            return;
+        }
+        assert!(std::time::Instant::now() < until, "the relay never held it");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 /// After an honest confiscation confirmed, one of its members signs a lower entry dated before
@@ -787,6 +811,16 @@ impl Recorded {
                 .await
                 .unwrap();
         }
+        // what it votes on is read from the relay, which may not have stored them yet: a vote on
+        // part of it refused, "only 0 of 1 armers are lottery participants" (batch 4, 2026-12-22)
+        let want: std::collections::HashSet<[u8; 32]> =
+            self.ups.iter().map(|u| u.content_hash).collect();
+        relay_holds(&m, &id, |ups| {
+            let got: std::collections::HashSet<[u8; 32]> =
+                ups.iter().map(|u| u.content_hash).collect();
+            want.is_subset(&got)
+        })
+        .await;
         m
     }
 
@@ -1074,7 +1108,10 @@ async fn a_challenge_brings_an_old_manifest_back_by_digest() {
         let (t, a) = (hex::encode(txid), hex::encode(anchor));
         let nostr = &member.node.nostr;
         let old = nostr.arm_manifest_event(&id, &t, &a, 1, &arms).await;
-        nostr.send_kept_event(&id, old.unwrap(), None).await.unwrap();
+        nostr
+            .send_kept_event(&id, old.unwrap(), None)
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         if answered {
             let n = &member.node;
@@ -3128,7 +3165,9 @@ async fn a_proof_our_unarmed_entry_stands_in_the_way_of_costs_no_read() {
             let id = t.compute_txid();
             let own = |(i, _): &(usize, &bitcoin::TxOut)| t.output[*i].script_pubkey == m.script();
             let outs: Vec<_> = t.output.iter().enumerate().filter(own).collect();
-            outs.into_iter().map(move |(i, _)| OutPoint::new(id, i as u32)).collect::<Vec<_>>()
+            outs.into_iter()
+                .map(move |(i, _)| OutPoint::new(id, i as u32))
+                .collect::<Vec<_>>()
         })
         .collect();
     let mut gone = s.net.chain.confirmed()[0].0.clone();
@@ -3143,7 +3182,13 @@ async fn a_proof_our_unarmed_entry_stands_in_the_way_of_costs_no_read() {
         .auto_arm_for_dispute_with_anchor(&s.id, s.tip, Some((at.1, at.0)));
     dispute.await.expect_err("no coin to arm with");
     let fork = m.node.handler.find_our_fork(&s.id).expect("entered");
-    let length = || m.node.handler.ledgers.lock().unwrap()[&fork].read().unwrap().history.len();
+    let length = || {
+        m.node.handler.ledgers.lock().unwrap()[&fork]
+            .read()
+            .unwrap()
+            .history
+            .len()
+    };
     let before = length();
     assert_eq!(before as u64, s.tip + 2, "entered, and not armed");
     let of = |n: u8| {
@@ -3154,7 +3199,9 @@ async fn a_proof_our_unarmed_entry_stands_in_the_way_of_costs_no_read() {
             membership_expires: 9000,
         };
         c.push(&kp(1), join, 990, &[]);
-        hex::encode(deposits_core::TlvEncode::tlv_encode(c.updates.last().unwrap()))
+        hex::encode(deposits_core::TlvEncode::tlv_encode(
+            c.updates.last().unwrap(),
+        ))
     };
     let broadcast = FraudBroadcast {
         proof: FraudProof {
@@ -3170,7 +3217,10 @@ async fn a_proof_our_unarmed_entry_stands_in_the_way_of_costs_no_read() {
         embedding: None,
         causal_chain: vec![],
     };
-    assert_eq!(m.node.verify_fraud_broadcast_locally(&broadcast).await, Ok(()));
+    assert_eq!(
+        m.node.verify_fraud_broadcast_locally(&broadcast).await,
+        Ok(())
+    );
     for n in 0..3 {
         // after the first, a read of the relay takes as long as a node waits for one
         if n == 1 {
