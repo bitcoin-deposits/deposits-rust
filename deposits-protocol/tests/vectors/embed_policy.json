@@ -1,5 +1,5 @@
 {
- "description": "DEP-12 \u00a7What a member embeds, the floor and the ceiling (member policy). aged_since: a deposit looked at at HEIGHT holding HELD_MSATS; SINCE the height from which every look found it at FLOOR_SATS or more (null: none); RESULT the new one: null under the floor, else SINCE, else HEIGHT. aged: SINCE is at most TIP - WINDOW. ceiling: unless FIRST (the deposit's first embed of the budget window), refused when 100 * (E + 1) > PERCENT * (N + 1), N and E the heights of OUR_HEIGHTS and EMBED_HEIGHTS above TIP - WINDOW. service_terms: of DECLARED (the service_response_blocks of the members an operation would seat; null: none declared), the first above CAP refuses it (REFUSED, null: none).",
+ "description": "DEP-12 \u00a7What a member embeds, the floor and the ceiling (member policy). aged_since: a deposit looked at at HEIGHT holding HELD_MSATS; SINCE the height from which every look found it at FLOOR_SATS or more (null: none); RESULT the new one: null under the floor, else SINCE, else HEIGHT. aged: SINCE is at most TIP - WINDOW. ceiling: unless FIRST (the deposit's first embed of the budget window), refused when 100 * (E + 1) > PERCENT * (N + 1), N and E the heights of OUR_HEIGHTS and EMBED_HEIGHTS above TIP - WINDOW. service_terms: of DECLARED (the service_response_blocks of the members an operation would seat; null: none declared), the first above CAP or below FLOOR refuses it (REFUSED, null: none).",
  "aged_since": [
   {
    "name": "first look at the floor starts the window",
@@ -267,6 +267,7 @@
     null,
     null
    ],
+   "floor": 36,
    "cap": 288,
    "refused": null
   },
@@ -275,6 +276,7 @@
    "declared": [
     72
    ],
+   "floor": 36,
    "cap": 288,
    "refused": null
   },
@@ -283,6 +285,7 @@
    "declared": [
     288
    ],
+   "floor": 36,
    "cap": 288,
    "refused": null
   },
@@ -291,6 +294,7 @@
    "declared": [
     289
    ],
+   "floor": 36,
    "cap": 288,
    "refused": 289
   },
@@ -302,6 +306,7 @@
     500,
     10000
    ],
+   "floor": 36,
    "cap": 288,
    "refused": 500
   },
@@ -310,14 +315,63 @@
    "declared": [
     4294967295
    ],
+   "floor": 36,
    "cap": 288,
    "refused": 4294967295
   },
   {
    "name": "nothing to seat",
    "declared": [],
+   "floor": 36,
    "cap": 288,
    "refused": null
+  },
+  {
+   "name": "at the floor",
+   "declared": [
+    36
+   ],
+   "floor": 36,
+   "cap": 288,
+   "refused": null
+  },
+  {
+   "name": "one under",
+   "declared": [
+    35
+   ],
+   "floor": 36,
+   "cap": 288,
+   "refused": 35
+  },
+  {
+   "name": "zero",
+   "declared": [
+    0
+   ],
+   "floor": 36,
+   "cap": 288,
+   "refused": 0
+  },
+  {
+   "name": "one",
+   "declared": [
+    1
+   ],
+   "floor": 36,
+   "cap": 288,
+   "refused": 1
+  },
+  {
+   "name": "the first outside, under before past",
+   "declared": [
+    72,
+    1,
+    500
+   ],
+   "floor": 36,
+   "cap": 288,
+   "refused": 1
   }
  ]
 }

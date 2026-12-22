@@ -330,5 +330,9 @@ fn service_terms_past_the_cap_are_refused() {
     assert_eq!(crate::node::Node::service_terms_refusal(&state, &add(Some(289))), Some(289));
     assert_eq!(crate::node::Node::service_terms_refusal(&state, &add(Some(288))), None);
     assert_eq!(crate::node::Node::service_terms_refusal(&state, &add(None)), None);
+    // nor under the floor: a member's 1 would make every proof against its operator mature at once
+    assert_eq!(crate::node::Node::service_terms_refusal(&state, &add(Some(35))), Some(35));
+    assert_eq!(crate::node::Node::service_terms_refusal(&state, &add(Some(36))), None);
+    assert_eq!(crate::node::Node::service_terms_refusal(&state, &add(Some(0))), Some(0));
     assert_eq!(service_terms_refusal(&[None, Some(72), Some(10_000)]), Some(10_000));
 }

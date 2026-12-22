@@ -23,10 +23,20 @@ pub const EMBED_CEILING_PERCENT: u64 = 10;
 /// response window, and every escalation was refused (review of 2026-12-22).
 pub const SERVICE_RESPONSE_CAP: u32 = 288;
 
+/// The least `service_response_blocks` a member consents to seat (DEP-05, member policy): six hours.
+/// The same value is the time an honest operator has to credit, serve and answer, and a member
+/// declares it, its accuser among them; at 0 or 1 a relay's delay convicts an honest operator.
+pub const SERVICE_RESPONSE_FLOOR: u32 = 36;
+
 /// The first of `declared` (the `service_response_blocks` of members an operation would seat) above
-/// [`SERVICE_RESPONSE_CAP`], if any (vector `embed_policy.json`, `service_terms`).
+/// [`SERVICE_RESPONSE_CAP`] or below [`SERVICE_RESPONSE_FLOOR`], if any (vector `embed_policy.json`,
+/// `service_terms`).
 pub fn service_terms_refusal(declared: &[Option<u32>]) -> Option<u32> {
-    declared.iter().flatten().copied().find(|v| *v > SERVICE_RESPONSE_CAP)
+    declared
+        .iter()
+        .flatten()
+        .copied()
+        .find(|v| !(SERVICE_RESPONSE_FLOOR..=SERVICE_RESPONSE_CAP).contains(v))
 }
 
 /// The requests an operator may be shown to ignore: a depositor's, which only it can serve.

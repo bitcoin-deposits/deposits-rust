@@ -991,7 +991,8 @@ impl Node {
                                 false,
                                 None,
                                 Some(format!(
-                                    "Cosign refused: ServiceTermsCap: service_response_blocks {v} is past {}",
+                                    "Cosign refused: ServiceTermsCap: service_response_blocks {v} is outside {}..={}",
+                                    deposits_core::request_budgets::SERVICE_RESPONSE_FLOOR,
                                     deposits_core::request_budgets::SERVICE_RESPONSE_CAP
                                 )),
                             );
