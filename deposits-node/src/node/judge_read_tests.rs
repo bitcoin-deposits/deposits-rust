@@ -276,6 +276,9 @@ async fn a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute() {
     }
     assert_eq!(signed(&s.net, &m, &accused).await, (0, 0));
     refuse(&s.net.relay, None, false);
+    // a minute on: what was found beside the loop no longer stands, and what is parked is judged again
+    m.node.forget_aside_verdicts();
+    m.node.parked_fraud_proofs.lock().unwrap().progress_rejudge = std::time::Duration::ZERO;
     lives(&s, &m, &accused, 4).await;
     assert_eq!(signed(&s.net, &m, &accused).await, (1, 1));
 }

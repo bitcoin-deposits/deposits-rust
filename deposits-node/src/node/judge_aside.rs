@@ -191,6 +191,12 @@ impl Node {
         self.aside.lock().unwrap().in_loop.unwrap_or(IN_LOOP)
     }
 
+    /// For tests: a minute on, what was found beside the loop no longer stands.
+    #[cfg(test)]
+    pub(crate) fn forget_aside_verdicts(&self) {
+        self.aside.lock().unwrap().verdicts.clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn beside_the_loop(&self) -> usize {
         let aside = self.aside.lock().unwrap();

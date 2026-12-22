@@ -348,7 +348,10 @@ impl<E: Clone> ParkedProofs<E> {
                 } else {
                     let tips = tips_of(&p.needs, tip_of);
                     let advanced = tips.iter().zip(&p.tips).any(|(now_t, then)| now_t > then);
-                    if advanced && now.duration_since(p.judged_at) >= every {
+                    // of a ledger we hold nothing of, no tip of ours advances: the judge reads the
+                    // relays, and what they give may have changed
+                    let read = tips.iter().any(Option::is_none);
+                    if (advanced || read) && now.duration_since(p.judged_at) >= every {
                         ready.push(p.event.clone());
                         p.tips = tips;
                         p.judged_at = now;
@@ -495,6 +498,22 @@ mod tests {
         let (ready, _) = parked.take_ready(now, &caught_up, false);
         assert_eq!(ready, vec!["proof"]);
         assert_eq!(parked.len(), 0);
+    }
+
+    /// A judge that holds nothing of the ledger a proof needs reads it on the relays: nothing of ours
+    /// advances, and it is judged again every PROGRESS_REJUDGE. It was never judged again, and a
+    /// member that could not read while a relay refused stayed out once it came back.
+    #[test]
+    fn a_proof_on_a_ledger_we_hold_nothing_of_is_judged_again() {
+        let mut parked = ParkedProofs::<&str>::default();
+        let t0 = Instant::now();
+        let none = |_: &str| None;
+        parked.park(L, h(1), vec![(L.to_string(), 8)], "p", t0, &none);
+        let (ready, _) = parked.take_ready(t0, &none, false);
+        assert!(ready.is_empty(), "not again at once");
+        let (ready, _) = parked.take_ready(t0 + PROGRESS_REJUDGE, &none, false);
+        assert_eq!(ready, vec!["p"]);
+        assert_eq!(parked.len(), 1, "and it stays parked until a verdict");
     }
 
     #[test]
