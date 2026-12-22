@@ -17,7 +17,8 @@ use super::*;
 use bitcoin::secp256k1::XOnlyPublicKey;
 use bitcoin::OutPoint;
 use deposits_core::tapscript_reserves::{
-    rearm_round_opens, rearm_round_window, LotteryOutput, LotteryParticipant, LotteryScriptBuilder,
+    rearm_next_window, rearm_round_opens, rearm_round_window, LotteryOutput, LotteryParticipant,
+    LotteryScriptBuilder,
 };
 use std::collections::HashMap;
 
@@ -457,7 +458,7 @@ impl Node {
     ) -> Result<Option<RoundLottery>, String> {
         Ok(match self.round_lottery_state(ledger_id, view).await? {
             RoundState::Current(cur) => Some(cur),
-            RoundState::NotYet(_) | RoundState::Ended(_) => None,
+            RoundState::Unconfiscated(_) | RoundState::NotYet(_) | RoundState::Ended(_) => None,
         })
     }
 
@@ -481,7 +482,7 @@ impl Node {
         let mut revealed = ctx.preimages.iter().any(|p| p.is_some());
         // Round 1's output is the confiscation's output 0.
         let Some((vault, _)) = super::vault_watch::current_vault(&view.updates) else {
-            return Ok(RoundState::NotYet("no vault in the ledger yet"));
+            return Ok(RoundState::Unconfiscated("no vault in the ledger yet"));
         };
         // Scan from the block the confiscation landed in when the chunked landed-spender search
         // knows it, else from the dispute's first arm (a confiscation cannot precede the arms
@@ -498,7 +499,7 @@ impl Node {
                 arm.max(made.unwrap_or(0))
             });
         let confiscation = match round1_confiscation(&*chain, ledger_id, &vault, landed)? {
-            Round1::NotYet(why) => return Ok(RoundState::NotYet(why)),
+            Round1::NotYet(why) => return Ok(RoundState::Unconfiscated(why)),
             Round1::Found(tx) => tx,
         };
         let mut outpoint = OutPoint {
@@ -554,7 +555,9 @@ impl Node {
             .get_tx_block_height(&outpoint.txid)
             .map_err(|e| e.to_string())?
         else {
-            return Ok(RoundState::NotYet("the confiscation is not confirmed"));
+            return Ok(RoundState::Unconfiscated(
+                "the confiscation is not confirmed",
+            ));
         };
         let mut round = 1;
         loop {
@@ -584,7 +587,9 @@ impl Node {
                 height,
             )?
             else {
-                return Ok(RoundState::Ended("the round's output is spent by an unknown spend"));
+                return Ok(RoundState::Ended(
+                    "the round's output is spent by an unknown spend",
+                ));
             };
             let Some(spend_height) = chain
                 .get_tx_block_height(&spend.compute_txid())
@@ -820,6 +825,9 @@ pub(crate) enum RearmPass {
     Progress,
     /// Nothing due yet (no lottery output yet, or no window open): retried in 60 s.
     Idle(&'static str),
+    /// Nothing can be due before the tip is at the height named: retried then, or in an hour (an arm
+    /// that reached us late may have a window that closed long ago).
+    Quiet(&'static str, u32),
     /// The dispute has no unclaimed lottery output and will not get one (claimed, or no
     /// further round derives): retried in an hour.
     NoOutput(&'static str),
@@ -833,7 +841,7 @@ pub(crate) fn rearm_pass_wait(pass: &RearmPass) -> u64 {
     match pass {
         RearmPass::Progress => REARM_PASS_SECS,
         RearmPass::Idle(_) => 60,
-        RearmPass::NoOutput(_) => 3600,
+        RearmPass::Quiet(..) | RearmPass::NoOutput(_) => 3600,
     }
 }
 
@@ -873,6 +881,8 @@ pub(crate) fn round1_confiscation(
 /// What `drive_rearm` found about the dispute's current lottery output.
 pub(crate) enum RoundState {
     Current(RoundLottery),
+    /// No confiscation of the vault has confirmed: round 1 hasn't begun.
+    Unconfiscated(&'static str),
     NotYet(&'static str),
     Ended(&'static str),
 }
@@ -882,7 +892,7 @@ impl RoundState {
     pub(crate) fn pass(&self) -> Option<RearmPass> {
         match self {
             RoundState::Current(_) => None,
-            RoundState::NotYet(why) => Some(RearmPass::Idle(why)),
+            RoundState::NotYet(why) | RoundState::Unconfiscated(why) => Some(RearmPass::Idle(why)),
             RoundState::Ended(why) => Some(RearmPass::NoOutput(why)),
         }
     }
@@ -909,22 +919,37 @@ const REARM_SIGN_WAIT_SECS: u64 = 90;
 /// Seconds between two passes over one dispute (each fetches the ledger's chain).
 const REARM_PASS_SECS: u64 = 30;
 
-fn pending_rearms() -> &'static std::sync::Mutex<HashMap<String, PendingRearm>> {
-    static P: std::sync::OnceLock<std::sync::Mutex<HashMap<String, PendingRearm>>> =
-        std::sync::OnceLock::new();
-    P.get_or_init(Default::default)
+/// What the driver remembers of the disputes it drives.
+#[derive(Default)]
+pub(crate) struct RearmDriver {
+    /// Our proposals waiting for signatures, by ledger.
+    pending: std::sync::Mutex<HashMap<String, PendingRearm>>,
+    /// When each ledger's next pass is due.
+    next: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// The ledgers whose last pass found nothing to do soon, and the height that changes it, if any.
+    calm: std::sync::Mutex<HashMap<String, Option<u32>>>,
+    /// Passes in a row that failed, by ledger.
+    failed: std::sync::Mutex<HashMap<String, u8>>,
+    /// When this process first saw each of our forks (the order in which never-passed disputes are
+    /// taken: the newest first).
+    first_seen: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// (ledger, round, what): reveals published and yields made, once each.
+    done: std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>,
 }
-fn next_rearm_pass() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
-    static P: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::OnceLock::new();
-    P.get_or_init(Default::default)
+
+#[cfg(test)]
+impl RearmDriver {
+    /// Forget which rounds this node has proposed, so that it proposes again (tests).
+    pub(crate) fn forget_proposed(&self) {
+        self.done.lock().unwrap().clear();
+    }
 }
-/// When this process first saw each of our forks (the order in which never-passed disputes
-/// are taken: the newest first).
-fn rearm_first_seen() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
-    static P: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::OnceLock::new();
-    P.get_or_init(Default::default)
+
+/// Whether we drive later arm rounds at all: unless `DEPOSITS_REARM_DRIVE` is `0`. Until December 2026
+/// only when it was `1`, and nobody set it: the lottery of a quorum of ours whose winner went away was
+/// never armed again.
+pub(crate) fn rearm_drive(setting: Option<&str>) -> bool {
+    setting != Some("0")
 }
 
 /// The dispute a re-arm pass visits next, of `ids` (our forks now), or None once none is due,
@@ -952,18 +977,29 @@ fn rearm_first_seen() -> &'static std::sync::Mutex<HashMap<String, std::time::In
 /// every 300 s, and a visit fetches the ledger's whole chain), so a dispute that began after a
 /// restart was first visited 42-43 minutes later and missed its round-2 arm windows (regtest
 /// rearm-rust 1213-081019 and 1213-085842: ref7 restarted 08:12:10 and 09:00:17, never armed W).
+///
+/// `calm`: those whose last pass found nothing to do before some height (or at all). They come after
+/// the backlog, once an hour, until `tip` is there. Each was looked at again after a minute, and before
+/// the ones not seen yet: at 13 s a visit the first handful took all the time, and a node with hundreds
+/// of unclaimed lotteries never came to the rest after a restart (found 2026-12-17).
 pub(crate) fn next_rearm_target(
     ids: &[String],
+    calm: &HashMap<String, Option<u32>>,
+    tip: u32,
     next: &HashMap<String, std::time::Instant>,
     first_seen: &HashMap<String, std::time::Instant>,
     recency: &HashMap<String, u32>,
     now: std::time::Instant,
 ) -> Option<String> {
     let startup = first_seen.values().min().copied();
+    let woken = |id: &String| matches!(calm.get(id), Some(Some(h)) if *h <= tip);
     let due: Vec<&String> = ids
         .iter()
-        .filter(|id| rearm_pass_due(next.get(*id).copied(), now))
+        .filter(|id| woken(id) || rearm_pass_due(next.get(*id).copied(), now))
         .collect();
+    let (routine, due): (Vec<&String>, Vec<&String>) = due
+        .into_iter()
+        .partition(|id| calm.contains_key(*id) && !woken(id));
     // When each due dispute became due: its scheduled pass, or (a new dispute) when first seen.
     let became_due = |id: &String| -> Option<std::time::Instant> {
         next.get(id).copied().or_else(|| {
@@ -978,7 +1014,8 @@ pub(crate) fn next_rearm_target(
     if let Some((_, id)) = ready {
         return Some(id.clone());
     }
-    due.into_iter()
+    let backlog = due
+        .into_iter()
         .filter(|id| !next.contains_key(*id))
         .max_by(|a, b| {
             let sa = first_seen.get(*a).copied().unwrap_or(now);
@@ -986,17 +1023,10 @@ pub(crate) fn next_rearm_target(
             let ra = recency.get(*a).copied().unwrap_or(0);
             let rb = recency.get(*b).copied().unwrap_or(0);
             sa.cmp(&sb).then(ra.cmp(&rb)).then_with(|| b.cmp(a))
-        })
+        });
+    backlog
+        .or_else(|| routine.into_iter().min_by_key(|id| (next.get(*id), *id)))
         .cloned()
-}
-
-/// (ledger, round, what): reveals published and yields made, once each.
-pub(super) fn rearm_done() -> &'static std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>
-{
-    static P: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<(String, u32, &'static str)>>,
-    > = std::sync::OnceLock::new();
-    P.get_or_init(Default::default)
 }
 
 /// Our preimage for re-arm round `round` from round 1's seed: a fresh preimage per round (cl's
@@ -1144,9 +1174,7 @@ impl Node {
     /// a round, not the dispute). cl's `drive-rearms`.
     pub(crate) async fn drive_rearms(&self) {
         self.publish_queued_manifests().await;
-        // Arming, proposing and claiming re-arm rounds are not yet regtest-verified
-        // (cl-deposits redteam/check-rearm-rust.sh): off unless DEPOSITS_REARM_DRIVE=1.
-        if std::env::var("DEPOSITS_REARM_DRIVE").ok().as_deref() != Some("1") {
+        if !rearm_drive(std::env::var("DEPOSITS_REARM_DRIVE").ok().as_deref()) {
             return;
         }
         // One dispute at a time, re-chosen after each: the forks are re-read before every choice
@@ -1185,13 +1213,15 @@ impl Node {
                     .collect()
             };
             let now = std::time::Instant::now();
+            let tip = self.wallet.chain_backend().get_tip_height().unwrap_or(0);
             let id = {
-                let mut seen = rearm_first_seen().lock().unwrap();
+                let mut seen = self.rearm.first_seen.lock().unwrap();
                 for id in &ids {
                     seen.entry(id.clone()).or_insert(now);
                 }
-                let next = next_rearm_pass().lock().unwrap();
-                match next_rearm_target(&ids, &next, &seen, &recency, now) {
+                let next = self.rearm.next.lock().unwrap();
+                let calm = self.rearm.calm.lock().unwrap();
+                match next_rearm_target(&ids, &calm, tip, &next, &seen, &recency, now) {
                     Some(id) => {
                         // A dispute's first visit, with how long it waited for one: the visits
                         // themselves log at DEBUG, and a dispute starved of its first visit
@@ -1215,6 +1245,14 @@ impl Node {
             let wait = match self.drive_rearm(&id).await {
                 Ok(pass) => {
                     let wait = rearm_pass_wait(&pass);
+                    self.rearm.failed.lock().unwrap().remove(&id);
+                    let mut calm = self.rearm.calm.lock().unwrap();
+                    match &pass {
+                        RearmPass::Quiet(_, h) => calm.insert(id.clone(), Some(*h)),
+                        RearmPass::NoOutput(_) => calm.insert(id.clone(), None),
+                        _ => calm.remove(&id),
+                    };
+                    drop(calm);
                     match &pass {
                         RearmPass::Progress => {}
                         RearmPass::Idle(why) => tracing::debug!(
@@ -1222,6 +1260,12 @@ impl Node {
                             &id[..16],
                             why,
                             wait
+                        ),
+                        RearmPass::Quiet(why, h) => tracing::debug!(
+                            "re-arm {}: {}; nothing before block {}",
+                            &id[..16],
+                            why,
+                            h
                         ),
                         RearmPass::NoOutput(why) => tracing::debug!(
                             "re-arm {}: no lottery output ({}); next pass in {} s",
@@ -1234,10 +1278,18 @@ impl Node {
                 }
                 Err(e) => {
                     tracing::info!("re-arm {}: {}", &id[..16], e);
+                    // one that fails every time is no live round: after the backlog from now on
+                    let mut failed = self.rearm.failed.lock().unwrap();
+                    let n = failed.entry(id.clone()).or_insert(0);
+                    *n = n.saturating_add(1);
+                    if *n >= 3 {
+                        let mut calm = self.rearm.calm.lock().unwrap();
+                        calm.entry(id.clone()).or_insert(None);
+                    }
                     300
                 }
             };
-            next_rearm_pass().lock().unwrap().insert(
+            self.rearm.next.lock().unwrap().insert(
                 id.clone(),
                 std::time::Instant::now() + std::time::Duration::from_secs(wait),
             );
@@ -1259,17 +1311,21 @@ impl Node {
             return Ok(RearmPass::NoOutput("not a strict-lottery ruleset"));
         }
         let state = self.round_lottery_state(ledger_id, &view).await?;
+        let tip = self
+            .wallet
+            .chain_backend()
+            .get_tip_height()
+            .map_err(|e| e.to_string())?;
+        if let RoundState::Unconfiscated(why) = state {
+            // no round opens sooner than 72 blocks after a confiscation still to come
+            return Ok(RearmPass::Quiet(why, tip + 36));
+        }
         if let Some(pass) = state.pass() {
             return Ok(pass);
         }
         let RoundState::Current(cur) = state else {
             unreachable!("pass() is None only for Current")
         };
-        let tip = self
-            .wallet
-            .chain_backend()
-            .get_tip_height()
-            .map_err(|e| e.to_string())?;
         let me = self.node_id.x_only_public_key().0;
         if cur.round > 1 && cur.lottery.participants.iter().any(|p| p.pubkey == me) {
             return self
@@ -1293,6 +1349,15 @@ impl Node {
                         .any(|i| rows[i].armer == self.node_id)
                 });
                 if let Some(pass) = rearm_arm_decision(window.is_some(), armed_here, ours) {
+                    if window.is_none() {
+                        // by the sooner of the two schedules: a reveal may still come, or not
+                        let opens = [false, true].map(|r| {
+                            let o = rearm_round_opens(cur.height, r);
+                            rearm_next_window(o, view.arm_window, tip) + 1
+                        });
+                        let h = opens.into_iter().min().unwrap_or(tip);
+                        return Ok(RearmPass::Quiet("no arm window open", h));
+                    }
                     return Ok(pass);
                 }
                 // A fork outside the current dispute (DEP-03 §"The dispute") takes no arm of any
@@ -1348,7 +1413,7 @@ impl Node {
         // The tier: the pending request's while it is waited on, else the next open tier after
         // the one that timed out (tier 0 first).
         let (tier, fresh) = {
-            let mut pending = pending_rearms().lock().unwrap();
+            let mut pending = self.rearm.pending.lock().unwrap();
             let prior = pending.get(ledger_id).map(|p| {
                 (
                     p.tier,
@@ -1420,7 +1485,7 @@ impl Node {
             } else {
                 String::new()
             };
-            pending_rearms().lock().unwrap().insert(
+            self.rearm.pending.lock().unwrap().insert(
                 ledger_id.to_string(),
                 PendingRearm {
                     request_id,
@@ -1431,7 +1496,9 @@ impl Node {
                 },
             );
         } else {
-            let request_id = pending_rearms()
+            let request_id = self
+                .rearm
+                .pending
                 .lock()
                 .unwrap()
                 .get(ledger_id)
@@ -1440,7 +1507,7 @@ impl Node {
             let responses = self.fetch_sign_responses(&request_id).await;
             let msg = bitcoin::secp256k1::Message::from_digest(sighash);
             let secp = bitcoin::secp256k1::Secp256k1::verification_only();
-            let mut pending = pending_rearms().lock().unwrap();
+            let mut pending = self.rearm.pending.lock().unwrap();
             if let Some(p) = pending.get_mut(ledger_id) {
                 if p.sighash != sighash {
                     pending.remove(ledger_id);
@@ -1469,7 +1536,9 @@ impl Node {
         }
         // Enough? Exactly `threshold` signatures, the lowest sorted voters' we hold (the fee was
         // sized for that witness); a threshold-1 leaf names only the lowest sorted voter.
-        let held = pending_rearms()
+        let held = self
+            .rearm
+            .pending
             .lock()
             .unwrap()
             .get(ledger_id)
@@ -1494,7 +1563,7 @@ impl Node {
             .wallet
             .broadcast(&spend)
             .map_err(|e| format!("broadcast: {}", e))?;
-        pending_rearms().lock().unwrap().remove(ledger_id);
+        self.rearm.pending.lock().unwrap().remove(ledger_id);
         tracing::info!(
             "re-arm {}: lottery round {} unclaimed; spent into round {}'s lottery (tier {}): {}",
             pfx,
@@ -1538,7 +1607,7 @@ impl Node {
         let me_x = self.node_id.x_only_public_key().0;
         if !cur.lottery.participants.iter().any(|p| p.pubkey == me_x) {
             let key = (ledger_id.to_string(), round, "yield");
-            if !rearm_done().lock().unwrap().contains(&key) {
+            if !self.rearm.done.lock().unwrap().contains(&key) {
                 let reason = LedgerOperation::DisputeYield {
                     lost_to: None,
                     reestablished: None,
@@ -1548,7 +1617,7 @@ impl Node {
                 self.publish_custody_yield(ledger_id, &our_armed, reason)
                     .await
                     .map_err(|e| e.to_string())?;
-                rearm_done().lock().unwrap().insert(key);
+                self.rearm.done.lock().unwrap().insert(key);
                 tracing::info!(
                     "re-arm {}: round {}: armed but not in its lottery ({}); yielded",
                     pfx,
@@ -1562,9 +1631,9 @@ impl Node {
             .round_preimage(ledger_id, round)
             .ok_or("no preimage for the round")?;
         let key = (ledger_id.to_string(), round, "reveal");
-        if !rearm_done().lock().unwrap().contains(&key) {
+        if !self.rearm.done.lock().unwrap().contains(&key) {
             self.publish_lottery_reveal(ledger_id, &preimage).await;
-            rearm_done().lock().unwrap().insert(key);
+            self.rearm.done.lock().unwrap().insert(key);
             tracing::info!(
                 "re-arm {}: round {}'s lottery on chain; revealed",
                 pfx,
@@ -1619,7 +1688,7 @@ impl Node {
                 );
                 return Ok(());
             }
-            if !rearm_done().lock().unwrap().contains(&key) {
+            if !self.rearm.done.lock().unwrap().contains(&key) {
                 self.publish_custody_yield(
                     ledger_id,
                     &our_armed,
@@ -1627,7 +1696,7 @@ impl Node {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-                rearm_done().lock().unwrap().insert(key);
+                self.rearm.done.lock().unwrap().insert(key);
                 tracing::info!("re-arm {}: re-arm round {}: yielded", pfx, round);
             }
             return Ok(());
@@ -1659,6 +1728,13 @@ impl Node {
 #[cfg(test)]
 mod drive_tests {
     use super::*;
+
+    /// On unless turned off: off by default, no quorum of ours armed a second round.
+    #[test]
+    fn later_rounds_are_driven_unless_turned_off() {
+        assert!(rearm_drive(None) && rearm_drive(Some("1")) && rearm_drive(Some("")));
+        assert!(!rearm_drive(Some("0")));
+    }
 
     fn key(i: u8) -> XOnlyPublicKey {
         let secp = bitcoin::secp256k1::Secp256k1::new();
@@ -1938,7 +2014,11 @@ mod backoff_tests {
             _: u32,
         ) -> Result<Option<Transaction>, Error> {
             Ok(if *o == self.vault {
-                self.confiscation.lock().unwrap().as_ref().map(|(t, _)| t.clone())
+                self.confiscation
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|(t, _)| t.clone())
             } else {
                 None
             })
@@ -1997,8 +2077,14 @@ mod backoff_tests {
         // Round 2's window is open and we have not armed it: the pass arms.
         assert!(rearm_arm_decision(true, false, 0).is_none());
         // ... and not while its window is closed, or once armed.
-        assert!(matches!(rearm_arm_decision(false, false, 0), Some(RearmPass::Idle(_))));
-        assert!(matches!(rearm_arm_decision(true, true, 1), Some(RearmPass::Progress)));
+        assert!(matches!(
+            rearm_arm_decision(false, false, 0),
+            Some(RearmPass::Idle(_))
+        ));
+        assert!(matches!(
+            rearm_arm_decision(true, true, 1),
+            Some(RearmPass::Progress)
+        ));
     }
 
     /// regtest rearm-rust 1211-093634: a dispute that begins while a pass is walking a restarted
@@ -2019,7 +2105,7 @@ mod backoff_tests {
 
         // The restart's backlog: never passed over, all first seen together -> by id.
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, t0),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t0),
             Some(old_a.clone())
         );
         next.insert(old_a.clone(), t0 + Duration::from_secs(3600)); // ended: an hour
@@ -2029,7 +2115,7 @@ mod backoff_tests {
         ids.push(fresh.clone());
         seen.insert(fresh.clone(), t1);
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, t1),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t1),
             Some(fresh.clone())
         );
         next.insert(fresh.clone(), t1 + Duration::from_secs(60)); // idle: window not open
@@ -2037,33 +2123,39 @@ mod backoff_tests {
         // Then the backlog, until the fresh dispute is due again: it goes first, every time.
         let t2 = t1 + Duration::from_secs(10);
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, t2),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t2),
             Some(old_b.clone())
         );
         next.insert(old_b.clone(), t2 + Duration::from_secs(3600));
         let t3 = t1 + Duration::from_secs(300); // old_b's walk took minutes
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, t3),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t3),
             Some(fresh.clone())
         );
         next.insert(fresh.clone(), t3 + Duration::from_secs(30)); // armed: progress
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, t3),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t3),
             Some(old_c.clone())
         );
         next.insert(old_c.clone(), t3 + Duration::from_secs(3600));
 
         // Nothing due: the pass ends.
-        assert_eq!(next_rearm_target(&ids, &next, &seen, &rec, t3), None);
+        assert_eq!(
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t3),
+            None
+        );
         // A fork gone from the ledgers (pruned) is not chosen even when due.
         let t4 = t3 + Duration::from_secs(7200);
         ids.retain(|i| *i != old_a);
         assert_ne!(
-            next_rearm_target(&ids, &next, &seen, &rec, t4),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t4),
             Some(old_a.clone())
         );
         // Two passed-over disputes due at once: the earlier-due first.
-        assert_eq!(next_rearm_target(&ids, &next, &seen, &rec, t4), Some(fresh));
+        assert_eq!(
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t4),
+            Some(fresh)
+        );
     }
 
     /// regtest rearm-rust 1213-081019 / 1213-085842: old disputes re-checked every 60 s keep one
@@ -2086,19 +2178,70 @@ mod backoff_tests {
         let ids = vec![old_x.clone(), old_y.clone(), fresh.clone()];
         let now = t1 + Duration::from_secs(10);
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, now),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, now),
             Some(old_x.clone())
         );
         next.insert(old_x.clone(), now + Duration::from_secs(60));
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, now),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, now),
             Some(fresh.clone())
         );
         next.insert(fresh.clone(), now + Duration::from_secs(60));
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, now),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, now),
             Some(old_y)
         );
+    }
+
+    /// A restarted node with 300 unclaimed lotteries whose windows come round once a day, at 13 s a
+    /// visit: it gets round to every one of them, and a dispute that begins meanwhile is visited at once
+    /// and never waits long. Looking again at each one after a minute, and at those before the ones not
+    /// seen yet, it saw a handful over and over and never the rest.
+    #[test]
+    fn a_live_dispute_does_not_wait_for_hundreds_of_quiet_ones() {
+        for calming in [true, false] {
+            let t0 = Instant::now();
+            let visit = Duration::from_secs(13);
+            let old: Vec<String> = (0..300).map(|i| format!("{i:064x}")).collect();
+            let live = "f".repeat(64);
+            let (mut ids, mut now) = (old.clone(), t0);
+            let (mut next, mut calm) = (HashMap::new(), HashMap::new());
+            let mut seen: HashMap<String, Instant> = old.iter().map(|o| (o.clone(), t0)).collect();
+            let (mut last, mut worst) = (None, Duration::ZERO);
+            let mut visited = std::collections::HashSet::new();
+            let begins = t0 + Duration::from_secs(600);
+            while now < t0 + Duration::from_secs(5 * 3600) {
+                if now >= begins && ids.len() == 300 {
+                    ids.push(live.clone());
+                    seen.insert(live.clone(), now);
+                    last = Some(now);
+                }
+                let Some(id) =
+                    next_rearm_target(&ids, &calm, 0, &next, &seen, &HashMap::new(), now)
+                else {
+                    now += Duration::from_secs(1);
+                    continue;
+                };
+                now += visit;
+                let wait = if id == live {
+                    worst = worst.max(now - last.unwrap());
+                    last = Some(now);
+                    rearm_pass_wait(&RearmPass::Progress)
+                } else if calming {
+                    visited.insert(id.clone());
+                    calm.insert(id.clone(), Some(144));
+                    rearm_pass_wait(&RearmPass::Quiet("", 144))
+                } else {
+                    visited.insert(id.clone());
+                    rearm_pass_wait(&RearmPass::Idle(""))
+                };
+                next.insert(id, now + Duration::from_secs(wait));
+            }
+            let visited = visited.len();
+            println!("calming {calming}: longest wait {worst:?}, {visited} old ones visited");
+            assert!(worst < Duration::from_secs(90));
+            assert_eq!(visited == 300, calming);
+        }
     }
 
     /// regtest rearm-rust 1213-135619 / 223349 / 225028 / 230739: the dispute began 29-55 s after
@@ -2127,7 +2270,7 @@ mod backoff_tests {
         // Before: by id, so `fresh` came last.  Now newest first, the unnamed (0) last.
         let mut next = next.clone();
         let mut order = Vec::new();
-        while let Some(t) = next_rearm_target(&ids, &next, &seen, &rec, t0) {
+        while let Some(t) = next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t0) {
             next.insert(t.clone(), t0 + Duration::from_secs(3600));
             order.push(t);
         }
@@ -2140,24 +2283,27 @@ mod backoff_tests {
         let next: HashMap<String, Instant> = HashMap::new();
         rec.insert(fresh.clone(), 0);
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, t0),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t0),
             Some(old_a.clone())
         );
         // Once visited and idle (60 s), it is due again ahead of the whole backlog.
         rec.insert(fresh.clone(), 90_925);
         let mut next: HashMap<String, Instant> = HashMap::new();
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, t0),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t0),
             Some(fresh.clone())
         );
         next.insert(fresh.clone(), t0 + Duration::from_secs(60));
         assert_eq!(
-            next_rearm_target(&ids, &next, &seen, &rec, t0),
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t0),
             Some(old_a.clone())
         );
         next.insert(old_a.clone(), t0 + Duration::from_secs(3600));
         let t1 = t0 + Duration::from_secs(61);
-        assert_eq!(next_rearm_target(&ids, &next, &seen, &rec, t1), Some(fresh));
+        assert_eq!(
+            next_rearm_target(&ids, &HashMap::new(), 0, &next, &seen, &rec, t1),
+            Some(fresh)
+        );
     }
 
     #[test]

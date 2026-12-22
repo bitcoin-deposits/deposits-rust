@@ -12,6 +12,7 @@
 mod conformance;
 mod core;
 mod ledger_state;
+mod pending_ids;
 mod quorum_member_response;
 mod serde_helpers;
 mod updates;

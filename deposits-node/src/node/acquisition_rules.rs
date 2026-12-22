@@ -147,19 +147,51 @@ pub(crate) fn claim_descent(
     Descent::No
 }
 
+/// What is left of `sats` after `hops` spends that each took no more than [`fee_allowance`].
+pub(crate) fn least_moved(sats: u64, hops: usize) -> u64 {
+    (0..hops).fold(sats, |s, _| s.saturating_sub(fee_allowance(s)))
+}
+
+/// What a winner's claim should have left in its output, in sats: the lottery output it spent and the
+/// pledge its arm declared, less the claim's fee. `pledge` is `None` where no arm of its declared
+/// one, as before the rule. It counts as no less than every participant's had to be, the cover of
+/// what the ledger owes (`obligations`, msat) in the proportion of the disputed vault's `reserves` and
+/// `collateral` plus the claim's fee (DEP-03 §Eligibility snapshot): a winner can date a smaller arm
+/// back. Of a fee above 2% or 5,000 sats only that much counts, or a miner's friend could pay itself.
+pub(crate) fn first_vault_due(
+    lottery_sats: u64,
+    pledge: Option<u64>,
+    obligations: u64,
+    reserves: u64,
+    collateral: u64,
+    claim_fee: u64,
+) -> u64 {
+    use deposits_core::tapscript_reserves::CLAIM_FEE_FLOOR_SATS;
+    let cover = (obligations as u128 * collateral as u128)
+        .checked_div(reserves as u128)
+        .unwrap_or(0)
+        .div_ceil(1000) as u64;
+    let pledge = pledge.map_or(0, |p| p.max(cover.saturating_add(CLAIM_FEE_FLOOR_SATS)));
+    let all = lottery_sats.saturating_add(pledge);
+    all - claim_fee.min((all / 50).max(CLAIM_FEE_FLOOR_SATS)).min(all)
+}
+
 /// Why a member refuses the amounts of an acquirer's first `QuorumBegin`, or `None`: the vault
-/// holds the claim whole but for the fees, and the reserves what the ledger owes, the residue on
-/// record included.
+/// holds the claim whole but for the fees, and what the claim should have paid (`due`,
+/// [`first_vault_due`]) likewise, if only by a coin the winner added; and the reserves hold what the
+/// ledger owes, the residue on record included.
 pub(crate) fn value_refusal(
     claim_sats: u64,
+    due: u64,
     hops: usize,
     vault_sats: u64,
     reserves: u64,
     owed: u64,
 ) -> Option<&'static str> {
-    let least = (0..hops).fold(claim_sats, |s, _| s.saturating_sub(fee_allowance(s)));
-    if vault_sats < least {
+    if vault_sats < least_moved(claim_sats, hops) {
         Some("vault_below_claim")
+    } else if vault_sats < least_moved(due, hops) {
+        Some("vault_below_declared")
     } else if reserves < owed {
         Some("reserves_below_obligations")
     } else {
@@ -391,9 +423,21 @@ mod tests {
             };
             assert_eq!(got, want, "{c}");
         }
+        for c in all("due") {
+            let got = first_vault_due(
+                n(&c, "lottery"),
+                c["pledge"].as_u64(),
+                n(&c, "obligations"),
+                n(&c, "reserves"),
+                n(&c, "collateral"),
+                n(&c, "claim_fee"),
+            );
+            assert_eq!(got, n(&c, "due"), "{c}");
+        }
         for c in all("values") {
             let got = value_refusal(
                 n(&c, "claim"),
+                c["due"].as_u64().unwrap_or(n(&c, "claim")),
                 n(&c, "hops") as usize,
                 n(&c, "vault"),
                 n(&c, "reserves"),

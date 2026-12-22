@@ -59,6 +59,7 @@ fn ledger_with_staged(operator_pk: PublicKey, staged_pks: &[PublicKey]) -> Ledge
         created_at: Default::default(),
         pre_quorum_begin: None,
         credits_dropped: Default::default(),
+        payments_dropped: Default::default(),
         verified_checkpoint: None,
     }
 }

@@ -1,0 +1,479 @@
+{
+ "note": "DEP-06 §A relay that is gone: `gone` notes the relays not there at `tip`; `ask` whether the verdict of that name waits at `tip`: for which relay, gone for how many blocks, and how many more at most.  `patience`: the limit, from the dispute_response_blocks a node has declared (null: none).",
+ "patience": [
+  {
+   "declared": [],
+   "limit": 72
+  },
+  {
+   "declared": [
+    null
+   ],
+   "limit": 72
+  },
+  {
+   "declared": [
+    144
+   ],
+   "limit": 72
+  },
+  {
+   "declared": [
+    null,
+    5
+   ],
+   "limit": 2
+  },
+  {
+   "declared": [
+    5,
+    40
+   ],
+   "limit": 2
+  },
+  {
+   "declared": [
+    1
+   ],
+   "limit": 0
+  },
+  {
+   "declared": [
+    0
+   ],
+   "limit": 0
+  },
+  {
+   "declared": [
+    2
+   ],
+   "limit": 1
+  },
+  {
+   "declared": [
+    1000
+   ],
+   "limit": 72
+  }
+ ],
+ "cases": [
+  {
+   "name": "a verdict waits for a relay and not for good",
+   "limit": 72,
+   "steps": [
+    {
+     "gone": [],
+     "tip": 100
+    },
+    {
+     "ask": "v",
+     "tip": 100,
+     "waits": null
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 100
+    },
+    {
+     "ask": "v",
+     "tip": 110,
+     "waits": [
+      "a",
+      10,
+      62
+     ]
+    },
+    {
+     "gone": [
+      "a",
+      "b"
+     ],
+     "tip": 160
+    },
+    {
+     "ask": "v",
+     "tip": 171,
+     "waits": [
+      "b",
+      11,
+      11
+     ]
+    },
+    {
+     "ask": "v",
+     "tip": 182,
+     "waits": null
+    },
+    {
+     "ask": "w",
+     "tip": 182,
+     "waits": [
+      "b",
+      22,
+      50
+     ]
+    },
+    {
+     "ask": "x",
+     "tip": 232,
+     "waits": null
+    },
+    {
+     "gone": [],
+     "tip": 233
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 234
+    },
+    {
+     "ask": "v",
+     "tip": 234,
+     "waits": null
+    },
+    {
+     "ask": "x",
+     "tip": 234,
+     "waits": [
+      "a",
+      0,
+      72
+     ]
+    }
+   ]
+  },
+  {
+   "name": "one that comes and goes holds no verdict off",
+   "limit": 72,
+   "steps": [
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 100
+    },
+    {
+     "ask": "v",
+     "tip": 100,
+     "waits": [
+      "a",
+      0,
+      72
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 104
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 108
+    },
+    {
+     "ask": "v",
+     "tip": 108,
+     "waits": [
+      "a",
+      0,
+      64
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 112
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 116
+    },
+    {
+     "ask": "v",
+     "tip": 116,
+     "waits": [
+      "a",
+      0,
+      56
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 120
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 124
+    },
+    {
+     "ask": "v",
+     "tip": 124,
+     "waits": [
+      "a",
+      0,
+      48
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 128
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 132
+    },
+    {
+     "ask": "v",
+     "tip": 132,
+     "waits": [
+      "a",
+      0,
+      40
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 136
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 140
+    },
+    {
+     "ask": "v",
+     "tip": 140,
+     "waits": [
+      "a",
+      0,
+      32
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 144
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 148
+    },
+    {
+     "ask": "v",
+     "tip": 148,
+     "waits": [
+      "a",
+      0,
+      24
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 152
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 156
+    },
+    {
+     "ask": "v",
+     "tip": 156,
+     "waits": [
+      "a",
+      0,
+      16
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 160
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 164
+    },
+    {
+     "ask": "v",
+     "tip": 164,
+     "waits": [
+      "a",
+      0,
+      8
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 168
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 172
+    },
+    {
+     "ask": "v",
+     "tip": 172,
+     "waits": null
+    },
+    {
+     "gone": [],
+     "tip": 176
+    }
+   ]
+  },
+  {
+   "name": "two gone since the same block: the last by name",
+   "limit": 72,
+   "steps": [
+    {
+     "gone": [
+      "b",
+      "a"
+     ],
+     "tip": 5
+    },
+    {
+     "ask": "v",
+     "tip": 5,
+     "waits": [
+      "b",
+      0,
+      72
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a window of 5 blocks: 2, and 3 are left",
+   "limit": 2,
+   "steps": [
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 10
+    },
+    {
+     "ask": "v",
+     "tip": 10,
+     "waits": [
+      "a",
+      0,
+      2
+     ]
+    },
+    {
+     "ask": "v",
+     "tip": 11,
+     "waits": [
+      "a",
+      1,
+      1
+     ]
+    },
+    {
+     "ask": "v",
+     "tip": 12,
+     "waits": null
+    }
+   ]
+  },
+  {
+   "name": "a window of 1 block leaves no time to wait",
+   "limit": 0,
+   "steps": [
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 10
+    },
+    {
+     "ask": "v",
+     "tip": 10,
+     "waits": null
+    }
+   ]
+  },
+  {
+   "name": "dead for months: nothing waits",
+   "limit": 72,
+   "steps": [
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 1000
+    },
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 9000
+    },
+    {
+     "ask": "v",
+     "tip": 9000,
+     "waits": null
+    }
+   ]
+  },
+  {
+   "name": "asked again long after, it waits again",
+   "limit": 72,
+   "steps": [
+    {
+     "gone": [
+      "a"
+     ],
+     "tip": 100
+    },
+    {
+     "ask": "v",
+     "tip": 100,
+     "waits": [
+      "a",
+      0,
+      72
+     ]
+    },
+    {
+     "gone": [],
+     "tip": 2200
+    },
+    {
+     "gone": [
+      "b"
+     ],
+     "tip": 2300
+    },
+    {
+     "ask": "v",
+     "tip": 2300,
+     "waits": [
+      "b",
+      0,
+      72
+     ]
+    }
+   ]
+  }
+ ]
+}

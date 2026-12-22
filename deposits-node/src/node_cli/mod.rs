@@ -1315,6 +1315,9 @@ pub async fn republish_ledger_advertisements(node: &Node) -> usize {
         if ad.capabilities.is_empty() {
             ad.capabilities = crate::operator_policy::default_advertised_capabilities();
         }
+        // (a cached ad from before this was dropped)
+        let offered = &mut ad.capabilities.obligations;
+        offered.retain(|o| o != crate::operator_policy::NOT_OFFERED);
 
         // Refresh runtime-settable fields from the live node config so
         // an operator who set NODE_NAME (or MAX_DEPOSIT_BALANCE_MSATS)

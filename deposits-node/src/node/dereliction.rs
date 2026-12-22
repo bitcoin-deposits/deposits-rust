@@ -265,6 +265,14 @@ impl crate::Node {
                 }
             }
             let acted = acting(&updates);
+            if silent.iter().any(|m| !acted.iter().any(|a| a.x_only_public_key().0.serialize() == *m)) {
+                let what = format!("who acted on {}", &faulted_ledger_id[..8.min(faulted_ledger_id.len())]);
+                if let Some(why) = self.unheard(&what).await {
+                    self.await_verdict(&what, &why);
+                    continue;
+                }
+                self.verdict_reached(&what);
+            }
             let mut all = chain.clone();
             all.extend(updates.iter().cloned());
             let hash_hex = hex::encode(watch.original.proof_hash());
