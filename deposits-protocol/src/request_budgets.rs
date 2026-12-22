@@ -16,6 +16,19 @@ pub const EMBED_CEILING_WINDOW: u32 = 1008;
 /// A member's embeds at most this share of its updates over [`EMBED_CEILING_WINDOW`]; a deposit's
 /// first embed of a window is never refused for it.
 pub const EMBED_CEILING_PERCENT: u64 = 10;
+/// The most `service_response_blocks` a member consents to seat, or cosigns a QuorumBegin with
+/// (DEP-05, member policy), and the most a member's embed check counts: two days, well inside the
+/// expiry wallets sign (tip + [`crate::types::DEFAULT_OP_EXPIRY_MARGIN`]) and the default
+/// `max_op_expiry_blocks` (1008). One member declaring more made every request lapse inside the
+/// response window, and every escalation was refused (review of 2026-12-22).
+pub const SERVICE_RESPONSE_CAP: u32 = 288;
+
+/// The first of `declared` (the `service_response_blocks` of members an operation would seat) above
+/// [`SERVICE_RESPONSE_CAP`], if any (vector `embed_policy.json`, `service_terms`).
+pub fn service_terms_refusal(declared: &[Option<u32>]) -> Option<u32> {
+    declared.iter().flatten().copied().find(|v| *v > SERVICE_RESPONSE_CAP)
+}
+
 /// The requests an operator may be shown to ignore: a depositor's, which only it can serve.
 pub const EMBEDDABLE_ACTIONS: [&str; 5] =
     ["transfer_lock", "transfer_complete", "exit_request", "exit_cancel", "pay_invoice"];

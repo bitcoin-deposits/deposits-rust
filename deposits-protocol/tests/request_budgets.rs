@@ -40,3 +40,17 @@ fn the_shared_floor_and_ceiling_vector() {
         assert_eq!(got, c["refused"].as_bool().unwrap(), "{}", c["name"]);
     }
 }
+
+/// `embed_policy.json`'s `service_terms`: what a member does not seat.
+#[test]
+fn the_shared_service_terms_vector() {
+    use deposits_protocol::request_budgets::{service_terms_refusal, SERVICE_RESPONSE_CAP};
+    let v: serde_json::Value = serde_json::from_str(include_str!("vectors/embed_policy.json")).unwrap();
+    let cases = v["service_terms"].as_array().unwrap();
+    assert!(cases.len() >= 7);
+    for c in cases {
+        assert_eq!(c["cap"].as_u64(), Some(u64::from(SERVICE_RESPONSE_CAP)));
+        let declared: Vec<Option<u32>> = c["declared"].as_array().unwrap().iter().map(|x| x.as_u64().map(|v| v as u32)).collect();
+        assert_eq!(service_terms_refusal(&declared).map(u64::from), c["refused"].as_u64(), "{}", c["name"]);
+    }
+}

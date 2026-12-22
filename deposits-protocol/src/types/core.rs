@@ -1033,15 +1033,18 @@ pub fn cosign_post_expiry_policy() -> bool {
 }
 
 /// DEP-05 §Operation expiry window: what a client adds to the chain tip for a
-/// depositor-signed operation's `expiry` when it has no reason to choose otherwise.
-pub const DEFAULT_OP_EXPIRY_MARGIN: u32 = 144;
+/// depositor-signed operation's `expiry` when it has no reason to choose otherwise: a day to
+/// escalate it in, then the most a member's embed check counts for the response window
+/// ([`crate::request_budgets::SERVICE_RESPONSE_CAP`], DEP-12 §What a member embeds), so an
+/// escalated request is servable to its deadline.
+pub const DEFAULT_OP_EXPIRY_MARGIN: u32 = 144 + crate::request_budgets::SERVICE_RESPONSE_CAP;
 
 /// DEP-05 §Operation expiry window: the `max_op_expiry_blocks` an operator records in a
 /// `QuorumBegin` unless configured otherwise (`DEPOSITS_MAX_OP_EXPIRY_BLOCKS`).
 pub const DEFAULT_MAX_OP_EXPIRY_BLOCKS: u32 = 1008;
 
 /// The `expiry` a client signs at chain tip `tip` under a quorum whose window is
-/// `window`: tip + 144, never past the window (DEP-05 §Operation expiry window).
+/// `window`: tip + 432, never past the window (DEP-05 §Operation expiry window).
 pub fn op_expiry_for(tip: u32, window: Option<u32>) -> u32 {
     let margin = window.map_or(DEFAULT_OP_EXPIRY_MARGIN, |w| {
         w.min(DEFAULT_OP_EXPIRY_MARGIN)

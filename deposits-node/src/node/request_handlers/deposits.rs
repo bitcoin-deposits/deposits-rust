@@ -1406,14 +1406,14 @@ impl Node {
         };
         let mut guard = self.embed_aged.lock().unwrap();
         let old = guard.get_or_insert_with(|| self.read_embed_aged()).clone();
-        // a whole look forgets what is no longer there (a deposit closed, a ledger we left)
-        let mut new = if only.is_some() { old.clone() } else { HashMap::new() };
+        // a look forgets the deposits of a ledger it read that are gone, and keeps what it did not read
+        let mut new = old.clone();
         for id in &ids {
             let Some(arc) = self.handler.ledgers.lock().unwrap().get(id).cloned() else { continue };
             let l = arc.read().unwrap();
+            new.retain(|k, _| !k.starts_with(&format!("{id} ")));
             for (d, dep) in l.state.deposits.iter() {
                 let k = format!("{id} {}", hex::encode(d));
-                new.remove(&k);
                 if let Some(s) = rb::aged_since(old.get(&k).copied(), dep.balance, floor, tip) {
                     new.insert(k, s);
                 }
@@ -1539,8 +1539,9 @@ impl Node {
                 Op::InvoiceLock { deposit_id, .. }
                 | Op::ExitRequest { deposit_id, .. }
                 | Op::ExitCancel { deposit_id, .. } => Some(*deposit_id),
+                // a completion is the payee's request: its deposit is charged, and holds the floor
                 Op::TransferComplete { transfer_id, .. } => {
-                    l.state.pending_transfers.get(transfer_id).map(|p| p.source_deposit_id)
+                    l.state.pending_transfers.get(transfer_id).map(|p| p.destination_deposit_id)
                 }
                 _ => None,
             }
@@ -1551,7 +1552,9 @@ impl Node {
         // servable for the whole response window, or the operator lets it lapse unserved and owes nothing
         {
             let l = target.read().unwrap();
-            let deadline = tip.saturating_add(crate::node::expiry_watch::seated_service_response_blocks(&l.state.quorum_members));
+            // the seated terms, at most the cap: a member's u32 is no off switch
+            let terms = crate::node::expiry_watch::seated_service_response_blocks(&l.state.quorum_members);
+            let deadline = tip.saturating_add(terms.min(rb::SERVICE_RESPONSE_CAP));
             let until = match &operation {
                 Op::TransferComplete { transfer_id, .. } => l.state.pending_transfers.get(transfer_id).map(|p| p.timeout_height),
                 Op::TransferLock { expiry, .. }

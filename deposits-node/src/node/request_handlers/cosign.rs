@@ -983,6 +983,19 @@ impl Node {
                             );
                             return (false, None, Some(format!("Cosign refused: {}", why)));
                         }
+                        // DEP-05 §service_response_blocks (member policy): no member seated, and no
+                        // quorum begun, with terms past the cap: a u32 a member declares is every
+                        // window the accused is given
+                        if let Some(v) = Self::service_terms_refusal(&ledger.state, &operation) {
+                            return (
+                                false,
+                                None,
+                                Some(format!(
+                                    "Cosign refused: ServiceTermsCap: service_response_blocks {v} is past {}",
+                                    deposits_core::request_budgets::SERVICE_RESPONSE_CAP
+                                )),
+                            );
+                        }
                         let violations = ledger.state.check_speculative_at(
                             &operation,
                             &deposits_core::dep16::Dep16Authorizer::new(),
@@ -2099,5 +2112,32 @@ mod catchup_gate_tests {
         // A gap too wide is refused however long it has been, and does not start the clock.
         assert!(!catchup_try_admit(&mut gates, "L", 10, 15, 100_000));
         assert_eq!(gates["L"].last_start_ms, Some(7000));
+    }
+}
+
+impl Node {
+    /// The `service_response_blocks` past [`deposits_core::request_budgets::SERVICE_RESPONSE_CAP`]
+    /// that `op` would seat (a QuorumAddMember's own, or a QuorumBegin's members' as staged), inside
+    /// a Batch too; mirrors cl-deposits' `service-terms-refusal`.
+    pub(crate) fn service_terms_refusal(
+        state: &deposits_core::types::LedgerState,
+        op: &LedgerOperation,
+    ) -> Option<u32> {
+        let declared: Vec<Option<u32>> = op
+            .leaves()
+            .iter()
+            .flat_map(|leaf| match leaf {
+                LedgerOperation::QuorumAddMember { service_response_blocks, .. } => vec![*service_response_blocks],
+                LedgerOperation::QuorumBegin { quorum_members, .. } => quorum_members
+                    .iter()
+                    .map(|m| {
+                        let mut staged = state.next_quorum_members.iter().chain(state.quorum_members.iter());
+                        staged.find(|s| s.pubkey == m.pubkey).and_then(|s| s.service_response_blocks)
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        deposits_core::request_budgets::service_terms_refusal(&declared)
     }
 }

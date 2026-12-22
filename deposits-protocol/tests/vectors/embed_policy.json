@@ -1,5 +1,5 @@
 {
- "description": "DEP-12 \u00a7What a member embeds, the floor and the ceiling (member policy). aged_since: a deposit looked at at HEIGHT holding HELD_MSATS; SINCE the height from which every look found it at FLOOR_SATS or more (null: none); RESULT the new one: null under the floor, else SINCE, else HEIGHT. aged: SINCE is at most TIP - WINDOW. ceiling: unless FIRST (the deposit's first embed of the budget window), refused when 100 * (E + 1) > PERCENT * (N + 1), N and E the heights of OUR_HEIGHTS and EMBED_HEIGHTS above TIP - WINDOW.",
+ "description": "DEP-12 \u00a7What a member embeds, the floor and the ceiling (member policy). aged_since: a deposit looked at at HEIGHT holding HELD_MSATS; SINCE the height from which every look found it at FLOOR_SATS or more (null: none); RESULT the new one: null under the floor, else SINCE, else HEIGHT. aged: SINCE is at most TIP - WINDOW. ceiling: unless FIRST (the deposit's first embed of the budget window), refused when 100 * (E + 1) > PERCENT * (N + 1), N and E the heights of OUR_HEIGHTS and EMBED_HEIGHTS above TIP - WINDOW. service_terms: of DECLARED (the service_response_blocks of the members an operation would seat; null: none declared), the first above CAP refuses it (REFUSED, null: none).",
  "aged_since": [
   {
    "name": "first look at the floor starts the window",
@@ -258,6 +258,66 @@
    "window": 1008,
    "percent": 100,
    "refused": false
+  }
+ ],
+ "service_terms": [
+  {
+   "name": "none declared",
+   "declared": [
+    null,
+    null
+   ],
+   "cap": 288,
+   "refused": null
+  },
+  {
+   "name": "the default",
+   "declared": [
+    72
+   ],
+   "cap": 288,
+   "refused": null
+  },
+  {
+   "name": "at the cap",
+   "declared": [
+    288
+   ],
+   "cap": 288,
+   "refused": null
+  },
+  {
+   "name": "one past",
+   "declared": [
+    289
+   ],
+   "cap": 288,
+   "refused": 289
+  },
+  {
+   "name": "the first past, of several",
+   "declared": [
+    72,
+    null,
+    500,
+    10000
+   ],
+   "cap": 288,
+   "refused": 500
+  },
+  {
+   "name": "a u32",
+   "declared": [
+    4294967295
+   ],
+   "cap": 288,
+   "refused": 4294967295
+  },
+  {
+   "name": "nothing to seat",
+   "declared": [],
+   "cap": 288,
+   "refused": null
   }
  ]
 }

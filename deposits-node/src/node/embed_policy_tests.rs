@@ -242,3 +242,93 @@ async fn sats_that_hop_between_looks_age_no_sock() {
     }
     assert_eq!(aged(H + 445), 1, "the sats held still for a window age the one sock they are in");
 }
+
+/// Depositor `seed`'s request event of `action` carrying `op`.
+fn request_event(c: &Chain, seed: u8, action: &str, op: &Op) -> nostr_sdk::Event {
+    let content = serde_json::json!({
+        "operation": base64::engine::general_purpose::STANDARD.encode(op.tlv_encode()),
+    })
+    .to_string();
+    let keys = nostr_sdk::Keys::new(nostr_sdk::SecretKey::from_slice(&[seed; 32]).unwrap());
+    nostr_sdk::EventBuilder::new(nostr_sdk::Kind::Custom(20101), content)
+        .tags([nostr_sdk::Tag::parse(["l", &id(c)]).unwrap(), nostr_sdk::Tag::parse(["action", action]).unwrap()])
+        .sign_with_keys(&keys)
+        .unwrap()
+}
+
+/// The reviewer's F1 (eb-attack, on d65d0b3): a payee's `transfer_complete` was charged to the payer's
+/// deposit, so a censor's sock of 0 sats spent the victim's room by withholding its completions. A
+/// completion is the payee's request: its deposit is charged, and must hold the floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completion_is_charged_to_the_payee() {
+    let net = TestNet::new(H).await;
+    let (mut c, ms) = vector_chain(&net);
+    let sock = VICTIM + 2;
+    let op = super::batch_rules_tests::declared(&c, super::batch_rules_tests::open(sock));
+    c.push(&kp(OP), op, H, &[&ms[0], &ms[1], &ms[2]]);
+    let x = [7u8; 32];
+    let lock = Op::TransferLock {
+        transfer_nonce: [9; 32],
+        source_deposit_id: deposit_of(VICTIM).1,
+        destination_deposit_id: deposit_of(sock).1,
+        amount: 1000,
+        fee: 0,
+        completion_script: format!("sha256({})", hex::encode(sha256::Hash::hash(&x).to_byte_array())),
+        timeout_height: H + 1000,
+        transfer_id: [9; 32],
+        nonce: 50,
+        expiry: H + 500,
+        witness: DescriptorWitness { stack: Vec::new() },
+        commitment: None,
+    };
+    let lock = deposits_core::signing::sign_op(lock, &kp(VICTIM).secret_key()).unwrap();
+    let lock = super::batch_rules_tests::declared(&c, lock);
+    c.push(&kp(OP), lock, H, &[&ms[0], &ms[1], &ms[2]]);
+    let m = net.node(10).await;
+    let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+    own.push(
+        &m.kp,
+        Op::QuorumJoin { operator_id: kp(OP).public_key(), ledger_id: id(&c), membership_expires: 9500 },
+        H,
+        &[],
+    );
+    m.hold(&own);
+    m.hold(&c);
+    m.node.note_aged(None);
+    net.mine(T - H, &[&m]);
+    let complete = Op::TransferComplete {
+        transfer_id: [9; 32],
+        script_witness: DescriptorWitness { stack: vec![x.to_vec()] },
+        commitment: None,
+        dest_commitment: None,
+    };
+    let r = asked(&own, &c, Some(&request_event(&c, sock, "transfer_complete", &complete)), None);
+    let h: [u8; 32] = hex::decode(r.params["request_hash"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let why = m.node.embed_refusal(&id(&own), &r, &h, &id(&c), &kp(OP).public_key()).unwrap_err();
+    assert!(why.contains("EmbedFloor") && why.contains(&hex::encode(deposit_of(sock).1)), "charged to the payee's empty sock: {why}");
+}
+
+/// F2: one member's `service_response_blocks` is every window its accused is given, and the embed's.
+/// Past the cap, it is not seated: a real QuorumAddMember declaring 289 is refused at cosign, and one
+/// already seated counts as the cap in the embed check.
+#[test]
+fn service_terms_past_the_cap_are_refused() {
+    use deposits_core::request_budgets::{service_terms_refusal, SERVICE_RESPONSE_CAP};
+    assert_eq!(SERVICE_RESPONSE_CAP, 288);
+    let net = tokio::runtime::Runtime::new().unwrap().block_on(TestNet::new(H));
+    let (c, _) = vector_chain(&net);
+    let state = super::verified_inbound_tests::state_of(&c.updates);
+    // as an operator writes it, the declaration with no member's response under it (Rust accepts that)
+    let add = |v: Option<u32>| {
+        let mut op = super::acquisition_tests::add(&c, &kp(OP), &kp(70), &"ab".repeat(32), None);
+        if let Op::QuorumAddMember { service_response_blocks, member_response, .. } = &mut op {
+            *service_response_blocks = v;
+            *member_response = None;
+        }
+        op
+    };
+    assert_eq!(crate::node::Node::service_terms_refusal(&state, &add(Some(289))), Some(289));
+    assert_eq!(crate::node::Node::service_terms_refusal(&state, &add(Some(288))), None);
+    assert_eq!(crate::node::Node::service_terms_refusal(&state, &add(None)), None);
+    assert_eq!(service_terms_refusal(&[None, Some(72), Some(10_000)]), Some(10_000));
+}
