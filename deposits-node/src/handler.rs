@@ -2258,7 +2258,81 @@ impl DepositsHandler {
             return Vec::new();
         };
         let held = l.read().unwrap().history.clone();
-        self.complete_history(ledger_id, held)
+        let whole = self.complete_history(ledger_id, held);
+        self.vouch_for(ledger_id, &whole);
+        whole
+    }
+
+    /// Where the mark of what we verified of `ledger_id`'s replica is kept: beside its log.
+    pub(crate) fn mark_file(&self, ledger_id: &str) -> PathBuf {
+        self.data_dir.join("ledgers").join(format!("{ledger_id}.verified"))
+    }
+
+    /// What of `chain`, our replica of `ledger_id` as read back, needs no verifying again; the
+    /// rest verified now. A mark beside the log says "verified through sequence N, digest H",
+    /// where H runs over the hashes of the whole encodings from the LedgerOpen up: a file changed
+    /// or cut below N does not reach H, and nothing of it is vouched for. Each update is
+    /// remembered as authentic ([`deposits_core::custody::vouched`]) or verified, and the mark
+    /// moves to the last of an unbroken run of authentic ones. Without it a member verified a
+    /// replica of 794,553 updates whole at its first verdict after a start: ten minutes (signet's
+    /// D, 2026-12-22).
+    pub(crate) fn vouch_for(&self, ledger_id: &str, chain: &[SignedLedgerUpdate]) {
+        use deposits_core::custody::{is_remembered, key_of, verify, vouched};
+        use sha2::{Digest, Sha256};
+        if chain.first().map(|u| u.sequence_number) != Some(0) {
+            return;
+        }
+        let keys: Vec<[u8; 32]> = chain.iter().map(key_of).collect();
+        let mut digests = Vec::with_capacity(keys.len());
+        let mut d = [0u8; 32];
+        for k in &keys {
+            d = Sha256::new().chain_update(d).chain_update(k).finalize().into();
+            digests.push(d);
+        }
+        let mark = std::fs::read_to_string(self.mark_file(ledger_id)).ok().and_then(|t| {
+            let (n, h) = t.trim().split_once(' ')?;
+            Some((n.parse::<u64>().ok()?, hex::decode(h).ok()?))
+        });
+        let vouched_through = mark.and_then(|(n, h)| {
+            let i = chain.iter().position(|u| u.sequence_number == n)?;
+            (digests[i].as_slice() == h.as_slice()).then_some(i + 1)
+        });
+        let through = vouched_through.unwrap_or(0);
+        vouched(&keys[..through]);
+        let mut good: Vec<bool> = (0..chain.len()).map(|i| i < through || is_remembered(&keys[i])).collect();
+        // the rest, on a few threads: a first reading of a long replica is still all of it
+        let rest: Vec<usize> = (through..chain.len()).filter(|&i| !good[i]).collect();
+        if !rest.is_empty() {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+            let chunk = rest.len().div_ceil(threads);
+            let verified: Vec<usize> = std::thread::scope(|sc| {
+                let jobs: Vec<_> = rest
+                    .chunks(chunk)
+                    .map(|part| {
+                        let (chain, keys) = (&chain, &keys);
+                        sc.spawn(move || {
+                            part.iter().copied().filter(|&i| verify(&chain[i], &keys[i])).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+            });
+            let fine: Vec<[u8; 32]> = verified.iter().map(|&i| keys[i]).collect();
+            vouched(&fine);
+            for i in verified {
+                good[i] = true;
+            }
+        }
+        let unbroken = good.iter().position(|g| !g).unwrap_or(chain.len());
+        if unbroken > through {
+            let i = unbroken - 1;
+            let text = format!("{} {}\n", chain[i].sequence_number, hex::encode(digests[i]));
+            let path = self.mark_file(ledger_id);
+            let new = path.with_extension("verified.new");
+            if std::fs::write(&new, text).is_ok() {
+                let _ = std::fs::rename(&new, &path);
+            }
+        }
     }
 
     /// The first update of our replica of `ledger_id`, in memory or in the log (its first row).

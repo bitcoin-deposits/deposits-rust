@@ -559,24 +559,122 @@ fn majority(n: usize) -> usize {
     n / 2 + 1
 }
 
+/// The updates found authentic, by the hash of their whole encoding. Emptied when full, so a
+/// stranger's updates cannot grow it without end; but never smaller than twice the longest history
+/// read through it: one that forgot as it went would verify a ledger longer than itself again
+/// on every reading, and a judge of signet's 795,268 updates read it for many minutes per verdict.
+struct Remembered {
+    seen: HashSet<[u8; 32]>,
+    room: usize,
+}
+
+impl Remembered {
+    const AT_LEAST: usize = 200_000;
+
+    fn new() -> Self {
+        Remembered { seen: HashSet::new(), room: Self::AT_LEAST }
+    }
+
+    fn holds(&self, key: &[u8; 32]) -> bool {
+        self.seen.contains(key)
+    }
+
+    fn keep(&mut self, key: [u8; 32]) {
+        if self.seen.len() >= self.room {
+            self.seen.clear();
+        }
+        self.seen.insert(key);
+    }
+
+    /// Room for a history of `n` updates, read again and again.
+    fn reading(&mut self, n: usize) {
+        self.room = self.room.max(n.saturating_mul(2));
+    }
+
+    /// `keys` all at once: emptied first if they would not fit beside what it holds.
+    fn keep_all(&mut self, keys: &[[u8; 32]]) {
+        self.reading(keys.len());
+        if self.seen.len() + keys.len() > self.room {
+            self.seen.clear();
+        }
+        self.seen.extend(keys.iter().copied());
+    }
+}
+
+/// What [`authentic`] remembers `u` by: the hash of its whole encoding.
+pub fn key_of(u: &SignedLedgerUpdate) -> [u8; 32] {
+    use deposits_protocol::tlv::TlvEncode;
+    bitcoin::hashes::sha256::Hash::hash(&u.tlv_encode()).to_byte_array()
+}
+
+/// `u` was verified by whoever took it in ([`SignedLedgerUpdate::verify_authentic`]), as the
+/// update at sequence `u.sequence_number` of a chain: remember it, so a judge does not verify it
+/// again.
+pub fn verified(u: &SignedLedgerUpdate) {
+    let mut r = remembered();
+    r.reading(u.sequence_number.saturating_add(1).min(usize::MAX as u64) as usize);
+    r.keep(key_of(u));
+}
+
+/// Remember the updates of `keys` as authentic: a replica's, vouched for by its own mark.
+pub fn vouched(keys: &[[u8; 32]]) {
+    remembered().keep_all(keys);
+}
+
+/// Whether the update of `key` is remembered as authentic.
+pub fn is_remembered(key: &[u8; 32]) -> bool {
+    remembered().holds(key)
+}
+
+/// Verify `u` (of key `key`), counted where counting is on ([`count_verifications`]).
+pub fn verify(u: &SignedLedgerUpdate, key: &[u8; 32]) -> bool {
+    if COUNTING.load(std::sync::atomic::Ordering::Relaxed) {
+        *counts().entry(*key).or_default() += 1;
+    }
+    u.verify_authentic().is_ok()
+}
+
+static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn counts() -> std::sync::MutexGuard<'static, HashMap<[u8; 32], usize>> {
+    static IT: std::sync::OnceLock<std::sync::Mutex<HashMap<[u8; 32], usize>>> =
+        std::sync::OnceLock::new();
+    IT.get_or_init(Default::default).lock().unwrap()
+}
+
+/// For tests: count each update's verifications from now on.
+pub fn count_verifications() {
+    COUNTING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For tests: how often the update of `key` was verified since counting began.
+pub fn times_verified(key: &[u8; 32]) -> usize {
+    counts().get(key).copied().unwrap_or(0)
+}
+
+/// For tests: what a restart forgets, of these updates.
+pub fn forget(keys: &[[u8; 32]]) {
+    let mut r = remembered();
+    for k in keys {
+        r.seen.remove(k);
+    }
+}
+
+fn remembered() -> std::sync::MutexGuard<'static, Remembered> {
+    static IT: std::sync::OnceLock<std::sync::Mutex<Remembered>> = std::sync::OnceLock::new();
+    IT.get_or_init(|| std::sync::Mutex::new(Remembered::new())).lock().unwrap()
+}
+
 /// Whether `u` is authentic, remembered: a ledger's history is read more than once. By its whole
 /// encoding, since a copy altered in a cosignature keeps its content hash.
 fn authentic(u: &SignedLedgerUpdate) -> bool {
-    use deposits_protocol::tlv::TlvEncode;
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<[u8; 32]>>> =
-        std::sync::OnceLock::new();
-    let key = bitcoin::hashes::sha256::Hash::hash(&u.tlv_encode()).to_byte_array();
-    let seen = SEEN.get_or_init(Default::default);
-    if seen.lock().unwrap().contains(&key) {
+    let key = key_of(u);
+    if remembered().holds(&key) {
         return true;
     }
-    let ok = u.verify_authentic().is_ok();
+    let ok = verify(u, &key);
     if ok {
-        let mut seen = seen.lock().unwrap();
-        if seen.len() > 200_000 {
-            seen.clear();
-        }
-        seen.insert(key);
+        remembered().keep(key);
     }
     ok
 }
@@ -876,6 +974,7 @@ pub fn cosigned(updates: &[SignedLedgerUpdate], tip: Option<u32>) -> Cow<'_, [Si
     let Some(custody) = Custody::of(updates) else {
         return updates.into();
     };
+    remembered().reading(updates.len());
     let mut gone: HashSet<[u8; 32]> = HashSet::new();
     for span in &custody.spans {
         let (begins, true) = quorum_begins(span, updates, tip) else {
@@ -1101,5 +1200,34 @@ impl Custody {
             .cloned()
             .collect::<Vec<_>>()
             .into()
+    }
+}
+
+#[cfg(test)]
+mod remembered_tests {
+    use super::Remembered;
+
+    /// A history longer than the least that is remembered is verified once, not on every reading:
+    /// forgetting at 200,000 had each verdict on signet's 795,268 updates check every signature again.
+    #[test]
+    fn a_history_longer_than_the_least_remembered_is_verified_once() {
+        let n = Remembered::AT_LEAST + Remembered::AT_LEAST / 2;
+        let key = |i: usize| {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            k
+        };
+        let mut it = Remembered::new();
+        it.reading(n);
+        for i in 0..n {
+            it.keep(key(i));
+        }
+        assert!((0..n).all(|i| it.holds(&key(i))), "it forgot some of one reading");
+        // and what nobody reads does not grow it without end
+        let mut it = Remembered::new();
+        for i in 0..n {
+            it.keep(key(i));
+        }
+        assert!(it.seen.len() <= Remembered::AT_LEAST);
     }
 }
