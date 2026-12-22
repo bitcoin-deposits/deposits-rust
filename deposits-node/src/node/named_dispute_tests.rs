@@ -347,7 +347,11 @@ async fn a_member_that_stays_behind_loses_and_holds_nobody_up_for_good() {
     // every entry it does not (the register's "A node from before the rule")
     let chain = s.ms[2].node.wallet.chain_backend();
     let ups = s.ms[2].node.fetch_settled_updates(&s.id).await;
-    let manifests = s.ms[2].node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
+    let manifests = s.ms[2]
+        .node
+        .arm_manifests(&s.id, 1, &ups, None)
+        .await
+        .unwrap();
     let mut named = s.ms[2].node.named_disputes(&ups, &manifests, Some(h)).await;
     named.retain(|d| !d.reading.supported);
     let net = bitcoin::Network::Regtest;
@@ -1727,7 +1731,8 @@ async fn a_confiscation_that_pays_armer_shares_convicts_its_signers() {
         for (_, p) in &ctx.participants {
             let net = bitcoin::Network::Regtest;
             let (voters, of) = (&ctx.recovery_voters, ctx.recovery_threshold);
-            let o = build_armer_share_output(&p.pubkey, &p.commitment_hash, voters, of, net).unwrap();
+            let o =
+                build_armer_share_output(&p.pubkey, &p.commitment_hash, voters, of, net).unwrap();
             t.output.push(bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(each),
                 script_pubkey: o.script_pubkey(),
@@ -1738,6 +1743,52 @@ async fn a_confiscation_that_pays_armer_shares_convicts_its_signers() {
     s.net.chain.swap(&honest, &tx);
     let h = s.net.chain.tip();
     let judge = s.net.node(77).await;
+    assert!(!s.excused(&judge, &tx, h).await);
+    for m in &s.ms {
+        assert!(convicts(&s, &judge, &tx, h, m).await);
+    }
+}
+
+/// `reserves spend` (dangerous-testing only) builds its spend with `ReservesSpendBuilder`: the vault
+/// alone, to an address and splits, with no anchor. Whoever signs one is convicted, with no challenge to
+/// answer: that is why the command is not in a release build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserves_spend_to_an_address_convicts_its_signers() {
+    use deposits_core::tapscript_reserves::{anchor_of, ReservesSpendBuilder, SpendTxParams};
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.settle().await;
+    let (honest, _) = s.confiscate(0).await;
+    let confirmed = s.net.chain.confirmed();
+    let (from, _) = (confirmed.iter())
+        .find(|(t, _)| t.compute_txid() == s.vault.txid)
+        .unwrap();
+    let address = |seed: u8| {
+        let key = bitcoin::PublicKey::new(kp(seed).public_key());
+        let key = bitcoin::CompressedPublicKey::try_from(key).unwrap();
+        bitcoin::Address::p2wpkh(&key, bitcoin::Network::Regtest).script_pubkey()
+    };
+    let params = SpendTxParams {
+        reserves_outpoint: s.vault,
+        reserves_amount: from.output[s.vault.vout as usize].value.to_sat(),
+        destination_script: address(191),
+        splits: vec![(address(192), 12_000), (address(193), 12_000)],
+        fee_rate_sat_vbyte: 2,
+        lock_time: honest.lock_time.to_consensus_u32(),
+    };
+    let mut shaped =
+        ReservesSpendBuilder::build_spend_transaction(&params, &Default::default()).unwrap();
+    let at = (honest.input.iter())
+        .position(|i| i.previous_output == s.vault)
+        .unwrap();
+    shaped.input[0].witness = honest.input[at].witness.clone();
+    let tx = resigned_as(&s, &shaped, |_| {});
+    assert_eq!((tx.input.len(), anchor_of(&tx)), (1, None));
+    s.net.chain.swap(&honest, &tx);
+    let h = s.net.chain.tip();
+    let judge = s.net.node(78).await;
     assert!(!s.excused(&judge, &tx, h).await);
     for m in &s.ms {
         assert!(convicts(&s, &judge, &tx, h, m).await);
@@ -2236,7 +2287,11 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     s.mine(6); // the arm window closes
-    let marked = || s.ms.iter().filter(|m| m.node.lottery_completed(&s.id)).count();
+    let marked = || {
+        s.ms.iter()
+            .filter(|m| m.node.lottery_completed(&s.id))
+            .count()
+    };
     let claim_pass = async || {
         for m in &s.ms {
             m.node.auto_reveal_on_confiscation().await;
@@ -2252,7 +2307,12 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
         s.ms[0].node.collect_confiscation_signatures().await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    let confiscation = s.net.chain.spender(s.vault).expect("confiscated").compute_txid();
+    let confiscation = s
+        .net
+        .chain
+        .spender(s.vault)
+        .expect("confiscated")
+        .compute_txid();
     for _ in 0..3 {
         claim_pass().await;
     }
@@ -2273,7 +2333,10 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
     }
     let claim = claim.expect("somebody won").compute_txid();
     let path = format!("lottery_claim_{claim}.hex");
-    let w = s.ms.iter().find(|m| m.node.data_dir.join(&path).exists()).unwrap();
+    let w =
+        s.ms.iter()
+            .find(|m| m.node.data_dir.join(&path).exists())
+            .unwrap();
     assert!(w.node.lottery_completed(&s.id));
     w.node.auto_post_win_cleanup().await;
     s.net.chain.evict(claim);

@@ -236,5 +236,40 @@ async fn the_confiscate_command_refuses_before_it_signs() {
         assert!(said.contains("nothing was signed"), "{said}");
         assert!(said.contains("deposits-node run"), "{said}");
     }
-    assert_eq!(w.net.chain.broadcasts.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(
+        w.net
+            .chain
+            .broadcasts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+/// `reserves spend` is in no release build: what it builds spends the vault with no anchor, and every node
+/// convicts whoever signed it (`a_reserves_spend_to_an_address_convicts_its_signers`).
+#[cfg(not(feature = "dangerous-testing"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reserves_spend_command_is_only_for_testing() {
+    let w = World::new("reserves-spend").await;
+    let mut args = w.args(11);
+    args.splice(
+        0..0,
+        [
+            "spend".to_string(),
+            "bcrt1qq2v6w8pz0c3kd6n0ujkx7lq2gjqgvj7yq7ll4c".to_string(),
+        ],
+    );
+    let said = crate::node_cli::reserves::reserves_command(&args).await;
+    let said = said.unwrap_err().to_string();
+    assert!(
+        said.contains("dangerous-testing") && said.contains("nothing was signed"),
+        "{said}"
+    );
+    assert_eq!(
+        w.net
+            .chain
+            .broadcasts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }

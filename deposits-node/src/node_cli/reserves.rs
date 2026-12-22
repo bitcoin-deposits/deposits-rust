@@ -17,14 +17,17 @@ pub async fn reserves_command(args: &[String]) -> Result<(), Box<dyn std::error:
              \n\
              Subcommands:\n\
                list    List the operator's Taproot reserves UTXOs\n\
-               spend   Emergency-spend a Taproot reserves UTXO using quorum keys"
+               spend   (dangerous-testing builds only) spend a reserves UTXO with no anchor"
         );
         return Ok(());
     }
 
     match args[0].as_str() {
         "list" => reserves_list(&args[1..]).await,
+        #[cfg(feature = "dangerous-testing")]
         "spend" => reserves_spend(&args[1..]).await,
+        #[cfg(not(feature = "dangerous-testing"))]
+        "spend" => Err(SPEND_WITHDRAWN.into()),
         cmd => {
             eprintln!("Unknown reserves subcommand: {}", cmd);
             eprintln!("Run `deposits-node reserves` for usage.");
@@ -187,7 +190,23 @@ pub async fn reserves_list(args: &[String]) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Emergency spend: move reserves UTXO to a destination address using quorum keys.
+/// Why `reserves spend` is not in a release build. Its transaction spends the
+/// vault with no anchor (no DisputeAcquire it carries out), so every node that
+/// sees it convicts its signers of an unauthorised vault spend, with no
+/// challenge (`verify_unauthorized_vault_spend`; tested by
+/// `a_reserves_spend_to_an_address_convicts_its_signers`).
+#[cfg(not(feature = "dangerous-testing"))]
+const SPEND_WITHDRAWN: &str = "`reserves spend` is only in dangerous-testing builds, and nothing \
+was signed. Its transaction spends the vault with no DisputeAcquire behind it, so every node \
+that sees it convicts the signers of an unauthorised spend and they can lose the vaults of \
+the ledgers they operate. A running node (`deposits-node run`) spends a vault only for a \
+dispute it has carried out.";
+
+/// Testing only (dangerous-testing): move a reserves UTXO to an address using
+/// quorum keys. The spend has no anchor, so its signers are convicted (see
+/// SPEND_WITHDRAWN); CI's tier-path phase and the cooperative-refund
+/// end-to-end test use it on purpose.
+#[cfg(feature = "dangerous-testing")]
 ///
 /// Usage: reserves spend <destination_address> --key <hex_secret> [--key <hex_secret> ...] [--tier <N>] [--fee-rate <sat/vb>]
 ///

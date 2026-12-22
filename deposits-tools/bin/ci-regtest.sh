@@ -20,7 +20,8 @@
 #   KEEP=1              leave $WORK and the processes up after the run
 #   PHASES="1 2 3 4"    subset to run (later phases need the earlier ones)
 #
-# The node must be built with --features dangerous-testing (phase 3's invalid update).
+# The node must be built with --features dangerous-testing (phase 3's invalid update, and phase 5's
+# `reserves spend`, which a release build refuses: its spend has no anchor and convicts its signers).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
