@@ -3188,6 +3188,7 @@ async fn a_proof_our_unarmed_entry_stands_in_the_way_of_costs_no_read() {
     }
     super::test_net::stall(&s.net.relay, None, false);
     assert_eq!(length(), before);
+}
 
 /// Voters that entered after the proposer refuse until their own entry's window has passed, and say
 /// when: the proposer asks again at that height, not two minutes later.
