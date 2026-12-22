@@ -36,6 +36,9 @@ pub(crate) struct ScanMark {
     pub chain_hash: [u8; 32],
 }
 
+/// The worker key that questions go to (`is_question`): no ledger id is ever this.
+const QUESTIONS_WORKER: &str = "questions";
+
 impl ScanMark {
     /// The mark of `history`'s tip; `None` for an empty history.
     pub(crate) fn tip(history: &[deposits_core::SignedLedgerUpdate]) -> Option<ScanMark> {
@@ -314,6 +317,11 @@ impl Node {
     /// we cosign may be known by our QuorumJoin alone), and one for all the rest. A request addressed
     /// to us (`#p`) may name any ledger at all, and a worker for each name would be a task, kept for
     /// good, for each request a stranger makes up.
+    /// A request that changes nothing and waits for nobody.
+    pub(crate) fn is_question(action: &str) -> bool {
+        action == "balance_query"
+    }
+
     pub(crate) fn worker_key(&self, ledger_id: &str) -> String {
         if self.nostr.is_interested_in(ledger_id)
             || self.handler.ledgers.lock().unwrap().contains_key(ledger_id)
@@ -3079,8 +3087,15 @@ impl Node {
                         let _ = tx.send(request);
                         cosign_count += 1;
                     } else {
-                        // Route to persistent per-ledger worker
-                        let lid = self.worker_key(&request.ledger_id);
+                        // Route to persistent per-ledger worker. A question that only reads has
+                        // one worker of its own, for all ledgers: behind a ledger's requests a
+                        // balance waited out every cosign round before it, 30 s when a member
+                        // was gone, and one at a time it costs a flood of them no more.
+                        let lid = if Self::is_question(&request.action) {
+                            QUESTIONS_WORKER.to_string()
+                        } else {
+                            self.worker_key(&request.ledger_id)
+                        };
                         let mut workers = self.ledger_workers.lock().unwrap();
                         let tx = workers.entry(lid.clone()).or_insert_with(|| {
                             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::nostr::LedgerRequest>();
@@ -4209,5 +4224,21 @@ mod relay_backoff_tests {
         assert_eq!(relay_fetch_backoff(base, 3), Duration::from_secs(240));
         assert_eq!(relay_fetch_backoff(base, 6), RELAY_FETCH_MAX_BACKOFF);
         assert_eq!(relay_fetch_backoff(base, u32::MAX), RELAY_FETCH_MAX_BACKOFF);
+    }
+}
+
+#[cfg(test)]
+mod question_lane_tests {
+    use super::{Node, QUESTIONS_WORKER};
+
+    /// A balance goes to the questions' worker, never behind a ledger's requests; what changes a
+    /// ledger stays on its own worker, in order.
+    #[test]
+    fn a_balance_is_not_queued_behind_a_ledgers_requests() {
+        assert!(Node::is_question("balance_query"));
+        for action in ["transfer_lock", "delivery_embed", "deposit_open", "exit_request", "ledger_history"] {
+            assert!(!Node::is_question(action), "{action}");
+        }
+        assert!(hex::decode(QUESTIONS_WORKER).map_or(true, |b| b.len() != 32));
     }
 }

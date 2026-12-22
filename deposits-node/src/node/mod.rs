@@ -197,6 +197,9 @@ struct CosignCollector {
     /// Members that will not sign this update, and the last one's reason. Only what the member
     /// itself vouches for counts: the request is public, and anyone can answer it.
     refused: std::sync::Mutex<(std::collections::HashSet<PublicKey>, String)>,
+    /// Whether refusals end the round. Not for a QuorumBegin: a member refuses one whose vault it
+    /// does not see on chain yet, and is asked again.
+    settles: std::sync::atomic::AtomicBool,
 }
 
 impl CosignCollector {
@@ -210,6 +213,7 @@ impl CosignCollector {
             stale_refusals: std::sync::Mutex::new((0, String::new())),
             eligible: std::sync::OnceLock::new(),
             refused: Default::default(),
+            settles: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -305,7 +309,9 @@ impl CosignCollector {
             r.1 = reason.to_string();
             r.0.len()
         };
-        if self.eligible.get().is_some_and(|e| e.len() < refused + self.threshold) {
+        if self.settles.load(std::sync::atomic::Ordering::Relaxed)
+            && self.eligible.get().is_some_and(|e| e.len() < refused + self.threshold)
+        {
             self.notify.notify_one();
         }
     }
@@ -313,7 +319,8 @@ impl CosignCollector {
     /// Why the round cannot succeed, if too many have refused.
     fn refusal(&self) -> Option<String> {
         let r = self.refused.lock().unwrap();
-        (self.eligible.get()?.len() < r.0.len() + self.threshold)
+        (self.settles.load(std::sync::atomic::Ordering::Relaxed)
+            && self.eligible.get()?.len() < r.0.len() + self.threshold)
             .then(|| format!("refused by {} of its members: {}", r.0.len(), r.1))
     }
 

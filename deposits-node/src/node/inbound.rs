@@ -4363,11 +4363,11 @@ mod recent_verified_tests {
     }
 }
 
-/// Whether a refused `cosign_update` is answered rather than dropped: the "not caught up"
-/// refusal is (DEP-04 §Response Format: `success: false` with an `error`; DEP-03 lets a refusing
-/// cosigner emit a diagnostic). cl's member answers every refusal; a requester that hears a
-/// member is behind stops waiting on it (cl's round settles once every signer has answered)
-/// instead of waiting out `cosign_response_seconds`.
+/// Whether a refused `cosign_update` is answered rather than dropped: every refusal is, signed, but
+/// that of a node outside the quorum (DEP-04 §Response Format: `success: false` with an `error`).
+/// The operator sends what a member lacks, or gives the round up once too few are left to reach
+/// its threshold, instead of waiting out `cosign_response_seconds` while every request for the
+/// ledger waits behind it.
 pub(crate) fn cosign_refusal_is_sent(error: Option<&str>) -> bool {
     error.is_some_and(|e| e != super::request_handlers::cosign::NOT_A_MEMBER)
 }
@@ -4392,9 +4392,12 @@ mod cosign_freshness_tests {
     use crate::node::request_handlers::cosign::cosign_relay_catchup_gap;
 
     #[test]
-    fn a_member_behind_says_so_and_other_refusals_stay_silent() {
+    fn a_member_says_why_it_refuses_and_a_stranger_to_the_quorum_stays_silent() {
         assert!(cosign_refusal_is_sent(Some("Stale: have seq 6, need 7")));
-        assert!(!cosign_refusal_is_sent(Some("Ledger 1234... deposed: x")));
+        assert!(cosign_refusal_is_sent(Some("Ledger 1234... deposed: x")));
+        assert!(!cosign_refusal_is_sent(Some(
+            crate::node::request_handlers::cosign::NOT_A_MEMBER
+        )));
         assert!(!cosign_refusal_is_sent(None));
     }
 

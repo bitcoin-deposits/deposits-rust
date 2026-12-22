@@ -8,6 +8,11 @@ use super::super::*;
 /// policy refusal, but it should know a member is merely behind.
 pub(crate) const COSIGN_STALE_PREFIX: &str = "Stale:";
 
+/// Our answer to a cosign request for a ledger whose quorum we are not in. The only refusal that is
+/// not sent (inbound.rs): every node that follows the ledger hears the request.
+pub(crate) const NOT_A_MEMBER: &str =
+    "No ledger found with QuorumJoin to target - not a quorum member";
+
 /// Most updates a cosign request fetches from the relay to catch up before answering. A member
 /// further behind is resyncing, which the background gap-fill does; this is for a member one or
 /// two updates behind the operator (relays reorder, and an update's event can trail the cosign

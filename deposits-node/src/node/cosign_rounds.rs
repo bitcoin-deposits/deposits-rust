@@ -168,6 +168,47 @@ mod tests {
         assert!(c.add(answer(1, &data)));
     }
 
+    /// Two of three refuse and the third is silent: a threshold of two is out of reach, and the
+    /// round says so at once instead of holding the ledger to its deadline. Not a QuorumBegin's.
+    #[test]
+    fn refusals_end_a_round_once_too_few_are_left() {
+        let (data, now) = (b"cosign data".to_vec(), Instant::now());
+        let keys: Vec<_> = (1..=3).map(|s| answer(s, &data).cosigner_pubkey).collect();
+        for settles in [true, false] {
+            let mut rounds = CosignRounds::default();
+            let c = rounds.begin(&data, 2, now);
+            let _ = c.eligible.set(keys.clone());
+            c.settles.store(settles, std::sync::atomic::Ordering::Relaxed);
+            c.note_refusal(keys[0], "no");
+            assert!(c.refusal().is_none(), "two can still sign");
+            c.note_refusal(keys[0], "no again");
+            assert!(c.refusal().is_none(), "a key counts once");
+            c.note_refusal(keys[1], "no");
+            assert_eq!(c.refusal().is_some(), settles, "{settles}");
+        }
+    }
+
+    /// The request is public: a refusal counts only as the word of the member's key (or of one
+    /// it delegates to), never of whoever sent it.
+    #[test]
+    fn a_refusal_is_the_word_of_the_key_that_signed_it() {
+        let member = answer(1, b"x").cosigner_pubkey;
+        let said_by = |key: &bitcoin::secp256k1::PublicKey| crate::nostr::LedgerResponse {
+            success: false,
+            result: None,
+            error: Some("no".into()),
+            request_id: String::new(),
+            ledger_id: "ab".repeat(32),
+            event_id: String::new(),
+            timestamp: 0,
+            responder_pubkey: nostr_sdk::PublicKey::from_hex(&key.x_only_public_key().0.to_string()).ok(),
+            delegation: None,
+        };
+        assert!(super::super::is_the_word_of(&member, &"ab".repeat(32), &said_by(&member)));
+        let stranger = answer(2, b"x").cosigner_pubkey;
+        assert!(!super::super::is_the_word_of(&member, &"ab".repeat(32), &said_by(&stranger)));
+    }
+
     #[test]
     fn another_update_is_another_round_and_old_rounds_expire() {
         let now = Instant::now();

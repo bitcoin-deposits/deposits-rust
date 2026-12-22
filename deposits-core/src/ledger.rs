@@ -3224,6 +3224,27 @@ mod tests {
         assert_eq!(ledger.total_deposit_balance(), 0);
     }
 
+    /// DEP-02 §Reading a record: what the operator would sign is read back first. A witness
+    /// element of 521 bytes encodes, and no member reads it: it is refused before anyone is asked.
+    #[test]
+    fn an_operation_nobody_could_read_is_not_staged() {
+        let ledger = Ledger::new_as_operator(test_pubkey(), test_pubkey_2().to_string(), 0);
+        let exit = |n| LedgerOperation::ExitRequest {
+            deposit_id: [7u8; 16],
+            amount: 1_000,
+            exit_address: vec![0x51, 0x20],
+            expires_at_height: None,
+            nonce: 1,
+            expiry: 1_000,
+            witness: crate::types::DescriptorWitness { stack: vec![vec![1u8; n]] },
+            skipped: vec![],
+        };
+        let err = ledger.stage_operation(exit(521), 100, [1u8; 32]).err().map(|e| e.to_string());
+        assert!(err.as_deref().is_some_and(|e| e.contains("no operation anyone could read")), "{err:?}");
+        let err = ledger.stage_operation(exit(520), 100, [1u8; 32]).err().map(|e| e.to_string());
+        assert!(!err.as_deref().is_some_and(|e| e.contains("no operation anyone could read")), "{err:?}");
+    }
+
     #[test]
     fn test_reserves_set_at_open() {
         let op_key = test_pubkey();

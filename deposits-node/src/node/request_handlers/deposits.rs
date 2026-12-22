@@ -927,18 +927,20 @@ impl Node {
             Err(msg) => return (false, None, Some(msg)),
         };
 
-        // Find the ledger
-        let (_, ledger) = match self
-            .get_ledger_by_ledger_id(&request.ledger_id)
-            .or_else(|| self.get_ledger_by_reserves_key(&request.ledger_id))
-        {
-            Some(l) => l,
-            None => return (false, None, Some("Ledger not found".to_string())),
+        // The deposit, read where the ledger is: a copy of the whole ledger for each question
+        // cost a stranger nothing and us the ledger's size.
+        let arc = self.handler.ledgers.lock().unwrap().get(&request.ledger_id).cloned();
+        let deposit = match arc {
+            Some(arc) => arc.read().unwrap().state.deposits.get(&deposit_id).cloned(),
+            None => match self.get_ledger_by_reserves_key(&request.ledger_id) {
+                Some((_, ledger)) => ledger.state.deposits.get(&deposit_id).cloned(),
+                None => return (false, None, Some("Ledger not found".to_string())),
+            },
         };
 
         // Look up the deposit balance
         let id_hex = hex::encode(deposit_id);
-        match ledger.state.deposits.get(&deposit_id) {
+        match deposit {
             Some(deposit) => {
                 let block_height = self.wallet.get_block_height().unwrap_or(0);
                 let result = serde_json::json!({

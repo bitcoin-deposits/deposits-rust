@@ -135,7 +135,8 @@ impl Node {
             collector.note_stale_refusal(reason, ours);
         } else {
             // (one that is only behind is sent what it lacks, and may sign the next attempt)
-            let member = (collector.settles && missing_seq_from_refusal(reason).is_none())
+            let member = missing_seq_from_refusal(reason)
+                .is_none()
                 .then(|| collector.eligible.get())
                 .flatten()
                 .and_then(|e| e.iter().find(|m| super::is_the_word_of(m, &response.ledger_id, response)));
@@ -721,6 +722,14 @@ impl Node {
                         deposits_core::LedgerOperation::tlv_decode(&update.message),
                         Ok(deposits_core::LedgerOperation::QuorumBegin { .. })
                     );
+                if matches!(
+                    deposits_core::LedgerOperation::tlv_decode(&update.message),
+                    Ok(deposits_core::LedgerOperation::QuorumBegin { .. })
+                ) {
+                    collector
+                        .settles
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
                 if judged {
                     let _ = collector
                         .eligible
