@@ -586,11 +586,41 @@ async fn the_wallet_routes_through_a_courier_and_swaps_with_a_maker() {
     );
     let own = [&ad[0].event_id, "2000", "--from", "b", "--receive-on", "a"];
     swap::swap_request(&w.args(&customer, &own)).await.unwrap();
+    assert!(nonces_of_payments(&customer) >= 3, "two routes and a swap");
     assert_eq!(w.balance(&w.a, w.wallet_deposit), (a0 + 2_000_000, 0));
     until("the maker is paid", SLOW_DISK, || {
         w.balance(&w.b, w.wallet_deposit) == (b0 - 2_001_000, 0)
     })
     .await;
+}
+
+/// How many locks the wallet in `dir` kept, after checking that each has the nonce of its payment (DEP-04
+/// §Trying again): a restored wallet signs for the same with the same, where a clock's nonce would be a
+/// second payment. Route and swap took the clock's until 2026-12-22.
+fn nonces_of_payments(dir: &std::path::Path) -> usize {
+    use deposits_wallet::wallet_cli::{derive_secret_key_at_index, sent};
+    let seed: [u8; 32] = hex::decode(std::fs::read_to_string(dir.join("seed.hex")).unwrap().trim()).unwrap().try_into().unwrap();
+    let deposits: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("deposits.json")).unwrap()).unwrap();
+    let mut n = 0;
+    for s in sent::Sent::all() {
+        let Some(("transfer_lock", p)) = s.request.as_ref().map(|(a, p)| (a.as_str(), p)) else { continue };
+        let index = |d: &serde_json::Value| {
+            let descriptor = d["descriptor"].as_str().map(String::from);
+            let id = descriptor.map(|x| hex::encode(deposits_core::types::compute_deposit_id(&x)));
+            (id.as_deref() == Some(&s.deposit)).then(|| d["key_index"].as_u64().unwrap_or(0) as u32)
+        };
+        let Some(at) = deposits.iter().find_map(index) else { continue };
+        let key = derive_secret_key_at_index(&seed, bitcoin::Network::Regtest, at).unwrap();
+        let script = p["completion_script"].as_str().unwrap();
+        let hash = script.trim_start_matches("sha256(").trim_end_matches(')');
+        let ledger: [u8; 32] = hex::decode(&s.ledger).unwrap().try_into().unwrap();
+        let pays = format!("hash {hash}");
+        let theirs = (0..4).any(|i| sent::nonce_for(&key, bitcoin::Network::Regtest, &ledger, &pays, i) == s.nonce);
+        assert!(theirs, "{}: nonce {} is not the payment's", s.what, s.nonce);
+        n += 1;
+    }
+    n
 }
 
 /// `deposit-bot` pays a deposit on another ledger by an invoice it asks that ledger's operator
