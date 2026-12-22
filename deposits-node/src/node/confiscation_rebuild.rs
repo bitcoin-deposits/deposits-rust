@@ -2331,7 +2331,14 @@ mod tests {
                             rebuild_matching_manifest(&chain, &lid, net, &at, Some(h), &d).is_ok()
                         };
                         assert!(by(&updates), "{name} at the tier of {n}, holding nothing more");
+                        // OPEN COST of option 3b (review 2026-12-22): at the tier of 2 or more the
+                        // respectful spend is excused over a grounded punitive entry, whether it
+                        // turned up later or was left out on purpose: `exact` pays 8,000 sats to the
+                        // lottery and 30,314 of the vault's 38,314 back to the operator's P2WPKH
                         assert_eq!(by(&with), *n >= 2, "{name} at the tier of {n}, with {which}");
+                        if *n >= 2 {
+                            assert_eq!(at.output[1].value.to_sat(), 30_314, "the operator's share");
+                        }
                     }
                     // had the late entry's signer been one of the manifest's armers, it plainly held
                     // its entry: left out, it still gives the shape and the accused, at any tier
