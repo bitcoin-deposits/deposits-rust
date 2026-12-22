@@ -27,14 +27,20 @@ pub const LOOK_AHEAD: u32 = 200;
 /// may have been given to an operator, in an offer nobody paid or on a relay not asked.
 pub const UNSEEN: u32 = 50;
 
-/// The first key from `from` with none used in the [`LOOK_AHEAD`] after it. `used`: which of these
-/// numbers the relays show a deposit of, or `None` if they did not answer.
+/// The most keys the allocator can leave unused before one it hands out: a directory that knows nothing
+/// begins [`UNSEEN`] past the last key seen, or, where no relay answers, past a whole look ahead. A restore
+/// looks on past one key it finds by at least this many before it stops ([`super::restore`]).
+pub const MOST_SKIPPED: u32 = LOOK_AHEAD + UNSEEN;
+
+/// The first key from `from` with none used in the [`MOST_SKIPPED`] after it: a look ahead alone stopped
+/// short of a key a fresh directory was given past it, and handed out keys up to it (review, 2026-12-22).
+/// `used`: which of these numbers the relays show a deposit of, or `None` if they did not answer.
 pub async fn first_unused<F: std::future::Future<Output = Option<HashSet<u32>>>>(
     from: u32,
     used: impl Fn(std::ops::Range<u32>) -> F,
 ) -> Option<u32> {
     let mut next = from;
-    while let Some(last) = used(next..next + LOOK_AHEAD).await?.into_iter().max() {
+    while let Some(last) = used(next..next + MOST_SKIPPED + 1).await?.into_iter().max() {
         next = last + 1;
     }
     Some(next)
@@ -124,7 +130,8 @@ mod tests {
         assert_eq!(first_unused(3, seen(&[3, 4, 9])).await, Some(10));
         // and far on, a look at a time
         assert_eq!(first_unused(0, seen(&[199, 398, 597])).await, Some(598));
-        assert_eq!(first_unused(0, seen(&[201])).await, Some(0), "past what is looked at");
+        assert_eq!(first_unused(0, seen(&[250])).await, Some(251), "as far as a directory is ever given one");
+        assert_eq!(first_unused(0, seen(&[251])).await, Some(0), "past what is looked at");
         assert_eq!(first_unused(0, |_| async { None }).await, None);
     }
 

@@ -8,7 +8,7 @@
 //! The phrase is read from a file or the terminal, never from the command line, where other users of
 //! the machine and the shell's history see it.
 
-use super::keys::{first_of, LOOK_AHEAD};
+use super::keys::{first_of, MOST_SKIPPED};
 use super::{derive_secret_key_at_index, NostrTransportBuilder};
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::Network;
@@ -152,15 +152,16 @@ pub async fn restore(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         Some((hex::encode(deposits_core::types::compute_deposit_id(&descriptor)), descriptor))
     };
 
-    // Which keys the relays show a deposit of: from where each kind of wallet began, a look at a time,
-    // until a look finds none. The web wallet counted from 0, this one from its network's first.
+    // Which keys the relays show a deposit of: from where each kind of wallet began, on past each one found,
+    // until more keys than a wallet ever leaves unused (MOST_SKIPPED) show none. The web wallet counted from
+    // 0, this one from its network's first.
     let mut used = BTreeSet::new();
     let mut opened = Vec::new();
     let starts: BTreeSet<u32> = [0, first_of(config.network)].into_iter().chain(restored.hints.iter().copied()).collect();
     for start in starts {
         let mut from = start;
         loop {
-            let numbers: Vec<u32> = (from..from.saturating_add(LOOK_AHEAD)).filter(|n| !used.contains(n)).collect();
+            let numbers: Vec<u32> = (from..from.saturating_add(MOST_SKIPPED + 1)).filter(|n| !used.contains(n)).collect();
             let ids: Vec<(String, u32)> = numbers.iter().filter_map(|n| Some((id_of(*n)?.0, *n))).collect();
             let names: Vec<String> = ids.iter().map(|(id, _)| id.clone()).collect();
             let found = transport.deposits_opened(&names).await?;
@@ -184,33 +185,53 @@ pub async fn restore(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let id: [u8; 16] = hex::decode(deposit)?.try_into().map_err(|_| "a deposit id of 16 bytes")?;
         let view = super::ledger_view(&transport, ledger).await;
         let short = &ledger[..16.min(ledger.len())];
+        let what = format!("{deposit} on ledger {short}...");
         match view.opened(&transport, &id).await {
-            Ok(Some(d)) if d == descriptor => deposits.push(serde_json::json!({
-                "alias": format!("restored-{}", deposits.len() + 1),
-                "ledger_id": ledger,
-                "descriptor": descriptor,
-                "deposit_id": deposit,
-                "key_index": n,
-                "status": "funded",
-            })),
-            Ok(Some(_)) => refused.push(format!("{deposit} on ledger {short}...: opened there with another descriptor")),
-            Ok(None) => refused.push(format!("{deposit} on ledger {short}...: a relay names it, and the ledger's verified chain does not")),
-            Err(why) => refused.push(format!("{deposit} on ledger {short}...: {why}; run restore again later")),
+            Ok(Some(o)) if o.at_open != descriptor => refused.push(format!("{what}: opened there with another descriptor, {}", o.at_open)),
+            // Rotated: it is ours no more to sign for with this seed alone.
+            Ok(Some(o)) if o.now.as_ref().is_some_and(|now| *now != descriptor) => refused.push(format!(
+                "{what}: opened with key {n}, and its descriptor is {} now, which this seed alone does not sign for",
+                o.now.unwrap_or_default()
+            )),
+            Ok(Some(o)) => deposits.push((
+                serde_json::json!({
+                    "alias": format!("restored-{}", deposits.len() + 1),
+                    "ledger_id": ledger,
+                    "descriptor": descriptor,
+                    "deposit_id": deposit,
+                    "key_index": n,
+                    "status": "open",
+                }),
+                o.held,
+            )),
+            Ok(None) => refused.push(format!("{what}: a relay names it, and the ledger's verified chain does not")),
+            Err(why) => refused.push(format!("{what}: {why}; run restore again later")),
         }
     }
-    write_private(&data_dir.join("deposits.json"), &serde_json::to_string_pretty(&deposits)?)?;
-    // No key the relays show is handed out again, whether its deposit was taken or not.
-    let next = used.iter().copied().filter(|n| *n >= first_of(config.network)).max().map_or(first_of(config.network), |n| n + 1);
-    write_private(&data_dir.join("deposit_key_index.txt"), &next.to_string())?;
+    let records: Vec<&serde_json::Value> = deposits.iter().map(|(d, _)| d).collect();
+    write_private(&data_dir.join("deposits.json"), &serde_json::to_string_pretty(&records)?)?;
+    // No key number is kept: the next deposit's key is found as for a directory that knows nothing
+    // (keys::for_a_new_deposit), past the last the relays show and the keys a relay not asked may know.
 
     println!("Restored into {} (readable by you alone).", data_dir.display());
     println!("Relays asked: {}", config.relays.join(", "));
     println!("  A deposit known only to a relay not asked is missed: run restore again with every relay the wallet used (--relay, more than once).");
-    for d in &deposits {
-        println!("  {}  deposit {} on ledger {}", d["alias"].as_str().unwrap_or(""), d["deposit_id"].as_str().unwrap_or(""), d["ledger_id"].as_str().unwrap_or(""));
+    println!(
+        "Looked for: deposits of one key, pk(<key n>), for keys from 0 and from {}, on past each one found by {MOST_SKIPPED}. \
+         A deposit of another descriptor (several keys, a timelock) is not found this way.",
+        first_of(config.network)
+    );
+    for (d, held) in &deposits {
+        // Anybody can open a deposit of our key on a ledger of its own: what it holds is the ledger's word.
+        let holds = match held {
+            Some((balance, locked)) => format!("holds {} sats, {} of them locked", balance / 1000, locked / 1000),
+            None => "what it holds: `deposits-wallet balance` asks its operator".to_string(),
+        };
+        let field = |k: &str| d[k].as_str().unwrap_or("").to_string();
+        println!("  {}  deposit {} on ledger {}: {holds}", field("alias"), field("deposit_id"), field("ledger_id"));
     }
     if deposits.is_empty() {
-        println!("  No deposit of this seed was found on the ledgers these relays serve.");
+        println!("  No deposit of this seed was found on the ledgers these relays serve, among the keys looked for.");
     }
     for why in &refused {
         println!("  Not taken: {why}");
