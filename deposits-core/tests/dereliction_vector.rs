@@ -123,3 +123,43 @@ fn a_strangers_first_update_takes_no_answer_away() {
         assert_eq!(got.is_ok(), convicts, "{beside:?}: {got:?}");
     }
 }
+
+/// `dereliction_late.json`, read beside it (DEP-19 §6, "The window is the judge's own"): the accused's
+/// entry or arm answers the proof at whatever height it was signed; a quorum-expiry entry does not.
+#[test]
+fn an_entry_after_the_window_still_answers() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/dereliction.json")).unwrap();
+    let more: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/dereliction_late.json")).unwrap();
+    let blocks = v["blocks"].as_object().unwrap().iter();
+    let oracle = Oracle(
+        blocks
+            .map(|(k, h)| {
+                let hash = hex::decode(k).unwrap().try_into().unwrap();
+                (hash, h.as_u64().unwrap() as u32)
+            })
+            .collect(),
+    );
+    let all = |u: &serde_json::Value| u.as_array().unwrap().iter().map(decode).collect::<Vec<_>>();
+    let c = &v["cases"][0];
+    let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
+    let FraudEvidence::DisputeDereliction { original_proof, .. } = &proof.evidence else {
+        panic!("not a dereliction");
+    };
+    for (beside, convicts) in [
+        (vec![], true),
+        (vec!["late_entry"], false),
+        (vec!["late_arm"], false),
+        (vec!["late_expiry"], true),
+    ] {
+        let mut defrauded: Vec<_> = beside.iter().map(|k| decode(&more[*k])).collect();
+        defrauded.extend(all(&v["defrauded_updates"]));
+        let ledgers = Ledgers(HashMap::from([
+            (proof.ledger_id.clone(), all(&c["member_ledger"])),
+            (original_proof.ledger_id.clone(), defrauded),
+        ]));
+        let got = verify_fraud_evidence(&proof, &ledgers, &oracle, &Dep16Authorizer::new());
+        assert_eq!(got.is_ok(), convicts, "{beside:?}: {got:?}");
+    }
+}
