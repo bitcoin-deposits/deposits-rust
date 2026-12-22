@@ -15,6 +15,14 @@ fn witness_binding_vector() {
     let other = std::env::var("WITNESS_CASES").map(|p| std::fs::read_to_string(p).unwrap());
     let text = other.as_deref().unwrap_or(text);
     let v: serde_json::Value = serde_json::from_str(text).unwrap();
+    let limits = [
+        deposits_core::dep16::MAX_WITNESS_TRIALS as u64,
+        deposits_core::dep16::MAX_EVALUATION_STEPS,
+    ];
+    assert_eq!(
+        limits.map(|n| Some(n)),
+        [v["max_trials"].as_u64(), v["max_steps"].as_u64()]
+    );
     let text_of = |v: &serde_json::Value| v.as_str().unwrap().to_string();
     let judge = Dep16Authorizer::new();
     let cases = v["cases"].as_array().unwrap();

@@ -223,8 +223,8 @@ fn extract_witness(op: &LedgerOperation) -> Option<&DescriptorWitness> {
 }
 
 /// How many times an item of a stack may be tried against a target before the witness authorizes
-/// nothing: no limit yet (DEP-16 §The stack).
-pub const MAX_WITNESS_TRIALS: usize = usize::MAX;
+/// nothing: a trial of a signature costs a verification. A consensus rule (DEP-16 §The stack).
+pub const MAX_WITNESS_TRIALS: usize = 1000;
 
 /// Bind a ledger witness, a stack of byte strings, to `descriptor`'s obligations (DEP-16 §The stack).
 /// Each item, in the stack's order, goes to the first target it fits that has none yet: of 64 bytes, a

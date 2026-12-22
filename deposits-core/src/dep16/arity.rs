@@ -10,8 +10,8 @@ use miniscript::calculus::{
     Value, ValueFn, Verifier, Witness,
 };
 
-/// Steps an evaluation may take before it authorizes nothing: no limit yet (DEP-16 §cost unit).
-pub const MAX_EVALUATION_STEPS: u64 = u64::MAX;
+/// Steps an evaluation may take before it authorizes nothing. A consensus rule (DEP-16 §cost unit).
+pub const MAX_EVALUATION_STEPS: u64 = 100_000;
 
 /// How many arguments `f` reads.
 fn value_fn_arity(f: ValueFn) -> usize {
