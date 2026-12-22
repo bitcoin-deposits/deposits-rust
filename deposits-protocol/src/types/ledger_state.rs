@@ -3425,6 +3425,20 @@ impl LedgerState {
         if let Some((op_name, descriptor)) = entering {
             violations.extend(self.descriptor_refusals(op_name, descriptor, authorizer));
         }
+        // and every other script a ledger carries: a TransferLock's completion script, which
+        // the two programs could otherwise judge differently (`thresh(-1,false)`, 2026-12-22).
+        // Validity only; the size cap is the descriptor's.
+        if let LedgerOperation::TransferLock {
+            completion_script, ..
+        } = operation
+        {
+            if let Some(detail) = authorizer.validate_descriptor(completion_script) {
+                violations.push(ConformanceViolation::UnparseableDescriptor {
+                    operation: "TransferLock",
+                    detail: format!("the completion script: {detail}"),
+                });
+            }
+        }
 
         // FeeCollect: refuse if the operator is firing before the
         // depositor's `frequency_blocks` cadence has elapsed. The
