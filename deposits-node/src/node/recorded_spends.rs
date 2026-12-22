@@ -171,15 +171,40 @@ async fn a_member_of_a_recorded_ledger() {
     let custody = deposits_core::custody::Custody::of(&all).unwrap();
     let by_hash: HashMap<[u8; 32], &SignedLedgerUpdate> =
         all.iter().map(|u| (u.chain_hash(), u)).collect();
-    let mut at = (all.iter().filter(|u| custody.on_chain(u)))
-        .max_by_key(|u| u.sequence_number)
-        .unwrap();
-    let mut chain = vec![at.clone()];
-    while at.sequence_number > 0 {
-        at = by_hash[&at.previous_hash];
-        chain.push(at.clone());
+    // the newest of its updates that chains back to the genesis: what the relay recorded may lack links
+    let mut tips: Vec<&SignedLedgerUpdate> = all.iter().filter(|u| custody.on_chain(u)).collect();
+    tips.sort_by_key(|u| std::cmp::Reverse(u.sequence_number));
+    let mut walked = HashMap::<[u8; 32], bool>::new();
+    let mut chain = Vec::new();
+    for (tried, tip) in tips.iter().enumerate() {
+        let mut at = *tip;
+        let mut path = vec![at.clone()];
+        let whole = loop {
+            if at.sequence_number == 0 {
+                break true;
+            }
+            match by_hash.get(&at.previous_hash) {
+                Some(u) => {
+                    at = u;
+                    path.push(at.clone());
+                }
+                None => break false,
+            }
+            if walked.get(&at.chain_hash()) == Some(&false) {
+                break false;
+            }
+        };
+        for u in &path {
+            walked.insert(u.chain_hash(), whole);
+        }
+        if whole {
+            said(&format!("the chain to {} (custody's tip {}; {tried} tried before)", tip.sequence_number, tips[0].sequence_number));
+            path.reverse();
+            chain = path;
+            break;
+        }
     }
-    chain.reverse();
+    assert!(!chain.is_empty(), "no update chains back to the genesis");
     let mut vaults: Vec<OutPoint> = Vec::new();
     for u in &all {
         if let Ok(o @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. }) =
