@@ -1,3 +1,4 @@
+use super::expiry_watch::Lapse;
 use super::*;
 
 /// Compute the expected outputs of a confiscation transaction.
@@ -1054,7 +1055,7 @@ impl Node {
         // Snapshot: which ledgers are we a quorum member of that have
         // passed expiry by more than the grace period? Take a copy
         // under the lock so we can release before doing async work.
-        let candidates: Vec<(String, u64, bitcoin::secp256k1::PublicKey)> = {
+        let candidates: Vec<(String, u64, bitcoin::secp256k1::PublicKey, u32, [u8; 32], Option<u32>)> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             let mut out = Vec::new();
             for (key, arc) in ledgers.iter() {
@@ -1100,7 +1101,22 @@ impl Node {
                     continue;
                 }
                 let tip_seq = l.state.sequence;
-                out.push((key.clone(), tip_seq, l.state.parent_pubkey));
+                out.push((
+                    key.clone(),
+                    tip_seq,
+                    l.state.parent_pubkey,
+                    expiry.saturating_add(super::expiry_watch::late_after(
+                        wait,
+                        &l.state.active_ruleset_name,
+                        l.state.disputing_quorum(),
+                    )),
+                    l.history.last().map_or([0; 32], |u| u.chain_hash()),
+                    super::expiry_watch::one_signature_after(
+                        &l.state.active_ruleset_name,
+                        l.state.disputing_quorum().len(),
+                    )
+                    .map(|blocks| expiry.saturating_add(blocks)),
+                ));
             }
             out
         };
@@ -1123,7 +1139,7 @@ impl Node {
                 .collect()
         };
 
-        for (ledger_id, tip_seq, operator) in candidates {
+        for (ledger_id, tip_seq, operator, late_from, tip_hash, alone) in candidates {
             let ledger_prefix = &ledger_id[..16.min(ledger_id.len())];
             if disputed.contains(&ledger_id) {
                 tracing::debug!(
@@ -1144,12 +1160,25 @@ impl Node {
             // who rotated: ref3 held ledger C at 67859 while the relay carried
             // 101369 and C's quorum ran to 8888, and fired every minute. Queue
             // it for gap-fill instead; the replica lane catches it up.
-            match self.behind_operator(&ledger_id, &operator, tip_seq).await {
-                Some(false) => {}
-                Some(true) => {
+            let linked = self
+                .operator_follows(&ledger_id, &operator, tip_seq, tip_hash)
+                .await;
+            // asked last: a page of large ones that we give up on holds up what is asked after it
+            let shown_current = self
+                .relay_tip_seq(&ledger_id, &operator)
+                .await
+                .is_some_and(|tip| !super::expiry_watch::replica_behind_relay(tip_seq, tip));
+            let late = current_height > late_from;
+            let advancing = self.replica_advancing(&ledger_id, tip_seq, current_height);
+            let says = super::expiry_watch::judge_lapse(shown_current, linked, late, advancing, || {
+                self.vault_says(&ledger_id)
+            });
+            match says {
+                Lapse::Dispute => {}
+                Lapse::CatchUp => {
                     tracing::info!(
                         "Ledger {} looks past quorum_expiry (current block {}) but our replica \
-                         (seq {}) is behind the operator's on the relay: not judging it",
+                         (seq {}) is behind the operator's on the relay: not judging it yet",
                         ledger_prefix,
                         current_height,
                         tip_seq
@@ -1157,13 +1186,21 @@ impl Node {
                     self.stale_joined_ledgers.lock().unwrap().insert(ledger_id.clone());
                     continue;
                 }
-                None => {
-                    tracing::info!(
-                        "Ledger {} looks past quorum_expiry (current block {}) but the relays have \
-                         not finished saying what follows seq {}: asking on",
+                Lapse::RelaysUnread | Lapse::ChainUnread => {
+                    let what = if says == Lapse::ChainUnread {
+                        "our chain view does not say whether its vault was spent"
+                    } else {
+                        "the relays have not finished saying what follows our copy"
+                    };
+                    tracing::warn!(
+                        "Ledger {} is past quorum_expiry (current block {}, our seq {}) and we enter \
+                         no dispute: {}. From block {} one signature alone, its operator's too, \
+                         takes the vault",
                         ledger_prefix,
                         current_height,
-                        tip_seq
+                        tip_seq,
+                        what,
+                        alone.map_or("unknown".into(), |h| h.to_string())
                     );
                     continue;
                 }

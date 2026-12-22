@@ -242,9 +242,10 @@ async fn a_flood_makes_no_member_lapsed_or_idle() {
     }
     net.relay = spawn_slow_relay(held, RATE).await;
     let m = net.node(11).await;
+    let opened = c.updates[0].chain_hash();
     let mut behind = None;
     for _ in 0..12 {
-        behind = m.node.behind_operator(&id, &me.public_key(), 0).await;
+        behind = m.node.operator_follows(&id, &me.public_key(), 0, opened).await;
         if behind.is_some() {
             break;
         }
@@ -257,7 +258,7 @@ async fn a_flood_makes_no_member_lapsed_or_idle() {
     // it holds off no verdict on itself
     nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.unwrap();
     m.node.nostr.fetch_client().disconnect().await.unwrap();
-    assert_eq!(m.node.behind_operator(&id, &me.public_key(), 0).await, None);
+    assert_eq!(m.node.operator_follows(&id, &me.public_key(), 0, opened).await, None);
     assert!(nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.is_err());
 }
 

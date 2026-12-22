@@ -899,6 +899,8 @@ pub(crate) mod second_dispute_tests;
 #[cfg(test)]
 mod acquisition_tests;
 #[cfg(test)]
+mod lapse_tests;
+#[cfg(test)]
 mod expiry_wait_tests;
 #[cfg(test)]
 mod huge_sequence_tests;

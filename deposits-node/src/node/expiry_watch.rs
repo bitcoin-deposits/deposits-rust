@@ -32,6 +32,82 @@ pub(crate) fn auto_dispute_grace_blocks() -> u32 {
         .unwrap_or(DEFAULT_GRACE_BLOCKS)
 }
 
+/// Blocks past the auto-dispute height that a replica the relays do not show current is left to catch
+/// up. Past that the chain decides ([`judge_lapse`]).
+pub(crate) const BEHIND_GRACE_BLOCKS: u32 = 144;
+
+/// Blocks an update that follows our tip still puts the dispute off while our tip does not move: past
+/// that it is one we refuse, and an operator could sign it for that.
+pub(crate) const ADVANCING_BLOCKS: u32 = 6;
+
+/// What our chain says of an expired quorum ([`Node::vault_says`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VaultSays {
+    NotRenewed,
+    Renewed,
+    Unread,
+}
+
+/// What a member does about an expired quorum on the replica it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lapse {
+    Dispute,
+    /// The ledger goes on past our tip, or may: catch up.
+    CatchUp,
+    /// The relays have not finished saying what follows our tip.
+    RelaysUnread,
+    /// Our chain does not say whether the vault was spent.
+    ChainUnread,
+}
+
+/// DEP-05 §"A replica that is behind". `shown_current`: the relays hold nothing of the operator's
+/// past our tip. `linked`: they hold an update of its that follows our tip (`None`: the read did
+/// not finish). `late`: [`BEHIND_GRACE_BLOCKS`] have passed as well. `advancing`:
+/// [`Node::replica_advancing`]. A sequence nothing leads up to proves nothing: the operator of a
+/// lapsed quorum signed one far ahead, and no member disputed it, ever (found 2026-12-17). And the
+/// chain is asked whatever the relays show: they may not hold yet, or may hide, that we are behind.
+/// Vector `expired_replica.json`.
+pub(crate) fn judge_lapse(
+    shown_current: bool,
+    linked: Option<bool>,
+    late: bool,
+    advancing: bool,
+    vault: impl FnOnce() -> VaultSays,
+) -> Lapse {
+    match linked {
+        None => Lapse::RelaysUnread,
+        Some(linked) if (linked || !shown_current) && !late => Lapse::CatchUp,
+        Some(true) if advancing => Lapse::CatchUp,
+        _ => match vault() {
+            VaultSays::NotRenewed => Lapse::Dispute,
+            VaultSays::Renewed => Lapse::CatchUp,
+            VaultSays::Unread => Lapse::ChainUnread,
+        },
+    }
+}
+
+/// Blocks from a quorum's expiry to the first tier at which one of its `members` or its operator
+/// spends the vault alone. `None` under a ruleset we do not know.
+pub(crate) fn one_signature_after(ruleset: &str, members: usize) -> Option<u32> {
+    (deposits_core::ruleset::lookup(ruleset)?.tier_config_factory)(members + 1, 0)
+        .tiers
+        .iter()
+        .find(|t| t.threshold == 1 && !t.requires_tie_breaker)
+        .map(|t| t.timelock_blocks)
+}
+
+/// When `wait` is over, and blocks past its expiry from which the chain alone decides about a quorum
+/// the relays do not show us current on: [`BEHIND_GRACE_BLOCKS`] more, but as `wait` never past
+/// [`expiry_dispute_bound`]. Vector `expired_replica.json`, `late`.
+pub(crate) fn late_after(
+    wait: u32,
+    ruleset: &str,
+    members: &[deposits_core::types::QuorumMember],
+) -> u32 {
+    let late = wait.saturating_add(BEHIND_GRACE_BLOCKS);
+    expiry_dispute_bound(ruleset, members).map_or(late, |bound| late.min(bound).max(wait))
+}
+
 /// The longest a member of a quorum of `members` can wait past its expiry so that the arm window of
 /// a dispute entered at once after it closes before one signature opens the vault. `None` under a
 /// ruleset we do not know. Vector `expiry_dispute_wait.json`.
@@ -39,13 +115,9 @@ pub(crate) fn expiry_dispute_bound(
     ruleset: &str,
     members: &[deposits_core::types::QuorumMember],
 ) -> Option<u32> {
-    let tiers = (deposits_core::ruleset::lookup(ruleset)?.tier_config_factory)(members.len() + 1, 0);
-    let alone = tiers
-        .tiers
-        .iter()
-        .find(|t| t.threshold == 1 && !t.requires_tie_breaker)?;
+    let alone = one_signature_after(ruleset, members.len())?;
     let window = super::rearm::arm_window_of(members.iter().map(|m| m.dispute_arm_blocks));
-    Some(alone.timelock_blocks.saturating_sub(window).saturating_sub(2))
+    Some(alone.saturating_sub(window).saturating_sub(2))
 }
 
 /// The wait for a quorum, and the bound when `setting` is longer than it.
@@ -111,7 +183,7 @@ pub(crate) fn operator_tip_seq(
 /// A replica whose tip is below the operator's newest update on the relay has
 /// not seen everything the operator committed (a rotation among it), so its
 /// `quorum_expiry` is no ground for a dispute. No relay tip (relay down or
-/// empty) proves nothing either way ([`Node::behind_operator`] asks on).
+/// empty) proves nothing either way ([`Node::operator_follows`] asks on).
 pub(crate) fn replica_behind_relay(local_seq: u64, relay_tip: Option<u64>) -> bool {
     relay_tip.is_some_and(|tip| tip > local_seq)
 }
@@ -404,15 +476,64 @@ pub(crate) fn dispute_enter_reason(history: &[SignedLedgerUpdate]) -> Option<Str
 }
 
 impl Node {
-    /// The operator's newest sequence for `ledger_id` among the newest
-    /// updates the relay holds, or `None` if the relay gave nothing.
+    /// What our chain says of the quorum our replica of `ledger_id` holds (DEP-05 §"A replica that is
+    /// behind"). A rotation spends the vault, so while any vault our replica records under this
+    /// custodian is unspent, no rotation confirmed. Not the newest alone: one that was recorded and
+    /// never broadcast has no vault at all.
+    pub(crate) fn vault_says(&self, ledger_id: &str) -> VaultSays {
+        use bitcoin::hashes::Hash as _;
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::TlvDecode;
+        let held = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned();
+        let Some(held) = held else { return VaultSays::Unread };
+        let window = held.read().unwrap().history.clone();
+        let history = self.handler.complete_history(ledger_id, window);
+        let chain = self.wallet.chain_backend();
+        let mut says = VaultSays::Unread;
+        for u in history.iter().rev() {
+            let op = match LedgerOperation::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeAcquire { .. }) => break,
+                Ok(op @ LedgerOperation::QuorumBegin { .. }) => op,
+                _ => continue,
+            };
+            let LedgerOperation::QuorumBegin { new_outpoint_vout, .. } = &op else {
+                continue;
+            };
+            for rung in deposits_core::vault_spend::quorum_begin_rungs(&op) {
+                match chain.is_output_unspent(&bitcoin::Txid::from_byte_array(rung), *new_outpoint_vout) {
+                    Ok(Some(true)) => return VaultSays::NotRenewed,
+                    Ok(Some(false)) => says = VaultSays::Renewed,
+                    Ok(None) => {}
+                    Err(_) => return VaultSays::Unread,
+                }
+            }
+            if says == VaultSays::Renewed {
+                break;
+            }
+        }
+        says
+    }
+
+    /// Whether our replica's tip, `seq` at `height`, moved within the last [`ADVANCING_BLOCKS`].
+    pub(crate) fn replica_advancing(&self, ledger_id: &str, seq: u64, height: u32) -> bool {
+        let mut seen = self.handler.lapse_tips.lock().unwrap();
+        let at = seen.entry(ledger_id.to_string()).or_insert((seq, height));
+        if at.0 != seq {
+            *at = (seq, height);
+        }
+        height < at.1.saturating_add(ADVANCING_BLOCKS)
+    }
+
+    /// The operator's newest sequence for `ledger_id` among the newest updates the relays hold (the
+    /// inner `None`: none of them is its). The outer `None`: the relays did not finish saying, which
+    /// is no sign that nothing is past our tip: read as one, a member whose relay had yet to connect
+    /// disputed on a replica that was behind (found 2026-12-17).
     pub(crate) async fn relay_tip_seq(
         &self,
         ledger_id: &str,
         operator: &bitcoin::secp256k1::PublicKey,
-    ) -> Option<u64> {
+    ) -> Option<Option<u64>> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-        use deposits_core::TlvDecode;
         use nostr_sdk::{Filter, Kind};
 
         let ledger_id_bytes: [u8; 32] = hex::decode(ledger_id).ok()?.try_into().ok()?;
@@ -421,32 +542,36 @@ impl Node {
             .custom_tag(
                 crate::nostr::TAG_LEDGER_ID,
                 [crate::nostr::ledger_tag(ledger_id)],
-            )
-            .limit(RELAY_TIP_FETCH_LIMIT);
-        let events = self
-            .nostr
-            .fetch_client()
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(5)))
+            );
+        let client = self.nostr.fetch_client();
+        let read = crate::nostr::read_whole(client, &filter, RELAY_TIP_FETCH_LIMIT, 8 << 20);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read)
             .await
+            .ok()?
             .ok()?;
-        let updates: Vec<SignedLedgerUpdate> = events
+        if !read.finished && read.events.len() < RELAY_TIP_FETCH_LIMIT {
+            return None;
+        }
+        let updates: Vec<SignedLedgerUpdate> = read
+            .events
             .iter()
             .filter_map(|e| BASE64.decode(&e.content).ok())
             .filter_map(|tlv| SignedLedgerUpdate::decode_authentic(&tlv).ok())
             .collect();
-        operator_tip_seq(&updates, &ledger_id_bytes, operator)
+        Some(operator_tip_seq(&updates, &ledger_id_bytes, operator))
     }
 
-    /// Whether the relays hold an update of `operator`'s past our tip `seq` of `ledger_id`, so that
-    /// we are behind it and its quorum may not have lapsed at all; `None`, and no dispute, while we
-    /// cannot tell. The newest updates alone do not say: large ones of a stranger's run out the
-    /// time before the operator's come. So all of those at the next sequence are read, however many
-    /// passes that takes.
-    pub(crate) async fn behind_operator(
+    /// Whether the relays hold an update of `operator`'s that follows our tip of `ledger_id`, the
+    /// update `tip` at `seq`, so that its quorum may not have lapsed at all; `None`, and no dispute,
+    /// while we cannot tell. One at that sequence that follows something else is nothing. All of those
+    /// there are read, however many passes that takes: large ones of a stranger's run out the time
+    /// before the operator's come.
+    pub(crate) async fn operator_follows(
         &self,
         ledger_id: &str,
         operator: &bitcoin::secp256k1::PublicKey,
         seq: u64,
+        tip: [u8; 32],
     ) -> Option<bool> {
         let running = self.handler.lapse_reads.lock().unwrap().remove(ledger_id);
         let mut read = match running {
@@ -462,17 +587,15 @@ impl Node {
                     if !all {
                         tracing::warn!("{}: more at seq {} than we read", &id[..16], seq + 1);
                     }
-                    Ok(updates.iter().any(|u| u.operator_id == operator))
+                    Ok(updates
+                        .iter()
+                        .any(|u| u.operator_id == operator && u.previous_hash == tip))
                 })
             }
         };
         match tokio::time::timeout(std::time::Duration::from_secs(4), &mut read).await {
-            Ok(Ok(Ok(true))) => Some(true),
-            // asked last: a page of large ones that we give up on holds up what is asked after it
-            Ok(Ok(Ok(false))) => {
-                let newest = self.relay_tip_seq(ledger_id, operator).await;
-                Some(replica_behind_relay(seq, newest))
-            }
+            // only what links: a higher sequence shown is the caller's to ask about, after this
+            Ok(Ok(Ok(follows))) => Some(follows),
             Ok(Ok(Err(e))) => {
                 tracing::warn!("is {} past its expiry? {}", &ledger_id[..16], e);
                 None
@@ -566,24 +689,6 @@ impl Node {
             }
         }
         wait
-    }
-
-    /// Whether the operator of `ledger_id` still has the wait before an expiry dispute ahead of it,
-    /// whoever asks us to enter one: a peer's `DisputeEnter`, a notice, or a `QuorumExpired` proof,
-    /// which anyone can publish. Our own sweep enters once it is over.
-    pub(crate) fn expiry_dispute_is_early(&self, ledger_id: &str) -> bool {
-        let Some(arc) = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned() else {
-            return false;
-        };
-        let l = arc.read().unwrap();
-        let Some(expiry) = l.state.quorum_expiry else {
-            return false;
-        };
-        let wait = self.expiry_dispute_grace(ledger_id, &l.state);
-        let Ok((height, _)) = self.wallet.fetch_block_info() else {
-            return true;
-        };
-        height <= expiry.saturating_add(wait)
     }
 
     /// Why we do not act yet on the expiry of `ledger_id`'s quorum, or `None` (DEP-05 §"After a
