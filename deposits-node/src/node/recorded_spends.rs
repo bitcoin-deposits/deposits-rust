@@ -158,15 +158,21 @@ async fn a_member_of_a_recorded_ledger() {
         net.chain.confirm_at(tx, at);
     }
     net.chain.skip(tip);
-    let text = std::fs::read_to_string(format!("{}/{}.jsonl", var("RELAY"), var("ONLY"))).unwrap();
-    let events: Vec<nostr_sdk::Event> =
-        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    drop(text);
-    said(&format!("{} events read", events.len()));
+    // its events, and those of the ledgers its proofs rest on (needs.txt)
+    let needs = std::fs::read_to_string(format!("{}/needs.txt", var("RELAY"))).unwrap();
+    let line = needs.lines().find(|l| l.starts_with(&var("ONLY"))).unwrap().to_string();
+    let mut events: Vec<nostr_sdk::Event> = Vec::new();
+    for of in line.split(' ') {
+        let text = std::fs::read_to_string(format!("{}/{of}.jsonl", var("RELAY"))).unwrap();
+        events.extend(text.lines().map(|l| serde_json::from_str::<nostr_sdk::Event>(l).unwrap()));
+    }
+    said(&format!("{} events read, of {line}", events.len()));
     let decoded = |e: &nostr_sdk::Event| {
         SignedLedgerUpdate::tlv_decode(&STANDARD.decode(&e.content).ok()?).ok()
     };
-    let all: Vec<SignedLedgerUpdate> = events.iter().filter_map(decoded).collect();
+    let all: Vec<SignedLedgerUpdate> = (events.iter().filter_map(decoded))
+        .filter(|u| hex::encode(u.ledger_id).starts_with(&var("ONLY")))
+        .collect();
     // the chain its last operator stands on
     let custody = deposits_core::custody::Custody::of(&all).unwrap();
     let by_hash: HashMap<[u8; 32], &SignedLedgerUpdate> =
