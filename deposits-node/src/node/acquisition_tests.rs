@@ -609,38 +609,59 @@ async fn the_winner_seats_its_old_quorum_over_the_whole_claim() {
         .any(|m| m.pubkey == kp(98).public_key()));
 }
 
-/// What a winner that claims with less than it declared gets away with (DEP-06 type 7, which nothing
-/// proves): measured, docs/ADVERSARIAL.md. Of 49,000,000 sats in the lottery, where the ledger's cover
-/// was 60%, it keeps what it likes down to the floor of 20%, and its members cosign. One sat's worth
-/// below what is owed over the floor nobody does, and then the ledger stays without a quorum.
+/// A winner that claims with less than it should (DEP-06 type 7, which nothing proves) got a quorum all
+/// the same: of 49,000,000 sats in the lottery, where the ledger's cover was 60%, it kept 46,490,000, and its
+/// members cosigned a vault with a cover of 20%. They hold the first vault to what the claim should have
+/// paid now. A winner that is short makes it up with a coin of its own, and is seated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_claim_short_of_its_pledge_is_cosigned_down_to_the_floor() {
+async fn a_claim_short_of_the_lottery_gets_no_quorum_until_its_winner_makes_it_up() {
     use super::acquisition_rules::least_vault_sats;
     let (owed, all) = (2_000_000_000u64, 49_000_000u64);
-    // what one fee may take on the way into the vault, and to spare
-    let floor = least_vault_sats(owed, 2000);
-    for (claimed, seated) in [(floor + 10_000, true), (floor - 10_000, false)] {
-        let w = World::keeping(
-            4,
-            owed,
-            claimed,
-            all - claimed,
-            &[],
-            |_, _, _, _| Vec::new(),
-            |_| Vec::new(),
-        )
-        .await;
+    let claimed = least_vault_sats(owed, 2000) + 10_000;
+    for made_up in [false, true] {
+        let none = |_: &TestNet, _: &mut Chain, _: &Keypair, _: &[&Keypair]| Vec::new();
+        let w = World::keeping(4, owed, claimed, all - claimed, &[], none, |_| Vec::new()).await;
+        if made_up {
+            w.net.chain.fund(w.w.script(), all);
+            w.mine(1);
+        }
         let got = w.settle(6).await;
-        println!("claims {claimed} of {all}, floor {floor}: {got:?}");
-        assert_eq!(got.is_ok(), seated, "{claimed}");
+        println!("claims {claimed} of {all}, adds a coin {made_up}: {got:?}");
+        assert_eq!(got.is_ok(), made_up);
         if let Ok(qb) = got {
             let (_, reserves, collateral, _) = w.vault_of(&qb);
             assert!(reserves >= owed);
-            let cover = collateral * 100 / (reserves + collateral);
-            println!("cover {cover}%, the winner keeps {}", all - claimed);
-            assert!(cover < 21);
+            assert!((reserves + collateral) / 1000 >= all - all / 50);
+            assert!(collateral * 100 / (reserves + collateral) >= 59);
+        } else {
+            assert!(!w.claim_spent(), "nothing is moved that could not be recorded");
         }
     }
+}
+
+/// The same where the winner's own node checks nothing: no member cosigns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_cosign_no_vault_short_of_what_the_claim_should_have_paid() {
+    let (owed, all, claimed) = (2_000_000_000, 49_000_000u64, 10_000_000);
+    let none = |_: &TestNet, _: &mut Chain, _: &Keypair, _: &[&Keypair]| Vec::new();
+    let w = World::keeping(4, owed, claimed, all - claimed, &[], none, |_| Vec::new()).await;
+    w.net.chain.fund(w.w.script(), all);
+    w.mine(1);
+    w.pass().await.unwrap();
+    let plan = w.w.node.load_acquisition(&w.id).unwrap();
+    let honest: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&hex::decode(&plan.txs[0]).unwrap()).unwrap();
+    assert!(honest.output[0].value.to_sat() >= all - all / 50);
+    // instead of it, the claim alone
+    w.net.chain.evict(honest.compute_txid());
+    let key = w.w.kp.x_only_public_key().0;
+    let mut short = spend_of(w.claim, bitcoin::Witness::new(), key, claimed - 1000);
+    short.output[0].script_pubkey = honest.output[0].script_pubkey.clone();
+    let at = OutPoint::new(w.net.chain.confirm(short), 0);
+    w.mine(1);
+    in_step(&w).await;
+    let e = cosign_refusal(&w, &drafted(&w, at, claimed - 1000)).await.unwrap();
+    assert!(e.contains("declared pledge come to"), "{e}");
 }
 
 /// And a claim exactly as declared buys no more: its output is the winner's key alone, which spends it
