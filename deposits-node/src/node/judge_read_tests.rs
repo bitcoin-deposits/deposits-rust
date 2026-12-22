@@ -289,6 +289,11 @@ async fn a_ledger_longer_than_memory_is_confiscated() {
     }
     let (tx, h) = s.confiscate(0).await;
     assert!(s.excused(&s.ms[1], &tx, h).await);
+    // and the next round
+    for m in &s.ms {
+        let view = m.node.rearm_view(&s.id).await;
+        assert!(view.is_ok(), "{:?}", view.err());
+    }
 }
 
 /// A member publishes what its entry rests on and the relays lack. A read that did not finish does not say

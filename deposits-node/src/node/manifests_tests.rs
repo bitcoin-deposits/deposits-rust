@@ -25,6 +25,13 @@ async fn a_manifest_the_relay_lost_comes_back_from_whoever_signed() {
     let judge = s.net.node(77).await;
     let ups = judge.node.fetch_settled_updates(&s.id).await;
     enter_lower_late(&s, &ups).await;
+    // a send does not wait for the relay to have it
+    for _ in 0..100 {
+        if judge.node.fetch_settled_updates(&s.id).await.len() > ups.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(judged(&s, &judge, &tx, h).await, (true, false));
     lose(&s.net.relay, is_manifest);
     assert_eq!(

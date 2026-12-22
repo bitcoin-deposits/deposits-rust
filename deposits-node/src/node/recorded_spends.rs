@@ -122,3 +122,115 @@ async fn recorded_spends() {
         verdicts.iter().flatten().filter(|v| **v == Some(true)).count()
     );
 }
+
+/// What a member that holds a recorded ledger takes for it, in time and memory: to judge each spend of
+/// its vaults, and to read the dispute as its confiscation's builder and each voter do. `ONLY` names one
+/// ledger; the relay gives 500 events at a time, and the member keeps in memory what a node keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "reads the relay's events of RELAY and the chain of TXS"]
+async fn a_member_of_a_recorded_ledger() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::SignedLedgerUpdate;
+    let var = |k: &str| std::env::var(k).unwrap();
+    let began = std::time::Instant::now();
+    let said = |what: &str| {
+        let rss = std::fs::read_to_string("/proc/self/status").unwrap();
+        let of = |k: &str| rss.lines().find(|l| l.starts_with(k)).unwrap().to_string();
+        println!("MEMBER {:?} {what}; {} {}", began.elapsed(), of("VmRSS"), of("VmHWM"));
+    };
+    let net = TestNet::new(0).await;
+    let (mut tip, mut spends) = (0, HashMap::new());
+    for line in std::fs::read_to_string(var("TXS")).unwrap().lines() {
+        let w: Vec<&str> = line.split(' ').collect();
+        if w[0] == "block" {
+            let (h, hash) = (w[1].parse().unwrap(), hex::decode(w[2]).unwrap());
+            net.chain.recorded.lock().unwrap().insert(h, hash.try_into().unwrap());
+            tip = tip.max(h);
+            continue;
+        }
+        let tx: Transaction = bitcoin::consensus::deserialize(&hex::decode(w[2]).unwrap()).unwrap();
+        let at: u32 = w[0].parse().unwrap();
+        for i in &tx.input {
+            spends.insert(i.previous_output, (tx.clone(), at));
+            let id = tx.compute_txid();
+            net.chain.spends.lock().unwrap().insert(i.previous_output, id);
+        }
+        net.chain.confirm_at(tx, at);
+    }
+    net.chain.skip(tip);
+    let text = std::fs::read_to_string(format!("{}/{}.jsonl", var("RELAY"), var("ONLY"))).unwrap();
+    let events: Vec<nostr_sdk::Event> =
+        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    drop(text);
+    said(&format!("{} events read", events.len()));
+    let decoded = |e: &nostr_sdk::Event| {
+        SignedLedgerUpdate::tlv_decode(&STANDARD.decode(&e.content).ok()?).ok()
+    };
+    let all: Vec<SignedLedgerUpdate> = events.iter().filter_map(decoded).collect();
+    // the chain its last operator stands on
+    let custody = deposits_core::custody::Custody::of(&all).unwrap();
+    let by_hash: HashMap<[u8; 32], &SignedLedgerUpdate> =
+        all.iter().map(|u| (u.chain_hash(), u)).collect();
+    let mut at = (all.iter().filter(|u| custody.on_chain(u)))
+        .max_by_key(|u| u.sequence_number)
+        .unwrap();
+    let mut chain = vec![at.clone()];
+    while at.sequence_number > 0 {
+        at = by_hash[&at.previous_hash];
+        chain.push(at.clone());
+    }
+    chain.reverse();
+    let mut vaults: Vec<OutPoint> = Vec::new();
+    for u in &all {
+        if let Ok(o @ LedgerOperation::QuorumBegin { new_outpoint_vout, .. }) =
+            &LedgerOperation::tlv_decode(&u.message)
+        {
+            for t in deposits_core::vault_spend::quorum_begin_rungs(o) {
+                vaults.push(OutPoint::new(Txid::from_byte_array(t), *new_outpoint_vout));
+            }
+        }
+    }
+    let held = super::test_net::Chain {
+        id: chain[0].ledger_id,
+        opener: chain[0].operator_id,
+        reserves: String::new(),
+        updates: chain,
+    };
+    drop(by_hash);
+    drop(all);
+    let id = hex::encode(held.id);
+    let here = net.beside(events).await;
+    super::test_net::cap(&here.relay, 500);
+    let judge = here.node(77).await;
+    said("ready; now it takes in the ledger");
+    judge.hold(&held);
+    judge.keep_the_newest(&id, 50_000);
+    said(&format!("holds {} updates, the newest 50,000 in memory", held.updates.len()));
+    drop(held);
+    let mut found: Vec<&(Transaction, u32)> = vaults.iter().filter_map(|v| spends.get(v)).collect();
+    found.sort_by_key(|(t, h)| (*h, t.compute_txid()));
+    found.dedup_by_key(|(t, _)| t.compute_txid());
+    for (tx, h) in found {
+        let one = std::time::Instant::now();
+        let mut calls = 1;
+        let ask = || judge.node.confiscation_verdict(&id, tx, Some(*h), Asker::Watch);
+        let mut ok = ask().await;
+        while ok.is_none() && calls < 40 {
+            super::confiscation_rebuild::outcomes_judged().await;
+            ok = ask().await;
+            calls += 1;
+        }
+        let it = tx.compute_txid();
+        said(&format!("SPEND {it} at {h}: {ok:?}, {calls} calls, {:?}", one.elapsed()));
+    }
+    let one = std::time::Instant::now();
+    let whole = judge.node.fetch_dispute_whole(&id).await;
+    said(&format!("the dispute read: {:?}, {:?}", whole.as_ref().map(Vec::len), one.elapsed()));
+    if let Ok(whole) = whole {
+        let ups = judge.node.with_held(&id, whole);
+        said(&format!("{} updates with its own, {:?}", ups.len(), one.elapsed()));
+        let built = judge.node.dispute_to_confiscate(&ups).await;
+        let arms = built.map(|b| b.2.len());
+        said(&format!("what a builder makes, and a voter checks, of it: {arms:?} arms, {:?}", one.elapsed()));
+    }
+}

@@ -4680,7 +4680,8 @@ impl NostrTransport {
                     // and kept for the relays that have not taken it
                     let taken: Vec<String> = out.success.iter().map(|u| u.to_string()).collect();
                     let not_yet = |u: &str| !taken.iter().any(|t| t == u);
-                    let _ = self.send_lasting_to(event, (ledger_id.into(), 0), not_yet).await;
+                    let of = (ledger_id.to_string(), 0);
+                    let _ = self.send_lasting_to(event, of, not_yet).await;
                     first.get_or_insert(id);
                     parts += 1;
                     continue;
@@ -4708,6 +4709,13 @@ impl NostrTransport {
                 let (a, b) = piece.split_at(piece.len() / 2);
                 pieces.push(b);
                 pieces.push(a);
+            } else if !(refused && self.called_invalid(&event).await)
+                && self.outbox.kept()
+                && self.send_lasting(event, (ledger_id.into(), 0)).await.is_ok()
+            {
+                // it is sent again until they take it
+                first.get_or_insert(id);
+                parts += 1;
             } else {
                 lost = Some(why);
             }
@@ -4720,6 +4728,18 @@ impl NostrTransport {
                 why.unwrap_or_else(|| "it is empty".into())
             ))),
         }
+    }
+
+    /// Whether every relay that is there calls `event` invalid (NIP-01; too large is), so that none ever
+    /// will take it. The pool does not pass on what they say: each is asked again by itself.
+    async fn called_invalid(&self, event: &Event) -> bool {
+        for relay in self.client.relays().await.into_values().filter(|r| r.is_connected()) {
+            match tokio::time::timeout(Self::SEND_TIMEOUT, relay.send_event(event.clone())).await {
+                Ok(Err(e)) if e.to_string().contains("invalid:") => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     async fn spend_challenge_event(
