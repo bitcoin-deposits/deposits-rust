@@ -246,7 +246,12 @@ impl Hidden {
             new_outpoint_txid,
             new_outpoint_vout,
             ..
-        } = self.own.ops().pop().unwrap()
+        } = self
+            .own
+            .ops()
+            .into_iter()
+            .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+            .unwrap()
         else {
             unreachable!()
         };
@@ -312,7 +317,12 @@ impl Hidden {
             new_outpoint_txid,
             new_outpoint_vout,
             ..
-        } = self.own.ops().pop().unwrap()
+        } = self
+            .own
+            .ops()
+            .into_iter()
+            .rfind(|o| matches!(o, LedgerOperation::QuorumBegin { .. }))
+            .unwrap()
         else {
             unreachable!()
         };
@@ -569,7 +579,8 @@ impl Hidden {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let who = self.signer.pk().x_only_public_key().0.serialize();
         let n = &self.judges[0].node.nostr;
-        n.fetch_dispute_acts(id, &[who]).await.unwrap().len()
+        let acts = n.fetch_dispute_acts(id, &[who]).await.unwrap();
+        acts.iter().filter(|u| u.operator_id == self.signer.pk()).count()
     }
 }
 
