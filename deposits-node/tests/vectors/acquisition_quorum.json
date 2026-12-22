@@ -722,6 +722,118 @@
    }
   ]
  },
+ "due": [
+  {
+   "why": "an honest claim of a respectful lottery, its pledge just the floor: the lottery and the pledge less the fee",
+   "lottery": 2000000,
+   "pledge": 3005000,
+   "obligations": 2000000000,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 5000,
+   "due": 5000000
+  },
+  {
+   "why": "a larger pledge counts whole: it is what the arm declared",
+   "lottery": 2000000,
+   "pledge": 60000000,
+   "obligations": 2000000000,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 5000,
+   "due": 61995000
+  },
+  {
+   "why": "an arm for less than every participant needs, dated back, counts as that floor",
+   "lottery": 2000000,
+   "pledge": 1,
+   "obligations": 2000000000,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 5000,
+   "due": 5000000
+  },
+  {
+   "why": "no arm of the round that counts, but one that declared a pledge: the floor",
+   "lottery": 2000000,
+   "pledge": 0,
+   "obligations": 2000000000,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 5000,
+   "due": 5000000
+  },
+  {
+   "why": "no arm declared one: the lottery alone",
+   "lottery": 49000500,
+   "pledge": null,
+   "obligations": 2000000000,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 500,
+   "due": 49000000
+  },
+  {
+   "why": "of a fee above 2% only that much counts",
+   "lottery": 2000000,
+   "pledge": 3005000,
+   "obligations": 2000000000,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 200000,
+   "due": 4904900
+  },
+  {
+   "why": "a small lottery: 5,000 sats may go to the fee, though that is more than 2%",
+   "lottery": 48000,
+   "pledge": 35000,
+   "obligations": 20000000,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 5000,
+   "due": 78000
+  },
+  {
+   "why": "and no more than that",
+   "lottery": 48000,
+   "pledge": 40000,
+   "obligations": 20000000,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 6000,
+   "due": 83000
+  },
+  {
+   "why": "no fee",
+   "lottery": 2000000,
+   "pledge": 3005000,
+   "obligations": 2000000000,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 0,
+   "due": 5005000
+  },
+  {
+   "why": "the floor is rounded up to a sat, as the pledge's is",
+   "lottery": 1000,
+   "pledge": 1,
+   "obligations": 3001,
+   "reserves": 4000000000,
+   "collateral": 6000000000,
+   "claim_fee": 0,
+   "due": 6005
+  },
+  {
+   "why": "a vault without reserves has no proportion: the pledge as declared, at least a claim's fee",
+   "lottery": 2000000,
+   "pledge": 10000,
+   "obligations": 2000000000,
+   "reserves": 0,
+   "collateral": 6000000000,
+   "claim_fee": 5000,
+   "due": 2005000
+  }
+ ],
  "values": [
   {
    "claim": 48000,
@@ -794,6 +906,86 @@
    "reserves": 3000000,
    "owed": 3000000,
    "refusal": null
+  },
+  {
+   "why": "an honest winner, short only by the fees",
+   "claim": 5000000,
+   "due": 5000000,
+   "hops": 1,
+   "vault": 4900000,
+   "reserves": 3000000000,
+   "owed": 2000000000,
+   "refusal": null
+  },
+  {
+   "why": "a claim that kept half of it for the winner",
+   "claim": 2510000,
+   "due": 5000000,
+   "hops": 1,
+   "vault": 2500000,
+   "reserves": 3000000000,
+   "owed": 2000000000,
+   "refusal": "vault_below_declared"
+  },
+  {
+   "why": "one sat short of what it should have paid, less a fee",
+   "claim": 2510000,
+   "due": 5000000,
+   "hops": 1,
+   "vault": 4899999,
+   "reserves": 3000000000,
+   "owed": 2000000000,
+   "refusal": "vault_below_declared"
+  },
+  {
+   "why": "made up by a coin the winner added",
+   "claim": 2510000,
+   "due": 5000000,
+   "hops": 1,
+   "vault": 4900000,
+   "reserves": 3000000000,
+   "owed": 2000000000,
+   "refusal": null
+  },
+  {
+   "why": "two spends take two fees",
+   "claim": 2510000,
+   "due": 5000000,
+   "hops": 2,
+   "vault": 4802000,
+   "reserves": 3000000000,
+   "owed": 2000000000,
+   "refusal": null
+  },
+  {
+   "why": "and no more",
+   "claim": 2510000,
+   "due": 5000000,
+   "hops": 2,
+   "vault": 4801999,
+   "reserves": 3000000000,
+   "owed": 2000000000,
+   "refusal": "vault_below_declared"
+  },
+  {
+   "why": "a claim that held more than it had to still moves whole",
+   "claim": 5500000,
+   "due": 5000000,
+   "hops": 1,
+   "vault": 5000000,
+   "reserves": 3000000000,
+   "owed": 2000000000,
+   "refusal": "vault_below_claim"
+  },
+  {
+   "why": "what was paid since is owed on top: the reserves must hold it, whatever the vault holds",
+   "claim": 2510000,
+   "due": 5000000,
+   "hops": 1,
+   "vault": 4900000,
+   "reserves": 3000000000,
+   "owed": 3000000001,
+   "refusal": "reserves_below_obligations"
   }
  ],
  "before_quorum": {

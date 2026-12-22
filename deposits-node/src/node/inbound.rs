@@ -1688,6 +1688,7 @@ impl Node {
         grounds_at: Option<u64>,
     ) -> Result<(), String> {
         let evidence_only = grounds_at.is_some();
+        let mut lapse_stands = false;
         if let Some(f) = self.chain_fault() {
             return Err(format!("{}{}", deposits_core::fraud::NO_VERDICT, f.why));
         }
@@ -2170,6 +2171,7 @@ impl Node {
                 oracle,
                 &authorizer,
             )?;
+            self.nobody_unheard(broadcast).await?;
         }
 
         // WinnerCollateralDeviation's evidence is the on-chain claim TX,
@@ -2221,6 +2223,13 @@ impl Node {
                 answers_readable,
             )
             .map_err(|e| format!("UnauthorizedVaultSpend: {}", e))?;
+            lapse_stands = matches!(
+                &broadcast.proof.evidence,
+                deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { challenge_update: Some(_), .. }
+            );
+        }
+        if lapse_stands {
+            self.nobody_unheard(broadcast).await?;
         }
 
         if matches!(
@@ -2231,6 +2240,17 @@ impl Node {
                 .map_err(|e| format!("WinnerCollateralDeviation: {}", e))?;
         }
         Ok(())
+    }
+
+    /// `broadcast` verifies, and rests on somebody's silence: no verdict while a relay that may hold
+    /// its answer is gone.
+    async fn nobody_unheard(&self, broadcast: &deposits_core::fraud::FraudBroadcast) -> Result<(), String> {
+        let hash = broadcast.proof.proof_hash();
+        let what = super::parked_proofs::parked_name(&broadcast.proof.ledger_id, &hash);
+        match self.unheard(&what).await {
+            Some(why) => Err(format!("{}{why}", deposits_core::fraud::NO_VERDICT)),
+            None => Ok(()),
+        }
     }
 
     /// [`Self::judge_fraud_proof`], of one that came.
@@ -2492,6 +2512,40 @@ impl Node {
             return Judged::Done;
         }
 
+        // Determine last valid sequence from the proof: the fault's
+        //    predecessor wherever the proof names a fault on this ledger,
+        //    never the replica's tip past it (auto_arm also clamps to the
+        //    first update the replica flagged).
+        let replica_tip = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers
+                .get(ledger_id)
+                .map(|arc| arc.read().unwrap().next_sequence().saturating_sub(1))
+                .unwrap_or(0)
+        };
+        let last_valid_seq = match &broadcast.proof.evidence {
+            deposits_core::fraud::FraudEvidence::Equivocation { sequence, .. } => {
+                self.equivocation_last_valid_seq(ledger_id, *sequence, replica_tip)
+            }
+            e => fraud_proof_last_valid_seq(e, ledger_id, replica_tip),
+        };
+
+        // Our own entry on the expiry stands at that very sequence, not armed yet: a second one there
+        // would be ours at one sequence twice. It arms when we have a coin for it. Found out only
+        // after a read of the dispute, for every copy of the proof anyone sent: regtest, December
+        // 2026, ref7 every two to three minutes.
+        if !broadcast.proof.proof_type.is_respectful() {
+            let exact =
+                crate::handler::DepositsHandler::fork_tracking_key(ledger_id, last_valid_seq, &self.node_id);
+            let ours = self.our_fork_kinds(ledger_id);
+            if let super::dispute::ForkChoice::Refuse(why) =
+                super::dispute::fork_for_dispute(&exact, true, &ours)
+            {
+                tracing::info!("Not entering on proof {}: {}", &proof_hash_hex[..16], why);
+                return Judged::Done;
+            }
+        }
+
         // DEP-03 §When the set is final: no dispute of a vault already confiscated, and no second
         // DisputeEnter on a proof a fork of ours already entered and armed on. A re-sent contagion
         // proof made us enter 12bc96d2 at 34763, 10 767 blocks after its confiscation, and that
@@ -2557,24 +2611,6 @@ impl Node {
         // gate is forward-looking. When automation lands, it'll check
         // `proof.proof_type.is_respectful()` here and skip the cascade
         // for the respectful case.
-
-        // 5. Determine last valid sequence from the proof: the fault's
-        //    predecessor wherever the proof names a fault on this ledger,
-        //    never the replica's tip past it (auto_arm also clamps to the
-        //    first update the replica flagged).
-        let replica_tip = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .get(ledger_id)
-                .map(|arc| arc.read().unwrap().next_sequence().saturating_sub(1))
-                .unwrap_or(0)
-        };
-        let last_valid_seq = match &broadcast.proof.evidence {
-            deposits_core::fraud::FraudEvidence::Equivocation { sequence, .. } => {
-                self.equivocation_last_valid_seq(ledger_id, *sequence, replica_tip)
-            }
-            e => fraud_proof_last_valid_seq(e, ledger_id, replica_tip),
-        };
 
         // Our own sweep enters on the expiry, once the wait is over.
         if broadcast.proof.proof_type.is_respectful() && self.expiry_dispute_is_early(ledger_id) {
@@ -2976,6 +3012,8 @@ impl Node {
         // what the fork's own chain credited below the window it starts with
         let mut credits_dropped = original.credits_dropped.clone();
         credits_dropped.retain(|_, seq| *seq <= last_valid_seq);
+        let mut payments_dropped = original.payments_dropped.clone();
+        payments_dropped.retain(|_, (seq, _)| *seq <= last_valid_seq);
         let fork = Ledger {
             state: fork_state,
             protocol: Default::default(),
@@ -2984,6 +3022,7 @@ impl Node {
             created_at: Default::default(),
             pre_quorum_begin: None,
             credits_dropped,
+            payments_dropped,
             verified_checkpoint: Default::default(),
         };
         drop(original);

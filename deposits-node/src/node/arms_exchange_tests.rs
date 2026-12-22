@@ -330,10 +330,10 @@ async fn a_later_round_after_a_flood_counts_every_arm() {
     let until = std::time::Instant::now() + Duration::from_secs(500);
     let (mut arms, mut proposed) = (Vec::new(), None);
     while proposed.is_none() && std::time::Instant::now() < until {
-        // what a node has proposed is kept per process, which here is every node's: one proposes
+        // what a node has proposed it keeps: cleared, so that one proposes
         for i in &others[..if arms.len() == 2 { 1 } else { 2 }] {
             let _ = s.ms[*i].node.drive_rearm(&s.id).await;
-            super::rearm::rearm_done().lock().unwrap().clear();
+            s.ms[*i].node.rearm.forget_proposed();
         }
         if arms.len() < 2 {
             let ups = s.ms[w].node.fetch_dispute_whole(&s.id).await.unwrap();
