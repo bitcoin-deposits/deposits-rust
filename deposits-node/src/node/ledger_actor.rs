@@ -323,6 +323,8 @@ impl LedgerActor {
             }
             return;
         }
+        // verified here, so a judge of this ledger does not verify it again
+        deposits_core::custody::verified(&update);
         // `apply_and_check` runs the state-machine + conformance
         // verifier (witness, reserve sufficiency, preimage match for
         // OnchainFulfill, etc.). Conformance violations are logged

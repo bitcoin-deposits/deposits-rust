@@ -590,6 +590,74 @@ impl Remembered {
     fn reading(&mut self, n: usize) {
         self.room = self.room.max(n.saturating_mul(2));
     }
+
+    /// `keys` all at once: emptied first if they would not fit beside what it holds.
+    fn keep_all(&mut self, keys: &[[u8; 32]]) {
+        self.reading(keys.len());
+        if self.seen.len() + keys.len() > self.room {
+            self.seen.clear();
+        }
+        self.seen.extend(keys.iter().copied());
+    }
+}
+
+/// What [`authentic`] remembers `u` by: the hash of its whole encoding.
+pub fn key_of(u: &SignedLedgerUpdate) -> [u8; 32] {
+    use deposits_protocol::tlv::TlvEncode;
+    bitcoin::hashes::sha256::Hash::hash(&u.tlv_encode()).to_byte_array()
+}
+
+/// `u` was verified by whoever took it in ([`SignedLedgerUpdate::verify_authentic`]), as the
+/// update at sequence `u.sequence_number` of a chain: remember it, so a judge does not verify it
+/// again.
+pub fn verified(u: &SignedLedgerUpdate) {
+    let mut r = remembered();
+    r.reading(u.sequence_number.saturating_add(1).min(usize::MAX as u64) as usize);
+    r.keep(key_of(u));
+}
+
+/// Remember the updates of `keys` as authentic: a replica's, vouched for by its own mark.
+pub fn vouched(keys: &[[u8; 32]]) {
+    remembered().keep_all(keys);
+}
+
+/// Whether the update of `key` is remembered as authentic.
+pub fn is_remembered(key: &[u8; 32]) -> bool {
+    remembered().holds(key)
+}
+
+/// Verify `u` (of key `key`), counted where counting is on ([`count_verifications`]).
+pub fn verify(u: &SignedLedgerUpdate, key: &[u8; 32]) -> bool {
+    if COUNTING.load(std::sync::atomic::Ordering::Relaxed) {
+        *counts().entry(*key).or_default() += 1;
+    }
+    u.verify_authentic().is_ok()
+}
+
+static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn counts() -> std::sync::MutexGuard<'static, HashMap<[u8; 32], usize>> {
+    static IT: std::sync::OnceLock<std::sync::Mutex<HashMap<[u8; 32], usize>>> =
+        std::sync::OnceLock::new();
+    IT.get_or_init(Default::default).lock().unwrap()
+}
+
+/// For tests: count each update's verifications from now on.
+pub fn count_verifications() {
+    COUNTING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For tests: how often the update of `key` was verified since counting began.
+pub fn times_verified(key: &[u8; 32]) -> usize {
+    counts().get(key).copied().unwrap_or(0)
+}
+
+/// For tests: what a restart forgets, of these updates.
+pub fn forget(keys: &[[u8; 32]]) {
+    let mut r = remembered();
+    for k in keys {
+        r.seen.remove(k);
+    }
 }
 
 fn remembered() -> std::sync::MutexGuard<'static, Remembered> {
@@ -600,12 +668,11 @@ fn remembered() -> std::sync::MutexGuard<'static, Remembered> {
 /// Whether `u` is authentic, remembered: a ledger's history is read more than once. By its whole
 /// encoding, since a copy altered in a cosignature keeps its content hash.
 fn authentic(u: &SignedLedgerUpdate) -> bool {
-    use deposits_protocol::tlv::TlvEncode;
-    let key = bitcoin::hashes::sha256::Hash::hash(&u.tlv_encode()).to_byte_array();
+    let key = key_of(u);
     if remembered().holds(&key) {
         return true;
     }
-    let ok = u.verify_authentic().is_ok();
+    let ok = verify(u, &key);
     if ok {
         remembered().keep(key);
     }

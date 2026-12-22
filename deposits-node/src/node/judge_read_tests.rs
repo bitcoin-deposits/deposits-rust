@@ -721,3 +721,77 @@ async fn judge_lacks_vector() {
         assert_eq!(found(&have), c["finds"], "{}", c["name"]);
     }
 }
+
+/// A member verifies what it holds once: a mark beside its log (verified through N, a digest of
+/// the whole encodings) vouches for it after a start. Signet's D: ten minutes of verifying its
+/// replica at the first verdict after each start. A replica changed on disk is verified again,
+/// and what was changed refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_judges_its_replica_without_verifying_it_again() {
+    use deposits_core::custody::{count_verifications, forget, is_remembered, key_of, times_verified};
+    count_verifications();
+    let (s, tx, h) = confiscated(300).await;
+    // the relay's view does not reach the LedgerOpen: the judge reads its own log
+    super::test_net::lose(&s.net.relay, |e| {
+        e.tags.iter().any(|t| t.as_slice() == ["t", "20"])
+    });
+    let m = &s.ms[1];
+    m.keep_only_the_newest(&s.id);
+    let handler = &m.node.handler;
+    let replica = handler.complete_history(&s.id, m.ledger(&s.id).history.clone());
+    assert_eq!(replica[0].sequence_number, 0);
+    let keys: Vec<[u8; 32]> = replica.iter().map(key_of).collect();
+    let mid = keys[replica.len() / 2];
+    let _ = std::fs::remove_file(handler.mark_file(&s.id));
+    // a start, with no mark yet: verified once
+    forget(&keys);
+    let before = times_verified(&mid);
+    assert_eq!(verdict(&s, m, &tx, h).await, Some(true));
+    assert_eq!(times_verified(&mid), before + 1);
+    assert!(handler.mark_file(&s.id).exists());
+    // another start: the mark vouches for it. (A verdict once given is remembered in memory, which a
+    // start forgets: what it reads and checks again is this.)
+    let judged_again = || async {
+        let (updates, _) = m.node.judge_updates(&s.id).await;
+        deposits_core::custody::cosigned(&updates, None).len()
+    };
+    forget(&keys);
+    assert!(judged_again().await > 0);
+    assert_eq!(times_verified(&mid), before + 1, "verified again after a start");
+    // the log changed in one cosignature, which its content hash does not cover (each copy of it
+    // the log holds, or the reader takes a sound one)
+    let log = handler.data_dir.join("ledgers").join(format!("{}.jsonl", s.id));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let at = (replica.iter().find(|u| u.sequence_number > 10 && !u.cosignatures.is_empty()))
+        .expect("an update with cosignatures")
+        .sequence_number;
+    let mut altered = None;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            if v["type"] == "Update" {
+                let mut row = v.clone();
+                row.as_object_mut().unwrap().remove("type");
+                let mut u: deposits_core::SignedLedgerUpdate = serde_json::from_value(row).unwrap();
+                if u.sequence_number == at && !u.cosignatures.is_empty() {
+                    u.cosignatures[0].member_ledger_hash[0] ^= 1;
+                    altered = Some(u.clone());
+                    // the log's own form: its type first
+                    let w = serde_json::to_string(&u).unwrap();
+                    return format!("{{\"type\":\"Update\",{}", &w[1..]);
+                }
+            }
+            l.to_string()
+        })
+        .collect();
+    let altered = altered.expect("an update with cosignatures");
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let back = handler.complete_history(&s.id, m.ledger(&s.id).history.clone());
+    assert!(back.iter().any(|u| key_of(u) == key_of(&altered)), "the changed one is read back");
+    forget(&keys);
+    judged_again().await;
+    assert_eq!(times_verified(&mid), before + 2, "a changed file is verified again");
+    assert!(times_verified(&key_of(&altered)) >= 1);
+    assert!(!is_remembered(&key_of(&altered)), "and what was changed is refused");
+}
