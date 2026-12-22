@@ -275,6 +275,39 @@ pub enum Authority {
     Unjudged(String),
 }
 
+/// What a descriptor may read of the ledger when it is judged (DEP-16 §Value functions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readings {
+    /// Nothing is known here: any reading is no verdict.
+    Unknown,
+    /// A deposit's own descriptor, of the deposit before the operation, at the update's height.
+    /// No ledger records a rolling window, the spending by path or the last credit: reading one is
+    /// no verdict.
+    Deposit {
+        /// In millisatoshis.
+        balance: u64,
+        /// The height of its last authorized operation (DEP-20 §8 signed activity).
+        last_signed_activity: u32,
+        opened_at_block: u32,
+        height: u32,
+    },
+    /// A transfer's release condition: only the height (DEP-09 §Enforcement). Any other reading
+    /// authorizes nothing.
+    Release { height: u32 },
+}
+
+impl Readings {
+    /// What `deposit`'s descriptor reads of it at `height`.
+    pub fn of_deposit(deposit: &crate::types::Deposit, height: u32) -> Self {
+        Readings::Deposit {
+            balance: deposit.balance,
+            last_signed_activity: deposit.last_signed_activity,
+            opened_at_block: deposit.opened_at_block,
+            height,
+        }
+    }
+}
+
 /// Authorization surface for descriptor evaluation. The protocol layer
 /// declares the trait; deposits-core's `Dep16Authorizer` provides the real
 /// impl via the dep-16 calculus (descriptor → typed operation → ledger state
@@ -303,6 +336,17 @@ pub trait Authorizer {
         } else {
             Authority::Denied
         }
+    }
+
+    /// [`Self::judge`] with what the descriptor may read of the ledger.
+    fn judge_reading(
+        &self,
+        descriptor: &str,
+        operation: &crate::messages::LedgerOperation,
+        readings: &Readings,
+    ) -> Authority {
+        let _ = readings;
+        self.judge(descriptor, operation)
     }
 
     /// Parse-check a descriptor string, returning `None` if parseable and

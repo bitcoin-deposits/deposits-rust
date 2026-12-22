@@ -5,7 +5,7 @@
 use deposits_core::dep16::Dep16Authorizer;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::TlvDecode;
-use deposits_protocol::types::Authority;
+use deposits_protocol::types::{Authority, Readings};
 use deposits_protocol::Authorizer;
 
 #[test]
@@ -38,12 +38,32 @@ fn witness_binding_vector() {
         };
         let op =
             LedgerOperation::tlv_decode(&hex::decode(text_of(&c["operation"])).unwrap()).unwrap();
-        let got = judge.judge(&descriptor, &op);
-        let want = c["authorized"].as_bool().unwrap();
-        if (got == Authority::Granted) != want || matches!(got, Authority::Unjudged(_)) {
+        // What the descriptor reads: the case's state, else nothing in the deposit at height 100.
+        let n = |k: &str, d: u64| c["state"].get(k).and_then(|v| v.as_u64()).unwrap_or(d);
+        let height = n("height", 100) as u32;
+        let readings = match c["kind"].as_str() {
+            Some("release") => Readings::Release { height },
+            _ => Readings::Deposit {
+                balance: n("balance", 0),
+                last_signed_activity: n("last_signed_activity", 0) as u32,
+                opened_at_block: n("opened_at_block", 0) as u32,
+                height,
+            },
+        };
+        let got = judge.judge_reading(&descriptor, &op, &readings);
+        let want = match &c["authorized"] {
+            serde_json::Value::String(s) if s == "unjudged" => {
+                matches!(got, Authority::Unjudged(_))
+            }
+            w => {
+                w.as_bool().unwrap() == (got == Authority::Granted)
+                    && !matches!(got, Authority::Unjudged(_))
+            }
+        };
+        if !want {
             wrong.push(format!(
-                "{}: want {want}, got {got:?}: {descriptor:.600}",
-                c["name"]
+                "{}: want {}, got {got:?}: {descriptor:.600}",
+                c["name"], c["authorized"]
             ));
         }
     }

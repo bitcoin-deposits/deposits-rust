@@ -67,13 +67,22 @@ pub fn capability_set_to_wire_strings(
 /// want real crypto can substitute a mock.
 pub use miniscript::calculus::{EcdsaVerifier, SchnorrVerifier, Signature, Verifier};
 
-/// What the evaluator reads of the ledger. No reading is recorded here yet: each answers zero and is
-/// remembered, and an evaluation that made one is no verdict ([`ProtocolLedgerState::unread`]). Each
-/// used to panic, so the first withdrawal from a deposit that has such a descriptor ended every node
-/// that looked at it.
-#[derive(Default)]
+/// What the evaluator reads of the ledger: what [`Readings`] holds. Any other reading answers zero
+/// and is remembered: one that no ledger records makes the evaluation no verdict
+/// ([`ProtocolLedgerState::unread`]); in a release condition, any but the height authorizes nothing
+/// ([`ProtocolLedgerState::refused`], DEP-09 §Enforcement).
+///
+/// [`Readings`]: deposits_protocol::types::Readings
 pub struct ProtocolLedgerState {
+    readings: deposits_protocol::types::Readings,
     unread: std::cell::Cell<Option<&'static str>>,
+    refused: std::cell::Cell<bool>,
+}
+
+impl Default for ProtocolLedgerState {
+    fn default() -> Self {
+        Self::of(&deposits_protocol::types::Readings::Unknown)
+    }
 }
 
 impl ProtocolLedgerState {
@@ -81,29 +90,67 @@ impl ProtocolLedgerState {
         Self::default()
     }
 
+    pub fn of(readings: &deposits_protocol::types::Readings) -> Self {
+        Self {
+            readings: *readings,
+            unread: std::cell::Cell::new(None),
+            refused: std::cell::Cell::new(false),
+        }
+    }
+
     /// What the evaluation asked for that is not recorded, if anything.
     pub fn unread(&self) -> Option<&'static str> {
         self.unread.get()
     }
 
+    /// Whether a release condition read more than the height.
+    pub fn refused(&self) -> bool {
+        self.refused.get()
+    }
+
     fn missing(&self, what: &'static str) -> i128 {
-        self.unread.set(Some(what));
+        use deposits_protocol::types::Readings;
+        match self.readings {
+            Readings::Release { .. } => self.refused.set(true),
+            _ => {
+                if self.unread.get().is_none() {
+                    self.unread.set(Some(what))
+                }
+            }
+        }
         0
+    }
+
+    /// The deposit's reading `f`, or a reading of `what` that is not there.
+    fn deposit(&self, what: &'static str, f: impl Fn(u64, u32, u32, u32) -> i128) -> i128 {
+        match self.readings {
+            deposits_protocol::types::Readings::Deposit {
+                balance,
+                last_signed_activity,
+                opened_at_block,
+                height,
+            } => f(balance, last_signed_activity, opened_at_block, height),
+            _ => self.missing(what),
+        }
     }
 }
 
 impl LedgerState for ProtocolLedgerState {
     fn blocks_since_activity(&self) -> i128 {
-        self.missing("the deposit's last activity")
+        self.deposit("the deposit's last activity", |_, activity, _, h| {
+            h.saturating_sub(activity) as i128
+        })
     }
     fn blocks_since_open(&self) -> i128 {
-        self.missing("the deposit's age")
+        self.deposit("the deposit's age", |_, _, open, h| {
+            h.saturating_sub(open) as i128
+        })
     }
     fn blocks_since_received(&self) -> i128 {
         self.missing("the deposit's last credit")
     }
     fn balance(&self) -> i128 {
-        self.missing("the balance")
+        self.deposit("the balance", |balance, _, _, _| balance as i128)
     }
     fn rolling_window(&self, _field: &str, _period: i128) -> i128 {
         self.missing("a rolling window")
@@ -112,7 +159,11 @@ impl LedgerState for ProtocolLedgerState {
         self.missing("the spending by path")
     }
     fn current_height(&self) -> i128 {
-        self.missing("the height")
+        use deposits_protocol::types::Readings;
+        match self.readings {
+            Readings::Deposit { height, .. } | Readings::Release { height } => height as i128,
+            Readings::Unknown => self.missing("the height"),
+        }
     }
 }
 

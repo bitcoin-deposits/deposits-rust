@@ -871,12 +871,13 @@ fn dormancy_notice_blocks_default() -> u32 {
 fn witness_refusal(
     authorizer: &impl crate::types::Authorizer,
     descriptor: &str,
+    readings: &crate::types::Readings,
     op: &crate::messages::LedgerOperation,
     operation: &'static str,
     detail: &str,
 ) -> Option<ConformanceViolation> {
     use crate::types::Authority;
-    match authorizer.judge(descriptor, op) {
+    match authorizer.judge_reading(descriptor, op, readings) {
         Authority::Granted => None,
         Authority::Denied => Some(ConformanceViolation::InvalidWitness {
             operation,
@@ -2676,7 +2677,12 @@ impl LedgerState {
             ..apply_ctx()
         };
         let next = with_apply_ctx(ctx, || self.apply(operation))?;
-        let violations = next.check_conformance(operation, &self.before(operation), authorizer, current_height);
+        let violations = next.check_conformance(
+            operation,
+            &self.before(operation),
+            authorizer,
+            current_height,
+        );
         Ok((next, violations))
     }
 
@@ -3105,7 +3111,12 @@ impl LedgerState {
             hash: [0u8; 32],
         };
         match with_apply_ctx(ctx, || self.apply(operation)) {
-            Ok(next) => next.check_conformance(operation, &self.before(operation), authorizer, current_height),
+            Ok(next) => next.check_conformance(
+                operation,
+                &self.before(operation),
+                authorizer,
+                current_height,
+            ),
             Err(e) => vec![ConformanceViolation::StateMachineRejected {
                 detail: format!("{:?}", e),
             }],
@@ -3186,7 +3197,10 @@ impl LedgerState {
         if let Some(detail) = authorizer.validate_descriptor(descriptor) {
             why.push(ConformanceViolation::UnparseableDescriptor { operation, detail });
         }
-        let caps = self.quorum_members.iter().filter_map(|m| m.max_descriptor_bytes);
+        let caps = self
+            .quorum_members
+            .iter()
+            .filter_map(|m| m.max_descriptor_bytes);
         if let Some(max) = caps.min().filter(|max| descriptor.len() as u32 > *max) {
             why.push(ConformanceViolation::DescriptorTooLarge {
                 actual: descriptor.len(),
@@ -3466,8 +3480,7 @@ impl LedgerState {
                     violations.push(ConformanceViolation::UnknownRuleset {
                         name: new_protocol_version.clone(),
                     });
-                } else if reserves_family(new_protocol_version)
-                    != reserves_family(&before.ruleset)
+                } else if reserves_family(new_protocol_version) != reserves_family(&before.ruleset)
                 {
                     violations.push(ConformanceViolation::RulesetFamilyMismatch {
                         from: before.ruleset.clone(),
@@ -3480,11 +3493,8 @@ impl LedgerState {
                         .iter()
                         .map(|m| m.supported_rulesets.clone())
                         .collect();
-                    if upgrade_verdict(
-                        &before.ruleset,
-                        new_protocol_version,
-                        &declarations,
-                    ) == RulesetVerdict::Unsupported
+                    if upgrade_verdict(&before.ruleset, new_protocol_version, &declarations)
+                        == RulesetVerdict::Unsupported
                     {
                         violations.push(ConformanceViolation::RulesetUnsupportedByMember {
                             ruleset: new_protocol_version.clone(),
@@ -3499,12 +3509,21 @@ impl LedgerState {
         // message is the dep-17 operation preimage (built from op_type + args + nonce +
         // expiry + deposit_id), not a per-op signing-helper digest — replay protection
         // binds to the full op shape.
+        // DEP-16 §Value functions: what a deposit's descriptor reads is the deposit before the
+        // operation, at the update's height.
+        let deposit_readings = before
+            .deposit
+            .as_ref()
+            .map_or(crate::types::Readings::Unknown, |d| {
+                crate::types::Readings::of_deposit(d, current_height)
+            });
         match operation {
             LedgerOperation::InvoiceLock { deposit_id, .. } => {
                 if let Some(deposit) = self.deposits.get(deposit_id) {
                     violations.extend(witness_refusal(
                         authorizer,
                         &deposit.descriptor,
+                        &deposit_readings,
                         operation,
                         "InvoiceLock",
                         "witness does not satisfy deposit descriptor",
@@ -3534,6 +3553,7 @@ impl LedgerState {
                     violations.extend(witness_refusal(
                         authorizer,
                         &deposit.descriptor,
+                        &deposit_readings,
                         operation,
                         "OnchainLock",
                         "witness does not satisfy deposit descriptor",
@@ -3550,6 +3570,7 @@ impl LedgerState {
                     violations.extend(witness_refusal(
                         authorizer,
                         &deposit.descriptor,
+                        &deposit_readings,
                         operation,
                         "TransferLock",
                         "witness does not satisfy source deposit descriptor",
@@ -3572,6 +3593,9 @@ impl LedgerState {
                         violations.extend(witness_refusal(
                             authorizer,
                             &pending.completion_script,
+                            &crate::types::Readings::Release {
+                                height: current_height,
+                            },
                             operation,
                             "TransferComplete",
                             "script_witness does not satisfy lock's completion_script",
@@ -3586,6 +3610,7 @@ impl LedgerState {
                     violations.extend(witness_refusal(
                         authorizer,
                         &deposit.descriptor,
+                        &deposit_readings,
                         operation,
                         if matches!(operation, LedgerOperation::ExitRequest { .. }) {
                             "ExitRequest"
@@ -3610,6 +3635,7 @@ impl LedgerState {
                         violations.extend(witness_refusal(
                             authorizer,
                             &old_deposit.descriptor,
+                            &deposit_readings,
                             operation,
                             "DepositKeyRotate",
                             "witness does not satisfy old deposit descriptor",
@@ -3701,10 +3727,7 @@ impl LedgerState {
                     commitment,
                     ..
                 } => obligations.push((*source_deposit_id, commitment, "TransferLock")),
-                Op::TransferFail {
-                    commitment,
-                    ..
-                } => {
+                Op::TransferFail { commitment, .. } => {
                     if let Some(pt) = &before.transfer {
                         obligations.push((pt.source_deposit_id, commitment, "TransferFail"));
                     }

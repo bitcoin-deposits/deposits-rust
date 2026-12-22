@@ -21,8 +21,8 @@
 
 use bitcoin::PublicKey;
 use deposits_protocol::messages::LedgerOperation;
-use deposits_protocol::types::Authority;
 use deposits_protocol::types::DescriptorWitness;
+use deposits_protocol::types::{Authority, Readings};
 use deposits_protocol::Authorizer;
 
 use super::{
@@ -58,7 +58,16 @@ impl Authorizer for Dep16Authorizer {
     }
 
     fn judge(&self, descriptor: &str, operation: &LedgerOperation) -> Authority {
-        contained(|| authorize_inner(&self.verifier, descriptor, operation))
+        self.judge_reading(descriptor, operation, &Readings::Unknown)
+    }
+
+    fn judge_reading(
+        &self,
+        descriptor: &str,
+        operation: &LedgerOperation,
+        readings: &Readings,
+    ) -> Authority {
+        contained(|| authorize_inner(&self.verifier, descriptor, operation, readings))
     }
 
     fn validate_descriptor(&self, descriptor: &str) -> Option<String> {
@@ -130,12 +139,16 @@ fn verdict(
     op: &OperationData<PublicKey>,
     witness: &Dep16Witness<PublicKey>,
     verifier: &EcdsaVerifier,
+    readings: &Readings,
 ) -> Option<Authority> {
-    let state = super::ProtocolLedgerState::empty();
+    let state = super::ProtocolLedgerState::of(readings);
     let result = super::arity::evaluate(d, op, &state, witness, verifier);
+    if state.refused() {
+        return Some(Authority::Denied);
+    }
     if let Some(what) = state.unread() {
         return Some(Authority::Unjudged(format!(
-            "the descriptor reads {what}, which this node does not record"
+            "the descriptor reads {what}, which no ledger records"
         )));
     }
     Some(if result.ok()? {
@@ -172,7 +185,7 @@ fn authorize_receive_inner(
         }
         witness = witness.with_signature(key, Dep16Signature(sig_bytes));
     }
-    verdict(&d, &op, &witness, verifier)
+    verdict(&d, &op, &witness, verifier, &Readings::Unknown)
 }
 
 /// The actual authorization logic, factored out so the trait method can `unwrap_or(false)`
@@ -183,6 +196,7 @@ fn authorize_inner(
     verifier: &EcdsaVerifier,
     descriptor: &str,
     operation: &LedgerOperation,
+    readings: &Readings,
 ) -> Option<Authority> {
     // 1. Parse descriptor as dep-16 source.
     let d = miniscript::calculus::parse::<PublicKey>(descriptor).ok()?;
@@ -201,7 +215,7 @@ fn authorize_inner(
     let dep16_witness = stack_to_keyed(verifier, &d, &byte_witness.stack, &preimage)?;
 
     // 5. Evaluate.
-    verdict(&d, &dep16_op, &dep16_witness, verifier)
+    verdict(&d, &dep16_op, &dep16_witness, verifier, readings)
 }
 
 /// Pull the `witness` (or `script_witness`) field out of a `LedgerOperation` variant.
@@ -363,6 +377,35 @@ impl Targets {
             _ => {}
         }
     }
+}
+
+/// Whether `d` has a `pk_h` no witness can satisfy: its hash, a literal or a name bound to one, is
+/// not the hash160 of a key that a `pk`, `pk_any` or `multi` of `d` names, nor of `tr`'s internal
+/// key (DEP-16 §The stack: a `pk_h` is satisfied only by the signature of a key another obligation
+/// names). One whose hash is computed is not judged here.
+pub(crate) fn keyless_pk_h(d: &Descriptor<PublicKey>) -> bool {
+    use bitcoin::hashes::Hash;
+    let keys = Targets::of(d).keys;
+    let mut keyless = false;
+    if let Some(body) = d.body() {
+        walk_obligations(body, &mut |o| {
+            if let Obligation::PkH(v) = o {
+                let value = match v {
+                    VTerm::Lit(v) => Some(v),
+                    VTerm::Var(name) => d.constants.get(name),
+                    VTerm::Op(..) => None,
+                };
+                let named =
+                    |h: &[u8; 20]| keys.iter().any(|k| k.pubkey_hash().to_byte_array() == *h);
+                match value {
+                    None => {}
+                    Some(Value::Hash(HashValue::Hash160(h))) if named(h) => {}
+                    Some(_) => keyless = true,
+                }
+            }
+        });
+    }
+    keyless
 }
 
 /// Visit every `Prove(obligation)` leaf in a body term.
@@ -839,7 +882,7 @@ mod unjudged_tests {
                 parsed += usize::from(super::super::parse::<PublicKey>(&d).is_ok());
                 match auth.judge(&d, &op) {
                     Authority::Unjudged(why) => {
-                        assert!(why.contains("does not record"), "{d}: {why}");
+                        assert!(why.contains("no ledger records"), "{d}: {why}");
                         unjudged += 1;
                     }
                     Authority::Granted => assert!(!d.contains("pk("), "{d}"),
