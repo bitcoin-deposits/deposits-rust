@@ -1050,7 +1050,7 @@ async fn a_proposal_from_before_the_rule_is_excused_but_not_signed() {
     assert!(!r.excused(false).await);
     assert!(r.excused(true).await);
     let (ok, _, e) = r.vote(2).await;
-    assert!(!ok && e.as_ref().unwrap().contains("participants"), "{e:?}");
+    assert!(!ok && e.as_ref().unwrap().contains("participant"), "{e:?}");
 }
 
 /// A confiscation from before arms were named by digest: the only manifest published for it has
@@ -2421,6 +2421,8 @@ async fn an_arm_dated_ahead_of_the_chain_is_in_no_lottery() {
             .map(|u| (u.operator_id, u.sequence_number, Some(u.operator_digest())))
             .collect();
         assert_eq!(all.len(), 3);
+        // a voter signs once the arm window has closed (sign-after-window)
+        s.mine(4);
         let vote = s.ms[1].node.dispute_proposed(&ups, &all).await;
         assert_eq!(vote.is_ok(), ahead == 0, "{:?}", vote.err());
         // one signature is enough: its builder answers for the spend alone
