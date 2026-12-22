@@ -626,6 +626,122 @@ async fn a_winner_owes_what_is_beneath_the_arms_its_lottery_counted() {
     assert_eq!(records(&[gapped]), Ok((0, 1)), "it reaches no entry");
 }
 
+/// Decision 51 (proposal 2026-12-22, `A record kept back beneath a counted arm`): an armer whose arm the
+/// lottery counts records a payment on its fork BETWEEN its entry and its arm -- to the operator's own
+/// signed offer address, so it costs only fees -- publishes the entry and the arm, and KEEPS THE RECORD
+/// BACK. While it is withheld the winner follows the arm to a gap and sees nothing beneath it: no duty
+/// AND no note, so it keeps no room and credits nothing. Once the residue is due the armer publishes the
+/// record, and the very same read makes it an owed duty -- a debt the winner never had a chance to see.
+/// Because the residue deadline is fixed (`residue_due`, no "first sight") and a gap yields "nothing
+/// owed", an honest winner is convicted. Unlike the gap case in the test above, which removes the ENTRY
+/// and still finds the record UPDATE present on the fork (noted (0, 1)), withholding the RECORD leaves
+/// (0, 0): the winner is given no signal at all -- the point this test pins.
+///
+/// This convicts an honest winner today. It MUST FLIP once the user rules on decision 51 (part 1: the
+/// winner's time runs from a judge's first sight of the record; part 2: an arm whose chain cannot be
+/// followed is no verdict and the winner keeps room). The cure is not built here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_kept_back_beneath_a_counted_arm_convicts_the_winner() {
+    use deposits_core::tapscript_reserves::{build_claim_body, LotteryParticipant};
+    use deposits_core::SignedLedgerUpdate;
+    let w = World::owing(4, OWED, 49_000_000, &[], |_| Vec::new()).await;
+    let history = w.w.ledger(&w.id).history;
+    let is_enter = |u: &&SignedLedgerUpdate| {
+        matches!(
+            LedgerOperation::tlv_decode(&u.message),
+            Ok(LedgerOperation::DisputeEnter { .. })
+        )
+    };
+    let enter = history.iter().find(is_enter).unwrap();
+    let enter_op = LedgerOperation::tlv_decode(&enter.message).unwrap();
+    let json = b"{\"a\":\"payment\"}".to_vec();
+    let arm = LedgerOperation::DisputeArmed {
+        armed_block: 1802,
+        commitment_hash: [2u8; 20],
+        target_reserves: "t".into(),
+        replacement_collateral: None,
+        rearm_round: None,
+    };
+    // member 0's true fork: DisputeEnter -> ObligationRecord -> DisputeArmed, each chaining to the last.
+    let mut c = w.chain.clone();
+    c.updates.retain(|u| u.sequence_number < enter.sequence_number);
+    let from = c.updates.len();
+    c.push(&w.ms[0].kp, enter_op.clone(), 1800, &[]);
+    let record = LedgerOperation::ObligationRecord {
+        source_notice_update: None,
+        source_qb_update: None,
+        uncredited_proof: Some(json.clone()),
+    };
+    c.push(&w.ms[0].kp, record, 1800, &[]);
+    c.push(&w.ms[0].kp, arm, 1802, &[]);
+    let full = c.updates.split_off(from); // [entry, record, arm]
+    // What the armer publishes while it keeps the record back: entry and arm only. The arm's
+    // previous_hash still names the withheld record, so the chain from the arm leads to a gap.
+    let withheld: Vec<SignedLedgerUpdate> = vec![full[0].clone(), full[2].clone()];
+    // The winner (1) drew commitment 2, member 0's.
+    let drew = [(&w.w.kp, 1), (&w.ms[0].kp, 2), (&w.ms[1].kp, 3)]
+        .map(|(k, co)| LotteryParticipant::new(k.x_only_public_key().0, [co; 20], String::new()));
+    let leaf = build_claim_body(&drew);
+    let mut claim = w
+        .net
+        .chain
+        .confirmed()
+        .into_iter()
+        .find(|(t, _)| t.compute_txid() == w.claim.txid)
+        .unwrap()
+        .0;
+    claim.input[0].witness =
+        bitcoin::Witness::from_slice(&[&[7; 64][..], leaf.as_bytes(), &[0xc0; 33][..]]);
+    claim.lock_time = bitcoin::absolute::LockTime::from_consensus(7);
+    let mut acquire = history
+        .iter()
+        .rfind(|u| {
+            u.sequence_number > enter.sequence_number
+                && matches!(
+                    LedgerOperation::tlv_decode(&u.message),
+                    Ok(LedgerOperation::DisputeAcquire { .. })
+                )
+        })
+        .unwrap()
+        .clone();
+    let Ok(LedgerOperation::DisputeAcquire {
+        new_custodian,
+        new_reserves_address,
+        confiscation_txid,
+        ..
+    }) = LedgerOperation::tlv_decode(&acquire.message)
+    else {
+        unreachable!()
+    };
+    acquire.message = LedgerOperation::DisputeAcquire {
+        new_custodian,
+        claim_txid: *claim.compute_txid().as_ref(),
+        new_reserves_address,
+        confiscation_txid,
+    }
+    .tlv_encode();
+    w.net.chain.confirm(claim);
+    let records = |forks: &[SignedLedgerUpdate]| {
+        w.w.node
+            .payment_records(&history, &acquire, forks)
+            .map(|(duty, noted)| (duty.len(), noted.len()))
+    };
+    // While the record is withheld: the winner sees no duty AND no note. It keeps no room.
+    assert_eq!(
+        records(&withheld),
+        Ok((0, 0)),
+        "a withheld record leaves no note: the winner is given no signal and keeps no room"
+    );
+    // Once the armer publishes the record, the same read makes it an owed duty -- the debt the honest
+    // winner is convicted of not crediting, though nothing let it see the record before its deadline.
+    assert_eq!(
+        records(&full),
+        Ok((1, 0)),
+        "the published record becomes an owed duty against the winner"
+    );
+}
+
+
 /// What only an arm the claim does not name has on record is no duty. The depositor of that payment did
 /// nothing wrong, and our own winner credits it (DEP-06 §Residue).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
