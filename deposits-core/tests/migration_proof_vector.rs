@@ -70,7 +70,6 @@ fn migration_proof_matches_cl() {
                 let js = &line[w[0].len() + 1..line.find(" verdict ").unwrap_or(line.len())];
                 let b: FraudBroadcast = serde_json::from_str(js).unwrap();
                 assert!(!b.proof.requires_embedding());
-                b.verify_chain_structure().unwrap();
                 if w[0] == "forged" {
                     let oracle = common::Chain(&blocks, output.clone());
                     let v = verify_uncredited_migration(&b.proof, &history, &oracle, &sources(&kv));

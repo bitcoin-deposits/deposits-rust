@@ -221,7 +221,9 @@ impl crate::node::Node {
             });
             let mut due = Vec::new();
             for a in held.values_mut() {
-                if a.tried != Some(tip) && (a.mine || tip >= a.until) {
+                // one verified beside the loop is judged when that is done
+                let due_now = a.mine || (tip >= a.until && !self.is_aside(&a.broadcast));
+                if a.tried != Some(tip) && due_now {
                     a.tried = Some(tip);
                     due.push(a.clone());
                 }
@@ -239,7 +241,15 @@ impl crate::node::Node {
                     event_id: key.clone(),
                     sender: String::new(),
                 };
-                let judged = self.judge_fraud_proof(held).await;
+                let judging = self.judge_fraud_proof(held.clone());
+                let Ok(judged) = tokio::time::timeout(self.in_loop(), judging).await else {
+                    self.judge_aside(held);
+                    self.with_accusations(|held| {
+                        let a = held.get_mut(&key);
+                        ((), a.map(|a| a.tried = None).is_some())
+                    });
+                    continue;
+                };
                 self.with_accusations(|held| match judged {
                     Judged::Refused => ((), held.remove(&key).is_some()),
                     _ => {

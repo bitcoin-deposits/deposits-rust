@@ -12,7 +12,7 @@
 //! The trait takes a 32-byte digest, not a payload. Two reasons:
 //!
 //! 1. Existing call sites already compute their own domain-separated digests
-//!    (BIP-340 tagged hashes for `invoice_cosign_signing_message`,
+//!    (BIP-340 tagged hashes for `invoice_cosign_digest`,
 //!    `sha256("DEPOSIT_GUARANTEE:…")` and so on). Phase-2 keeps the contract
 //!    the same so the refactor in phase-3 is mechanical.
 //! 2. The `purpose` field on [`SignContext`] still travels alongside the
@@ -84,7 +84,7 @@ pub enum SigPurpose {
     /// Used for `content_hash` signing on ledger updates.
     Bip340Untagged,
 
-    /// BIP-340 with the `invoice_cosign_signing_message` tagged hash.
+    /// BIP-340 with the `invoice_cosign_digest` tagged hash.
     /// Caller has already applied the tag.
     InvoiceCosign,
 

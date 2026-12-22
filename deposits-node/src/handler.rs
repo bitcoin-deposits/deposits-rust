@@ -1509,6 +1509,7 @@ impl DepositsHandler {
             created_at,
             pre_quorum_begin: None,
             credits_dropped: Default::default(),
+            payments_dropped: Default::default(),
             verified_checkpoint: Default::default(),
         };
 
@@ -3117,6 +3118,20 @@ impl DepositsHandler {
         let mut next = self.persisted_next_seq.lock().unwrap();
         let entry = next.entry(ledger_id.to_string()).or_insert(next_seq);
         *entry = (*entry).max(next_seq);
+    }
+
+    /// Hold `ledger_id` no more, in memory or on disk.
+    pub(crate) fn forget_ledger(&self, ledger_id: &str) {
+        self.ledgers.lock().unwrap().remove(ledger_id);
+        self.forget_persisted(ledger_id);
+        self.spend_answers.lock().unwrap().remove(ledger_id);
+        self.last_file_modtimes.lock().unwrap().remove(ledger_id);
+        self.appends_since_compaction.lock().unwrap().remove(ledger_id);
+        self.since_state_row.lock().unwrap().remove(ledger_id);
+        self.damaged_ledgers.lock().unwrap().remove(ledger_id);
+        let dir = self.data_dir.join("ledgers");
+        let _ = fs::remove_file(dir.join(format!("{ledger_id}.jsonl")));
+        let _ = fs::remove_file(Self::checkpoint_path(&dir, ledger_id));
     }
 
     /// Forget what was written for `ledger_id`, so its next persist rewrites

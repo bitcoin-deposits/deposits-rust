@@ -1346,6 +1346,7 @@ impl Node {
             None => self
                 .fault_evidence(&request.ledger_id)
                 .await
+                .map_err(|why| format!("{}{why}", deposits_core::fraud::NO_VERDICT))?
                 .ok_or(
                     "no kind:9101 fraud broadcast, or fork-branch QuorumExpired / equivocation / \
                      non-conforming-cosignature / non-conforming-update evidence for this ledger",

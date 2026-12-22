@@ -570,6 +570,13 @@ pub(crate) fn lose(url: &str, gone: impl Fn(&nostr_sdk::Event) -> bool) {
     store.lock().unwrap().retain(|e| !gone(e));
 }
 
+/// How many events the relay at `url` holds. A node sends without waiting for the relay's word.
+pub(crate) fn held(url: &str) -> usize {
+    let store = stores().lock().unwrap().get(url).unwrap().clone();
+    let n = store.lock().unwrap().len();
+    n
+}
+
 /// Have the relay at `url` hold `events` too, as if published while nobody listened.
 pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
     let store = stores().lock().unwrap().get(url).unwrap().clone();
@@ -853,6 +860,56 @@ async fn spawn_relay_full(
     url
 }
 
+/// A relay that does not finish: a proxy before `relay` that keeps back the end ("EOSE") of as many
+/// answers about `kinds` as it is told to.
+pub(crate) async fn unfinishing(relay: &str, kinds: &'static [u16]) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let to = relay.to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let keep_back = std::sync::Arc::new(AtomicUsize::new(0));
+    let left = keep_back.clone();
+    let of = kinds;
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (to, left) = (to.clone(), left.clone());
+            tokio::spawn(async move {
+                let a = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let (b, _) = tokio_tungstenite::connect_async(to).await.unwrap();
+                let ((mut a_out, mut a_in), (mut b_out, mut b_in)) = (a.split(), b.split());
+                let mut histories = std::collections::HashSet::new();
+                loop {
+                    tokio::select! {
+                        m = a_in.next() => {
+                            let Some(Ok(m)) = m else { return };
+                            if let Ok(serde_json::Value::Array(v)) = serde_json::from_str(m.to_text().unwrap_or("")) {
+                                let asked = v.get(2).map(|f| f["kinds"].to_string()).unwrap_or_default();
+                                if v[0] == "REQ" && of.iter().any(|k| asked == format!("[{k}]")) {
+                                    histories.insert(v[1].to_string());
+                                }
+                            }
+                            if b_out.send(m).await.is_err() { return }
+                        }
+                        m = b_in.next() => {
+                            let Some(Ok(m)) = m else { return };
+                            if let Ok(serde_json::Value::Array(v)) = serde_json::from_str(m.to_text().unwrap_or("")) {
+                                let less = |n: usize| n.checked_sub(1);
+                                if v[0] == "EOSE" && histories.contains(&v[1].to_string())
+                                    && left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, less).is_ok() {
+                                    continue;
+                                }
+                            }
+                            if a_out.send(m).await.is_err() { return }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (url, keep_back)
+}
+
 /// One relay and one chain, and the nodes on them.
 pub(crate) struct TestNet {
     pub relay: String,
@@ -988,6 +1045,7 @@ impl TestNet {
         std::fs::create_dir_all(&config.data_dir).unwrap();
         let secret = crate::node_cli::derive_operator_secret(&config.seed, config.network).unwrap();
         let node = Arc::new(Node::new(config).await.unwrap());
+        let _ = node.me.set(Arc::downgrade(&node));
         node.wallet.fetch_block_info().unwrap();
         TestNode {
             kp: Keypair::from_secret_key(&Secp256k1::new(), &secret),

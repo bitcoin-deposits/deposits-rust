@@ -332,6 +332,62 @@ impl Node {
         }
     }
 
+    /// To the worker that does all that is asked about a ledger, one after the other; what a consent
+    /// request has to read is read before its turn.
+    pub(crate) fn to_ledger_worker(self: &Arc<Self>, request: crate::nostr::LedgerRequest) {
+        // A question that only reads has one worker of its own, for all ledgers: behind a ledger's
+        // requests a balance waited out every cosign round before it, 30 s when a member was gone,
+        // and one at a time it costs a flood of them no more.
+        let lid = if Self::is_question(&request.action) {
+            QUESTIONS_WORKER.to_string()
+        } else {
+            self.worker_key(&request.ledger_id)
+        };
+        let mut workers = self.ledger_workers.lock().unwrap();
+        let tx = workers.entry(lid.clone()).or_insert_with(|| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::nostr::LedgerRequest>();
+            let node = Arc::clone(self);
+            let lid_for_task = lid.clone();
+            tokio::spawn(async move {
+                while let Some(req) = rx.recv().await {
+                    let action = req.action.clone();
+                    let event_id = req.event_id.clone();
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        node.handle_ledger_request(req),
+                    ).await {
+                        Ok(()) => {},
+                        Err(_) => {
+                            tracing::warn!(
+                                "Request timed out after 30s: ledger={}... action={}, event={}...",
+                                &lid_for_task[..16.min(lid_for_task.len())],
+                                action, &event_id[..16.min(event_id.len())]
+                            );
+                        }
+                    }
+                }
+                tracing::info!("Per-ledger worker exiting for {}...", &lid_for_task[..16.min(lid_for_task.len())]);
+            });
+            tx
+        });
+        if request.action == "consent_request" {
+            // Every winner asks us at a ledger of ours, so one worker's queue held them all behind
+            // the first that had a deep ledger to read.
+            let (node, tx) = (Arc::clone(self), tx.clone());
+            tokio::spawn(async move {
+                node.follow_asker(&request).await;
+                let _ = tx.send(request);
+            });
+        } else if let Err(e) = tx.send(request) {
+            tracing::warn!(
+                "Per-ledger worker channel closed for {}...: {}",
+                &lid[..16.min(lid.len())],
+                e
+            );
+            workers.remove(&lid);
+        }
+    }
+
     /// Start listening for messages
     pub async fn start(&self) -> Result<(), Error> {
         self.nostr.start_listening().await?;
@@ -377,6 +433,12 @@ impl Node {
                 tracing::info!("Seeded {} ledgers for background catch-up", stale.len());
             }
         }
+
+        self.load_proof_visitors();
+        self.parked_fraud_proofs
+            .lock()
+            .unwrap()
+            .note_members(self.cosigned_replicas(), None);
 
         // Set up per-ledger filters for polling and interested ledger set
         if !ledger_ids.is_empty() {
@@ -932,6 +994,11 @@ impl Node {
     /// [`Self::reimport_joined_ledger`]; with `in_turn`, a deep walk waits its turn (the background
     /// catch-up: someone waits for every other caller's).
     async fn catch_up_joined_ledger(&self, ledger_id: &str, in_turn: bool) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            let slow = *self.slow_reads.lock().unwrap();
+            tokio::time::sleep(slow.unwrap_or_default()).await;
+        }
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use deposits_core::messages::LedgerOperation;
         use deposits_core::validation::LedgerExport;
@@ -1746,6 +1813,60 @@ impl Node {
         Ok(self.handler.adopt_owned_updates(ledger_id, all_fetched))
     }
 
+    /// The watches, untimed and each one pass at a time, in tasks of their own: an answer to a spend
+    /// challenge has a deadline, the vault watch reads blocks and may wait long on a chain that does
+    /// not answer, and the other two read ledgers we do not hold, as long as others made them.
+    pub(crate) fn drive_watches(self: &Arc<Self>) {
+        let node = Arc::clone(self);
+        self.one_at_a_time(0, async move {
+            // First: the watch may wait long on a chain that does not answer.
+            node.answer_spend_challenges().await;
+            node.note_relays_gone().await;
+            node.weed_outbox().await;
+        });
+        let node = Arc::clone(self);
+        self.one_at_a_time(1, async move { node.drive_vault_watch().await });
+        let node = Arc::clone(self);
+        self.one_at_a_time(2, async move {
+            node.drive_migration_watch().await;
+            node.drive_obligation_watch().await;
+        });
+        // Behind the watches it waited many minutes for its turn on a node with long ledgers (signet
+        // D, H and J: not once in 17 minutes), and a rotation recorded and not executed is urgent.
+        let node = Arc::clone(self);
+        self.one_at_a_time(3, async move { node.rebroadcast_inflight_rotations().await });
+        // Neither asks anything of the chain.
+        let node = Arc::clone(self);
+        self.one_at_a_time(4, async move {
+            node.read_missed_proofs().await;
+            node.mend_manifests(false).await;
+        });
+    }
+
+    /// Spawn `pass`, unless the last one of its kind is still running.
+    fn one_at_a_time(
+        self: &Arc<Self>,
+        kind: usize,
+        pass: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        if self.watches_running[kind].swap(true, AcqRel) {
+            return;
+        }
+        // Cleared on drop, so a panicking pass does not stop the next one.
+        struct Done(Arc<Node>, usize);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.watches_running[self.1].store(false, Release);
+            }
+        }
+        let done = Done(Arc::clone(self), kind);
+        tokio::spawn(async move {
+            let _done = done;
+            pass.await;
+        });
+    }
+
     /// Route requests the background poll found (the subscription missed them) to the same
     /// per-ledger workers the run loop's drain uses; returns how many were new.
     fn dispatch_polled_requests(
@@ -1821,6 +1942,8 @@ impl Node {
                             tx
                         });
                         let _ = tx.send(req);
+                    } else if req.action == "consent_request" {
+                        self.to_ledger_worker(req);
                     } else {
                         // Dispatch to ledger worker
                         let lid = req.ledger_id.clone();
@@ -1886,6 +2009,7 @@ impl Node {
     }
 
     pub async fn run(self: &Arc<Self>) -> Result<(), Error> {
+        let _ = self.me.set(Arc::downgrade(self));
         // Apply-edge dispute driver. When an actor signals
         // `dispute_wakeup` (after observing a fork-branch
         // DisputeArmed), fire `auto_confiscate` immediately instead
@@ -2318,73 +2442,12 @@ impl Node {
                         timed_periodic!("retry_fork_publications", node.retry_fork_publications());
                         // Untimed and one pass at a time: it reads who acted to the end.
                         {
-                            static DERELICT_RUNNING: std::sync::atomic::AtomicBool =
-                                std::sync::atomic::AtomicBool::new(false);
-                            if !DERELICT_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                                let node = Arc::clone(&node);
-                                tokio::spawn(async move {
-                                    struct Done;
-                                    impl Drop for Done {
-                                        fn drop(&mut self) {
-                                            DERELICT_RUNNING
-                                                .store(false, std::sync::atomic::Ordering::Release);
-                                        }
-                                    }
-                                    let _done = Done;
-                                    node.auto_report_derelict_members().await;
-                                });
-                            }
+                            let derelict = Arc::clone(&node);
+                            node.one_at_a_time(5, async move {
+                                derelict.auto_report_derelict_members().await
+                            });
                         }
-                        // Untimed and one pass at a time: it reads blocks.
-                        {
-                            static VAULT_WATCH_RUNNING: std::sync::atomic::AtomicBool =
-                                std::sync::atomic::AtomicBool::new(false);
-                            if !VAULT_WATCH_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel)
-                            {
-                                let node = Arc::clone(&node);
-                                tokio::spawn(async move {
-                                    struct Done;
-                                    impl Drop for Done {
-                                        fn drop(&mut self) {
-                                            VAULT_WATCH_RUNNING
-                                                .store(false, std::sync::atomic::Ordering::Release);
-                                        }
-                                    }
-                                    let _done = Done;
-                                    // First: the watch may wait long on a chain that does not answer.
-                                    node.answer_spend_challenges().await;
-                                    node.note_relays_gone().await;
-                                    node.weed_outbox().await;
-                                    // Neither asks anything of the chain.
-                                    node.read_missed_proofs().await;
-                                    node.mend_manifests(false).await;
-                                    node.drive_vault_watch().await;
-                                    node.drive_migration_watch().await;
-                                    node.drive_obligation_watch().await;
-                                });
-                            }
-                        }
-                        // On its own: behind the watches above it waited many minutes for its turn
-                        // on a node with long ledgers (signet D, H and J: not once in 17 minutes),
-                        // and a rotation recorded and not executed is the most urgent thing here.
-                        {
-                            static ROTATIONS_RUNNING: std::sync::atomic::AtomicBool =
-                                std::sync::atomic::AtomicBool::new(false);
-                            if !ROTATIONS_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                                let node = Arc::clone(&node);
-                                tokio::spawn(async move {
-                                    struct Done;
-                                    impl Drop for Done {
-                                        fn drop(&mut self) {
-                                            ROTATIONS_RUNNING
-                                                .store(false, std::sync::atomic::Ordering::Release);
-                                        }
-                                    }
-                                    let _done = Done;
-                                    node.rebroadcast_inflight_rotations().await;
-                                });
-                            }
-                        }
+                        node.drive_watches();
                         timed_periodic!("auto_confiscate", node.auto_confiscate());
                         timed_periodic!(
                             "auto_reveal_on_confiscation",
@@ -2685,6 +2748,15 @@ impl Node {
                                 metrics::record_gap_fill("from_store");
                                 continue; // Resolved — don't re-queue
                             }
+                            // One only a proof names, and no proof waits for any more.
+                            if self.replica_tip(stale_id).is_none()
+                                && !self.is_quorum_member_of_ledger(stale_id)
+                                && !self.parked_fraud_proofs.lock().unwrap().needs(stale_id)
+                            {
+                                relay_fetch_failures().lock().unwrap().remove(stale_id);
+                                self.last_relay_fetch_times.lock().unwrap().remove(stale_id);
+                                continue;
+                            }
 
                             // Event store empty (typical after restart). Try relay fetch
                             // — one per cycle to avoid blocking the run loop.
@@ -2765,6 +2837,9 @@ impl Node {
                                                     .insert(stale_id.clone());
                                             }
                                             Ok(Ok(())) => {
+                                                if local_seq == 0 {
+                                                    node.note_proof_visitor(&stale_id);
+                                                }
                                                 let new_seq = {
                                                     let ledgers =
                                                         node.handler.ledgers.lock().unwrap();
@@ -3087,58 +3162,7 @@ impl Node {
                         let _ = tx.send(request);
                         cosign_count += 1;
                     } else {
-                        // Route to persistent per-ledger worker. A question that only reads has
-                        // one worker of its own, for all ledgers: behind a ledger's requests a
-                        // balance waited out every cosign round before it, 30 s when a member
-                        // was gone, and one at a time it costs a flood of them no more.
-                        let lid = if Self::is_question(&request.action) {
-                            QUESTIONS_WORKER.to_string()
-                        } else {
-                            self.worker_key(&request.ledger_id)
-                        };
-                        let mut workers = self.ledger_workers.lock().unwrap();
-                        let tx = workers.entry(lid.clone()).or_insert_with(|| {
-                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::nostr::LedgerRequest>();
-                            let node = Arc::clone(self);
-                            let lid_for_task = lid.clone();
-                            tokio::spawn(async move {
-                                while let Some(req) = rx.recv().await {
-                                    let action = req.action.clone();
-                                    let event_id = req.event_id.clone();
-                                    match tokio::time::timeout(
-                                        std::time::Duration::from_secs(30),
-                                        node.handle_ledger_request(req),
-                                    ).await {
-                                        Ok(()) => {},
-                                        Err(_) => {
-                                            tracing::warn!(
-                                                "Request timed out after 30s: ledger={}... action={}, event={}...",
-                                                &lid_for_task[..16.min(lid_for_task.len())],
-                                                action, &event_id[..16.min(event_id.len())]
-                                            );
-                                        }
-                                    }
-                                }
-                                tracing::info!("Per-ledger worker exiting for {}...", &lid_for_task[..16.min(lid_for_task.len())]);
-                            });
-                            tx
-                        });
-                        if request.action == "consent_request" {
-                            // Every winner asks us at a ledger of ours, so one worker's queue
-                            // held them all behind the first that had a deep ledger to read.
-                            let (node, tx) = (Arc::clone(self), tx.clone());
-                            tokio::spawn(async move {
-                                node.follow_asker(&request).await;
-                                let _ = tx.send(request);
-                            });
-                        } else if let Err(e) = tx.send(request) {
-                            tracing::warn!(
-                                "Per-ledger worker channel closed for {}...: {}",
-                                &lid[..16.min(lid.len())],
-                                e
-                            );
-                            workers.remove(&lid);
-                        }
+                        self.to_ledger_worker(request);
                         total_drained += 1;
                     }
 
@@ -3215,10 +3239,13 @@ impl Node {
             }
 
             // Handle fraud proofs
-            {
+            let judging = !self.rests_from_judging();
+            let judged_from = std::time::Instant::now();
+            if judging {
+                self.drive_aside();
                 let phase_start = std::time::Instant::now();
                 while phase_start.elapsed() < std::time::Duration::from_secs(2) {
-                    let Some(fp) = self.nostr.try_recv_fraud_proof() else {
+                    let Some(fp) = self.next_fraud_proof() else {
                         break;
                     };
                     tracing::info!(
@@ -3226,21 +3253,11 @@ impl Node {
                         &fp.sender[..12.min(fp.sender.len())],
                         &fp.event_id[..16.min(fp.event_id.len())]
                     );
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        self.handle_fraud_proof(fp),
-                    )
-                    .await
-                    {
-                        Ok(()) => {}
-                        Err(_) => {
-                            tracing::error!("handle_fraud_proof timed out after 5s");
-                            break;
-                        }
-                    }
+                    self.judge_in_time(fp).await;
                 }
                 metrics::record_run_loop_phase("drain_fraud_proofs", phase_start.elapsed());
             }
+            let judged_for = judged_from.elapsed();
 
             // Handle responses (for auto-recording attestations)
             {
@@ -3287,8 +3304,12 @@ impl Node {
 
             // Fraud proofs parked while our replica was behind, judged again
             // once the updates they rest on have arrived.
-            self.rejudge_parked_fraud_proofs().await;
-            self.drive_accusations().await;
+            if judging {
+                let again_from = std::time::Instant::now();
+                self.rejudge_parked_fraud_proofs().await;
+                self.drive_accusations().await;
+                self.rest_from_judging(judged_for + again_from.elapsed());
+            }
 
             // Check for outbound messages (non-blocking)
             while let Ok(outbound) = self.outbound_rx.lock().unwrap().try_recv() {

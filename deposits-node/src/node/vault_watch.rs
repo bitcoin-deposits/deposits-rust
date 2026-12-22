@@ -886,7 +886,13 @@ impl crate::Node {
             };
             let receiver = match local {
                 Some(h) => self.handler.complete_history(&rid, h),
-                None => self.relay_chain(&rid).await,
+                None => match self.history_soon(&rid).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::info!("migration watch: the receiver of {}...: {e}", &id[..8]);
+                        continue;
+                    }
+                },
             };
             let view = super::request_handlers::dormancy::MigrationView(vec![self
                 .handler
@@ -990,7 +996,8 @@ impl crate::Node {
                 Option<String>,
             )> = Vec::new();
             if let Some((source, manifest_hash)) = migration {
-                let src = self.receiver_history(&hex::encode(source)).await;
+                // not read yet: the next pass has it
+                let src = self.history_soon(&hex::encode(source)).await.unwrap_or_default();
                 let nu = src.iter().rev().find(|u| {
                     matches!(LedgerOperation::tlv_decode(&u.message),
                         Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == manifest_hash)
@@ -1208,7 +1215,7 @@ impl crate::Node {
     ) {
         use base64::Engine;
         let mut map = self.handler.spend_answers.lock().unwrap();
-        let have = map.entry(ledger_id.to_string()).or_default();
+        let mut have = map.remove(ledger_id).unwrap_or_default();
         for (by, a) in answers {
             let by = by.to_bytes();
             for b in a.get("updates").and_then(|u| u.as_array()).into_iter().flatten() {
@@ -1230,7 +1237,11 @@ impl crate::Node {
                 }
             }
         }
-        keep_newest(have, UPDATES_PER_PUBLISHER, |(by, _)| parties.contains(by).then_some(*by));
+        keep_newest(&mut have, UPDATES_PER_PUBLISHER, |(by, _)| parties.contains(by).then_some(*by));
+        // Anybody can name a ledger: one nothing answered for takes no room.
+        if !have.is_empty() {
+            map.insert(ledger_id.to_string(), have);
+        }
     }
 
     /// DEP-06 §Spend challenge: record a `QuorumChallenge` of `theft`'s spend on a ledger we

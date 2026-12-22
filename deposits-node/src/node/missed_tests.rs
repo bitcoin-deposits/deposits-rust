@@ -190,7 +190,7 @@ async fn copies_a_stranger_publishes_count_against_nobody() {
         s.dispute(i, s.tip).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    s.mine(1);
+    s.mine(6); // the arm window closes
     let arms = |ups: &[deposits_core::SignedLedgerUpdate]| {
         let arm = |u: &&deposits_core::SignedLedgerUpdate| {
             deposits_core::vault_spend::op_is(&u.message, 57)
@@ -244,7 +244,7 @@ async fn flooded_judge(answered: bool) {
         s.dispute(i, s.tip).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    s.mine(1);
+    s.mine(6); // the arm window closes
     let (tx, h) = s.confiscate(0).await;
     let judge = s.net.node(77).await;
     judge.hold(&s.chain);
@@ -394,7 +394,7 @@ async fn a_read_the_relay_did_not_finish_confiscates_nothing() {
         s.dispute(i, s.tip).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    s.mine(6); // the arm window has closed
+    s.mine(6); // the arm window closes
     // what it gives leaves out the arms the others signed: half a dispute passed for the whole
     stall(
         &s.net.relay,

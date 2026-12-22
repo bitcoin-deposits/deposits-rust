@@ -145,6 +145,8 @@ impl World {
             );
             ad.current_block = 100;
             ad.capabilities = crate::operator_policy::default_advertised_capabilities();
+            // an operator that offers it, as ours will once a route over both implementations has run
+            ad.capabilities.obligations.push("pointlock".into());
             let published = s.op.node.nostr.publish_ledger_advertisement(&ad).await;
             published.unwrap();
         }
@@ -245,6 +247,14 @@ impl World {
 
     /// The courier's answer to a route request, asked until it gives one (it may be starting).
     async fn route(&self, lock: serde_json::Value) -> serde_json::Value {
+        self.route_by(&self.wallet, lock).await.unwrap()
+    }
+
+    async fn route_by(
+        &self,
+        by: &Keypair,
+        lock: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let mut params = serde_json::json!({
             "source_ledger": self.a.id, "dest_ledger": self.b.id,
             "dest_deposit_id": hex::encode(self.wallet_deposit), "amount_msats": X,
@@ -252,12 +262,9 @@ impl World {
         for (k, v) in lock.as_object().unwrap() {
             params[k] = v.clone();
         }
-        let t = crate::nostr::NostrTransport::new(
-            self.wallet.secret_key(),
-            vec![self.net.relay.clone()],
-        )
-        .await
-        .unwrap();
+        let t = crate::nostr::NostrTransport::new(by.secret_key(), vec![self.net.relay.clone()])
+            .await
+            .unwrap();
         for _ in 0..SLOW_DISK / 3 {
             let id = t
                 .send_agent_request_on_ledger(
@@ -269,8 +276,10 @@ impl World {
                 .await
                 .unwrap();
             if let Ok(r) = t.wait_for_response(&id, 3000).await {
-                assert!(r.success, "{:?}", r.error);
-                return r.result.unwrap();
+                return match r.success {
+                    true => Ok(r.result.unwrap()),
+                    false => Err(r.error.unwrap_or_default()),
+                };
             }
         }
         panic!("the courier never answered");
@@ -400,6 +409,45 @@ async fn a_courier_forwards_the_ledgers_lock_and_claims_it_across_a_restart() {
     })
     .await;
     assert_eq!(w.leg2s().len(), 1, "locked once across the restart");
+}
+
+/// The hash of a route is public once it is asked for. A stranger who asks for one behind it, to a
+/// deposit of its own, changes nothing of the sender's; one who asks first has the sender refused
+/// before anything is locked, and a new hash is all the sender needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strangers_route_for_the_same_hash_takes_nobodys_place() {
+    let w = World::new().await;
+    let _c = w.courier();
+    let mallory = kp(66);
+    let of = |preimage: [u8; 32]| sha256::Hash::hash(&preimage).to_string();
+    let hers = |hash: &str| serde_json::json!({"hash": hash, "dest_deposit_id": "66".repeat(16)});
+    let hash = of([7; 32]);
+    w.route(serde_json::json!({ "hash": hash })).await;
+    let no = w.route_by(&mallory, hers(&hash)).await.unwrap_err();
+    assert!(no.contains("a route for this hash already exists"), "{no}");
+    w.lock_leg1(&w.leg1(&format!("sha256({hash})"), 1)).await;
+    until("leg 2 is locked", SLOW_DISK, || !w.leg2s().is_empty()).await;
+    let (leg2, to, ..) = w.leg2s().remove(0);
+    assert_eq!(to, w.wallet_deposit, "where the sender said");
+    let reveal = serde_json::json!({
+        "transfer_id": hex::encode(leg2), "preimage": hex::encode([7; 32]),
+    });
+    w.must(&w.b, "transfer_complete", reveal).await;
+    until("leg 1 is claimed", SLOW_DISK, || {
+        w.balance(&w.a, w.courier_deposit).0 == START + X
+    })
+    .await;
+    // the hash has been used: refused before a leg 1 is locked
+    let no = w.route_by(&mallory, hers(&hash)).await.unwrap_err();
+    assert!(no.contains("a route for this hash already exists"), "{no}");
+
+    let hash = of([8; 32]);
+    w.route_by(&mallory, hers(&hash)).await.unwrap();
+    let mine = |hash: &str| serde_json::json!({ "hash": hash });
+    let no = w.route_by(&w.wallet, mine(&hash)).await.unwrap_err();
+    assert!(no.contains("a route for this hash already exists"), "{no}");
+    assert_eq!(w.balance(&w.a, w.wallet_deposit).1, 0, "nothing is locked");
+    w.route(mine(&of([9; 32]))).await;
 }
 
 /// Point locks on the same two operators: the scalar that opens leg 2 opens leg 1 with the

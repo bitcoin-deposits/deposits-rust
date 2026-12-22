@@ -51,7 +51,11 @@ fn offer_evidence_matches_cl() {
             })
             .collect();
         let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
-        assert_eq!(hex::encode(proof.proof_hash()), c["hash"].as_str().unwrap(), "{name}");
+        assert_eq!(
+            hex::encode(proof.proof_hash()),
+            c["hash"].as_str().unwrap(),
+            "{name}"
+        );
         let chain = Says(&c["chain"]);
         let got = match proof.evidence {
             FraudEvidence::UncreditedOnchain { .. } => {
@@ -84,7 +88,7 @@ fn offer_evidence_matches_cl() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert_eq!(v["cases"].as_array().unwrap().len(), 96);
+    assert_eq!(v["cases"].as_array().unwrap().len(), 130);
 }
 
 /// DEP-06 §Recorded offers. `recorded_offers.json` is cl-deposits' file: the offers that convicted
@@ -94,7 +98,10 @@ fn recorded_offers_match_cl() {
     use deposits_core::fraud::{check_offer_signatures, RECORDED_UNSIGNED_OFFERS};
     let v: Value = serde_json::from_str(include_str!("vectors/recorded_offers.json")).unwrap();
     let offers = v["offers"].as_array().unwrap();
-    let digests: Vec<&str> = offers.iter().map(|o| o["digest"].as_str().unwrap()).collect();
+    let digests: Vec<&str> = offers
+        .iter()
+        .map(|o| o["digest"].as_str().unwrap())
+        .collect();
     assert_eq!(digests, RECORDED_UNSIGNED_OFFERS);
     for o in offers {
         let proof: FraudProof = serde_json::from_value(o["proof"].clone()).unwrap();
@@ -164,10 +171,64 @@ fn recorded_offers_match_cl() {
         let key = bitcoin::secp256k1::Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
         *cosigner_pubkey = key.public_key().to_string();
         let msg = bitcoin::secp256k1::Message::from_digest(digest);
-        *cosign_signature =
-            hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &key).serialize());
+        *cosign_signature = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &key).serialize());
         let e = check_offer_signatures(&other, false).unwrap_err();
         assert!(e.contains("did not sign"), "{e}");
         check_offer_signatures(&other, true).unwrap();
     }
+}
+
+/// DEP-06 §Broadcast: a text is one proof or none. `proof_reading.json` is cl-deposits' file. The
+/// evidence of an `ObligationRecord` is read by the fold, where two readings would be two ledgers.
+#[test]
+fn proofs_have_one_reading() {
+    use deposits_core::fraud::FraudBroadcast;
+    let v: Value = serde_json::from_str(include_str!("vectors/proof_reading.json")).unwrap();
+    let read = |c: &Value| serde_json::from_str::<FraudBroadcast>(c["broadcast"].as_str().unwrap());
+    let (proofs, refused) = (
+        v["proofs"].as_array().unwrap(),
+        v["refused"].as_array().unwrap(),
+    );
+    for c in proofs {
+        let b = read(c).unwrap_or_else(|e| panic!("{}: {e}", c["name"]));
+        assert_eq!(
+            hex::encode(b.proof.proof_hash()),
+            c["hash"].as_str().unwrap(),
+            "{}",
+            c["name"]
+        );
+    }
+    let wrong: Vec<_> = refused
+        .iter()
+        .filter(|c| read(c).is_ok())
+        .map(|c| &c["name"])
+        .collect();
+    assert!(wrong.is_empty(), "read all the same: {wrong:?}");
+    assert_eq!((proofs.len(), refused.len()), (18, 39));
+    // what a fold takes as the evidence of an ObligationRecord
+    let records = v["records"].as_array().unwrap();
+    for c in records {
+        let text = |k: &str| c[k].as_str().unwrap();
+        let ledger: [u8; 32] = hex::decode(text("ledger_id")).unwrap().try_into().unwrap();
+        let member = text("member").parse().unwrap();
+        let evidence = &hex::decode(text("evidence")).unwrap();
+        let read = deposits_core::fraud::check_uncredited_record(&ledger, &[member], evidence);
+        assert_eq!(
+            read.is_ok(),
+            c["read"].as_bool().unwrap(),
+            "{}: {read:?}",
+            c["name"]
+        );
+    }
+    assert_eq!(records.len(), 13);
+    // what a ledger records
+    let operations = v["operations"].as_array().unwrap();
+    for c in operations {
+        use deposits_core::TlvDecode;
+        let message = hex::decode(c["message"].as_str().unwrap()).unwrap();
+        let read = deposits_core::messages::LedgerOperation::tlv_decode(&message);
+        let (name, expect) = (&c["name"], c["read"].as_bool().unwrap());
+        assert_eq!(read.is_ok(), expect, "{name}: {read:?}");
+    }
+    assert_eq!(operations.len(), 6);
 }

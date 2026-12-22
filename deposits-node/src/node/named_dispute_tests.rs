@@ -346,7 +346,7 @@ async fn a_member_that_stays_behind_loses_and_holds_nobody_up_for_good() {
         s.dispute(i, lvs).await;
     }
     s.settle().await;
-    s.mine(6); // the arm window has closed, and it is asked
+    s.mine(5); // the arm window closes: from here member 0 is asked, and its time runs
     assert!(
         !s.confiscates(1).await,
         "member 0 is given time to enter again"
@@ -797,6 +797,7 @@ impl Recorded {
             }
             f.state.parent_pubkey = m.pk();
         }
+        let before = super::test_net::held(&self.net.relay);
         for u in &self.ups {
             m.node
                 .nostr
@@ -804,7 +805,14 @@ impl Recorded {
                 .await
                 .unwrap();
         }
-        m
+        // read before the relay has taken them in, the dispute is not there
+        for _ in 0..600 {
+            if super::test_net::held(&self.net.relay) >= before + self.ups.len() {
+                return m;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the relay did not take the updates in");
     }
 
     /// What member `i` answers the recorded request.

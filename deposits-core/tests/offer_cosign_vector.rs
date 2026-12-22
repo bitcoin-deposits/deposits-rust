@@ -99,3 +99,33 @@ fn signed_offers_match_cl() {
         assert!(schnorr_verifies(&key("cosigner_pubkey"), &digest, &cosig), "{name}");
     }
 }
+
+#[test]
+fn signed_invoices_match_cl() {
+    use deposits_core::signature_utils::{invoice_cosign_digest, invoice_digest};
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/signed_invoice.json")).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for c in cases {
+        fn bytes<const N: usize>(v: &serde_json::Value) -> [u8; N] {
+            hex::decode(v.as_str().unwrap()).unwrap().try_into().unwrap()
+        }
+        let name = &c["name"];
+        let key = |k: &str| c[k].as_str().unwrap().parse::<PublicKey>().unwrap();
+        let terms = invoice_digest(
+            c["ledger_id"].as_str().unwrap(),
+            &bytes(&c["payment_hash"]),
+            &bytes(&c["deposit_id"]),
+            c["amount_msat"].as_u64().unwrap(),
+        );
+        assert_eq!(terms, bytes(&c["invoice_digest"]), "{name}");
+        let (operator, sig) = (key("operator_pubkey"), bytes(&c["operator_signature"]));
+        assert!(schnorr_verifies(&operator, &terms, &sig), "{name}");
+        let digest =
+            invoice_cosign_digest(&terms, &operator, &sig, &bytes(&c["member_ledger_hash"]));
+        assert_eq!(digest, bytes(&c["cosign_digest"]), "{name}");
+        let cosignature: [u8; 64] = bytes(&c["cosign_signature"]);
+        assert!(schnorr_verifies(&key("cosigner_pubkey"), &digest, &cosignature), "{name}");
+    }
+}

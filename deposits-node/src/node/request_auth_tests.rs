@@ -432,13 +432,19 @@ async fn a_member_cosigns_offers_and_invoices_for_the_operator_only() {
         })
     };
     let good = params(&offer(&q.op.pk(), 1000, &q.op.kp));
-    let invoice = serde_json::json!({
-        "payment_hash": "33".repeat(32), "deposit_id": q.deposit, "amount_msat": 5000,
-        "invoice": "lnbcrt1",
-    });
+    let invoice = |by: &Keypair, amount: u64| {
+        let deposit = hex::decode(&q.deposit).unwrap().try_into().unwrap();
+        let terms = deposits_core::signature_utils::invoice_digest(&q.id, &[0x33; 32], &deposit, 5000);
+        let msg = bitcoin::secp256k1::Message::from_digest(terms);
+        let sig = bitcoin::secp256k1::Secp256k1::new().sign_schnorr_no_aux_rand(&msg, by);
+        serde_json::json!({
+            "payment_hash": "33".repeat(32), "deposit_id": q.deposit, "amount_msat": amount,
+            "invoice": "lnbcrt1", "operator_signature": hex::encode(sig.serialize()),
+        })
+    };
     let stranger = SecretKey::from_slice(&[0x51; 32]).unwrap();
     let asks = q.op.kp.secret_key();
-    for (action, params) in [("cosign_offer", good.clone()), ("cosign_invoice", invoice)] {
+    for (action, params) in [("cosign_offer", good.clone()), ("cosign_invoice", invoice(&q.op.kp, 5000))] {
         for who in [stranger, q.ms[1].kp.secret_key()] {
             let r = q.ask(&who, action, params.clone()).await;
             let e = r.error.unwrap_or_default();
@@ -500,6 +506,25 @@ async fn a_member_cosigns_offers_and_invoices_for_the_operator_only() {
         let (signed, _, e) = q.ms[0].node.process_cosign_offer_request(&request).await;
         let e = e.unwrap_or_default();
         assert!(!signed && e.contains(why), "{what}: {e}");
+    }
+    for (what, params) in [
+        ("signed by another key", invoice(&kp(0x51), 5000)),
+        ("signed by a member", invoice(&q.ms[1].kp, 5000)),
+        ("for more", invoice(&q.op.kp, 5001)),
+        ("unsigned", {
+            let mut p = invoice(&q.op.kp, 5000);
+            p.as_object_mut().unwrap().remove("operator_signature");
+            p
+        }),
+    ] {
+        let request = LedgerRequest {
+            action: "cosign_invoice".into(),
+            params,
+            ..asked.clone()
+        };
+        let (signed, _, e) = q.ms[0].node.process_cosign_invoice_request(&request).await;
+        let e = e.unwrap_or_default();
+        assert!(!signed && e.contains("operator's signature"), "{what}: {e}");
     }
     // The operator's daemon asks with its own Nostr key, which its operator key attests.
     let ours = offer(&q.op.pk(), 1000, &q.op.kp);

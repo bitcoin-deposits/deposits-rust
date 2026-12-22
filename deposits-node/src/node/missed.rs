@@ -493,24 +493,12 @@ impl Node {
                         serde_json::to_vec(&p.broadcast).expect("a broadcast has a JSON form");
                     sha256::Hash::hash(&json).to_string()
                 };
-                if !self
-                    .missed_proofs_handled
-                    .lock()
-                    .unwrap()
-                    .insert(key.clone())
-                {
-                    continue;
+                let new = self.missed_proofs_handled.lock().unwrap().insert(key);
+                if new {
+                    Box::pin(self.judge_in_time(p.clone())).await;
                 }
-                let judged = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    Box::pin(self.handle_fraud_proof(p)),
-                )
-                .await;
-                if judged.is_err() {
-                    // what it has read of a long ledger it keeps, and the next pass goes on from there
-                    self.missed_proofs_handled.lock().unwrap().remove(&key);
-                    whole = false;
-                }
+                // one that takes long is judged beside the loop: until then a restart reads it again
+                whole &= !self.awaits_judgement(&p.broadcast);
             }
         }
         if whole && self.parked_fraud_proofs.lock().unwrap().len() > 0 {
@@ -521,7 +509,7 @@ impl Node {
         } else if whole {
             let _ = std::fs::write(&file, now.to_string());
         } else {
-            tracing::warn!("the relays have not finished giving us the fraud proofs published since {:?}; asking again", mark);
+            tracing::warn!("the fraud proofs published since {mark:?} are not all read and judged yet; asking again");
         }
         whole
     }

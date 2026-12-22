@@ -250,13 +250,9 @@ impl Node {
                         hash
                     }
                     Err(e) => {
-                        tracing::warn!("Failed to parse created invoice: {}", e);
-                        // Generate a hash from the invoice string as fallback
-                        use bitcoin::hashes::{sha256, Hash};
-                        let hash = sha256::Hash::hash(invoice_str.as_bytes());
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(hash.as_ref());
-                        arr
+                        // We sign for its payment hash (DEP-10), so it must be one.
+                        let why = format!("the backend's invoice does not parse: {e}");
+                        return (false, None, Some(why));
                     }
                 };
 
@@ -295,47 +291,25 @@ impl Node {
                     hex::encode(&payment_hash[..8])
                 );
 
-                // Operator-side attestation. Reuses the cosign canonical
-                // message (`invoice_cosign_signing_message`) so the
-                // existing fraud-proof verifier can validate either
-                // signature; the operator's "ledger_hash" portion is
-                // their own ledger's tip content_hash.
-                //
-                // Without this, only the cosigner had skin in the game
-                // for an uncredited-payment fraud proof — adding the
-                // operator's signature lets a depositor present
-                // dual-attestation evidence and burn the operator's
-                // collateral too.
-                let (operator_ledger_hash_hex, operator_signature_hex) = {
-                    use bitcoin::secp256k1::{Keypair, Message};
-                    let operator_ledger_hash = {
-                        let ledgers = self.handler.ledgers.lock().unwrap();
-                        ledgers
-                            .get(&request.ledger_id)
-                            .and_then(|arc| {
-                                arc.read().unwrap().history.last().map(|u| u.content_hash)
-                            })
-                            .unwrap_or([0u8; 32])
-                    };
-                    let msg_hash = deposits_core::signature_utils::invoice_cosign_signing_message(
-                        &request.ledger_id,
-                        &payment_hash,
-                        &deposit_id,
-                        amount_msat,
-                        &operator_ledger_hash,
-                    );
+                // Our own signature on the invoice (DEP-10): what a member cosigns, and what makes the
+                // invoice our debt. The pending invoice is on disk by now.
+                let terms = deposits_core::signature_utils::invoice_digest(
+                    &request.ledger_id,
+                    &payment_hash,
+                    &deposit_id,
+                    amount_msat,
+                );
+                let operator_signature = {
                     use deposits_signer_api::{SigPurpose, SignContext};
-                    let sig = match self.handler.signer.bip340_sign(
+                    match self.handler.signer.bip340_sign(
                         &SignContext::no_ledger(SigPurpose::InvoiceCosign),
-                        &msg_hash,
+                        &terms,
                     ) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            return (false, None, Some(format!("invoice cosign sign: {}", e)))
-                        }
-                    };
-                    (hex::encode(operator_ledger_hash), hex::encode(sig))
+                        Ok(sig) => sig,
+                        Err(e) => return (false, None, Some(format!("invoice sign: {}", e))),
+                    }
                 };
+                let operator_signature_hex = hex::encode(operator_signature);
                 let operator_pubkey_hex = self.node_id_hex.clone();
 
                 // Request co-signature from quorum member (if post-rotation)
@@ -346,6 +320,7 @@ impl Node {
                         "deposit_id": hex::encode(deposit_id),
                         "amount_msat": amount_msat,
                         "invoice": &invoice_str,
+                        "operator_signature": &operator_signature_hex,
                     });
 
                     let attested = match self.operator_attestation() {
@@ -376,7 +351,18 @@ impl Node {
                     // Filed under the request's id: the main loop's queue is the main loop's.
                     let cosign_result = self
                         .nostr
-                        .wait_for_valid_response(&req_id, 3000, |r| r.success && r.result.is_some())
+                        .wait_for_valid_response(&req_id, 3000, |r| {
+                            // One that does not verify keeps no other member's from us.
+                            r.success
+                                && r.result.as_ref().is_some_and(|r| {
+                                    self.invoice_cosigned(
+                                        &request.ledger_id,
+                                        &terms,
+                                        &operator_signature,
+                                        r,
+                                    )
+                                })
+                        })
                         .await
                         .ok()
                         .and_then(|r| r.result);
@@ -394,7 +380,6 @@ impl Node {
                                 "cosigner_ledger_hash": r.get("cosigner_ledger_hash").and_then(|v| v.as_str()).unwrap_or(""),
                                 "cosign_signature": r.get("cosign_signature").and_then(|v| v.as_str()).unwrap_or(""),
                                 "operator_pubkey": operator_pubkey_hex,
-                                "operator_ledger_hash": operator_ledger_hash_hex,
                                 "operator_signature": operator_signature_hex,
                             });
                             (true, Some(result.to_string()), None)
@@ -416,7 +401,6 @@ impl Node {
                         "deposit_id": hex::encode(deposit_id),
                         "payment_hash": hex::encode(payment_hash),
                         "operator_pubkey": operator_pubkey_hex,
-                        "operator_ledger_hash": operator_ledger_hash_hex,
                         "operator_signature": operator_signature_hex,
                     });
                     (true, Some(result.to_string()), None)
@@ -701,14 +685,17 @@ impl Node {
         // One payment per hash, on all our ledgers: the backend pays a hash once, so a second
         // lock for it would be a second debit for the one payment.
         let Some(_paying) = self.begin_paying(payment_id) else {
-            return (
-                false,
-                None,
-                Some(
-                    "this invoice is already being paid; its lock stays until it settles or fails"
-                        .to_string(),
-                ),
-            );
+            let mut why =
+                "this invoice is already being paid; its lock stays until it settles or fails"
+                    .to_string();
+            if let Some(by) = self.invoice_lock_holder(payment_id) {
+                why += &format!(
+                    " (PendingIdTaken: payment_id {} is pending already, locked from deposit {})",
+                    hex::encode(payment_id),
+                    hex::encode(by)
+                );
+            }
+            return (false, None, Some(why));
         };
         // Nor a hash the backend already holds as in flight or paid (by anyone: another ledger,
         // an earlier lock since fulfilled, the operator's own use of the node). It would refuse
@@ -721,7 +708,7 @@ impl Node {
             .contains_key(&payment_id);
         let mut retry_of_failed = false;
         if own_invoice {
-            if let Some(why) = self.self_pay_refusal(ledger_id, payment_id) {
+            if let Some(why) = self.self_pay_refusal(ledger_id, payment_id, amount_msat) {
                 return (false, None, Some(why));
             }
             self.mark_ln_self(&hex::encode(payment_id));
@@ -1253,6 +1240,35 @@ impl Node {
         }
     }
 
+    /// Whether the answer `r` to our `cosign_invoice` holds a seated member's signature over ours on
+    /// the invoice whose digest is `terms`.
+    fn invoice_cosigned(
+        &self,
+        ledger_id: &str,
+        terms: &[u8; 32],
+        operator_signature: &[u8; 64],
+        r: &serde_json::Value,
+    ) -> bool {
+        use deposits_core::signature_utils as sigs;
+        let bytes = |k: &str| hex::decode(r[k].as_str().unwrap_or_default()).unwrap_or_default();
+        let Ok(member) = bitcoin::secp256k1::PublicKey::from_slice(&bytes("cosigner_pubkey"))
+        else {
+            return false;
+        };
+        let Ok(tip) = <[u8; 32]>::try_from(bytes("cosigner_ledger_hash")) else {
+            return false;
+        };
+        let seated = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            ledgers.get(ledger_id).is_some_and(|arc| {
+                let ledger = arc.read().unwrap();
+                ledger.state.quorum_members.iter().any(|m| m.pubkey == member)
+            })
+        };
+        let digest = sigs::invoice_cosign_digest(terms, &self.node_id, operator_signature, &tip);
+        seated && sigs::schnorr_verifies(&member, &digest, &bytes("cosign_signature"))
+    }
+
     pub(crate) async fn process_cosign_invoice_request(
         &self,
         request: &crate::nostr::LedgerRequest,
@@ -1370,17 +1386,35 @@ impl Node {
             }
         };
 
-        // Canonical signing message lives in
-        // `deposits_protocol::invoice_cosign_signing_message` so verifiers
-        // (wallet, fraud-proof verifier) reproduce the same hash without
-        // duplicating the tagged-hash construction.
-        let msg_hash = deposits_core::signature_utils::invoice_cosign_signing_message(
+        // The operator's own signature on the invoice comes first: without it the invoice may be
+        // anybody's, and our cosignature would be evidence of a debt it never took on.
+        let operator = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            match ledgers.get(&request.ledger_id) {
+                Some(arc) => arc.read().unwrap().operator_key(),
+                None => return (false, None, Some("Ledger not found".to_string())),
+            }
+        };
+        use deposits_core::signature_utils as sigs;
+        let terms = sigs::invoice_digest(
             &request.ledger_id,
             &payment_hash,
             &deposit_id,
             amount_msat,
-            &member_ledger_hash,
         );
+        let Some(operator_signature) = request
+            .params
+            .get("operator_signature")
+            .and_then(|v| v.as_str())
+            .and_then(|s| hex::decode(s).ok())
+            .and_then(|b| <[u8; 64]>::try_from(b).ok())
+            .filter(|sig| sigs::schnorr_verifies(&operator, &terms, sig))
+        else {
+            let why = "the operator's signature on the invoice is missing or does not verify";
+            return (false, None, Some(why.to_string()));
+        };
+        let msg_hash =
+            sigs::invoice_cosign_digest(&terms, &operator, &operator_signature, &member_ledger_hash);
 
         use deposits_signer_api::{SigPurpose, SignContext};
         let sig = match self.handler.signer.bip340_sign(

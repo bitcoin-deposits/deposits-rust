@@ -700,6 +700,64 @@ pub fn offer_vouched(
     Ok(true)
 }
 
+/// Judge a `make_invoice` answer before its invoice is shown to a payer (DEP-10 §Offline receive).
+/// The BOLT11 must ask for `amount_msat` under the payment hash that `operator`, the key the
+/// ledger's verified chain ends with, signed for this deposit and amount: a payment to any other
+/// hash is evidence of nothing. `Ok(true)`: one of `members` cosigned that signature. `Ok(false)`:
+/// the ledger has no quorum. `Err`: the invoice must not be paid.
+pub fn invoice_vouched(
+    ledger_id: &str,
+    operator: &PublicKey,
+    members: &[PublicKey],
+    answer: &serde_json::Value,
+    deposit_id: &[u8; 16],
+    amount_msat: u64,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    use deposits_core::signature_utils as sigs;
+    let text = |k: &str| answer.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    fn fixed<const N: usize>(text: &str) -> Option<[u8; N]> {
+        hex::decode(text).ok().and_then(|b| b.try_into().ok())
+    }
+    let refuse = |why: &str| -> Box<dyn std::error::Error> {
+        format!("the invoice is not vouched for ({why}): NOT showing it").into()
+    };
+    let hash = fixed::<32>(text("payment_hash")).ok_or_else(|| refuse("it names no hash"))?;
+    let bolt11 = text("invoice")
+        .parse::<lightning_invoice::Bolt11Invoice>()
+        .map_err(|_| refuse("it is not a BOLT11 invoice"))?;
+    if AsRef::<[u8]>::as_ref(bolt11.payment_hash()) != hash {
+        return Err(refuse("the BOLT11 pays another hash than its operator's answer names"));
+    }
+    if bolt11.amount_milli_satoshis() != Some(amount_msat) {
+        return Err(refuse("the BOLT11 is for another amount than was asked for"));
+    }
+    let terms = sigs::invoice_digest(ledger_id, &hash, deposit_id, amount_msat);
+    let signature = fixed::<64>(text("operator_signature"))
+        .filter(|sig| sigs::schnorr_verifies(operator, &terms, sig))
+        .ok_or_else(|| refuse("its operator's signature is missing or does not verify"))?;
+    if members.is_empty() {
+        return Ok(false);
+    }
+    let cosigner = text("cosigner_pubkey")
+        .parse::<PublicKey>()
+        .map_err(|_| refuse("it carries no cosignature"))?;
+    let x_only = |k: &PublicKey| k.x_only_public_key().0;
+    if !members.iter().any(|m| x_only(m) == x_only(&cosigner)) {
+        return Err(refuse("its cosigner is not in the ledger's quorum"));
+    }
+    let (Some(member_hash), Some(cosignature)) = (
+        fixed::<32>(text("cosigner_ledger_hash")),
+        fixed::<64>(text("cosign_signature")),
+    ) else {
+        return Err(refuse("its cosignature is malformed"));
+    };
+    let digest = sigs::invoice_cosign_digest(&terms, operator, &signature, &member_hash);
+    if !sigs::schnorr_verifies(&cosigner, &digest, &cosignature) {
+        return Err(refuse("its cosignature does not verify"));
+    }
+    Ok(true)
+}
+
 /// Whether the chain of `view`'s ledger seats `cosigner_pubkey` in its quorum now. A
 /// `QuorumAddMember` read off a relay proves nothing: anyone can sign one.
 pub fn verify_quorum_membership(view: &view::LedgerView, cosigner_pubkey: &PublicKey) -> bool {

@@ -12,10 +12,10 @@
 //! the key it names signed it; whether that key is the ledger's operator is not. The wallet
 //! shows nothing from such a view as fact, and releases nothing against it.
 
-use bitcoin::secp256k1::PublicKey;
+pub use bitcoin::secp256k1::PublicKey;
 use super::kept::{lock_key, Ended, Facts, Files};
 use deposits_core::acceptance::decode_authentic_all;
-use deposits_core::chain::Reader;
+use deposits_core::chain::{Reader, Taken};
 use deposits_core::ledger::Ledger;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::tlv::{TlvDecode, TlvEncode};
@@ -632,6 +632,13 @@ impl LedgerView {
     /// Who operates the ledger now, as its chain says.
     pub fn operator(&self) -> Option<PublicKey> {
         self.verified().map(|l| l.state.parent_pubkey)
+    }
+
+    /// The keys the chain seats in the quorum now.
+    pub fn members(&self) -> Vec<PublicKey> {
+        self.verified().map_or_else(Vec::new, |l| {
+            l.state.quorum_members.iter().map(|m| m.pubkey).collect()
+        })
     }
 
     /// Whether `key` (compared x-only: a cosignature's parity is not its signer's) sits in the

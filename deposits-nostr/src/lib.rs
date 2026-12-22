@@ -89,6 +89,7 @@ pub enum Error {
 /// no-ops so wallet-side consumers don't pay anything. The daemon
 /// registers a `metrics-exporter-prometheus` recorder and these get
 /// picked up automatically.
+mod fraud_queue;
 mod answers;
 mod outbox;
 
@@ -692,6 +693,8 @@ pub struct NostrTransport {
     /// notification stream, so fetching on `client` replayed every page of a ledger walk
     /// (60k updates on a long ledger) through the live update handlers.
     history_client: Client,
+    /// What a page of history or of fraud proofs is given to come in, in milliseconds.
+    read_timeout_ms: std::sync::atomic::AtomicU64,
 
     /// Work queue for mirroring events to the durable relay in the background.
     /// Events are sent here and a background task drains them to slow_client.
@@ -769,10 +772,21 @@ pub struct NostrTransport {
     dispute_tx: mpsc::UnboundedSender<LedgerDispute>,
 
     /// Pending inbound fraud proofs.
-    fraud_proof_rx: std::sync::Mutex<mpsc::UnboundedReceiver<FraudProofEvent>>,
+    fraud_queue: std::sync::Arc<fraud_queue::FraudQueue>,
+    /// Whose turn it is in [`Self::try_recv_fraud_proof`]: what just came, or what is read again.
+    fraud_new_next: std::sync::atomic::AtomicBool,
 
     /// Sender for fraud proofs
-    fraud_proof_tx: mpsc::UnboundedSender<FraudProofEvent>,
+
+    /// Those read again ([`Self::receive_fraud_proofs_again`]): few at a time, for a stranger may
+    /// have published any number.
+    fraud_again_rx: std::sync::Mutex<mpsc::Receiver<FraudProofEvent>>,
+    fraud_again_tx: mpsc::Sender<FraudProofEvent>,
+    /// When everything that had come was last taken in.
+    caught_up: std::sync::atomic::AtomicU64,
+    /// The ledgers whose proofs are being read again, or wait for their turn.
+    fraud_again: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    fraud_again_turn: std::sync::Arc<tokio::sync::Semaphore>,
 
     /// Peer pubkey mapping (secp256k1 -> nostr)
     peer_keys: RwLock<HashMap<PublicKey, nostr_sdk::PublicKey>>,
@@ -1934,6 +1948,26 @@ impl NostrTransport {
         slow_relays: Vec<String>,
         skip_nostr_verify: bool,
     ) -> Result<Self, Error> {
+        NostrTransportBuilder {
+            secret_key,
+            relays,
+            slow_relays,
+            skip_nostr_verify,
+            event_room: EVENT_ROOM,
+        }
+        .build()
+        .await
+    }
+
+    async fn build(
+        NostrTransportBuilder {
+            secret_key,
+            relays,
+            slow_relays,
+            skip_nostr_verify,
+            event_room,
+        }: NostrTransportBuilder,
+    ) -> Result<Self, Error> {
         // Convert secp256k1 key to nostr keys
         let secret_bytes = secret_key.secret_bytes();
         let nostr_secret = nostr_sdk::SecretKey::from_slice(&secret_bytes)
@@ -1946,7 +1980,7 @@ impl NostrTransport {
 
         // Create main nostr client (fast relay only) with explicit connection options
         let opts = Options::default()
-            .notification_channel_size(65536)
+            .notification_channel_size(event_room)
             .relay_limits(read_limits());
         let client = Client::builder().signer(keys.clone()).opts(opts).build();
 
@@ -2065,7 +2099,7 @@ impl NostrTransport {
         let (priority_request_tx, priority_request_rx) = mpsc::unbounded_channel();
         let (response_tx, response_rx) = mpsc::unbounded_channel();
         let (dispute_tx, dispute_rx) = mpsc::unbounded_channel();
-        let (fraud_proof_tx, fraud_proof_rx) = mpsc::unbounded_channel();
+        let (fraud_again_tx, fraud_again_rx) = mpsc::channel(32);
 
         // Spawn background mirror task if we have a durable relay
         let mirror_tx = if let Some(ref sc) = slow_client {
@@ -2110,6 +2144,7 @@ impl NostrTransport {
             primary_relay_url,
             slow_client,
             history_client,
+            read_timeout_ms: (READ_TIMEOUT.as_millis() as u64).into(),
             mirror_tx,
             keys,
             our_pubkey,
@@ -2123,8 +2158,13 @@ impl NostrTransport {
             response_tx,
             dispute_rx: std::sync::Mutex::new(dispute_rx),
             dispute_tx,
-            fraud_proof_rx: std::sync::Mutex::new(fraud_proof_rx),
-            fraud_proof_tx,
+            fraud_queue: Default::default(),
+            fraud_new_next: true.into(),
+            fraud_again_rx: std::sync::Mutex::new(fraud_again_rx),
+            fraud_again_tx,
+            caught_up: Timestamp::now().as_u64().into(),
+            fraud_again: Default::default(),
+            fraud_again_turn: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             peer_keys: RwLock::new(HashMap::new()),
             active_subscriptions: RwLock::new(std::collections::HashSet::new()),
             response_ledger_filter: RwLock::new(Vec::new()),
@@ -5532,91 +5572,154 @@ impl NostrTransport {
         self.fetch_history(base_filter).await.map(|(all, _)| all)
     }
 
-    /// The connections history is read over that are up: each relay, and which connection to it.
-    async fn history_connections(&self) -> std::collections::HashSet<(String, usize)> {
-        let relays = self.history_client.relays().await;
-        let up = relays.iter().filter(|(_, r)| r.is_connected());
-        up.map(|(url, r)| (url.to_string(), r.stats().attempts()))
-            .collect()
-    }
-
     /// Every event `base_filter` matches, and whether a relay answered it to the end: the library
     /// returns what had come when its time was up, or the connection went, as if it were all.
     async fn fetch_history(&self, base_filter: Filter) -> Result<(Vec<Event>, bool), Error> {
-        let mut all: Vec<Event> = Vec::new();
-        let whole = self.history_pages(base_filter, |page| all.extend(page)).await?;
-        Ok((all, whole))
+        // Runaway guard only (5M events); real chains end via the stall long
+        // before this.
+        Self::fetch_pages(&self.history_client, base_filter, 10_000, self.read_timeout()).await
     }
 
     /// [`Self::fetch_history`], each page given to `take` as it comes, newest first: hundreds of
-    /// thousands of events are gigabytes.
+    /// thousands of events are gigabytes. Whether a relay answered it to the end.
     async fn history_pages(
         &self,
         base_filter: Filter,
         mut take: impl FnMut(Vec<Event>),
     ) -> Result<bool, Error> {
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-        let connected = self.history_connections().await;
-        let mut in_time = true;
-        // Requested limit per page. The relay caps each query at its own maximum
-        // (often below this), which is exactly why termination must NOT depend on
-        // page size — a short page is normal, not end-of-data. We stop on a stall
-        // (no new events) instead. See `plan_paged_fetch`.
-        const PAGE: usize = 500;
-        // Runaway guard only (5M events); real chains end via the stall long
-        // before this.
-        const MAX_PAGES: u32 = 10_000;
-
-        let mut seen: std::collections::HashSet<EventId> = std::collections::HashSet::new();
-        let mut until: Option<Timestamp> = None;
-        let mut stalls = 0u32;
-        let mut pages = 0u32;
-
-        loop {
-            let mut filter = base_filter.clone().limit(PAGE);
-            if let Some(ts) = until {
-                filter = filter.until(ts);
-            }
-
-            let asked = std::time::Instant::now();
-            let events = self
-                .history_client
-                .fetch_events(vec![filter], Some(TIMEOUT))
-                .await
-                .map_err(|e| Error::Nostr(format!("Failed to fetch events: {}", e)))?;
-            in_time &= asked.elapsed() < TIMEOUT;
-
-            if events.is_empty() {
-                break;
-            }
-
-            let mut oldest: Option<u64> = None;
-            let mut page = Vec::new();
-            for event in events.into_iter() {
-                let ts = event.created_at.as_u64();
-                if oldest.is_none() || ts < oldest.unwrap() {
-                    oldest = Some(ts);
-                }
-                if seen.insert(event.id) {
-                    page.push(event);
-                }
-            }
-            let fresh = page.len();
+        let mut pages = EventPages::new(self.history_client.clone(), base_filter, 10_000);
+        pages.timeout = self.read_timeout();
+        pages.patient = true;
+        while let Some(page) = pages.next().await? {
             take(page);
+        }
+        Ok(pages.is_whole().await)
+    }
 
-            pages += 1;
-            match plan_paged_fetch(fresh, oldest, pages, MAX_PAGES, &mut stalls) {
-                PagedFetchStep::Stop => break,
-                // Page older (inclusive `until`; dedup handles boundary events
-                // that share that exact timestamp).
-                PagedFetchStep::Continue { until_secs } => {
-                    until = Some(Timestamp::from(until_secs))
+    fn read_timeout(&self) -> std::time::Duration {
+        let ms = self.read_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
+        std::time::Duration::from_millis(ms)
+    }
+
+    /// Give a page of history or of fraud proofs this long to come, and not `READ_TIMEOUT`: for a
+    /// test whose relay does not answer.
+    pub fn set_read_timeout(&self, timeout: std::time::Duration) {
+        let ms = timeout.as_millis() as u64;
+        self.read_timeout_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The fraud proofs about `ledger_id` on the relays, a page at a time, newest first. Anyone may
+    /// publish them, so a relay's newest few hundred may all be a stranger's; no more than a page
+    /// is held at once, and at most `FRAUD_PROOF_PAGES` are read.
+    pub fn fraud_proof_pages(&self, ledger_id: &str) -> FraudProofPages {
+        let filter = Filter::new().custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
+        let mut pages = FraudProofPages::new(self.fetch_client().clone(), filter);
+        pages.0.timeout = self.read_timeout();
+        pages
+    }
+
+    fn note_caught_up(&self) {
+        let now = Timestamp::now().as_u64();
+        self.caught_up.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Events were dropped before we took them in. Whatever fraud proofs were among them are read
+    /// on the relays, from a minute before we had last caught up (another's clock may be behind).
+    fn reread_lost_fraud_proofs(&self) {
+        let since = self.caught_up.load(std::sync::atomic::Ordering::Relaxed);
+        if self.fraud_queue.lost(since.saturating_sub(60)) {
+            self.reread_dropped_fraud_proofs();
+        }
+    }
+
+    /// Receive the proofs `filter` matches on the relays as if they had just come
+    /// ([`Self::try_recv_fraud_proof`]), newest first and no faster than they are judged: all of
+    /// them, however many there are, `FRAUD_PROOF_PAGES` at a time, others having their turn
+    /// between. A relay that does not answer is asked again a minute later, from there. False if
+    /// nobody receives them any more.
+    async fn receive_again(
+        client: Client,
+        filter: Filter,
+        tx: mpsc::Sender<FraudProofEvent>,
+        turn: std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> bool {
+        let mut pages = FraudProofPages::new(client.clone(), filter.clone());
+        while !tx.is_closed() {
+            let one_at_a_time = turn.acquire().await;
+            let e = loop {
+                match pages.next().await {
+                    Ok(Some(page)) => {
+                        for fp in page {
+                            if tx.send(fp).await.is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                    Ok(None) => break None,
+                    Err(e) => break Some(e),
                 }
+            };
+            drop(one_at_a_time);
+            if let Some(e) = e {
+                tracing::warn!("fraud proofs of {filter:?} not read to the end: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            } else if let Some(until) = pages.0.more {
+                pages = FraudProofPages::new(client.clone(), filter.clone().until(until));
+            } else {
+                return true;
             }
         }
+        false
+    }
 
-        let still = self.history_connections().await;
-        Ok(in_time && !connected.is_disjoint(&still))
+    /// [`Self::receive_again`] the proofs that found no room in the queue, about whatever ledger,
+    /// until none was missed meanwhile. Does not wait.
+    fn reread_dropped_fraud_proofs(&self) {
+        let (tx, turn) = (self.fraud_again_tx.clone(), self.fraud_again_turn.clone());
+        let (queue, client) = (self.fraud_queue.clone(), self.fetch_client().clone());
+        tokio::spawn(async move {
+            while let Some(since) = queue.take_missed() {
+                tracing::warn!("more fraud proofs came than are judged: reading them on the relays");
+                let filter = Filter::new().since(Timestamp::from(since));
+                if !Self::receive_again(client.clone(), filter, tx.clone(), turn.clone()).await {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// [`Self::receive_again`] the proofs about `ledger_id`. Does not wait. False when this
+    /// ledger's are being read already: they may not hold what came since.
+    pub fn receive_fraud_proofs_again(&self, ledger_id: &str) -> bool {
+        if !self.fraud_again.lock().unwrap().insert(ledger_id.to_string()) {
+            return false;
+        }
+        let (tx, turn) = (self.fraud_again_tx.clone(), self.fraud_again_turn.clone());
+        let (busy, id) = (self.fraud_again.clone(), ledger_id.to_string());
+        let client = self.fetch_client().clone();
+        let filter = Filter::new().custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
+        tokio::spawn(async move {
+            Self::receive_again(client, filter, tx, turn).await;
+            busy.lock().unwrap().remove(&id);
+        });
+        true
+    }
+
+    async fn fetch_pages(
+        client: &Client,
+        base_filter: Filter,
+        max_pages: u32,
+        timeout: std::time::Duration,
+    ) -> Result<(Vec<Event>, bool), Error> {
+        let mut pages = EventPages::new(client.clone(), base_filter, max_pages);
+        pages.timeout = timeout;
+        pages.patient = true;
+        let mut all: Vec<Event> = Vec::new();
+        while let Some(page) = pages.next().await? {
+            all.extend(page);
+        }
+        let whole = pages.is_whole().await;
+        Ok((all, whole))
     }
 
     /// [`Self::fetch_ledger_updates`] from `since` (a `created_at`, inclusive) on, with the newest
@@ -6338,8 +6441,12 @@ impl NostrTransport {
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
                             crate::metrics::record_broadcast_lag("daemon_drain", n);
                             tracing::warn!("Daemon notification receiver lagged by {} events", n);
+                            self.reread_lost_fraud_proofs();
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            self.note_caught_up();
+                            break;
+                        }
                     }
                 }
             }
@@ -6349,6 +6456,7 @@ impl NostrTransport {
                     "Daemon notification receiver lagged by {} events, re-syncing",
                     n
                 );
+                self.reread_lost_fraud_proofs();
                 // After lag, drain what we can (with budget)
                 loop {
                     if drain_start.elapsed() >= drain_budget {
@@ -6373,6 +6481,7 @@ impl NostrTransport {
             }
             Err(_) => {
                 // Timeout - no notification received, that's ok
+                self.note_caught_up();
             }
         }
 
@@ -6608,7 +6717,10 @@ impl NostrTransport {
                 self.note_decoded(kind_num, proof.is_ok());
                 match proof {
                     Ok(fp) => {
-                        let _ = self.fraud_proof_tx.send(fp);
+                        let (size, at) = (event.content.len(), event.created_at.as_u64());
+                        if self.fraud_queue.push(fp, size, at) {
+                            self.reread_dropped_fraud_proofs();
+                        }
                     }
                     // Said, not swallowed: a proof another implementation encodes differently
                     // was dropped here without a word (cl's proof 11, regtest 2026-10-14).
@@ -7033,11 +7145,6 @@ impl NostrTransport {
             serde_json::from_str(&event.content)
                 .map_err(|e| Error::Serialization(format!("Failed to parse fraud proof: {}", e)))?;
 
-        // Structural verification (chain links connect properly)
-        if let Err(e) = broadcast.verify_chain_structure() {
-            return Err(Error::Protocol(format!("Invalid fraud proof chain: {}", e)));
-        }
-
         tracing::warn!(
             "Received fraud proof: type={:?}, accused={}, ledger={}, from={}",
             broadcast.proof.proof_type,
@@ -7101,8 +7208,31 @@ impl NostrTransport {
         self.dispute_rx.lock().unwrap().try_recv().ok()
     }
 
+    /// Receive `proof`, which came another way than as an event of its own: in its turn with those
+    /// that are read again, for the queue may be full of a stranger's. One of a sender's waits for a
+    /// ledger, and what it sends of that ledger meanwhile is dropped.
+    pub fn receive_fraud_proof(&self, proof: FraudProofEvent) {
+        let key = format!("{} {}", proof.broadcast.proof.ledger_id, proof.sender);
+        if !self.fraud_again.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        let (tx, busy) = (self.fraud_again_tx.clone(), self.fraud_again.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(proof).await;
+            busy.lock().unwrap().remove(&key);
+        });
+    }
+
     pub fn try_recv_fraud_proof(&self) -> Option<FraudProofEvent> {
-        self.fraud_proof_rx.lock().unwrap().try_recv().ok()
+        // In turn: whoever keeps the queue full would keep out what is read again.
+        let turn = std::sync::atomic::Ordering::Relaxed;
+        let new = || self.fraud_queue.pop();
+        let again = || self.fraud_again_rx.lock().unwrap().try_recv().ok();
+        if self.fraud_new_next.fetch_xor(true, turn) {
+            new().or_else(again)
+        } else {
+            again().or_else(new)
+        }
     }
 
     /// Disconnect from all relays
@@ -7126,7 +7256,6 @@ impl NostrTransport {
     }
 }
 
-/// Builder for NostrTransport with configuration options
 /// The update a Kind 9100 `event` carries, if it is authentic and of `ledger_id`.
 fn authentic_update_of(
     event: &Event,
@@ -7138,11 +7267,16 @@ fn authentic_update_of(
     (update.ledger_id_hex() == ledger_id).then_some(update)
 }
 
+/// [`NostrTransportBuilder::event_room`] unless it is set.
+const EVENT_ROOM: usize = 65536;
+
+/// Builder for NostrTransport with configuration options
 pub struct NostrTransportBuilder {
     secret_key: SecretKey,
     relays: Vec<String>,
     slow_relays: Vec<String>,
     skip_nostr_verify: bool,
+    event_room: usize,
 }
 
 impl NostrTransportBuilder {
@@ -7152,7 +7286,14 @@ impl NostrTransportBuilder {
             relays: Vec::new(),
             slow_relays: Vec::new(),
             skip_nostr_verify: false,
+            event_room: EVENT_ROOM,
         }
+    }
+
+    /// How many events wait for the owner's loop before the library drops the oldest.
+    pub fn event_room(mut self, events: usize) -> Self {
+        self.event_room = events;
+        self
     }
 
     pub fn relay(mut self, url: impl Into<String>) -> Self {
@@ -7176,13 +7317,7 @@ impl NostrTransportBuilder {
     }
 
     pub async fn build(self) -> Result<NostrTransport, Error> {
-        NostrTransport::new_with_slow(
-            self.secret_key,
-            self.relays,
-            self.slow_relays,
-            self.skip_nostr_verify,
-        )
-        .await
+        NostrTransport::build(self).await
     }
 }
 
@@ -7378,6 +7513,177 @@ enum PagedFetchStep {
     Continue { until_secs: u64 },
     /// Stop — the full result set has been walked (or the runaway cap tripped).
     Stop,
+}
+
+/// What a filter matches on the relays, a page at a time, newest first, each event once.
+struct EventPages {
+    client: Client,
+    filter: Filter,
+    max_pages: u32,
+    seen: std::collections::HashSet<EventId>,
+    until: Option<Timestamp>,
+    stalls: u32,
+    pages: u32,
+    done: bool,
+    /// Started again: pages of what was read before are to be expected.
+    again: bool,
+    /// Where `max_pages` ended the reading: there may be more from here back.
+    more: Option<Timestamp>,
+    /// What a page is given to come in.
+    timeout: std::time::Duration,
+    /// Go on after a page that did not come in time, for whatever there is.
+    patient: bool,
+    /// The connections that were up at the start, and whether each page came in time.
+    connected: Option<std::collections::HashSet<(String, usize)>>,
+    in_time: bool,
+}
+
+/// What a page of history is given to come in.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The connections of `client` that are up: each relay, and which connection to it.
+async fn connections(client: &Client) -> std::collections::HashSet<(String, usize)> {
+    let relays = client.relays().await;
+    let up = relays.iter().filter(|(_, r)| r.is_connected());
+    up.map(|(url, r)| (url.to_string(), r.stats().attempts()))
+        .collect()
+}
+
+impl EventPages {
+    fn new(client: Client, filter: Filter, max_pages: u32) -> Self {
+        Self {
+            client,
+            filter,
+            max_pages,
+            seen: Default::default(),
+            until: None,
+            stalls: 0,
+            pages: 0,
+            done: false,
+            again: false,
+            more: None,
+            timeout: READ_TIMEOUT,
+            patient: false,
+            connected: None,
+            in_time: true,
+        }
+    }
+
+    /// Whether a relay answered every page to the end: the library returns what had come when its
+    /// time was up, or the connection went, as if it were all. Asked after the last.
+    async fn is_whole(&self) -> bool {
+        let still = connections(&self.client).await;
+        let at_the_start = self.connected.as_ref();
+        self.in_time && at_the_start.is_some_and(|c| !c.is_disjoint(&still))
+    }
+
+    /// Read from the newest again; what was read is not returned again.
+    fn start_again(&mut self) {
+        (self.until, self.connected) = (None, None);
+        (self.stalls, self.pages) = (0, 0);
+        (self.done, self.in_time) = (false, true);
+        (self.again, self.more) = (true, None);
+    }
+
+    /// The next page's new events, perhaps none; `None` after the last. After an error the same
+    /// page may be asked for again.
+    async fn next(&mut self) -> Result<Option<Vec<Event>>, Error> {
+        // Requested limit per page. The relay caps each query at its own maximum
+        // (often below this), which is exactly why termination must NOT depend on
+        // page size — a short page is normal, not end-of-data. We stop on a stall
+        // (no new events) instead. See `plan_paged_fetch`.
+        const PAGE: usize = 500;
+
+        if self.done {
+            return Ok(None);
+        }
+        let mut filter = self.filter.clone().limit(PAGE);
+        if let Some(ts) = self.until {
+            filter = filter.until(ts);
+        }
+        if self.connected.is_none() {
+            self.connected = Some(connections(&self.client).await);
+        }
+        let asked = std::time::Instant::now();
+        let events = self
+            .client
+            .fetch_events(vec![filter], Some(self.timeout))
+            .await
+            .map_err(|e| Error::Nostr(format!("Failed to fetch events: {}", e)))?;
+        self.in_time &= asked.elapsed() < self.timeout;
+        if events.is_empty() {
+            self.done = true;
+            return Ok(None);
+        }
+        let oldest = events.iter().map(|e| e.created_at.as_u64()).min();
+        let mut page: Vec<Event> = events.into_iter().collect();
+        page.retain(|e| self.seen.insert(e.id));
+        self.pages += 1;
+        // Pages of what we have are no sign of the end, or a reading cut far back and started
+        // again would end before it came there. A relay that ignores `until` still stalls.
+        let back = |o| self.until.is_none_or(|u| o <= u.as_u64());
+        if self.again && oldest.is_some_and(back) {
+            self.stalls = 0;
+        }
+        if self.pages >= self.max_pages {
+            let past = u64::from(page.is_empty());
+            self.more = oldest.map(|o| Timestamp::from(o.saturating_sub(past)));
+        }
+        match plan_paged_fetch(
+            page.len(),
+            oldest,
+            self.pages,
+            self.max_pages,
+            &mut self.stalls,
+        ) {
+            PagedFetchStep::Stop => self.done = true,
+            // Page older (inclusive `until`; dedup handles boundary events
+            // that share that exact timestamp).
+            PagedFetchStep::Continue { until_secs } => {
+                self.until = Some(Timestamp::from(until_secs))
+            }
+        }
+        // It will not be whole, and the next page would take as long.
+        self.done |= !self.in_time && !self.patient;
+        Ok(Some(page))
+    }
+}
+
+/// [`NostrTransport::fraud_proof_pages`].
+pub struct FraudProofPages(EventPages);
+
+impl FraudProofPages {
+    /// Whether there are more, past the last page that is given.
+    pub fn is_cut(&self) -> bool {
+        self.0.more.is_some()
+    }
+
+    fn new(client: Client, filter: Filter) -> Self {
+        const FRAUD_PROOF_PAGES: u32 = 40;
+        let filter = filter.kind(Kind::Custom(KIND_FRAUD_PROOF));
+        Self(EventPages::new(client, filter, FRAUD_PROOF_PAGES))
+    }
+
+    /// The next page's proofs, newest first; `None` after the last page. An error when no relay
+    /// answered to the end: asked again after that, it reads from the newest, for what is new.
+    pub async fn next(&mut self) -> Result<Option<Vec<FraudProofEvent>>, Error> {
+        let Some(mut events) = self.0.next().await? else {
+            if self.0.is_whole().await {
+                return Ok(None);
+            }
+            self.0.start_again();
+            return Err(Error::Nostr("no relay answered to the end".into()));
+        };
+        events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        let read = |e: &Event| {
+            Some(FraudProofEvent {
+                broadcast: serde_json::from_str(&e.content).ok()?,
+                event_id: e.id.to_hex(),
+                sender: e.pubkey.to_hex(),
+            })
+        };
+        Ok(Some(events.iter().filter_map(read).collect()))
+    }
 }
 
 /// Pure loop-control for backward `until` pagination of a newest-first,

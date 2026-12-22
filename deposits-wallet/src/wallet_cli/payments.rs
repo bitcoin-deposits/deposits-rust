@@ -1410,14 +1410,43 @@ pub async fn make_invoice(args: &[String]) -> Result<(), Box<dyn std::error::Err
     match transport.wait_for_response(&request_id, 60000).await {
         Ok(response) => {
             if response.success {
-                if let Some(result) = &response.result {
-                    if let Some(invoice) = result.get("invoice").and_then(|v| v.as_str()) {
-                        println!();
-                        println!("{}", invoice);
-                        return Ok(());
+                // The node sends the answer as an object or as its JSON text.
+                let answer = match &response.result {
+                    Some(serde_json::Value::String(text)) => serde_json::from_str(text).ok(),
+                    other => other.clone(),
+                }
+                .ok_or("Response missing invoice")?;
+                let view = super::ledger_view(&transport, ledger_id).await;
+                let operator = view.require("take an invoice for it")?.state.parent_pubkey;
+                let vouched = super::invoice_vouched(
+                    ledger_id,
+                    &operator,
+                    &view.members(),
+                    &answer,
+                    &deposits_core::types::compute_deposit_id(&descriptor),
+                    amount_sats * 1000,
+                )?;
+                // Whole, signatures included: the evidence if a payment is never credited.
+                let mut kept: Vec<serde_json::Value> =
+                    serde_json::from_str(&std::fs::read_to_string(&deposits_file)?)?;
+                for d in kept.iter_mut() {
+                    if d.get("alias").and_then(|v| v.as_str()) == Some(&alias) {
+                        if let Some(fields) = d.as_object_mut() {
+                            let all = fields.entry("invoices").or_insert_with(|| serde_json::json!([]));
+                            if let Some(all) = all.as_array_mut() {
+                                all.push(answer.clone());
+                            }
+                        }
+                        break;
                     }
                 }
-                Err("Response missing invoice".into())
+                std::fs::write(&deposits_file, serde_json::to_string_pretty(&kept)?)?;
+                if !vouched {
+                    println!("WARNING: this ledger has no quorum, so no member cosigned this invoice.");
+                }
+                println!();
+                println!("{}", answer["invoice"].as_str().unwrap_or_default());
+                Ok(())
             } else {
                 let error = response.error.as_deref().unwrap_or("Unknown error");
                 Err(format!("Invoice request failed: {}", error).into())

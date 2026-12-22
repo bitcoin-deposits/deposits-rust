@@ -26,19 +26,27 @@
 //! is judged every [`PROGRESS_REJUDGE`] until a verdict ([`ParkedProofs::settle`])
 //! or its expiry.
 //!
-//! Bounded: at most [`PARK_CAP_PER_LEDGER`] proofs per accused ledger (one per
-//! proof hash), each for at most [`PARK_TTL`]. When a ledger's set is full a new
+//! Bounded: at most [`PARK_CAP_PER_LEDGER`] proofs and [`PARK_BYTES_PER_LEDGER`] per accused
+//! ledger (one per distinct proof, every term counted), each for at most [`PARK_TTL`], and of
+//! ledgers we cosign only: anybody can name any number of others. When we come to cosign one,
+//! what the relays have about it is read ([`ParkedProofs::note_members`]). When a ledger's set is full a new
 //! proof displaces the parked one whose needs reach furthest past our replica
 //! (the least likely to become judgeable), or is dropped if it reaches further
-//! itself.
+//! itself. Anyone can fill a set with false proofs that cannot be judged yet
+//! either, so the relays keep what it does not: after a set was full, the
+//! ledger's fraud proofs are read again ([`ParkedProofs::take_crowded`]), every
+//! [`PROGRESS_REJUDGE`] until they can be judged and none is parked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// How long a proof stays parked before it is dropped unjudged.
-pub(crate) const PARK_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long a proof stays parked before it is dropped unjudged. An hour was too short for a ledger we
+/// do not hold: 300,000 updates take some 40 minutes to read, a pass at a time.
+pub(crate) const PARK_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 /// Parked proofs per accused ledger.
 pub(crate) const PARK_CAP_PER_LEDGER: usize = 32;
+/// The same, in bytes of their broadcasts.
+pub(crate) const PARK_BYTES_PER_LEDGER: usize = 256 * 1024;
 
 pub(crate) use deposits_core::fraud::unmet_history_needs as unmet_needs;
 
@@ -54,7 +62,7 @@ fn shortfall(needs: &[(String, u64)], tip_of: &impl Fn(&str) -> Option<u64>) -> 
 /// At most this many copies of one proof, equal in what its hash covers, wait at a time.
 pub(crate) const PARK_VARIANTS: usize = 4;
 
-/// Which proof: its hash, and `whole`, the digest of all its broadcast says. The hash leaves out
+/// Which proof: its hash, and `whole`, the digest of every field of it. The hash leaves out
 /// things a proof is judged by (signatures, the proof's sequence, the chain it carries), so anyone
 /// can make a copy that is refused and has the hash of one that waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +74,7 @@ pub(crate) struct ProofId {
 impl ProofId {
     pub(crate) fn of(b: &deposits_core::fraud::FraudBroadcast) -> Self {
         use bitcoin::hashes::{sha256, Hash};
-        let json = serde_json::to_vec(b).expect("a broadcast has a JSON form");
+        let json = serde_json::to_vec(&b.proof).expect("a proof has a JSON form");
         Self {
             hash: b.proof.proof_hash(),
             whole: sha256::Hash::hash(&json).to_byte_array(),
@@ -85,7 +93,7 @@ impl From<[u8; 32]> for ProofId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParkOutcome {
     Parked,
-    /// The same proof (by hash) is already parked.
+    /// The same proof, term for term, is already parked.
     AlreadyParked,
     /// The ledger's set was full: this one displaced a further-reaching proof.
     ParkedDisplacing,
@@ -103,6 +111,7 @@ pub(crate) struct Parked<E> {
     /// Our replica tips of the needed ledgers when last judged.
     tips: Vec<Option<u64>>,
     judged_at: Instant,
+    size: usize,
 }
 
 /// A parked proof is judged again on PROGRESS too, not only once its needs are
@@ -111,10 +120,25 @@ pub(crate) struct Parked<E> {
 /// was behind and has reached T can judge it although T+1 may never exist.
 pub(crate) const PROGRESS_REJUDGE: Duration = Duration::from_secs(60);
 
+/// Proofs are judged again for so long at a time; the rest, in turn.
+const REJUDGE_FOR: Duration = Duration::from_secs(2);
+
 /// The parked set. Generic over the event so tests need no relay types.
 pub(crate) struct ParkedProofs<E> {
     by_ledger: HashMap<String, Vec<Parked<E>>>,
+    /// When a ledger's set first had no room for a proof since they were last read: or whoever sends
+    /// another every minute puts the reading off for good. `None` for a ledger whose proofs on the
+    /// relays were never read.
+    crowded: HashMap<String, Option<Instant>>,
+    /// What found no room or lost its place, until [`super::Node::note_displaced_proofs`].
+    displaced: Vec<(String, [u8; 32])>,
+    /// The ledgers we cosign, when last looked.
+    members: HashSet<String>,
+    looked_at: Option<Instant>,
+    /// What an event counts against [`PARK_BYTES_PER_LEDGER`].
+    pub(crate) size_of: fn(&E) -> usize,
     pub(crate) cap: usize,
+    pub(crate) cap_bytes: usize,
     pub(crate) ttl: Duration,
     pub(crate) progress_rejudge: Duration,
 }
@@ -123,7 +147,13 @@ impl<E> Default for ParkedProofs<E> {
     fn default() -> Self {
         Self {
             by_ledger: HashMap::new(),
+            crowded: HashMap::new(),
+            displaced: Vec::new(),
+            members: HashSet::new(),
+            looked_at: None,
+            size_of: |_| 0,
             cap: PARK_CAP_PER_LEDGER,
+            cap_bytes: PARK_BYTES_PER_LEDGER,
             ttl: PARK_TTL,
             progress_rejudge: PROGRESS_REJUDGE,
         }
@@ -135,6 +165,13 @@ fn tips_of(needs: &[(String, u64)], tip_of: &impl Fn(&str) -> Option<u64>) -> Ve
 }
 
 impl<E: Clone> ParkedProofs<E> {
+    pub(crate) fn sized(size_of: fn(&E) -> usize) -> Self {
+        Self {
+            size_of,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.by_ledger.values().map(Vec::len).sum()
     }
@@ -179,14 +216,21 @@ impl<E: Clone> ParkedProofs<E> {
         now: Instant,
         tip_of: &impl Fn(&str) -> Option<u64>,
     ) -> ParkOutcome {
-        let cap = self.cap;
+        let (cap, cap_bytes) = (self.cap, self.cap_bytes);
         // expired ones too: `take_ready` drops them, says so, and waits out a chain fault
         let set = self.by_ledger.entry(ledger.to_string()).or_default();
         if set.iter().any(|p| p.id == id) {
             return ParkOutcome::AlreadyParked;
         }
-        let ours = shortfall(&needs, tip_of);
-        let entry = Parked {
+        let size = (self.size_of)(&event);
+        let bytes = |set: &[Parked<E>]| set.iter().map(|p| p.size).sum::<usize>();
+        let copies = set.iter().filter(|p| p.id.hash == id.hash).count();
+        if copies >= PARK_VARIANTS || copies > 0 && bytes(set) + size > cap_bytes {
+            self.crowded.entry(ledger.to_string()).or_insert(Some(now));
+            return ParkOutcome::Full;
+        }
+        set.push(Parked {
+            size,
             event,
             id,
             tips: tips_of(&needs, tip_of),
@@ -194,33 +238,72 @@ impl<E: Clone> ParkedProofs<E> {
             parked_at: now,
             waits_on_chain,
             judged_at: now,
-        };
-        // Each kind's reach is that of the copy that reaches least far, or a copy that reaches
-        // further would put the kind out.
-        let mut kinds: HashMap<[u8; 32], (usize, u64)> = HashMap::new();
-        for p in set.iter() {
-            let reach = shortfall(&p.needs, tip_of);
-            let kind = kinds.entry(p.id.hash).or_insert((0, reach));
-            *kind = (kind.0 + 1, kind.1.min(reach));
-        }
-        if let Some(&(copies, _)) = kinds.get(&id.hash) {
-            if copies >= PARK_VARIANTS {
-                return ParkOutcome::Full;
+        });
+        let mut outcome = ParkOutcome::Parked;
+        loop {
+            // Each kind where its oldest is, and as far as the copy reaches that reaches least far:
+            // or a copy that reaches further would put the kind out.
+            let mut kinds: Vec<([u8; 32], u64)> = Vec::new();
+            for p in set.iter() {
+                let reach = shortfall(&p.needs, tip_of);
+                match kinds.iter_mut().find(|k| k.0 == p.id.hash) {
+                    Some(kind) => kind.1 = kind.1.min(reach),
+                    None => kinds.push((p.id.hash, reach)),
+                }
             }
-        } else if kinds.len() >= cap {
-            let (worst, (_, reach)) = kinds
-                .into_iter()
-                .max_by_key(|&(_, (_, reach))| reach)
-                .expect("a full set is not empty");
-            if reach <= ours {
-                return ParkOutcome::Full;
+            if copies > 0 || kinds.len() <= cap && bytes(set) <= cap_bytes {
+                return outcome;
             }
+            self.crowded.entry(ledger.to_string()).or_insert(Some(now));
+            // the furthest-reaching goes; of equals the newest
+            let worst = kinds.iter().max_by_key(|k| k.1).expect("a full set is not empty").0;
             set.retain(|p| p.id.hash != worst);
-            set.push(entry);
-            return ParkOutcome::ParkedDisplacing;
+            self.displaced.push((ledger.to_string(), worst));
+            if worst == id.hash {
+                outcome = ParkOutcome::Full;
+            } else if outcome == ParkOutcome::Parked {
+                outcome = ParkOutcome::ParkedDisplacing;
+            }
         }
-        set.push(entry);
-        ParkOutcome::Parked
+    }
+
+    /// The ledgers we cosign and hold are `now_ours`: those that are new have their proofs read
+    /// from the relays, for none was kept before ([`Self::take_crowded`]). `at` is `None` at the
+    /// start: what we load is not new.
+    pub(crate) fn note_members(&mut self, now_ours: HashSet<String>, at: Option<Instant>) {
+        if at.is_some() {
+            for new in now_ours.difference(&self.members) {
+                self.crowded.insert(new.clone(), None);
+            }
+        }
+        self.members = now_ours;
+        self.looked_at = at;
+    }
+
+    /// Whether it is time to look at which ledgers we cosign ([`Self::note_members`]).
+    fn look_due(&self, now: Instant) -> bool {
+        let every = self.progress_rejudge;
+        self.looked_at.is_none_or(|at| now.duration_since(at) >= every)
+    }
+
+    /// Whether a proof held here rests on `ledger`.
+    pub(crate) fn needs(&self, ledger: &str) -> bool {
+        let mut held = self.by_ledger.values().flatten();
+        held.any(|p| p.needs.iter().any(|(l, _)| l == ledger))
+    }
+
+    pub(crate) fn read_later(&mut self, ledger: String, now: Instant) {
+        self.crowded.entry(ledger).or_insert(Some(now));
+    }
+
+    /// The ledgers whose proofs on the relays are to be read: their set was full, or they are new.
+    pub(crate) fn take_crowded(&mut self, now: Instant) -> Vec<String> {
+        let wait = self.progress_rejudge;
+        let due = |at: &Option<Instant>| at.is_none_or(|at| now.duration_since(at) >= wait);
+        let ledgers = self.crowded.iter().filter(|(_, at)| due(at));
+        let ledgers: Vec<String> = ledgers.map(|(l, _)| l.clone()).collect();
+        self.crowded.retain(|_, at| !due(at));
+        ledgers
     }
 
     /// The proof reached a verdict: it waits for nothing. Whether a copy with its hash still does.
@@ -300,6 +383,15 @@ impl super::Node {
         l.history.last().map(|u| u.sequence_number)
     }
 
+    /// A proof that is not parked any more is not said to await a verdict: the relays keep it, and
+    /// a stranger can send any number.
+    pub(crate) fn note_displaced_proofs(&self) {
+        let displaced = std::mem::take(&mut self.parked_fraud_proofs.lock().unwrap().displaced);
+        for (ledger, hash) in displaced {
+            self.verdict_reached(&parked_name(&ledger, &hash));
+        }
+    }
+
     pub(crate) fn settle_parked_proof(&self, broadcast: &deposits_core::fraud::FraudBroadcast) {
         let (ledger, id) = (&broadcast.proof.ledger_id, ProofId::of(broadcast));
         let copy_waits = self.parked_fraud_proofs.lock().unwrap().settle(ledger, id);
@@ -308,19 +400,44 @@ impl super::Node {
         }
     }
 
+    /// The ledgers we are to act on proofs about: those we joined and hold.
+    pub(crate) fn cosigned_replicas(&self) -> HashSet<String> {
+        let joined = self.get_joined_ledger_ids().into_iter();
+        joined.filter(|l| self.replica_tip(l).is_some()).collect()
+    }
+
     /// Judge again every parked fraud proof whose needs our replicas now meet;
     /// drop the expired ones. Called from the run loop after each batch of
     /// ledger updates, so a proof is judged within one pass of the update it
     /// was waiting for.
     pub(crate) async fn rejudge_parked_fraud_proofs(&self) {
+        let now = Instant::now();
+        if self.parked_fraud_proofs.lock().unwrap().look_due(now) {
+            let ours = self.cosigned_replicas();
+            self.parked_fraud_proofs.lock().unwrap().note_members(ours, Some(now));
+        }
         let fault = self.chain_fault().is_some() || self.awaits_a_relay();
-        let (ready, expired) = {
+        let (ready, expired, crowded) = {
             let mut parked = self.parked_fraud_proofs.lock().unwrap();
-            if parked.len() == 0 {
+            let crowded = parked.take_crowded(Instant::now());
+            if parked.len() == 0 && crowded.is_empty() {
                 return;
             }
-            parked.take_ready(Instant::now(), &|l: &str| self.replica_tip(l), fault)
+            let (ready, expired) =
+                parked.take_ready(Instant::now(), &|l: &str| self.replica_tip(l), fault);
+            (ready, expired, crowded)
         };
+        for l in crowded {
+            if self.replica_tip(&l).is_some() {
+                tracing::info!(
+                    "Reading the fraud proofs of {}... on the relays",
+                    &l[..16.min(l.len())]
+                );
+                if !self.nostr.receive_fraud_proofs_again(&l) {
+                    self.parked_fraud_proofs.lock().unwrap().read_later(l, now);
+                }
+            }
+        }
         for (ledger, hash) in expired {
             let name = parked_name(&ledger, &hash);
             self.verdict_reached(&name);
@@ -328,19 +445,18 @@ impl super::Node {
                 "Dropped the parked {name} unjudged: what it waits for did not come within {PARK_TTL:?}"
             );
         }
-        for fp in ready {
+        let began = Instant::now();
+        let mut ready = ready.into_iter();
+        while let Some(fp) = ready.next() {
             tracing::info!(
                 "Re-judging parked fraud proof {}... on {}...",
                 &hex::encode(fp.broadcast.proof.proof_hash())[..16],
                 &fp.broadcast.proof.ledger_id[..16.min(fp.broadcast.proof.ledger_id.len())]
             );
-            if tokio::time::timeout(Duration::from_secs(5), self.handle_fraud_proof(fp))
-                .await
-                .is_err()
-            {
-                tracing::error!(
-                    "handle_fraud_proof (re-judging a parked proof) timed out after 5s"
-                );
+            self.judge_in_time(fp).await;
+            if began.elapsed() > REJUDGE_FOR {
+                // they may have left the set
+                self.judge_next(ready.by_ref());
             }
         }
     }
@@ -435,6 +551,23 @@ mod tests {
             parked.park(&other, h(1), vec![(other.clone(), 3)], 1, now, &tip),
             ParkOutcome::Parked
         );
+    }
+
+    /// Bytes count as well as number.
+    #[test]
+    fn a_few_large_proofs_fill_a_set() {
+        let mut parked = ParkedProofs::<usize>::sized(|e| *e);
+        let now = Instant::now();
+        let tip = |_: &str| Some(4);
+        let mut park = |i: u8, size| {
+            parked.park(L, h(i), vec![(L.to_string(), 9)], size, now, &tip)
+        };
+        assert_eq!(park(1, PARK_BYTES_PER_LEDGER / 2), ParkOutcome::Parked);
+        assert_eq!(park(2, PARK_BYTES_PER_LEDGER / 2), ParkOutcome::Parked);
+        assert_eq!(park(3, 1), ParkOutcome::Full);
+        assert_eq!(parked.len(), 2);
+        let later = now + PROGRESS_REJUDGE;
+        assert_eq!(parked.take_crowded(later), vec![L.to_string()]);
     }
 
     /// Copies of a proof have one place together, and put nothing out.

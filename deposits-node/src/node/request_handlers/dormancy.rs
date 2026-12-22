@@ -144,6 +144,11 @@ impl Node {
         source: &str,
         carried: Vec<deposits_core::SignedLedgerUpdate>,
     ) -> Vec<Vec<deposits_core::SignedLedgerUpdate>> {
+        #[cfg(test)]
+        {
+            let slow = *self.slow_reads.lock().unwrap();
+            tokio::time::sleep(slow.unwrap_or_default()).await;
+        }
         let held = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
@@ -241,7 +246,7 @@ impl Node {
         // we hold in memory, is read from the disk once and remembered.
         let hist = match self.replica_window(&receiver) {
             Some(h) => h,
-            None => self.receiver_history(&receiver).await,
+            None => self.history_soon(&receiver).await?,
         };
         if !hist.iter().any(|u| {
             u.sequence_number == accept.sequence_number && u.chain_hash() == accept.chain_hash()
@@ -301,7 +306,7 @@ impl Node {
             .dormancy_accept
             .as_ref()
             .ok_or("no accept to resolve")?;
-        let hist = self.receiver_history(source).await;
+        let hist = self.history_soon(source).await?;
         let nu = hist.iter().rev().find(|u| {
             matches!(LedgerOperation::tlv_decode(&u.message),
                 Ok(LedgerOperation::DormancyNotice { manifest_hash: Some(h), .. }) if h == accept.manifest_hash)

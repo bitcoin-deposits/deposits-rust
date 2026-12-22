@@ -781,9 +781,19 @@ pub struct Node {
     /// they rest on is behind; re-judged once it catches up (see
     /// `parked_proofs`).
     parked_fraud_proofs: Mutex<parked_proofs::ParkedProofs<crate::nostr::FraudProofEvent>>,
+    /// Ledgers held only because a fraud proof named them, oldest first (see `proof_visitors`).
+    proof_visitors: Mutex<Vec<String>>,
     /// Received fraud broadcasts that verified here recently, by content hash: a re-sent copy
     /// skips the verification (see `inbound::RecentVerified`).
     recent_verified_proofs: Mutex<inbound::RecentVerified>,
+    /// Proofs whose verification takes long, and how long the loop rests from judging.
+    aside: Mutex<judge_aside::Aside>,
+    readings: Mutex<source_reading::Readings>,
+    watches_running: [std::sync::atomic::AtomicBool; 6],
+    /// This node, for work that goes on past whoever asked for it. Set once it is shared.
+    me: std::sync::OnceLock<std::sync::Weak<Node>>,
+    #[cfg(test)]
+    pub(crate) slow_reads: Mutex<Option<std::time::Duration>>,
 
     /// Our dispute forks whose own updates did not all reach the relay;
     /// retried every periodic (see `fork_publish`).
@@ -948,6 +958,8 @@ mod flood_stall_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod pending_ids_tests;
+#[cfg(test)]
 mod recovery_command_tests;
 #[cfg(test)]
 mod deposit_depth_tests;
@@ -957,6 +969,8 @@ mod recorded_spends;
 mod offer_evidence_tests;
 #[cfg(test)]
 mod signed_offer_tests;
+#[cfg(test)]
+mod signed_invoice_tests;
 #[cfg(test)]
 mod unjudged_tests;
 #[cfg(test)]
@@ -1033,7 +1047,10 @@ pub mod operations;
 pub(crate) mod promise_policy;
 pub(crate) mod ln_settle;
 pub(crate) mod accusations;
+mod source_reading;
+pub(crate) mod judge_aside;
 pub mod parked_proofs;
+pub mod proof_visitors;
 pub mod rearm;
 pub mod residue;
 pub(crate) mod relay_walk;

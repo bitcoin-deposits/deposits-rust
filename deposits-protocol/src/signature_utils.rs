@@ -21,34 +21,44 @@
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::PublicKey;
 
-/// Build the message a quorum member signs when co-signing an invoice.
-///
-/// Format: BIP-340 tagged hash with tag `deposits/invoice_cosign` over
-/// `ledger_id_bytes || payment_hash || deposit_id || amount_msat (LE)
-///   || cosigner_ledger_hash`. The cosigner commits to both the invoice
-/// terms and their own ledger state at the moment they cosigned, which
-/// is what makes the cosignature meaningful for fraud claims later.
-pub fn invoice_cosign_signing_message(
+/// DEP-10: the digest an operator signs of an invoice it made, BIP-340 tagged hash
+/// `deposits/invoice/v2` over `ledger_id (hex text) || payment_hash || deposit_id
+///   || u64_le(amount_msat)`.
+pub fn invoice_digest(
     ledger_id: &str,
     payment_hash: &[u8; 32],
     deposit_id: &crate::types::DepositId,
     amount_msat: u64,
+) -> [u8; 32] {
+    tagged(
+        b"deposits/invoice/v2",
+        &[
+            ledger_id.as_bytes(),
+            payment_hash,
+            deposit_id,
+            &amount_msat.to_le_bytes(),
+        ],
+    )
+}
+
+/// DEP-10: the digest a quorum member signs of an invoice, BIP-340 tagged hash
+/// `deposits/invoice_cosign/v2` over `invoice_digest || operator x-only key || operator_signature
+/// || cosigner_ledger_hash`.
+pub fn invoice_cosign_digest(
+    invoice_digest: &[u8; 32],
+    operator_id: &PublicKey,
+    operator_signature: &[u8; 64],
     cosigner_ledger_hash: &[u8; 32],
 ) -> [u8; 32] {
-    let mut data = Vec::new();
-    data.extend_from_slice(ledger_id.as_bytes());
-    data.extend_from_slice(payment_hash);
-    data.extend_from_slice(deposit_id);
-    data.extend_from_slice(&amount_msat.to_le_bytes());
-
-    let tag = b"deposits/invoice_cosign";
-    let tag_hash = sha256::Hash::hash(tag);
-    let mut tagged = Vec::with_capacity(64 + data.len() + 32);
-    tagged.extend_from_slice(tag_hash.as_byte_array());
-    tagged.extend_from_slice(tag_hash.as_byte_array());
-    tagged.extend_from_slice(&data);
-    tagged.extend_from_slice(cosigner_ledger_hash);
-    sha256::Hash::hash(&tagged).to_byte_array()
+    tagged(
+        b"deposits/invoice_cosign/v2",
+        &[
+            invoice_digest,
+            &operator_id.serialize()[1..],
+            operator_signature,
+            cosigner_ledger_hash,
+        ],
+    )
 }
 
 fn tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
@@ -251,13 +261,7 @@ mod tests {
         let payment_hash = [0x22u8; 32];
         let amount = 1000u64;
         let auth = invoice_credit_auth_signing_message(&deposit_id, &payment_hash, amount);
-        let cosign = invoice_cosign_signing_message(
-            "ledger_id_string",
-            &payment_hash,
-            &deposit_id,
-            amount,
-            &[0u8; 32], // cosigner_ledger_hash
-        );
+        let cosign = invoice_digest("ledger_id_string", &payment_hash, &deposit_id, amount);
         assert_ne!(auth, cosign);
     }
 }

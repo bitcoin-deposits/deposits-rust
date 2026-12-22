@@ -1684,6 +1684,80 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
     }
 }
 
+/// An invoice goes to a payer only when its BOLT11 asks for our amount under a payment hash that the
+/// ledger's operator signed for our deposit, and a seated member cosigned that (DEP-10).
+#[test]
+fn an_invoice_needs_its_signatures() {
+    use bitcoin::secp256k1::{Message, PublicKey, Secp256k1};
+    use deposits_core::signature_utils as sigs;
+    use deposits_wallet::wallet_cli::invoice_vouched;
+    let ledger = "ab".repeat(32);
+    let (op, member) = (kp(OP), kp(11));
+    let bolt11 = |hash: [u8; 32], msat: Option<u64>| {
+        use bitcoin::hashes::{sha256, Hash};
+        let b = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+            .description("ours".into())
+            .payment_hash(sha256::Hash::from_byte_array(hash))
+            .payment_secret(lightning_invoice::PaymentSecret([1; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(1_800_000_000))
+            .min_final_cltv_expiry_delta(18);
+        let sign = |m: &Message| Secp256k1::new().sign_ecdsa_recoverable(m, &kp(77).secret_key());
+        match msat {
+            Some(msat) => b.amount_milli_satoshis(msat).build_signed(sign),
+            None => b.build_signed(sign),
+        }
+        .unwrap()
+        .to_string()
+    };
+    let sign = |digest: [u8; 32], by: &Keypair| {
+        let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(digest), by);
+        sig.serialize()
+    };
+    // `op` signs for `hash`, `by` cosigns; the BOLT11 is the good one
+    let invoice = |op: &Keypair, by: &Keypair, hash: [u8; 32]| {
+        let terms = sigs::invoice_digest(&ledger, &hash, &deposit(US), 5000);
+        let sig = sign(terms, op);
+        let digest = sigs::invoice_cosign_digest(&terms, &kp(OP).public_key(), &sig, &[6; 32]);
+        serde_json::json!({
+            "invoice": bolt11([5; 32], Some(5000)),
+            "payment_hash": hex::encode(hash),
+            "operator_signature": hex::encode(sig),
+            "cosigner_pubkey": by.public_key().to_string(),
+            "cosigner_ledger_hash": hex::encode([6u8; 32]),
+            "cosign_signature": hex::encode(sign(digest, by)),
+        })
+    };
+    let members: Vec<PublicKey> = vec![member.public_key(), kp(12).public_key()];
+    let asked = |i: &serde_json::Value, members: &[PublicKey], who: u8, msat: u64| {
+        invoice_vouched(&ledger, &kp(OP).public_key(), members, i, &deposit(who), msat)
+            .map_err(|e| e.to_string())
+    };
+    let good = invoice(&op, &member, [5; 32]);
+    assert_eq!(asked(&good, &members, US, 5000), Ok(true));
+    assert_eq!(asked(&good, &[], US, 5000), Ok(false), "no quorum, and it says so");
+    let with = |k: &str, v: serde_json::Value| {
+        let mut i = good.clone();
+        i[k] = v;
+        i
+    };
+    let refused = |i: serde_json::Value, why: &str| {
+        let e = asked(&i, &members, US, 5000).expect_err(why);
+        assert!(e.contains(why), "{why}: {e}");
+    };
+    refused(with("operator_signature", serde_json::Value::Null), "operator's signature");
+    refused(invoice(&member, &member, [5; 32]), "operator's signature");
+    refused(invoice(&op, &member, [7; 32]), "another hash");
+    refused(with("invoice", bolt11([7; 32], Some(5000)).into()), "another hash");
+    refused(with("invoice", bolt11([5; 32], Some(5001)).into()), "another amount");
+    refused(with("invoice", bolt11([5; 32], None).into()), "another amount");
+    refused(with("invoice", "lnbcrt1".into()), "not a BOLT11");
+    refused(invoice(&op, &kp(66), [5; 32]), "not in the ledger's quorum");
+    refused(with("cosigner_pubkey", "".into()), "no cosignature");
+    refused(with("cosign_signature", "11".repeat(64).into()), "cosignature does not verify");
+    let e = asked(&good, &members, US + 1, 5000).unwrap_err();
+    assert!(e.contains("operator's signature"), "another deposit: {e}");
+}
+
 /// `c` with deposits opened up to `n` updates, each cosigned.
 fn longer(mut c: Chain, n: usize) -> Chain {
     let m = members();

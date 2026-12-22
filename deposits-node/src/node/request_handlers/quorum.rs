@@ -433,7 +433,8 @@ impl Node {
     /// Anyone can name any ledger we hold, a deep one under dispute included, which takes far longer
     /// than 30 s to read. So a place is kept for a few seconds at a time, the pages read staying for
     /// the next turn; a ledger takes one place however many ask about it, and who asks while it is
-    /// read waits for what that finds.
+    /// read waits for what that finds. Places go to who waits longest, so no stream of requests
+    /// shuts anyone out for good.
     pub(crate) async fn follow_asker(&self, request: &crate::nostr::LedgerRequest) {
         let param = |k| request.params.get(k).and_then(|v| v.as_str());
         let (Some(theirs), Some(asker)) = (param("operator_ledger_id"), param("operator_pubkey"))
@@ -789,7 +790,8 @@ impl Node {
 
             let block_height = self.wallet.get_block_height().unwrap_or(0);
             // Before we hold and store a ledger for an asker we would refuse.
-            if !self.handler.ledgers.lock().unwrap().contains_key(&operator_ledger_id) {
+            let new = !self.handler.ledgers.lock().unwrap().contains_key(&operator_ledger_id);
+            if new {
                 let (verdict, _) = self.consent_asked(
                     &self.joining_ledger(&request.ledger_id),
                     &operator_pubkey,
@@ -842,6 +844,14 @@ impl Node {
                     .map(|l| l.state.operator_key)
             };
             if holder(self) != Some(operator_pubkey) {
+                // One we hold only since this request could not be followed before its turn. Anyone
+                // opens ledgers as long as they like, and to read one here holds up all that is
+                // asked about ours, for 30 s each: it goes back, and is followed as any other.
+                let me = self.me.get().and_then(|me| me.upgrade());
+                if let Some(me) = me.filter(|_| new) {
+                    me.to_ledger_worker(request.clone());
+                    return (false, None, None);
+                }
                 // A stranger can ask about any ledger it likes, and each such question would walk
                 // that ledger's whole relay history: once per ledger in a while, whoever asks.
                 if !self.admit_consent_fetch(&operator_ledger_id) {

@@ -1166,6 +1166,15 @@ impl Node {
                         inbound.update.operator_id,
                     )
                     .await;
+                } else if let Some(broadcast) = carried_proof(&inbound) {
+                    self.nostr
+                        .receive_fraud_proof(crate::nostr::FraudProofEvent {
+                            broadcast,
+                            event_id: hex::encode(inbound.update.chain_hash()),
+                            sender: hex::encode(
+                                inbound.update.operator_id.x_only_public_key().0.serialize(),
+                            ),
+                        });
                 } else {
                     tracing::info!(
                         "Fork DisputeEnter (no anchor evidence) on ledger {}... from {}... — not applying",
@@ -1652,8 +1661,7 @@ impl Node {
     /// own — anyone can publish a well-formed-looking `FraudBroadcast` carrying
     /// any `proof_type`. This gap-fills the referenced ledgers from the relay,
     /// then runs the protocol-layer `verify_fraud_broadcast` (per-type
-    /// evidence, plus structural + embedding + causal chain for
-    /// embedding-required types) plus the
+    /// evidence) plus the
     /// `WinnerCollateralDeviation` on-chain step. `Ok(())` means the fault is
     /// real. Shared by the inbound receive path (`handle_fraud_proof`) and the
     /// confiscation proof-type resolver so both ground on identical checks.
@@ -1674,9 +1682,8 @@ impl Node {
     }
 
     /// DEP-03 §Grounded arms: a carried proof's evidence verifies (DEP-06 §Verification, the
-    /// per-type check). Its embedding is not asked for: the `DisputeEnter` that carries it is a
-    /// signed, dated update on a fork of the accused ledger, which is what an embedding gives.
-    /// It is judged on the chain that fork left, at `last_valid_sequence`.
+    /// per-type check): the judgement a member enters a dispute on, nothing less. It is judged on
+    /// the chain the fork that carries it left, at `last_valid_sequence`.
     pub(crate) async fn verify_fraud_grounds(
         &self,
         broadcast: &deposits_core::fraud::FraudBroadcast,
@@ -1691,7 +1698,6 @@ impl Node {
         broadcast: &deposits_core::fraud::FraudBroadcast,
         grounds_at: Option<u64>,
     ) -> Result<(), String> {
-        let evidence_only = grounds_at.is_some();
         let mut lapse_stands = false;
         if let Some(f) = self.chain_fault() {
             return Err(format!("{}{}", deposits_core::fraud::NO_VERDICT, f.why));
@@ -1745,22 +1751,11 @@ impl Node {
         }
         // 0. Gap-fill any referenced ledgers we don't already have.
         //    `verify_fraud_broadcast` queries the LedgerProvider for the
-        //    accused ledger, the embedding ledger AND every causal-chain
-        //    link's ledger (the latter two only for embedding-required
-        //    types); missing → reject. Cosigners only hold replicas of
+        //    accused ledger; missing → reject. Cosigners only hold replicas of
         //    ledgers they joined, so pre-fetch from the durable relay before
-        //    verifying. A self-evident proof may carry no embedding, so the
-        //    accused ledger is named explicitly.
+        //    verifying.
         let mut needed: std::collections::HashSet<String> =
             std::iter::once(broadcast.proof.ledger_id.clone()).collect();
-        if broadcast.proof.requires_embedding() {
-            if let Some(embedding) = &broadcast.embedding {
-                needed.insert(embedding.ledger_id.clone());
-            }
-            for link in &broadcast.causal_chain {
-                needed.insert(link.ledger_id.clone());
-            }
-        }
         // Evidence can name further ledgers whose history its verifier
         // replays: NonConformingCosignature's fault ledger, and the member
         // ledger of StaleCosign / DisputeDereliction.
@@ -1809,7 +1804,9 @@ impl Node {
             if have {
                 continue;
             }
-            if let Err(e) = self.reimport_joined_ledger(lid).await {
+            let fetched = self.reimport_joined_ledger(lid).await;
+            self.note_proof_visitor(lid);
+            if let Err(e) = fetched {
                 tracing::warn!(
                     "Fraud-proof gap-fill failed for ledger {}: {} \
                      (verification will refuse if this ledger is referenced)",
@@ -1977,6 +1974,8 @@ impl Node {
 
         // A migration proof rests on its source's ledger too: our replica's, what the relays prove,
         // and what the proof brought of it.
+        // To read and fold that ledger takes long, and the verifier asks for it last: only if all
+        // else bears the proof out. Anyone can name a long ledger.
         let mut sources: Vec<Vec<deposits_core::types::SignedLedgerUpdate>> = Vec::new();
         let migration = match &broadcast.proof.evidence {
             deposits_core::fraud::FraudEvidence::DisputeDereliction { original_proof, .. } => {
@@ -1994,6 +1993,24 @@ impl Node {
             let dec = |h: &String| {
                 deposits_core::types::SignedLedgerUpdate::tlv_decode(&hex::decode(h).ok()?).ok()
             };
+            let without = DaemonLedgers {
+                answers_through: grounds_at.unwrap_or(u64::MAX),
+                node: self,
+                fork_pool: &fork_pool,
+                sources: &[],
+                handler: &self.handler,
+                overrides: &overrides,
+            };
+            let first = deposits_core::fraud::verify_fraud_broadcast(
+                broadcast,
+                &without,
+                &*self.wallet,
+                &deposits_core::dep16::Dep16Authorizer::new(),
+            );
+            match first {
+                Err(e) if deposits_core::fraud::is_no_verdict(&e) => {}
+                r => return r,
+            }
             if let Some(qb) = dec(source_qb_update) {
                 let carried = if source_chain.len() <= deposits_core::fraud::MAX_SOURCE_CHAIN {
                     source_chain.iter().filter_map(dec).collect()
@@ -2006,7 +2023,7 @@ impl Node {
             }
         }
 
-        // Structural + embedding + causal chain + per-type evidence — all in
+        // Per-type evidence, in
         // the protocol-layer verifier so unit tests exercise the same path.
         struct DaemonLedgers<'a> {
             answers_through: u64,
@@ -2091,7 +2108,7 @@ impl Node {
                     .then(|| cp.state.clone())
             }
         }
-        // Synchronous structural + embedding + causal + per-type evidence
+        // Synchronous per-type evidence
         // check. provider/oracle are created and used entirely within these
         // sync calls (no await follows), so no non-Send guard is held across
         // an await — keeps this helper usable from spawned (Send) tasks like
@@ -2128,21 +2145,7 @@ impl Node {
                 ));
             }
         }
-        if evidence_only {
-            deposits_core::fraud::verify_fraud_evidence(
-                &broadcast.proof,
-                &provider,
-                oracle,
-                &authorizer,
-            )?;
-        } else {
-            deposits_core::fraud::verify_fraud_broadcast(
-                broadcast,
-                &provider,
-                oracle,
-                &authorizer,
-            )?;
-        }
+        deposits_core::fraud::verify_fraud_broadcast(broadcast, &provider, oracle, &authorizer)?;
 
         // It stands on what we heard. The accused may have entered or armed while we were away: the
         // relays are asked, to the end, before it is convicted of sitting the dispute out.
@@ -2261,8 +2264,7 @@ impl Node {
 
     /// Handle an incoming fraud proof broadcast.
     ///
-    /// Verifies the proof (its evidence, plus the embedding and causal chain
-    /// for embedding-required types), then checks if we're a quorum member.
+    /// Verifies the proof, then checks if we're a quorum member.
     /// If so, initiates a custody dispute.
     #[tracing::instrument(name = "handle_fraud_proof", skip(self, fp), fields(ledger = &fp.broadcast.proof.ledger_id[..16.min(fp.broadcast.proof.ledger_id.len())]))]
     pub(crate) async fn judge_fraud_proof(&self, fp: crate::nostr::FraudProofEvent) -> Judged {
@@ -2326,7 +2328,7 @@ impl Node {
         }
 
         // A fraud notice is a SIGNAL, not authoritative: fully verify it
-        // (gap-fill + structural/embedding/causal/per-type evidence + the
+        // (gap-fill + per-type evidence + the
         // on-chain WinnerCollateralDeviation step) before acting on it.
         let proof_hash_hex = hex::encode(broadcast.proof.proof_hash());
         let recent_key = RecentVerified::key(broadcast);
@@ -2338,7 +2340,9 @@ impl Node {
                 .unwrap()
                 .hit(&k, std::time::Instant::now())
         });
-        let verified = if recently_verified {
+        let verified = if let Some(r) = self.verdict_from_aside(broadcast) {
+            r
+        } else if recently_verified {
             tracing::debug!(
                 "Fraud proof {}... verified here in the last {} s; not verifying this copy again",
                 &proof_hash_hex[..16],
@@ -2377,10 +2381,13 @@ impl Node {
                     std::time::Instant::now(),
                     &|l: &str| self.replica_tip(l),
                 );
+                self.note_displaced_proofs();
                 {
+                    // One whose proof found no room is not waited for: anybody can name ledgers.
+                    let parked = outcome != super::parked_proofs::ParkOutcome::Full;
                     let mut stale = self.stale_joined_ledgers.lock().unwrap();
                     for (l, _) in &unmet {
-                        if l.len() == 64 {
+                        if l.len() == 64 && (parked || self.replica_tip(l).is_some()) {
                             stale.insert(l.clone());
                         }
                     }
@@ -2410,6 +2417,7 @@ impl Node {
                     fp.clone(),
                     std::time::Instant::now(),
                 );
+                self.note_displaced_proofs();
                 tracing::warn!(
                     "Fraud proof not judgeable yet ({}...): {}; {:?}",
                     &proof_hash_hex[..16],
@@ -2427,24 +2435,11 @@ impl Node {
             return Judged::Done;
         }
 
-        match &broadcast.embedding {
-            Some(embedding) if broadcast.proof.requires_embedding() => {
-                tracing::warn!(
-                    "Fraud proof VERIFIED: {} at seq {} on {}, evidence type {:?}",
-                    &proof_hash_hex[..16],
-                    embedding.sequence,
-                    &embedding.ledger_id[..16.min(embedding.ledger_id.len())],
-                    broadcast.proof.proof_type,
-                );
-            }
-            _ => {
-                tracing::warn!(
-                    "Fraud proof VERIFIED: {} (self-evident, no embedding), evidence type {:?}",
-                    &proof_hash_hex[..16],
-                    broadcast.proof.proof_type,
-                );
-            }
-        }
+        tracing::warn!(
+            "Fraud proof VERIFIED: {}, evidence type {:?}",
+            &proof_hash_hex[..16],
+            broadcast.proof.proof_type,
+        );
 
         // A verified proof disputes the ledger only while the accused still
         // operates it. After a confiscation and DisputeAcquire the ledger
@@ -2997,6 +2992,8 @@ impl Node {
         // what the fork's own chain credited below the window it starts with
         let mut credits_dropped = original.credits_dropped.clone();
         credits_dropped.retain(|_, seq| *seq <= last_valid_seq);
+        let mut payments_dropped = original.payments_dropped.clone();
+        payments_dropped.retain(|_, (seq, _)| *seq <= last_valid_seq);
         let fork = Ledger {
             state: fork_state,
             protocol: Default::default(),
@@ -3005,6 +3002,7 @@ impl Node {
             created_at: Default::default(),
             pre_quorum_begin: None,
             credits_dropped,
+            payments_dropped,
             verified_checkpoint: Default::default(),
         };
         drop(original);
@@ -3245,8 +3243,22 @@ pub(crate) fn contagion_proof_on_its_fault_ledger(
     )
 }
 
-/// Why this node must not dispute a ledger on a proof, or `None` when it may.
-///
+/// The proof a member's `DisputeEnter` entered on (DEP-02 TLV 345). Anyone can bury a proof on the
+/// relays under false ones; what a member signed on its own fork is not buried so, and tells whoever
+/// missed the proof what it is (DEP-06 §Enter). None if it is about another ledger.
+pub(crate) fn carried_proof(
+    inbound: &crate::nostr::InboundLedgerUpdate,
+) -> Option<deposits_core::fraud::FraudBroadcast> {
+    use deposits_core::tlv::TlvDecode;
+    let op = deposits_core::messages::LedgerOperation::tlv_decode(&inbound.update.message).ok()?;
+    let deposits_core::messages::LedgerOperation::DisputeEnter { fraud_proof, .. } = op else {
+        return None;
+    };
+    let broadcast: deposits_core::fraud::FraudBroadcast =
+        serde_json::from_str(&fraud_proof?).ok()?;
+    (broadcast.proof.ledger_id == inbound.ledger_id).then_some(broadcast)
+}
+
 /// What came of a fraud proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Judged {
@@ -3258,6 +3270,8 @@ pub(crate) enum Judged {
     Done,
 }
 
+/// Why this node must not dispute a ledger on a proof, or `None` when it may.
+///
 /// DEP-06 §Enter: the accused operator never signs a `DisputeEnter` on its own
 /// ledger. A node refuses when the proof accuses its own key, or when it is the
 /// ledger's current operator (`parent_pubkey` of its copy) whoever the proof
@@ -4234,6 +4248,13 @@ pub(crate) fn remember_broadcast(b: &deposits_core::fraud::FraudBroadcast) {
         }
         known.insert(b.proof.proof_hash(), j);
     }
+}
+
+/// Those that verified here and name `ledger_id`.
+pub(crate) fn known_broadcasts_about(ledger_id: &str) -> Vec<deposits_core::fraud::FraudBroadcast> {
+    let known = known_broadcasts().lock().unwrap();
+    let about = known.values().filter(|j| j.contains(ledger_id));
+    about.filter_map(|j| serde_json::from_str(j).ok()).collect()
 }
 
 /// The broadcast whose proof hash is `h`, if one verified here.
