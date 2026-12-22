@@ -168,6 +168,17 @@ async fn lives(s: &Spread, m: &TestNode, accused: &Chain, passes: usize) -> usiz
             m.node.handle_fraud_proof(fp).await;
         }
         m.node.read_missed_proofs().await;
+        // one with no verdict yet waits parked, and the main loop judges it again
+        m.node.rejudge_parked_fraud_proofs().await;
+        // one that took longer than the loop gives it is judged beside it, as the main loop drives
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while m.node.beside_the_loop() > 0 && std::time::Instant::now() < until {
+            m.node.drive_aside();
+            match m.node.next_fraud_proof() {
+                Some(fp) => m.node.judge_in_time(fp).await,
+                None => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        }
         outcomes_judged().await;
         s.net.mine(1, &[m]);
     }
@@ -246,7 +257,6 @@ async fn a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute() {
     use super::repeat_proof_tests::signed;
     let (s, tx, h) = spent(300, true).await;
     let (m, accused, proof) = member_of_a_signer(&s, &tx, h).await;
-    refuse_all_but_the_dispute(&s, 0);
     let other = &s.ms[1]; // it holds the spent ledger
     seat(&s, other, &accused);
     let told = deposits_nostr::FraudProofEvent {
@@ -254,8 +264,11 @@ async fn a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute() {
         event_id: String::new(),
         sender: String::new(),
     };
+    // while the relay answers it: a judge that has not read every proof on the ledger has no verdict
+    // (loop-free, 152fbe3), and this one is to have one
     other.node.handle_fraud_proof(told).await;
     assert_eq!(signed(&s.net, other, &accused).await, (1, 1));
+    refuse_all_but_the_dispute(&s, 0);
     for _ in 0..3 {
         assert_eq!(lives(&s, &m, &accused, 1).await, 0);
         // what its periodic pass does for every dispute it sees
