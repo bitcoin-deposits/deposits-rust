@@ -825,6 +825,33 @@ impl LedgerView {
         self.ledger().ok()
     }
 
+    /// The descriptor `deposit` was opened with, if the verified chain opened it: off the whole chain's
+    /// state, or, for a custody reading, off its `DepositOpen` as the quorum in force vouched for it. `Err`:
+    /// it cannot be told (the chain, or the relays, do not say).
+    pub async fn opened(&self, transport: &NostrTransport, deposit: &[u8; 16]) -> Result<Option<String>, String> {
+        let ledger = self.verified().ok_or("the ledger's chain is not verified")?;
+        let Some(c) = self.custody.as_ref() else {
+            return Ok(ledger.state.deposits.get(deposit).map(|d| d.descriptor.clone()));
+        };
+        let read = c.now.as_ref().ok_or("its custody is not read")?;
+        let vouched = |s: &SentUpdate| read.vouched(&s.update).is_ok();
+        let which = UpdatesWhere { ops: &[20, 90], deposit: Some(*deposit), ..Default::default() };
+        let senders = known_senders(&c.read, &self.ledger_id);
+        let opens = all_where(transport, &self.ledger_id, which, &senders, vouched).await;
+        let opens = opens.ok_or("the relays do not say what opened it")?;
+        for s in opens {
+            let Ok(op) = LedgerOperation::tlv_decode(&s.update.message) else { continue };
+            for leaf in op.leaves() {
+                if let LedgerOperation::DepositOpen { deposit_id, descriptor, .. } = leaf {
+                    if deposit_id == deposit {
+                        return Ok(Some(descriptor.clone()));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether only the updates that decide whose ledger it is were read.
     pub fn of_custody(&self) -> bool {
         self.custody.is_some()

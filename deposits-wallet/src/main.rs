@@ -53,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "escalate" => wallet_cli::escalate::escalate(&args[2..]).await,
         "send" => wallet_cli::payments::send(&args[2..]).await,
         "sent" => wallet_cli::sent::sent(&args[2..]).await,
+        "restore" => wallet_cli::restore::restore(&args[2..]).await,
         "attest" => wallet_cli::attest::attest_subkey(&args[2..]).await,
         "revoke" => wallet_cli::attest::revoke_subkey(&args[2..]).await,
         "subkeys" => wallet_cli::attest::list_subkeys(&args[2..]).await,
