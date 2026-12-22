@@ -2047,7 +2047,14 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use bitcoin::secp256k1::rand::RngCore;
     use deposits_core::types::compute_deposit_id;
 
-    let (again, args) = super::sent::take_again(args);
+    // --again [N]: the Nth payment of the same amount to the same deposit after the first (1 if not said).
+    let mut again: u32 = 0;
+    let mut args = args.to_vec();
+    if let Some(at) = args.iter().position(|a| a == "--again") {
+        let n = args.get(at + 1).and_then(|n| n.parse::<u32>().ok());
+        again = n.unwrap_or(1).max(1);
+        args.drain(at..at + 1 + usize::from(n.is_some()));
+    }
     let (lock_opts, args) = super::locks::LockOptions::take(&args)?;
     let mut src_alias: Option<String> = None;
     let mut amount_sats: Option<u64> = None;
@@ -2166,17 +2173,12 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let amount_msats = amount_sats * 1000;
 
     // The secret comes from the payment itself, so the same command run again is the same payment: it
-    // finds the request it signed, sends it again, and goes on to the end (DEP-04 §Trying again).
-    // --again: another payment of the same, with a secret of its own.
+    // finds the request it signed, sends it again, and goes on to the end (DEP-04 §Trying again). The
+    // payment's number is the user's (--again N), not the list's, so it is the same with the list lost; and
+    // a payment that was paid, whose secret is out, is never locked again.
     let ledger_bytes: [u8; 32] =
         (hex::decode(&ledger_id).ok().and_then(|b| b.try_into().ok())).ok_or("not a ledger id")?;
-    let preimage = if again {
-        let mut p = [0u8; 32];
-        OsRng.fill_bytes(&mut p);
-        p
-    } else {
-        super::sent::secret_for(&src_sk, config.network, &ledger_bytes, &dest_id, amount_msats)
-    };
+    let preimage = super::sent::secret_for(&src_sk, config.network, &ledger_bytes, &dest_id, amount_msats, again);
     let hash = sha256::Hash::hash(&preimage);
     let hash_hex = hex::encode(hash.as_byte_array());
     let completion_script = format!("sha256({})", hash_hex);
@@ -2193,7 +2195,7 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let earlier = super::sent::earlier(&transport, &config, &ledger_id, &hash_hex, "transfer_lock", None).await;
     let earlier = earlier.map_err(|e| match e.to_string() {
         why if why.contains("paid already") => {
-            format!("{why}. The same command pays it once: --again sends {amount_sats} sats to it once more")
+            format!("{why}. The same command pays it once: --again {} sends {amount_sats} sats to it once more", again + 1)
         }
         why => why,
     })?;

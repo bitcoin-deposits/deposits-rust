@@ -449,10 +449,12 @@ pub fn nonce_for(key: &SecretKey, network: Network, ledger: &[u8; 32], pays: &st
     u64::from_be_bytes(mac[..8].try_into().expect("8 bytes")) >> 1
 }
 
-/// The secret of a payment of `msats` to the deposit `to` that the wallet makes up itself, from the
-/// deposit's key (`key`): the same for the same payment, list or no list, so that the same command run
-/// again is that payment and not a second one. The same in both wallets (vector `wallet_secret.json`).
-pub fn secret_for(key: &SecretKey, network: Network, ledger: &[u8; 32], to: &[u8; 16], msats: u64) -> [u8; 32] {
+/// The secret of the `n`th further payment (0: the first) of `msats` to the deposit `to` that the wallet
+/// makes up itself, from the deposit's key (`key`): the same for the same payment, list or no list, so that
+/// the same command run again is that payment and not a second one. The payee learns the secret of the
+/// payments it was paid, and nothing of another's: that takes the key. The same in both wallets (vector
+/// `wallet_secret.json`).
+pub fn secret_for(key: &SecretKey, network: Network, ledger: &[u8; 32], to: &[u8; 16], msats: u64, n: u32) -> [u8; 32] {
     use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
     let mut key = *key;
     if key.x_only_public_key(&Secp256k1::new()).1 == Parity::Odd {
@@ -465,6 +467,7 @@ pub fn secret_for(key: &SecretKey, network: Network, ledger: &[u8; 32], to: &[u8
     mac.input(ledger);
     mac.input(to);
     mac.input(&msats.to_be_bytes());
+    mac.input(&n.to_be_bytes());
     Hmac::<sha256::Hash>::from_engine(mac).to_byte_array()
 }
 
@@ -854,7 +857,8 @@ mod tests {
             let key = SecretKey::from_slice(&hex::decode(s("key")).unwrap()).unwrap();
             let ledger = hex::decode(s("ledger_id")).unwrap().try_into().unwrap();
             let to = hex::decode(s("to")).unwrap().try_into().unwrap();
-            let secret = secret_for(&key, s("network").parse().unwrap(), &ledger, &to, c["msats"].as_u64().unwrap());
+            let n = c["n"].as_u64().unwrap() as u32;
+            let secret = secret_for(&key, s("network").parse().unwrap(), &ledger, &to, c["msats"].as_u64().unwrap(), n);
             let hash = hex::encode(sha256::Hash::hash(&secret).to_byte_array());
             if text.is_some() {
                 c["secret"] = hex::encode(secret).into();
@@ -867,7 +871,7 @@ mod tests {
             std::fs::write(f, serde_json::to_string_pretty(&v).unwrap().replace("  ", " ") + "\n").unwrap();
         }
         let all: std::collections::HashSet<String> = (v["cases"].as_array().unwrap().iter()).map(|c| c["secret"].to_string()).collect();
-        assert_eq!(all.len(), 6, "the odd key and its negation are one; every other case its own");
+        assert_eq!(all.len(), 7, "the odd key and its negation are one; every other case its own");
     }
 
     #[test]
