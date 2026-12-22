@@ -677,6 +677,15 @@ pub async fn may_reveal_by_hand(
 
 /// The height the ledger's operator gives: what it advertises, else its answer to a balance query.
 /// 0 if it says nothing. Only the custodian the verified chain names is heard.
+/// The chain's height as an explorer, or else the ledger's operator in its signed advertisement or answer,
+/// says it; 0 if neither does. Not the ledger's own newest update, which can be far behind the chain.
+pub async fn told_tip(transport: &deposits_nostr::NostrTransport, ledger_id: &str, deposit_id: &[u8; 16]) -> u32 {
+    match explorer_tip().await {
+        Some(tip) => tip,
+        None => operator_tip(transport, ledger_id, deposit_id).await,
+    }
+}
+
 async fn operator_tip(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
