@@ -68,6 +68,7 @@ pub use deposits_protocol::wire_messages;
 // Core modules (state machine, handlers, validation)
 pub mod acceptance;
 pub mod chain;
+mod chain_reader;
 pub mod custody;
 pub mod custody_read;
 pub mod dep16;
@@ -77,6 +78,7 @@ pub mod legacy_builders;
 pub mod signing;
 #[macro_use]
 pub mod logging;
+pub mod fork_support;
 pub mod message_handlers;
 pub mod message_validation;
 pub mod operation_validation;
@@ -86,6 +88,7 @@ pub mod rotation_order;
 pub mod rotation_seat;
 pub mod ruleset;
 pub mod tapscript_reserves;
+pub mod standing;
 pub mod time_utils;
 pub mod validation;
 pub mod vault_spend;

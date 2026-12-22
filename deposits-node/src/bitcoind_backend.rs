@@ -176,7 +176,12 @@ impl BitcoindRpcBackend {
         });
         // Off tokio's coop budget: see `off_budget` (a block walk's 129th call
         // otherwise waits out the whole timeout for an answer already in).
-        let envelope = crate::chain_backend::off_budget(|| self.exchange(method, &req))?;
+        // An exchange that fails is no answer, and is tried again; an error bitcoind reports is one.
+        // Never a broadcast: its second answer is "already known".
+        let envelope = crate::chain_backend::off_budget(|| match method {
+            "sendrawtransaction" => self.exchange(method, &req),
+            _ => crate::chain_backend::asked_again(|| self.exchange(method, &req)),
+        })?;
         decode_envelope(method, envelope)
     }
 
@@ -348,6 +353,13 @@ impl ChainBackend for BitcoindRpcBackend {
         let s: String = self.call("getblockhash", serde_json::json!([height]))?;
         s.parse()
             .map_err(|e| Error::Wallet(format!("bitcoind getblockhash parse: {}", e)))
+    }
+
+    fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
+        let hash = self.get_block_hash(height)?;
+        let v: serde_json::Value =
+            self.call("getblockheader", serde_json::json!([hash.to_string()]))?;
+        Ok(v.get("time").and_then(|t| t.as_u64()))
     }
 
     fn get_block_height_if_in_best_chain(
@@ -556,6 +568,20 @@ impl ChainBackend for BitcoindRpcBackend {
                 ))
             })
             .collect()
+    }
+
+    fn unconfirmed_spend(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+        _script: &bitcoin::Script,
+    ) -> Result<Option<bitcoin::Transaction>, Error> {
+        let asked = serde_json::json!([[{"txid": outpoint.txid.to_string(), "vout": outpoint.vout}]]);
+        let found: Vec<serde_json::Value> = self.call("gettxspendingprevout", asked)?;
+        let by = found.first().and_then(|f| f.get("spendingtxid")?.as_str()?.parse().ok());
+        match by {
+            Some(txid) => self.get_tx(&txid),
+            None => Ok(None),
+        }
     }
 
     fn find_spending_tx(
@@ -867,12 +893,22 @@ mod tests {
     /// handle that AND `user:pass` form (some operators put a real
     /// rpcuser in bitcoin.conf and ignore the cookie).
     /// A stub JSON-RPC server answering every request at once, keep-alive.
-    fn stub_rpc() -> String {
-        stub_rpc_of(|_| r#"{"result":42,"error":null,"id":"deposits-node"}"#.into())
+    /// Answers 42, but drops every `drops`-th request unanswered (0: none).
+    fn stub_rpc(drops: usize) -> String {
+        stub_rpc_with(drops, |_| {
+            r#"{"result":42,"error":null,"id":"deposits-node"}"#.into()
+        })
     }
 
     /// The same, answering each request's body with `answer` of it.
     fn stub_rpc_of(answer: impl Fn(&str) -> String + Clone + Send + 'static) -> String {
+        stub_rpc_with(0, answer)
+    }
+
+    fn stub_rpc_with(
+        drops: usize,
+        answer: impl Fn(&str) -> String + Clone + Send + 'static,
+    ) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -900,6 +936,13 @@ mod tests {
                         }
                         let mut body = vec![0; len];
                         r.read_exact(&mut body).unwrap();
+                        static ASKED: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if drops > 0
+                            && ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % drops == 0
+                        {
+                            return;
+                        }
                         let out = answer(&String::from_utf8(body).unwrap());
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -962,6 +1005,52 @@ mod tests {
         }
     }
 
+    /// The mempool's spend of an output is read from `gettxspendingprevout` (its answer as bitcoind
+    /// 29.1 gives it), and without a walk. With SPENT=txid:vout and BITCOIND_RPC_URL,
+    /// BITCOIND_COOKIE_FILE set, from that node.
+    #[test]
+    fn an_unconfirmed_spend_is_read_from_the_mempool() {
+        if let Ok(spent) = std::env::var("SPENT") {
+            let b = BitcoindRpcBackend::from_env().unwrap();
+            let spend = b.unconfirmed_spend(&spent.parse().unwrap(), bitcoin::Script::new());
+            println!("SPEND {}", spend.unwrap().unwrap().compute_txid());
+        }
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![Default::default()],
+            output: vec![],
+        };
+        let (id, hex) = (tx.compute_txid(), bitcoin::consensus::encode::serialize_hex(&tx));
+        for spent in [true, false] {
+            let hex = hex.clone();
+            let url = stub_rpc_of(move |body| {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                let by = if spent { format!(r#","spendingtxid":"{id}""#) } else { String::new() };
+                let txid = <bitcoin::Txid as bitcoin::hashes::Hash>::all_zeros();
+                match v["method"].as_str().unwrap() {
+                    "gettxspendingprevout" => {
+                        assert_eq!(v["params"][0][0]["vout"], 3);
+                        format!(r#"{{"result":[{{"txid":"{txid}","vout":3{by}}}],"error":null,"id":"x"}}"#)
+                    }
+                    "getrawtransaction" => format!(r#"{{"result":"{hex}","error":null,"id":"x"}}"#),
+                    other => panic!("read {other}"),
+                }
+            });
+            let b = BitcoindRpcBackend {
+                url,
+                auth: AuthSource::UserPass {
+                    user: "u".into(),
+                    pass: "p".into(),
+                },
+                client: BitcoindRpcBackend::http_client(Duration::from_secs(5)).unwrap(),
+            };
+            let o = bitcoin::OutPoint::new(<bitcoin::Txid as bitcoin::hashes::Hash>::all_zeros(), 3);
+            let got = b.unconfirmed_spend(&o, bitcoin::Script::new()).unwrap();
+            assert_eq!(got.map(|t| t.compute_txid()), spent.then_some(id));
+        }
+    }
+
     /// Whether a vault is spent is answered without reading a block, the vault in one or in none.
     #[test]
     fn whether_an_output_is_spent_takes_no_walk() {
@@ -1009,7 +1098,7 @@ mod tests {
     /// "getblock times out every minute"). `call` runs off the budget.
     #[test]
     fn a_block_walk_in_one_task_poll_does_not_stall() {
-        let url = stub_rpc();
+        let url = stub_rpc(0);
         let mk = |timeout| {
             std::sync::Arc::new(BitcoindRpcBackend {
                 url: url.clone(),
@@ -1064,6 +1153,26 @@ mod tests {
         // reqwest's blocking client must be dropped outside the runtime.
         drop(rt);
         drop((raw, b));
+    }
+
+    /// A dropped request is asked again; a broadcast is not, and a bitcoind that is gone is an error.
+    #[test]
+    fn a_dropped_request_is_asked_again() {
+        let backend = |url: String| BitcoindRpcBackend::new(url, "u", "p").unwrap();
+        let b = backend(stub_rpc(2));
+        for _ in 0..20 {
+            assert_eq!(b.get_tip_height().unwrap(), 42);
+        }
+        let sent = (0..4)
+            .filter(|_| {
+                b.call::<_, u32>("sendrawtransaction", serde_json::json!(["00"]))
+                    .is_err()
+            })
+            .count();
+        assert!(sent > 0, "a broadcast is sent once");
+        assert!(backend("http://127.0.0.1:1".into())
+            .get_tip_height()
+            .is_err());
     }
 
     #[test]

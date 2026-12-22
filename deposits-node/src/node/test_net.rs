@@ -20,6 +20,19 @@ fn chains() -> &'static Mutex<HashMap<String, Arc<FakeChain>>> {
     C.get_or_init(Default::default)
 }
 
+/// What a test's own process is told ([`alone`]).
+pub(crate) const ALONE: &str = "DEPOSITS_TEST_ALONE";
+
+/// The test `name` (its module here, `::`, its function) in a process of its own, with `ALONE` set to
+/// `word`: a wallet's directory is its process's.
+pub(crate) fn alone(name: &str, word: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    c.args([&format!("node::{name}"), "--exact", "--nocapture", "--test-threads=1"]);
+    c.env(ALONE, word).stdout(std::process::Stdio::null());
+    c
+}
+
+
 /// The fake chain registered for a node's `electrum_url`, if it is one of ours.
 pub(crate) fn chain_for(url: &str) -> Option<Arc<dyn ChainBackend>> {
     let c = chains().lock().unwrap().get(url).cloned()?;
@@ -60,13 +73,33 @@ pub(crate) struct FakeChain {
     /// How many whole blocks were read, and how many scans by script were asked.
     pub block_reads: std::sync::atomic::AtomicU32,
     pub script_scans: std::sync::atomic::AtomicU32,
+    /// The times of the blocks it has a header for.
+    pub block_times: Mutex<HashMap<u32, u64>>,
     /// How many transactions it was handed to broadcast: known already, taken or refused.
     pub broadcasts: std::sync::atomic::AtomicU32,
+    /// Which those were, in order.
+    pub handed: Mutex<Vec<Txid>>,
+    /// Whoever broadcasts next dies there: 1 before it is handed over, 2 right after.
+    pub dies: std::sync::atomic::AtomicU8,
 }
 
 impl FakeChain {
-    /// Fails as often as `flaky` says.
+    /// Put `tx` in the mempool, whatever a mempool would say of it.
+    pub fn accept(&self, tx: Transaction) {
+        self.state.lock().unwrap().txs.insert(tx.compute_txid(), (tx, None));
+    }
+
+    pub fn output(&self, o: OutPoint) -> TxOut {
+        self.state.lock().unwrap().txs[&o.txid].0.output[o.vout as usize].clone()
+    }
+
+    /// Fails as often as `flaky` says, asked again as [`BitcoindRpcBackend`] asks.
+    ///
+    /// [`BitcoindRpcBackend`]: crate::bitcoind_backend::BitcoindRpcBackend
     fn answers(&self) -> Result<(), Error> {
+        crate::chain_backend::asked_again(|| self.answers_once())
+    }
+    fn answers_once(&self) -> Result<(), Error> {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static ASKED: AtomicU64 = AtomicU64::new(1);
         let mut x = ASKED
@@ -86,6 +119,11 @@ impl FakeChain {
             h.get_or_insert(at);
         }
         s.tip += n;
+    }
+    /// An unconfirmed transaction falls out of the mempool.
+    pub fn evict(&self, txid: Txid) {
+        let gone = self.state.lock().unwrap().txs.remove(&txid);
+        assert!(gone.is_some_and(|(_, at)| at.is_none()));
     }
     /// Advance without confirming what is waiting.
     pub fn skip(&self, n: u32) {
@@ -218,6 +256,9 @@ impl ChainBackend for FakeChain {
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Error> {
         self.answers()?;
         Ok(BlockHash::from_byte_array(self.hash_now(height)))
+    }
+    fn block_time(&self, height: u32) -> Result<Option<u64>, Error> {
+        Ok(self.block_times.lock().unwrap().get(&height).copied())
     }
     fn get_block_height_if_in_best_chain(&self, hash: &BlockHash) -> Result<Option<u32>, Error> {
         self.answers()?;
@@ -381,8 +422,17 @@ impl ChainBackend for FakeChain {
     /// As a mempool: every input exists and is unspent, or spent only by unconfirmed
     /// transactions of a lower fee, which this one replaces; the locktime has passed.
     fn broadcast_tx(&self, tx: &Transaction) -> Result<Txid, Error> {
+        match self.dies.swap(0, std::sync::atomic::Ordering::Relaxed) {
+            0 => {}
+            1 => panic!("died before its broadcast"),
+            _ => {
+                self.broadcast_tx(tx).unwrap();
+                panic!("died after its broadcast");
+            }
+        }
         self.broadcasts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.handed.lock().unwrap().push(tx.compute_txid());
         let no = |m: &str| Err(Error::Wallet(m.to_string()));
         let mut s = self.state.lock().unwrap();
         let id = tx.compute_txid();
@@ -454,17 +504,150 @@ pub(crate) async fn spawn_relay() -> String {
 
 /// A relay that holds `events` already.
 pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
+    spawn_relay_that(events, |_, _| true).await.0
+}
+
+/// What a relay does with an event it is sent.
+pub(crate) enum Rule {
+    Take,
+    /// Nobody is told.
+    Lose,
+    Refuse,
+}
+
+/// A relay that holds `stored` and does with each event what `rule` says.
+pub(crate) async fn spawn_relay_ruled(
+    stored: Arc<Mutex<Vec<nostr_sdk::Event>>>,
+    rule: impl Fn(&nostr_sdk::Event) -> Rule + Send + Sync + 'static,
+) -> String {
+    spawn_relay_full(stored, rule, u64::MAX, |_, _| true).await
+}
+
+type Store = Arc<Mutex<Vec<nostr_sdk::Event>>>;
+fn stores() -> &'static Mutex<HashMap<String, Store>> {
+    static M: OnceLock<Mutex<HashMap<String, Store>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` lose every stored event `gone` says so of.
+pub(crate) fn lose(url: &str, gone: impl Fn(&nostr_sdk::Event) -> bool) {
+    let store = stores().lock().unwrap().get(url).unwrap().clone();
+    store.lock().unwrap().retain(|e| !gone(e));
+}
+
+/// Have the relay at `url` hold `events` too, as if published while nobody listened.
+pub(crate) fn give(url: &str, events: Vec<nostr_sdk::Event>) {
+    let store = stores().lock().unwrap().get(url).unwrap().clone();
+    store.lock().unwrap().extend(events);
+}
+
+/// Relays, by url, that give no more than so many events to a filter ([`cap`]).
+fn capped() -> &'static Mutex<HashMap<String, usize>> {
+    static M: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` answer each filter with its newest `n` at most, whatever it asks for.
+pub(crate) fn cap(url: &str, n: usize) {
+    capped().lock().unwrap().insert(url.into(), n);
+}
+
+/// Have the relay at `url` give whatever it is asked for at once, as no real one does: for a test that
+/// compares what is judged of a whole ledger, not how much of it a reader gets.
+pub(crate) fn uncap(url: &str) {
+    cap(url, usize::MAX);
+}
+
+type Balks = (fn(&nostr_sdk::Event) -> bool, std::collections::HashSet<nostr_sdk::EventId>);
+/// Relays, by url, that refuse the first time some events come ([`balk`]).
+fn balking() -> &'static Mutex<HashMap<String, Balks>> {
+    static M: OnceLock<Mutex<HashMap<String, Balks>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` refuse each event `at` says so of, the first time it comes.
+pub(crate) fn balk(url: &str, at: fn(&nostr_sdk::Event) -> bool) {
+    balking().lock().unwrap().insert(url.into(), (at, Default::default()));
+}
+/// How many it has refused so.
+pub(crate) fn balked(url: &str) -> usize {
+    balking().lock().unwrap().get(url).map_or(0, |b| b.1.len())
+}
+
+/// Relays, by url, that answer no request for now ([`mute`]).
+fn muted() -> &'static Mutex<std::collections::HashSet<String>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` answer no request, or answer again.
+pub(crate) fn mute(url: &str, on: bool) {
+    let mut m = muted().lock().unwrap();
+    if on {
+        m.insert(url.into());
+    } else {
+        m.remove(url);
+    }
+}
+
+type Withheld = fn(&nostr_sdk::Event) -> bool;
+/// Relays, by url, that never finish an answer ([`stall`]): what they leave out of it, and whether
+/// they only start at the next request a node sends another.
+fn stalled() -> &'static Mutex<HashMap<String, (Withheld, bool)>> {
+    static M: OnceLock<Mutex<HashMap<String, (Withheld, bool)>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` answer with what `withheld` leaves, and never say it is done; with
+/// `after_request`, from the next request one node sends another. `None`: finish again.
+pub(crate) fn stall(url: &str, withheld: Option<Withheld>, after_request: bool) {
+    let mut m = stalled().lock().unwrap();
+    match withheld {
+        Some(w) => m.insert(url.into(), (w, after_request)),
+        None => m.remove(url),
+    };
+}
+
+/// One that answers a request only when `answers` says so of it: how many it was asked before, and
+/// what for. The others get neither events nor the end of them, as from a relay too busy to finish.
+/// Also what it stores.
+pub(crate) async fn spawn_relay_that(
+    events: Vec<nostr_sdk::Event>,
+    answers: impl Fn(usize, &[nostr_sdk::Filter]) -> bool + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<nostr_sdk::Event>>>) {
+    let stored = Arc::new(Mutex::new(events));
+    (spawn_relay_full(stored.clone(), |_| Rule::Take, u64::MAX, answers).await, stored)
+}
+
+/// One that holds `events` and sends `rate` bytes a second on each connection.
+pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -> String {
+    spawn_relay_full(Arc::new(Mutex::new(events)), |_| Rule::Take, rate, |_, _| true).await
+}
+
+async fn spawn_relay_full(
+    stored: Arc<Mutex<Vec<nostr_sdk::Event>>>,
+    rule: impl Fn(&nostr_sdk::Event) -> Rule + Send + Sync + 'static,
+    rate: u64,
+    answers: impl Fn(usize, &[nostr_sdk::Filter]) -> bool + Send + Sync + 'static,
+) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(events));
+    let rule = Arc::new(rule);
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
+    let name = url.clone();
+    stores().lock().unwrap().insert(url.clone(), stored.clone());
+    let (answers, asked) = (
+        Arc::new(answers),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            let (stored, live) = (stored.clone(), live.clone());
+            let (stored, live, rule) = (stored.clone(), live.clone(), rule.clone());
+            let (answers, asked, name) = (answers.clone(), asked.clone(), name.clone());
             tokio::spawn(async move {
                 let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
                     return;
@@ -479,16 +662,38 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
                             let Ws::Text(text) = m else { continue };
                             match ClientMessage::from_json(text.as_str()) {
                                 Ok(ClientMessage::Event(e)) => {
+                                    let first = balking().lock().unwrap().get_mut(&name)
+                                        .is_some_and(|b| (b.0)(&e) && b.1.insert(e.id));
+                                    let refused = match rule(&e) {
+                                        _ if first => true,
+                                        Rule::Take => false,
+                                        Rule::Lose => continue,
+                                        Rule::Refuse => true,
+                                    };
+                                    let known = stored.lock().unwrap().iter().any(|s| s.id == e.id);
+                                    if refused || known {
+                                        let why = if refused { "blocked: for now" } else { "duplicate:" };
+                                        let ok = RelayMessage::ok(e.id, !refused, why);
+                                        if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
+                                        continue;
+                                    }
                                     // Requests are ephemeral; answers are kept, for an asker
                                     // that subscribes after they were sent (as the CLI polls).
                                     if e.kind.as_u16() != 20101 {
                                         stored.lock().unwrap().push((*e).clone());
+                                    } else if let Some(s) = stalled().lock().unwrap().get_mut(&name) {
+                                        s.1 = false;
                                     }
                                     let ok = RelayMessage::ok(e.id, true, "");
                                     let _ = live.send(*e);
                                     if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
                                 }
                                 Ok(ClientMessage::Req { subscription_id, filters }) => {
+                                    if muted().lock().unwrap().contains(&name)
+                                        || !answers(asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed), &filters)
+                                    {
+                                        continue;
+                                    }
                                     // Each filter's newest `limit`, as a relay answers it.
                                     let had: Vec<Event> = {
                                         let stored = stored.lock().unwrap();
@@ -496,20 +701,30 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
                                         for f in &filters {
                                             let mut hits: Vec<&Event> = stored.iter()
                                                 .filter(|e| f.match_event(e)).collect();
-                                            if let Some(n) = f.limit {
+                                            let most = capped().lock().unwrap().get(&name).copied();
+                                            if let Some(n) = f.limit.into_iter().chain(most).min() {
                                                 hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
-                                                hits.truncate(n);
+                                                // and none gives more, but one that gives whatever it is asked for ([`uncap`])
+                                                hits.truncate(if most == Some(usize::MAX) { n } else { n.min(500) });
                                             }
                                             take.extend(hits.into_iter().map(|e| e.id));
                                         }
                                         stored.iter().filter(|e| take.contains(&e.id)).cloned().collect()
                                     };
+                                    let part = stalled().lock().unwrap().get(&name).filter(|s| !s.1).map(|s| s.0);
                                     for e in had {
+                                        if part.is_some_and(|withheld| withheld(&e)) {
+                                            continue;
+                                        }
                                         let m = RelayMessage::event(subscription_id.clone(), e);
+                                        let wait = m.as_json().len() as u64 * 1000 / rate;
+                                        if wait > 0 {
+                                            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                                        }
                                         if out.send(Ws::Text(m.as_json().into())).await.is_err() { return }
                                     }
                                     let eose = RelayMessage::eose(subscription_id.clone());
-                                    if out.send(Ws::Text(eose.as_json().into())).await.is_err() { return }
+                                    if part.is_none() && out.send(Ws::Text(eose.as_json().into())).await.is_err() { return }
                                     subs.insert(subscription_id, filters);
                                 }
                                 Ok(ClientMessage::Close(id)) => { subs.remove(&id); }
@@ -552,6 +767,16 @@ impl TestNet {
         }
     }
 
+    /// This net's chain, with another relay.
+    pub fn on(&self, relay: String) -> Self {
+        Self {
+            relay,
+            chain: self.chain.clone(),
+            chain_url: self.chain_url.clone(),
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
     pub async fn new(tip: u32) -> Self {
         // RUST_LOG=deposits_node=info shows what the nodes say.
         let _ = tracing_subscriber::fmt()
@@ -571,7 +796,10 @@ impl TestNet {
             spends: Default::default(),
             block_reads: Default::default(),
             script_scans: Default::default(),
+            block_times: Default::default(),
             broadcasts: Default::default(),
+            handed: Default::default(),
+            dies: Default::default(),
             world: Default::default(),
             flaky: Default::default(),
             ahead: Default::default(),
@@ -651,7 +879,7 @@ impl TestNet {
         self.node_of(self.config(seed)).await
     }
 
-    async fn node_of(&self, config: NodeConfig) -> TestNode {
+    pub(crate) async fn node_of(&self, config: NodeConfig) -> TestNode {
         std::fs::create_dir_all(&config.data_dir).unwrap();
         let secret = crate::node_cli::derive_operator_secret(&config.seed, config.network).unwrap();
         let node = Arc::new(Node::new(config).await.unwrap());

@@ -278,8 +278,8 @@ impl SignedLedgerUpdate {
 
     /// Verify the operator's signature over [`Self::operator_digest`].
     pub fn verify_operator_signature(&self) -> Result<(), String> {
-        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
-        let secp = Secp256k1::verification_only();
+        use bitcoin::secp256k1::{schnorr::Signature, Message};
+        let secp = crate::signature_utils::verifier();
         let sig = Signature::from_slice(&self.operator_signature)
             .map_err(|e| format!("Invalid operator signature format: {}", e))?;
         let msg = Message::from_digest(self.operator_digest());
@@ -326,7 +326,7 @@ impl SignedLedgerUpdate {
         quorum_members: &[PublicKey],
         threshold: usize,
     ) -> Result<(), String> {
-        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        use bitcoin::secp256k1::{schnorr::Signature, Message};
 
         if self.cosignatures.is_empty() {
             return Err("No cosignatures present".to_string());
@@ -339,7 +339,7 @@ impl SignedLedgerUpdate {
             ));
         }
 
-        let secp = Secp256k1::verification_only();
+        let secp = crate::signature_utils::verifier();
         let cosign_data = self.cosign_data();
 
         let mut seen = std::collections::HashSet::new();
@@ -389,9 +389,9 @@ impl SignedLedgerUpdate {
     /// nor the pubkey beside them, so anyone can alter those in a copy it still signs (DEP-06
     /// §What a signature covers).
     pub fn cosignature_verifies(&self, entry: &CosignEntry) -> bool {
-        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        use bitcoin::secp256k1::{schnorr::Signature, Message};
         Signature::from_slice(&entry.cosign_signature).is_ok_and(|sig| {
-            Secp256k1::verification_only()
+            crate::signature_utils::verifier()
                 .verify_schnorr(
                     &sig,
                     &Message::from_digest(self.cosign_digest(&entry.member_ledger_hash)),
@@ -1244,12 +1244,22 @@ impl TlvDecode for SignedLedgerUpdate {
             None => [0u8; 32],
         };
 
+        // Nothing can follow it, and whoever asks for the one after it would count past the end: it
+        // is refused here, once, and no reader has to think of it (DEP-02, `sequence_bounds.json`).
+        let sequence_number = reader.read_u64(signed_update_fields::SEQUENCE_NUMBER)?;
+        if sequence_number == u64::MAX {
+            return Err(TlvError::InvalidFieldValue {
+                field_type: signed_update_fields::SEQUENCE_NUMBER,
+                reason: "sequence_number 2^64 - 1 is no sequence".to_string(),
+            });
+        }
+
         let mut update = Self {
             message,
             message_type,
             operator_id: reader.read_pubkey(signed_update_fields::OPERATOR_ID)?,
             ledger_id: reader.read_bytes(signed_update_fields::LEDGER_ID)?,
-            sequence_number: reader.read_u64(signed_update_fields::SEQUENCE_NUMBER)?,
+            sequence_number,
             previous_hash: reader.read_bytes(signed_update_fields::PREVIOUS_HASH)?,
             content_hash: [0u8; 32],
             block_height,

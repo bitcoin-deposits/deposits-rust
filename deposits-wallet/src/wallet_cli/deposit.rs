@@ -104,12 +104,6 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         }
     }
 
-    // Get next available key index for this deposit
-    let key_index = load_deposit_key_index(&config.data_dir);
-    let secret_key = derive_secret_key_at_index(&config.seed, config.network, key_index)?;
-    let secp = Secp256k1::new();
-    let our_pubkey = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &secret_key);
-
     // Also derive the nostr identity key at index 0 for signing requests
     let nostr_key = config.nostr_key()?;
 
@@ -127,19 +121,8 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         _ => "unknown",
     };
 
-    let (ledger_id, advertisement) = if ledger_id.len() < 64 {
-        let ads = transport.fetch_ledger_advertisements(network_str).await?;
-        let ad = ads
-            .into_iter()
-            .find(|a| a.ledger_id.starts_with(&ledger_id))
-            .ok_or_else(|| format!("No ledger found matching: {}", ledger_id))?;
-        let lid = ad.ledger_id.clone();
-        (lid, Some(ad))
-    } else {
-        // Fetch the advertisement for the full ledger ID
-        let ad = super::operator_ad(&transport, &ledger_id).await?;
-        (ledger_id, ad)
-    };
+    let ledger_id = super::ledger_named(&transport, network_str, &ledger_id).await?;
+    let advertisement = super::operator_ad(&transport, &ledger_id).await?;
 
     println!("Opening deposit account...");
     println!("  Ledger: {}...", &ledger_id[..16.min(ledger_id.len())]);
@@ -210,6 +193,15 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         (0, 0, 2016)
     };
     println!();
+
+    // A key no deposit of this seed has had. It is used up once an operator was told it, whatever
+    // becomes of the request: the next one may go to another ledger.
+    let known = load_deposit_key_index(&config.data_dir)?;
+    let key_index = super::keys::for_a_new_deposit(&transport, &config, known).await?;
+    save_deposit_key_index(&config.data_dir, key_index + 1)?;
+    let secret_key = derive_secret_key_at_index(&config.seed, config.network, key_index)?;
+    let secp = Secp256k1::new();
+    let our_pubkey = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &secret_key);
 
     // Send deposit_open request to create the deposit account. Identity
     // is the deposit's miniscript descriptor; deposit_id is its hash.
@@ -363,8 +355,6 @@ pub async fn open_new_deposit(args: &[String]) -> Result<(), Box<dyn std::error:
         "created_at": Utc::now().to_rfc3339(),
     }));
     std::fs::write(&deposits_file, serde_json::to_string_pretty(&deposits)?)?;
-
-    save_deposit_key_index(&config.data_dir, key_index + 1)?;
 
     println!();
     println!("Deposit account '{}' created.", final_alias);
@@ -677,6 +667,8 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         "fee_frequency": fee_frequency,
     });
 
+    let deposit_id = deposits_core::types::compute_deposit_id(&descriptor);
+    super::quorum_still_sits(&transport, ledger_id, &deposit_id).await?;
     println!("Sending offer request to operator...");
 
     let request_id = transport
@@ -706,7 +698,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 let vouched = super::offer_vouched(
                     &view,
                     parsed.as_ref(),
-                    &deposits_core::types::compute_deposit_id(&descriptor),
+                    &deposit_id,
                     MIN_OFFER_SATS,
                     amount_sats,
                 )?;
@@ -771,7 +763,7 @@ pub async fn add_offer(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                             }
                             // Whole, signatures included: the evidence if it is never credited.
                             if let Some(offer) = &parsed {
-                                obj.insert("offer".to_string(), offer.clone());
+                                super::proof::keep_offer(obj, offer);
                             }
                             obj.insert(
                                 "min_sats".to_string(),
@@ -941,7 +933,8 @@ pub async fn show_balance(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
         let status_symbol = match (status, sync_error_reason) {
             (_, Some(_)) => "?",
-            ("completed" | "funded", _) => "+",
+            // "open": opened here, and no state of an offer since. Its balance is the operator's word too.
+            ("completed" | "funded" | "open", _) => "+",
             ("pending", _) => "~",
             _ => "?",
         };
@@ -971,7 +964,7 @@ pub async fn show_balance(args: &[String]) -> Result<(), Box<dyn std::error::Err
 
         // Only count toward the total when the on-disk number reflects
         // the operator's view (no sync_error AND status confirmed).
-        if sync_error_reason.is_none() && (status == "funded" || status == "completed") {
+        if status_symbol == "+" {
             total_sats += amount;
             total_locked += locked;
         }
@@ -1070,6 +1063,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("Syncing deposit statuses...");
 
     let mut updated = false;
+    let mut unanswered = 0usize;
 
     for deposit in &mut deposits {
         let alias = deposit
@@ -1225,6 +1219,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 })
             };
 
+            let mut answered = false;
             let request_id = transport.request(ledger_id, "offer_status", params).await?;
 
             // Wait for response (with timeout)
@@ -1236,6 +1231,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 match transport.fetch_response(&request_id).await {
                     Ok(Some(response)) => {
                         if response.success {
+                            answered = true;
                             if let Some(result) = &response.result {
                                 // Get status from response
                                 if let Some(status_obj) = result.get("status") {
@@ -1275,6 +1271,7 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
                     }
                 }
             }
+            unanswered += usize::from(!answered);
         }
     }
 
@@ -1283,8 +1280,11 @@ pub async fn sync_deposits(args: &[String]) -> Result<(), Box<dyn std::error::Er
         let data = serde_json::to_string_pretty(&deposits)?;
         std::fs::write(&deposits_file, data)?;
         println!("Deposits updated.");
-    } else {
+    } else if unanswered == 0 {
         println!("All deposits up to date.");
+    }
+    if unanswered > 0 {
+        println!("{unanswered} offer(s) got no answer: what is shown of them is as it was.");
     }
 
     Ok(())

@@ -1674,6 +1674,20 @@ pub enum OnChainWithdrawalStatus {
     Locked {
         /// Block height when locked.
         locked_at_block: u32,
+        /// Nothing was ever signed for it. `false` in a file an older build wrote: that build left a
+        /// withdrawal `Locked` while it paid it, so it may have been paid.
+        #[serde(default)]
+        unpaid: bool,
+    },
+
+    /// The payment is signed, and may have been broadcast. No other is ever made.
+    Signed {
+        /// Transaction ID.
+        txid: String,
+        /// The signed transaction, hex.
+        tx: String,
+        /// Block height when signed.
+        signed_at_block: u32,
     },
 
     /// Transaction has been broadcast.
@@ -1682,6 +1696,9 @@ pub enum OnChainWithdrawalStatus {
         txid: String,
         /// Block height when broadcast.
         broadcast_at_block: u32,
+        /// The signed transaction, hex, to broadcast again should it drop out of the pool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tx: Option<String>,
     },
 
     /// Transaction has been confirmed - withdrawal complete.

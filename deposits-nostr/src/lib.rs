@@ -89,6 +89,7 @@ pub enum Error {
 /// registers a `metrics-exporter-prometheus` recorder and these get
 /// picked up automatically.
 mod answers;
+mod outbox;
 
 mod metrics {
     use std::time::Duration;
@@ -311,6 +312,11 @@ pub fn ledger_req_filters(
         .collect()
 }
 
+/// `#x`: the txid of the spend a Challenge Answer (Kind 9112) answers, as its content writes it.
+pub const TAG_SPEND: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::X);
+/// `DisputeEnter` and `DisputeArmed`, by their `#t`.
+const DISPUTE_ACTS: [u8; 2] = [54, 57];
+
 /// `n` — sequence number within a ledger's hash chain.
 pub const TAG_SEQUENCE: SingleLetterTag = SingleLetterTag::lowercase(Alphabet::N);
 /// `t` — operation type discriminant (numeric).
@@ -392,6 +398,9 @@ pub fn delegation_names_at(
 pub const ANSWERS_PER_MEMBER: usize = 64;
 /// How many are read of everyone who is not a member, together.
 pub const ANSWERS_OF_OTHERS: usize = 32;
+/// And at most about this much of one member's. The longest on record, all the pieces of one spend's
+/// answer together, are 98 KB.
+pub const ANSWER_BYTES_PER_MEMBER: usize = 16 * 1024 * 1024;
 
 /// `events` (challenge answers) within the bounds of [`ANSWERS_PER_MEMBER`] and
 /// [`ANSWERS_OF_OTHERS`], whatever a relay returned: each event once, its signature checked, the
@@ -438,6 +447,178 @@ pub fn update_is_of(
     ledger_id.starts_with(&id) || (ledger_id.len() < id.len() && id.starts_with(ledger_id))
 }
 
+/// What [`read_whole`] read. `finished`: there is no more; else the bounds given were reached.
+pub struct WholeRead {
+    pub events: Vec<Event>,
+    pub finished: bool,
+}
+
+/// The stored events matching `base`, newest first, at most about `max_events` and `max_bytes` of
+/// them from each connected relay. `Err` when a relay did not finish, or none is connected: that is
+/// no answer. The pool's own `fetch_events` says `Ok` then, with whatever had come.
+///
+/// Anyone can publish events of megabytes under a ledger's tag, and a page of those never comes
+/// whole in the time it has: a read starts with a small page, which grows while pages come fast and
+/// shrinks when one is cut, so what is older is reached. (Not a large one first: a relay goes on
+/// sending a page we gave up on, and the next waits behind it.)
+pub async fn read_whole(
+    client: &Client,
+    base: &Filter,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<WholeRead, Error> {
+    const PAGE_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+    /// No relay gives fewer than this of what it has when asked for more.
+    const RELAY_CAP: usize = 100;
+    let cut = |why: &str| Error::Nostr(format!("relay read not finished: {why}"));
+    let mut out = WholeRead { events: Vec::new(), finished: true };
+    let mut seen = std::collections::HashSet::new();
+    let mut asked = false;
+    for relay in client.relays().await.into_values() {
+        if !relay.is_connected() {
+            continue;
+        }
+        asked = true;
+        let (mut here, mut bytes) = (std::collections::HashSet::new(), 0);
+        let mut until: Option<Timestamp> = None;
+        let (mut page, mut starved) = (8usize, 0);
+        // A page of this many was cut: never asked for again.
+        let mut too_many = usize::MAX;
+        loop {
+            if here.len() >= max_events || bytes >= max_bytes {
+                out.finished = false;
+                break;
+            }
+            let limit = page.min(max_events.max(1));
+            let mut f = base.clone().limit(limit);
+            if let Some(t) = until {
+                f = f.until(t);
+            }
+            let asked_at = std::time::Instant::now();
+            let Ok(got) = relay
+                .fetch_events(vec![f], PAGE_TIME, nostr_sdk::FilterOptions::ExitOnEOSE)
+                .await
+            else {
+                // What we gave up on is still on its way, and the next page waits behind it.
+                starved += usize::from(limit <= 1);
+                if starved == 3 || !relay.is_connected() {
+                    return Err(cut("a page was cut"));
+                }
+                too_many = too_many.min(limit.max(2));
+                page = (limit / 4).max(1);
+                continue;
+            };
+            let Some(oldest) = got.iter().map(|e| e.created_at).min() else {
+                break;
+            };
+            let (n, mut fresh) = (got.len(), false);
+            let took = asked_at.elapsed().as_secs_f64();
+            // As many as should come in half the time a page has, at the size of these.
+            let fit = ((n as f64 * PAGE_TIME.as_secs_f64() / 2.0 / took.max(0.001)) as usize).max(1);
+            let more = (n * 4).min(fit * 3 / 2).min(too_many - 1);
+            for e in got {
+                if here.insert(e.id) {
+                    fresh = true;
+                    bytes += e.content.len();
+                    if seen.insert(e.id) {
+                        out.events.push(e);
+                    }
+                }
+            }
+            if fresh {
+                until = Some(oldest);
+                page = (limit * 4).min(512).min(fit).max(limit).min(too_many - 1);
+            } else if n < limit && n < RELAY_CAP {
+                break;
+            } else if limit < page {
+                out.finished = false; // our own bound
+                break;
+            } else if n == limit && more > n {
+                // One second fills the page: anyone can date as many events into it as they like,
+                // and what else is in it must not be passed over.
+                page = more;
+            } else {
+                // The relay gives no more of it (500 or so at most, whatever is asked), or more
+                // would not come in time: what is older is read, and the gap is said.
+                out.finished = false;
+                if oldest.as_u64() == 0 {
+                    break;
+                }
+                until = Some(oldest - 1u64);
+                page = fit.min(8).min(too_many - 1).max(1);
+            }
+        }
+    }
+    if asked {
+        Ok(out)
+    } else {
+        Err(cut("no relay is connected"))
+    }
+}
+
+/// The updates of `ledger_id` at exactly `seq`, any signer's, among the newest `max_events` or `max_bytes` there, and
+/// whether that is all of them.
+pub async fn updates_at_seq(
+    client: &Client,
+    ledger_id: &str,
+    seq: u64,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<(Vec<deposits_protocol::types::SignedLedgerUpdate>, bool), Error> {
+    use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+        .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
+        .custom_tag(TAG_SEQUENCE, [seq.to_string()]);
+    let read = read_whole(client, &filter, max_events, max_bytes).await?;
+    let events = read.events;
+    let mut updates = Vec::new();
+    for event in events.iter() {
+        if let Ok(bytes) = BASE64.decode(&event.content) {
+            if let Ok(update) =
+                deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
+            {
+                if update.sequence_number == seq && update_is_of(&update, ledger_id) {
+                    updates.push(update);
+                }
+            }
+        }
+    }
+    Ok((updates, read.finished))
+}
+
+#[cfg(feature = "signer")]
+fn sign_with(signer: &dyn deposits_signer_api::Signer, builder: EventBuilder) -> Result<Event, Error> {
+    let xonly_bytes = signer.xonly_pubkey().serialize();
+    let operator_xonly = nostr_sdk::PublicKey::from_slice(&xonly_bytes)
+        .map_err(|e| Error::Nostr(format!("operator xonly → nostr pubkey: {}", e)))?;
+    let unsigned = builder.build(operator_xonly);
+    let id = unsigned.id.ok_or_else(|| {
+        Error::Nostr("UnsignedEvent::build did not populate id".to_string())
+    })?;
+    let id_bytes: [u8; 32] = id.to_bytes();
+    let ctx = deposits_signer_api::SignContext::no_ledger(
+        deposits_signer_api::SigPurpose::NostrEvent,
+    );
+    let sig_bytes = signer
+        .bip340_sign(&ctx, &id_bytes)
+        .map_err(|e| Error::Nostr(format!("signer bip340_sign: {}", e)))?;
+    let sig = bitcoin::secp256k1::schnorr::Signature::from_slice(&sig_bytes)
+        .map_err(|e| Error::Nostr(format!("parse schnorr sig: {}", e)))?;
+    unsigned
+        .add_signature(sig)
+        .map_err(|e| Error::Nostr(format!("attach signature: {}", e)))
+}
+
+/// What `event` says, dated now: by `operator` if it was the operator's, else by `keys`.
+fn dated_anew(event: &Event, keys: &Keys, operator: impl Fn(EventBuilder) -> Option<Event>) -> Option<Event> {
+    let b = EventBuilder::new(event.kind, &event.content).tags(event.tags.iter().cloned());
+    if event.pubkey == keys.public_key() {
+        return b.sign_with_keys(keys).ok();
+    }
+    operator(b).filter(|e| e.pubkey == event.pubkey)
+}
+
 /// Truncate a ledger_id hex string to the prefix length used in Nostr tags.
 pub fn ledger_tag(ledger_id: &str) -> &str {
     &ledger_id[..LEDGER_TAG_LEN.min(ledger_id.len())]
@@ -469,6 +650,11 @@ pub struct NostrTransport {
     /// Work queue for mirroring events to the durable relay in the background.
     /// Events are sent here and a background task drains them to slow_client.
     mirror_tx: Option<mpsc::UnboundedSender<Event>>,
+
+    /// The ledger updates `client`'s relays have not confirmed.
+    outbox: outbox::Outbox,
+    /// Of what goes to the slow relays and is sent once ([`Self::send_lasting`]).
+    slow_outbox: outbox::Outbox,
 
     /// Our keypair for signing/decryption
     keys: Keys,
@@ -1266,7 +1452,7 @@ fn default_version() -> u8 {
 /// Published by HTLC routing agents with per-ledger directional fees.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AgentAdvertisement {
-    /// Agent's Nostr pubkey (hex)
+    /// The courier's pubkey (hex): DEP-13's `courier_pubkey` ([`Self::read`]).
     pub agent_pubkey: String,
 
     /// Service type (e.g. "htlc_routing")
@@ -1285,6 +1471,20 @@ pub struct AgentAdvertisement {
     /// Timestamp when published
     #[serde(skip)]
     pub timestamp: u64,
+}
+
+impl AgentAdvertisement {
+    /// The advertisement in `content`, signed by `author` (x-only hex): its own, under DEP-13's
+    /// `courier_pubkey` or the `agent_pubkey` couriers wrote before. Anyone can publish one that
+    /// names someone else's key.
+    pub fn read(content: &str, author: &str) -> Option<Self> {
+        let mut ad: serde_json::Value = serde_json::from_str(content).ok()?;
+        if let Some(key) = ad.get("courier_pubkey").cloned() {
+            ad["agent_pubkey"] = key;
+        }
+        let ad: Self = serde_json::from_value(ad).ok()?;
+        (ad.agent_pubkey.len() >= 64 && ad.agent_pubkey.ends_with(author)).then_some(ad)
+    }
 }
 
 /// Per-ledger entry in an agent advertisement
@@ -1811,9 +2011,15 @@ impl NostrTransport {
         };
 
         let history_client = Client::builder().signer(keys.clone()).build();
+        // Whoever waits for something on a ledger is blind while this is down. The library tries
+        // again ever more rarely, up to every ten minutes.
+        let history_opts = RelayOptions::new()
+            .retry_interval(std::time::Duration::from_secs(5))
+            .adjust_retry_interval(false);
         for relay in relay_list.iter().chain(slow_relays.iter()) {
             history_client
-                .add_relay(relay)
+                .pool()
+                .add_relay(relay, history_opts.clone())
                 .await
                 .map_err(|e| Error::Nostr(format!("Failed to add relay {}: {}", relay, e)))?;
         }
@@ -1868,6 +2074,8 @@ impl NostrTransport {
             #[cfg(feature = "signer")]
             signer: std::sync::Mutex::new(None),
             client,
+            outbox: outbox::Outbox::default(),
+            slow_outbox: outbox::Outbox::default(),
             primary_relay_url,
             slow_client,
             history_client,
@@ -2061,6 +2269,16 @@ impl NostrTransport {
     /// Returns the slow (durable) relay client if configured, otherwise the main client.
     pub fn fetch_client(&self) -> &Client {
         self.slow_client.as_ref().unwrap_or(&self.history_client)
+    }
+
+    /// The relays we read from that are not there now, by URL.
+    pub async fn relays_gone(&self) -> std::collections::BTreeSet<String> {
+        let mut gone = std::collections::BTreeSet::new();
+        for client in [&self.client, &self.history_client] {
+            let relays = client.relays().await;
+            gone.extend(relays.iter().filter(|(_, r)| !r.is_connected()).map(|(u, _)| u.to_string()));
+        }
+        gone
     }
 
     /// Add a single ledger ID to the interested set.
@@ -2290,6 +2508,80 @@ impl NostrTransport {
         Ok(())
     }
 
+    /// Send an event nobody would find missing: a proof, a challenge, an answer, a reveal, an entry
+    /// into a dispute. It is kept until each relay, the slow ones too, has said it took it, across a
+    /// restart where there is a place for it ([`Self::keep_outbox`]), and is sent then whatever
+    /// becomes of it now. Not sent where it waits already.
+    async fn send_lasting(&self, event: Event, of: (String, u64)) -> Result<(), Error> {
+        self.send_lasting_to(event, of, |_| true).await.map(|_| ())
+    }
+
+    /// [`Self::send_lasting`] to those relays `to` names; to how many it went now.
+    async fn send_lasting_to(
+        &self,
+        event: Event,
+        of: (String, u64),
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<usize, Error> {
+        let to = [(Some(&self.client), &self.outbox), (self.slow_client.as_ref(), &self.slow_outbox)];
+        let mut sent = Ok(0);
+        for (client, outbox) in to.into_iter().filter_map(|(c, o)| Some((c?, o))) {
+            let names = client.relays().await.into_keys().map(|u| u.to_string());
+            let names: Vec<String> = names.filter(|u| wanted(u)).collect();
+            let new = outbox.sent(client, &names, &event, of.clone());
+            if new.is_empty() {
+                continue;
+            }
+            sent = sent.map(|n| n + new.len());
+            let urls = new.iter().map(|u| u.as_str());
+            let put = client.send_msg_to(urls, ClientMessage::event(event.clone()));
+            let put = match tokio::time::timeout(Self::SEND_TIMEOUT, put).await {
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "timed out (relay may be stuck)".into(),
+            };
+            if outbox.kept() {
+                tracing::warn!("kind {} not sent yet ({put}); it is sent again", event.kind.as_u16());
+            } else if sent.is_ok() && std::ptr::eq(outbox, &self.outbox) {
+                outbox.not_sent(&new, &event.id);
+                sent = Err(Error::Nostr(put));
+            }
+        }
+        sent
+    }
+
+    /// Keep in `dir` what is sent once and no relay has confirmed, and go on with what an earlier run
+    /// left there.
+    pub async fn keep_outbox(&self, dir: &std::path::Path) {
+        let names = |c: std::collections::HashMap<RelayUrl, nostr_sdk::Relay>| -> Vec<String> {
+            c.keys().map(|u| u.to_string()).collect()
+        };
+        self.outbox.keep_in(dir.join("outbox"), &self.client, &names(self.client.relays().await));
+        if let Some(slow) = &self.slow_client {
+            self.slow_outbox.keep_in(dir.join("outbox-slow"), slow, &names(slow.relays().await));
+        }
+    }
+
+    /// The events sent once that some relay has not confirmed, each with whether none has.
+    pub async fn unconfirmed_events(&self) -> Vec<(Event, bool)> {
+        let relays = self.client.relays().await.len();
+        let slow = self.slow_client.as_ref().map_or(Vec::new(), |_| self.slow_outbox.lasting());
+        let mut all: Vec<_> =
+            self.outbox.lasting().into_iter().map(|(e, n)| (e, n >= relays)).collect();
+        for (e, _) in slow {
+            if !all.iter().any(|(a, _)| a.kind == e.kind && a.content == e.content) {
+                all.push((e, false));
+            }
+        }
+        all
+    }
+
+    /// Nobody needs `event` any more: it is not sent again.
+    pub fn give_up(&self, event: &EventId) {
+        self.outbox.give_up(event);
+        self.slow_outbox.give_up(event);
+    }
+
     /// Send an event and wait until a relay has taken it: for a command that says it is published and
     /// exits. [`Self::send_event_with_timeout`] only queues it, and a disconnect right after it lost
     /// the event (found 2026-12-16: `recovery start` said "Dispute published", and none was).
@@ -2302,6 +2594,36 @@ impl NostrTransport {
             return Err(Error::Nostr(format!("no relay took it: {:?}", sent.failed)));
         }
         Ok(())
+    }
+
+    /// Publish a fraud broadcast and say which relays took it and which did not, with why: for a
+    /// command that says it is published and exits. `Err` when none did.
+    pub async fn publish_fraud_proof_confirmed(
+        &self,
+        broadcast: &deposits_protocol::fraud::FraudBroadcast,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), Error> {
+        let content = serde_json::to_string(broadcast)
+            .map_err(|e| Error::Nostr(format!("serialize fraud broadcast: {e}")))?;
+        let event = EventBuilder::new(Kind::Custom(KIND_FRAUD_PROOF), &content)
+            .tag(Tag::custom(
+                TagKind::SingleLetter(TAG_LEDGER_ID),
+                [ledger_tag(&broadcast.proof.ledger_id).to_string()],
+            ))
+            .sign_with_keys(&self.keys)
+            .map_err(|e| Error::Nostr(format!("sign fraud proof: {e}")))?;
+        let sent = tokio::time::timeout(Self::SEND_TIMEOUT, self.client.send_event(event))
+            .await
+            .map_err(|_| Error::Nostr("no relay answered in time".to_string()))?
+            .map_err(|e| Error::Nostr(e.to_string()))?;
+        let failed: Vec<_> = sent
+            .failed
+            .iter()
+            .map(|(url, why)| (url.to_string(), format!("{why:?}")))
+            .collect();
+        if sent.success.is_empty() {
+            return Err(Error::Nostr(format!("no relay took it: {failed:?}")));
+        }
+        Ok((sent.success.iter().map(|u| u.to_string()).collect(), failed))
     }
 
     /// [`Self::broadcast_ledger_update`], and read it back: for a command that says it is published
@@ -2379,6 +2701,59 @@ impl NostrTransport {
         update: &SignedLedgerUpdate,
         override_created_at: Option<u64>,
     ) -> Result<(String, u64), Error> {
+        let event = self.ledger_update_event(update, override_created_at).await?;
+        let ledger_id = update.ledger_id_hex();
+        let event_id = event.id.to_hex();
+        let used_created_at = event.created_at.as_u64();
+
+        // Broadcast to ALL relays (fast + slow) so quorum members on any relay see it
+        {
+            let urls: Vec<RelayUrl> = self.client.relays().await.keys().cloned().collect();
+            // Kept until each has confirmed it.
+            let names: Vec<String> = urls.iter().map(|u| u.to_string()).collect();
+            let of = (ledger_id.clone(), update.sequence_number);
+            if outbox::urgency(&event) < 2 {
+                self.send_lasting(event.clone(), of).await?;
+                return Ok((event_id, used_created_at));
+            }
+            self.outbox.sent(&self.client, &names, &event, of);
+            let sent = tokio::time::timeout(
+                Self::SEND_TIMEOUT,
+                self.client
+                    .send_msg_to(urls, ClientMessage::event(event.clone())),
+            )
+            .await
+            .map_err(|_| Error::Nostr("broadcast ledger update timed out".to_string()))
+            .and_then(|sent| {
+                sent.map_err(|e| Error::Nostr(format!("Failed to broadcast ledger update: {}", e)))
+            });
+            if let Err(e) = sent {
+                self.outbox.not_sent(&names, &event.id);
+                return Err(e);
+            }
+        }
+
+        // Also enqueue mirror to durable relay (for relay-specific mirroring)
+        if let Some(ref tx) = self.mirror_tx {
+            let _ = tx.send(event);
+        }
+
+        tracing::debug!(
+            "Broadcast ledger update: ledger={}, seq={}, hash={}",
+            ledger_id,
+            update.sequence_number,
+            &hex::encode(update.content_hash)[..16]
+        );
+
+        Ok((event_id, used_created_at))
+    }
+
+    /// The event that carries `update`.
+    async fn ledger_update_event(
+        &self,
+        update: &SignedLedgerUpdate,
+        override_created_at: Option<u64>,
+    ) -> Result<Event, Error> {
         // Use the hashed ledger_id as the identifier
         let ledger_id = update.ledger_id_hex();
 
@@ -2433,40 +2808,87 @@ impl NostrTransport {
             builder = builder.custom_created_at(nostr_sdk::Timestamp::from(ts));
         }
 
-        let event = builder
-            .sign_with_keys(&self.keys)
-            .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?;
+        // Our own goes out under our operator key. Who entered a dispute, armed in it or changed a
+        // quorum is asked for by that key, or any stranger's flood could hide it
+        // ([`Self::fetch_dispute_acts`]), and whoever asks does not know our messaging key.
+        let own = self.operator_author_pubkey()?.to_bytes()
+            == update.operator_id.x_only_public_key().0.serialize();
+        let event = if own {
+            self.sign_as_operator(builder).await?
+        } else {
+            builder
+                .sign_with_keys(&self.keys)
+                .map_err(|e| Error::Nostr(format!("Failed to sign event: {}", e)))?
+        };
+        Ok(event)
+    }
 
-        let event_id = event.id.to_hex();
-        let used_created_at = event.created_at.as_u64();
+    /// The relays our updates are to be on and that are connected now, by URL.
+    pub async fn update_relays(&self) -> Vec<String> {
+        let mut urls = std::collections::BTreeSet::new();
+        for client in [Some(&self.client), self.slow_client.as_ref()].into_iter().flatten() {
+            let relays = client.relays().await;
+            let up = relays.iter().filter(|(_, r)| r.is_connected());
+            urls.extend(up.map(|(url, _)| url.to_string()));
+        }
+        urls.into_iter().collect()
+    }
 
-        // Broadcast to ALL relays (fast + slow) so quorum members on any relay see it
-        {
-            let relays = self.client.relays().await;
-            let urls: Vec<RelayUrl> = relays.keys().cloned().collect();
-            tokio::time::timeout(
-                Self::SEND_TIMEOUT,
-                self.client
-                    .send_msg_to(urls, ClientMessage::event(event.clone())),
+    /// What the events at `seqs` of `ledger_id` carry on one relay, at most as many as it gives for
+    /// one question; `ours`: those we published. Unchecked: anyone may publish there. `Err`: it did
+    /// not finish its answer.
+    pub async fn updates_held_by(
+        &self,
+        url: &str,
+        ledger_id: &str,
+        seqs: &[u64],
+        ours: bool,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let of_relay = |e: nostr_sdk::client::Error| Error::Nostr(format!("{url}: {e}"));
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
+            .custom_tag(TAG_SEQUENCE, seqs.iter().map(u64::to_string))
+            .limit(500);
+        if ours {
+            filter = filter.authors([self.keys.public_key(), self.operator_author_pubkey()?]);
+        }
+        let relay = self.history_client.relay(url).await.map_err(of_relay)?;
+        let events = relay
+            .fetch_events(
+                vec![filter],
+                std::time::Duration::from_secs(15),
+                nostr_sdk::FilterOptions::ExitOnEOSE,
             )
             .await
-            .map_err(|_| Error::Nostr("broadcast ledger update timed out".to_string()))?
-            .map_err(|e| Error::Nostr(format!("Failed to broadcast ledger update: {}", e)))?;
+            .map_err(|e| Error::Nostr(format!("{url}: {e}")))?;
+        let carried = events.iter().map(|e| BASE64.decode(&e.content).unwrap_or_default());
+        Ok(carried.collect())
+    }
+
+    /// Publish `update` to one relay, dated now so that whoever asks for what is new gets it, and
+    /// wait for its word that it took it.
+    pub async fn publish_update_to(
+        &self,
+        url: &str,
+        update: &SignedLedgerUpdate,
+    ) -> Result<(), Error> {
+        let event = self.ledger_update_event(update, None).await?;
+        self.outbox.replaced(url, &update.ledger_id_hex(), update.sequence_number);
+        self.slow_outbox.replaced(url, &update.ledger_id_hex(), update.sequence_number);
+        let mut relay = self.client.relay(url).await;
+        if let (Err(_), Some(slow)) = (&relay, &self.slow_client) {
+            relay = slow.relay(url).await;
         }
+        let relay = relay.map_err(|e| Error::Nostr(e.to_string()))?;
+        let took = tokio::time::timeout(Self::SEND_TIMEOUT, relay.send_event(event)).await;
+        let took = took.map_err(|_| Error::Nostr("not confirmed".into()))?;
+        took.map(|_| ()).map_err(|e| Error::Nostr(e.to_string()))
+    }
 
-        // Also enqueue mirror to durable relay (for relay-specific mirroring)
-        if let Some(ref tx) = self.mirror_tx {
-            let _ = tx.send(event);
-        }
-
-        tracing::debug!(
-            "Broadcast ledger update: ledger={}, seq={}, hash={}",
-            ledger_id,
-            update.sequence_number,
-            &hex::encode(update.content_hash)[..16]
-        );
-
-        Ok((event_id, used_created_at))
+    /// How many updates `url` has been sent and has not confirmed.
+    pub fn unconfirmed(&self, url: &str) -> usize {
+        self.outbox.waiting(url)
     }
 
     /// Publish a `FraudBroadcast` as a kind:9101 event, tagged with the
@@ -2490,21 +2912,7 @@ impl NostrTransport {
             .map_err(|e| Error::Nostr(format!("sign fraud proof: {}", e)))?;
         let event_id = event.id.to_hex();
 
-        {
-            let relays = self.client.relays().await;
-            let urls: Vec<RelayUrl> = relays.keys().cloned().collect();
-            tokio::time::timeout(
-                Self::SEND_TIMEOUT,
-                self.client
-                    .send_msg_to(urls, ClientMessage::event(event.clone())),
-            )
-            .await
-            .map_err(|_| Error::Nostr("broadcast fraud proof timed out".to_string()))?
-            .map_err(|e| Error::Nostr(format!("broadcast fraud proof: {}", e)))?;
-        }
-        if let Some(ref tx) = self.mirror_tx {
-            let _ = tx.send(event);
-        }
+        self.send_lasting(event, (broadcast.proof.ledger_id.clone(), 0)).await?;
 
         tracing::warn!(
             "Broadcast fraud proof (kind:9101): {:?} against {}... on ledger {}...",
@@ -3327,9 +3735,12 @@ impl NostrTransport {
 
         let event_id = event.id.to_hex();
 
-        self.send_event_confirmed(event)
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to send dispute: {}", e)))?;
+        if self.outbox.kept() {
+            self.send_lasting(event, (ledger_id.into(), 0)).await
+        } else {
+            self.send_event_confirmed(event).await
+        }
+        .map_err(|e| Error::Nostr(format!("Failed to send dispute: {}", e)))?;
 
         tracing::warn!(
             "Published ledger dispute: ledger={}, reason={}, event={}",
@@ -3576,9 +3987,12 @@ impl NostrTransport {
 
         let event_id = event.id.to_hex();
 
-        self.send_event_confirmed(event)
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to send agreement: {}", e)))?;
+        if self.outbox.kept() {
+            self.send_lasting(event, (ledger_id.into(), 0)).await
+        } else {
+            self.send_event_confirmed(event).await
+        }
+        .map_err(|e| Error::Nostr(format!("Failed to send agreement: {}", e)))?;
 
         tracing::info!(
             "Published recovery agreement: ledger={}, dispute={}, event={}",
@@ -3687,7 +4101,7 @@ impl NostrTransport {
 
         let event_id = event.id.to_hex();
 
-        self.send_event_with_timeout(event)
+        self.send_lasting(event, (ledger_id.into(), 0))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to send reveal: {}", e)))?;
 
@@ -3815,6 +4229,12 @@ impl NostrTransport {
     /// `signer` feature; wallet-only consumers don't pull this in.
     #[cfg(feature = "signer")]
     pub fn set_signer(&self, signer: std::sync::Arc<dyn deposits_signer_api::Signer>) {
+        let (keys, by) = (self.keys.clone(), signer.clone());
+        let redate: outbox::Redate = std::sync::Arc::new(move |e: &Event| {
+            dated_anew(e, &keys, |b| sign_with(&*by, b).ok())
+        });
+        self.outbox.redate_with(redate.clone());
+        self.slow_outbox.redate_with(redate);
         if let Ok(mut guard) = self.signer.lock() {
             *guard = Some(signer);
         }
@@ -4046,25 +4466,7 @@ impl NostrTransport {
         #[cfg(feature = "signer")]
         {
             if let Some(signer) = self.signer.lock().ok().and_then(|g| g.clone()) {
-                let xonly_bytes = signer.xonly_pubkey().serialize();
-                let operator_xonly = nostr_sdk::PublicKey::from_slice(&xonly_bytes)
-                    .map_err(|e| Error::Nostr(format!("operator xonly → nostr pubkey: {}", e)))?;
-                let unsigned = builder.build(operator_xonly);
-                let id = unsigned.id.ok_or_else(|| {
-                    Error::Nostr("UnsignedEvent::build did not populate id".to_string())
-                })?;
-                let id_bytes: [u8; 32] = id.to_bytes();
-                let ctx = deposits_signer_api::SignContext::no_ledger(
-                    deposits_signer_api::SigPurpose::NostrEvent,
-                );
-                let sig_bytes = signer
-                    .bip340_sign(&ctx, &id_bytes)
-                    .map_err(|e| Error::Nostr(format!("signer bip340_sign: {}", e)))?;
-                let sig = bitcoin::secp256k1::schnorr::Signature::from_slice(&sig_bytes)
-                    .map_err(|e| Error::Nostr(format!("parse schnorr sig: {}", e)))?;
-                return unsigned
-                    .add_signature(sig)
-                    .map_err(|e| Error::Nostr(format!("attach signature: {}", e)));
+                return sign_with(&*signer, builder);
             }
         }
         builder
@@ -4192,9 +4594,14 @@ impl NostrTransport {
                 TagKind::SingleLetter(TAG_LEDGER_ID),
                 [ledger_tag(ledger_id)],
             ));
+        let builder = if kind == KIND_CHALLENGE_ANSWER {
+            builder.tag(Tag::custom(TagKind::SingleLetter(TAG_SPEND), [txid_hex]))
+        } else {
+            builder
+        };
         let event = self.sign_as_operator(builder).await?;
         let event_id = event.id.to_hex();
-        self.send_event_with_timeout(event)
+        self.send_lasting(event, (ledger_id.into(), 0))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to publish challenge event: {}", e)))?;
         Ok(event_id)
@@ -4203,14 +4610,14 @@ impl NostrTransport {
     /// DEP-03 §Arm manifests: a Challenge Answer (Kind 9112) carrying the arm set (`round`, `arms`
     /// [{armer, seq, digest}]) the spend `txid_hex` was built from, and no updates. Signed by the
     /// operator key, as every answer.
-    pub async fn publish_arm_manifest_event(
+    pub async fn arm_manifest_event(
         &self,
         ledger_id: &str,
         txid_hex: &str,
         anchor_hex: &str,
         round: u32,
         arms: &[serde_json::Value],
-    ) -> Result<String, Error> {
+    ) -> Result<Event, Error> {
         let content = serde_json::json!({
             "challenged_ledger_id": ledger_id,
             "txid": txid_hex,
@@ -4227,73 +4634,117 @@ impl NostrTransport {
             .tag(Tag::custom(
                 TagKind::SingleLetter(TAG_LEDGER_ID),
                 [ledger_tag(ledger_id)],
-            ));
-        let event = self.sign_as_operator(builder).await?;
-        let event_id = event.id.to_hex();
-        self.send_event_with_timeout(event)
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to publish arm manifest: {}", e)))?;
-        Ok(event_id)
+            ))
+            .tag(Tag::custom(TagKind::SingleLetter(TAG_SPEND), [txid_hex]));
+        self.sign_as_operator(builder).await
     }
 
-    /// DEP-06 §Spend challenge: the challenges (Kind 9111) or answers (Kind 9112) published
-    /// for spends of `ledger_id`'s vault, as their JSON contents.
-    pub async fn fetch_spend_challenge_events(
+    /// Send an event of `ledger_id` we built before, as it is: to the relays `to` (all, if none is
+    /// given) for which it does not wait already. To how many it went.
+    pub async fn send_kept_event(
         &self,
-        kind: u16,
         ledger_id: &str,
-    ) -> Result<Vec<serde_json::Value>, Error> {
-        let filters = vec![Filter::new()
-            .kind(Kind::Custom(kind))
-            .custom_tag(TAG_LEDGER_REQ, [ledger_id])];
-        let events = self
-            .client
-            .fetch_events(filters, Some(std::time::Duration::from_secs(10)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch challenge events: {}", e)))?;
-        Ok(events
+        event: Event,
+        to: Option<&std::collections::HashSet<String>>,
+    ) -> Result<usize, Error> {
+        let wanted = |u: &str| to.is_none_or(|to| to.contains(u));
+        self.send_lasting_to(event, (ledger_id.into(), 0), wanted).await
+    }
+
+    /// DEP-06 §Spend challenge: the challenges (Kind 9111) published since `since` for spends of
+    /// `ledger_id`'s vault, as their JSON contents, and whether that is all of them. Anyone may
+    /// challenge, so nobody is asked for by name: what a stranger heaps on top is read through. A
+    /// signer that misses the challenge does not answer it, and is accused when it lapses.
+    pub async fn fetch_spend_challenges(
+        &self,
+        ledger_id: &str,
+        since: Option<u64>,
+    ) -> Result<(Vec<serde_json::Value>, bool), Error> {
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(KIND_SPEND_CHALLENGE))
+            .custom_tag(TAG_LEDGER_REQ, [ledger_id]);
+        if let Some(t) = since {
+            filter = filter.since(Timestamp::from(t));
+        }
+        let read = read_whole(&self.client, &filter, 4096, 64 << 20).await?;
+        let of_it = read
+            .events
             .iter()
             .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.content).ok())
             .filter(|v| v.get("challenged_ledger_id").and_then(|l| l.as_str()) == Some(ledger_id))
-            .collect())
+            .collect();
+        Ok((of_it, read.finished))
     }
 
     /// DEP-06 §Spend challenge: the answers (Kind 9112) published for spends of `ledger_id`'s
     /// vault, as their JSON contents, each with its author. Anyone may publish one, and a relay
     /// returns its newest few hundred, so a stranger's flood hid an honest signer's. Every one of
     /// `members` (the x-only keys of the ledger's quorums) is asked for by name and has
-    /// [`ANSWERS_PER_MEMBER`] of its own; everyone else shares [`ANSWERS_OF_OTHERS`]. The members'
-    /// come first.
+    /// [`ANSWERS_PER_MEMBER`] of its own; everyone else shares [`ANSWERS_OF_OTHERS`]. And of its
+    /// answers to `spend` (a txid as answers write it) it has as many again: challenged over other
+    /// spends, an honest signer answers, and its own answers hid the one that matters. The members'
+    /// come last, those to `spend` at the very end.
     pub async fn fetch_challenge_answers(
         &self,
         ledger_id: &str,
         members: &[[u8; 32]],
+        spend: Option<&str>,
     ) -> Result<Vec<(nostr_sdk::PublicKey, serde_json::Value)>, Error> {
         let members: Vec<nostr_sdk::PublicKey> = members
             .iter()
             .filter_map(|m| nostr_sdk::PublicKey::from_slice(m).ok())
             .collect();
-        let of = || {
-            Filter::new()
-                .kind(Kind::Custom(KIND_CHALLENGE_ANSWER))
-                .custom_tag(TAG_LEDGER_REQ, [ledger_id])
-        };
-        let mut filters: Vec<Filter> = members
-            .iter()
-            .map(|m| of().author(*m).limit(ANSWERS_PER_MEMBER))
-            .collect();
-        filters.push(of().limit(ANSWERS_OF_OTHERS));
-        let mut events: Vec<Event> = Vec::new();
-        // A relay refuses a request of too many filters (strfry's default is 200, others' 10).
-        for chunk in filters.chunks(10) {
-            let got = self
-                .client
-                .fetch_events(chunk.to_vec(), Some(std::time::Duration::from_secs(10)))
-                .await
-                .map_err(|e| Error::Nostr(format!("Failed to fetch challenge answers: {}", e)))?;
-            events.extend(got.into_iter());
+        let of_ledger = Filter::new()
+            .kind(Kind::Custom(KIND_CHALLENGE_ANSWER))
+            .custom_tag(TAG_LEDGER_REQ, [ledger_id]);
+        // An older node's answer has no tag for its spend.
+        let mut asked = vec![of_ledger.clone()];
+        asked.extend(spend.map(|t| of_ledger.custom_tag(TAG_SPEND, [t])));
+        if members.is_empty() {
+            // Nobody to ask for by name: an answer among them may be an honest signer's, so all of
+            // them, or we cannot tell.
+            let mut out = Vec::new();
+            for f in &asked {
+                let got =
+                    read_whole(&self.client, f, ANSWERS_OF_OTHERS, ANSWER_BYTES_PER_MEMBER).await?;
+                if !got.finished {
+                    return Err(Error::Nostr(format!(
+                        "more challenge answers for {} than we read, and we know none of its members",
+                        ledger_id
+                    )));
+                }
+                out.extend(bounded_answers(got.events, &members, ledger_id));
+            }
+            return Ok(out);
         }
-        Ok(bounded_answers(events, &members, ledger_id))
+        // Each member's by itself, and finished: asked together, and with everyone else's, 32
+        // large answers of a stranger's ran out the time before an honest signer's one came, and a
+        // judge that takes a cut read for "nobody answered" accuses it. What a member publishes
+        // past its bounds is its own loss: a thief's flood must not hold off the verdict either.
+        let mut of_members = Vec::new();
+        for f in &asked {
+            let mut events: Vec<Event> = Vec::new();
+            for m in &members {
+                let f = f.clone().author(*m);
+                let got =
+                    read_whole(&self.client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
+                events.extend(got.events);
+            }
+            of_members.extend(bounded_answers(events, &members, ledger_id));
+        }
+        // Nor may a stranger's: theirs are read as far as they come.
+        let others = self
+            .client
+            .fetch_events(
+                asked.into_iter().map(|f| f.limit(ANSWERS_OF_OTHERS)).collect(),
+                Some(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .map_err(|e| Error::Nostr(format!("Failed to fetch challenge answers: {}", e)))?;
+        let strangers = others.into_iter().filter(|e| !members.contains(&e.pubkey)).collect();
+        let mut out = bounded_answers(strangers, &members, ledger_id);
+        out.append(&mut of_members);
+        Ok(out)
     }
 
     /// Publish one signed rung of a recorded rotation (Kind 9107, DEP-03 §"Rotation ordering",
@@ -4324,12 +4775,9 @@ impl NostrTransport {
             .sign_with_keys(&self.keys)
             .map_err(|e| Error::Nostr(format!("Failed to sign rotation event: {}", e)))?;
         let event_id = event.id.to_hex();
-        self.send_event_with_timeout(event.clone())
+        self.send_lasting(event, (ledger_id.into(), sequence))
             .await
             .map_err(|e| Error::Nostr(format!("Failed to publish rotation: {}", e)))?;
-        if let Some(ref tx) = self.mirror_tx {
-            let _ = tx.send(event);
-        }
         Ok(event_id)
     }
 
@@ -4472,9 +4920,10 @@ impl NostrTransport {
 
         let mut ads = Vec::new();
         for event in events.iter() {
-            if let Ok(mut ad) = serde_json::from_str::<AgentAdvertisement>(&event.content) {
+            if let Some(mut ad) = AgentAdvertisement::read(&event.content, &event.pubkey.to_hex()) {
                 // Filter by network client-side
-                if ad.network != network {
+                // Nobody sets another agent's fees.
+                if ad.network != network || ad.agent_pubkey != event.pubkey.to_hex() {
                     continue;
                 }
                 ad.event_id = event.id.to_hex();
@@ -4545,7 +4994,8 @@ impl NostrTransport {
         let mut ads = Vec::new();
         for event in events.iter() {
             if let Ok(mut ad) = serde_json::from_str::<SwapAdvertisement>(&event.content) {
-                if ad.network != network {
+                // Signed by the maker it names, or it is someone else's word about them.
+                if ad.network != network || ad.maker_pubkey != event.pubkey.to_hex() {
                     continue;
                 }
                 if ad.expires_at != 0 && ad.expires_at < now {
@@ -4637,6 +5087,7 @@ impl NostrTransport {
     pub async fn wait_for_swap_response(
         &self,
         rx: &mut tokio::sync::broadcast::Receiver<RelayPoolNotification>,
+        maker_pubkey: &str,
         request_event_id: &str,
         timeout_ms: u64,
     ) -> Result<SwapResponse, Error> {
@@ -4655,7 +5106,10 @@ impl NostrTransport {
                 }
             };
             if let RelayPoolNotification::Event { event, .. } = notif {
-                if event.kind.as_u16() != KIND_SWAP_RESPONSE {
+                // The maker's own word: anyone can answer the request's public id.
+                if event.kind.as_u16() != KIND_SWAP_RESPONSE
+                    || event.pubkey.to_hex() != maker_pubkey
+                {
                     continue;
                 }
                 if let Ok(mut resp) = serde_json::from_str::<SwapResponse>(&event.content) {
@@ -4853,6 +5307,35 @@ impl NostrTransport {
     /// ledger-update chains means the genesis / QuorumBegin (oldest events)
     /// never come back. Mirrors the wallet's `fetch_all_events_paginated`.
     async fn fetch_events_paginated(&self, base_filter: Filter) -> Result<Vec<Event>, Error> {
+        self.fetch_history(base_filter).await.map(|(all, _)| all)
+    }
+
+    /// The connections history is read over that are up: each relay, and which connection to it.
+    async fn history_connections(&self) -> std::collections::HashSet<(String, usize)> {
+        let relays = self.history_client.relays().await;
+        let up = relays.iter().filter(|(_, r)| r.is_connected());
+        up.map(|(url, r)| (url.to_string(), r.stats().attempts()))
+            .collect()
+    }
+
+    /// Every event `base_filter` matches, and whether a relay answered it to the end: the library
+    /// returns what had come when its time was up, or the connection went, as if it were all.
+    async fn fetch_history(&self, base_filter: Filter) -> Result<(Vec<Event>, bool), Error> {
+        let mut all: Vec<Event> = Vec::new();
+        let whole = self.history_pages(base_filter, |page| all.extend(page)).await?;
+        Ok((all, whole))
+    }
+
+    /// [`Self::fetch_history`], each page given to `take` as it comes, newest first: hundreds of
+    /// thousands of events are gigabytes.
+    async fn history_pages(
+        &self,
+        base_filter: Filter,
+        mut take: impl FnMut(Vec<Event>),
+    ) -> Result<bool, Error> {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let connected = self.history_connections().await;
+        let mut in_time = true;
         // Requested limit per page. The relay caps each query at its own maximum
         // (often below this), which is exactly why termination must NOT depend on
         // page size — a short page is normal, not end-of-data. We stop on a stall
@@ -4862,7 +5345,6 @@ impl NostrTransport {
         // before this.
         const MAX_PAGES: u32 = 10_000;
 
-        let mut all: Vec<Event> = Vec::new();
         let mut seen: std::collections::HashSet<EventId> = std::collections::HashSet::new();
         let mut until: Option<Timestamp> = None;
         let mut stalls = 0u32;
@@ -4874,28 +5356,31 @@ impl NostrTransport {
                 filter = filter.until(ts);
             }
 
+            let asked = std::time::Instant::now();
             let events = self
                 .history_client
-                .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
+                .fetch_events(vec![filter], Some(TIMEOUT))
                 .await
                 .map_err(|e| Error::Nostr(format!("Failed to fetch events: {}", e)))?;
+            in_time &= asked.elapsed() < TIMEOUT;
 
             if events.is_empty() {
                 break;
             }
 
             let mut oldest: Option<u64> = None;
-            let mut fresh = 0usize;
+            let mut page = Vec::new();
             for event in events.into_iter() {
                 let ts = event.created_at.as_u64();
                 if oldest.is_none() || ts < oldest.unwrap() {
                     oldest = Some(ts);
                 }
                 if seen.insert(event.id) {
-                    all.push(event);
-                    fresh += 1;
+                    page.push(event);
                 }
             }
+            let fresh = page.len();
+            take(page);
 
             pages += 1;
             match plan_paged_fetch(fresh, oldest, pages, MAX_PAGES, &mut stalls) {
@@ -4908,7 +5393,8 @@ impl NostrTransport {
             }
         }
 
-        Ok(all)
+        let still = self.history_connections().await;
+        Ok(in_time && !connected.is_disjoint(&still))
     }
 
     /// Every event of `filter` that carries one of the operations `by_op` (tag `t`; any, if empty),
@@ -5047,7 +5533,9 @@ impl NostrTransport {
     }
 
     /// [`Self::fetch_ledger_updates`] from `since` (a `created_at`, inclusive) on, with the newest
-    /// `created_at` seen: what a reader that keeps the updates it has read asks for next.
+    /// `created_at` seen: what a reader that keeps the updates it has read asks for next. None of
+    /// a read that was cut short, since older ones may be missing from it; an error if nothing
+    /// came of it at all.
     pub async fn fetch_ledger_updates_since(
         &self,
         ledger_id: &str,
@@ -5065,8 +5553,12 @@ impl NostrTransport {
         if let Some(ts) = since {
             filter = filter.since(Timestamp::from(ts));
         }
-        let events = self.fetch_events_paginated(filter).await?;
+        let (events, whole) = self.fetch_history(filter).await?;
+        if events.is_empty() && !whole {
+            return Err(Error::Nostr("no relay answered".into()));
+        }
         let newest = events.iter().map(|e| e.created_at.as_u64()).max();
+        let newest = newest.filter(|_| whole);
         let mut updates: Vec<_> = events
             .iter()
             .filter_map(|e| authentic_update_of(e, ledger_id))
@@ -5088,6 +5580,35 @@ impl NostrTransport {
         }
         self.fetch_ledger_advertisement_by(ledger_id, self.operator_author_pubkey()?)
             .await
+    }
+
+    /// [`Self::fetch_ledger_updates_since`], with what the events carry given to `take` a page at a
+    /// time, as it came: not checked, newest first.
+    pub async fn ledger_history_pages(
+        &self,
+        ledger_id: &str,
+        since: Option<u64>,
+        mut take: impl FnMut(Vec<Vec<u8>>),
+    ) -> Result<Option<u64>, Error> {
+        use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+            .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)]);
+        if let Some(ts) = since {
+            filter = filter.since(Timestamp::from(ts));
+        }
+        let mut newest = None;
+        let whole = self
+            .history_pages(filter, |page| {
+                newest = newest.max(page.iter().map(|e| e.created_at.as_u64()).max());
+                let carried = page.iter().filter_map(|e| BASE64.decode(&e.content).ok());
+                take(carried.collect())
+            })
+            .await?;
+        if newest.is_none() && !whole {
+            return Err(Error::Nostr("no relay answered".into()));
+        }
+        Ok(newest.filter(|_| whole))
     }
 
     /// The newest advertisement of `ledger_id` that `author` itself signed. Anyone may publish
@@ -5191,6 +5712,30 @@ impl NostrTransport {
         Ok(updates)
     }
 
+    /// Which of these deposit ids have a DepositOpen under their tag, on any ledger. Nothing is verified:
+    /// an id is the hash of a key, and nobody can name one before it was used.
+    pub async fn deposits_seen(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, Error> {
+        const DEPOSIT_OPEN: &str = "20";
+        let mut seen = std::collections::HashSet::new();
+        for ids in ids.chunks(100) {
+            let filter = Filter::new()
+                .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+                .custom_tag(TAG_OP_TYPE, [DEPOSIT_OPEN])
+                .custom_tag(TAG_DEPOSIT_ID, ids.to_vec());
+            for event in self.fetch_events_paginated(filter).await? {
+                for tag in event.tags.iter() {
+                    if tag.single_letter_tag() == Some(TAG_DEPOSIT_ID) {
+                        seen.extend(tag.content().map(str::to_string));
+                    }
+                }
+            }
+        }
+        Ok(seen)
+    }
+
     /// Fetch a single ledger update by sequence number from the relay.
     /// Filters by `#d` (ledger prefix) relay-side, then by seq client-side.
     pub async fn fetch_ledger_update_by_seq(
@@ -5227,36 +5772,88 @@ impl NostrTransport {
 
     /// Every update the relays hold for `ledger_id` at exactly `seq` (any signer: the operator's
     /// and every member's fork branch), filtered relay-side by `#d` and `#n`. `Err` when the
-    /// query itself failed, so a caller deciding whether WE ever signed something at this
+    /// relays did not finish, or none is connected, so a caller deciding whether WE ever signed something at this
     /// sequence can tell "the relays hold none" from "we could not ask".
     pub async fn fetch_ledger_updates_at_seq(
         &self,
         ledger_id: &str,
         seq: u64,
     ) -> Result<Vec<deposits_protocol::types::SignedLedgerUpdate>, Error> {
+        match updates_at_seq(&self.history_client, ledger_id, seq, 5_000, 256 << 20).await? {
+            (updates, true) => Ok(updates),
+            _ => Err(Error::Nostr(format!("more updates at seq {seq} than we read"))),
+        }
+    }
+
+    /// The chain hashes of the updates of `ledger_id` at `seqs` that the relays hold under our
+    /// operator key, as far as they give them.
+    pub async fn updates_we_published(
+        &self,
+        ledger_id: &str,
+        seqs: &[u64],
+    ) -> std::collections::HashSet<[u8; 32]> {
+        use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let mut held = std::collections::HashSet::new();
+        let Ok(us) = self.operator_author_pubkey() else {
+            return held;
+        };
+        for some in seqs.chunks(100) {
+            let filter = Filter::new()
+                .kind(Kind::Custom(KIND_LEDGER_UPDATE))
+                .author(us)
+                .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
+                .custom_tag(TAG_SEQUENCE, some.iter().map(|s| s.to_string()));
+            let Ok(got) = read_whole(&self.history_client, &filter, 5_000, 64 << 20).await else {
+                break;
+            };
+            held.extend(
+                got.events
+                    .iter()
+                    .filter_map(|e| BASE64.decode(&e.content).ok())
+                    .filter_map(|b| deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&b).ok())
+                    .filter(|u| update_is_of(u, ledger_id))
+                    .map(|u| u.chain_hash()),
+            );
+        }
+        held
+    }
+
+    /// The `DisputeEnter`s and `DisputeArmed`s of `ledger_id` the relays hold. `Err` when they did
+    /// not finish giving those published under the keys of `members`, whose absence is held against
+    /// them: an honest member's are under its own ([`Self::broadcast_ledger_update`]). Of each the
+    /// newest [`ANSWERS_PER_MEMBER`] or [`ANSWER_BYTES_PER_MEMBER`]: what it heaps on top hides only
+    /// its own. Everyone else's are read as far as they come, or any friend of the accused's could
+    /// hold the verdict off.
+    pub async fn fetch_dispute_acts(
+        &self,
+        ledger_id: &str,
+        members: &[[u8; 32]],
+    ) -> Result<Vec<deposits_protocol::types::SignedLedgerUpdate>, Error> {
         use ::base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let filter = Filter::new()
             .kind(Kind::Custom(KIND_LEDGER_UPDATE))
             .custom_tag(TAG_LEDGER_ID, [ledger_tag(ledger_id)])
-            .custom_tag(TAG_SEQUENCE, [seq.to_string()]);
-        let events = self
-            .history_client
-            .fetch_events(vec![filter], Some(std::time::Duration::from_secs(10)))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch updates at seq {}: {}", seq, e)))?;
-        let mut updates = Vec::new();
-        for event in events.iter() {
-            if let Ok(bytes) = BASE64.decode(&event.content) {
-                if let Ok(update) =
-                    deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&bytes)
-                {
-                    if update.sequence_number == seq && update_is_of(&update, ledger_id) {
-                        updates.push(update);
-                    }
-                }
-            }
+            .custom_tag(TAG_OP_TYPE, DISPUTE_ACTS.map(|t| t.to_string()));
+        let mut events = Vec::new();
+        for m in members {
+            let m = nostr_sdk::PublicKey::from_slice(m).map_err(|e| Error::Nostr(e.to_string()))?;
+            let f = filter.clone().author(m);
+            let got =
+                read_whole(&self.history_client, &f, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER);
+            events.extend(got.await?.events);
         }
-        Ok(updates)
+        let others = self
+            .history_client
+            .fetch_events(vec![filter.limit(500)], Some(std::time::Duration::from_secs(5)))
+            .await
+            .map_err(|e| Error::Nostr(e.to_string()))?;
+        events.extend(others);
+        Ok(events
+            .iter()
+            .filter_map(|e| BASE64.decode(&e.content).ok())
+            .filter_map(|b| deposits_protocol::types::SignedLedgerUpdate::decode_authentic(&b).ok())
+            .filter(|u| update_is_of(u, ledger_id))
+            .collect())
     }
 
     /// Fetch a range of ledger updates [from_seq, to_seq] from the relay.
@@ -6400,7 +6997,7 @@ impl NostrTransport {
         Ok(dispute)
     }
 
-    fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
+    pub fn process_fraud_proof(&self, event: &Event) -> Result<FraudProofEvent, Error> {
         let broadcast: deposits_protocol::fraud::FraudBroadcast =
             serde_json::from_str(&event.content)
                 .map_err(|e| Error::Serialization(format!("Failed to parse fraud proof: {}", e)))?;

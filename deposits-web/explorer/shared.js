@@ -180,7 +180,8 @@ export function b64ToBytes(s) {
 //
 // Opens a websocket, sends one filter, accumulates EVENTs, resolves on
 // EOSE or timeout. No authentication, no NIP-42; the explorer only
-// reads public events.
+// reads public events. The array's `finished` is true only when the relay
+// said that it had sent everything (EOSE).
 export function nostrFetch(relayUrl, filter, { timeoutMs = 8000 } = {}) {
   return new Promise((resolve) => {
     const events = [];
@@ -195,7 +196,7 @@ export function nostrFetch(relayUrl, filter, { timeoutMs = 8000 } = {}) {
       try {
         const d = JSON.parse(msg.data);
         if (d[0] === 'EVENT' && d[1] === subId) events.push(d[2]);
-        else if (d[0] === 'EOSE' && d[1] === subId) finish();
+        else if (d[0] === 'EOSE' && d[1] === subId) { events.finished = true; finish(); }
       } catch {}
     };
     ws.onerror = finish;
@@ -230,6 +231,30 @@ export async function nostrFetchAll(
     until = oldest;
   }
   return [...byId.values()];
+}
+
+// Like nostrFetchAll, for a reader that says something of a ledger: `finished` is false unless
+// every page came whole and the last one brought nothing new. A relay may cap a page below what is
+// asked for, so a short page is not the end, and many events can share the second a page ends on.
+export async function nostrFetchWhole(
+  relayUrl, filter, { timeoutMs = 15000, maxPages = 1000, _fetch = nostrFetch } = {},
+) {
+  const byId = new Map();
+  let until, cap = 100;
+  for (let i = 0; i < maxPages; i++) {
+    const page = await _fetch(relayUrl, { ...filter, limit: 500, ...(until != null && { until }) }, { timeoutMs });
+    const before = byId.size;
+    let oldest = Infinity;
+    for (const ev of page) {
+      byId.set(ev.id, ev);
+      if (ev.created_at < oldest) oldest = ev.created_at;
+    }
+    if (!page.finished) return { events: [...byId.values()], finished: false };
+    if (byId.size === before) return { events: [...byId.values()], finished: page.length < cap };
+    cap = Math.max(cap, page.length);
+    until = oldest;
+  }
+  return { events: [...byId.values()], finished: false };
 }
 
 // ── BIP-152 / Bitcoin VarInt (Compact Size) ──────────────────────────

@@ -66,17 +66,23 @@ fn authored(
 /// the update's `block_height`. A dispute fork is its author's alone until a custodian seats a
 /// quorum, so a `DisputeEnter` and what follows it need none. The signatures themselves are
 /// [`SignedLedgerUpdate::verify_authentic`]'s; this counts whose they are.
+///
+/// However many are needed, none too, every cosigner is one of that set (DEP-05 §"Only the
+/// quorum's"), which is empty before a first `QuorumBegin` and on a dispute fork.
 pub fn cosigned(
     state: &LedgerState,
     op: &LedgerOperation,
     update: &SignedLedgerUpdate,
 ) -> Result<(), String> {
+    let seq = update.sequence_number;
     if state.dispute_state != DisputeState::Normal
         || matches!(op, LedgerOperation::DisputeEnter { .. })
     {
-        return Ok(());
+        return match update.cosignatures.first() {
+            None => Ok(()),
+            Some(c) => Err(outside(seq, &c.cosigner_pubkey)),
+        };
     }
-    let seq = update.sequence_number;
     let need = cosign_requirement(state, op, update.block_height);
     if !need.allowed {
         return Err(format!(
@@ -84,22 +90,16 @@ pub fn cosigned(
             need.reason
         ));
     }
-    if need.required_sigs == 0 {
-        return Ok(());
-    }
-    let quorum = if state.quorum_members.is_empty() {
-        &state.next_quorum_members
-    } else {
-        &state.quorum_members
+    let quorum = match op {
+        _ if !state.quorum_members.is_empty() => &state.quorum_members[..],
+        LedgerOperation::QuorumBegin { .. } => &state.next_quorum_members[..],
+        _ => &[],
     };
     let mut signers: Vec<[u8; 33]> = Vec::new();
     for c in &update.cosignatures {
         let key = c.cosigner_pubkey.serialize();
         if !quorum.iter().any(|m| m.pubkey == c.cosigner_pubkey) {
-            return Err(format!(
-                "seq {seq}: cosigner {} is not in the quorum",
-                &hex::encode(key)[..16]
-            ));
+            return Err(outside(seq, &c.cosigner_pubkey));
         }
         if !signers.contains(&key) {
             signers.push(key);
@@ -113,6 +113,13 @@ pub fn cosigned(
         ));
     }
     Ok(())
+}
+
+fn outside(seq: u64, key: &bitcoin::secp256k1::PublicKey) -> String {
+    format!(
+        "seq {seq}: cosigner {} is not in the quorum",
+        &hex::encode(key.serialize())[..16]
+    )
 }
 
 /// What a member says when asked to vouch for a chain whose update at `seq`, in its own log, the
@@ -139,7 +146,8 @@ pub fn first_unauthentic(updates: &[SignedLedgerUpdate]) -> Option<(usize, Strin
             .find_map(|(i, u)| u.verify_authentic().err().map(|e| (base + i, e)))
     };
     const ALONE: usize = 256;
-    if updates.len() <= ALONE {
+    // A browser has no threads to give.
+    if updates.len() <= ALONE || cfg!(target_arch = "wasm32") {
         return scan(0, updates);
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
@@ -154,6 +162,28 @@ pub fn first_unauthentic(updates: &[SignedLedgerUpdate]) -> Option<(usize, Strin
             .into_iter()
             .filter_map(|p| p.join().expect("signature check panicked"))
             .next()
+    })
+}
+
+/// Those of `encoded` that decode and are authentic, in their order; checked side by side.
+pub fn decode_authentic_all<B: AsRef<[u8]> + Sync>(encoded: &[B]) -> Vec<SignedLedgerUpdate> {
+    let of = |part: &[B]| -> Vec<SignedLedgerUpdate> {
+        part.iter()
+            .filter_map(|b| SignedLedgerUpdate::decode_authentic(b.as_ref()).ok())
+            .collect()
+    };
+    const ALONE: usize = 64;
+    if encoded.len() <= ALONE {
+        return of(encoded);
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    std::thread::scope(|s| {
+        let parts: Vec<_> = encoded
+            .chunks(encoded.len().div_ceil(threads))
+            .map(|part| s.spawn(move || of(part)))
+            .collect();
+        let checked = parts.into_iter().map(|p| p.join().expect("signature check panicked"));
+        checked.flatten().collect()
     })
 }
 

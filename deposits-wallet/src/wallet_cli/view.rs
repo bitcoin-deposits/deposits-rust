@@ -13,67 +13,42 @@
 //! shows nothing from such a view as fact, and releases nothing against it.
 
 use bitcoin::secp256k1::PublicKey;
-use deposits_core::chain::Growing;
+use super::kept::{lock_key, Ended, Facts, Files};
+use deposits_core::acceptance::decode_authentic_all;
+use deposits_core::chain::Reader;
 use deposits_core::ledger::Ledger;
 use deposits_core::messages::LedgerOperation;
 use deposits_core::tlv::{TlvDecode, TlvEncode};
 use deposits_core::SignedLedgerUpdate;
 use deposits_nostr::NostrTransport;
 use std::collections::{BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use deposits_core::custody_read::{custody_of, lock_of, CustodyRead, LockRead, Unread};
-use deposits_core::custody_read::{CUSTODY_OPS, NEWEST};
+use deposits_core::custody_read::{CUSTODY_OPS, NEWEST as CUSTODY_NEWEST};
 use deposits_nostr::{SentUpdate, UpdatesWhere};
 
 pub struct LedgerView {
     pub ledger_id: String,
-    /// The authentic updates read so far under the ledger's tag, and the chain they make.
-    chain: Growing,
-    seen: HashSet<[u8; 32]>,
+    /// The chain, from the authentic updates read so far under the ledger's tag.
+    reader: Reader,
+    /// What the updates the reader let go of say. It lets go of none without `files`.
+    facts: Facts,
     newest: Option<u64>,
-    cache: Option<PathBuf>,
-    kept: Kept,
-    /// Why nothing could be read.
-    unread: Option<String>,
+    /// When everything was last asked for again, and how long that holds.
+    reread: Option<(Instant, Duration)>,
+    files: Option<Files>,
+    /// How many of the newest updates stay in memory.
+    keep: usize,
+    /// How much of the log we know, from its start: nobody else's lines are in it unread.
+    log: u64,
+    /// The tip that was kept, until a relay is found to have it.
+    unconfirmed: Option<(u64, [u8; 32])>,
+    /// Why the last read brought nothing, if it did not.
+    pub unanswered: Option<String>,
     /// What a custody reading keeps; `None` when the whole chain is read.
     custody: Option<Custody>,
-}
-
-/// What the kept log holds, and how much of it the state kept beside it is of.
-#[derive(Default)]
-struct Kept {
-    log: sha2::Sha256,
-    bytes: u64,
-    /// The length and hash of the log when the state was kept.
-    judged: Option<(u64, [u8; 32])>,
-    /// The state kept is not to be added to: a judgement of the whole has replaced it.
-    unkept: bool,
-}
-
-impl Kept {
-    fn note(&mut self, text: &[u8]) {
-        use sha2::Digest;
-        self.log.update(text);
-        self.bytes += text.len() as u64;
-    }
-
-    fn digest(&self) -> [u8; 32] {
-        use sha2::Digest;
-        self.log.clone().finalize().into()
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct KeptState {
-    bytes: u64,
-    sha256: [u8; 32],
-    state: deposits_core::types::LedgerState,
-}
-
-fn row(line: &str) -> Option<SignedLedgerUpdate> {
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-    SignedLedgerUpdate::tlv_decode(&BASE64.decode(line).ok()?).ok()
 }
 
 /// A custody reading ([`deposits_core::custody_read`], DEP-04 §"Reading a long ledger"): who operates
@@ -87,7 +62,7 @@ struct Custody {
     now: Option<CustodyRead>,
     /// The state it gives, its history the updates it was read off; or why there is none.
     ledger: Result<Ledger, String>,
-    watch: Option<Watch>,
+    watches: Vec<Watch>,
     /// The locks and settlements read for `watch`.
     transfers: Vec<SentUpdate>,
     /// Up to when they were read.
@@ -95,12 +70,15 @@ struct Custody {
 }
 
 /// The transfers a custody reading looks for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Watch {
     /// Locks to this deposit.
     To([u8; 16]),
     /// What settles this transfer.
     Settling([u8; 32]),
+    /// What this deposit locked or spent since this time (unix seconds), and what settled it: what a
+    /// payment of ours may already have been.
+    From([u8; 16], u64),
 }
 
 /// How far back a lock that may still be pending is looked for.
@@ -109,21 +87,30 @@ const LOCKS_FROM: u64 = 2 * 24 * 3600;
 /// How much of unknown people's updates is kept in case one of them turns out to be seated.
 const ASIDE: usize = 16 << 20;
 
+/// How far back what a deposit of ours paid is looked for: longer than any lock of ours is held
+/// (`--max-lock-blocks`, 288 by default) and any request may be taken (its expiry).
+pub const PAID_FROM: u64 = 4 * 24 * 3600;
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
+/// Between two times everything is asked for again because something seems to be missing; doubled
+/// each time, 16-fold at most.
+const REREAD_AFTER: Duration = Duration::from_secs(60);
+
+/// How many of a ledger's newest updates are kept in memory, and up to as many more. A start
+/// judges them again, and the state below them is written each time that many came.
+const NEWEST: usize = 1000;
+
+/// How many missing updates are asked for at once.
+const MISSING: usize = 50;
+
 /// The x-only form nostr signs events with.
 pub fn nostr_key(pk: &PublicKey) -> nostr_sdk::PublicKey {
     nostr_sdk::PublicKey::from_slice(&pk.serialize()[1..]).expect("32 bytes")
-}
-
-/// What tells one update from every other: the hash of its whole encoding.
-fn encoding_id(u: &SignedLedgerUpdate) -> [u8; 32] {
-    use bitcoin::hashes::{sha256, Hash};
-    sha256::Hash::hash(&u.tlv_encode()).to_byte_array()
 }
 
 impl LedgerView {
@@ -136,18 +123,29 @@ impl LedgerView {
         ledger_id: &str,
         data_dir: Option<&Path>,
     ) -> Self {
-        let mut view = LedgerView {
-            ledger_id: ledger_id.to_string(),
-            chain: Growing::new(ledger_id),
-            seen: HashSet::new(),
-            newest: None,
-            kept: Kept::default(),
-            unread: None,
-            custody: None,
-            cache: data_dir.map(|d| d.join("chains").join(format!("{ledger_id}.log"))),
-        };
+        Self::read_keeping(transport, ledger_id, data_dir, NEWEST).await
+    }
+
+    /// [`Self::read`], with the `newest` updates kept in memory (tests: a ledger of theirs is short).
+    pub async fn read_keeping(
+        transport: &NostrTransport,
+        ledger_id: &str,
+        data_dir: Option<&Path>,
+        newest: usize,
+    ) -> Self {
+        let mut view = Self::empty(ledger_id);
+        view.keep = newest;
+        view.files = data_dir.map(|d| Files::new(d, ledger_id));
         view.load();
-        view.refresh(transport).await;
+        Box::pin(view.refresh(transport)).await;
+        view
+    }
+
+    /// A view of `updates` alone (tests, and a chain handed over out of band).
+    pub fn of(ledger_id: &str, updates: &[SignedLedgerUpdate]) -> Self {
+        let mut view = Self::empty(ledger_id);
+        let authentic = updates.iter().filter(|u| u.verify_authentic().is_ok());
+        view.reader.take(authentic.cloned().collect());
         view
     }
 
@@ -155,131 +153,275 @@ impl LedgerView {
     /// chain takes minutes. [`Self::verified`] then holds no deposit and no balance, and a transfer
     /// is seen only after [`Self::watch`].
     pub async fn read_custody(transport: &NostrTransport, ledger_id: &str) -> Self {
-        let mut view = LedgerView {
-            ledger_id: ledger_id.to_string(),
-            chain: Growing::new(ledger_id),
-            seen: HashSet::new(),
-            newest: None,
-            kept: Kept::default(),
-            unread: None,
-            custody: Some(Custody {
-                read: Vec::new(),
-                asked: BTreeSet::new(),
-                at: None,
-                now: None,
-                ledger: Err("nothing read".into()),
-                watch: None,
-                transfers: Vec::new(),
-                transfers_at: None,
-            }),
-            cache: None,
-        };
-        view.refresh(transport).await;
+        let mut view = Self::empty(ledger_id);
+        view.custody = Some(Custody {
+            read: Vec::new(),
+            asked: BTreeSet::new(),
+            at: None,
+            now: None,
+            ledger: Err("nothing read".into()),
+            watches: Vec::new(),
+            transfers: Vec::new(),
+            transfers_at: None,
+        });
+        Box::pin(view.refresh(transport)).await;
         view
     }
 
     /// Have each reading look for `what` too, and look now. A view of the whole chain has it already.
     pub async fn watch(&mut self, transport: &NostrTransport, what: Watch) {
         if let Some(c) = &mut self.custody {
-            c.watch = Some(what);
-            c.transfers.clear();
+            if !c.watches.contains(&what) {
+                c.watches.push(what);
+            }
             c.transfers_at = None;
-            self.read_transfers(transport).await;
+            Box::pin(self.read_transfers(transport)).await;
         }
     }
 
-    /// A view of `updates` alone (tests, and a chain handed over out of band).
-    pub fn of(ledger_id: &str, updates: &[SignedLedgerUpdate]) -> Self {
-        let mut view = LedgerView {
+    fn empty(ledger_id: &str) -> Self {
+        LedgerView {
             ledger_id: ledger_id.to_string(),
-            chain: Growing::new(ledger_id),
-            seen: HashSet::new(),
+            reader: Reader::new(ledger_id),
+            facts: Facts::default(),
             newest: None,
-            kept: Kept::default(),
-            unread: None,
+            reread: None,
+            files: None,
+            keep: NEWEST,
+            log: 0,
+            unconfirmed: None,
+            unanswered: None,
             custody: None,
-            cache: None,
+        }
+    }
+
+    /// Take `fresh`, authentic and in the order to judge them, and keep those worth it. Whether
+    /// everything has to be read again ([`deposits_core::chain::Taken::reread`]).
+    fn take(&mut self, fresh: Vec<SignedLedgerUpdate>) -> bool {
+        let (mut reread, mut whole, mut settled) = (false, false, false);
+        let mut fresh = fresh.into_iter().peekable();
+        loop {
+            let some: Vec<_> = fresh.by_ref().take(self.at_once()).collect();
+            let more = fresh.peek().is_some();
+            if whole {
+                // it is judged with all the rest, once the log has it
+                self.log_also(&some);
+            } else {
+                let taken = self.reader.take(some);
+                self.log_also(&taken.keep);
+                settled |= !taken.settled.is_empty();
+                whole = taken.whole;
+                self.settle(&taken.settled);
+                reread |= taken.reread;
+            }
+            if !more {
+                break;
+            }
+        }
+        if whole {
+            self.judge_anew();
+        } else {
+            self.keep_if(settled);
+        }
+        reread
+    }
+
+    /// How many updates are judged at a time: no more are in memory decoded.
+    fn at_once(&self) -> usize {
+        4 * self.keep
+    }
+
+    /// Append to the log.
+    fn log_also(&mut self, updates: &[SignedLedgerUpdate]) {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use std::io::Write;
+        let Some(files) = self.files.as_ref().filter(|_| !updates.is_empty()) else {
+            return;
         };
-        let authentic = updates.iter().filter(|u| u.verify_authentic().is_ok());
-        let fresh = view.fresh(authentic.cloned());
-        view.chain.add(fresh);
-        view
+        let mut text = String::new();
+        for u in updates {
+            text.push_str(&BASE64.encode(u.tlv_encode()));
+            text.push('\n');
+        }
+        let path = files.path("log");
+        let dir = path.parent().map_or(Ok(()), std::fs::create_dir_all);
+        let mut log = std::fs::OpenOptions::new();
+        let written = dir
+            .and_then(|_| log.create(true).read(true).append(true).open(&path))
+            .and_then(|mut f| {
+                use std::os::unix::fs::FileExt;
+                let before = f.metadata()?.len();
+                // A line a crash cut short would take the next one with it.
+                let mut last = [b'\n'];
+                if before > 0 {
+                    f.read_exact_at(&mut last, before - 1)?;
+                }
+                if last != [b'\n'] {
+                    text.insert(0, '\n');
+                }
+                f.write_all(text.as_bytes())?;
+                Ok((before, f.metadata()?.len()))
+            });
+        match written {
+            // Another program of ours on the same directory (a wallet command beside a swap maker)
+            // may have written to it too: what we did not read, the next start is to.
+            Ok((before, now)) => {
+                if before == self.log && now == before + text.len() as u64 {
+                    self.log = now;
+                }
+            }
+            Err(e) => self.keep_nothing(&e.to_string()),
+        }
     }
 
-    /// Those of `updates` not read before.
-    fn fresh(
-        &mut self,
-        updates: impl IntoIterator<Item = SignedLedgerUpdate>,
-    ) -> Vec<SignedLedgerUpdate> {
-        // By the whole encoding, never by a hash: a copy with a key's parity byte flipped has
-        // the update's hashes and verifies, and kept under the hash it kept the update out
-        // (the wallet stopped short of the tip, or went on naming an ousted operator).
-        (updates.into_iter())
-            .filter(|u| self.seen.insert(encoding_id(u)))
-            .collect()
+    /// The disk does not take it. What was let go of can be had from it alone, so what is kept is
+    /// not added to, and the next start judges again.
+    fn keep_nothing(&mut self, why: &str) {
+        tracing::warn!("ledger {}: not kept on disk: {why}", self.ledger_id);
+        if let Some(files) = &mut self.files {
+            let _ = files.unsettle();
+        }
     }
 
-    /// Ask the relays for what is new and judge again.
+    /// The reader let go of `updates`.
+    fn settle(&mut self, updates: &[SignedLedgerUpdate]) {
+        let Some(files) = self.files.as_mut().filter(|_| !updates.is_empty()) else {
+            return;
+        };
+        if let Err(e) = files.settle(updates, &mut self.facts) {
+            self.keep_nothing(&e.to_string());
+        }
+    }
+
+    /// What tells the log's updates from others.
+    fn in_log(&self) -> HashSet<[u8; 32]> {
+        let lines = self.files.as_ref().map(|f| Lines::open(&f.path("log"), 0));
+        let Some(Ok(mut lines)) = lines else {
+            return HashSet::new();
+        };
+        let mut had = HashSet::new();
+        while let Some(line) = lines.next_of(1).pop() {
+            had.insert(line_hash(&line));
+        }
+        had
+    }
+
+    /// Keep the state if updates were `settled`; if none were and too many are in memory (they came
+    /// all at once: the reader notes a state only between one lot and the next), settle them.
+    fn keep_if(&mut self, mut settled: bool) {
+        if self.files.is_some() && self.reader.length() > self.reader.settled() + 2 * self.keep {
+            let older = self.reader.settle_now();
+            settled |= !older.is_empty();
+            self.settle(&older);
+        }
+        if settled {
+            self.keep_state();
+        }
+    }
+
+    /// Keep what the next start goes on from.
+    fn keep_state(&mut self) {
+        let (Some(files), Some(kept)) = (&self.files, self.reader.kept()) else {
+            return;
+        };
+        if files.rows() != self.reader.settled() {
+            return; // not all of it was written
+        }
+        if let Err(e) = files.keep(kept, self.log) {
+            tracing::warn!("ledger {}: its state is not kept: {e}", self.ledger_id);
+        }
+    }
+
+    /// Judge all of the log anew, as someone who reads it for the first time.
+    fn judge_anew(&mut self) {
+        tracing::info!("ledger {}: judging all of it again", self.ledger_id);
+        self.nothing_kept();
+        self.judge_log(0);
+    }
+
+    fn nothing_kept(&mut self) {
+        if let Some(files) = &mut self.files {
+            let _ = files.unsettle();
+        }
+        self.reader = Reader::new(&self.ledger_id).keep_newest(self.keep);
+        self.facts = Facts::default();
+    }
+
+    /// Judge the log from byte `from` on, in the order of the sequence numbers and a part at a time.
+    fn judge_log(&mut self, from: u64) {
+        let Some(files) = &self.files else { return };
+        let log = files.path("log");
+        let Ok((index, end)) = index_of(&log, from) else {
+            return;
+        };
+        self.log = end;
+        let (mut settled, mut whole) = (false, false);
+        for part in index.chunks(self.at_once()) {
+            // checked again: a file is only a file
+            let lines = read_at(&log, part).unwrap_or_default();
+            let taken = self.reader.take(decode_authentic_all(&lines));
+            settled |= !taken.settled.is_empty();
+            whole = taken.whole;
+            self.settle(&taken.settled);
+            if whole {
+                break;
+            }
+        }
+        if !whole {
+            self.keep_if(settled);
+            return;
+        }
+        // A branch to judge leaves the chain below what is in memory: all of it at once, then.
+        self.nothing_kept();
+        let (index, end) = index_of(&log, 0).unwrap_or_default();
+        self.log = end;
+        let lines = read_at(&log, &index).unwrap_or_default();
+        self.reader.take(decode_authentic_all(&lines));
+        drop(lines);
+        self.keep_if(false);
+    }
+
+    /// Ask the relays for what is new and judge it.
     pub async fn refresh(&mut self, transport: &NostrTransport) {
         if self.custody.is_some() {
-            if let Err(why) = self.refresh_custody(transport).await {
+            if let Err(why) = Box::pin(self.refresh_custody(transport)).await {
                 self.custody.as_mut().expect("a custody view").ledger = Err(why);
             }
             self.name_responders(transport).await;
-            self.read_transfers(transport).await;
+            Box::pin(self.read_transfers(transport)).await;
             return;
         }
         // A minute of overlap: relays index by second and clocks differ.
         let since = self.newest.map(|t| t.saturating_sub(60));
-        let fresh = self.fetch(transport, since).await;
-        // Something just read lies past the chain's end: either a stranger's, or ours with a hole
-        // before it (a kept file cut short, a relay that was behind). Read it all once more.
-        let tip = self.verified().map(|l| l.state.sequence);
-        let past = |u: &SignedLedgerUpdate| tip.is_none_or(|t| u.sequence_number > t);
-        let newly = |u: &SignedLedgerUpdate| self.kept.judged.is_none() || fresh.contains(&u.chain_hash());
-        if since.is_some() && self.chain.others().iter().any(|u| past(u) && newly(u)) {
+        let mut reread = self.fetch(transport, since).await;
+        reread |= self.lost_its_tip(transport).await;
+        // Something is missing: asked for again after a while, less and less often.
+        let due = self.reread.is_none_or(|(at, hold)| at.elapsed() >= hold);
+        let missing = self.reader.missing(MISSING);
+        if reread && since.is_some() || due && self.verified().is_none() && since.is_some() {
             self.fetch(transport, None).await;
-            self.kept.unkept = true;
-        }
-        self.store_state();
-        self.name_responders(transport).await;
-    }
-
-    /// Tell `transport` whose answers about this ledger count.
-    async fn name_responders(&self, transport: &NostrTransport) {
-        let keys = match self.operator() {
-            Some(operator) => {
-                let key = nostr_key(&operator);
-                let mut keys = vec![key];
-                // The delegate is the operator's to name, in an advertisement it signed itself.
-                if let Ok(Some(ad)) = transport
-                    .fetch_ledger_advertisement_by(&self.ledger_id, key)
-                    .await
-                {
-                    if let Some(delegate) = ad.expected_responder() {
-                        if ad.operator_pubkey == hex::encode(operator.serialize())
-                            && !keys.contains(&delegate)
-                        {
-                            keys.push(delegate);
-                        }
+        } else if due && !missing.is_empty() {
+            // What lies past the chain's end stands on updates the relay did not give (it lost them,
+            // or a kept file was cut short). Those alone: the whole of a long ledger took minutes
+            // each time, and a relay that lost one (signet's, two of ledger D) has lost it.
+            for seq in missing {
+                match transport.fetch_ledger_updates_at_seq(&self.ledger_id, seq).await {
+                    Ok(found) => drop(self.take(found)),
+                    Err(e) => {
+                        self.unanswered = Some(e.to_string());
+                        break;
                     }
                 }
-                keys
             }
-            // Unverified: all there is to go by is whoever the newest advertisement names, and
-            // anyone can publish one. Callers show what such a responder says as unverified.
-            None => match transport.fetch_ledger_advertisement(&self.ledger_id).await {
-                Ok(Some(ad)) => ad.expected_responder().into_iter().collect(),
-                _ => Vec::new(),
-            },
-        };
-        tracing::debug!(
-            "ledger {}: {}; {} may answer",
-            self.ledger_id,
-            self.standing(),
-            keys.len()
-        );
-        transport.expect_responders(&self.ledger_id, keys, self.operator().is_some());
+        } else {
+            self.name_responders(transport).await;
+            return;
+        }
+        if self.unanswered.is_none() {
+            let longer = |(_, h): (Instant, Duration)| (h * 2).min(REREAD_AFTER * 16);
+            self.reread = Some((Instant::now(), self.reread.map_or(REREAD_AFTER, longer)));
+        }
+        self.name_responders(transport).await;
     }
 
     /// Read the custody updates, the newest updates of whoever may operate the ledger, and the
@@ -381,7 +523,7 @@ impl LedgerView {
             for sender in senders_of(&c.read, &author) {
                 let which = UpdatesWhere {
                     senders: &[sender],
-                    newest: Some(NEWEST),
+                    newest: Some(CUSTODY_NEWEST),
                     ..Default::default()
                 };
                 let (newest, _) = transport
@@ -428,38 +570,48 @@ impl LedgerView {
         Ok(())
     }
 
-    /// Read the locks and settlements watched for.
+    /// Read the locks and settlements watched for: two days back the first time, and then what is new.
     async fn read_transfers(&mut self, transport: &NostrTransport) {
         let id = self.ledger_id.clone();
         let Some(c) = self.custody.as_mut() else {
             return;
         };
-        let (Some(read), Some(watch)) = (&c.now, c.watch) else {
+        let Some(read) = &c.now else {
             return;
         };
+        if c.watches.is_empty() {
+            return;
+        }
         let started = unix_now();
+        let first = c.transfers_at.is_none();
         let mut since = c.transfers_at.unwrap_or(started - LOCKS_FROM);
         let mut got = Vec::new();
         let vouched = |s: &SentUpdate| read.vouched(&s.update).is_ok();
         let senders = known_senders(&c.read, &id);
-        if let Watch::To(deposit) = watch {
+        for watch in c.watches.clone() {
+            let (ops, deposit, from): (&[u8], _, _) = match watch {
+                Watch::To(deposit) => (&[70], deposit, c.transfers_at.unwrap_or(started - LOCKS_FROM)),
+                // its locks, its exits and its on-chain withdrawals, and batches it is in
+                Watch::From(deposit, at) => (&[31, 36, 70, 90, 100], deposit, c.transfers_at.unwrap_or(at)),
+                Watch::Settling(_) => continue,
+            };
             let which = UpdatesWhere {
-                ops: &[70],
+                ops,
                 deposit: Some(deposit),
-                since: Some(since.saturating_sub(60)),
+                since: Some(from.saturating_sub(60)),
                 ..Default::default()
             };
             match all_where(transport, &id, which, &senders, vouched).await {
                 Some(locks) => got.extend(locks),
                 None => return,
             }
-            if c.transfers_at.is_none() {
+            if first {
                 // what settles a lock comes after it
-                since = got.iter().map(|s| s.at).min().unwrap_or(started);
+                since = since.min(from).min(got.iter().map(|s| s.at).min().unwrap_or(started));
             }
         }
         let which = UpdatesWhere {
-            ops: &[71, 72],
+            ops: &[32, 33, 37, 38, 71, 72, 90],
             since: Some(since.saturating_sub(60)),
             ..Default::default()
         };
@@ -476,192 +628,206 @@ impl LedgerView {
         }
     }
 
-    /// Read what was published since `since`, or everything. The hashes of what was new.
-    async fn fetch(&mut self, transport: &NostrTransport, since: Option<u64>) -> HashSet<[u8; 32]> {
-        match transport
-            .fetch_ledger_updates_since(&self.ledger_id, since)
-            .await
-        {
-            Ok((updates, newest)) => {
-                let fresh = self.fresh(updates);
-                // Anyone can publish under the tag, with any date: past our own clock, what comes
-                // after would never be asked for.
-                self.newest = self.newest.max(newest.map(|t| t.min(unix_now())));
-                self.store(&fresh);
-                let (n, new) = (fresh.len(), fresh.iter().map(|u| u.chain_hash()).collect());
-                if n > 0 && self.chain.add(fresh) {
-                    tracing::debug!("{}: all judged again for {n} more", self.ledger_id);
-                    self.kept.unkept = true;
-                }
-                self.unread = None;
-                return new;
-            }
-            Err(e) => {
-                if self.chain.ledger().is_err() && self.chain.others().is_empty() {
-                    self.unread = Some(format!("the relays did not answer: {e}"));
-                }
-            }
-        }
-        HashSet::new()
+    /// What a custody reading has of the chain: the updates that decide whose it is, its newest, and
+    /// the transfers watched for, each once and in order.
+    fn custody_updates(&self) -> Option<Vec<SignedLedgerUpdate>> {
+        let c = self.custody.as_ref()?;
+        let ledger = c.ledger.as_ref().ok()?;
+        let mut seen = HashSet::new();
+        let mut all: Vec<SignedLedgerUpdate> = (ledger.history.iter())
+            .chain(c.transfers.iter().map(|s| &s.update))
+            .filter(|u| seen.insert(u.chain_hash()))
+            .cloned()
+            .collect();
+        all.sort_by_key(|u| u.sequence_number);
+        Some(all)
     }
 
-    /// `<data>/chains/<ledger>.log`: one update a line, appended as read; `.at`: the newest
-    /// `created_at` asked for so far; `.state`: what the first so many bytes of the log came to.
+    /// Ask for what is missing at the next [`Self::refresh`], however lately that was done.
+    pub fn ask_again_now(&mut self) {
+        self.reread = None;
+    }
+
+    /// How often the whole, or a branch of it, had to be judged.
+    pub fn judged(&self) -> usize {
+        self.reader.judged
+    }
+
+    /// Say who may answer for the ledger: see [`Self::read`].
+    async fn name_responders(&self, transport: &NostrTransport) {
+        let keys = match self.operator() {
+            Some(operator) => {
+                let key = nostr_key(&operator);
+                let mut keys = vec![key];
+                // The delegate is the operator's to name, in an advertisement it signed itself.
+                if let Ok(Some(ad)) = transport
+                    .fetch_ledger_advertisement_by(&self.ledger_id, key)
+                    .await
+                {
+                    if let Some(delegate) = ad.expected_responder() {
+                        if ad.operator_pubkey == hex::encode(operator.serialize())
+                            && !keys.contains(&delegate)
+                        {
+                            keys.push(delegate);
+                        }
+                    }
+                }
+                keys
+            }
+            // Unverified: all there is to go by is whoever the newest advertisement names, and
+            // anyone can publish one. Callers show what such a responder says as unverified.
+            None => match transport.fetch_ledger_advertisement(&self.ledger_id).await {
+                Ok(Some(ad)) => ad.expected_responder().into_iter().collect(),
+                _ => Vec::new(),
+            },
+        };
+        tracing::debug!(
+            "ledger {}: {}; {} may answer",
+            self.ledger_id,
+            self.standing(),
+            keys.len()
+        );
+        transport.expect_responders(&self.ledger_id, keys, self.operator().is_some());
+    }
+
+    /// Whether the tip we went on from at the start is not on the relay's chain: what was kept is
+    /// then not to be trusted, and everything is read and judged again. (What is in the log is
+    /// signed, whoever has lost it: it is judged with the rest.) Asked until a relay answers.
+    async fn lost_its_tip(&mut self, transport: &NostrTransport) -> bool {
+        let Some((seq, tip)) = self.unconfirmed else {
+            return false;
+        };
+        if self.unanswered.is_some() {
+            return false;
+        }
+        match transport.fetch_ledger_updates_at_seq(&self.ledger_id, seq).await {
+            Ok(there) if there.iter().any(|u| u.chain_hash() == tip) => self.unconfirmed = None,
+            // (nothing at all may be a relay that did not answer in time)
+            Ok(there) if there.is_empty() => {}
+            Ok(_) => {
+                tracing::warn!(
+                    "ledger {}: the relay has another update at seq {seq} than the one kept",
+                    self.ledger_id
+                );
+                self.unconfirmed = None;
+                self.judge_anew();
+                return true;
+            }
+            Err(_) => {}
+        }
+        false
+    }
+
+    /// Whether everything has to be read again ([`deposits_core::chain::Taken::reread`]).
+    async fn fetch(&mut self, transport: &NostrTransport, since: Option<u64>) -> bool {
+        // What came, until it is too much to hold: then in the log, to be judged from there.
+        let (mut came, mut spooled): (Vec<SignedLedgerUpdate>, Option<HashSet<[u8; 32]>>) = (vec![], None);
+        let id = self.ledger_id.clone();
+        let newest = transport
+            .ledger_history_pages(&id, since, |page| {
+                let mut page = decode_authentic_all(&page);
+                page.retain(|u| u.ledger_id_hex() == id);
+                came.extend(page);
+                if self.files.is_some() && came.len() > self.at_once() {
+                    let had = spooled.get_or_insert_with(|| self.in_log());
+                    came.retain(|u| had.insert(line_hash(&u.tlv_encode())));
+                    self.log_also(&came);
+                    came.clear();
+                }
+            })
+            .await;
+        match newest {
+            Ok(newest) => {
+                self.unanswered = None;
+                let reread = if let Some(mut had) = spooled {
+                    came.retain(|u| had.insert(line_hash(&u.tlv_encode())));
+                    self.log_also(&came);
+                    drop((came, had));
+                    self.judge_anew();
+                    false
+                } else {
+                    came.sort_by_key(|u| u.sequence_number);
+                    self.take(came)
+                };
+                // No later than now: an event is dated by whoever signs it, and one dated next
+                // year would have us ask for nothing that comes before it.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let asked = self.newest;
+                self.newest = self.newest.max(newest).map(|t| t.min(now));
+                if let (Some(files), Some(t)) = (&self.files, self.newest.filter(|_| self.newest != asked)) {
+                    let _ = std::fs::write(files.path("at"), format!("2 {t}"));
+                }
+                reread
+            }
+            Err(e) => {
+                self.unanswered = Some(e.to_string());
+                if self.reader.judged == 0 && self.reader.settled() == 0 {
+                    self.reader
+                        .set_unread(format!("the relays did not answer: {e}"));
+                }
+                false
+            }
+        }
+    }
+
+    /// Go on from what is kept ([`super::kept`]).
     fn load(&mut self) {
-        use std::io::BufRead;
-        let Some(path) = self.cache.clone() else {
+        let Some(files) = &mut self.files else {
             return;
         };
-        let at = std::fs::read_to_string(path.with_extension("at")).ok();
-        let Ok(file) = std::fs::File::open(&path) else {
-            return;
-        };
+        self.reader = Reader::new(&self.ledger_id).keep_newest(self.keep);
         // "2 <created_at>". A file that holds the number alone was kept by a wallet that kept
         // updates by chain hash: an altered copy in it may have kept the update itself out, and
         // asking only for what is new would never bring that back. Its updates are still read,
         // and the whole history is asked for once more.
-        let newest = at.and_then(|t| t.trim().strip_prefix("2 ")?.parse::<u64>().ok());
-        let state = std::fs::read(path.with_extension("state")).ok();
-        let state = state.and_then(|b| serde_json::from_slice::<KeptState>(&b).ok());
-        let judged = state.as_ref().map_or(0, |s| s.bytes);
-        // What the kept state was judged of was checked when it was read, and the file is as it
-        // was then. The rest is checked again, since a file is only a file.
-        let (mut known, mut rest) = (Vec::new(), Vec::new());
-        let mut lines = std::io::BufReader::new(file);
-        let mut line = String::new();
-        while lines.read_line(&mut line).is_ok_and(|n| n > 0) {
-            self.kept.note(line.as_bytes());
-            let into = if self.kept.bytes <= judged { &mut known } else { &mut rest };
-            into.extend(row(line.trim_end()));
-            if state.as_ref().is_some_and(|s| s.bytes == self.kept.bytes) {
-                self.kept.judged = Some((self.kept.bytes, self.kept.digest()));
-            }
-            line.clear();
-        }
-        tracing::debug!(
-            "{}: {} updates kept judged, {} beside them",
-            self.ledger_id,
-            known.len(),
-            rest.len()
-        );
-        if let Some(s) = state {
-            if self.kept.judged == Some((s.bytes, s.sha256)) {
-                let known = self.fresh(std::mem::take(&mut known));
-                let tip = s.state.chain_tip_hash;
-                match Growing::resume(&self.ledger_id, s.state, &tip, known) {
-                    Some(chain) => self.chain = chain,
-                    None => return,
-                }
-            }
-        }
-        known.append(&mut rest);
-        known.retain(|u| u.verify_authentic().is_ok());
-        let fresh = self.fresh(known);
-        if !fresh.is_empty() {
-            self.chain.add(fresh);
-            self.kept.unkept = true;
-        }
-        self.newest = newest;
-    }
-
-    fn store(&mut self, fresh: &[SignedLedgerUpdate]) {
-        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-        use std::io::Write;
-        let (Some(path), Some(newest)) = (&self.cache, self.newest) else {
+        let at = std::fs::read_to_string(files.path("at")).ok();
+        self.newest = at.and_then(|t| t.trim().strip_prefix("2 ")?.parse::<u64>().ok());
+        let log = files.path("log");
+        let Ok(length) = std::fs::metadata(&log).map(|m| m.len()) else {
+            self.newest = None;
+            let _ = files.unsettle();
             return;
         };
-        let mut text = String::new();
-        for u in fresh {
-            text.push_str(&BASE64.encode(u.tlv_encode()));
-            text.push('\n');
-        }
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-            })
-            .and_then(|mut f| f.write_all(text.as_bytes()))
-            .and_then(|_| std::fs::write(path.with_extension("at"), format!("2 {newest}")));
-        self.kept.note(text.as_bytes());
-        if let Err(e) = written {
-            tracing::debug!("could not keep {}: {e}", path.display());
-        }
-    }
-
-    /// Keep the state the log came to, so that the next reading only adds to it: after a judgement
-    /// of the whole, and when the log has grown by a twentieth.
-    fn store_state(&mut self) {
-        let (Some(path), Some(ledger)) = (&self.cache, self.chain.ledger().ok()) else {
-            return;
-        };
-        let judged = self.kept.judged.map_or(0, |(bytes, _)| bytes);
-        if !self.kept.unkept && self.kept.bytes - judged <= judged / 20 {
-            return;
-        }
-        let sha256 = self.kept.digest();
-        let state = serde_json::json!({
-            "bytes": self.kept.bytes, "sha256": sha256, "state": ledger.state,
+        let kept = files.load().and_then(|(kept, hashes, facts, read)| {
+            if read > length {
+                return Err("the log is shorter than when the state was kept".into());
+            }
+            let reader = Reader::resume(&self.ledger_id, self.keep, kept, hashes)?;
+            Ok((reader, facts, read))
         });
-        // a name of its own: two wallets may run at once
-        let new = path.with_extension(format!("state-{}", std::process::id()));
-        let written = std::fs::write(&new, state.to_string())
-            .and_then(|_| std::fs::rename(&new, path.with_extension("state")));
-        match written {
-            Ok(()) => {
-                self.kept.unkept = false;
-                self.kept.judged = Some((self.kept.bytes, sha256));
+        let from = match kept {
+            Ok((reader, facts, read)) => {
+                (self.reader, self.facts) = (reader, facts);
+                read
             }
-            Err(e) => tracing::debug!("could not keep the state of {}: {e}", self.ledger_id),
-        }
-    }
-
-    /// The operations on `deposit`'s money since `since` (unix seconds) and what settled them, for a
-    /// view of custody alone: signed by the ledger's operator and quorum, but maybe not all of them.
-    /// Nothing follows from one that is missing. `None` when the relays do not say.
-    pub async fn payments_of(
-        &self,
-        transport: &NostrTransport,
-        deposit: [u8; 16],
-        since: u64,
-    ) -> Option<Vec<LedgerOperation>> {
-        let c = self.custody.as_ref()?;
-        let read = c.now.as_ref()?;
-        let since = Some(since.saturating_sub(60));
-        let vouched = |s: &SentUpdate| read.vouched(&s.update).is_ok();
-        let senders = known_senders(&c.read, &self.ledger_id);
-        let locks = UpdatesWhere {
-            ops: &[31, 36, 70, 90, 100],
-            deposit: Some(deposit),
-            since,
-            ..Default::default()
+            Err(why) => {
+                tracing::info!("ledger {}: judging its log: {why}", self.ledger_id);
+                let _ = files.unsettle();
+                0
+            }
         };
-        let settled = UpdatesWhere {
-            ops: &[32, 33, 37, 38, 71, 72, 90],
-            since,
-            ..Default::default()
-        };
-        let mut got = all_where(transport, &self.ledger_id, locks, &senders, vouched).await?;
-        got.extend(all_where(transport, &self.ledger_id, settled, &senders, vouched).await?);
-        let ops = got.iter().filter_map(|s| LedgerOperation::tlv_decode(&s.update.message).ok());
-        Some(ops.collect())
+        self.judge_log(from);
+        self.unconfirmed = self.reader.last().map(|u| (u.sequence_number, u.chain_hash()));
     }
 
     /// The ledger, or why it is not verified.
     fn ledger(&self) -> Result<&Ledger, &String> {
-        match (&self.custody, &self.unread) {
-            (Some(c), _) => c.ledger.as_ref(),
-            (None, Some(why)) => Err(why),
-            (None, None) => self.chain.ledger(),
+        match &self.custody {
+            Some(c) => c.ledger.as_ref(),
+            None => self.reader.ledger().as_ref(),
         }
     }
 
     /// The ledger, if its chain was built.
     pub fn verified(&self) -> Option<&Ledger> {
         self.ledger().ok()
+    }
+
+    /// Whether only the updates that decide whose ledger it is were read.
+    pub fn of_custody(&self) -> bool {
+        self.custody.is_some()
     }
 
     /// The ledger, or a refusal to do `what` on an unverified one.
@@ -679,54 +845,142 @@ impl LedgerView {
     /// The height of the newest update of its verified chain, 0 when unverified. Its quorum signs none
     /// but near the tip, so the true tip is there or past it.
     pub fn height(&self) -> u32 {
-        let Some(tip) = self.verified().and_then(|l| l.history.last()) else {
-            return 0;
-        };
-        // the locks read for a custody reading are its quorum's, and may be newer than the rest
-        let locks = self.custody.iter().flat_map(|c| &c.transfers);
-        locks.fold(tip.block_height, |h, s| h.max(s.update.block_height))
+        let tip = self.last().map_or(0, |u| u.block_height);
+        // the transfers read for a custody reading are its quorum's, and may be newer than the rest
+        let transfers = self.custody.iter().flat_map(|c| &c.transfers);
+        transfers.fold(tip, |h, s| h.max(s.update.block_height))
     }
 
-    /// Whether lock `t`, of this chain, stays open long enough to act on. The chain shows the lock, so
-    /// its height is not behind the block the lock was made at: no one's word on the tip is needed.
-    pub fn lasts(&self, t: &deposits_core::types::PendingTransfer) -> bool {
-        t.timeout_height >= (self.height()).saturating_add(super::locks::LEG2_MIN_BLOCKS_LEFT)
+    /// The pending transfer `id`.
+    pub fn lock(&self, id: &[u8; 32]) -> Option<deposits_core::types::PendingTransfer> {
+        let found = std::cell::RefCell::new(None);
+        self.pending_lock(|t| {
+            let it = t.transfer_id == *id;
+            if it {
+                *found.borrow_mut() = Some(t.clone());
+            }
+            it
+        });
+        found.into_inner()
     }
 
-    /// "verified through seq N", or why not.
+    /// The sequence the ledger has reached at least, when updates before it are missing: the chain
+    /// as far as it was read is the ledger's, and what became of anything since is not known.
+    pub fn goes_on(&self) -> Option<u64> {
+        self.custody.is_none().then(|| self.reader.goes_on()).flatten()
+    }
+
+    /// "verified through seq N", and whether that is not its end, or why not.
     pub fn standing(&self) -> String {
-        match self.ledger() {
-            Ok(l) if self.custody.is_some() => format!(
-                "custody verified through seq {}; its payments are as its quorum signed them",
-                l.state.sequence
-            ),
-            Ok(l) => format!("verified through seq {}", l.state.sequence),
-            Err(why) => format!("UNVERIFIED: {why}"),
+        if let Some(c) = &self.custody {
+            return match &c.ledger {
+                Ok(l) => format!(
+                    "custody verified through seq {}; its payments are as its quorum signed them",
+                    l.state.sequence
+                ),
+                Err(why) => format!("UNVERIFIED: {why}"),
+            };
         }
-    }
-
-    /// Whether only the updates that decide whose ledger it is were read.
-    pub fn of_custody(&self) -> bool {
-        self.custody.is_some()
+        match (self.reader.ledger(), self.goes_on()) {
+            (Ok(l), Some(to)) => format!(
+                "verified through seq {}, but it goes on to {to} at least: the relay lacks seq {}",
+                l.state.sequence,
+                (self.reader.missing(5).iter().map(u64::to_string).collect::<Vec<_>>()).join(", ")
+            ),
+            (Ok(l), None) => format!("verified through seq {}", l.state.sequence),
+            (Err(why), _) => format!("UNVERIFIED: {why}"),
+        }
     }
 
     /// Whether `update` is on the ledger's verified chain.
     pub fn holds(&self, update: &SignedLedgerUpdate) -> bool {
-        let hash = update.chain_hash();
+        self.has(&update.chain_hash())
+    }
+
+    fn has(&self, hash: &[u8; 32]) -> bool {
         match &self.custody {
-            Some(_) => self.verified().is_some_and(|l| l.history.iter().any(|u| u.chain_hash() == hash)),
-            None => self.chain.holds(&hash),
+            // its custody updates and newest are on the chain; what else it read is the quorum's word
+            Some(_) => self.custody_updates().is_some_and(|all| all.iter().any(|u| u.chain_hash() == *hash)),
+            None => self.reader.is_on_chain(hash),
         }
     }
 
-    /// The verified chain's operations, oldest first; none when unverified.
-    pub fn ops(&self) -> Vec<(&SignedLedgerUpdate, LedgerOperation)> {
-        self.verified().map_or(Vec::new(), |l| {
-            l.history
-                .iter()
-                .filter_map(|u| Some((u, LedgerOperation::tlv_decode(&u.message).ok()?)))
-                .collect()
-        })
+    /// Whether the verified chain has the update whose chain hash is `hash` (hex).
+    pub fn reaches(&self, hash: &str) -> bool {
+        let hash = hex::decode(hash).ok().and_then(|h| h.try_into().ok());
+        self.verified().is_some() && hash.is_some_and(|h| self.has(&h))
+    }
+
+    /// The last update of the verified chain.
+    pub fn last(&self) -> Option<&SignedLedgerUpdate> {
+        match &self.custody {
+            Some(c) => c.ledger.as_ref().ok()?.history.last(),
+            None => self.reader.last(),
+        }
+    }
+
+    /// The verified chain's updates that `want` takes, oldest first; none when unverified. It reads
+    /// the log again for those that are not in memory: not for what is asked often.
+    pub fn updates_where(
+        &self,
+        want: impl Fn(&LedgerOperation) -> bool,
+    ) -> std::io::Result<Vec<(SignedLedgerUpdate, LedgerOperation)>> {
+        let Some(ledger) = self.verified() else {
+            return Ok(Vec::new());
+        };
+        let wanted = |u: SignedLedgerUpdate| {
+            let op = LedgerOperation::tlv_decode(&u.message).ok()?;
+            want(&op).then_some((u, op))
+        };
+        if let Some(all) = self.custody_updates() {
+            return Ok(all.into_iter().filter_map(wanted).collect());
+        }
+        let mut all = Vec::new();
+        if let (Some(files), true) = (&self.files, self.reader.settled() > 0) {
+            let mut lines = Lines::open(&files.path("log"), 0)?;
+            let mut had = HashSet::new();
+            loop {
+                let some = lines.next_of(self.at_once());
+                if some.is_empty() {
+                    break;
+                }
+                for u in some.iter().filter_map(|l| SignedLedgerUpdate::tlv_decode(l).ok()) {
+                    let settled = (u.sequence_number as usize) < self.reader.settled();
+                    if settled && self.holds(&u) && had.insert(u.sequence_number) {
+                        all.extend(wanted(u));
+                    }
+                }
+            }
+            all.sort_by_key(|(u, _)| u.sequence_number);
+        }
+        all.extend(ledger.history.iter().cloned().filter_map(wanted));
+        Ok(all)
+    }
+
+    /// What the verified chain says of locks and credits: `of` the updates in memory, newest word
+    /// first, else of those that were settled.
+    fn fact<T>(&self, of: impl Fn(&Facts) -> Option<T>) -> Option<T> {
+        if let Some(all) = self.custody_updates() {
+            return of(&Facts::of(&all));
+        }
+        let ledger = self.verified()?;
+        of(&Facts::of(&ledger.history)).or_else(|| of(&self.facts))
+    }
+
+    /// Where `transfer_id` ended on the verified chain. `None`: it has not, as far as that goes.
+    pub fn ended(&self, transfer_id: &[u8; 32]) -> Option<Ended> {
+        self.fact(|f| f.ended(transfer_id))
+    }
+
+    /// The newest lock the verified chain ever had of `source`'s behind `script`.
+    pub fn lock_behind(&self, source: &[u8; 16], script: &str) -> Option<[u8; 32]> {
+        let key = lock_key(source, script);
+        self.fact(|f| f.lock(&key))
+    }
+
+    /// Whether the verified chain credits the Lightning payment of `payment_hash`.
+    pub fn credited(&self, payment_hash: &[u8; 32]) -> bool {
+        self.fact(|f| f.credited(payment_hash).then_some(())).is_some()
     }
 
     /// A transfer the chain has locked and not yet settled, that `want` accepts: its id. A
@@ -766,14 +1020,10 @@ impl LedgerView {
                 _ => None,
             };
         }
-        self.ops().into_iter().rev().find_map(|(_, op)| match op {
-            LedgerOperation::TransferComplete {
-                transfer_id: tid,
-                script_witness,
-                ..
-            } if tid == *transfer_id => script_witness.stack.first()?.as_slice().try_into().ok(),
-            _ => None,
-        })
+        match self.ended(transfer_id)? {
+            Ended::Completed(revealed) => revealed,
+            Ended::Failed => None,
+        }
     }
 
     /// Who operates the ledger now, as its chain says.
@@ -857,4 +1107,127 @@ fn senders_of(read: &[SentUpdate], author: &PublicKey) -> Vec<nostr_sdk::PublicK
 /// Who may have written custody updates of the ledger, as `read` names them.
 fn seated_by(read: &[SentUpdate], ledger_id: &str) -> HashSet<PublicKey> {
     deposits_core::custody_read::seated_by(read.iter().map(|s| &s.update), ledger_id)
+}
+
+/// The log's lines, decoded from base64, from some byte on.
+struct Lines(std::io::Lines<std::io::BufReader<std::fs::File>>);
+
+impl Lines {
+    fn open(path: &Path, from: u64) -> std::io::Result<Self> {
+        use std::io::{BufRead, Seek};
+        let mut f = std::fs::File::open(path)?;
+        f.seek(std::io::SeekFrom::Start(from))?;
+        Ok(Lines(std::io::BufReader::with_capacity(1 << 20, f).lines()))
+    }
+
+    /// The next `n` (fewer only at the end); one that is no base64 is left out.
+    fn next_of(&mut self, n: usize) -> Vec<Vec<u8>> {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let lines = self.0.by_ref().map_while(|l| l.ok());
+        lines.filter_map(|l| BASE64.decode(l).ok()).take(n).collect()
+    }
+}
+
+/// Where a line of the log is: its update's sequence, its first byte, its length.
+type Place = (u64, u64, usize);
+
+/// Where the updates in the log from byte `from` on are, by sequence, and where its last line ends.
+fn index_of(path: &Path, from: u64) -> std::io::Result<(Vec<Place>, u64)> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use std::io::{BufRead, Seek};
+    let mut f = std::fs::File::open(path)?;
+    f.seek(std::io::SeekFrom::Start(from))?;
+    let mut f = std::io::BufReader::with_capacity(1 << 20, f);
+    let (mut places, mut at, mut line) = (Vec::new(), from, Vec::new());
+    loop {
+        line.clear();
+        let read = f.read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            break; // the end, or a line still being written
+        }
+        let update = BASE64.decode(line.trim_ascii()).ok();
+        if let Some(u) = update.and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok()) {
+            places.push((u.sequence_number, at, read));
+        }
+        at += read as u64;
+    }
+    places.sort_unstable();
+    Ok((places, at))
+}
+
+/// The updates at `places`, decoded from base64.
+fn read_at(path: &Path, places: &[Place]) -> std::io::Result<Vec<Vec<u8>>> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::File::open(path)?;
+    let mut lines = Vec::with_capacity(places.len());
+    for &(_, at, length) in places {
+        let mut line = vec![0; length];
+        f.read_exact_at(&mut line, at)?;
+        lines.extend(BASE64.decode(line.trim_ascii()).ok());
+    }
+    Ok(lines)
+}
+
+fn line_hash(encoded: &[u8]) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash};
+    sha256::Hash::hash(encoded).to_byte_array()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What reading a long ledger costs: the first time, when it starts again, for each update more,
+    /// and to ask for a lock it never had. Only when asked: `RECORDED=<updates in base64, one a
+    /// line> TAKE=40000 KEEP=<a directory> cargo test --release -p deposits-wallet --lib
+    /// recorded_ledger_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn recorded_ledger_cost() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use std::io::{BufRead, Write};
+        let path = std::env::var("RECORDED").unwrap();
+        let take: usize = std::env::var("TAKE").unwrap().parse().unwrap();
+        let dir = tempfile::tempdir_in(std::env::var("KEEP").unwrap()).unwrap();
+        let memory = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let of = |k: &str| {
+                let line = status.lines().find(|l| l.starts_with(k)).unwrap();
+                line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1024
+            };
+            format!("{} MB, {} at most", of("VmRSS"), of("VmHWM"))
+        };
+        // as the log of an older version: no state beside it
+        std::fs::create_dir(dir.path().join("chains")).unwrap();
+        let lines = std::io::BufReader::new(std::fs::File::open(path).unwrap()).lines();
+        let clean = |l: String| l.trim_matches(['[', ']', ',', '"', ' ']).to_string();
+        let mut lines = lines.map(|l| clean(l.unwrap())).filter(|l| !l.is_empty()).peekable();
+        let first = BASE64.decode(lines.peek().unwrap()).unwrap();
+        let id = SignedLedgerUpdate::tlv_decode(&first).unwrap().ledger_id_hex();
+        let log = std::fs::File::create(dir.path().join(format!("chains/{id}.log"))).unwrap();
+        let mut log = std::io::BufWriter::new(log);
+        lines.by_ref().take(take).for_each(|l| writeln!(log, "{l}").unwrap());
+        log.into_inner().unwrap();
+        println!("before: {}", memory());
+        for start in ["judging the log", "started again", "and again"] {
+            let t = Instant::now();
+            let mut view = LedgerView::empty(&id);
+            view.files = Some(Files::new(dir.path(), &id));
+            view.load();
+            println!("{start}: {:?}; {}; {}", t.elapsed(), view.standing(), memory());
+            let t = Instant::now();
+            let found = view.lock_behind(&[7; 16], "sha256(no such)");
+            println!("  a lock never made: {found:?} in {:?}", t.elapsed());
+            let next = lines.by_ref().take(100).map(|l| BASE64.decode(l).unwrap()).collect::<Vec<_>>();
+            let next = decode_authentic_all(&next);
+            let (n, t) = (next.len(), Instant::now());
+            next.into_iter().for_each(|u| drop(view.take(vec![u])));
+            println!("  {n} more, one by one: {:?}; {}", t.elapsed(), view.standing());
+        }
+        for f in std::fs::read_dir(dir.path().join("chains")).unwrap() {
+            let f = f.unwrap();
+            println!("{:?}: {} KB", f.path().extension(), f.metadata().unwrap().len() / 1024);
+        }
+    }
 }

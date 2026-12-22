@@ -80,7 +80,7 @@ fn auto_dispute_fires_when_quorum_expires() {
 
     // ── 2b. Mine past the auto-dispute grace window ──
     // Production daemons hold off auto-dispute for
-    // `DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS` (default 720) past
+    // `DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS` (default 144; 720 until 2026-12) past
     // `quorum_expiry`, to give the operator the post-expiry Tier-0
     // window to self-rescue via `quorum repair` before partner
     // cosigners race to confiscate (see deposits-node/src/node/dispute.rs

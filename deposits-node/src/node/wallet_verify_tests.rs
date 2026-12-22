@@ -3,8 +3,8 @@
 //! on the ledger's verified chain (`deposits_core::chain::verified_ledger`) and on answers from
 //! the operator that chain names.
 
-use super::test_net::{Chain, TestNet};
-use super::verified_inbound_tests::{id, kp, ledger, publish_old, publisher, OP};
+use super::test_net::{alone, Chain, TestNet, ALONE};
+use super::verified_inbound_tests::{id, kp, ledger, ledger_at, publish_old, publisher, OP};
 use bitcoin::secp256k1::Keypair;
 use deposits_core::messages::{BalanceCommitment, LedgerOperation};
 use deposits_core::types::{
@@ -22,8 +22,12 @@ const US: u8 = 41;
 
 /// The hash our preimage opens, in hex.
 fn hash() -> String {
+    hex::encode(hash_bytes())
+}
+
+fn hash_bytes() -> [u8; 32] {
     use bitcoin::hashes::{sha256, Hash};
-    hex::encode(sha256::Hash::hash(&PREIMAGE).to_byte_array())
+    sha256::Hash::hash(&PREIMAGE).to_byte_array()
 }
 
 fn members() -> [Keypair; 3] {
@@ -95,7 +99,12 @@ fn lock_until(nonce: u8, timeout_height: u32) -> LedgerOperation {
 
 /// A ledger of a three-member quorum where a payer holds a balance and we hold a deposit.
 pub(super) fn funded(net: &TestNet) -> Chain {
-    let mut c = ledger(net, &members(), 1);
+    funded_at(net, "bcrt1qopen")
+}
+
+/// The same as another ledger. (The wallet's kept chains are one directory for this whole binary.)
+fn funded_at(net: &TestNet, reserves: &str) -> Chain {
+    let mut c = ledger_at(net, reserves, &members(), 1);
     let m = members();
     let all: Vec<&Keypair> = m.iter().collect();
     c.push(&kp(OP), open(PAYER), 31, &all);
@@ -385,7 +394,7 @@ async fn a_ledger_without_its_genesis_is_unverified() {
         "{}",
         view.standing()
     );
-    assert!(view.ops().is_empty() && view.operator().is_none());
+    assert!(view.last().is_none() && view.operator().is_none());
     assert!(!view.holds(&c.updates[3]));
     let refused = w
         .request(&id(&c), "transfer_lock", serde_json::json!({}))
@@ -409,6 +418,39 @@ async fn a_ledger_without_its_genesis_is_unverified() {
         format!("verified through seq {}", c.updates.len() - 1)
     );
     assert!(view.is_member(&kp(11).public_key()) && !view.is_member(&kp(67).public_key()));
+}
+
+/// An event says itself when it was made. One dated ahead of now (a stranger's, for nothing) had
+/// the reader ask from then on, so that it read nothing newer until that day came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_event_dated_ahead_does_not_deafen_a_reader() {
+    let net = TestNet::new(100).await;
+    let c = ledger(&net, &members(), 2);
+    let next = c.updates.len() - 1;
+    let w = publisher(&net).await;
+    publish_old(&net, &c.updates[..next]).await;
+    let mut view = LedgerView::read(&w, &id(&c), None).await;
+    assert_eq!(view.verified().unwrap().state.sequence, next as u64 - 1);
+    let mut strangers = c.clone();
+    strangers.updates.truncate(next);
+    let seat = super::acquisition_tests::add(&c, &kp(66), &kp(67), &"ab".repeat(32), None);
+    strangers.push(&kp(66), seat, 100, &[]);
+    let ahead = nostr_sdk::Timestamp::now().as_u64() + 600;
+    publisher(&net)
+        .await
+        .broadcast_ledger_update_at(&strangers.updates[next], Some(ahead))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    view.refresh(&w).await;
+    publisher(&net)
+        .await
+        .broadcast_ledger_update(&c.updates[next])
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    view.refresh(&w).await;
+    assert_eq!(view.verified().unwrap().state.sequence, next as u64);
 }
 
 const CHAIN_VECTOR: &str = include_str!("../../tests/vectors/verified_chain.json");
@@ -896,6 +938,236 @@ pub(super) fn forged_custody(net: &TestNet) -> Vec<(&'static str, Vec<SignedLedg
     ]
 }
 
+/// What a reader holds: its chain, every copy told from another, and what it makes of it.
+type Held = Option<(Vec<[u8; 32]>, [u8; 32], bitcoin::secp256k1::PublicKey, Vec<([u8; 16], u64, u64)>)>;
+
+fn held(l: &Result<deposits_core::ledger::Ledger, String>) -> Held {
+    let l = l.as_ref().ok()?;
+    let chain = l.history.iter().map(deposits_core::chain::encoding_id).collect();
+    let deposits = l.state.deposits.values();
+    let mut deposits: Vec<_> = deposits.map(|d| (d.deposit_id, d.balance, d.locked_balance)).collect();
+    deposits.sort();
+    Some((chain, l.state.chain_tip_hash, l.state.parent_pubkey, deposits))
+}
+
+/// Give `updates` to a reader in pieces of up to `most`: after each it holds what one that reads
+/// all of them, in the order they came, does. How often it walked the whole, and how many pieces.
+fn read_in_pieces(what: &str, id: &str, updates: &[SignedLedgerUpdate], most: usize, rng: &mut impl bitcoin::secp256k1::rand::Rng) -> (usize, usize) {
+    let mut r = deposits_core::chain::Reader::new(id);
+    let (mut at, mut pieces) = (0, 0);
+    while at < updates.len() {
+        let to = (at + rng.gen_range(1..=most)).min(updates.len());
+        r.take(updates[at..to].to_vec());
+        at = to;
+        pieces += 1;
+        let whole = deposits_core::chain::ledger_of_authentic(&updates[..at], id);
+        assert_eq!(held(r.ledger()), held(&whole), "{what}: after {at} of {}", updates.len());
+    }
+    (r.judged, pieces)
+}
+
+/// The same of a reader that keeps the newest few: it goes on from what it kept, now and then read
+/// back from JSON, and is made anew from everything when it asks. How often it asked, and how
+/// often it went on from what was kept.
+fn keep_few_in_pieces(what: &str, id: &str, updates: &[SignedLedgerUpdate], most: usize, newest: usize, rng: &mut impl bitcoin::secp256k1::rand::Rng) -> (usize, usize) {
+    use deposits_core::chain::Reader;
+    let hashes = |us: &[SignedLedgerUpdate]| us.iter().map(|u| u.chain_hash()).collect::<Vec<_>>();
+    let mut r = Reader::new(id).keep_newest(newest);
+    let (mut at, mut asked, mut resumed) = (0, 0, 0);
+    let mut settled: Vec<[u8; 32]> = vec![];
+    let mut steps = vec![];
+    while at < updates.len() {
+        let to = (at + rng.gen_range(1..=most)).min(updates.len());
+        let taken = r.take(updates[at..to].to_vec());
+        settled.extend(hashes(&taken.settled));
+        at = to;
+        if taken.whole {
+            asked += 1;
+            steps.push(("anew", at));
+            r = Reader::new(id).keep_newest(newest);
+            let taken = r.take(updates[..at].to_vec());
+            assert!(!taken.whole, "{what}: given everything it asks for everything");
+            settled = hashes(&taken.settled);
+            settled.extend(hashes(&r.settle_now()));
+        }
+        if rng.gen_bool(0.3) {
+            if let Some(kept) = r.kept() {
+                let kept = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+                r = Reader::resume(id, newest, kept, settled.clone()).unwrap();
+                settled.extend(hashes(&r.settle_now()));
+                resumed += 1;
+                steps.push(("resumed", at));
+            }
+        }
+        let whole = deposits_core::chain::ledger_of_authentic(&updates[..at], id);
+        let Ok(whole) = whole else {
+            assert!(r.ledger().is_err(), "{what}: after {at}");
+            continue;
+        };
+        let l = r.ledger().as_ref().unwrap();
+        let at = format!("{what}, the newest {newest}: after {at} of {}", updates.len());
+        let ours = [settled.clone(), hashes(&l.history)].concat();
+        let part = ours.iter().zip(hashes(&whole.history)).position(|(a, b)| *a != b);
+        let turn = |h: &[u8; 32]| updates.iter().position(|u| u.chain_hash() == *h);
+        let first = part.map(|p| (p, turn(&ours[p]), turn(&hashes(&whole.history)[p])));
+        assert_eq!((ours.len(), first), (whole.history.len(), None), "{at}: {} settled; {steps:?}", settled.len());
+        assert_eq!(l.state, whole.state, "{at}");
+        // (by what goes over the wire, parity bytes and all)
+        let wire = |us: &[SignedLedgerUpdate]| us.iter().map(deposits_core::chain::encoding_id).collect::<Vec<_>>();
+        assert_eq!(wire(&l.history), wire(&whole.history[settled.len()..]), "{at}");
+        assert!(whole.history.iter().all(|u| r.is_on_chain(&u.chain_hash())), "{at}");
+    }
+    (asked, resumed)
+}
+
+/// A copy of `u` with a parity byte flipped that still verifies.
+fn parity_copy_of(u: &SignedLedgerUpdate, which: usize) -> Option<SignedLedgerUpdate> {
+    use bitcoin::secp256k1::PublicKey;
+    let flip = |k: &PublicKey| {
+        let mut b = k.serialize();
+        b[0] ^= 1;
+        PublicKey::from_slice(&b).unwrap()
+    };
+    let mut c = u.clone();
+    match which % (u.cosignatures.len() + 1) {
+        0 => c.operator_id = flip(&c.operator_id),
+        n => c.cosignatures[n - 1].cosigner_pubkey = flip(&c.cosignatures[n - 1].cosigner_pubkey),
+    }
+    (c.verify_authentic().is_ok() && c.chain_hash() == u.chain_hash()).then_some(c)
+}
+
+/// An incremental reader is a full one, after every update, whatever the order: over the real
+/// chain of a ledger that was disputed and acquired, its deposed operator's longer branch, 66 forged
+/// custody changes at each place they were made, members that enter disputes all over it, second
+/// versions of updates, and altered copies of any of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_follows_is_one_that_reads_it_all() {
+    use bitcoin::secp256k1::rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+    let net = TestNet::new(100).await;
+    let acquired = acquired_chain();
+    let id = acquired[0].ledger_id_hex();
+    let seed = std::env::var("READER_SEED").map_or(7, |s| s.parse().unwrap());
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut sets: Vec<(String, Vec<SignedLedgerUpdate>)> = forged_custody(&net)
+        .into_iter()
+        .map(|(name, us)| (name.to_string(), us))
+        .collect();
+
+    // Trees of branches: each update written on any that is there, by any of several hands.
+    let ops = super::test_net::ops(&acquired);
+    let enter = ops.iter().find(|o| matches!(o, LedgerOperation::DisputeEnter { .. })).unwrap();
+    let armed = ops.iter().find(|o| matches!(o, LedgerOperation::DisputeArmed { .. })).unwrap();
+    let m = members();
+    let hands = [kp(OP), m[0], m[1], m[2], kp(66)];
+    for round in 0..8u32 {
+        let mut branches = vec![acquired.clone()];
+        let mut all = acquired.clone();
+        for n in 0..60u8 {
+            let on = branches.choose(&mut rng).unwrap().clone();
+            // mostly at its tip, else anywhere on it
+            let len = if rng.gen_bool(0.6) { on.len() } else { rng.gen_range(1..=on.len()) };
+            let mut c = funded(&net);
+            c.id = acquired[0].ledger_id;
+            c.updates = on[..len].to_vec();
+            let last = c.updates.last().unwrap().operator_id;
+            let same = hands.iter().find(|h| h.public_key() == last).copied();
+            let by = same.filter(|_| rng.gen_bool(0.7)).unwrap_or(*hands.choose(&mut rng).unwrap());
+            let op = match rng.gen_range(0..6) {
+                0 => {
+                    let mut o = enter.clone();
+                    if let LedgerOperation::DisputeEnter { last_valid_sequence, .. } = &mut o {
+                        *last_valid_sequence = len as u64 - 1;
+                    }
+                    o
+                }
+                1 => armed.clone(),
+                2 => LedgerOperation::DisputeAcquire {
+                    new_custodian: by.public_key(),
+                    claim_txid: [n; 32],
+                    new_reserves_address: "bcrt1qforged".into(),
+                    confiscation_txid: Some([n; 32]),
+                },
+                _ => open(1 + n + round as u8),
+            };
+            let height = *[400, 1100].choose(&mut rng).unwrap();
+            let cosigners: &[&Keypair] = if rng.gen_bool(0.7) { &[&m[0], &m[1]] } else { &[] };
+            c.push(&by, op, height, cosigners);
+            all.push(c.updates.last().unwrap().clone());
+            branches.push(c.updates);
+        }
+        sets.push((format!("tree {round}"), all));
+    }
+
+    let (mut forks_won, mut walks, mut pieces) = (0, 0, 0);
+    let (mut asked, mut resumed) = (0, 0);
+    for (name, us) in sets.iter().filter(|(n, _)| std::env::var("SET").map_or(true, |s| *n == s)) {
+        let mut us = us.clone();
+        let some: Vec<_> = us.choose_multiple(&mut rng, 12).cloned().collect();
+        us.extend(some.iter().enumerate().filter_map(|(i, u)| parity_copy_of(u, i)));
+        // as a relay gives them
+        for (i, u) in us.iter_mut().enumerate() {
+            use deposits_core::TlvEncode;
+            match SignedLedgerUpdate::decode_authentic(&u.tlv_encode()) {
+                Ok(sent) => *u = sent,
+                Err(e) => panic!("{name}: {i}: {e}"),
+            }
+        }
+        for round in 0..5 {
+            match round {
+                0 => {}
+                1 => us.reverse(),
+                2 => us.sort_by_key(|u| u.sequence_number),
+                _ => us.shuffle(&mut rng),
+            }
+            let (w, p) = read_in_pieces(&format!("{name}, round {round}"), &id, &us, 1 + round % 3, &mut rng);
+            walks += w;
+            pieces += p;
+            for newest in [1, 4, 15] {
+                let (a, r) = keep_few_in_pieces(&format!("{name}, round {round}"), &id, &us, 1 + round % 3, newest, &mut rng);
+                asked += a;
+                resumed += r;
+            }
+        }
+        let whole = deposits_core::chain::ledger_of_authentic(&us, &id).unwrap();
+        forks_won += (whole.history.last() != acquired.last()) as usize;
+    }
+    println!("{walks} walks of {pieces} pieces; another branch won in {forks_won} of {} sets", sets.len());
+    assert!(forks_won > 2, "the trees never changed who wins: they test nothing");
+    assert!(walks < pieces, "every piece cost a walk");
+    println!("keeping few: asked for everything {asked} times, went on from what was kept {resumed} times");
+    assert!(asked > 0 && resumed > 100);
+}
+
+/// Once judged, forged branches cost a reader nothing more: nor does what a deposed operator goes
+/// on to write, longer than the ledger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_refused_is_not_judged_again() {
+    let net = TestNet::new(100).await;
+    let acquired = acquired_chain();
+    let id = acquired[0].ledger_id_hex();
+    for (name, us) in forged_custody(&net) {
+        let mut r = deposits_core::chain::Reader::new(&id);
+        r.take(us.clone());
+        let walked = r.judged;
+        let mut c = funded(&net);
+        c.id = acquired[0].ledger_id;
+        // the deposed operator's branch: as long as it likes
+        let dead = us.iter().filter(|u| u.operator_id == kp(OP).public_key() && !acquired.contains(u));
+        let dead: Vec<_> = dead.filter(|u| !matches!(super::test_net::ops(&[(*u).clone()])[0], LedgerOperation::DisputeAcquire { .. })).cloned().collect();
+        let fork = dead.iter().map(|u| u.sequence_number).min().unwrap() as usize;
+        c.updates = [&acquired[..fork], &dead[..]].concat();
+        for seed in 150..170 {
+            c.push(&kp(OP), open(seed), 400, &[&members()[0], &members()[1]]);
+            r.take(vec![c.updates.last().unwrap().clone()]);
+        }
+        for u in &us {
+            r.take(vec![u.clone()]);
+        }
+        assert_eq!(r.judged, walked, "{name}");
+        assert_eq!(r.ledger().as_ref().unwrap().history, acquired, "{name}");
+    }
+}
+
 /// A forged custody change wins no reader, and neither do many: only a member of the disputed
 /// quorum can write one a reader without a chain view takes for the ledger's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1291,6 +1563,71 @@ async fn a_running_node_has_no_second_reader_until_it_waits() {
     heard.unwrap();
 }
 
+/// A relay connection that can be cut: a proxy before `relay`. Its URL, and what cuts every
+/// connection open through it (a new one may be made, once `open` says so).
+async fn cuttable(relay: &str) -> (String, tokio::sync::watch::Sender<bool>) {
+    let to = relay.trim_start_matches("ws://").to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (open, is_open) = tokio::sync::watch::channel(true);
+    tokio::spawn(async move {
+        while let Ok((mut a, _)) = listener.accept().await {
+            let (to, mut is_open) = (to.clone(), is_open.clone());
+            tokio::spawn(async move {
+                if !*is_open.borrow() {
+                    return;
+                }
+                let mut b = tokio::net::TcpStream::connect(to).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+                    _ = is_open.wait_for(|o| !o) => {}
+                }
+            });
+        }
+    });
+    (url, open)
+}
+
+/// Relays that cannot be reached have not answered. (The library gives an empty list, at once,
+/// and it was read as "nothing new": a wallet told its user that a payment which had gone through
+/// was not on the ledger.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_is_away_is_not_one_with_nothing_new() {
+    let net = TestNet::new(100).await;
+    let (url, open) = cuttable(&net.relay).await;
+    let c = ledger(&net, &members(), 2);
+    let next = c.updates.len() - 1;
+    publish_old(&net, &c.updates[..next]).await;
+    let t = crate::nostr::NostrTransport::new(kp(9).secret_key(), vec![url])
+        .await
+        .unwrap();
+    let mut view = LedgerView::read(&t, &id(&c), None).await;
+    assert_eq!(view.verified().unwrap().state.sequence, next as u64 - 1);
+    assert_eq!(view.unanswered, None);
+    view.refresh(&t).await;
+    assert_eq!(view.unanswered, None, "it answers, and has nothing new");
+
+    open.send(false).unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    publisher(&net)
+        .await
+        .broadcast_ledger_update(&c.updates[next])
+        .await
+        .unwrap();
+    view.refresh(&t).await;
+    assert!(view.unanswered.is_some(), "no answer passed for an empty one");
+    assert!(view.verified().is_some(), "what it had read stands");
+
+    open.send(true).unwrap();
+    let began = std::time::Instant::now();
+    while view.verified().unwrap().state.sequence < next as u64 {
+        assert!(began.elapsed().as_secs() < 60, "never read again");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        view.refresh(&t).await;
+    }
+    assert_eq!(view.unanswered, None);
+}
+
 /// A rotation is judged by the custody rows of a log longer than memory, of the ledger's own chain:
 /// what the whole log gives, without reading it all at each request. (A member took 79 s over a log
 /// of 3.3 GB, its operator waited 30.) So for a custodian with its quorum, and for one that has
@@ -1327,6 +1664,10 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
             assert!(!seats.is_empty());
             let seats: Vec<&Keypair> = seats.iter().collect();
             c.push(winner, ops[begin].clone(), 1150, &seats);
+            // whom it seated, of those staged
+            let l = deposits_core::chain::verified_ledger(&c.updates, &hex::encode(c.id)).unwrap();
+            let seated = |k: &&Keypair| l.state.quorum_members.iter().any(|m| m.pubkey == k.public_key());
+            let seats: Vec<&Keypair> = seats.into_iter().filter(seated).collect();
             c.push(winner, open(70), 1150, &seats);
         }
         let m = net.node(40 + u8::from(seated)).await;
@@ -1360,7 +1701,7 @@ async fn a_long_ledgers_rotation_is_judged_by_its_custody_rows() {
 /// newest price event's, which anyone can publish: the expiry came from it, or was "for ever".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_stranger_sets_the_height_a_wallet_signs_at() {
-    use deposits_wallet::wallet_cli::{clock, clock::Clock};
+    use deposits_wallet::wallet_cli::{clock, clock::Clock, quorum_still_sits};
     let net = TestNet::new(100).await;
     let c = funded(&net);
     publish_old(&net, &c.updates).await;
@@ -1393,6 +1734,17 @@ async fn no_stranger_sets_the_height_a_wallet_signs_at() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let at = clock(&w, &id(&c), &deposit(US)).await.unwrap();
     assert_eq!(at, Clock { tip: 60, op_expiry: expiry(60) });
+
+    // From the block its quorum's term ends at, nothing to pay is asked for either.
+    let end = end.unwrap();
+    for (height, sits) in [(end - 1, true), (end, false)] {
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        (operator.publish_ledger_advertisement(&ad(height)).await).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let asked = quorum_still_sits(&w, &id(&c), &deposit(US)).await;
+        assert_eq!(asked.is_ok(), sits, "{height}: {asked:?}");
+        assert!(sits || asked.unwrap_err().contains("seats a quorum again"));
+    }
 }
 
 /// Why the height matters: what was signed under a false one is refused today and taken later, by
@@ -1409,25 +1761,31 @@ fn an_expiry_far_off_is_a_payment_held_over_the_wallet() {
     assert!(expiry_window_refusal(&op, None, 100).is_none());
 }
 
-/// A lock that lapses in a few blocks is not revealed against, whatever height anyone names: the
-/// chain that shows the lock shows how late it is.
+/// The secret is kept from a lock the verified chain does not show, and from one whose time nobody but
+/// its operator vouches for ([`deposits_wallet::wallet_cli::clock::may_reveal`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lock_about_to_lapse_releases_no_preimage() {
-    let net = TestNet::new(100).await;
-    let c = funded(&net);
+async fn a_lock_without_time_left_releases_no_preimage() {
+    use deposits_wallet::wallet_cli::{may_reveal, may_reveal_by_hand};
     let m = members();
-    let mut late = c.clone();
-    late.push(&kp(OP), lock_until(1, 37), 32, &[&m[0], &m[1]]);
-    let mut early = c.clone();
-    early.push(&kp(OP), lock_until(1, 38), 32, &[&m[0], &m[1]]);
-    let t = |c: &Chain| {
-        let view = LedgerView::of(&id(c), &c.updates);
-        view.pending_lock(|t| view.lasts(t))
-    };
-    assert_eq!((t(&late), t(&early)), (None, Some([1; 32])));
-    publish_old(&net, &late.updates).await;
-    let w = wallet(&net).await;
-    assert!(watch_for_lock(&w, &id(&c), &hash(), deposit(US), AMOUNT, 0, 3).await.is_err());
+    for (timeout, in_time) in [(43, false), (44, true)] {
+        let net = TestNet::new(100).await;
+        let mut c = funded(&net);
+        c.push(&kp(OP), lock_until(1, timeout), 32, &[&m[0], &m[1]]);
+        publish_old(&net, &c.updates).await;
+        let w = wallet(&net).await;
+        let view = LedgerView::read(&w, &id(&c), None).await;
+        let now = Some(std::time::SystemTime::now());
+        match may_reveal(&w, &view, &[1; 32], now).await {
+            Ok(()) => assert!(in_time),
+            Err(why) => assert!(!in_time && why.contains("12 blocks are wanted"), "{why}"),
+        }
+        let why = may_reveal(&w, &view, &[1; 32], None).await.unwrap_err();
+        assert!(why.contains("--esplora"), "{why}");
+        let why = may_reveal(&w, &view, &[3; 32], now).await.unwrap_err();
+        assert!(why.contains("no such lock"), "{why}");
+        assert!(may_reveal_by_hand(&w, &id(&c), &[1; 32], false).await.is_err());
+        may_reveal_by_hand(&w, &id(&c), &[1; 32], true).await.unwrap();
+    }
 }
 
 /// A payment nobody answered for ends as one of paid or not paid, off the verified chain alone.
@@ -1444,7 +1802,11 @@ async fn what_became_of_a_payment() {
         at: 0,
         expiry: 100,
         what: String::new(),
+        held_until: Some(900),
         secret,
+        pays: None,
+        request: None,
+        plan: None,
     };
     let says = |c: &Chain| {
         let view = LedgerView::of(&id(c), &c.updates);
@@ -1482,6 +1844,53 @@ async fn what_became_of_a_payment() {
     assert!(matches!(says(&strangers), (Open(_), NotPaid(_))));
     push(&mut c, complete, 33);
     assert_eq!(says(&c), (Paid, Paid));
+    // An invoice ends by the number its operator gave the end, not the lock's.
+    for paid in [true, false] {
+        let mut c = base.clone();
+        let invoice = LedgerOperation::InvoiceLock {
+            deposit_id: deposit(PAYER),
+            amount: AMOUNT,
+            payment_id: hash_bytes(),
+            sequence_number: 0,
+            nonce: 1,
+            expiry: 100,
+            fee: Some(0),
+            witness: DescriptorWitness::new(),
+            timeout_height: None,
+            commitment: None,
+        };
+        let mut op = deposits_core::signing::sign_op(invoice, &kp(PAYER).secret_key()).unwrap();
+        let signed = match &mut op {
+            LedgerOperation::InvoiceLock { commitment, witness, .. } => {
+                *commitment = after(1_000_000, AMOUNT);
+                witness.clone()
+            }
+            _ => unreachable!(),
+        };
+        push(&mut c, op, 32);
+        assert!(matches!(says(&c), (Open(_), _)), "{:?}", says(&c));
+        let sequence_number = c.updates.len() as u64;
+        let end = match paid {
+            true => LedgerOperation::InvoiceFulfill {
+                deposit_id: deposit(PAYER),
+                amount: AMOUNT,
+                payment_id: hash_bytes(),
+                preimage: PREIMAGE,
+                sequence_number,
+                witness: signed,
+                commitment: after(1_000_000 - AMOUNT, 0),
+            },
+            false => LedgerOperation::InvoiceFail {
+                deposit_id: deposit(PAYER),
+                payment_id: hash_bytes(),
+                sequence_number,
+                commitment: after(1_000_000, 0),
+            },
+        };
+        push(&mut c, end, 33);
+        let (said, _) = says(&c);
+        assert!(if paid { said == Paid } else { matches!(said, NotPaid(_)) }, "{said:?}");
+    }
     // Nothing is said of a chain that could not be read.
     let unread = LedgerView::of(&id(&base), &base.updates[1..]);
     assert!(matches!(sent(true).outcome(&unread), Open(_)));
@@ -1500,7 +1909,11 @@ async fn a_payment_the_relays_do_not_show_is_not_called_unpaid() {
         at: 0,
         expiry: 100,
         what: String::new(),
+        held_until: None,
         secret: false,
+        pays: None,
+        request: None,
+        plan: None,
     };
     let net = TestNet::new(120).await;
     let mut c = funded(&net);
@@ -1516,7 +1929,8 @@ async fn a_payment_the_relays_do_not_show_is_not_called_unpaid() {
     let look = |nonce| {
         let (w, sent) = (&w, sent(&c, nonce));
         async move {
-            let view = LedgerView::read_custody(w, &sent.ledger).await;
+            let view = sent.view(w).await;
+            assert!(view.of_custody());
             assert_eq!(view.height(), 120, "{}", view.standing());
             sent.look(w, &view).await
         }
@@ -1530,4 +1944,1006 @@ async fn a_payment_the_relays_do_not_show_is_not_called_unpaid() {
     // One that is not there, where nothing is missing.
     let said = look(2).await;
     assert!(matches!(said, Outcome::NotPaid(_)), "{said:?}");
+}
+
+
+/// A custody reading holds a ledger's newest updates alone. A lock of our deposit with more than that
+/// after it is read apart, and the wallet does not sign a second one behind its hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custody_reading_sees_our_lock_under_newer_updates() {
+    use deposits_wallet::wallet_cli::sent::view_of;
+    let m = members();
+    let net = TestNet::new(100).await;
+    let mut c = funded(&net);
+    c.push(&kp(OP), lock(1), 32, &[&m[0], &m[1]]);
+    for n in 0..120u8 {
+        c.push(&kp(OP), open(100 + n), 33, &[&m[0], &m[1]]);
+    }
+    // dated in order, as they were written: the newest are the last
+    let p = publisher(&net).await;
+    let start = nostr_sdk::Timestamp::now().as_u64() - 3600;
+    for (i, u) in c.updates.iter().enumerate() {
+        p.broadcast_ledger_update_at(u, Some(start + i as u64)).await.unwrap();
+    }
+    let tip = c.updates.last().unwrap().clone();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !(p.fetch_ledger_updates_at_seq(&id(&c), tip.sequence_number).await)
+        .is_ok_and(|at| at.iter().any(|u| u.chain_hash() == tip.chain_hash()))
+    {
+        assert!(std::time::Instant::now() < end, "the relay never stored the tip");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let w = wallet(&net).await;
+    let (lid, script) = (id(&c), format!("sha256({})", hash()));
+    let bare = LedgerView::read_custody(&w, &lid).await;
+    assert!(bare.reaches(&hex::encode(tip.chain_hash())), "{}", bare.standing());
+    assert_eq!(bare.lock_behind(&deposit(PAYER), &script), None, "the newest it reads are past the lock");
+    let view = view_of(&w, &lid, &[hex::encode(deposit(PAYER))], 0).await;
+    assert!(view.of_custody());
+    assert_eq!(view.lock_behind(&deposit(PAYER), &script), Some([1; 32]), "{}", view.standing());
+    let held = deposits_wallet::wallet_cli::sent::held_for(&view, &[hex::encode(deposit(PAYER))], &hash());
+    assert!(held.is_some_and(|why| why.contains("holds money of ours")));
+}
+
+/// A wallet's process is killed (SIGKILL) after it signed a payment: before the request went out, or
+/// while it waits for the answer. Run again, it sends the request it had signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_killed_after_signing_signs_no_second_request() {
+    use deposits_wallet::wallet_cli::{derive_secret_key_at_index, payments};
+    use nostr_sdk::{Client, Filter, Keys, Kind, RelayPoolNotification as Heard};
+    if let Ok(args) = std::env::var(ALONE) {
+        let args: Vec<String> = serde_json::from_str(&args).unwrap();
+        payments::transfer_lock(&args).await.unwrap();
+        return;
+    }
+    let net = TestNet::new(100).await;
+    let (seed, regtest) = ("09".repeat(32), bitcoin::Network::Regtest);
+    let key = derive_secret_key_at_index(&[9; 32], regtest, 0).unwrap();
+    let ours = format!("pk({})", key.public_key(&bitcoin::secp256k1::Secp256k1::new()));
+    let from = deposits_core::types::compute_deposit_id(&ours);
+    let mut c = funded_at(&net, "bcrt1qkilled");
+    let mut op = open(1);
+    let LedgerOperation::DepositOpen { deposit_id, descriptor, .. } = &mut op else { unreachable!() };
+    (*deposit_id, *descriptor) = (from, ours.clone());
+    let m = members();
+    c.push(&kp(OP), op, 31, &[&m[0], &m[1]]);
+    publish_old(&net, &c.updates).await;
+    let lid = id(&c);
+
+    // The operator answers questions, and takes no lock until `takes`. `asked`: the locks it was sent.
+    let word = balance_word(&c, 0, 0);
+    let takes = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let by = crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()]).await.unwrap();
+    let client = Client::new(Keys::generate());
+    client.add_relay(&net.relay).await.unwrap();
+    client.connect().await;
+    let mut heard = client.notifications();
+    let requests = Filter::new().kind(Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST));
+    client.subscribe(vec![requests], None).await.unwrap();
+    let (takes2, asked2, lid2) = (takes.clone(), asked.clone(), lid.clone());
+    tokio::spawn(async move {
+        let mut done = std::collections::HashSet::new();
+        while let Ok(it) = heard.recv().await {
+            let Heard::Event { event, .. } = it else { continue };
+            if !done.insert(event.id) {
+                continue;
+            }
+            let action = event.tags.iter().find_map(|t| match t.as_slice() {
+                [k, v, ..] if k == "action" => Some(v.clone()),
+                _ => None,
+            });
+            let action = action.unwrap_or_default();
+            if action == "transfer_lock" {
+                asked2.lock().unwrap().push(serde_json::from_str(&event.content).unwrap());
+                if !takes2.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+            }
+            let said = Some(word.clone());
+            let _ = by.send_ledger_response(&event.id.to_hex(), &lid2, &action, true, said, None, None).await;
+        }
+        drop(client);
+    });
+
+    let (mut before_sending, mut after_sending) = (0, 0);
+    for round in 0..12u8 {
+        let dir = tempfile::tempdir().unwrap();
+        let record = serde_json::json!([{ "alias": "a", "ledger_id": lid, "descriptor": ours, "key_index": 0 }]);
+        std::fs::write(dir.path().join("deposits.json"), record.to_string()).unwrap();
+        let hash = hex::encode([round + 1; 32]);
+        let to = hex::encode(deposit(US));
+        let args = ["a", "5", "--to", &to, "--hash", &hash, "--timeout", "140", "--seed", &seed, "--network", "regtest",
+            "--data-dir", dir.path().to_str().unwrap(), "--relay", &net.relay];
+        let args = serde_json::to_string(&args).unwrap();
+        let run = || alone("wallet_verify_tests::a_wallet_killed_after_signing_signs_no_second_request", &args);
+        let file = dir.path().join("sent.jsonl");
+        let kept = || std::fs::read_to_string(&file).unwrap_or_default().matches("}\n").count();
+        let sent = || asked.lock().unwrap().iter().filter(|p| p.to_string().contains(&hash)).cloned().collect::<Vec<_>>();
+
+        takes.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut child = run().stderr(std::process::Stdio::null()).spawn().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while kept() == 0 {
+            assert!(std::time::Instant::now() < until && child.try_wait().unwrap().is_none(), "nothing was signed");
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(u64::from(round / 2).pow(4) * 400));
+        child.kill().unwrap(); // SIGKILL
+        assert!(!child.wait().unwrap().success());
+        pause(1100).await; // in the same second it would be the same event, which a node hears once
+        match sent().len() {
+            0 => before_sending += 1,
+            _ => after_sending += 1,
+        }
+
+        takes.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(run().status().unwrap().success(), "round {round}");
+        pause(100).await;
+        let all = sent();
+        assert!(!all.is_empty() && all.iter().all(|p| p == &all[0]), "round {round}: another request: {all:#?}");
+        assert_eq!(kept(), 1, "round {round}: signed once");
+    }
+    eprintln!("killed before sending {before_sending}, after {after_sending}");
+    assert!(before_sending > 0 && after_sending > 0, "{before_sending} {after_sending}");
+}
+
+/// The process is killed (SIGKILL) while it writes its list, over and over: each payment it went on to
+/// send is there. And a last row that a crash of the machine cut short, at whatever byte, costs no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_killed_while_it_writes_its_list_loses_nothing_it_sent() {
+    use deposits_wallet::wallet_cli::sent::{Sent, KEPT_IN};
+    const NAME: &str = "wallet_verify_tests::a_wallet_killed_while_it_writes_its_list_loses_nothing_it_sent";
+    let keep = |n: u64| {
+        let mut op = lock(1);
+        let LedgerOperation::TransferLock { nonce, .. } = &mut op else { unreachable!() };
+        *nonce = n;
+        let params = serde_json::json!({ "operation": "ab".repeat(400) });
+        Sent::keep_request("x", &op, "x".into(), "y", "transfer_lock", params, None).unwrap();
+    };
+    let nonces = || Sent::all().iter().map(|s| s.nonce).collect::<Vec<_>>();
+    if let Ok(word) = std::env::var(ALONE) {
+        let (what, dir) = word.split_once(' ').unwrap();
+        let dir = std::path::PathBuf::from(dir);
+        KEPT_IN.set(dir.clone()).unwrap();
+        match what {
+            // What was kept is told to the parent, as a request would be sent.
+            "write" => {
+                use std::io::Write;
+                let mut told = std::fs::File::create(dir.join("told")).unwrap();
+                for n in nonces().len() as u64.. {
+                    keep(n);
+                    told.write_all(&n.to_be_bytes()).unwrap();
+                }
+            }
+            "read" => {
+                let told = std::fs::read(dir.join("told")).unwrap();
+                let told = told.chunks_exact(8).map(|b| u64::from_be_bytes(b.try_into().unwrap()));
+                let had = nonces();
+                assert!(told.into_iter().all(|n| had.contains(&n)));
+            }
+            _ => {
+                (0..3).for_each(keep);
+                let file = dir.join("sent.jsonl");
+                let whole = std::fs::read(&file).unwrap();
+                let text = String::from_utf8(whole.clone()).unwrap();
+                let last = text.trim_end().rfind('\n').unwrap();
+                for cut in last..whole.len() {
+                    std::fs::write(&file, &whole[..cut]).unwrap();
+                    assert_eq!(nonces()[..2], [0, 1], "cut at {cut}");
+                    keep(7);
+                    let now = nonces();
+                    assert!(now.starts_with(&[0, 1]) && now.ends_with(&[7]), "cut at {cut}: {now:?}");
+                }
+            }
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let word = |what: &str| format!("{what} {}", dir.path().to_str().unwrap());
+    for round in 0..15u64 {
+        let _ = std::fs::remove_file(dir.path().join("told"));
+        let mut child = alone(NAME, &word("write")).spawn().unwrap();
+        while std::fs::metadata(dir.path().join("told")).map_or(0, |m| m.len()) < 8 {
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(round * 731));
+        child.kill().unwrap(); // SIGKILL
+        child.wait().unwrap();
+        assert!(alone(NAME, &word("read")).status().unwrap().success(), "round {round}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    assert!(alone(NAME, &format!("cut {}", dir.path().to_str().unwrap())).status().unwrap().success());
+}
+
+/// The seed of one directory is opened in a second: no key the first one used is handed out again. The
+/// relay is asked, since the second directory cannot know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_directory_of_a_seed_uses_no_key_again() {
+    use deposits_wallet::wallet_cli::{derive_secret_key_at_index, keys, parse_config};
+    // A process of its own: the first directory a wallet is given is its process's.
+    if std::env::var(ALONE).is_err() {
+        assert!(alone("wallet_verify_tests::another_directory_of_a_seed_uses_no_key_again", "").status().unwrap().success());
+        return;
+    }
+    let net = TestNet::new(100).await;
+    let mut c = funded(&net);
+    let m = members();
+    let dir = tempfile::tempdir().unwrap();
+    let args: Vec<String> = ["--seed", &"07".repeat(32), "--network", "regtest", "--data-dir", dir.path().to_str().unwrap()]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let config = parse_config(&args).unwrap();
+    let first = keys::first_of(config.network);
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    for n in [0, 1, 4] {
+        let key = derive_secret_key_at_index(&config.seed, config.network, first + n).unwrap();
+        let mut op = open(1);
+        let LedgerOperation::DepositOpen { deposit_id, descriptor, .. } = &mut op else { panic!() };
+        *descriptor = format!("pk({})", key.public_key(&secp));
+        *deposit_id = deposits_core::types::compute_deposit_id(descriptor);
+        c.push(&kp(OP), op, 31, &[&m[0], &m[1]]);
+    }
+    publish_old(&net, &c.updates).await;
+    let w = wallet(&net).await;
+    let next = async |known| keys::for_a_new_deposit(&w, &config, known).await.unwrap();
+    // It went on where it was; another directory used 4 meanwhile.
+    assert_eq!(next(Some(first + 2)).await, first + 5);
+    // Nothing kept, as after restoring: past all that was seen, and some for what was not.
+    assert_eq!(next(None).await, first + 5 + keys::UNSEEN);
+    // The number of a directory from before networks had keys of their own.
+    assert_eq!(next(Some(3)).await, first + 5);
+    assert_eq!(next(Some(first + 70)).await, first + 70);
+}
+
+/// One invoice was paid twice: the bridge said nothing, the user tried again, and the wallet signed a
+/// second lock behind the same hash, which the same preimage opens. Now the second try sends the first
+/// request again, until the ledger has returned the money.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_payment_hash_is_signed_for_once() {
+    use deposits_wallet::wallet_cli::{sent, WalletConfig};
+    let net = TestNet::new(100).await;
+    let dir = tempfile::tempdir().unwrap();
+    let _ = sent::KEPT_IN.set(dir.path().to_path_buf());
+    let w = wallet(&net).await;
+    let config = WalletConfig {
+        seed: [0; 32],
+        network: bitcoin::Network::Regtest,
+        data_dir: dir.path().to_path_buf(),
+        relays: vec![net.relay.clone()],
+        nostr_nsec: None,
+        subkey_account: None,
+        subkey_attestation: None,
+    };
+    let m = members();
+    let mut c = funded_at(&net, "bcrt1qonce");
+    publish_old(&net, &c.updates).await;
+    let (lid, hash) = (id(&c), hash());
+    let says = std::sync::Arc::new(std::sync::Mutex::new(Some(balance_word(&c, 1_000_000, 0))));
+    answers_balance(&net, &lid, says.clone()).await;
+    let earlier = || sent::earlier(&w, &config, &lid, &hash, "transfer_lock", None);
+    let params = serde_json::json!({ "transfer_id": hex::encode([1u8; 32]), "amount": AMOUNT,
+        "destination_deposit_id": hex::encode(deposit(US)) });
+
+    let turn = sent::Turn::take().await.unwrap();
+    assert!(earlier().await.unwrap().is_none());
+    // Another command that pays waits until this one has kept what it signed.
+    let other = tokio::spawn(async { sent::Turn::take().await.map(drop).is_ok() });
+    pause(600).await;
+    assert!(!other.is_finished(), "two commands at once both looked before either signed");
+    sent::Sent::keep_request(&lid, &lock_until(1, 40), "x".into(), &hash, "transfer_lock", params.clone(), None).unwrap();
+    drop(turn);
+    assert!(other.await.unwrap());
+
+    // Nobody answered: not on the ledger, and it may be yet.
+    let before = earlier().await.unwrap().expect("signed before");
+    // From the same deposit another can take its place, with its nonce and its expiry.
+    let instead = before.replaces(&lid, &deposit(PAYER)).unwrap();
+    assert_eq!((instead.nonce, instead.expiry, instead.transfer_id), (1, 100, Some([1; 32])));
+    assert!(before.replaces(&lid, &deposit(US)).is_none() && before.replaces("other", &deposit(PAYER)).is_none());
+    let pay = sent::earlier(&w, &config, &lid, &hash, "pay_invoice", Some(&deposit(PAYER))).await.unwrap();
+    assert!(pay.unwrap().asked("pay_invoice", "fee_msats").is_none());
+    let again = before.sent;
+    assert_eq!((again.nonce, &again.request), (1, &Some(("transfer_lock".into(), params))));
+    assert_eq!(again.locks(&deposit(US), AMOUNT), Ok([1; 32]));
+    assert!(again.locks(&deposit(US), AMOUNT + 1).is_err() && again.locks(&deposit(PAYER), AMOUNT).is_err());
+    // Nor by another way of paying the same invoice.
+    let why = sent::earlier(&w, &config, &lid, &hash, "pay_invoice", None).await.err().unwrap().to_string();
+    assert!(why.contains("not settled"), "{why}");
+
+    // Held by the ledger: still the same one.
+    let push = |c: &mut Chain, op, at| {
+        c.push(&kp(OP), op, at, &[&m[0], &m[1]]);
+        c.updates.last().unwrap().clone()
+    };
+    publish_old(&net, &[push(&mut c, lock_until(1, 40), 32)]).await;
+    let held = earlier().await.unwrap().unwrap();
+    assert!(held.sent.nonce == 1 && held.replaces(&lid, &deposit(PAYER)).is_none(), "nothing takes the place of one the ledger holds");
+    // A wallet that was restored has no list. The ledger has.
+    *says.lock().unwrap() = Some(balance_word(&c, 1_000_000, AMOUNT));
+    let file = dir.path().join("sent.jsonl");
+    let kept = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let record = serde_json::json!([{ "ledger_id": lid, "descriptor": descriptor(PAYER) }]);
+    std::fs::write(dir.path().join("deposits.json"), record.to_string()).unwrap();
+    let why = earlier().await.err().unwrap().to_string();
+    assert!(why.contains("holds money of ours") && why.contains("block 40"), "{why}");
+    // Returned: it may be signed anew, with a list or without.
+    let back = LedgerOperation::TransferFail {
+        transfer_id: [1; 32],
+        block_hash: [0; 32],
+        reason: 1,
+        commitment: after(1_000_000, 0),
+    };
+    let mut returned = c.clone();
+    let view = |c: &Chain| LedgerView::of(&lid, &c.updates);
+    let ours = [hex::encode(deposit(PAYER))];
+    push(&mut returned, back, 41);
+    assert_eq!(sent::held_for(&view(&returned), &ours, &hash), None);
+    assert!(matches!(again.settled(&view(&returned)), Some(sent::Outcome::NotPaid(_))));
+    assert_eq!(again.settled(&view(&c)), None);
+    // Paid: never again, with a list or without.
+    let complete = LedgerOperation::TransferComplete {
+        transfer_id: [1; 32],
+        script_witness: DescriptorWitness { stack: vec![PREIMAGE.to_vec()] },
+        commitment: after(1_000_000 - AMOUNT, 0),
+        dest_commitment: after(AMOUNT, 0),
+    };
+    publish_old(&net, &[push(&mut c, complete, 33)]).await;
+    *says.lock().unwrap() = Some(balance_word(&c, 1_000_000 - AMOUNT, 0));
+    for list in [false, true] {
+        if list {
+            std::fs::write(&file, &kept).unwrap();
+        }
+        let why = earlier().await.err().unwrap().to_string();
+        assert!(why.contains("paid already"), "{why}");
+    }
+}
+
+/// The operator of `lid`, who answers each balance question with what `says` holds; `None`: not at all.
+async fn answers_balance(net: &TestNet, lid: &str, says: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>) {
+    use nostr_sdk::{Client, Filter, Keys, Kind, RelayPoolNotification as Heard};
+    let by = crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()]).await.unwrap();
+    let client = Client::new(Keys::generate());
+    client.add_relay(&net.relay).await.unwrap();
+    client.connect().await;
+    let asked = Filter::new().kind(Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST));
+    let mut heard = client.notifications();
+    client.subscribe(vec![asked], None).await.unwrap();
+    let lid = lid.to_string();
+    tokio::spawn(async move {
+        let mut done = std::collections::HashSet::new();
+        while let Ok(it) = heard.recv().await {
+            let Heard::Event { event, .. } = it else { continue };
+            let Some(word) = says.lock().unwrap().clone() else { continue };
+            if done.insert(event.id) {
+                let id = event.id.to_hex();
+                let _ = by.send_ledger_response(&id, &lid, "balance_query", true, Some(word), None, None).await;
+            }
+        }
+        drop(client);
+    });
+}
+
+/// What an operator whose chain is `c` says of the payer's deposit.
+fn balance_word(c: &Chain, balance: u64, locked: u64) -> serde_json::Value {
+    let last = c.updates.last().unwrap();
+    serde_json::json!({ "balance_msats": balance, "locked_msats": locked,
+        "sequence": last.sequence_number, "chain_hash": hex::encode(last.chain_hash()) })
+}
+
+/// A wallet restored from its seed has no list of what it signed, and its relay can serve a chain that
+/// ends before its lock (run against a node on 2026-12-17: two locks behind one hash). The operator says
+/// how far its chain goes, and whatever anybody says, the second request has the nonce of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_without_its_list_is_not_fooled_by_a_chain_cut_short() {
+    use deposits_wallet::wallet_cli::sent::{current_view, fresh_nonce, nonce_for, Paying};
+    let net = TestNet::new(100).await;
+    let w = wallet(&net).await;
+    let before = funded_at(&net, "bcrt1qcut");
+    publish_old(&net, &before.updates).await;
+    let lid = id(&before);
+    let says = std::sync::Arc::new(std::sync::Mutex::new(Some(balance_word(&before, 1_000_000, 0))));
+    answers_balance(&net, &lid, says.clone()).await;
+
+    let key = kp(PAYER).secret_key();
+    let from = [hex::encode(deposit(PAYER))];
+    let the_hash = hash();
+    let regtest = bitcoin::Network::Regtest;
+    let payer = deposit(PAYER);
+    let nonce = || fresh_nonce(&w, regtest, &lid, &payer, &key, Paying::Hash(&the_hash), false);
+    let nth = |n| nonce_for(&key, regtest, &before.id, &format!("hash {the_hash}"), n);
+    assert_eq!(nonce().await, Ok(nth(0)));
+    assert_eq!(nonce().await, Ok(nth(0)), "signed again without a list: the same nonce");
+
+    // The lock is on the ledger, and the relay does not show it.
+    let m = members();
+    let mut c = before.clone();
+    let mut lock = lock_until(1, 40);
+    let LedgerOperation::TransferLock { nonce: n, .. } = &mut lock else { unreachable!() };
+    *n = nth(0);
+    let mut lock = deposits_core::signing::sign_op(lock, &key).unwrap();
+    let LedgerOperation::TransferLock { commitment, .. } = &mut lock else { unreachable!() };
+    *commitment = after(1_000_000, AMOUNT);
+    c.push(&kp(OP), lock, 32, &[&m[0], &m[1]]);
+    let word = balance_word(&c, 1_000_000, AMOUNT);
+    *says.lock().unwrap() = Some(word.clone());
+    let why = nonce().await.unwrap_err();
+    assert!(why.contains("its operator has another end"), "{why}");
+    // An operator that names no update yet: by what the deposit holds.
+    let mut old = word.clone();
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("sequence");
+    fields.remove("chain_hash");
+    *says.lock().unwrap() = Some(old.clone());
+    assert!(current_view(&w, &lid, &from).await.err().unwrap().contains("nothing sent"));
+    // One that says nothing.
+    *says.lock().unwrap() = None;
+    assert!(nonce().await.unwrap_err().contains("does not say how far"));
+
+    // The relay shows it all. While the lock stands `earlier` refuses; once it is returned the next
+    // nonce is free.
+    let back = LedgerOperation::TransferFail {
+        transfer_id: [1; 32],
+        block_hash: [0; 32],
+        reason: 1,
+        commitment: after(1_000_000, 0),
+    };
+    publish_old(&net, &[c.updates.last().unwrap().clone()]).await;
+    *says.lock().unwrap() = Some(old);
+    // A custody reading has no balances to set against it: refused. (The whole chain takes it: the
+    // wallet's tests on wallet-key-per-ledger.)
+    let why = current_view(&w, &lid, &from).await.err().unwrap();
+    assert!(why.contains("names no update"), "{why}");
+    c.push(&kp(OP), back, 41, &[&m[0], &m[1]]);
+    *says.lock().unwrap() = Some(balance_word(&c, 1_000_000, 0));
+    publish_old(&net, &[c.updates.last().unwrap().clone()]).await;
+    assert_eq!(nonce().await, Ok(nth(1)));
+}
+
+/// Anyone can publish an advertisement under a ledger's tag. One that says the ledger can do what it
+/// cannot had a wallet choose a lock its operator does not open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_operators_own_advertisement_counts() {
+    use deposits_wallet::wallet_cli::{ledger_named, operator_ad};
+    let net = TestNet::new(100).await;
+    let c = funded(&net);
+    let lid = id(&c);
+    let ad = |by: &Keypair, fee: u32, lock: &str| -> crate::nostr::LedgerAdvertisement {
+        serde_json::from_value(serde_json::json!({
+            "ledger_id": lid, "operator_pubkey": by.public_key().to_string(), "network": "regtest",
+            "reserves_address": "", "annual_fee_bps": fee, "deposit_fee_bps": 0, "withdrawal_fee_bps": 0,
+            "invoice_fee_bps": 0, "fee_period_blocks": 0, "min_deposit_msats": 0, "max_deposit_msats": 0,
+            "reserves_amount_msats": 0, "capabilities": { "obligations": [lock] },
+        }))
+        .unwrap()
+    };
+    let w = wallet(&net).await;
+    let (stranger, operator) = (kp(66), kp(OP));
+    transport(&net, &stranger).await.publish_ledger_advertisement(&ad(&stranger, 9, "pointlock")).await.unwrap();
+    // Unverified: nobody is known to be its operator.
+    assert!(operator_ad(&w, &lid).await.unwrap().is_none());
+    publish_old(&net, &c.updates).await;
+    let w = wallet(&net).await;
+    assert!(operator_ad(&w, &lid).await.unwrap().is_none());
+    transport(&net, &operator).await.publish_ledger_advertisement(&ad(&operator, 1, "hashlock")).await.unwrap();
+    pause(1100).await;
+    transport(&net, &stranger).await.publish_ledger_advertisement(&ad(&stranger, 8, "pointlock")).await.unwrap();
+    let w = wallet(&net).await;
+    let theirs = operator_ad(&w, &lid).await.unwrap().unwrap();
+    assert_eq!((theirs.annual_fee_bps, theirs.capabilities.supports_obligation("pointlock")), (1, false));
+    // Nor is a beginning of an id settled by whoever advertises one that begins the same.
+    assert_eq!(ledger_named(&w, "regtest", &lid[..8]).await.unwrap(), lid);
+    let mut twin = ad(&stranger, 0, "");
+    twin.ledger_id = format!("{}{}", &lid[..8], "0".repeat(56));
+    transport(&net, &stranger).await.publish_ledger_advertisement(&twin).await.unwrap();
+    let why = ledger_named(&w, "regtest", &lid[..8]).await.unwrap_err().to_string();
+    assert!(why.contains("More than one ledger's id starts with"), "{why}");
+}
+
+/// `c` with deposits opened up to `n` updates, each cosigned.
+fn longer(mut c: Chain, n: usize) -> Chain {
+    let m = members();
+    let all: Vec<&Keypair> = m.iter().collect();
+    while c.updates.len() < n {
+        c.push(&kp(OP), open(100 + c.updates.len() as u8), 31, &all);
+    }
+    c
+}
+
+fn tip(view: &LedgerView) -> Option<[u8; 32]> {
+    view.last().map(|u| u.chain_hash())
+}
+
+fn kept_file(dir: &tempfile::TempDir, c: &Chain, what: &str) -> std::path::PathBuf {
+    dir.path().join("chains").join(format!("{}.{what}", id(c)))
+}
+
+/// A reader that starts again goes on from what it kept, and what it says is what one says that
+/// reads everything: its tip, its state, and the locks and credits of updates it has let go of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_goes_on_from_what_was_kept() {
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let mut c = funded(&net);
+    let m = members();
+    let all: Vec<&Keypair> = m.iter().collect();
+    c.push(&kp(OP), lock(1), 31, &all);
+    let locked = c.updates.len();
+    let c = longer(c, locked + 12);
+    publish_old(&net, &c.updates[..locked + 8]).await;
+    let LedgerOperation::TransferLock { completion_script, transfer_id, .. } = lock(1) else { panic!() };
+    let read = async || LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    let same = |view: &LedgerView, n: usize| {
+        let whole = deposits_core::chain::verified_ledger(&c.updates[..n], &id(&c)).unwrap();
+        assert_eq!(view.verified().unwrap().state, whole.state, "{}", view.standing());
+        assert!(view.verified().unwrap().history.len() < 5);
+        assert_eq!(view.lock_behind(&deposit(PAYER), &completion_script), Some(transfer_id));
+        assert_eq!(view.lock_behind(&deposit(US), &completion_script), None);
+        assert!(view.credited(&[3; 32]) && !view.credited(&[4; 32]));
+        assert_eq!(view.ended(&transfer_id), None);
+        let all = view.updates_where(|_| true).unwrap();
+        let all: Vec<_> = all.into_iter().map(|(u, _)| u).collect();
+        assert_eq!(hexes(&all), hexes(&c.updates[..n]));
+    };
+    same(&read().await, locked + 8);
+    let state = std::fs::read(kept_file(&dir, &c, "state")).unwrap();
+    same(&read().await, locked + 8);
+    publish_old(&net, &c.updates[locked + 8..]).await;
+    same(&read().await, c.updates.len());
+
+    // Files that do not fit together, or were judged by other rules, are judged anew.
+    let file = |what| kept_file(&dir, &c, what);
+    let older = String::from_utf8(state.clone()).unwrap();
+    let judges = format!("\"{}\"", deposits_wallet::wallet_cli::kept::JUDGES);
+    assert!(older.contains(&judges));
+    let balance = older.replace("\"balance\":1000000", "\"balance\":9000000");
+    assert_ne!(balance, older);
+    let spoil: [(&str, &str, Vec<u8>); 5] = [
+        ("by other rules", "state", balance.replace(&judges, "\"0.0/0\"").into_bytes()),
+        ("no JSON", "state", state[..state.len() / 2].to_vec()),
+        ("cut short", "settled", std::fs::read(file("settled")).unwrap()[..100].to_vec()),
+        ("another's", "settled", vec![7; std::fs::read(file("settled")).unwrap().len()]),
+        // (what follows the last line is read off the relay again)
+        ("a line cut", "log", {
+            let log = std::fs::read(file("log")).unwrap();
+            log[..log.len() - 40].to_vec()
+        }),
+    ];
+    for (what, name, bytes) in spoil {
+        std::fs::write(file(name), bytes).unwrap();
+        if name == "log" {
+            std::fs::remove_file(file("at")).unwrap();
+        }
+        println!("{what}");
+        same(&read().await, c.updates.len());
+        same(&read().await, c.updates.len());
+    }
+    // an older state than the rest: the log has what came since
+    std::fs::write(file("state"), state).unwrap();
+    same(&read().await, c.updates.len());
+}
+
+/// What was kept past the settled state is judged again at each start: an update nobody cosigned, put
+/// on the tip there, is not the ledger's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_tip_nobody_cosigned_is_not_gone_on_from() {
+    use deposits_core::TlvEncode;
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let c = longer(funded(&net), 14);
+    publish_old(&net, &c.updates).await;
+    let read = async || LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    assert_eq!(tip(&read().await), c.updates.last().map(|u| u.chain_hash()));
+    let mut alone = c.clone();
+    alone.push(&kp(OP), open(90), 31, &[]);
+    let file = kept_file(&dir, &c, "state");
+    let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let after = state["reader"]["after"].as_array_mut().unwrap();
+    after.push(serde_json::to_value(alone.updates.last().unwrap().tlv_encode()).unwrap());
+    std::fs::write(&file, state.to_string()).unwrap();
+    assert_eq!(tip(&read().await), c.updates.last().map(|u| u.chain_hash()));
+}
+
+/// The relay has another chain than the one kept (here the operator wrote its ledger anew from before
+/// its first quorum, and the relay lost the rest): the kept state goes, and the whole is judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_tip_the_relay_does_not_have_is_read_again() {
+    let net = TestNet::new(100).await;
+    let dir = tempfile::tempdir().unwrap();
+    // updates no quorum has to cosign
+    let mut base = ledger(&net, &members(), 1);
+    base.updates.truncate(1);
+    let (mut ours, mut theirs) = (base.clone(), base);
+    let seat = |c: &Chain, n: u8| super::acquisition_tests::add(c, &kp(OP), &kp(n), &"ab".repeat(32), None);
+    for n in 0..8 {
+        let op = seat(&ours, 10 + n);
+        ours.push(&kp(OP), op, 30, &[]);
+    }
+    for n in 0..9 {
+        let op = seat(&theirs, 30 + n);
+        theirs.push(&kp(OP), op, 30, &[]);
+    }
+    publish_old(&net, &ours.updates).await;
+    let view = LedgerView::read_keeping(&publisher(&net).await, &id(&ours), Some(dir.path()), 2).await;
+    assert_eq!(tip(&view), ours.updates.last().map(|u| u.chain_hash()));
+    assert!(kept_file(&dir, &ours, "state").exists());
+    let other = TestNet::new(100).await;
+    publish_old(&other, &theirs.updates).await;
+    // (dated long ago, so that only asking for the tip finds it out)
+    let view = LedgerView::read_keeping(&publisher(&other).await, &id(&ours), Some(dir.path()), 2).await;
+    assert_eq!(tip(&view), theirs.updates.last().map(|u| u.chain_hash()), "{}", view.standing());
+}
+
+/// The relay lacks an update in the middle of a ledger (signet's: two of ledger D, 2026-12-17). The
+/// reader says where it stops and that the ledger goes on; a courier takes nothing it does not see
+/// there for absent; and neither what comes after the gap nor a next start has it read everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gap_on_the_relay_is_said_and_asked_for_alone() {
+    use deposits_wallet::forward::{LockOutcome, Views};
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), std::sync::Arc::new(publisher(&net).await));
+    let mut c = longer(funded(&net), 14);
+    let gap = c.updates.len();
+    let m = members();
+    let all: Vec<&Keypair> = m.iter().collect();
+    c.push(&kp(OP), lock(1), 31, &all);
+    let c = longer(c, gap + 8);
+    let LedgerOperation::TransferLock { completion_script, transfer_id, .. } = lock(1) else { panic!() };
+    let without: Vec<_> = c.updates.iter().filter(|u| u.sequence_number as usize != gap).cloned().collect();
+    publish_old(&net, &without[..gap + 3]).await;
+
+    let mut view = LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    let says = |view: &LedgerView, to: usize| {
+        let want = format!("verified through seq {}, but it goes on to {to} at least: the relay lacks seq {gap}", gap - 1);
+        assert_eq!(view.standing(), want);
+        assert_eq!(view.goes_on(), Some(to as u64));
+    };
+    says(&view, gap + 3);
+    let views = Views::read(&w, &[id(&c)], dir.path()).await;
+    assert_eq!(views.outcome(&id(&c), &transfer_id).await, LockOutcome::Unread);
+    assert!(views.own_lock(&id(&c), &deposit(PAYER), &completion_script).await.is_err());
+    assert_eq!(views.available(&id(&c), &deposit(PAYER)).await, None);
+
+    for u in &c.updates[gap + 4..] {
+        w.broadcast_ledger_update(u).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let walked = view.judged();
+    view.refresh(&w).await;
+    says(&view, c.updates.len() - 1);
+    let mut again = LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    says(&again, c.updates.len() - 1);
+    assert_eq!(view.judged(), walked);
+
+    // its operator publishes the one again
+    publish_old(&net, &c.updates[gap..=gap]).await;
+    again.ask_again_now();
+    again.refresh(&w).await;
+    assert_eq!(again.standing(), format!("verified through seq {}", c.updates.len() - 1));
+    let views = Views::read(&w, &[id(&c)], dir.path()).await;
+    assert_eq!(views.outcome(&id(&c), &transfer_id).await, LockOutcome::Pending);
+    // An update far past the tip on one that nobody has seen. A stranger's, or one by a member alone,
+    // is no gap; its operator's is.
+    let far = |by: &Keypair| {
+        let mut l = c.clone();
+        l.push(by, open(91), 31, &[]);
+        l.updates.last_mut().unwrap().sequence_number += 50;
+        l.push(by, open(92), 31, &[]);
+        l.updates.pop().unwrap()
+    };
+    let end = c.updates.len() as u64 + 50;
+    for (by, goes_on) in [(&kp(66), None), (&m[0], None), (&kp(OP), Some(end + 1))] {
+        w.broadcast_ledger_update(&far(by)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        again.ask_again_now();
+        again.refresh(&w).await;
+        let log = std::fs::read_to_string(kept_file(&dir, &c, "log")).unwrap();
+        let line = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, deposits_core::TlvEncode::tlv_encode(&far(by)));
+        assert!(log.contains(&line), "it was read");
+        assert_eq!(again.goes_on(), goes_on);
+    }
+    // A lock that was pending before the gap may have ended in it: nothing is paid against it.
+    let views = Views::read(&w, &[id(&c)], dir.path()).await;
+    assert_eq!(views.available(&id(&c), &deposit(PAYER)).await, None);
+    assert_eq!(views.pending_to(&id(&c), &deposit(US)).await.len(), 0);
+    assert_eq!(views.outcome(&id(&c), &transfer_id).await, LockOutcome::Unread);
+}
+
+/// Two programs on one directory (a swap maker, and a wallet command) write to the same log. A state
+/// one of them keeps does not say that it read the other's lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_programs_on_one_directory_lose_nothing() {
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let c = longer(funded(&net), 24);
+    let n = c.updates.len();
+    let read = async || LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 5).await;
+    publish_old(&net, &c.updates[..n - 14]).await;
+    let mut maker = read().await;
+    // another program reads what the relay then has, and the relay loses some of that
+    let other = TestNet::new(100).await;
+    publish_old(&other, &c.updates[..n - 8]).await;
+    let o = publisher(&other).await;
+    LedgerView::read_keeping(&o, &id(&c), Some(dir.path()), 5).await;
+    for u in &c.updates[n - 8..] {
+        w.broadcast_ledger_update(u).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for _ in 0..3 {
+        maker.ask_again_now();
+        maker.refresh(&w).await;
+    }
+    assert_eq!(maker.goes_on(), Some(n as u64 - 1), "{}", maker.standing());
+    assert_eq!(tip(&read().await), c.updates.last().map(|u| u.chain_hash()));
+}
+
+/// A first read brings more than is held in memory: it goes to the log as it comes, newest first, and
+/// is judged from there in order. What a relay gives twice is in it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_first_read_goes_through_the_log() {
+    let net = TestNet::new(100).await;
+    let (dir, w) = (tempfile::tempdir().unwrap(), publisher(&net).await);
+    let c = longer(funded(&net), 40);
+    let gap = 30;
+    let without: Vec<_> = c.updates.iter().filter(|u| u.sequence_number != gap).cloned().collect();
+    publish_old(&net, &without).await;
+    let lines = || {
+        let log = std::fs::read_to_string(kept_file(&dir, &c, "log")).unwrap();
+        log.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    let mut view = LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    assert_eq!(view.goes_on(), Some(39));
+    assert_eq!(view.last().unwrap().sequence_number, gap - 1);
+    assert_eq!(lines().len(), without.len());
+    // the same once more, and the one that was missing
+    std::fs::remove_file(kept_file(&dir, &c, "at")).unwrap();
+    publish_old(&net, &c.updates).await;
+    view = LedgerView::read_keeping(&w, &id(&c), Some(dir.path()), 2).await;
+    assert_eq!(view.standing(), "verified through seq 39");
+    assert_eq!(lines().len(), c.updates.len());
+    let whole = deposits_core::chain::verified_ledger(&c.updates, &id(&c)).unwrap();
+    assert_eq!(view.verified().unwrap().state, whole.state);
+}
+
+/// What a first read of a long ledger off a relay takes, and whether the others wait for it. Two
+/// processes, so that each one's memory is its own: `ROLE=relay RECORDED=<updates in base64, one a
+/// line> TAKE=.. ADDR=127.0.0.1:port cargo test --release -p deposits-node --lib
+/// recorded_first_read -- --ignored --nocapture`, then `ROLE=reader ADDR=.. LEDGERS=<long>,<short>
+/// KEEP=<a directory>`. The relay gives the first 2,000 updates of the second file as the short one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn recorded_first_read() {
+    let var = |k: &str| std::env::var(k).unwrap();
+    let addr = var("ADDR");
+    if var("ROLE") == "relay" {
+        let files = var("RECORDED");
+        let take: usize = var("TAKE").parse().unwrap();
+        let mut ledgers = std::collections::HashMap::new();
+        for (path, take) in files.split(',').zip([take, 2000]) {
+            let (id, events) = recorded_events(path, take);
+            println!("{id}: {} updates", events.len());
+            ledgers.insert(id[..deposits_nostr::ledger_tag(&id).len()].to_string(), events);
+        }
+        println!("serving");
+        return serve_recorded(&addr, std::sync::Arc::new(ledgers)).await;
+    }
+    use deposits_wallet::forward::{LockOutcome, Views};
+    let dir = std::path::PathBuf::from(var("KEEP"));
+    let ids: Vec<String> = var("LEDGERS").split(',').map(str::to_string).collect();
+    let t = crate::nostr::NostrTransport::new(kp(9).secret_key(), vec![format!("ws://{addr}")]);
+    let t = std::sync::Arc::new(t.await.unwrap());
+    let began = std::time::Instant::now();
+    let memory = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let lines = status.lines().filter(|l| l.starts_with("VmHWM") || l.starts_with("VmRSS"));
+        lines.map(|l| l.replace('\t', " ")).collect::<Vec<_>>().join(", ")
+    };
+    let views = Views::read(&t, &ids, &dir).await;
+    println!("the courier serves after {:?}", began.elapsed());
+    let mut open = ids.clone();
+    while !open.is_empty() {
+        let mut still = vec![];
+        for id in open {
+            if views.outcome(&id, &[7; 32]).await == LockOutcome::Unread && views.operator(&id).await.is_none() {
+                still.push(id);
+            } else {
+                println!("{}: read after {:?}; {}", &id[..8], began.elapsed(), memory());
+            }
+        }
+        open = still;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let now = std::time::Instant::now();
+    views.refresh(&t, &ids[0]).await;
+    println!("one more refresh: {:?}", now.elapsed());
+}
+
+/// The updates in `path` as a relay's events, oldest first, and their ledger.
+fn recorded_events(path: &str, take: usize) -> (String, Vec<(u64, String, String)>) {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use deposits_core::TlvDecode;
+    use nostr_sdk::{EventBuilder, JsonUtil, Kind, Tag, TagKind};
+    use std::io::BufRead;
+    let lines = std::io::BufReader::new(std::fs::File::open(path).unwrap()).lines();
+    let lines = lines.map(|l| l.unwrap().trim_matches(['[', ']', ',', '"', ' ']).to_string());
+    let lines: Vec<String> = lines.filter(|l| !l.is_empty()).take(take).collect();
+    let update = |l: &String| SignedLedgerUpdate::tlv_decode(&BASE64.decode(l).unwrap()).unwrap();
+    let id = update(&lines[0]).ledger_id_hex();
+    let keys = nostr_sdk::Keys::generate();
+    let first = nostr_sdk::Timestamp::now().as_u64() - lines.len() as u64 - 1000;
+    let event = |(i, l): (usize, &String)| {
+        let seq = update(l).sequence_number.to_string();
+        let at = first + i as u64;
+        let tags = [
+            Tag::custom(TagKind::SingleLetter(deposits_nostr::TAG_LEDGER_ID), [deposits_nostr::ledger_tag(&id)]),
+            Tag::custom(TagKind::SingleLetter(deposits_nostr::TAG_SEQUENCE), [seq.clone()]),
+        ];
+        let e = EventBuilder::new(Kind::Custom(deposits_nostr::KIND_LEDGER_UPDATE), l.as_str())
+            .tags(tags)
+            .custom_created_at(nostr_sdk::Timestamp::from(at));
+        (at, seq, e.sign_with_keys(&keys).unwrap().as_json())
+    };
+    let events = std::thread::scope(|s| {
+        let size = lines.len().div_ceil(16);
+        let parts = lines.chunks(size).enumerate().map(|(n, part)| {
+            let event = &event;
+            s.spawn(move || part.iter().enumerate().map(|(i, l)| event((n * size + i, l))).collect::<Vec<_>>())
+        });
+        let parts: Vec<_> = parts.collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    (id, events)
+}
+
+/// A relay of those events: at most 500 an answer, by `#d`, and by `#n` or `since` and `until`. What
+/// is published to it is found by `#n`.
+async fn serve_recorded(
+    addr: &str,
+    ledgers: std::sync::Arc<std::collections::HashMap<String, Vec<(u64, String, String)>>>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Ws;
+    // where each sequence is, and what was published since
+    let mut places: std::collections::HashMap<(&str, &str), Vec<usize>> = Default::default();
+    for (id, events) in ledgers.iter() {
+        for (i, e) in events.iter().enumerate() {
+            places.entry((id, &e.1)).or_default().push(i);
+        }
+    }
+    let places: std::collections::HashMap<(String, String), Vec<usize>> = places
+        .into_iter()
+        .map(|((id, seq), at)| ((id.to_string(), seq.to_string()), at))
+        .collect();
+    let places = std::sync::Arc::new(places);
+    let later = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    while let Ok((tcp, _)) = listener.accept().await {
+        let (ledgers, places, later) = (ledgers.clone(), places.clone(), later.clone());
+        tokio::spawn(async move {
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+            while let Some(Ok(m)) = ws.next().await {
+                let Ws::Text(text) = m else { continue };
+                let m: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                if m[0] == "EVENT" {
+                    println!("took {}", m[1]["tags"]);
+                    let ok = format!("[\"OK\",{},true,\"\"]", m[1]["id"]);
+                    later.lock().unwrap().push(m[1].clone());
+                    if ws.send(Ws::Text(ok.into())).await.is_err() {
+                        return;
+                    }
+                }
+                if m[0] != "REQ" {
+                    continue;
+                }
+                for f in &m.as_array().unwrap()[2..] {
+                    let Some(events) = f["#d"][0].as_str().and_then(|d| ledgers.get(d)) else { continue };
+                    let from = events.partition_point(|e| e.0 < f["since"].as_u64().unwrap_or(0));
+                    let to = events.partition_point(|e| e.0 <= f["until"].as_u64().unwrap_or(u64::MAX));
+                    let most = f["limit"].as_u64().unwrap_or(500).min(500) as usize;
+                    let wanted: Vec<String> = if let Some(seqs) = f["#n"].as_array() {
+                        let d = f["#d"][0].as_str().unwrap().to_string();
+                        let seqs: Vec<String> = seqs.iter().map(|n| n.as_str().unwrap().into()).collect();
+                        let at = seqs.iter().filter_map(|n| places.get(&(d.clone(), n.clone())));
+                        let old = at.flatten().map(|i| events[*i].2.clone());
+                        let later = later.lock().unwrap();
+                        let of = |e: &&serde_json::Value| {
+                            let tag = |k: &str| e["tags"].as_array().unwrap().iter().find(|t| t[0] == k).map(|t| t[1].clone());
+                            tag("d") == Some(d.clone().into()) && tag("n").is_some_and(|n| seqs.iter().any(|s| n == s.as_str()))
+                        };
+                        old.chain(later.iter().filter(of).map(|e| e.to_string())).take(most).collect()
+                    } else {
+                        let newest = events[from..to.max(from)].iter().rev().take(most);
+                        newest.map(|e| e.2.clone()).collect()
+                    };
+                    for e in wanted {
+                        let m = format!("[\"EVENT\",{},{}]", m[1], e);
+                        if ws.feed(Ws::Text(m.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let eose = format!("[\"EOSE\",{}]", m[1]);
+                if ws.send(Ws::Text(eose.into())).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// Every copy of `u` with the parity bytes of some of its cosigners' keys flipped that verifies.
+fn cosigner_copies(u: &SignedLedgerUpdate) -> Vec<SignedLedgerUpdate> {
+    let flipped = (1..1u32 << u.cosignatures.len()).map(|which| {
+        let mut c = u.clone();
+        for (i, s) in c.cosignatures.iter_mut().enumerate() {
+            if which & (1 << i) != 0 {
+                let mut k = s.cosigner_pubkey.serialize();
+                k[0] ^= 1;
+                s.cosigner_pubkey = bitcoin::secp256k1::PublicKey::from_slice(&k).unwrap();
+            }
+        }
+        c
+    });
+    flipped
+        .filter(|c| c.verify_authentic().is_ok() && c.chain_hash() == u.chain_hash())
+        .collect()
+}
+
+/// Anybody can copy a ledger's updates with cosigners' parity bytes flipped: the copies have their
+/// updates' hashes and verify. They are no branches: a walk judges each update once however many
+/// there are, and a reader that has the update neither walks again for a copy, nor gives up what it
+/// kept, nor keeps the copy, nor takes one for the update when it comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_of_a_ledgers_updates_cost_a_reader_nothing() {
+    use deposits_core::chain::Reader;
+    let net = TestNet::new(100).await;
+    // keys of one prefix keep their order when all are flipped
+    let of_one = (10..200).map(kp).filter(|k| k.public_key().serialize()[0] == 2);
+    let m: Vec<Keypair> = of_one.take(3).collect();
+    let mut c = ledger(&net, &[m[0], m[1], m[2]], 1);
+    for n in 0..140 {
+        c.push(&kp(OP), open(100 + n), 31, &m.iter().collect::<Vec<_>>());
+    }
+    let copies: Vec<_> = c.updates.iter().flat_map(cosigner_copies).collect();
+    assert!(copies.len() >= 140, "{}", copies.len());
+    let whole = deposits_core::chain::verified_ledger(&c.updates, &id(&c)).unwrap();
+    let same = |r: &Reader| {
+        let l = r.ledger().as_ref().unwrap();
+        assert_eq!(l.state, whole.state);
+        let kept = &c.updates[r.settled()..];
+        assert_eq!(hexes(&l.history), hexes(kept));
+    };
+    let timed = |all: Vec<SignedLedgerUpdate>| {
+        let (mut r, began) = (Reader::new(&id(&c)), std::time::Instant::now());
+        r.take(all);
+        same(&r);
+        (began.elapsed(), r.judged)
+    };
+    let alone = timed(c.updates.clone());
+    let with = timed([copies.clone(), c.updates.clone()].concat());
+    println!("{} updates: {alone:?}; with {} copies before them: {with:?}", c.updates.len(), copies.len());
+    assert!(with.0 < alone.0 * 10 + std::time::Duration::from_secs(2));
+    // one by one, each copy before its update
+    let mut r = Reader::new(&id(&c)).keep_newest(10);
+    for u in &c.updates {
+        for u in cosigner_copies(u).into_iter().chain([u.clone()]) {
+            assert!(!r.take(vec![u]).whole);
+        }
+    }
+    same(&r);
+    assert!(r.settled() > 100 && r.judged <= 1, "{}", r.judged);
+    // and against what is kept, from below it to its tip
+    let hashes = c.updates[..r.settled()].iter().map(|u| u.chain_hash()).collect();
+    let mut r = Reader::resume(&id(&c), 10, r.kept().unwrap(), hashes).unwrap();
+    let judged = r.judged;
+    for copy in copies {
+        let taken = r.take(vec![copy]);
+        assert!(!taken.whole && !taken.reread);
+        assert_eq!(taken.keep.len(), 0, "the log would grow with every copy");
+    }
+    assert_eq!((r.judged, r.goes_on()), (judged, None));
+    same(&r);
 }

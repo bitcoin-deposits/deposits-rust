@@ -99,7 +99,11 @@ impl Node {
         let amount_msat = match request.params.get("amount_msats").and_then(|v| v.as_u64()) {
             Some(m) => m,
             None => match request.params.get("amount_sats").and_then(|v| v.as_u64()) {
-                Some(s) => s * 1000,
+                // a release build wraps: the asker would get an invoice for some small rest
+                Some(s) => match s.checked_mul(1000) {
+                    Some(m) => m,
+                    None => return (false, None, Some("amount_sats is too large".to_string())),
+                },
                 None => {
                     return (
                         false,

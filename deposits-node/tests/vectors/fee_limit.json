@@ -1,0 +1,23 @@
+{"cases": [
+  {"name": "no cost", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 1000000, "allowed": true},
+  {"name": "a small payment may cost 10 sats", "payment_msats": 100000, "arrives_msats": 100000, "leaves_msats": 110000, "allowed": true},
+  {"name": "and not a msat more", "payment_msats": 100000, "arrives_msats": 100000, "leaves_msats": 110001, "allowed": false, "cost_sats": 11, "most_sats": 10},
+  {"name": "at 200 sats 5% and 10 sats are the same", "payment_msats": 200000, "arrives_msats": 200000, "leaves_msats": 210000, "allowed": true},
+  {"name": "1,000 sats: 5% is 50", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 1050000, "allowed": true},
+  {"name": "one msat past 5%", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 1050001, "allowed": false, "cost_sats": 51, "most_sats": 50},
+  {"name": "5% is rounded down to the msat", "payment_msats": 1000019, "arrives_msats": 1000019, "leaves_msats": 1050019, "allowed": true},
+  {"name": "and not up", "payment_msats": 1000019, "arrives_msats": 1000019, "leaves_msats": 1050020, "allowed": false, "cost_sats": 51, "most_sats": 50},
+  {"name": "the courier's fee comes out of the payment, the ledger's on top: each within, together past", "payment_msats": 1000000000, "arrives_msats": 952000000, "leaves_msats": 1002002000, "allowed": false, "cost_sats": 50002, "most_sats": 50000},
+  {"name": "together within", "payment_msats": 1000000000, "arrives_msats": 952000000, "leaves_msats": 1001000000, "allowed": true},
+  {"name": "a courier that keeps nearly all", "payment_msats": 2600000, "arrives_msats": 100000, "leaves_msats": 2607200, "allowed": false, "cost_sats": 2508, "most_sats": 130, "dear": true},
+  {"name": "a courier that forwards nothing", "payment_msats": 2600000, "arrives_msats": 0, "leaves_msats": 2607200, "allowed": false, "cost_sats": 2608, "most_sats": 130, "dear": true},
+  {"name": "a bridge that asks 980,000 sats for 1,000", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 982962002, "allowed": false, "cost_sats": 981963, "most_sats": 50, "dear": true},
+  {"name": "the same, allowed by the user", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 982962002, "max_fee_sats": 981963, "allowed": true},
+  {"name": "one sat less than it costs", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 982962002, "max_fee_sats": 981962, "allowed": false, "cost_sats": 981963, "most_sats": 981962, "dear": true},
+  {"name": "a limit of 0 allows what costs nothing", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 1000000, "max_fee_sats": 0, "allowed": true},
+  {"name": "and nothing else", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 1000001, "max_fee_sats": 0, "allowed": false, "cost_sats": 1, "most_sats": 0},
+  {"name": "a limit below the default holds", "payment_msats": 1000000000, "arrives_msats": 1000000000, "leaves_msats": 1010000000, "max_fee_sats": 9999, "allowed": false, "cost_sats": 10000, "most_sats": 9999},
+  {"name": "a quarter of the payment may still be allowed by the user, and the refusal says how", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 1250000, "allowed": false, "cost_sats": 250, "most_sats": 50},
+  {"name": "one msat more names no price", "payment_msats": 1000000, "arrives_msats": 1000000, "leaves_msats": 1250001, "allowed": false, "cost_sats": 251, "most_sats": 50, "dear": true},
+  {"name": "more arrives than leaves", "payment_msats": 1000000, "arrives_msats": 1000005, "leaves_msats": 1000000, "allowed": true}
+]}
