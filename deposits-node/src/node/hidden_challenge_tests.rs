@@ -756,3 +756,22 @@ async fn a_judge_records_the_challenge_and_its_cosigners_publish_it() {
     let after = w.vault_challenges().await;
     assert!(after >= before + 1 + last.cosignatures.len(), "{before} -> {after}");
 }
+
+/// The fixture: holding a ledger again keeps the Arc its actor commits to (a new one hid every commit after it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ledger_held_again_still_shows_its_commits() {
+    let w = Hidden::new().await;
+    w.signer.hold(&w.own);
+    for j in &w.judges {
+        j.hold(&w.own);
+    }
+    let id = hex::encode(w.own.id);
+    let before = w.signer.ledger(&id).history.len();
+    let op = LedgerOperation::QuorumChallenge {
+        challenged_ledger_id: [9; 32],
+        challenged_txid: [9; 32],
+        challenged_anchor: [9; 32],
+    };
+    w.signer.node.commit_operation(&id, op).await.unwrap();
+    assert_eq!(w.signer.ledger(&id).history.len(), before + 1);
+}
