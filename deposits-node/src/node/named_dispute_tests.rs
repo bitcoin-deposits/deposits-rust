@@ -3188,4 +3188,38 @@ async fn a_proof_our_unarmed_entry_stands_in_the_way_of_costs_no_read() {
     }
     super::test_net::stall(&s.net.relay, None, false);
     assert_eq!(length(), before);
+
+/// Voters that entered after the proposer refuse until their own entry's window has passed, and say
+/// when: the proposer asks again at that height, not two minutes later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposer_asks_again_when_its_voters_said_they_sign() {
+    assert_eq!(
+        super::dispute::window_closes_named(
+            "confiscation tx verification: not yet: the arm window closes at 2031, we are at 2025"
+        ),
+        Some(2031)
+    );
+    let s = Spread::new().await;
+    s.dispute(0, s.tip).await;
+    s.mine(3);
+    for i in 1..3 {
+        s.dispute(i, s.tip).await;
+    }
+    // member 0's own window has closed; the others' closes three blocks later
+    s.mine(3);
+    let start = std::time::Instant::now();
+    let mut mined = 0;
+    while s.net.chain.spender(s.vault).is_none() && start.elapsed().as_secs() < 60 {
+        s.ms[0].node.initiate_confiscations().await;
+        s.ms[0].node.collect_confiscation_signatures().await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if mined < 3 && start.elapsed().as_secs() > 3 * (mined + 1) {
+            s.mine(1);
+            mined += 1;
+        }
+    }
+    assert!(
+        s.net.chain.spender(s.vault).is_some(),
+        "confiscated within a minute, at the close the voters named"
+    );
 }
