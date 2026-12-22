@@ -704,14 +704,17 @@ impl Node {
         // One payment per hash, on all our ledgers: the backend pays a hash once, so a second
         // lock for it would be a second debit for the one payment.
         let Some(_paying) = self.begin_paying(payment_id) else {
-            return (
-                false,
-                None,
-                Some(
-                    "this invoice is already being paid; its lock stays until it settles or fails"
-                        .to_string(),
-                ),
-            );
+            let mut why =
+                "this invoice is already being paid; its lock stays until it settles or fails"
+                    .to_string();
+            if let Some(by) = self.invoice_lock_holder(payment_id) {
+                why += &format!(
+                    " (PendingIdTaken: payment_id {} is pending already, locked from deposit {})",
+                    hex::encode(payment_id),
+                    hex::encode(by)
+                );
+            }
+            return (false, None, Some(why));
         };
         // Nor a hash the backend already holds as in flight or paid (by anyone: another ledger,
         // an earlier lock since fulfilled, the operator's own use of the node). It would refuse
@@ -724,7 +727,7 @@ impl Node {
             .contains_key(&payment_id);
         let mut retry_of_failed = false;
         if own_invoice {
-            if let Some(why) = self.self_pay_refusal(ledger_id, payment_id) {
+            if let Some(why) = self.self_pay_refusal(ledger_id, payment_id, amount_msat) {
                 return (false, None, Some(why));
             }
             self.mark_ln_self(&hex::encode(payment_id));

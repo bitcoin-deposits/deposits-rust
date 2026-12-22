@@ -1,66 +1,452 @@
-//! Ledger healing — re-publish locally-held update chains that the relay has
-//! dropped from its retention window.
+//! What a relay lacks of the ledgers we operate is published to it again.
 //!
-//! ## Why this exists
+//! A publish is fire-and-forget: a relay that refuses an update, or a connection that goes before
+//! it is through, says nothing to anyone, and nothing sends that update again. (Signet, 2026-12-12:
+//! its relay dropped 17% of ref3's events for 13 minutes, two updates of ledger D among them, and
+//! whoever read D from then on stopped at the first.) A relay may also let go of what is old. So
+//! at the start, and then every few minutes, the operator asks each relay for what it holds.
 //!
-//! The durable ledger-update events (kind 9100) form append-only per-ledger
-//! chains on the relay. A public strfry relay expires old events out of its
-//! retention window: our events carry no NIP-40 `expiration` tag, so this is
-//! purely server-side retention, not self-expiry. Observed live: a relay that
-//! held 4 ledgers / ~16.7k update events aged down to 507 events / 1 ledger
-//! within days. Once a ledger's chain ages out:
-//!   - a depositor can no longer reconstruct / `open` the ledger (the chain,
-//!     including the seq-0 `LedgerOpen`, is gone), and
-//!   - a disputed ledger can't be recovered (its `QuorumBegin` is gone).
+//! - **By sequence, a window at a time, and once.** Up to where a relay was found to have everything
+//!   is remembered on disk, and the next pass goes on from there. (What was here before read the
+//!   whole ledger back each hour, as far as 500 pages go. Of D that is the newest 249,000 updates;
+//!   it took the 545,000 before them for missing, and sent the oldest 500 of those every hour.)
+//!   The first window is asked for again every hour: what a relay lets go of, or a relay that was
+//!   wiped, shows there, and then all of it is checked.
+//! - **A read that was cut short is no answer.** Only an update missing from two finished reads is
+//!   sent, and what could not be read is asked for next time.
+//! - **Each relay by itself,** and the relay's word that it took the update is waited for. Few go out
+//!   in a pass, and one that does not stay is sent again less and less often.
+//! - **Only the operator does this,** for all of the ledger's chain: also what came before it took
+//!   the ledger over. If every member did, each would add a copy of its own.
 //!
-//! The daemons still hold the FULL chain locally (funds are safe), so the fix
-//! is for each daemon to periodically re-publish any locally-held update that
-//! is missing from the relay, keeping the on-relay chain backfilled regardless
-//! of retention.
-//!
-//! ## Design
-//!
-//! * **Scope — owner heals owned.** We heal only ledgers this daemon OWNS
-//!   (`operator_key == self.node_id`). The owner is the party responsible for
-//!   its ledger's durability, and owner-heal is exactly what re-lands a
-//!   disputed ledger's `QuorumBegin`. We deliberately do NOT heal *joined*
-//!   ledgers: N members each re-publishing the same missing event with a fresh
-//!   `created_at` would mint N distinct event ids (the relay dedups by id, so a
-//!   new timestamp = new id = a genuine duplicate), fanning N copies of the
-//!   chain onto the relay. Since every ledger has exactly one owner, owner-heal
-//!   gives single-writer, duplicate-free durability. (See the module-level
-//!   note in the report for the residual member-heal risk.)
-//!
-//! * **Diff by `content_hash`.** Fork updates share `sequence_number`, so the
-//!   relay-present set and the local history are compared by `content_hash`,
-//!   which is unique per update body. [`missing_updates`] is the pure core.
-//!
-//! * **Fresh `created_at`.** Re-publishing re-wraps the SAME
-//!   `SignedLedgerUpdate` (no new consensus state, no new signatures) with a
-//!   fresh `created_at`, refreshing the event back into the retention window.
-//!   Reconstruction sorts by `sequence_number` in the TLV, not `created_at`, so
-//!   a new timestamp is safe. (A pinned old timestamp would just age straight
-//!   back out — the opposite of what healing needs.)
-//!
-//! * **Batched + throttled.** A healthy ledger has few (usually zero) missing
-//!   updates; a post-wipe ledger can have thousands. We publish at most
-//!   [`HEAL_BATCH_LIMIT`] updates per ledger per pass (oldest first, so the
-//!   chain re-lands root → tip and a partway-through pass still lets a
-//!   depositor make progress), and log how many were healed. The next pass
-//!   picks up the remainder. This bounds relay load per interval.
+//! cl-deposits: `relay-gaps.lisp`, the same rules and numbers.
 
 use super::*;
+use deposits_core::types::SignedLedgerUpdate;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-/// Max updates re-published per owned ledger per heal pass. A wiped deep ledger
-/// (~12k updates observed) heals over several passes rather than in one storm.
-pub(crate) const HEAL_BATCH_LIMIT: usize = 500;
+/// Sequences asked for at once.
+const WINDOW: u64 = 100;
+/// And when some seem missing.
+const CLOSER: usize = 20;
+/// No relay gives fewer events than this of what it has (DEP-04's readers count on it too): an
+/// answer of as many may not be all.
+const RELAY_CAP: usize = 100;
+/// How long a pass goes on reading from one relay about one ledger.
+const READS_FOR: Duration = Duration::from_secs(60);
+/// The most sent to one relay for one ledger in a pass.
+const SEND_MOST: usize = 100;
+/// With this many known missing and not yet there, no more are looked for.
+const OWED_MOST: usize = 500;
+/// Before an update is sent a second time, in seconds; it doubles, up to the second.
+const AGAIN: (u64, u64) = (600, 6 * 3600);
+/// How often the first window is asked for again.
+const FIRST_AGAIN: u64 = 3600;
+
+type Hash = [u8; 32];
+
+/// What we know of one relay and one ledger.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Checked {
+    /// The relay has every update below this one, but for those `owed`.
+    next: u64,
+    /// The chain hash of the update before `next`: of another chain nothing was checked.
+    last: String,
+    /// Missing, or sent and not seen there since: how often sent, and when to look again.
+    owed: BTreeMap<u64, (u32, u64)>,
+    /// When the first window was last asked for.
+    first: u64,
+}
+
+/// What a relay said it holds at some sequences.
+pub(crate) struct Held {
+    /// Of each update there, its whole encoding's hash: a copy someone altered is not the update.
+    pub encodings: HashSet<Hash>,
+    /// Events in the answer.
+    pub events: usize,
+}
+
+/// One relay, as a pass uses it.
+pub(crate) trait Relay {
+    /// What it holds at `seqs`; `ours`: only what we published. `None`: it did not finish.
+    async fn held(&self, ledger_id: &str, seqs: &[u64], ours: bool) -> Option<Held>;
+    /// Publish `update` there. `Err`: it was refused, or not confirmed.
+    async fn publish(&self, update: &SignedLedgerUpdate) -> Result<(), String>;
+}
+
+/// What a pass did.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Pass {
+    pub sent: Vec<u64>,
+    /// Not taken, with the relay's reason for the last.
+    pub refused: Option<(usize, String)>,
+    /// A read was not finished.
+    pub cut: bool,
+}
+
+pub(crate) fn encoding(u: &SignedLedgerUpdate) -> Hash {
+    use bitcoin::hashes::{sha256, Hash as _};
+    use deposits_core::tlv::TlvEncode;
+    sha256::Hash::hash(&u.tlv_encode()).to_byte_array()
+}
+
+/// Those of `ours` the relay lacks. `None`: it did not finish an answer.
+async fn missing<R: Relay>(
+    relay: &R,
+    id: &str,
+    ours: &[SignedLedgerUpdate],
+) -> Option<Vec<SignedLedgerUpdate>> {
+    let seqs = |us: &[SignedLedgerUpdate]| us.iter().map(|u| u.sequence_number).collect::<Vec<_>>();
+    let not_in = |us: &[SignedLedgerUpdate], held: &Held| -> Vec<SignedLedgerUpdate> {
+        let lacks = us.iter().filter(|u| !held.encodings.contains(&encoding(u)));
+        lacks.cloned().collect()
+    };
+    let seem = not_in(ours, &relay.held(id, &seqs(ours), false).await?);
+    // Asked a second time, for fewer: the first answer may have been full, or cut short unnoticed.
+    let mut lacks = Vec::new();
+    for some in seem.chunks(CLOSER) {
+        let held = relay.held(id, &seqs(some), false).await?;
+        let still = not_in(some, &held);
+        if held.events < RELAY_CAP {
+            lacks.extend(still);
+            continue;
+        }
+        // Anyone can publish any number of events at a sequence.
+        for u in still {
+            let held = relay.held(id, &[u.sequence_number], false).await?;
+            if held.encodings.contains(&encoding(&u)) {
+                continue;
+            }
+            let hidden = held.events >= RELAY_CAP;
+            if hidden && not_in(&[u.clone()], &relay.held(id, &[u.sequence_number], true).await?).is_empty() {
+                continue;
+            }
+            lacks.push(u);
+        }
+    }
+    Some(lacks)
+}
+
+/// Check one relay for one ledger of ours, whose updates `from..=to` are `chain(from, to)` (`None`:
+/// not to be had now), through `tip`; and send it what it lacks. `now` in unix seconds.
+pub(crate) async fn check<R: Relay>(
+    relay: &R,
+    id: &str,
+    chain: &mut impl FnMut(u64, u64) -> Option<Vec<SignedLedgerUpdate>>,
+    tip: u64,
+    now: u64,
+    known: &mut Checked,
+) -> Pass {
+    let (mut pass, began) = (Pass::default(), Instant::now());
+    let at = |u: &SignedLedgerUpdate| hex::encode(u.chain_hash());
+    if known.next > 0 {
+        match chain(known.next - 1, known.next - 1).as_deref() {
+            Some([u]) if at(u) == known.last => {}
+            Some(_) => *known = Checked::default(),
+            None => return pass,
+        }
+    }
+    if known.next > WINDOW && now >= known.first + FIRST_AGAIN {
+        let Some(ours) = chain(0, WINDOW - 1) else { return pass };
+        match missing(relay, id, &ours).await {
+            None => pass.cut = true,
+            Some(lacks) => {
+                known.first = now;
+                if lacks.iter().any(|u| !known.owed.contains_key(&u.sequence_number)) {
+                    (known.next, known.last) = (0, String::new());
+                }
+            }
+        }
+    }
+    // Those sent before: there by now?
+    let mut to_send = Vec::new();
+    let due = known.owed.iter().filter(|(_, (_, when))| now >= *when);
+    let due: Vec<u64> = due.map(|(seq, _)| *seq).take(SEND_MOST).collect();
+    if !due.is_empty() && !pass.cut {
+        let ours: Option<Vec<_>> = due.iter().map(|s| chain(*s, *s)?.pop()).collect();
+        let Some(ours) = ours else { return pass };
+        match missing(relay, id, &ours).await {
+            None => pass.cut = true,
+            Some(lacks) => {
+                let lack: HashSet<u64> = lacks.iter().map(|u| u.sequence_number).collect();
+                known.owed.retain(|seq, _| !due.contains(seq) || lack.contains(seq));
+                to_send = lacks;
+            }
+        }
+    }
+    while !pass.cut && known.next <= tip && known.owed.len() < OWED_MOST && began.elapsed() < READS_FOR {
+        let to = tip.min(known.next + WINDOW - 1);
+        let Some(ours) = chain(known.next, to).filter(|c| !c.is_empty()) else { break };
+        let Some(lacks) = missing(relay, id, &ours).await else {
+            pass.cut = true;
+            break;
+        };
+        if known.next == 0 {
+            known.first = now;
+        }
+        for u in lacks {
+            // (one owed already has its time)
+            if let std::collections::btree_map::Entry::Vacant(e) = known.owed.entry(u.sequence_number) {
+                e.insert((0, now));
+                to_send.push(u);
+            }
+        }
+        (known.next, known.last) = (to + 1, at(ours.last().expect("not empty")));
+    }
+    // What is left over is due at the next pass.
+    for u in to_send.iter().take(SEND_MOST) {
+        let sent = relay.publish(u).await;
+        let (times, when) = known.owed.entry(u.sequence_number).or_default();
+        *when = now + (AGAIN.0 << (*times).min(16)).min(AGAIN.1);
+        *times += 1;
+        match sent {
+            Ok(()) => pass.sent.push(u.sequence_number),
+            Err(why) => {
+                let refused = pass.refused.map_or(0, |(n, _)| n) + 1;
+                pass.refused = Some((refused, why));
+                if refused >= 3 && pass.sent.is_empty() {
+                    break; // it takes nothing now
+                }
+            }
+        }
+    }
+    pass
+}
+
+/// Where the updates of a ledger's log are: for those that are no longer in memory.
+#[derive(Default)]
+struct LogIndex(Vec<(u64, u64)>);
+
+impl LogIndex {
+    fn of(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::io::BufRead;
+        let mut f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+        let (mut rows, mut at, mut line) = (Vec::new(), 0, Vec::new());
+        loop {
+            line.clear();
+            let n = f.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line.starts_with(b"{\"type\":\"Update\"") {
+                rows.extend(sequence_in(&line).map(|seq| (seq, at)));
+            }
+            at += n as u64;
+        }
+        rows.sort_unstable();
+        Ok(LogIndex(rows))
+    }
+
+    /// The updates at `seq`, each once. `None`: the log is not the one that was indexed.
+    fn at(&self, f: &std::fs::File, seq: u64) -> Option<Vec<SignedLedgerUpdate>> {
+        use std::io::{BufRead, Seek};
+        let first = self.0.partition_point(|(s, _)| *s < seq);
+        let mut here: Vec<SignedLedgerUpdate> = Vec::new();
+        for (_, at) in self.0[first..].iter().take_while(|(s, _)| *s == seq) {
+            let mut f = std::io::BufReader::new(f);
+            f.seek(std::io::SeekFrom::Start(*at)).ok()?;
+            let mut line = String::new();
+            f.read_line(&mut line).ok()?;
+            let u = crate::handler::update_row(&line).filter(|u| u.sequence_number == seq)?;
+            if !here.iter().any(|h| h.chain_hash() == u.chain_hash()) {
+                here.push(u);
+            }
+        }
+        Some(here)
+    }
+
+    /// The chain's updates `from..=to`, below the update whose previous hash is `below`, at `first`.
+    /// A log written across a custody change has the deposed operator's updates beside the
+    /// winner's: which is the chain's, the links say, down from above.
+    fn chain(
+        &self,
+        path: &std::path::Path,
+        (from, to): (u64, u64),
+        (first, below): (u64, Hash),
+    ) -> Option<Vec<SignedLedgerUpdate>> {
+        let f = std::fs::File::open(path).ok()?;
+        // Up to where there is but one.
+        let mut top = to;
+        let mut want = loop {
+            if top + 1 >= first {
+                break Some(below).filter(|_| top + 1 == first);
+            }
+            if self.at(&f, top)?.len() < 2 {
+                break None;
+            }
+            top += 1;
+        };
+        let mut chain = Vec::new();
+        for seq in (from..=top).rev() {
+            let mut here = self.at(&f, seq)?;
+            if let Some(hash) = want {
+                here.retain(|u| u.chain_hash() == hash);
+            }
+            let u = here.pop().filter(|_| here.is_empty())?;
+            want = Some(u.previous_hash);
+            if seq <= to {
+                chain.push(u);
+            }
+        }
+        chain.reverse();
+        Some(chain)
+    }
+}
+
+/// The sequence number a log's row names.
+fn sequence_in(line: &[u8]) -> Option<u64> {
+    const NAME: &[u8] = b"\"sequence_number\":";
+    let at = line.windows(NAME.len()).position(|w| w == NAME)? + NAME.len();
+    let digits = line[at..].iter().take_while(|b| b.is_ascii_digit());
+    digits.map(|b| u64::from(b - b'0')).reduce(|n, d| n * 10 + d)
+}
+
+/// What is kept between passes: by ledger and relay on disk, the rest from the start on.
+#[derive(Default)]
+pub struct RelayChecks {
+    known: Option<BTreeMap<String, BTreeMap<String, Checked>>>,
+    /// Each ledger's tip at the last pass: what came since may still be on its way.
+    tips: HashMap<String, u64>,
+    logs: HashMap<String, LogIndex>,
+}
+
+/// A relay of ours.
+struct OfOurs<'a> {
+    nostr: &'a crate::nostr::NostrTransport,
+    url: String,
+}
+
+impl Relay for OfOurs<'_> {
+    async fn held(&self, ledger_id: &str, seqs: &[u64], ours: bool) -> Option<Held> {
+        let held = self.nostr.updates_held_by(&self.url, ledger_id, seqs, ours).await;
+        match held {
+            Ok(contents) => {
+                use bitcoin::hashes::{sha256, Hash as _};
+                let events = contents.len();
+                let hash = |c: Vec<u8>| sha256::Hash::hash(&c).to_byte_array();
+                Some(Held { encodings: contents.into_iter().map(hash).collect(), events })
+            }
+            Err(e) => {
+                tracing::debug!("{} did not say what it holds: {e}", self.url);
+                None
+            }
+        }
+    }
+
+    async fn publish(&self, update: &SignedLedgerUpdate) -> Result<(), String> {
+        let sent = self.nostr.publish_update_to(&self.url, update).await;
+        sent.map_err(|e| e.to_string())
+    }
+}
+
+impl Node {
+    /// Check every relay for every ledger we operate (the module comment). One pass at a time.
+    pub(crate) async fn fill_relay_gaps(self: &Arc<Self>) {
+        let Ok(mut checks) = self.handler.relay_checks.try_lock() else {
+            return;
+        };
+        let file = self.handler.data_dir.join("relay_checks.json");
+        let read = || serde_json::from_slice(&std::fs::read(&file).ok()?).ok();
+        let mut known = checks.known.take().or_else(read).unwrap_or_default();
+        let owned: Vec<String> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let ours = ledgers.iter().filter(|(id, l)| {
+                id.len() == 64 && l.read().unwrap().operator_key() == self.node_id
+            });
+            ours.map(|(id, _)| id.clone()).collect()
+        };
+        tracing::debug!("what the relays lack: asking about {} ledger(s) of ours", owned.len());
+        for id in owned {
+            let Some(ledger) = self.handler.ledgers.lock().unwrap().get(&id).cloned() else {
+                continue;
+            };
+            let Some(tip) = ledger.read().unwrap().history.last().map(|u| u.sequence_number) else {
+                continue;
+            };
+            let through = checks.tips.insert(id.clone(), tip).unwrap_or(tip).min(tip);
+            for url in self.nostr.update_relays().await {
+                let now = deposits_core::time_utils::now_unix_timestamp();
+                let of_ledger = known.entry(id.clone()).or_default();
+                let mut state = of_ledger.get(&url).cloned().unwrap_or_default();
+                let before = state.clone();
+                let relay = OfOurs { nostr: &self.nostr, url: url.clone() };
+                let mut chain = |from, to| self.chain_range(&mut checks.logs, &id, from, to);
+                let pass = check(&relay, &id, &mut chain, through, now, &mut state).await;
+                let short = &id[..16];
+                if !pass.sent.is_empty() {
+                    let (first, n) = (pass.sent[0], pass.sent.len());
+                    tracing::warn!("{url} lacked updates of ledger {short}...: sent {n} again, from seq {first}");
+                }
+                if let Some((n, why)) = &pass.refused {
+                    tracing::warn!("{url} lacks updates of ledger {short}..., and did not take {n}: {why}");
+                }
+                if pass.cut {
+                    tracing::debug!("{url} did not finish saying what it has of ledger {short}...");
+                }
+                if state == before {
+                    continue;
+                }
+                let of_ledger = known.entry(id.clone()).or_default();
+                of_ledger.insert(url, state);
+                // (a file that is lost costs reading it all again)
+                let kept = serde_json::to_vec(&known).map_err(std::io::Error::from);
+                let part = file.with_extension("json.part");
+                let kept = kept.and_then(|k| std::fs::write(&part, k));
+                if let Err(e) = kept.and_then(|_| std::fs::rename(&part, &file)) {
+                    tracing::warn!("what the relays hold was not noted down: {e}");
+                }
+            }
+            checks.logs.remove(&id);
+        }
+        checks.known = Some(known);
+    }
+
+    /// The chain of our ledger `id`, updates `from..=to`: from memory, else from its log.
+    fn chain_range(
+        &self,
+        logs: &mut HashMap<String, LogIndex>,
+        id: &str,
+        from: u64,
+        to: u64,
+    ) -> Option<Vec<SignedLedgerUpdate>> {
+        let ledger = self.handler.ledgers.lock().unwrap().get(id).cloned()?;
+        let (mut upper, first) = {
+            let l = ledger.read().unwrap();
+            let first = l.history.first().map(|u| (u.sequence_number, u.previous_hash))?;
+            let start = l.history.partition_point(|u| u.sequence_number < from);
+            let end = l.history.partition_point(|u| u.sequence_number <= to);
+            (l.history[start..end].to_vec(), first)
+        };
+        if from < first.0 {
+            let log = self.handler.data_dir.join("ledgers").join(format!("{id}.jsonl"));
+            let read = |logs: &mut HashMap<String, LogIndex>| {
+                if !logs.contains_key(id) {
+                    logs.insert(id.to_string(), LogIndex::of(&log).ok()?);
+                }
+                logs[id].chain(&log, (from, to.min(first.0 - 1)), first)
+            };
+            let lower = tokio::task::block_in_place(|| read(logs));
+            if lower.is_none() {
+                logs.remove(id);
+                tracing::debug!("ledger {}...: seq {from}..{to} is not whole in its log", &id[..16]);
+            }
+            let mut all = lower?;
+            all.append(&mut upper);
+            upper = all;
+        }
+        // A dispute we won stands on the deposed operator's chain, whose last update an earlier
+        // binary of ours signed again with our key: never publish that one.
+        upper.retain(|u| u.verify_authentic().is_ok());
+        Some(upper)
+    }
+}
 
 /// Pure diff: given the `content_hash`es the relay currently holds and the
 /// daemon's local history (in sequence order), return references to the local
 /// updates that are NOT on the relay, oldest-first, capped at `batch_limit`.
 ///
-/// This is the whole correctness-critical core of healing, factored out so it
-/// can be unit-tested without a live relay or `Node`. Safety invariant: the
+/// (For `archive`'s backfill, which has read the whole of both.) Safety invariant: the
 /// result is always a subset of `local_history`, so a caller that only ever
 /// feeds validated, locally-persisted updates can never publish anything it
 /// doesn't already hold.
@@ -76,185 +462,350 @@ pub(crate) fn missing_updates<'a>(
         .collect()
 }
 
-impl Node {
-    /// Heal every owned ledger's on-relay chain: fetch what the relay currently
-    /// holds, diff against local history, and re-publish the missing updates.
-    ///
-    /// Cheap in steady state (a healthy ledger diffs to empty and publishes
-    /// nothing); bounded after a relay wipe by [`HEAL_BATCH_LIMIT`] per ledger.
-    pub(crate) async fn auto_heal_ledgers(self: &Arc<Self>) {
-        // Snapshot the set of owned ledger ids without holding the lock across
-        // the (awaiting) relay fetches below.
-        let owned: Vec<String> = {
-            let ledgers = match self.handler.ledgers.try_lock() {
-                Ok(l) => l,
-                Err(_) => {
-                    tracing::warn!(
-                        "auto_heal_ledgers: ledgers lock contended, skipping this cycle"
-                    );
-                    return;
-                }
-            };
-            ledgers
-                .iter()
-                .filter(|(_, a)| a.read().unwrap().operator_key() == self.node_id)
-                .map(|(k, _)| k.clone())
-                .collect()
-        };
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
 
-        tracing::debug!("heal: pass over {} owned ledger(s)", owned.len());
-        for lid in owned {
-            match self.heal_owned_ledger(&lid).await {
-                Ok(n) if n > 0 => tracing::info!(
-                    "heal: owned ledger {}… re-published {} update(s) missing from relay",
-                    &lid[..16.min(lid.len())],
-                    n
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!(
-                    "heal: owned ledger {}… failed: {}",
-                    &lid[..16.min(lid.len())],
-                    e
-                ),
-            }
+    const DAY: u64 = 86_400;
+
+    fn chain(n: u64, tag: u8) -> Vec<SignedLedgerUpdate> {
+        use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        let key = SecretKey::from_slice(&[1; 32]).unwrap();
+        let operator_id = PublicKey::from_secret_key(&Secp256k1::new(), &key);
+        let mut all: Vec<SignedLedgerUpdate> = Vec::new();
+        for seq in 0..n {
+            let mut u = SignedLedgerUpdate {
+                message: vec![tag, seq as u8, (seq >> 8) as u8],
+                message_type: 1,
+                operator_id,
+                ledger_id: [0; 32],
+                sequence_number: seq,
+                previous_hash: all.last().map_or([0; 32], |p| p.chain_hash()),
+                content_hash: [0; 32],
+                block_height: 100,
+                block_hash: [1; 32],
+                operator_signature: [seq as u8; 64],
+                cosignatures: vec![],
+            };
+            u.content_hash = u.compute_hash();
+            all.push(u);
+        }
+        all
+    }
+
+    /// A relay in memory. It gives at most 500 events an answer, the newest first.
+    #[derive(Default)]
+    struct Fake {
+        events: RefCell<Vec<(u64, Hash, bool)>>,
+        reads: Cell<usize>,
+        /// Of its reads, those after this many are cut short.
+        cut_after: Cell<Option<usize>>,
+        refuses: Cell<bool>,
+        /// Says it took an update, and did not keep it.
+        loses: Cell<bool>,
+    }
+
+    impl Fake {
+        fn with(us: &[SignedLedgerUpdate]) -> Self {
+            let f = Fake::default();
+            let events = us.iter().map(|u| (u.sequence_number, encoding(u), false));
+            f.events.borrow_mut().extend(events);
+            f
+        }
+        fn without(us: &[SignedLedgerUpdate], gone: &[u64]) -> Self {
+            let rest = us.iter().filter(|u| !gone.contains(&u.sequence_number));
+            Fake::with(&rest.cloned().collect::<Vec<_>>())
+        }
+        /// Copies of the updates there: events more than updates.
+        fn copies(&self) -> usize {
+            let events = self.events.borrow();
+            events.len() - events.iter().map(|e| e.1).collect::<HashSet<_>>().len()
         }
     }
 
-    /// Heal a single owned ledger. Returns the number of updates re-published
-    /// this pass (0 if the relay already holds the full chain, or if the ledger
-    /// is not owned / not present locally).
-    pub(crate) async fn heal_owned_ledger(
-        self: &Arc<Self>,
-        ledger_id: &str,
-    ) -> Result<usize, Error> {
-        // Own-ledger guard: healing re-lands OUR authored chain. Joined ledgers
-        // are intentionally skipped (see module docs) to avoid duplicate fan-out.
-        let is_own = {
-            let ledgers = self.handler.ledgers.lock().unwrap();
-            ledgers
-                .get(ledger_id)
-                .map(|arc| arc.read().unwrap().operator_key() == self.node_id)
-                .unwrap_or(false)
-        };
-        if !is_own {
-            return Ok(0);
+    impl Relay for Fake {
+        async fn held(&self, _: &str, seqs: &[u64], ours: bool) -> Option<Held> {
+            assert!(seqs.len() <= WINDOW as usize);
+            self.reads.set(self.reads.get() + 1);
+            if self.cut_after.get().is_some_and(|n| self.reads.get() > n) {
+                return None;
+            }
+            let events = self.events.borrow();
+            let here = events.iter().rev();
+            let here = here.filter(|(seq, _, by_us)| seqs.contains(seq) && (*by_us || !ours));
+            let here: Vec<Hash> = here.take(500).map(|e| e.1).collect();
+            Some(Held { events: here.len(), encodings: here.into_iter().collect() })
         }
-
-        // What does the relay currently hold for this ledger? Pages the FULL
-        // chain backward (as of 62d78bcf) so we don't mistake a paged-out tail
-        // for "missing" and re-publish the whole chain every pass.
-        let relay_updates = self.fetch_all_ledger_updates_paginated(ledger_id).await;
-        let relay_present: std::collections::HashSet<[u8; 32]> =
-            relay_updates.iter().map(|u| u.content_hash).collect();
-
-        // Source the local history from the FULL persisted JSONL on disk, NOT
-        // the in-memory `Ledger::history` (which is truncated to the most recent
-        // HISTORY_RETAIN entries — a RAM optimization). A deep ledger's genesis
-        // `LedgerOpen` (seq 0) and early `QuorumBegin` live only on disk once
-        // the chain grows past the retain window; healing must re-publish that
-        // old span or a depositor can never reconstruct/`open` from genesis and
-        // a disputed deep ledger can't recover (its QuorumBegin derives N=Q).
-        //
-        // Fall back to the in-memory history only if the JSONL is missing or
-        // unreadable. Reading from our own persisted log preserves the safety
-        // invariant: we only ever re-publish updates we hold AND have persisted
-        // (validated) — never anything fabricated.
-        let disk_history = self.handler.read_persisted_history(ledger_id);
-        let history_source = if disk_history.is_some() {
-            "disk"
-        } else {
-            "memory"
-        };
-
-        // Clone the missing subset out while holding the read lock (for the
-        // in-memory fallback), then release it before awaiting the broadcasts.
-        let (local_len, to_publish): (usize, Vec<deposits_core::types::SignedLedgerUpdate>) =
-            match &disk_history {
-                Some(history) => (
-                    history.len(),
-                    missing_updates(&relay_present, history, HEAL_BATCH_LIMIT)
-                        .into_iter()
-                        .cloned()
-                        .collect(),
-                ),
-                None => {
-                    let ledgers = self.handler.ledgers.lock().unwrap();
-                    let arc = match ledgers.get(ledger_id) {
-                        Some(a) => a,
-                        None => return Ok(0),
-                    };
-                    let ledger = arc.read().unwrap();
-                    (
-                        ledger.history.len(),
-                        missing_updates(&relay_present, &ledger.history, HEAL_BATCH_LIMIT)
-                            .into_iter()
-                            .cloned()
-                            .collect(),
-                    )
-                }
-            };
-
-        tracing::debug!(
-            "heal: ledger {}… relay_present={} local_history={} (source={})",
-            &ledger_id[..16.min(ledger_id.len())],
-            relay_present.len(),
-            local_len,
-            history_source,
-        );
-
-        // A dispute we won stands on the deposed operator's chain, whose last update an earlier
-        // binary of ours signed again with our key: never publish that one.
-        let to_publish: Vec<_> = to_publish
-            .into_iter()
-            .filter(|u| u.verify_authentic().is_ok())
-            .collect();
-        if to_publish.is_empty() {
-            return Ok(0);
+        async fn publish(&self, u: &SignedLedgerUpdate) -> Result<(), String> {
+            if self.refuses.get() {
+                return Err("blocked".into());
+            }
+            if !self.loses.get() {
+                self.events.borrow_mut().push((u.sequence_number, encoding(u), true));
+            }
+            Ok(())
         }
+    }
 
-        // How much of the chain is still missing beyond this capped pass, so a
-        // deep ledger's multi-pass progress is visible in the logs.
-        let total_missing = local_len.saturating_sub(relay_present.len());
-        let remaining_after = total_missing.saturating_sub(to_publish.len());
-        tracing::info!(
-            "heal: ledger {}… relay holds {} of {} update(s) (source={}); \
-             re-publishing {} missing this pass (oldest-first, cap {}); {} remaining after",
-            &ledger_id[..16.min(ledger_id.len())],
-            relay_present.len(),
-            local_len,
-            history_source,
-            to_publish.len(),
-            HEAL_BATCH_LIMIT,
-            remaining_after,
-        );
+    async fn pass(f: &Fake, us: &[SignedLedgerUpdate], now: u64, known: &mut Checked) -> Pass {
+        let mut of = |from: u64, to: u64| us.get(from as usize..=to as usize).map(<[_]>::to_vec);
+        check(f, "l", &mut of, us.len() as u64 - 1, now, known).await
+    }
 
-        // Re-publish oldest-first with a FRESH created_at (None) so the events
-        // land back inside the relay's retention window. Reuse the node's own
-        // publish path — no hand-rolled event. We do NOT record_created_at here:
-        // healing must not overwrite the ledger's pinned genesis timestamp, and
-        // the fresh timestamp is intentionally ephemeral (it only needs to be
-        // "recent enough" for the relay to keep it around until the next heal).
-        let mut healed = 0usize;
-        for update in &to_publish {
-            match self.nostr.broadcast_ledger_update_at(update, None).await {
-                Ok(_) => {
-                    healed += 1;
-                    // Yield between publishes so a large batch never starves the
-                    // runtime, and give the relay a moment to ingest.
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "heal: ledger {}… re-publish of seq={} failed: {}",
-                        &ledger_id[..16.min(ledger_id.len())],
-                        update.sequence_number,
-                        e
-                    );
-                }
+    /// The two lost updates of ledger D: they go out once, nothing else does, and what was found
+    /// whole is not read again.
+    #[tokio::test]
+    async fn only_what_is_missing_goes_out_and_once() {
+        let us = chain(1234, 0);
+        let (f, mut known) = (Fake::without(&us, &[553, 558]), Checked::default());
+        let did = pass(&f, &us, DAY, &mut known).await;
+        assert_eq!(did.sent, [553, 558]);
+        assert_eq!((known.next, known.owed.len()), (1234, 2));
+        let reads = f.reads.get();
+        assert_eq!(pass(&f, &us, DAY + 300, &mut known).await, Pass::default());
+        assert_eq!(f.reads.get(), reads, "nothing new, nothing due: nothing is read");
+        // seen there: no longer owed
+        assert_eq!(pass(&f, &us, DAY + 600, &mut known).await, Pass::default());
+        assert!(known.owed.is_empty());
+        assert_eq!((f.reads.get(), f.copies()), (reads + 1, 0));
+        // only the new ones are asked for
+        let longer = chain(1240, 0);
+        f.events.borrow_mut().extend(longer[1235..].iter().map(|u| (u.sequence_number, encoding(u), true)));
+        assert_eq!(pass(&f, &longer, DAY + 900, &mut known).await.sent, [1234]);
+        assert_eq!((f.reads.get(), f.copies()), (reads + 3, 0));
+    }
+
+    /// A read that was cut short says nothing: not that the updates are missing, and not that the
+    /// relay has them. The second read of what seems missing too.
+    #[tokio::test]
+    async fn a_cut_read_is_no_answer() {
+        let us = chain(1000, 0);
+        for cut in 0..12 {
+            let (f, mut known) = (Fake::without(&us, &[250, 999]), Checked::default());
+            f.cut_after.set(Some(cut));
+            let did = pass(&f, &us, DAY, &mut known).await;
+            assert!(did.cut, "{cut}");
+            let found = if cut >= 4 { vec![250] } else { vec![] };
+            assert_eq!(did.sent, found, "{cut}");
+            f.cut_after.set(None);
+            let did = pass(&f, &us, DAY + 1, &mut known).await;
+            assert_eq!((did.cut, f.copies()), (false, 0), "{cut}");
+            assert!(did.sent.contains(&999));
+            assert_eq!(f.events.borrow().len(), 1000);
+        }
+    }
+
+    /// Other people's events, and copies of our own, fill an answer: what is not in it may be there.
+    #[tokio::test]
+    async fn a_full_answer_is_not_the_whole() {
+        let us = chain(300, 0);
+        let f = Fake::without(&us, &[7, 120]);
+        // what signet's relay holds of ledger D: the oldest updates hundreds of times
+        for _ in 0..30 {
+            for u in us[..100].iter().filter(|u| u.sequence_number != 7) {
+                f.events.borrow_mut().push((u.sequence_number, encoding(u), true));
             }
         }
+        // and a stranger heaps up its own at 120 and 130
+        for n in 0..5000u32 {
+            let mut junk = [9; 32];
+            junk[..4].copy_from_slice(&n.to_be_bytes());
+            f.events.borrow_mut().push((120 + 10 * u64::from(n % 2), junk, false));
+        }
+        let copies = f.copies();
+        let mut known = Checked::default();
+        let did = pass(&f, &us, DAY, &mut known).await;
+        // 130 is there, under the heap: who published it is not us, so one copy goes out
+        assert_eq!(did.sent, [7, 120, 130]);
+        assert_eq!(f.copies(), copies + 1);
+        for n in 1..50 {
+            assert_eq!(pass(&f, &us, DAY + n * DAY, &mut known).await.sent, [0; 0]);
+        }
+        assert!(known.owed.is_empty());
+    }
 
-        Ok(healed)
+    /// A relay that takes nothing, or does not keep what it takes, is not sent it again and again.
+    #[tokio::test]
+    async fn a_relay_that_does_not_take_it_is_asked_less_and_less_often() {
+        let us = chain(3000, 0);
+        let (f, mut known) = (Fake::default(), Checked::default());
+        f.refuses.set(true);
+        let did = pass(&f, &us, DAY, &mut known).await;
+        assert_eq!((did.sent.len(), did.refused), (0, Some((3, "blocked".into()))));
+        assert!(known.owed.len() >= OWED_MOST && known.owed.len() < OWED_MOST + WINDOW as usize);
+        f.refuses.set(false);
+        f.loses.set(true);
+        let (mut sent, mut known) = (0, Checked::default());
+        for minute in (0..3 * 1440).step_by(5) {
+            let did = pass(&f, &us, DAY + minute * 60, &mut known).await;
+            assert!(did.sent.len() <= SEND_MOST);
+            sent += did.sent.len();
+        }
+        // each of them: 0, 10 m, 20, 40 ... 6 h
+        assert!(sent <= 17 * (OWED_MOST + WINDOW as usize), "{sent}");
+        // and once it keeps them, it is whole, with no copy
+        f.loses.set(false);
+        let mut at = 5 * DAY;
+        while f.events.borrow().len() < us.len() {
+            pass(&f, &us, at, &mut known).await;
+            at += 300;
+            assert!(at < 12 * DAY, "{}", f.events.borrow().len());
+        }
+        assert_eq!(f.copies(), 0);
+    }
+
+    /// A relay that was wiped, or lets go of the oldest, gets them back.
+    #[tokio::test]
+    async fn a_relay_that_lets_go_of_the_oldest_gets_them_back() {
+        let us = chain(700, 0);
+        let (f, mut known) = (Fake::with(&us), Checked::default());
+        assert_eq!(pass(&f, &us, DAY, &mut known).await, Pass::default());
+        f.events.borrow_mut().retain(|e| e.0 >= 150);
+        let mut sent = vec![];
+        for n in 1..20 {
+            sent.extend(pass(&f, &us, DAY + n * 600, &mut known).await.sent);
+        }
+        assert_eq!(sent, (0..150).collect::<Vec<_>>());
+        assert_eq!(f.copies(), 0);
+    }
+
+    /// What was found whole was another chain's (a dispute gave us the ledger): all is checked.
+    #[tokio::test]
+    async fn another_chain_is_checked_from_the_start() {
+        let (theirs, ours) = (chain(400, 0), {
+            let mut c = chain(390, 0);
+            for seq in 390..500u64 {
+                let mut u = chain(1, 1).pop().unwrap();
+                (u.sequence_number, u.previous_hash) = (seq, c[seq as usize - 1].chain_hash());
+                u.content_hash = u.compute_hash();
+                c.push(u);
+            }
+            c
+        });
+        let (f, mut known) = (Fake::with(&theirs), Checked::default());
+        pass(&f, &theirs, DAY, &mut known).await;
+        let mut sent = pass(&f, &ours, DAY + 300, &mut known).await.sent;
+        sent.extend(pass(&f, &ours, DAY + 600, &mut known).await.sent);
+        assert_eq!(sent, (390..500).collect::<Vec<_>>());
+    }
+
+    /// Signet, 2026-12-12: for a while the relay lost every sixth event and refused some. A ledger's
+    /// operator goes on publishing, and the relay ends up with all of it, each update once: by the
+    /// confirmations alone while the node runs, and by what the relay says it holds when it does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relay_that_loses_events_for_a_while_ends_up_whole() {
+        use crate::node::acquisition_tests::{add, kp};
+        use crate::node::test_net::{spawn_relay_ruled, Chain, Rule, TestNet};
+        use nostr_sdk::Event;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let stored: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let (lossy, sent) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+        let (is_lossy, count) = (lossy.clone(), sent.clone());
+        let relay = spawn_relay_ruled(stored.clone(), move |e| {
+            if e.kind.as_u16() != crate::nostr::KIND_LEDGER_UPDATE {
+                return Rule::Take;
+            }
+            count.fetch_add(1, Ordering::Relaxed);
+            match e.id.as_bytes()[0] % 6 {
+                0 if is_lossy.load(Ordering::Relaxed) => Rule::Lose,
+                1 if is_lossy.load(Ordering::Relaxed) => Rule::Refuse,
+                _ => Rule::Take,
+            }
+        });
+        let net = TestNet::new(100).await.on(relay.await);
+        let op = net.node(1).await;
+        let key = op.kp;
+        let mut c = Chain::open(&key, "bcrt1qgaps", 0, 0);
+        for n in 1..240u32 {
+            let seat = add(&c, &key, &kp((n % 200) as u8 + 2), &hex::encode([n as u8; 32]), None);
+            c.push(&key, seat, 100, &[]);
+        }
+        op.hold(&c);
+        let there = || {
+            let events = stored.lock().unwrap();
+            let of = |e: &&Event| e.kind.as_u16() == crate::nostr::KIND_LEDGER_UPDATE;
+            let of: Vec<_> = events.iter().filter(of).map(|e| e.content.clone()).collect();
+            (of.len(), of.into_iter().collect::<HashSet<_>>().len())
+        };
+        // While it runs: 120 updates through the fault.
+        let nostr = &op.node.nostr;
+        for u in &c.updates[..120] {
+            nostr.broadcast_ledger_update(u).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (events, updates) = there();
+        assert!(updates < 100, "{updates}: the fault does nothing");
+        assert_eq!(events, updates);
+        assert_eq!(nostr.unconfirmed(&nostr.update_relays().await[0]), 120 - updates);
+        lossy.store(false, Ordering::Relaxed);
+        let began = Instant::now();
+        while there().1 < 120 {
+            assert!(began.elapsed().as_secs() < 60, "{:?}", there());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(there(), (120, 120), "each once");
+        let url = nostr.update_relays().await.remove(0);
+        assert_eq!(nostr.unconfirmed(&url), 0);
+        println!("confirmations: {} lost or refused, whole after {:?}; {} sends for 120 updates",
+            120 - updates, began.elapsed(), sent.load(Ordering::Relaxed));
+
+        // And the rest sent by a node that stopped before anything was confirmed.
+        lossy.store(true, Ordering::Relaxed);
+        sent.store(0, Ordering::Relaxed);
+        let before = crate::nostr::NostrTransport::new(key.secret_key(), vec![net.relay.clone()]);
+        let before = before.await.unwrap();
+        for u in &c.updates[120..] {
+            before.broadcast_ledger_update(u).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(before);
+        lossy.store(false, Ordering::Relaxed);
+        let lost = 240 - there().1;
+        assert!(lost > 20, "{lost}");
+        op.node.fill_relay_gaps().await;
+        assert_eq!(there(), (240, 240), "each once");
+        assert_eq!(sent.load(Ordering::Relaxed), 120 + lost);
+        op.node.fill_relay_gaps().await;
+        assert_eq!(there(), (240, 240));
+        println!("asking: {lost} lost, all there after one pass, no copy");
+        // what was found whole is noted on disk
+        let file = op.node.handler.data_dir.join("relay_checks.json");
+        assert!(std::fs::read_to_string(file).unwrap().contains("\"next\":240"));
+    }
+
+    /// The log of a ledger we won, older than what is in memory: the deposed operator's updates stand
+    /// in it beside the chain's.
+    #[test]
+    fn the_chain_is_read_from_a_log_that_has_two() {
+        let mut ours = chain(40, 0);
+        for seq in 20..40u64 {
+            let previous = ours[seq as usize - 1].chain_hash();
+            let u = &mut ours[seq as usize];
+            (u.previous_hash, u.message) = (previous, vec![5, seq as u8]);
+            u.content_hash = u.compute_hash();
+        }
+        let theirs = chain(25, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("l.jsonl");
+        let row = |u: &SignedLedgerUpdate| {
+            format!("{{\"type\":\"Update\",{}\n", &serde_json::to_string(u).unwrap()[1..])
+        };
+        let rows: String = theirs.iter().chain(&ours[20..]).map(row).collect();
+        std::fs::write(&log, rows).unwrap();
+        let index = LogIndex::of(&log).unwrap();
+        assert_eq!(index.0.len(), 45);
+        let memory = (30, ours[30].previous_hash);
+        let hashes = |us: &[SignedLedgerUpdate]| us.iter().map(|u| u.chain_hash()).collect::<Vec<_>>();
+        for (from, to) in [(0, 29), (5, 10), (18, 22), (20, 20), (24, 29), (29, 29)] {
+            let got = index.chain(&log, (from, to), memory).unwrap();
+            assert_eq!(hashes(&got), hashes(&ours[from as usize..=to as usize]), "{from}..{to}");
+        }
+        // another file in its place, or one that lacks an update
+        std::fs::write(&log, theirs.iter().map(row).collect::<String>()).unwrap();
+        assert!(index.chain(&log, (24, 29), memory).is_none());
+        assert!(LogIndex::of(&log).unwrap().chain(&log, (24, 29), memory).is_none());
     }
 }
 

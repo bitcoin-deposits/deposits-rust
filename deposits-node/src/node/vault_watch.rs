@@ -321,6 +321,12 @@ pub(crate) struct OwedTheft {
     /// The challenge we recorded on our own ledger (DEP-02 encoding, hex), once recorded.
     #[serde(default)]
     pub challenge_update: Option<String>,
+    /// The height at which a relay first had that challenge: nobody's silence counts before.
+    #[serde(default)]
+    pub heard_at: Option<u32>,
+    /// It was found with no relay yet.
+    #[serde(default)]
+    pub unheard: bool,
     #[serde(default)]
     pub tier: usize,
 }
@@ -363,6 +369,8 @@ impl OwedTheft {
                 .into(),
             ),
             challenge_update: None,
+            heard_at: None,
+            unheard: false,
             tier: t.tier,
         }
     }
@@ -716,7 +724,17 @@ impl crate::Node {
                 }) {
                     let history = self.whole_replica(&theft.ledger_id).await;
                     let w = deposits_core::vault_spend::spend_window(&history, theft.governing_seq);
-                    let end = cu.block_height.max(theft.spend.height) + w;
+                    if entry.heard_at.is_none() {
+                        if self.challenge_unheard(&theft.ledger_id, &theft.spend.tx).await {
+                            entry.unheard = true;
+                        } else {
+                            entry.heard_at = Some(if entry.unheard { tip } else { cu.block_height });
+                        }
+                    }
+                    let end = match entry.heard_at {
+                        Some(heard) => cu.block_height.max(theft.spend.height).max(heard) + w,
+                        None => u32::MAX,
+                    };
                     if tip >= end {
                         if let Some(b) = self.wallet.block_hash_at(end) {
                             lapsed = Some((entry.challenge_update.clone().unwrap(), b));
@@ -747,12 +765,17 @@ impl crate::Node {
                 // DEP-06: a lapse asserts that no answer exists, which only a judge that reads
                 // where answers go can say. One that cannot reaches no verdict and judges again
                 // later (regtest confiscation-answer, 2026-11-04).
-                if lapsed.is_some() && !readable {
-                    self.await_verdict(
-                        &format!("vault spend {key}"),
-                        "its challenge has lapsed, but whether it was answered cannot be judged yet",
-                    );
-                    lapsed = None;
+                if lapsed.is_some() {
+                    let what = format!("vault spend {key}");
+                    let why = if readable {
+                        self.unheard(&what).await
+                    } else {
+                        Some("whether it was answered cannot be judged yet".into())
+                    };
+                    if let Some(why) = why {
+                        self.await_verdict(&what, &format!("its challenge has lapsed, but {why}"));
+                        lapsed = None;
+                    }
                 }
                 if lapsed.is_none() {
                     self.owed_vault_spends.lock().unwrap().insert(key, entry);
@@ -1312,7 +1335,7 @@ impl crate::Node {
                 // Our own manifest first: after a later arm, not even we can rebuild the spend
                 // without it.
                 if let Some(e) = self.kept_manifest(&id, &hex::encode(&txid)) {
-                    let _ = self.nostr.send_kept_event(e).await;
+                    let _ = self.nostr.send_kept_event(&id, e, None).await;
                 }
                 let answer = begins.iter().find(|u| {
                     u.previous_hash[..] == anchor[..]

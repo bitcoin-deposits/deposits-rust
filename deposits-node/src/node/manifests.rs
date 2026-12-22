@@ -9,7 +9,7 @@
 use super::missed::{walk_relay, Walk};
 use super::Node;
 use nostr_sdk::{Event, EventId, Filter, JsonUtil, Kind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// How long between reads of what the relays still hold of them.
 const MEND_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -72,8 +72,8 @@ impl Node {
         kept.push(k);
     }
 
-    /// Once an hour: what each relay holds of our own manifests, and again to the relays what one
-    /// has not. A read a relay did not finish says nothing about what it lacks. Returns how many
+    /// Once an hour: what each relay holds of our own manifests, and again what it has
+    /// not. A read a relay did not finish says nothing about what it lacks. Returns how many
     /// were sent.
     pub(crate) async fn mend_manifests(&self, force: bool) -> usize {
         {
@@ -83,21 +83,21 @@ impl Node {
             }
             *last = Some(std::time::Instant::now());
         }
-        let kept: Vec<Event> = self
+        let kept: Vec<(String, Event)> = self
             .kept_manifests
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|k| Event::from_json(&k.event).ok())
+            .filter_map(|k| Some((k.ledger_id.clone(), Event::from_json(&k.event).ok()?)))
             .collect();
-        let Some(author) = kept.first().map(|e| e.pubkey) else {
+        let Some(author) = kept.first().map(|(_, e)| e.pubkey) else {
             return 0;
         };
         let base = Filter::new()
             .kind(Kind::Custom(deposits_nostr::KIND_CHALLENGE_ANSWER))
             .author(author);
-        let mut lacking: HashSet<EventId> = HashSet::new();
-        for relay in self.nostr.fetch_client().relays().await.into_values() {
+        let mut lacking: HashMap<EventId, HashSet<String>> = HashMap::new();
+        for (url, relay) in self.nostr.fetch_client().relays().await {
             if !relay.is_connected() {
                 continue;
             }
@@ -113,12 +113,16 @@ impl Node {
             )
             .await;
             if end == Walk::Done {
-                lacking.extend(kept.iter().map(|e| e.id).filter(|id| !has.contains(id)));
+                for id in kept.iter().map(|(_, e)| e.id).filter(|id| !has.contains(id)) {
+                    lacking.entry(id).or_default().insert(url.to_string());
+                }
             }
         }
         let mut sent = 0;
-        for e in kept {
-            if lacking.contains(&e.id) && self.nostr.send_kept_event(e).await.is_ok() {
+        for (ledger_id, e) in kept {
+            let Some(to) = lacking.get(&e.id) else { continue };
+            // (one still on its way there is not sent twice)
+            if self.nostr.send_kept_event(&ledger_id, e, Some(to)).await.is_ok_and(|n| n > 0) {
                 sent += 1;
             }
         }
