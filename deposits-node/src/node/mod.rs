@@ -966,6 +966,8 @@ mod verified_inbound_tests;
 #[cfg(test)]
 mod batch_rules_tests;
 #[cfg(test)]
+mod embed_policy_tests;
+#[cfg(test)]
 mod sign_once_tests;
 #[cfg(test)]
 mod wallet_proof_tests;

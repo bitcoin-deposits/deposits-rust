@@ -11,6 +11,7 @@ pub mod display_name;
 pub mod error;
 pub mod fraud;
 pub mod messages;
+pub mod request_budgets;
 pub mod signature_utils;
 pub mod tlv;
 pub mod types;

@@ -410,6 +410,9 @@ impl Node {
         if let Some(why) = self.promised_descriptor_refusal(&ledger_id, &descriptor) {
             return (false, None, Some(format!("deposit refused: {why}")));
         }
+        if let Some(why) = self.deposit_open_refusal(&ledger_id) {
+            return (false, None, Some(why));
+        }
 
         // Open the deposit with co-signing
         match self
@@ -1285,6 +1288,11 @@ impl Node {
             }
         };
 
+        let source = match self.embed_refusal(&ledger_id, request, &request_hash, target_ledger_id_hex, &target_operator) {
+            Ok(source) => source,
+            Err(why) => return (false, None, Some(why)),
+        };
+
         let operation = LedgerOperation::DeliveryEmbed {
             request_hash,
             target_ledger_id,
@@ -1293,6 +1301,7 @@ impl Node {
 
         match self.commit_operation(&ledger_id, operation).await {
             Ok(event_id) => {
+                self.note_embed_source(&request_hash, &source);
                 // Look up the new sequence + tip hash so the wallet
                 // can pin causal evidence to a specific point on our
                 // chain. commit_operation has already advanced the
@@ -1322,5 +1331,214 @@ impl Node {
                 Some(format!("Failed to commit DeliveryEmbed: {}", e)),
             ),
         }
+    }
+
+    /// The file of which source deposit each of our embeds was for: what a DeliveryEmbed does not say.
+    fn embed_sources_path(&self) -> std::path::PathBuf {
+        self.data_dir.join("embed_sources.txt")
+    }
+
+    pub(crate) fn embed_sources(&self) -> HashMap<String, String> {
+        std::fs::read_to_string(self.embed_sources_path())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|(h, s)| (h.to_string(), s.to_string())))
+            .collect()
+    }
+
+    pub(crate) fn note_embed_source(&self, request_hash: &[u8; 32], source: &str) {
+        use std::io::Write;
+        let line = format!("{} {}\n", hex::encode(request_hash), source);
+        if let Err(e) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.embed_sources_path())
+            .and_then(|mut f| f.write_all(line.as_bytes()))
+        {
+            tracing::warn!("embed sources not kept: {e}");
+        }
+    }
+
+    /// DEP-12 §What a member embeds: why we do not embed `request_hash` on `our_ledger`, or the
+    /// source deposit (hex) of the request we embed. Only a request a depositor of a ledger whose
+    /// quorum we are in signed, that its operator could serve now as it stands, once, and within
+    /// the budgets. Mirrors cl-deposits' `embed-refusal`.
+    pub(crate) fn embed_refusal(
+        &self,
+        our_ledger: &str,
+        request: &crate::nostr::LedgerRequest,
+        request_hash: &[u8; 32],
+        target_hex: &str,
+        target_operator: &bitcoin::secp256k1::PublicKey,
+    ) -> Result<String, String> {
+        use base64::Engine;
+        use deposits_core::messages::LedgerOperation as Op;
+        use deposits_core::request_budgets as rb;
+        use deposits_core::tlv::TlvDecode;
+        use nostr_sdk::JsonUtil;
+
+        let short = &target_hex[..16.min(target_hex.len())];
+        let (ours, target) = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            (ledgers.get(our_ledger).cloned(), ledgers.get(target_hex).cloned())
+        };
+        let ours = ours.ok_or("Ledger not found on this member")?;
+        let joined = ours.read().unwrap().state.joined_quorums.iter().any(|jq| jq.ledger_id == target_hex);
+        let target = match target {
+            Some(t) if joined => t,
+            _ => return Err(format!("EmbedNotOurs: we do not cosign ledger {short}")),
+        };
+        let operator = target.read().unwrap().operator_key();
+        if operator.x_only_public_key().0 != target_operator.x_only_public_key().0 {
+            return Err(format!("EmbedNotOurs: ledger {short} is operated by {operator}"));
+        }
+
+        // the signed request itself
+        let event = request
+            .params
+            .get("request")
+            .filter(|v| v.is_object())
+            .and_then(|v| nostr_sdk::Event::from_json(v.to_string()).ok())
+            .ok_or("EmbedRequest: the signed request is to come with it (request)")?;
+        let tag = |name: &str| {
+            event
+                .tags
+                .iter()
+                .map(|t| t.as_slice())
+                .find(|t| t.first().map(String::as_str) == Some(name))
+                .and_then(|t| t.get(1).cloned())
+        };
+        if event.verify().is_err() {
+            return Err("EmbedRequest: the request's signature does not verify".into());
+        }
+        if event.kind.as_u16() != 20101 {
+            return Err("EmbedRequest: not a request".into());
+        }
+        if tag("l").as_deref() != Some(target_hex) {
+            return Err("EmbedRequest: the request is about another ledger".into());
+        }
+        {
+            use bitcoin::hashes::{sha256, Hash};
+            if sha256::Hash::hash(event.content.as_bytes()).to_byte_array() != *request_hash {
+                return Err("EmbedRequest: request_hash is not the hash of the request's content".into());
+            }
+        }
+        let action = tag("action").unwrap_or_default();
+        if !rb::EMBEDDABLE_ACTIONS.contains(&action.as_str()) {
+            return Err(format!("EmbedRequest: {action} is not a depositor's request"));
+        }
+        let operation = serde_json::from_str::<serde_json::Value>(&event.content)
+            .ok()
+            .and_then(|p| p.get("operation").and_then(|o| o.as_str()).map(str::to_string))
+            .ok_or("EmbedRequest: the request carries no signed operation")?;
+        let operation = base64::engine::general_purpose::STANDARD
+            .decode(operation)
+            .map_err(|e| format!("EmbedRequest: {e}"))
+            .and_then(|b| Op::tlv_decode(&b).map_err(|e| format!("EmbedRequest: {e}")))?;
+
+        // served, or no longer servable as it stands: nothing to embed, a fresh request is to be signed
+        let tip = self.wallet.get_block_height().unwrap_or(0);
+        let source = {
+            let l = target.read().unwrap();
+            let not = |why: String| format!("EmbedNotConforming: {why}; a fresh request is to be signed");
+            l.validate_for_cosign_at(&operation, tip, tip).map_err(|e| not(e.to_string()))?;
+            let filled = l.state.fill_balance_commitments_at(operation.clone(), tip);
+            let violations =
+                l.state.check_speculative_at(&filled, &deposits_core::dep16::Dep16Authorizer::new(), tip, tip);
+            if let Some(v) = violations.first() {
+                return Err(not(format!("{v:?}")));
+            }
+            match &operation {
+                Op::TransferLock { source_deposit_id, .. } => Some(*source_deposit_id),
+                Op::InvoiceLock { deposit_id, .. }
+                | Op::ExitRequest { deposit_id, .. }
+                | Op::ExitCancel { deposit_id, .. } => Some(*deposit_id),
+                Op::TransferComplete { transfer_id, .. } => {
+                    l.state.pending_transfers.get(transfer_id).map(|p| p.source_deposit_id)
+                }
+                _ => None,
+            }
+            .map(hex::encode)
+            .unwrap_or_else(|| "-".into())
+        };
+
+        // once, and within the budgets, counted from our own chain
+        let embeds: Vec<([u8; 32], [u8; 32], u32, u64)> = ours
+            .read()
+            .unwrap()
+            .history
+            .iter()
+            .filter_map(|u| match Op::tlv_decode(&u.message).ok()? {
+                Op::DeliveryEmbed { request_hash, target_ledger_id, .. } => {
+                    Some((request_hash, target_ledger_id, u.block_height, u.sequence_number))
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(e) = embeds.iter().find(|e| &e.0 == request_hash) {
+            return Err(format!(
+                "EmbedAgain: request {} is embedded at our seq {}",
+                &hex::encode(request_hash)[..16],
+                e.3
+            ));
+        }
+        let about: Vec<_> = embeds.iter().filter(|e| hex::encode(e.1) == target_hex).collect();
+        let heights: Vec<u32> = about.iter().map(|e| e.2).collect();
+        if let Some(room) = rb::budget_room(&heights, rb::EMBEDS_PER_TARGET, rb::WINDOW, tip) {
+            return Err(format!(
+                "EmbedBudget: {} embeds about ledger {short} in {} blocks; room from block {room}",
+                rb::EMBEDS_PER_TARGET,
+                rb::WINDOW
+            ));
+        }
+        let sources = self.embed_sources();
+        let theirs: Vec<u32> = about
+            .iter()
+            .filter(|e| sources.get(&hex::encode(e.0)) == Some(&source))
+            .map(|e| e.2)
+            .collect();
+        if let Some(room) = rb::budget_room(&theirs, rb::EMBEDS_PER_DEPOSIT, rb::WINDOW, tip) {
+            return Err(format!(
+                "EmbedBudget: {} embeds for deposit {source} in {} blocks; room from block {room}",
+                rb::EMBEDS_PER_DEPOSIT,
+                rb::WINDOW
+            ));
+        }
+        Ok(source)
+    }
+
+    /// DEP-08 §A budget for opening: why a deposit_open request is refused on `ledger_id` for its
+    /// budget (operator's policy; DEPOSITS_DEPOSIT_OPEN_BUDGET, 144 by default), or `None`.
+    pub(crate) fn deposit_open_refusal(&self, ledger_id: &str) -> Option<String> {
+        use deposits_core::messages::LedgerOperation as Op;
+        use deposits_core::request_budgets as rb;
+        use deposits_core::tlv::TlvDecode;
+        let limit = std::env::var("DEPOSITS_DEPOSIT_OPEN_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(rb::DEPOSIT_OPENS);
+        self.deposit_open_refusal_with(ledger_id, limit)
+    }
+
+    pub(crate) fn deposit_open_refusal_with(&self, ledger_id: &str, limit: usize) -> Option<String> {
+        use deposits_core::messages::LedgerOperation as Op;
+        use deposits_core::request_budgets as rb;
+        use deposits_core::tlv::TlvDecode;
+        let tip = self.wallet.get_block_height().unwrap_or(0);
+        let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+        let floor = i64::from(tip) - i64::from(rb::WINDOW);
+        let heights: Vec<u32> = arc
+            .read()
+            .unwrap()
+            .history
+            .iter()
+            .rev()
+            .take_while(|u| i64::from(u.block_height) > floor)
+            .filter(|u| matches!(Op::tlv_decode(&u.message), Ok(Op::DepositOpen { .. })))
+            .map(|u| u.block_height)
+            .collect();
+        rb::budget_room(&heights, limit, rb::WINDOW, tip).map(|room| {
+            format!("DepositOpenBudget: {limit} deposits opened in {} blocks; room from block {room}", rb::WINDOW)
+        })
     }
 }

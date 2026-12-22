@@ -12,25 +12,25 @@
 //!
 //! Usage:
 //!     deposits-wallet escalate \
-//!         --member-ledger <member_ledger_id_hex> \
-//!         --request-hash <32-byte hex> \
+//!         --member-ledger <member_ledger_id_hex> [--member-ledger <another> ...] \
+//!         --request <file holding the signed Kind 20101 request event, as JSON> \
 //!         --target-ledger <operator_ledger_id_hex> \
 //!         --target-operator <33-byte pubkey hex> \
 //!         --relay <ws://...>
 //!
 //! The `--member-ledger` is one of the operator's quorum members'
-//! ledger ids — pick whichever member you want to pay for the embed.
-//! Pricing/payment is intentionally out of scope here today; the
-//! member's node accepts the embed unconditionally. A future
-//! iteration adds a `payment_commitment` parameter (e.g., a signed
-//! `TransferLock` from the wallet's deposit on the member's ledger).
+//! ledger ids. DEP-12 §What a member embeds: a member embeds only the
+//! signed request itself (sent along), once, and within its budgets;
+//! one that has no room yet says from which block, and the next
+//! `--member-ledger` is asked. The request hash is the SHA-256 of the
+//! request's content.
 
 use super::WalletRequests;
 use super::{parse_config, NostrTransportBuilder};
 
 pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut member_ledger: Option<String> = None;
-    let mut request_hash_hex: Option<String> = None;
+    let mut member_ledgers: Vec<String> = Vec::new();
+    let mut request_file: Option<String> = None;
     let mut target_ledger: Option<String> = None;
     let mut target_operator: Option<String> = None;
     let mut config_args = Vec::new();
@@ -39,11 +39,11 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     while i < args.len() {
         match args[i].as_str() {
             "--member-ledger" if i + 1 < args.len() => {
-                member_ledger = Some(args[i + 1].clone());
+                member_ledgers.push(args[i + 1].clone());
                 i += 1;
             }
-            "--request-hash" if i + 1 < args.len() => {
-                request_hash_hex = Some(args[i + 1].clone());
+            "--request" if i + 1 < args.len() => {
+                request_file = Some(args[i + 1].clone());
                 i += 1;
             }
             "--target-ledger" if i + 1 < args.len() => {
@@ -66,12 +66,20 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         i += 1;
     }
 
-    let member_ledger = member_ledger.ok_or(
-        "Missing --member-ledger <hex>: the quorum member's ledger id where the embed should land",
-    )?;
-    let request_hash_hex = request_hash_hex.ok_or(
-        "Missing --request-hash <hex>: 32-byte SHA256 of the original signed request payload",
-    )?;
+    if member_ledgers.is_empty() {
+        return Err("Missing --member-ledger <hex>: a quorum member's ledger id where the embed should land".into());
+    }
+    let request_file = request_file
+        .ok_or("Missing --request <file>: the signed request event the operator left unanswered, as JSON")?;
+    let request: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&request_file)?)?;
+    let content = request
+        .get("content")
+        .and_then(|c| c.as_str())
+        .ok_or("--request: not an event (no content)")?;
+    let request_hash_hex = {
+        use bitcoin::hashes::{sha256, Hash};
+        hex::encode(sha256::Hash::hash(content.as_bytes()).to_byte_array())
+    };
     let target_ledger = target_ledger
         .ok_or("Missing --target-ledger <hex>: the operator's ledger id where the request should have been processed")?;
     let target_operator = target_operator
@@ -79,12 +87,6 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
 
     // Sanity-check hex inputs early so the wallet doesn't pay relay
     // round-trip for a malformed request.
-    if hex::decode(&request_hash_hex)
-        .map(|b| b.len() != 32)
-        .unwrap_or(true)
-    {
-        return Err("--request-hash must be 32 bytes (64 hex chars)".into());
-    }
     if hex::decode(&target_ledger)
         .map(|b| b.len() != 32)
         .unwrap_or(true)
@@ -111,20 +113,44 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         .build()
         .await?;
 
-    println!(
-        "Sending delivery_embed request to member {}...",
-        &member_ledger[..16.min(member_ledger.len())]
-    );
-
     let params = serde_json::json!({
         "request_hash": request_hash_hex,
         "target_ledger_id": target_ledger,
         "target_operator": target_operator,
+        "request": request,
     });
+    let mut said = Vec::new();
+    for member_ledger in &member_ledgers {
+        match ask_member(&transport, member_ledger, &params).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("  {}...: {e}", &member_ledger[..16.min(member_ledger.len())]);
+                // only a member out of room, not ours, or silent sends us to the next; another
+                // refusal is the request's, and the next would say the same
+                let next = ["EmbedBudget", "EmbedNotOurs", "No response"].iter().any(|w| e.contains(w));
+                said.push(e);
+                if !next {
+                    break;
+                }
+            }
+        }
+    }
+    Err(said.join("; ").into())
+}
 
+async fn ask_member(
+    transport: &deposits_nostr::NostrTransport,
+    member_ledger: &str,
+    params: &serde_json::Value,
+) -> Result<(), String> {
+    println!(
+        "Sending delivery_embed request to member {}...",
+        &member_ledger[..16.min(member_ledger.len())]
+    );
     let request_id = transport
-        .request(&member_ledger, "delivery_embed", params)
-        .await?;
+        .request(member_ledger, "delivery_embed", params.clone())
+        .await
+        .map_err(|e| e.to_string())?;
     println!("  Request id: {}...", &request_id[..16]);
     println!("Waiting for member response...");
 
@@ -155,9 +181,9 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
                 Ok(())
             } else {
                 let error = response.error.as_deref().unwrap_or("(no error message)");
-                Err(format!("Member rejected delivery_embed: {}", error).into())
+                Err(format!("Member rejected delivery_embed: {}", error))
             }
         }
-        Err(e) => Err(format!("No response from member: {}", e).into()),
+        Err(e) => Err(format!("No response from member: {}", e)),
     }
 }
