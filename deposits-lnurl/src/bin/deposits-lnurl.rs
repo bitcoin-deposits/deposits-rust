@@ -23,14 +23,22 @@
 //!   LNURL_NSEC          - Service key (hex or nsec) for signing Nostr requests
 //!   LNURL_RELAYS        - Comma-separated relay URLs
 //!   LNURL_DOMAIN        - Base domain (e.g. pay.example.com). Subdomains = ledger IDs.
+//!   LNURL_EXPLORER_HOST - The explorer's own name (default: ledgers.<domain>). It must lead to this gateway,
+//!                         and must be one where the web wallet was never used: a seed may still be stored
+//!                         where it was. Before 2026-12-17 every name that led here had the wallet, so if
+//!                         *.<domain> did, choose a name that did not.
 //!   LNURL_LISTEN        - HTTP listen address (default: 0.0.0.0:3000)
 //!   LNURL_MIN_SATS      - Minimum payment (default: 1)
 //!   LNURL_MAX_SATS      - Maximum payment (default: 1000000)
+//!
+//! Behind a proxy: it must pass the Host header on (nginx: `proxy_set_header Host $host;`). X-Forwarded-Host
+//! and Forwarded are not read, since anybody can send them: they put the explorer, for everyone behind a
+//! shared cache, on names where a wallet's seed is stored.
 
 use axum::{
-    extract::{Host, Path, Query, State},
-    http::StatusCode,
-    response::{Html, Json},
+    extract::{Path, Query, State},
+    http::{header, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    response::{Html, IntoResponse, Json, Redirect},
     routing::get,
     Router,
 };
@@ -48,6 +56,8 @@ struct AppState {
     keys: Keys,
     client: Client,
     domain: String,
+    explorer_host: String,
+    web_dir: String,
     min_msats: u64,
     max_msats: u64,
     /// Pending make_invoice requests: request_event_id → oneshot sender
@@ -271,27 +281,215 @@ fn extract_ledger_from_host(host: &str, base_domain: &str) -> Option<String> {
     std::env::var("LNURL_DEFAULT_LEDGER").ok()
 }
 
-/// GET /
-///
-/// Hostname-aware index. Routes:
-///   - `wallet.<basedomain>` → web wallet (deposit / pay / withdraw UI)
-///   - `explorer.<basedomain>` → overview page (operators + ledgers)
-///   - `<bech32_or_hex>.<basedomain>` → per-ledger detail page
-///   - anything else (including localhost dev URLs) → overview by
-///     default; user can navigate to `/wallet` or `/ledger` for the
-///     other surfaces with an explicit `#ledger=<id>` override.
-async fn root_index(State(state): State<Arc<AppState>>, Host(host): Host) -> Html<&'static str> {
-    let host_no_port = host.split(':').next().unwrap_or(&host);
-    if host_no_port.starts_with("wallet.") {
-        return Html(assets().wallet_index);
+/// What a host name serves. The web wallet kept its seed, unencrypted, where any page of its origin can
+/// read it, and until 2026-12-17 every name had the wallet. So the explorer has a name of its own, and on
+/// all others the wallet's page, which loads nothing and shows nothing from outside, is the only one.
+#[derive(Debug, PartialEq)]
+enum Site {
+    /// `wallet.<domain>`: the wallet's page.
+    Wallet,
+    /// `LNURL_EXPLORER_HOST`: the explorer.
+    Explorer,
+    /// Any other: the wallet's page for whoever used it there, the LNURL paths, and the way to the
+    /// explorer.
+    Old,
+    /// Development: the gateway's own name is localhost, and so is the one asked for.
+    Both,
+}
+
+fn name(host: &str) -> String {
+    host.split(':').next().unwrap_or(host).to_lowercase()
+}
+
+fn site(host: &str, state: &AppState) -> Site {
+    let local = |h: &str| h == "localhost" || h == "127.0.0.1";
+    let (host, domain) = (name(host), name(&state.domain));
+    if host.starts_with("wallet.") {
+        Site::Wallet
+    } else if host == name(&state.explorer_host) {
+        Site::Explorer
+    } else if local(&host) && local(&domain) {
+        Site::Both
+    } else {
+        Site::Old
     }
-    if host_no_port.starts_with("explorer.") {
-        return Html(assets().explorer_overview);
+}
+
+/// The name a request was sent to: its `Host`, which only the sender's own browser and proxy set.
+struct AskedHost(String);
+
+#[axum::async_trait]
+impl<S: Sync> axum::extract::FromRequestParts<S> for AskedHost {
+    type Rejection = StatusCode;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, StatusCode> {
+        let mut named = parts.headers.get_all(header::HOST).iter();
+        let host = named.next().map(|h| h.to_str().map_err(|_| StatusCode::BAD_REQUEST)).transpose()?;
+        // HTTP/2 has it here; a request that says both says one name.
+        let target = parts.uri.authority().map(|a| a.as_str());
+        match (host, target, named.next()) {
+            (Some(h), Some(t), None) if !h.eq_ignore_ascii_case(t) => Err(StatusCode::BAD_REQUEST),
+            (Some(h), _, None) | (None, Some(h), None) => Ok(Self(h.to_string())),
+            _ => Err(StatusCode::BAD_REQUEST),
+        }
     }
-    if extract_ledger_from_host(&host, &state.domain).is_some() {
-        return Html(assets().explorer_ledger);
+}
+
+/// A setting that names a host, as browsers write it: in lower case, without the dot that may end it,
+/// with its port if it has one. Anything but a plain host name is an error.
+fn plain_host(setting: &str, value: &str) -> Result<String, String> {
+    let value = value.trim().to_lowercase();
+    let (host, port) = match value.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (value.as_str(), None),
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    let fits = host.len() <= 253
+        && host.split('.').all(label)
+        && port.is_none_or(|p| p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok());
+    if !fits {
+        return Err(format!("{setting} is {value:?}: give a host name, such as pay.example.com"));
     }
-    Html(assets().explorer_overview)
+    Ok(port.map_or(host.to_string(), |p| format!("{host}:{p}")))
+}
+
+/// The explorer's host name: `LNURL_EXPLORER_HOST`, or `ledgers.<domain>`. Not one that had the wallet.
+/// `domain` is a [`plain_host`].
+fn explorer_host(set: Option<String>, domain: &str) -> Result<String, String> {
+    let host = match set {
+        Some(host) => plain_host("LNURL_EXPLORER_HOST", &host)?,
+        None => format!("ledgers.{domain}"),
+    };
+    let it = name(&host);
+    if it == name(domain) || ["wallet.", "explorer.", "www."].iter().any(|p| it.starts_with(p)) {
+        return Err(format!(
+            "LNURL_EXPLORER_HOST is {host}, where the web wallet was served: a seed may be stored there, \
+             and any page of that name could read it. Give the explorer a name of its own"
+        ));
+    }
+    Ok(host)
+}
+
+/// `/name.js` or `/vendor/name.js`, spelled plainly: a file the pages load, and no page.
+fn is_script(path: &str) -> bool {
+    let name = path.strip_prefix("/vendor/").or(path.strip_prefix("/"));
+    name.and_then(|n| n.strip_suffix(".js")).is_some_and(|n| {
+        n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    })
+}
+
+const NOSNIFF: (HeaderName, &str) = (header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+
+/// The wallet's page, and what goes with it: the program its owner saves from it, and the service worker
+/// that keeps a form still open in an old tab from posting the seed.
+fn wallet_file(path: &str) -> Option<axum::response::Response> {
+    let (kind, body) = match path {
+        "/wallet" | "/index.html" => ("text/html; charset=utf-8", assets().wallet_index),
+        "/web-wallet-to-cli.py" => ("application/octet-stream", assets().wallet_to_cli),
+        "/sw.js" => ("text/javascript", assets().wallet_worker),
+        _ => return None,
+    };
+    // The page's own policy is in it; a policy there cannot say this one.
+    let frame = (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'");
+    Some(([(header::CONTENT_TYPE, kind), NOSNIFF, frame], body).into_response())
+}
+
+/// Where the explorer has the page that an old name was asked for.
+fn explorer_page(host: &str, uri: &Uri, state: &AppState) -> Option<String> {
+    const PAGES: [&str; 9] = [
+        "explorer", "nodes", "ledgers", "ledger", "update", "deposit", "deposits", "live",
+        "request-payment",
+    ];
+    let ledger = (!name(host).starts_with("explorer."))
+        .then(|| extract_ledger_from_host(host, &state.domain))
+        .flatten();
+    let asked = uri.path().strip_prefix('/')?;
+    let page = match asked.strip_suffix(".html").unwrap_or(asked) {
+        "" if asked.is_empty() && ledger.is_some() => "ledger",
+        "" if asked.is_empty() => "",
+        page => PAGES.into_iter().find(|p| *p == page)?,
+    };
+    // What follows the # in a link, the browser keeps.
+    let named = uri.query().unwrap_or("");
+    let has_ledger = named.split('&').any(|q| q.starts_with("ledger="));
+    let of_host = ledger.filter(|_| !has_ledger).map(|id| format!("ledger={id}"));
+    let query: Vec<&str> =
+        of_host.as_deref().into_iter().chain(Some(named).filter(|q| !q.is_empty())).collect();
+    let mark = if query.is_empty() { "" } else { "?" };
+    Some(format!("//{}/{page}{mark}{}", state.explorer_host, query.join("&")))
+}
+
+/// An LNURL answer on a name where a seed may be: JSON, or it is said in JSON, whatever is in it.
+fn only_json(mut answer: axum::response::Response) -> axum::response::Response {
+    let kind = answer.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    if !kind.is_some_and(|k| k.starts_with("application/json")) {
+        let status = answer.status();
+        let reason = status.canonical_reason().unwrap_or("error").to_string();
+        answer = (status, Json(LnurlError { status: "ERROR", reason })).into_response();
+    }
+    answer.headers_mut().insert(NOSNIFF.0, HeaderValue::from_static(NOSNIFF.1));
+    answer
+}
+
+/// Before every route: which of them the host has. What depends on the host is kept by no cache, which
+/// might give it to somebody who asked another: all but the explorer's scripts.
+async fn by_site(
+    State(state): State<Arc<AppState>>,
+    AskedHost(host): AskedHost,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let file = matches!(site(&host, &state), Site::Explorer | Site::Both) && is_script(request.uri().path());
+    let mut answer = of_site(state, host, request, next).await;
+    if !(file && matches!(answer.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)) {
+        answer.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    answer
+}
+
+async fn of_site(
+    state: Arc<AppState>,
+    host: String,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let site = site(&host, &state);
+    if matches!(site, Site::Explorer | Site::Both) {
+        let to_wallet = matches!(request.uri().path(), "/wallet" | "/wallet/" | "/index.html");
+        if site == Site::Explorer && to_wallet {
+            return Redirect::temporary(&format!("//wallet.{}/", state.domain)).into_response();
+        }
+        return next.run(request).await;
+    }
+    // A password manager saved the seed from a form the page posted, which its service worker was to
+    // catch. One that gets here is refused, its body unread.
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let path = request.uri().path();
+    if let Some(file) = wallet_file(path) {
+        return file;
+    }
+    let lnurl = ["/.well-known/lnurlp/", "/lnurl/callback/", "/api/request-payment"];
+    match path {
+        // Its link to the program is relative.
+        "/wallet/" => Redirect::temporary("/wallet").into_response(),
+        "/" if site == Site::Wallet => wallet_file("/wallet").expect("the page").into_response(),
+        _ if site == Site::Wallet => StatusCode::NOT_FOUND.into_response(),
+        _ if lnurl.iter().any(|p| path.starts_with(p)) => only_json(next.run(request).await),
+        _ => match explorer_page(&host, request.uri(), &state) {
+            Some(to) => Redirect::temporary(&to).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+    }
 }
 
 /// GET /ledger
@@ -352,7 +550,7 @@ async fn explorer_live() -> Html<&'static str> {
 
 /// GET /wallet
 ///
-/// Always serves the web wallet regardless of Host. Symmetric with
+/// The web wallet, in development (elsewhere: `keep_the_wallet_apart`). Symmetric with
 /// `/explorer` and `/ledger` for dev URLs.
 async fn wallet_index() -> Html<&'static str> {
     Html(assets().wallet_index)
@@ -372,7 +570,7 @@ async fn wallet_index() -> Html<&'static str> {
 /// identical and the per-request hot path is a pointer dereference.
 ///
 /// Only the HTML entry pages live here — they need Host-aware dispatch
-/// (see `root_index`). Every other asset (sw.js, tlv-catalog.js, vendor/*,
+/// (see `by_site`). Every other asset (sw.js, tlv-catalog.js, vendor/*,
 /// the explorer's shared.js) is served straight off disk by the router's
 /// `ServeDir` fallback, so there's no per-file wiring to forget.
 struct StaticAssets {
@@ -383,6 +581,8 @@ struct StaticAssets {
     explorer_deposits: &'static str,
     explorer_live: &'static str,
     wallet_index: &'static str,
+    wallet_to_cli: &'static str,
+    wallet_worker: &'static str,
     request_payment: &'static str,
 }
 
@@ -402,6 +602,8 @@ impl StaticAssets {
             explorer_deposits: load("explorer/deposits.html"),
             explorer_live: load("explorer/live.html"),
             wallet_index: load("wallet/index.html"),
+            wallet_to_cli: load("wallet/web-wallet-to-cli.py"),
+            wallet_worker: load("wallet/sw.js"),
             request_payment: load("explorer/request-payment.html"),
         }
     }
@@ -419,6 +621,24 @@ fn web_assets_service(
     ServeDir::new(dir.join("wallet")).fallback(ServeDir::new(dir.join("explorer")))
 }
 
+/// What no route has: a file of the explorer's (`by_site` lets no other name get here).
+async fn web_file(
+    State(state): State<Arc<AppState>>,
+    AskedHost(host): AskedHost,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use tower::ServiceExt;
+    use tower_http::services::ServeDir;
+    let dir = std::path::Path::new(&state.web_dir);
+    let path = request.uri().path();
+    // Some of its scripts are under wallet/; the page and the service worker there are not for here.
+    let of_wallet = is_script(path) && path != "/sw.js";
+    if site(&host, &state) == Site::Explorer && !of_wallet {
+        return ServeDir::new(dir.join("explorer")).oneshot(request).await.into_response();
+    }
+    web_assets_service(dir).oneshot(request).await.into_response()
+}
+
 static ASSETS: std::sync::OnceLock<StaticAssets> = std::sync::OnceLock::new();
 
 fn assets() -> &'static StaticAssets {
@@ -433,7 +653,7 @@ fn assets() -> &'static StaticAssets {
 /// `deposit_id` is the 32-char hex deposit identifier (descriptor hash).
 async fn lnurlp_metadata(
     State(state): State<Arc<AppState>>,
-    Host(host): Host,
+    AskedHost(host): AskedHost,
     Path(deposit_id): Path<String>,
 ) -> Result<Json<LnurlPayResponse>, (StatusCode, Json<LnurlError>)> {
     let ledger_hex = extract_ledger_from_host(&host, &state.domain)
@@ -613,7 +833,7 @@ fn gift_unwrap_response(recipient: &Keys, event: &Event) -> Option<serde_json::V
 /// Creates an invoice via the operator's deposits-node. Ledger from Host subdomain.
 async fn lnurlp_callback(
     State(state): State<Arc<AppState>>,
-    Host(host): Host,
+    AskedHost(host): AskedHost,
     Path(deposit_id): Path<String>,
     Query(params): Query<CallbackParams>,
 ) -> Result<Json<CallbackResponse>, (StatusCode, Json<LnurlError>)> {
@@ -1131,6 +1351,47 @@ async fn handle_ledger_update_event(state: &AppState, event: &Event) {
 // Main
 // ============================================================================
 
+fn routes(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/.well-known/lnurlp/:deposit_id", get(lnurlp_metadata))
+        .route("/lnurl/callback/:deposit_id", get(lnurlp_callback))
+        // Same-origin "request to pay": page + its invoice-creation API.
+        .route("/request-payment", get(request_payment_page))
+        .route("/api/request-payment", get(request_payment_invoice))
+        // Explorer + wallet pages — Host-aware default plus explicit
+        // paths for dev. HTML is loaded from DEPOSITS_WEB_DIR at startup
+        // (see StaticAssets). See the handler docs for routing rules.
+        .route("/", get(explorer_overview))
+        .route("/ledger", get(explorer_ledger))
+        .route("/explorer", get(explorer_overview))
+        // Top-nav section URLs. `nodes` and `ledgers` both serve the
+        // operators+ledgers overview for now (forward-compatible: when those
+        // views split, only these handlers change, not the nav).
+        .route("/nodes", get(explorer_overview))
+        .route("/ledgers", get(explorer_overview))
+        .route("/update", get(explorer_update))
+        .route("/deposit", get(explorer_deposit))
+        .route("/deposits", get(explorer_deposits))
+        .route("/live", get(explorer_live))
+        .route("/wallet", get(wallet_index))
+        // Everything else (sw.js, tlv-catalog.js, vendor/*, the explorer's
+        // shared.js) is a static file under deposits-web/. Serve the
+        // directory rather than hand-wiring a route per asset — adding a
+        // vendor file is now just dropping it in the tree.
+        .fallback(web_file)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            by_site,
+        ))
+        // Compress text responses (HTML + JS) per the client's
+        // Accept-Encoding (br/gzip). The UI is mostly large text assets
+        // (index.html ~280KB, jsqr.js ~320KB); uncompressed they saturate
+        // the HTTP/2 connection-level flow-control window so sibling
+        // requests stall waiting for first byte. Shrinks the payload ~4-5x.
+        .layer(tower_http::compression::CompressionLayer::new())
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     deposits_nostr::install_default_crypto_provider();
@@ -1165,6 +1426,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     let domain = std::env::var("LNURL_DOMAIN").unwrap_or_else(|_| "localhost:3000".to_string());
+    let domain = plain_host("LNURL_DOMAIN", &domain)?;
+    let explorer_host = explorer_host(std::env::var("LNURL_EXPLORER_HOST").ok(), &domain)?;
     let listen = std::env::var("LNURL_LISTEN").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
     let min_sats: u64 = std::env::var("LNURL_MIN_SATS")
         .ok()
@@ -1178,6 +1441,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("deposits-lnurl starting");
     log::info!("  pubkey: {}", keys.public_key().to_bech32()?);
     log::info!("  domain: {}", domain);
+    log::info!(
+        "  explorer: at {explorer_host} (LNURL_EXPLORER_HOST). That name has to lead here too, or there \
+         is no explorer: every other name sends its pages there. If it led to this gateway before \
+         2026-12-17 (as *.{domain} would), somebody may have used the web wallet there: choose another"
+    );
+    log::info!("  web wallet (paused): /wallet on every name but the explorer's, and at wallet.{domain}");
     log::info!("  relays: {:?}", relay_urls);
     log::info!("  limits: {}-{} sats", min_sats, max_sats);
     log::info!(
@@ -1211,6 +1480,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         keys,
         client,
         domain,
+        explorer_host,
+        web_dir: asset_dir,
         min_msats: min_sats * 1000,
         max_msats: max_sats * 1000,
         pending: Mutex::new(HashMap::new()),
@@ -1224,43 +1495,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listen_for_responses(listener_state).await;
     });
 
-    // Build HTTP routes
-    let app = Router::new()
-        .route("/.well-known/lnurlp/:deposit_id", get(lnurlp_metadata))
-        .route("/lnurl/callback/:deposit_id", get(lnurlp_callback))
-        // Same-origin "request to pay": page + its invoice-creation API.
-        .route("/request-payment", get(request_payment_page))
-        .route("/api/request-payment", get(request_payment_invoice))
-        // Explorer + wallet pages — Host-aware default plus explicit
-        // paths for dev. HTML is loaded from DEPOSITS_WEB_DIR at startup
-        // (see StaticAssets). See the handler docs for routing rules.
-        .route("/", get(root_index))
-        .route("/ledger", get(explorer_ledger))
-        .route("/explorer", get(explorer_overview))
-        // Top-nav section URLs. `nodes` and `ledgers` both serve the
-        // operators+ledgers overview for now (forward-compatible: when those
-        // views split, only these handlers change, not the nav).
-        .route("/nodes", get(explorer_overview))
-        .route("/ledgers", get(explorer_overview))
-        .route("/update", get(explorer_update))
-        .route("/deposit", get(explorer_deposit))
-        .route("/deposits", get(explorer_deposits))
-        .route("/live", get(explorer_live))
-        .route("/wallet", get(wallet_index))
-        // Everything else (sw.js, tlv-catalog.js, vendor/*, the explorer's
-        // shared.js) is a static file under deposits-web/. Serve the
-        // directory rather than hand-wiring a route per asset — adding a
-        // vendor file is now just dropping it in the tree. Wallet assets
-        // live under `wallet/`; the explorer's `shared.js` lives under
-        // `explorer/`, so fall back there for paths not found in wallet/.
-        .fallback_service(web_assets_service(std::path::Path::new(&asset_dir)))
-        // Compress text responses (HTML + JS) per the client's
-        // Accept-Encoding (br/gzip). The UI is mostly large text assets
-        // (index.html ~280KB, jsqr.js ~320KB); uncompressed they saturate
-        // the HTTP/2 connection-level flow-control window so sibling
-        // requests stall waiting for first byte. Shrinks the payload ~4-5x.
-        .layer(tower_http::compression::CompressionLayer::new())
-        .with_state(state);
+    let app = routes(state);
 
     log::info!("Listening on {}", listen);
     let listener = tokio::net::TcpListener::bind(&listen).await?;
@@ -1311,6 +1546,246 @@ mod static_asset_tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "missing asset");
+    }
+}
+
+/// The wallet's seed is readable by every page of its origin: on 2026-12-17 one advertisement, shown by
+/// the explorer on the wallet's host, took it.
+#[cfg(test)]
+mod one_site_a_host_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    const WALLET: [&str; 2] = ["/wallet", "/index.html"];
+    const WITH_IT: [&str; 2] = ["/web-wallet-to-cli.py", "/sw.js"];
+    const PAGES: [&str; 9] = [
+        "/explorer", "/nodes", "/ledgers", "/ledger", "/update", "/deposit", "/deposits", "/live",
+        "/request-payment",
+    ];
+    const SCRIPTS: [&str; 4] =
+        ["/shared.js", "/tlv-catalog.js", "/vendor/noble-curves-secp256k1.js", "/vendor/qrcode-generator.js"];
+    /// Other spellings of a page's name, and what else lies in the directories.
+    const ODD: [&str; 11] = [
+        "/%69ndex.html", "//index.html", "/./index.html", "/vendor/../index.html", "/index.html/",
+        "/vendor/%2e%2e/index.html", "/%6cedger", "/explorer/ledger.html", "/tests/browser/harness.html",
+        "/package.json", "/nothing",
+    ];
+    /// Names that had the wallet, and what a proxy that passes no Host on makes of every name.
+    const OLD: [&str; 7] = [
+        "example.com", "EXAMPLE.com:443", "explorer.example.com", "www.example.com", "203.0.113.7",
+        "127.0.0.1:3000", "localhost:3000",
+    ];
+
+    fn gateway(domain: &str) -> Router {
+        let web = concat!(env!("CARGO_MANIFEST_DIR"), "/../deposits-web");
+        ASSETS.get_or_init(|| StaticAssets::load(std::path::Path::new(web)));
+        let keys = Keys::generate();
+        routes(Arc::new(AppState {
+            client: Client::new(keys.clone()),
+            keys,
+            domain: domain.into(),
+            explorer_host: explorer_host(None, domain).unwrap(),
+            web_dir: web.into(),
+            min_msats: 1,
+            max_msats: 1,
+            pending: Default::default(),
+            ledger_info: Default::default(),
+            pending_zaps: Default::default(),
+        }))
+    }
+
+    async fn ask(app: &Router, method: &str, host: &str, path: &str) -> axum::response::Response {
+        let ask = Request::builder().method(method).uri(path).header("host", host);
+        app.clone().oneshot(ask.body(Body::from("password=seed")).unwrap()).await.unwrap()
+    }
+
+    /// What `host` answers to `path`: the wallet's page, another, somewhere else, or its status.
+    async fn at(app: &Router, host: &str, path: &str) -> String {
+        let r = ask(app, "GET", host, path).await;
+        if let Some(to) = r.headers().get(header::LOCATION) {
+            return to.to_str().unwrap().into();
+        }
+        let status = r.status();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        match status {
+            StatusCode::OK if body.contains("<title>Deposits Wallet") => "wallet".into(),
+            StatusCode::OK if body.contains("<title>") => "other page".into(),
+            StatusCode::OK => "file".into(),
+            s => s.as_u16().to_string(),
+        }
+    }
+
+    async fn has_the_wallets_page(app: &Router, host: &str) {
+        for path in WALLET {
+            assert_eq!(at(app, host, path).await, "wallet", "{host}{path}");
+            let r = ask(app, "GET", host, path).await;
+            let framed = r.headers().get(header::CONTENT_SECURITY_POLICY).unwrap();
+            assert_eq!(framed, "frame-ancestors 'none'");
+        }
+        for path in WITH_IT {
+            assert_eq!(at(app, host, path).await, "file", "{host}{path}");
+            assert_eq!(ask(app, "GET", host, path).await.headers()[NOSNIFF.0], "nosniff");
+        }
+        assert_eq!(at(app, host, "/wallet/").await, "/wallet", "{host}");
+        for path in WALLET.iter().chain(&WITH_IT).chain(&["/", "/ledger", "/api/request-payment", "/nothing"]) {
+            for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+                let status = ask(app, method, host, path).await.status();
+                assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {host}{path}");
+            }
+        }
+        for path in SCRIPTS.iter().chain(&ODD) {
+            assert_eq!(at(app, host, path).await, "404", "{host}{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wallets_host_has_its_page_and_nothing_else() {
+        let app = gateway("example.com");
+        for host in ["wallet.example.com", "WALLET.example.com:443", "wallet.localhost:3000"] {
+            has_the_wallets_page(&app, host).await;
+            assert_eq!(at(&app, host, "/").await, "wallet", "{host}");
+            for path in PAGES.iter().chain(&["/api/request-payment", "/.well-known/lnurlp/x", "/lnurl/callback/x"]) {
+                assert_eq!(at(&app, host, path).await, "404", "{host}{path}");
+            }
+        }
+    }
+
+    /// No page but the wallet's runs where a seed may be, and its owner finds it there.
+    #[tokio::test]
+    async fn an_old_name_has_the_wallets_page_and_sends_the_explorers_on() {
+        let app = gateway("example.com");
+        for host in OLD {
+            has_the_wallets_page(&app, host).await;
+            assert_eq!(at(&app, host, "/").await, "//ledgers.example.com/", "{host}");
+            for path in PAGES {
+                let there = format!("//ledgers.example.com{path}");
+                assert_eq!(at(&app, host, path).await, there, "{host}");
+                assert_eq!(at(&app, host, &format!("{path}?relay=ws://x&a=b")).await, format!("{there}?relay=ws://x&a=b"));
+            }
+            assert_eq!(at(&app, host, "/ledger.html").await, "//ledgers.example.com/ledger", "{host}");
+        }
+        // a ledger's own name: the page is told which
+        let id = "ab".repeat(32);
+        let host = format!("{id}.example.com");
+        has_the_wallets_page(&app, &host).await;
+        assert_eq!(at(&app, &host, "/").await, format!("//ledgers.example.com/ledger?ledger={id}"));
+        assert_eq!(at(&app, &host, "/deposits?x=1").await, format!("//ledgers.example.com/deposits?ledger={id}&x=1"));
+        assert_eq!(at(&app, &host, "/ledger?ledger=cd").await, "//ledgers.example.com/ledger?ledger=cd");
+    }
+
+    /// What an LNURL path answers there is no page, whatever it was asked.
+    #[tokio::test]
+    async fn an_lnurl_answer_on_an_old_name_is_json() {
+        let app = gateway("example.com");
+        let html = "%3Cscript%3Ealert(1)%3C/script%3E";
+        let asked = [
+            format!("/.well-known/lnurlp/{html}"),
+            format!("/.well-known/lnurlp/{html}/{html}"),
+            format!("/lnurl/callback/{html}"),
+            format!("/lnurl/callback/{html}?amount={html}"),
+            "/api/request-payment".into(),
+            format!("/api/request-payment?ledger={html}&deposit={html}&amount_sats=1"),
+            format!("/api/request-payment?ledger={html}&deposit={html}&amount_sats={html}"),
+            format!("/api/request-payment/{html}"),
+        ];
+        for path in asked {
+            let r = ask(&app, "GET", "example.com", &path).await;
+            assert!(!r.status().is_redirection() , "{path}");
+            assert_eq!(r.headers()[header::CONTENT_TYPE], "application/json", "{path}");
+            assert_eq!(r.headers()[NOSNIFF.0], "nosniff", "{path}");
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            assert!(serde_json::from_slice::<serde_json::Value>(&body).is_ok(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_explorers_host_has_no_wallet() {
+        let app = gateway("example.com");
+        for host in ["ledgers.example.com", "Ledgers.example.com:443"] {
+            for path in WALLET.iter().chain(&["/wallet/"]) {
+                assert_eq!(at(&app, host, path).await, "//wallet.example.com/", "{host}{path}");
+            }
+            for path in PAGES.iter().chain(&["/"]) {
+                assert_eq!(at(&app, host, path).await, "other page", "{host}{path}");
+            }
+            for path in SCRIPTS {
+                assert_eq!(at(&app, host, path).await, "file", "{host}{path}");
+            }
+            for path in ODD.iter().chain(&WITH_IT) {
+                assert_ne!(at(&app, host, path).await, "wallet", "{host}{path}");
+            }
+            assert_eq!(at(&app, host, "/sw.js").await, "404", "{host}");
+        }
+    }
+
+    #[test]
+    fn the_explorer_gets_no_name_that_had_the_wallet() {
+        for bad in [
+            "example.com", "Example.com:443", "wallet.example.com", "explorer.example.com", "example.com.",
+            " example.com", "example.com ", "example.com.:443", "WALLET.example.com.", "www.example.com",
+            "https://example.com", "//example.com", "example.com/", "example.com\t", "exam ple.com", "",
+            "a@example.com", "example.com:", "example.com:x", ".example.com", "example.com..", "ex\u{e4}mple.com",
+        ] {
+            assert!(explorer_host(Some(bad.into()), "example.com").is_err(), "{bad}");
+        }
+        assert_eq!(explorer_host(Some("see.example.org".into()), "example.com").unwrap(), "see.example.org");
+        assert_eq!(explorer_host(Some(" See.example.org.:8443".into()), "example.com").unwrap(), "see.example.org:8443");
+        // the domain is put in the same form first, so that nothing differs from it by its spelling
+        for domain in ["example.com.", " example.com", "EXAMPLE.com"] {
+            assert_eq!(plain_host("LNURL_DOMAIN", domain).unwrap(), "example.com", "{domain:?}");
+        }
+        for bad in ["https://example.com", "example.com/pay", ""] {
+            assert!(plain_host("LNURL_DOMAIN", bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A shared cache keeps one answer for a name: nobody but the one who asks may choose which.
+    #[tokio::test]
+    async fn only_the_host_header_names_the_site_and_no_cache_keeps_it() {
+        let app = gateway("example.com");
+        let there = "ledgers.example.com";
+        for (by, value) in [
+            ("x-forwarded-host", there.to_string()),
+            ("forwarded", format!("host={there}")),
+            ("x-host", there.into()),
+            ("x-original-host", there.into()),
+            ("x-forwarded-server", there.into()),
+        ] {
+            let ask = Request::builder().uri("/ledger").header("host", "example.com").header(by, &value);
+            let r = app.clone().oneshot(ask.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.headers()[header::LOCATION], "//ledgers.example.com/ledger", "{by}");
+        }
+        // named twice, or two ways
+        for ask in [
+            Request::builder().uri("/ledger").header("host", "example.com").header("host", there),
+            Request::builder().uri(format!("http://{there}/ledger")).header("host", "example.com"),
+            Request::builder().uri("/ledger"),
+        ] {
+            let r = app.clone().oneshot(ask.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
+        for host in ["example.com", "wallet.example.com", there] {
+            for path in WALLET.iter().chain(&WITH_IT).chain(&PAGES).chain(&["/", "/nothing", "/.well-known/lnurlp/x"]) {
+                let r = ask(&app, "GET", host, path).await;
+                assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store", "{host}{path}");
+            }
+        }
+        // the name with its last dot is another origin: not the explorer's
+        assert_eq!(at(&app, "ledgers.example.com.", "/ledger").await, "//ledgers.example.com/ledger");
+    }
+
+    #[tokio::test]
+    async fn in_development_localhost_has_both() {
+        let app = gateway("localhost:3000");
+        for host in ["localhost:3000", "127.0.0.1:3000"] {
+            assert_eq!(at(&app, host, "/wallet").await, "wallet");
+            assert_eq!(at(&app, host, "/ledger").await, "other page");
+        }
+        assert_eq!(at(&app, "192.168.1.4:3000", "/ledger").await, "//ledgers.localhost:3000/ledger");
+        assert_eq!(at(&app, "wallet.localhost:3000", "/ledger").await, "404");
     }
 }
 

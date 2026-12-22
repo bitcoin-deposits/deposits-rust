@@ -76,6 +76,7 @@ docker run -d \
 | `LNURL_NSEC` | yes | — | Nostr secret key (hex or nsec bech32). Used to sign `make_invoice` requests. |
 | `LNURL_RELAYS` | yes | — | Comma-separated relay URLs. Must include the operators' relays. |
 | `LNURL_DOMAIN` | yes | — | Base domain. Subdomains are bech32-encoded ledger IDs. |
+| `LNURL_EXPLORER_HOST` | | `ledgers.<LNURL_DOMAIN>` | The explorer's host name. It has to lead to the gateway too: every other name sends the explorer's pages there, because a web wallet's seed may be stored on it. Not a name that served the web wallet. |
 | `LNURL_LISTEN` | no | `0.0.0.0:3000` | HTTP listen address. |
 | `LNURL_MIN_SATS` | no | `1` | Minimum payment in sats. |
 | `LNURL_MAX_SATS` | no | `1000000` | Maximum payment in sats. |
