@@ -572,6 +572,32 @@ mod authorize_receive {
         assert!(auth.authorize_receive(&descriptor, &did, None, &witness));
     }
 
+    /// A receive is judged by what its descriptor reads of the deposit (DEP-16 §Value functions):
+    /// with nothing known it is no verdict, so refused; with the deposit, by its balance.
+    #[test]
+    fn a_receive_reads_the_deposit() {
+        use deposits_protocol::types::Readings;
+        let (sk, pk) = keypair(0x11);
+        let descriptor = format!("wsh(and(pk({}),balance_at_most(5000)))", pk);
+        let did = [0xCC; 16];
+        let sighash = receive_op_sighash(&did, 1, u32::MAX, None);
+        let witness = ReceiveWitness {
+            nonce: 1,
+            expiry: u32::MAX,
+            signatures: one_sig(pk, sign(&sk, &sighash)),
+        };
+        let auth = Dep16Authorizer::new();
+        let holding = |balance| Readings::Deposit {
+            balance,
+            last_signed_activity: 0,
+            opened_at_block: 0,
+            height: 100,
+        };
+        assert!(!auth.authorize_receive(&descriptor, &did, None, &witness));
+        assert!(auth.authorize_receive_reading(&descriptor, &did, None, &witness, &holding(5000)));
+        assert!(!auth.authorize_receive_reading(&descriptor, &did, None, &witness, &holding(5001)));
+    }
+
     /// A signature from a key the descriptor doesn't reference is rejected.
     /// (Specifically: the descriptor expects pk(K), but the witness carries a
     /// signature keyed to K' ≠ K.)

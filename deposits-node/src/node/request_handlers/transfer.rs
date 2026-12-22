@@ -348,10 +348,10 @@ impl Node {
                 .filter_map(|m| m.max_transfer_timeout_blocks)
                 .min()
                 .unwrap_or(1008); // default ~1 week
-            // DEP-09 §Transfer Timeout Limits: within `max_transfer_timeout_blocks` of the
-            // TransferLock's own block_height, which is stamped at the chain tip — not of the
-            // ledger's previous update. A ledger idle since height 19683 refused every lock whose
-            // timeout was set from the tip (signet, 2026-12).
+                                  // DEP-09 §Transfer Timeout Limits: within `max_transfer_timeout_blocks` of the
+                                  // TransferLock's own block_height, which is stamped at the chain tip — not of the
+                                  // ledger's previous update. A ledger idle since height 19683 refused every lock whose
+                                  // timeout was set from the tip (signet, 2026-12).
             let current_block = transfer_bound_height(
                 self.wallet.get_block_height().ok(),
                 ledger.history.last().map(|u| u.block_height),
@@ -460,11 +460,12 @@ impl Node {
                             );
                         }
                         let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-                        if !authorizer.authorize_receive(
+                        if !authorizer.authorize_receive_reading(
                             &dest_deposit.descriptor,
                             &destination_deposit_id,
                             Some(&transfer_id),
                             &recv_witness,
+                            &deposits_core::types::Readings::of_deposit(dest_deposit, tip),
                         ) {
                             return (
                                 false,
@@ -668,8 +669,15 @@ impl Node {
                 Some(p) => p,
                 None => return (false, None, Some("Pending transfer not found".to_string())),
             };
-            if !deposits_core::dep16::Dep16Authorizer::new()
-                .authorize(&pending.completion_script, &operation)
+            // DEP-09: a release condition reads only the height, here the tip as we know it.
+            let readings = deposits_core::types::Readings::Release {
+                height: self.wallet.get_block_height().unwrap_or(0),
+            };
+            if deposits_core::dep16::Dep16Authorizer::new().judge_reading(
+                &pending.completion_script,
+                &operation,
+                &readings,
+            ) != deposits_core::types::Authority::Granted
             {
                 return (
                     false,
@@ -736,9 +744,7 @@ impl Node {
 /// The height a TransferLock's `timeout_height` is bounded from (DEP-09): the chain tip the lock
 /// will be stamped at; the ledger's last update only when the tip is unknown.
 pub(crate) fn transfer_bound_height(tip: Option<u32>, last_update: Option<u32>) -> u32 {
-    tip.filter(|h| *h > 0)
-        .or(last_update)
-        .unwrap_or(0)
+    tip.filter(|h| *h > 0).or(last_update).unwrap_or(0)
 }
 
 #[cfg(test)]

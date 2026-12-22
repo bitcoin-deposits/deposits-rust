@@ -69,25 +69,28 @@ impl Node {
         // If the deposit exists with receive_requires_sig, require the
         // caller to attach a `receive_witness` that satisfies the descriptor.
         {
+            let tip = self.wallet.get_block_height().unwrap_or(0);
+            // What its descriptor reads: the deposit as it stands, at our tip.
             let needs_witness = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers
-                    .get(&request.ledger_id)
-                    .and_then(|ledger_arc| {
-                        let ledger = ledger_arc.read().unwrap();
-                        ledger
-                            .state
-                            .deposits
-                            .get(&deposit_id)
-                            .map(|d| d.receive_requires_sig)
-                    })
-                    .unwrap_or(false)
+                ledgers.get(&request.ledger_id).and_then(|ledger_arc| {
+                    let ledger = ledger_arc.read().unwrap();
+                    ledger
+                        .state
+                        .deposits
+                        .get(&deposit_id)
+                        .filter(|d| d.receive_requires_sig)
+                        .map(|d| deposits_core::types::Readings::of_deposit(d, tip))
+                })
             };
-            if needs_witness {
-                let tip = self.wallet.get_block_height().unwrap_or(0);
-                if let Err(msg) =
-                    super::deposits::verify_receive_witness(&descriptor, &deposit_id, request, tip)
-                {
+            if let Some(readings) = needs_witness {
+                if let Err(msg) = super::deposits::verify_receive_witness(
+                    &descriptor,
+                    &deposit_id,
+                    request,
+                    tip,
+                    &readings,
+                ) {
                     return (false, None, Some(msg));
                 }
             }

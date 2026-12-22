@@ -111,6 +111,24 @@ impl Dep16Authorizer {
         transfer_id: Option<&[u8]>,
         receive_witness: &ReceiveWitness,
     ) -> bool {
+        self.authorize_receive_reading(
+            descriptor,
+            deposit_id,
+            transfer_id,
+            receive_witness,
+            &Readings::Unknown,
+        )
+    }
+
+    /// [`Self::authorize_receive`] with what the descriptor may read of the deposit.
+    pub fn authorize_receive_reading(
+        &self,
+        descriptor: &str,
+        deposit_id: &deposits_protocol::types::DepositId,
+        transfer_id: Option<&[u8]>,
+        receive_witness: &ReceiveWitness,
+        readings: &Readings,
+    ) -> bool {
         contained(|| {
             authorize_receive_inner(
                 &self.verifier,
@@ -118,6 +136,7 @@ impl Dep16Authorizer {
                 deposit_id,
                 transfer_id,
                 receive_witness,
+                readings,
             )
         }) == Authority::Granted
     }
@@ -164,6 +183,7 @@ fn authorize_receive_inner(
     deposit_id: &deposits_protocol::types::DepositId,
     transfer_id: Option<&[u8]>,
     receive_witness: &ReceiveWitness,
+    readings: &Readings,
 ) -> Option<Authority> {
     let d = miniscript::calculus::parse::<PublicKey>(descriptor).ok()?;
     let op = super::operations::receive_op(
@@ -185,7 +205,7 @@ fn authorize_receive_inner(
         }
         witness = witness.with_signature(key, Dep16Signature(sig_bytes));
     }
-    verdict(&d, &op, &witness, verifier, &Readings::Unknown)
+    verdict(&d, &op, &witness, verifier, readings)
 }
 
 /// The actual authorization logic, factored out so the trait method can `unwrap_or(false)`

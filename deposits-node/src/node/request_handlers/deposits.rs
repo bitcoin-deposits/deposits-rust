@@ -65,6 +65,7 @@ pub(super) fn verify_receive_witness(
     deposit_id: &deposits_core::types::DepositId,
     request: &crate::nostr::LedgerRequest,
     chain_tip: u32,
+    readings: &deposits_core::types::Readings,
 ) -> Result<(), String> {
     let witness_value = request
         .params
@@ -80,7 +81,7 @@ pub(super) fn verify_receive_witness(
         ));
     }
     let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-    if authorizer.authorize_receive(descriptor, deposit_id, None, &witness) {
+    if authorizer.authorize_receive_reading(descriptor, deposit_id, None, &witness, readings) {
         Ok(())
     } else {
         Err("receive_witness does not satisfy deposit descriptor".to_string())
@@ -623,23 +624,24 @@ impl Node {
         // require a `receive_witness` that satisfies the descriptor.
         // The witness covers the deposit_id padded to 32 bytes.
         {
+            let tip = self.wallet.get_block_height().unwrap_or(0);
+            // What its descriptor reads: the deposit as it stands, at our tip.
             let needs_witness = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
-                ledgers
-                    .get(&resolved_ledger_id)
-                    .and_then(|ledger_arc| {
-                        let ledger = ledger_arc.read().unwrap();
-                        ledger
-                            .state
-                            .deposits
-                            .get(&deposit_id)
-                            .map(|d| d.receive_requires_sig)
-                    })
-                    .unwrap_or(false)
+                ledgers.get(&resolved_ledger_id).and_then(|ledger_arc| {
+                    let ledger = ledger_arc.read().unwrap();
+                    ledger
+                        .state
+                        .deposits
+                        .get(&deposit_id)
+                        .filter(|d| d.receive_requires_sig)
+                        .map(|d| deposits_core::types::Readings::of_deposit(d, tip))
+                })
             };
-            if needs_witness {
-                let tip = self.wallet.get_block_height().unwrap_or(0);
-                if let Err(msg) = verify_receive_witness(&descriptor, &deposit_id, request, tip) {
+            if let Some(readings) = needs_witness {
+                if let Err(msg) =
+                    verify_receive_witness(&descriptor, &deposit_id, request, tip, &readings)
+                {
                     return (false, None, Some(msg));
                 }
             }
