@@ -2365,6 +2365,18 @@ async fn a_wallet_restored_from_its_phrase_takes_what_the_ledgers_opened() {
     real.push(&kp(OP), opened(0), 31, &all);
     real.push(&kp(OP), opened(first_of(regtest)), 31, &all);
     real.push(&kp(OP), opened(far), 31, &all);
+    // and one whose owner rotated it to a key of another seed: not ours to sign for any more
+    let rotated = first_of(regtest) + 3;
+    real.push(&kp(OP), opened(rotated), 31, &all);
+    let rotate = LedgerOperation::DepositKeyRotate {
+        deposit_id: ours(rotated).0,
+        new_descriptor: descriptor(9),
+        nonce: 1,
+        expiry: 200,
+        witness: DescriptorWitness::new(),
+    };
+    let rotate = deposits_core::signing::sign_op(rotate, &derive_secret_key_at_index(&seed, regtest, rotated).unwrap()).unwrap();
+    real.push(&kp(OP), rotate, 31, &all);
     publish_old(&net, &real.updates).await;
     let mut other = funded_at(&net, "bcrt1qrestore2");
     publish_old(&net, &other.updates).await;
@@ -2391,6 +2403,8 @@ async fn a_wallet_restored_from_its_phrase_takes_what_the_ledgers_opened() {
     assert_eq!(got, [(id(&real), 0), (id(&real), u64::from(first_of(regtest))), (id(&real), u64::from(far))], "{said}");
     assert!(kept.iter().all(|d| d["status"] == "open"), "what it holds is the ledger's to say");
     assert!(said.contains("Looked for: deposits of one key"), "{said}");
+    let told = format!("opened with key {rotated}, and its descriptor is {} now, which this seed alone does not sign for", descriptor(9));
+    assert!(said.contains(&told), "{said}");
     assert!(said.contains(&format!("Relays asked: {}", net.relay)) && said.contains("relay not asked is missed"), "{said}");
     assert!(said.contains("Not taken") && said.contains("verified chain does not"), "{said}");
     assert_eq!(read("seed.hex"), hex::encode(seed));

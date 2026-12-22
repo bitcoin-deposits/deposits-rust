@@ -859,13 +859,21 @@ impl LedgerView {
         };
         let read = c.now.as_ref().ok_or("its custody is not read")?;
         let vouched = |s: &SentUpdate| read.vouched(&s.update).is_ok();
-        let which = UpdatesWhere { ops: &[20, 90], deposit: Some(*deposit), ..Default::default() };
+        // its opening, and its key rotations, alone or in a batch
+        let which = UpdatesWhere { ops: &[20, 23, 90], deposit: Some(*deposit), ..Default::default() };
         let senders = known_senders(&c.read, &self.ledger_id);
-        let opens = all_where(transport, &self.ledger_id, which, &senders, vouched).await;
-        let opens = opens.ok_or("the relays do not say what opened it")?;
-        let at_open = opens.iter().find_map(|s| open_of(&LedgerOperation::tlv_decode(&s.update.message).ok()?));
-        // A custody reading has no balances, nor a rotation's later descriptor.
-        Ok(at_open.map(|at_open| Opened { at_open, now: None, held: None }))
+        let found = all_where(transport, &self.ledger_id, which, &senders, vouched).await;
+        let mut found = found.ok_or("the relays do not say what opened it")?;
+        found.sort_by_key(|s| s.update.sequence_number);
+        let ops: Vec<LedgerOperation> = found.iter().filter_map(|s| LedgerOperation::tlv_decode(&s.update.message).ok()).collect();
+        let Some(at_open) = ops.iter().find_map(open_of) else { return Ok(None) };
+        let rotated = ops.iter().flat_map(|op| op.leaves().into_iter().cloned().collect::<Vec<_>>()).filter_map(|leaf| match leaf {
+            LedgerOperation::DepositKeyRotate { deposit_id, new_descriptor, .. } if deposit_id == *deposit => Some(new_descriptor),
+            _ => None,
+        });
+        let now = rotated.last().unwrap_or_else(|| at_open.clone());
+        // A custody reading has no balances.
+        Ok(Some(Opened { at_open, now: Some(now), held: None }))
     }
 
     /// Whether only the updates that decide whose ledger it is were read.
