@@ -2192,6 +2192,27 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let turn = super::sent::Turn::take().await?;
+    // Without the list, a lock of ours on the ledger that is this very payment is gone on with: its secret
+    // is the wallet's to make again. Every term is checked first, and that it is not about to lapse.
+    let kept = super::sent::Sent::all().iter().any(|s| s.pays.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&hash_hex)));
+    if !kept {
+        let id = hex::encode(source_id);
+        let view = super::sent::current_view(&transport, &ledger_id, std::slice::from_ref(&id)).await?;
+        let own = super::sent::own_lock(&view, &src_sk, config.network, &ledger_id, &source_id, &dest_id, amount_msats, &hash_hex);
+        if let Some((transfer_id, timeout)) = own {
+            let tip = super::clock(&transport, &ledger_id, &source_id).await?.tip.max(view.height());
+            if timeout < tip.saturating_add(super::locks::LEG2_MIN_BLOCKS_LEFT) {
+                return Err(format!(
+                    "nothing sent: the ledger holds our lock for this payment until block {timeout}, too near (block \
+                     {tip}) to reveal its secret; it comes back after it"
+                )
+                .into());
+            }
+            drop(turn);
+            println!("The ledger holds our lock for this payment (until block {timeout}): going on to the reveal.");
+            return reveal(&transport, &ledger_id, transfer_id, preimage, amount_sats, None).await;
+        }
+    }
     let earlier = super::sent::earlier(&transport, &config, &ledger_id, &hash_hex, "transfer_lock", None).await;
     let earlier = earlier.map_err(|e| match e.to_string() {
         why if why.contains("paid already") => {
@@ -2314,13 +2335,26 @@ pub async fn send(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ─── Phase 2: reveal preimage ───
+    reveal(&transport, &ledger_id, transfer_id, preimage, amount_sats, Some(sent)).await
+}
+
+/// `send`'s second half: the secret of our lock `transfer_id`, which `sent` keeps if it was kept.
+async fn reveal(
+    transport: &deposits_nostr::NostrTransport,
+    ledger_id: &str,
+    transfer_id: [u8; 32],
+    preimage: [u8; 32],
+    amount_sats: u64,
+    sent: Option<super::sent::Sent>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use super::WalletRequests;
     let complete_params = serde_json::json!({
         "transfer_id": hex::encode(transfer_id),
         "preimage": hex::encode(preimage),
     });
 
     println!("[2/2] Revealing preimage...");
-    let sent = sent.told_now()?;
+    let sent = sent.map(|s| s.told_now()).transpose()?;
     let complete_req_id = transport
         .request(&ledger_id, "transfer_complete", complete_params)
         .await?;

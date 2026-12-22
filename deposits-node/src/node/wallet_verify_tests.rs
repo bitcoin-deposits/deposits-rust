@@ -2033,12 +2033,22 @@ async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
     (*deposit_id, *descriptor) = (from, ours.clone());
     let m = members();
     c.push(&kp(OP), op, 31, &[&m[0], &m[1]]);
+    let credit = LedgerOperation::InvoiceCredit {
+        payment_hash: [4; 32],
+        deposit_id: from,
+        amount: 1_000_000,
+        invoice_id: "inv-send".into(),
+        sequence_number: 2,
+        wallet_authorization: None,
+        commitment: after(1_000_000, 0),
+    };
+    c.push(&kp(OP), credit, 31, &[&m[0], &m[1]]);
     publish_old(&net, &c.updates).await;
     let lid = id(&c);
 
     // The operator answers questions; locks once `answers` > 0, the secret once it is > 1. It puts nothing
     // on the ledger: a lost answer, as the wallet sees it. What it was sent, by action.
-    let word = balance_word(&c, 0, 0);
+    let word = std::sync::Arc::new(std::sync::Mutex::new(balance_word(&c, 0, 0)));
     let answers = std::sync::Arc::new(AtomicU8::new(0));
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
     let by = crate::nostr::NostrTransport::new(kp(OP).secret_key(), vec![net.relay.clone()]).await.unwrap();
@@ -2048,7 +2058,7 @@ async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
     let mut heard = client.notifications();
     let requests = Filter::new().kind(Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST));
     client.subscribe(vec![requests], None).await.unwrap();
-    let (answers2, asked2, lid2) = (answers.clone(), asked.clone(), lid.clone());
+    let (answers2, asked2, lid2, word2) = (answers.clone(), asked.clone(), lid.clone(), word.clone());
     tokio::spawn(async move {
         let mut done = std::collections::HashSet::new();
         while let Ok(it) = heard.recv().await {
@@ -2068,7 +2078,7 @@ async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
                     continue;
                 }
             }
-            let said = Some(word.clone());
+            let said = Some(word2.lock().unwrap().clone());
             let _ = by.send_ledger_response(&event.id.to_hex(), &lid2, &action, true, said, None, None).await;
         }
         drop(client);
@@ -2078,13 +2088,14 @@ async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
     let record = serde_json::json!([{ "alias": "a", "ledger_id": lid, "descriptor": ours, "key_index": 0 }]);
     std::fs::write(dir.path().join("deposits.json"), record.to_string()).unwrap();
     let to = hex::encode(deposit(US));
-    let run = |more: &[&str]| {
-        let args = [&["a", "5", "--to", &to, "--seed", &seed, "--network", "regtest", "--data-dir",
+    let run_of = |sats: &str, more: &[&str]| {
+        let args = [&["a", sats, "--to", &to, "--seed", &seed, "--network", "regtest", "--data-dir",
             dir.path().to_str().unwrap(), "--relay", &net.relay][..], more].concat();
         let args = serde_json::to_string(&args).unwrap();
         let name = "wallet_verify_tests::the_same_send_run_again_after_a_lost_answer_is_one_payment";
         alone(name, &args).stderr(std::process::Stdio::null()).status().unwrap().success()
     };
+    let run = |more: &[&str]| run_of("5", more);
     let of = |action: &str| -> Vec<serde_json::Value> {
         (asked.lock().unwrap().iter()).filter(|(a, _)| a == action).map(|(_, p)| p.clone()).collect()
     };
@@ -2135,6 +2146,42 @@ async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
         let seen: std::collections::BTreeSet<String> = locks.iter().map(|p| script(p).to_string()).collect();
         assert_eq!(seen.len(), 1 + n, "{more:?}: {seen:#?}");
     }
+
+    // The ledger took the lock, and the list went before the secret did: the wallet makes the secret again
+    // and goes on with the payment, signing nothing more (review, 2026-12-22: it stopped, and the money
+    // sat until the lock's timeout).
+    answers.store(1, Relaxed);
+    pause(1100).await;
+    assert!(!run_of("6", &[]), "its secret is not answered");
+    let lock = of("transfer_lock").into_iter().rfind(|p| p["amount"] == 6000).unwrap();
+    let field = |k: &str| -> [u8; 32] { hex::decode(lock[k].as_str().unwrap()).unwrap().try_into().unwrap() };
+    let (amount, fee) = (lock["amount"].as_u64().unwrap(), lock["fee"].as_u64().unwrap());
+    let taken = LedgerOperation::TransferLock {
+        transfer_nonce: field("transfer_nonce"),
+        source_deposit_id: from,
+        destination_deposit_id: deposit(US),
+        amount,
+        fee,
+        completion_script: lock["completion_script"].as_str().unwrap().into(),
+        timeout_height: lock["timeout_height"].as_u64().unwrap() as u32,
+        transfer_id: field("transfer_id"),
+        nonce: lock["op_nonce"].as_u64().unwrap(),
+        expiry: lock["op_expiry"].as_u64().unwrap() as u32,
+        witness: DescriptorWitness { stack: vec![hex::decode(lock["signature"].as_str().unwrap()).unwrap()] },
+        commitment: after(1_000_000, amount + fee),
+    };
+    c.push(&kp(OP), taken, 32, &[&m[0], &m[1]]);
+    publish_old(&net, &c.updates[c.updates.len() - 1..]).await;
+    *word.lock().unwrap() = balance_word(&c, 1_000_000, amount + fee);
+    std::fs::remove_file(dir.path().join("sent.jsonl")).unwrap();
+    answers.store(2, Relaxed);
+    pause(1100).await;
+    let locks_before = of("transfer_lock").len();
+    assert!(run_of("6", &[]), "it goes on");
+    pause(300).await;
+    assert_eq!(of("transfer_lock").len(), locks_before, "nothing more is locked");
+    let last = of("transfer_complete").pop().unwrap();
+    assert_eq!(last["transfer_id"], lock["transfer_id"], "the ledger's lock is the one revealed for");
 }
 
 /// An exit is paid each time a ledger takes one, so one that got no answer is asked for again as it was
