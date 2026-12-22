@@ -1015,7 +1015,11 @@ impl crate::node::Node {
             let cut =
                 super::armers::eligible_armers_grounded_at(&*chain, &now, None, tip, &grounds);
             let arms = match &cut {
-                Ok(set) => super::armers::manifest_of(&set.participants),
+                Ok(set) => {
+                    let mut armers = set.participants.clone();
+                    self.fits_or_unasked(&hex::encode(updates[0].ledger_id), &mut armers);
+                    super::armers::manifest_of(&armers)
+                }
                 Err(e) if e.contains(super::armers::UNREAD) => return Err(e.clone()),
                 Err(e) => {
                     tracing::info!("no arm manifest to propose: {e}");
@@ -1147,18 +1151,22 @@ impl crate::node::Node {
             Vec<SignedLedgerUpdate>,
             crate::node::armers::GroundsVerdicts,
         ),
-        String,
+        super::arms_exchange::Refusal,
     > {
         let tip = self.tip();
         if tip.is_none() {
             return Err(format!(
                 "{}the chain's height was not read",
                 super::armers::UNREAD
-            ));
+            )
+            .into());
         }
         if let Some(why) = self.entry_ahead(updates).await {
-            return Err(why);
+            return Err(why.into());
         }
+        let closes = (updates.first())
+            .and_then(|u| self.arm_window_closes(&hex::encode(u.ledger_id), updates));
+        self.weigh_proposed_arms(updates, manifest, None, closes)?;
         manifest_scope(updates, manifest, tip)
             .map_err(|e| format!("the proposal's arm manifest names no dispute we hold: {e}"))?;
         let d = self
@@ -1173,35 +1181,24 @@ impl crate::node::Node {
                     "the proposal forks from {}; an entry we hold names {seq}, on a chain its \
                      quorum stands behind",
                     d.reading.fork.0
-                ));
+                )
+                .into());
             }
         }
         if let Some(why) = self.outrun_hold(updates) {
-            return Err(why);
+            return Err(why.into());
         }
         if let Some(why) = named_below_own_promise(updates, &d.reading, tip) {
-            return Err(why);
+            return Err(why.into());
         }
         let chain = self.wallet.chain_backend();
         let taken =
             super::armers::eligible_armers_grounded_at(&*chain, &d.updates, None, tip, &d.grounds)?;
-        if taken.participants.len() != manifest.len() {
-            return Err(format!(
-                "the proposal names {} arms; {} are participants",
-                manifest.len(),
-                taken.participants.len()
-            ));
-        }
         let ours = dispute_in_force(updates, tip, tip);
         let grounds = Box::pin(self.grounds_verdicts(&ours)).await;
         let ours = super::armers::eligible_armers_grounded_at(&*chain, &ours, None, tip, &grounds)?;
-        if let Some(a) = ours
-            .participants
-            .iter()
-            .find(|a| !manifest.iter().any(|m| m.0 == a.key))
-        {
-            return Err(format!("the proposal leaves out the armer {}", a.key));
-        }
+        let cuts = (&taken.participants[..], &ours.participants[..]);
+        self.weigh_proposed_arms(updates, manifest, Some(cuts), closes)?;
         Ok((d.updates, d.grounds))
     }
 

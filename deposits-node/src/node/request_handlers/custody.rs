@@ -99,9 +99,13 @@ impl Node {
                     ledger_prefix,
                     reason
                 );
+                #[cfg(test)]
+                if self.arms_exchange.lock().unwrap().before {
+                    return (false, None, Some(reason.why));
+                }
                 return (
                     false,
-                    None,
+                    reason.says.as_ref().map(|v| v.to_string()),
                     Some(format!("confiscation tx verification: {}", reason)),
                 );
             }
@@ -1198,7 +1202,7 @@ impl Node {
         &self,
         request: &crate::nostr::LedgerRequest,
         expected_sighash: &[u8; 32],
-    ) -> Result<Vec<Vec<[u8; 32]>>, String> {
+    ) -> Result<Vec<Vec<[u8; 32]>>, crate::node::arms_exchange::Refusal> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         use bitcoin::sighash::{SighashCache, TapSighashType};
         use bitcoin::taproot::{LeafVersion, TapLeafHash};
@@ -1221,7 +1225,7 @@ impl Node {
             .map_err(|e| format!("unsigned_tx parse: {}", e))?;
 
         if proposed_tx.input.is_empty() || proposed_tx.output.is_empty() {
-            return Err("a confiscation spends the vault into the lottery output".to_string());
+            return Err("a confiscation spends the vault into the lottery output".to_string().into());
         }
 
         // 2. The shape is read in step 6, from the grounds of the dispute's entries.
@@ -1238,24 +1242,27 @@ impl Node {
         // 4. Fetch the disputed ledger's full update history.
         // Paginated — a bloated fork would otherwise hide
         // DisputeArmed at the tail beyond the 500-event window.
+        self.take_request_attachments(request);
         let mut updates: Vec<SignedLedgerUpdate> =
             self.fetch_dispute_whole(ledger_id.as_str()).await?;
         if updates.is_empty() {
-            return Err("fetch updates: relay returned no events".to_string());
+            return Err("fetch updates: relay returned no events".to_string().into());
         }
         // DEP-03 §Signing: after the arm window closes, as we count it.
         if let Some(why) =
             self.arm_window_open(ledger_id, &self.with_held(ledger_id, updates.clone()))
         {
-            return Err(why);
+            return Err(why.into());
         }
         // DEP-03 §Arm manifests: the dispute is the one the proposer's arms name, as any judge will
         // read it. A proposer from before the manifest sends none: the current dispute as we see it.
         let grounds;
+        let mut held = Vec::new();
         match request.params.get("arms") {
             Some(v) => {
                 let m = crate::node::armers::parse_manifest(v).ok_or("malformed arms")?;
                 updates = self.with_held(ledger_id, updates);
+                held = updates.clone();
                 (updates, grounds) = Box::pin(self.dispute_proposed(&updates, &m)).await?;
             }
             None => {
@@ -1336,7 +1343,7 @@ impl Node {
             qb_collateral_msats,
         ) = latest_qb.ok_or_else(|| "no QuorumBegin observed".to_string())?;
         if !qb_members.contains(&self.node_id) {
-            return Err("we are not a member of the vault it spends".to_string());
+            return Err("we are not a member of the vault it spends".to_string().into());
         }
         let obligations_sats = state.total_deposit_balance() / 1000;
 
@@ -1374,7 +1381,7 @@ impl Node {
             return Err(format!(
                 "only {} DisputeArmed participants found",
                 participants.len()
-            ));
+            ).into());
         }
 
         // DEP-06: the recovery voters of the vault's governing QuorumBegin (≤ the fork point).
@@ -1447,13 +1454,15 @@ impl Node {
         );
         let rebuilt = ladder[0].clone();
         if rebuilt != proposed_tx {
-            return Err(format!(
+            let why = format!(
                 "the proposed confiscation is not the one we rebuild (inputs {} vs {}, outputs {} vs {})",
                 rebuilt.input.len(),
                 proposed_tx.input.len(),
                 rebuilt.output.len(),
                 proposed_tx.output.len()
-            ));
+            );
+            let says = self.differing_entries(&held, request.params.get("entries"));
+            return Err(crate::node::arms_exchange::Refusal { why, says });
         }
 
         // 9. Re-derive the sighash from the proposed tx + reconstructed
@@ -1501,7 +1510,7 @@ impl Node {
             return Err(format!(
                 "tx lock_time {} does not match tier CLTV target {}",
                 lock_time_value, tier.timelock_blocks
-            ));
+            ).into());
         }
         let leaf_script = taproot_builder
             .build_threshold_leaf(tier)
@@ -1543,10 +1552,10 @@ impl Node {
                     "the proposal has {} rungs; our ladder has {}",
                     proposed_rungs.len(),
                     ladder.len()
-                ));
+                ).into());
             }
             if let Some(i) = (0..ladder.len()).find(|i| proposed_rungs[*i] != ladder[*i]) {
-                return Err(format!("rung {i} is not our rebuild's"));
+                return Err(format!("rung {i} is not our rebuild's").into());
             }
             ladder
         };
@@ -1575,7 +1584,7 @@ impl Node {
                 "sighash mismatch: derived={}, claimed={}",
                 hex::encode(derived_bytes),
                 hex::encode(expected_sighash)
-            ));
+            ).into());
         }
 
         Ok(per_rung)

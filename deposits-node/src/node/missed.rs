@@ -295,19 +295,23 @@ impl Node {
                 }
             }
         }
-        // Builder and voters stop at different points of a flood: neither counts its arm. Its entry
-        // still gives the dispute its shape.
+        // Builder and voters stop at different points of a flood. What we did read counts, an arm
+        // only with its whole chain, and what the others lack of it is sent to them (`arms_exchange`).
         if !flooders.is_empty() {
             tracing::warn!(
-                "dispute {}: more than we read published by {:?}, whose arms count for nothing",
+                "dispute {}: more than we read published by {:?}",
                 ledger_tag_of(ledger_id),
                 flooders
             );
-            let flooded = |u: &SignedLedgerUpdate| {
-                let k = u.operator_id.x_only_public_key().0.serialize();
-                flooders.iter().any(|f| f.to_bytes() == k)
-            };
-            all.retain(|u| !(deposits_core::vault_spend::op_is(&u.message, 57) && flooded(u)));
+        }
+        let flooders: HashSet<[u8; 32]> = flooders.iter().map(|f| f.to_bytes()).collect();
+        all = super::arms_exchange::without_loose_arms(
+            self.with_attached(ledger_id, all),
+            &flooders,
+        );
+        {
+            let mut ex = self.arms_exchange.lock().unwrap();
+            ex.flooders.insert(ledger_id.to_string(), flooders);
         }
         // a member's own crowd hides only its own
         if end <= Walk::Crowded {

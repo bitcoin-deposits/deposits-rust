@@ -100,10 +100,10 @@ async fn each_relay_is_walked_by_itself() {
 }
 
 /// A member that publishes without end under its own key kept every read of the dispute unfinished, and
-/// nobody confiscated. Past a limit its arm counts for nothing, for builder and voters alike; its entry
-/// still does, and what the others confiscate a judge excuses.
+/// nobody confiscated. What of it was read counts, its arm as anybody's. (Where one has read the arm and
+/// another has not: arms_exchange_tests.rs.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
+async fn a_member_that_floods_the_dispute_stops_nobody() {
     let s = Spread::new().await;
     for i in 0..3 {
         s.dispute(i, s.tip).await;
@@ -132,11 +132,11 @@ async fn a_member_that_floods_the_dispute_loses_its_arm_and_stops_nobody() {
         who.sort();
         who
     };
-    let mut honest = vec![s.ms[0].pk(), s.ms[1].pk()];
-    honest.sort();
+    let mut all: Vec<_> = s.ms.iter().map(|m| m.pk()).collect();
+    all.sort();
     for m in &s.ms {
         let ups = m.node.fetch_dispute_whole(&s.id).await.unwrap();
-        assert_eq!(armed(&ups), honest, "one reading for all");
+        assert_eq!(armed(&ups), all, "one reading for all");
     }
     // what a ruleset whose entries need no grounds asks for
     let found = s.ms[1].node.fetch_quorum_expired_inline_evidence(&s.id);
