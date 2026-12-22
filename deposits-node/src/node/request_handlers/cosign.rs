@@ -1614,6 +1614,22 @@ impl Node {
                 if !seated.iter().any(|m| m.pubkey == self.node_id) {
                     return (false, None, Some("not a quorum member".to_string()));
                 }
+                // Past the quorum's term no credit to the offer can be cosigned: we would vouch
+                // for a deposit the ledger cannot take (DEP-10, decision 35).
+                let end = ledger.state.quorum_expiry;
+                let Ok(tip) = self.wallet.get_block_height() else {
+                    return (false, None, Some("chain height unknown; retry".to_string()));
+                };
+                if !deposits_core::types::offer_cosignable(end, tip) {
+                    return (
+                        false,
+                        None,
+                        Some(format!(
+                            "the quorum's term ended at block {} and it is block {tip}: no offer is cosigned past it (DEP-10)",
+                            end.unwrap_or(0)
+                        )),
+                    );
+                }
             }
         }
 

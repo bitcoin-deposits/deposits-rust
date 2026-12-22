@@ -1,0 +1,35 @@
+{
+ "_doc": "DEP-10 \u00a7Not past the quorum's term: does a quorum member cosign an offer (cosign_offer) at `height`, its own chain tip, on a ledger whose quorum_expiry is `quorum_expiry` (null: none)? cosign: below it, or no expiry; refuse: at or past it. Signer's policy, never a judge's: an offer cosigned past expiry is still evidence (DEP-06). Shared cl-deposits / deposits-rust / spec vector.",
+ "cases": [
+  {
+   "name": "well before expiry",
+   "quorum_expiry": 10000,
+   "height": 9000,
+   "verdict": "cosign"
+  },
+  {
+   "name": "the block before expiry",
+   "quorum_expiry": 10000,
+   "height": 9999,
+   "verdict": "cosign"
+  },
+  {
+   "name": "at expiry",
+   "quorum_expiry": 10000,
+   "height": 10000,
+   "verdict": "refuse"
+  },
+  {
+   "name": "past expiry",
+   "quorum_expiry": 10000,
+   "height": 10721,
+   "verdict": "refuse"
+  },
+  {
+   "name": "no quorum yet",
+   "quorum_expiry": null,
+   "height": 10000,
+   "verdict": "cosign"
+  }
+ ]
+}

@@ -1096,6 +1096,15 @@ pub fn cosign_expiry_verdict(window: Option<u32>, expiry: u32, height: u32) -> C
     }
 }
 
+/// Whether a quorum member cosigns an offer (`cosign_offer`) at `height`, its own chain tip, on a
+/// ledger whose quorum expires at `quorum_expiry` (`None`, or 0: no quorum yet): below it, or with none
+/// (DEP-10 §Not past the quorum's term). Past it no credit to the offer can be cosigned. The signer's
+/// rule, never a judge's: an offer cosigned past it is still evidence. Shared vector:
+/// `offer_past_expiry.json`.
+pub fn offer_cosignable(quorum_expiry: Option<u32>, height: u32) -> bool {
+    quorum_expiry.is_none_or(|e| e == 0 || height < e)
+}
+
 /// The `expiry` of a depositor-signed operation (the six DEP-17 §nonce and expiry covers).
 pub fn signed_op_expiry(op: &crate::messages::LedgerOperation) -> Option<u32> {
     use crate::messages::LedgerOperation as O;

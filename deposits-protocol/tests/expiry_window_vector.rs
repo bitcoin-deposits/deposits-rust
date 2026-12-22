@@ -3,7 +3,7 @@
 //! (`cosign_expiry_window.json`) and QuorumBegin TLV 375 (`quorum_begin_expiry_window.json`).
 
 use deposits_protocol::messages::LedgerOperation;
-use deposits_protocol::types::cosign_expiry_verdict;
+use deposits_protocol::types::{cosign_expiry_verdict, offer_cosignable};
 use deposits_protocol::{TlvDecode, TlvEncode};
 
 #[test]
@@ -55,5 +55,20 @@ fn quorum_begin_window_tlv_matches_the_shared_vector() {
             case["operation_hex"].as_str().unwrap(),
             "{name}: re-encoded"
         );
+    }
+}
+
+/// DEP-10 §Not past the quorum's term (`offer_past_expiry.json`).
+#[test]
+fn an_offer_past_the_quorums_term_is_refused_as_the_shared_vector_says() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/offer_past_expiry.json")).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 5);
+    for case in cases {
+        let expiry = case["quorum_expiry"].as_u64().map(|e| e as u32);
+        let got = offer_cosignable(expiry, case["height"].as_u64().unwrap() as u32);
+        let said = if got { "cosign" } else { "refuse" };
+        assert_eq!(said, case["verdict"].as_str().unwrap(), "{}", case["name"]);
     }
 }

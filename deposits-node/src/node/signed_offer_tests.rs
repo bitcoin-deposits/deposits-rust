@@ -264,6 +264,50 @@ async fn an_offer_is_cosigned_by_a_member_alone() {
     assert!(q.ms[0].node.process_cosign_offer_request(&request).await.0);
 }
 
+/// Decision 35: past the quorum's term no credit of a payment to an offer can be cosigned, so no member
+/// vouches for one (DEP-10). The block before it, the member cosigns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_offer_is_cosigned_past_the_quorums_term() {
+    let q = Quorum::new().await;
+    let descriptor = format!("pk({})", kp(99).public_key());
+    let offer = (q.op.node)
+        .create_deposit_offer(&q.id, &descriptor, 4000, 1000, 144, None)
+        .unwrap();
+    let request = crate::nostr::LedgerRequest {
+        action: "cosign_offer".into(),
+        ledger_id: q.id.clone(),
+        params: serde_json::json!({
+            "offer_id": hex::encode(offer.offer_id),
+            "deposit_id": hex::encode(offer.deposit_id),
+            "operator_id": offer.operator_id.to_string(),
+            "funding_address": offer.funding_address,
+            "deadline_block": offer.deadline_block,
+            "min_sats": offer.min_amount_sats,
+            "max_sats": offer.max_amount_sats,
+            "operator_signature": hex::encode(offer.operator_signature),
+        }),
+        event_id: String::new(),
+        sender: String::new(),
+        timestamp: 0,
+        addressee: None,
+        gift_wrap_sender: None,
+        subkey_account: None,
+        subkey_attestation: None,
+    };
+    let m = &q.ms[0];
+    let end = {
+        let ledgers = m.node.handler.ledgers.lock().unwrap();
+        let ledger = ledgers.get(&q.id).unwrap().read().unwrap();
+        ledger.state.quorum_expiry.expect("a quorum sits")
+    };
+    let tip = m.node.wallet.get_block_height().unwrap();
+    q.net.mine(end - 1 - tip, &[m]);
+    assert!(m.node.process_cosign_offer_request(&request).await.0, "the block before its end");
+    q.net.mine(1, &[m]);
+    let (signed, _, why) = m.node.process_cosign_offer_request(&request).await;
+    assert!(!signed && why.as_deref().is_some_and(|w| w.contains("no offer is cosigned past it")), "{why:?}");
+}
+
 /// An offer made before 2026-12-16 and open at the upgrade: stored with its hash for an id and a
 /// signature nothing reads. It is evidence of nothing ("unsigned", above), and the operator still
 /// credits what it is paid.
