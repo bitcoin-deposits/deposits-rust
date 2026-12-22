@@ -34,6 +34,11 @@ fn on_the_witness(r: Result<(), String>) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flagged_deposit_is_credited_on_request_only_with_its_owners_witness() {
+    // An invoice not refused goes on to Lightning, which the process environment names: our own fake,
+    // held as every test with one holds it. Without it, ours reached the bridge test's fake LND, which
+    // counts any request it does not know as a payment ("nothing is paid against a forged lock", seen
+    // once in a full run, 2026-12-22).
+    let (_lnd, _one) = super::ln_settle_tests::fake_lnd().await;
     let l = ledger_with(true).await;
     // an incoming transfer
     let id = [0xd1; 32];
