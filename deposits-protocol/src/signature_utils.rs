@@ -93,11 +93,20 @@ pub fn offer_digest(
     )
 }
 
+/// The context signatures are verified with: one for the process. Making one for each signature cost
+/// a good part of reading a long ledger.
+pub fn verifier() -> &'static bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::VerifyOnly> {
+    static ONE: std::sync::OnceLock<
+        bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::VerifyOnly>,
+    > = std::sync::OnceLock::new();
+    ONE.get_or_init(bitcoin::secp256k1::Secp256k1::verification_only)
+}
+
 /// Whether `sig` is `by`'s BIP-340 signature on `digest`.
 pub fn schnorr_verifies(by: &PublicKey, digest: &[u8; 32], sig: &[u8]) -> bool {
-    use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+    use bitcoin::secp256k1::{schnorr::Signature, Message};
     Signature::from_slice(sig).is_ok_and(|s| {
-        Secp256k1::verification_only()
+        verifier()
             .verify_schnorr(&s, &Message::from_digest(*digest), &by.x_only_public_key().0)
             .is_ok()
     })

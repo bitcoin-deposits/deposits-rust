@@ -1694,6 +1694,7 @@ impl Node {
         broadcast: &deposits_core::fraud::FraudBroadcast,
         grounds_at: Option<u64>,
     ) -> Result<(), String> {
+        let mut lapse_stands = false;
         if let Some(f) = self.chain_fault() {
             return Err(format!("{}{}", deposits_core::fraud::NO_VERDICT, f.why));
         }
@@ -2173,6 +2174,7 @@ impl Node {
                 oracle,
                 &authorizer,
             )?;
+            self.nobody_unheard(broadcast).await?;
         }
 
         // WinnerCollateralDeviation's evidence is the on-chain claim TX,
@@ -2224,6 +2226,13 @@ impl Node {
                 answers_readable,
             )
             .map_err(|e| format!("UnauthorizedVaultSpend: {}", e))?;
+            lapse_stands = matches!(
+                &broadcast.proof.evidence,
+                deposits_core::fraud::FraudEvidence::UnauthorizedVaultSpend { challenge_update: Some(_), .. }
+            );
+        }
+        if lapse_stands {
+            self.nobody_unheard(broadcast).await?;
         }
 
         if matches!(
@@ -2234,6 +2243,17 @@ impl Node {
                 .map_err(|e| format!("WinnerCollateralDeviation: {}", e))?;
         }
         Ok(())
+    }
+
+    /// `broadcast` verifies, and rests on somebody's silence: no verdict while a relay that may hold
+    /// its answer is gone.
+    async fn nobody_unheard(&self, broadcast: &deposits_core::fraud::FraudBroadcast) -> Result<(), String> {
+        let hash = broadcast.proof.proof_hash();
+        let what = super::parked_proofs::parked_name(&broadcast.proof.ledger_id, &hash);
+        match self.unheard(&what).await {
+            Some(why) => Err(format!("{}{why}", deposits_core::fraud::NO_VERDICT)),
+            None => Ok(()),
+        }
     }
 
     /// [`Self::judge_fraud_proof`], of one that came.
@@ -2971,6 +2991,8 @@ impl Node {
         // what the fork's own chain credited below the window it starts with
         let mut credits_dropped = original.credits_dropped.clone();
         credits_dropped.retain(|_, seq| *seq <= last_valid_seq);
+        let mut payments_dropped = original.payments_dropped.clone();
+        payments_dropped.retain(|_, (seq, _)| *seq <= last_valid_seq);
         let fork = Ledger {
             state: fork_state,
             protocol: Default::default(),
@@ -2979,6 +3001,7 @@ impl Node {
             created_at: Default::default(),
             pre_quorum_begin: None,
             credits_dropped,
+            payments_dropped,
             verified_checkpoint: Default::default(),
         };
         drop(original);

@@ -416,7 +416,7 @@ impl super::Node {
             let ours = self.cosigned_replicas();
             self.parked_fraud_proofs.lock().unwrap().note_members(ours, Some(now));
         }
-        let fault = self.chain_fault().is_some();
+        let fault = self.chain_fault().is_some() || self.awaits_a_relay();
         let (ready, expired, crowded) = {
             let mut parked = self.parked_fraud_proofs.lock().unwrap();
             let crowded = parked.take_crowded(Instant::now());

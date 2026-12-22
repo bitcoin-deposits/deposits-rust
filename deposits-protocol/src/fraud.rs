@@ -3040,6 +3040,8 @@ pub fn proves_non_conformance(v: &crate::types::ConformanceViolation) -> bool {
         // until the shared validity vector existed, so convicting on them
         // would convict history recorded before the rule.
         V::UnparseableDescriptor { .. } | V::DescriptorTooLarge { .. } => false,
+        // No verdict: what this node cannot evaluate, it cannot convict on.
+        V::Unjudged { .. } => false,
     }
 }
 

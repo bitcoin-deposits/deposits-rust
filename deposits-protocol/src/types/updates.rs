@@ -278,8 +278,8 @@ impl SignedLedgerUpdate {
 
     /// Verify the operator's signature over [`Self::operator_digest`].
     pub fn verify_operator_signature(&self) -> Result<(), String> {
-        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
-        let secp = Secp256k1::verification_only();
+        use bitcoin::secp256k1::{schnorr::Signature, Message};
+        let secp = crate::signature_utils::verifier();
         let sig = Signature::from_slice(&self.operator_signature)
             .map_err(|e| format!("Invalid operator signature format: {}", e))?;
         let msg = Message::from_digest(self.operator_digest());
@@ -326,7 +326,7 @@ impl SignedLedgerUpdate {
         quorum_members: &[PublicKey],
         threshold: usize,
     ) -> Result<(), String> {
-        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        use bitcoin::secp256k1::{schnorr::Signature, Message};
 
         if self.cosignatures.is_empty() {
             return Err("No cosignatures present".to_string());
@@ -339,7 +339,7 @@ impl SignedLedgerUpdate {
             ));
         }
 
-        let secp = Secp256k1::verification_only();
+        let secp = crate::signature_utils::verifier();
         let cosign_data = self.cosign_data();
 
         let mut seen = std::collections::HashSet::new();
@@ -389,9 +389,9 @@ impl SignedLedgerUpdate {
     /// nor the pubkey beside them, so anyone can alter those in a copy it still signs (DEP-06
     /// §What a signature covers).
     pub fn cosignature_verifies(&self, entry: &CosignEntry) -> bool {
-        use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        use bitcoin::secp256k1::{schnorr::Signature, Message};
         Signature::from_slice(&entry.cosign_signature).is_ok_and(|sig| {
-            Secp256k1::verification_only()
+            crate::signature_utils::verifier()
                 .verify_schnorr(
                     &sig,
                     &Message::from_digest(self.cosign_digest(&entry.member_ledger_hash)),

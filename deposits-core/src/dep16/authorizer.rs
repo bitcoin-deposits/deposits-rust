@@ -21,11 +21,13 @@
 
 use bitcoin::PublicKey;
 use deposits_protocol::messages::LedgerOperation;
+use deposits_protocol::types::Authority;
 use deposits_protocol::types::DescriptorWitness;
 use deposits_protocol::Authorizer;
 
 use super::{
-    operations, EcdsaVerifier, Obligation, Verifier as Dep16Verifier, Witness as Dep16Witness,
+    operations, Descriptor, EcdsaVerifier, Obligation, OperationData, Verifier as Dep16Verifier,
+    Witness as Dep16Witness,
 };
 use miniscript::calculus::ast::BTerm;
 use miniscript::calculus::Signature as Dep16Signature;
@@ -52,7 +54,11 @@ impl Dep16Authorizer {
 
 impl Authorizer for Dep16Authorizer {
     fn authorize(&self, descriptor: &str, operation: &LedgerOperation) -> bool {
-        authorize_inner(&self.verifier, descriptor, operation).unwrap_or(false)
+        self.judge(descriptor, operation) == Authority::Granted
+    }
+
+    fn judge(&self, descriptor: &str, operation: &LedgerOperation) -> Authority {
+        contained(|| authorize_inner(&self.verifier, descriptor, operation))
     }
 
     fn validate_descriptor(&self, descriptor: &str) -> Option<String> {
@@ -96,15 +102,47 @@ impl Dep16Authorizer {
         transfer_id: Option<&[u8]>,
         receive_witness: &ReceiveWitness,
     ) -> bool {
-        authorize_receive_inner(
-            &self.verifier,
-            descriptor,
-            deposit_id,
-            transfer_id,
-            receive_witness,
-        )
-        .unwrap_or(false)
+        contained(|| {
+            authorize_receive_inner(
+                &self.verifier,
+                descriptor,
+                deposit_id,
+                transfer_id,
+                receive_witness,
+            )
+        }) == Authority::Granted
     }
+}
+
+/// The verdict of an evaluation of strangers' text, which must not take the process down: what it
+/// could not evaluate, and a fault of the evaluator itself, is no verdict. (In a build that aborts on
+/// a panic, the browser's, only the first half holds.)
+fn contained(evaluate: impl FnOnce() -> Option<Authority>) -> Authority {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(evaluate)) {
+        Ok(verdict) => verdict.unwrap_or(Authority::Denied),
+        Err(_) => Authority::Unjudged("the evaluator failed".into()),
+    }
+}
+
+/// Evaluate `d`. `None`: an evaluation error, which every implementation meets alike, so a refusal.
+fn verdict(
+    d: &Descriptor<PublicKey>,
+    op: &OperationData<PublicKey>,
+    witness: &Dep16Witness<PublicKey>,
+    verifier: &EcdsaVerifier,
+) -> Option<Authority> {
+    let state = super::ProtocolLedgerState::empty();
+    let result = super::arity::evaluate(d, op, &state, witness, verifier);
+    if let Some(what) = state.unread() {
+        return Some(Authority::Unjudged(format!(
+            "the descriptor reads {what}, which this node does not record"
+        )));
+    }
+    Some(if result.ok()? {
+        Authority::Granted
+    } else {
+        Authority::Denied
+    })
 }
 
 fn authorize_receive_inner(
@@ -113,7 +151,7 @@ fn authorize_receive_inner(
     deposit_id: &deposits_protocol::types::DepositId,
     transfer_id: Option<&[u8]>,
     receive_witness: &ReceiveWitness,
-) -> Option<bool> {
+) -> Option<Authority> {
     let d = miniscript::calculus::parse::<PublicKey>(descriptor).ok()?;
     let op = super::operations::receive_op(
         deposit_id,
@@ -134,8 +172,7 @@ fn authorize_receive_inner(
         }
         witness = witness.with_signature(key, Dep16Signature(sig_bytes));
     }
-    let state = super::ProtocolLedgerState::empty();
-    miniscript::calculus::evaluate(&d, &op, &state, &witness, verifier).ok()
+    verdict(&d, &op, &witness, verifier)
 }
 
 /// The actual authorization logic, factored out so the trait method can `unwrap_or(false)`
@@ -146,7 +183,7 @@ fn authorize_inner(
     verifier: &EcdsaVerifier,
     descriptor: &str,
     operation: &LedgerOperation,
-) -> Option<bool> {
+) -> Option<Authority> {
     // 1. Parse descriptor as dep-16 source.
     let d = miniscript::calculus::parse::<PublicKey>(descriptor).ok()?;
 
@@ -163,11 +200,8 @@ fn authorize_inner(
     let byte_witness = extract_witness(operation)?;
     let dep16_witness = stack_to_keyed(verifier, &d, &byte_witness.stack, &preimage);
 
-    // 5. Evaluate. ProtocolLedgerState::empty() is fine for now: DepositKeyRotate
-    //    (the only variant currently routed here) doesn't read ledger state. Phase 5
-    //    will plumb a real adapter when the spend-side variants start needing it.
-    let state = super::ProtocolLedgerState::empty();
-    miniscript::calculus::evaluate(&d, &dep16_op, &state, &dep16_witness, verifier).ok()
+    // 5. Evaluate.
+    verdict(&d, &dep16_op, &dep16_witness, verifier)
 }
 
 /// Pull the `witness` (or `script_witness`) field out of a `LedgerOperation` variant.
@@ -789,5 +823,101 @@ mod tests {
             !auth.authorize(&script, &only_preimage),
             "preimage alone must NOT satisfy and(hashlock, pk)"
         );
+    }
+}
+
+#[cfg(test)]
+mod unjudged_tests {
+    use super::*;
+    use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+
+    /// No text a stranger can put in a descriptor panics the evaluator, whatever it is given.
+    #[test]
+    fn what_cannot_be_evaluated_is_no_verdict() {
+        let k =
+            Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[9; 32]).unwrap())
+                .public_key();
+        let op = LedgerOperation::ExitCancel {
+            deposit_id: [1; 16],
+            exit_request_id: [2; 32],
+            nonce: 1,
+            expiry: 9,
+            witness: DescriptorWitness { stack: vec![] },
+        };
+        let names = [
+            "older",
+            "after",
+            "amount_at_most",
+            "amount_in_range",
+            "amount_at_most_pct",
+            "destination_is",
+            "destination_in",
+            "balance_at_least",
+            "balance_at_most",
+            "blocks_since_activity_at_least",
+            "blocks_since_open_below",
+            "blocks_since_open_at_least",
+            "blocks_since_received_at_least",
+            "rolling_amount_below",
+            "rolling_amount_below_pct",
+            "subtree_at",
+        ];
+        let values = [
+            "add",
+            "sub",
+            "mul",
+            "div",
+            "min",
+            "max",
+            "pct",
+            "bps",
+            "operation_type",
+            "operation_arg",
+            "operation_path",
+            "operation_subtree",
+            "blocks_since_activity",
+            "blocks_since_open",
+            "deposit_balance",
+            "rolling_window",
+            "cumulative_spent_via",
+            "ast_ref",
+            "ast_shape_at",
+            "path",
+            "blocks_since_received",
+        ];
+        let lists = [
+            "",
+            "1",
+            "1,2",
+            "1,2,3",
+            "path(),1",
+            "path(-1)",
+            "amount_out,1",
+        ];
+        let mut terms: Vec<String> = Vec::new();
+        for a in lists {
+            terms.extend(names.iter().map(|n| format!("{n}({a})")));
+            terms.extend(values.iter().map(|n| format!("cmp(=,{n}({a}),{n}({a}))")));
+        }
+        let auth = Dep16Authorizer::new();
+        let (mut parsed, mut unjudged) = (0, 0);
+        for t in &terms {
+            for d in [t.clone(), format!("not({t})"), format!("and({t},pk({k}))")] {
+                parsed += usize::from(super::super::parse::<PublicKey>(&d).is_ok());
+                match auth.judge(&d, &op) {
+                    Authority::Unjudged(why) => {
+                        assert!(why.contains("does not record"), "{d}: {why}");
+                        unjudged += 1;
+                    }
+                    Authority::Granted => assert!(!d.contains("pk("), "{d}"),
+                    Authority::Denied => {}
+                }
+            }
+        }
+        assert!(parsed > 300 && unjudged > 50, "{parsed} {unjudged}");
+        let reads = |d: &str| matches!(auth.judge(d, &op), Authority::Unjudged(_));
+        assert!(reads("older(1)") && reads("after(1)") && reads("balance_at_least(1)"));
+        assert_eq!(auth.judge("older()", &op), Authority::Denied);
+        assert_eq!(auth.judge("not(older())", &op), Authority::Denied);
     }
 }
