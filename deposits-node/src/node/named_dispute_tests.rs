@@ -1064,7 +1064,7 @@ async fn a_challenge_brings_an_old_manifest_back_by_digest() {
         let (t, a) = (hex::encode(txid), hex::encode(anchor));
         let nostr = &member.node.nostr;
         let old = nostr.arm_manifest_event(&id, &t, &a, 1, &arms).await;
-        nostr.send_kept_event(old.unwrap()).await.unwrap();
+        nostr.send_kept_event(&id, old.unwrap(), None).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         if answered {
             let n = &member.node;
@@ -1644,7 +1644,7 @@ async fn a_ground_the_judge_cannot_judge_is_no_verdict() {
 }
 
 /// `tx` paying one satoshi less, signed anew by whoever signed it: a theft its signers really made.
-fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
+pub(super) fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
     use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
     use bitcoin::taproot::{LeafVersion, TapLeafHash};
     let mut theft = tx.clone();

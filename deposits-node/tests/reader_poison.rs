@@ -286,7 +286,7 @@ fn a_strangers_updates_cost_a_reader_nothing() {
             by_stranger(u, 0x57, |z| z.sequence_number = 1 << 40),
             by_stranger(&dispute, 0x57, |z| z.previous_hash = us[i / 2].chain_hash()),
         ]);
-        assert!(!r.has_loose_ends());
+        assert!(r.goes_on().is_none());
     }
     let l = r.ledger().as_ref().unwrap();
     assert_eq!(l.history, us);
@@ -296,7 +296,7 @@ fn a_strangers_updates_cost_a_reader_nothing() {
     let mut r = deposits_core::chain::Reader::new(&id);
     r.take(us[..2].to_vec());
     r.take(us[3..4].to_vec());
-    assert!(r.has_loose_ends());
+    assert!(r.goes_on().is_some());
 
     // Past a bound they are let go, and all is read again once someone is seated who might have
     // been one of them.

@@ -26,6 +26,7 @@ fn make_ledger() -> Ledger {
         created_at: Default::default(),
         pre_quorum_begin: None,
         credits_dropped: Default::default(),
+        payments_dropped: Default::default(),
         verified_checkpoint: None,
     }
 }

@@ -160,6 +160,7 @@ impl Node {
         //   3. accept admin envelopes whose `#p` tag is the operator pubkey
         nostr.set_signer(std::sync::Arc::clone(&signer));
         nostr.set_operator_pubkey(node_id);
+        nostr.keep_outbox(&config.data_dir).await;
 
         // Create handler with data_dir for ledger persistence
         let handler_data_dir = config.data_dir.join("wallet");
@@ -178,6 +179,7 @@ impl Node {
 
         // Load existing deposit offers from disk
         let deposit_offers = Self::load_deposit_offers(&config.data_dir)?;
+        let relays_gone = super::relays_gone::load(&config.data_dir);
         let kept_manifests = super::manifests::load(&config.data_dir);
         super::rearm::load_spend_unknown(&config.data_dir);
 
@@ -353,6 +355,8 @@ impl Node {
             dispute_waits: Mutex::new(HashMap::new()),
             missed_proofs_handled: Mutex::new(Default::default()),
             kept_manifests: Mutex::new(kept_manifests),
+            relays_gone: Mutex::new(relays_gone),
+            outbox_weeded: Mutex::new(None),
             manifests_mended: Mutex::new(None),
             prepared_confiscations: Mutex::new(HashMap::new()),
             pending_subset_claims: Mutex::new(HashMap::new()),
