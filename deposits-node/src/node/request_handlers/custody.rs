@@ -1236,6 +1236,12 @@ impl Node {
         if updates.is_empty() {
             return Err("fetch updates: relay returned no events".to_string());
         }
+        // DEP-03 §Signing: after the arm window closes, as we count it.
+        if let Some(why) =
+            self.arm_window_open(ledger_id, &self.with_held(ledger_id, updates.clone()))
+        {
+            return Err(why);
+        }
         // DEP-03 §Arm manifests: the dispute is the one the proposer's arms name, as any judge will
         // read it. A proposer from before the manifest sends none: the current dispute as we see it.
         let grounds;

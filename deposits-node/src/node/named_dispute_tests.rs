@@ -347,7 +347,11 @@ async fn a_member_that_stays_behind_loses_and_holds_nobody_up_for_good() {
     // every entry it does not (the register's "A node from before the rule")
     let chain = s.ms[2].node.wallet.chain_backend();
     let ups = s.ms[2].node.fetch_settled_updates(&s.id).await;
-    let manifests = s.ms[2].node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
+    let manifests = s.ms[2]
+        .node
+        .arm_manifests(&s.id, 1, &ups, None)
+        .await
+        .unwrap();
     let mut named = s.ms[2].node.named_disputes(&ups, &manifests, Some(h)).await;
     named.retain(|d| !d.reading.supported);
     let net = bitcoin::Network::Regtest;
@@ -1697,6 +1701,44 @@ fn resigned(s: &Spread, tx: &Transaction) -> Transaction {
     theft
 }
 
+/// DEP-03 §Signing: a voter signs only after the arm window closes, as it counts it. Its builder's own
+/// drive waits for that; a hostile one does not (cl, found 2026-12-22: entered members that had not
+/// armed signed a lottery of the accomplice alone five blocks early). The recorded proposal, asked of
+/// its members while their chain is a few blocks short of the close (it was recorded four blocks
+/// short, by a builder from before the wait, and every voter signed it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_signs_no_confiscation_before_the_arm_window_closes() {
+    for text in [PROPOSAL, PROPOSAL_CL] {
+        let r = Recorded::read(text).await;
+        let id = r.v["ledger"].as_str().unwrap().to_string();
+        let closes = r
+            .member(1)
+            .await
+            .node
+            .arm_window_closes(&id, &r.ups)
+            .unwrap();
+        assert!(
+            r.height >= closes,
+            "the vector is asked once the window has closed"
+        );
+        for (short, signs) in [(5, false), (3, false), (2, true)] {
+            let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
+            v["height"] = (closes - short).into();
+            let early = Recorded::read(&v.to_string()).await;
+            // member 0 entered again a block later: by its own entry, the window closes a block later
+            for i in [0, 2] {
+                let (ok, _, e) = early.vote(i).await;
+                let wait = e.as_ref().is_some_and(|e| e.contains("arm window closes"));
+                assert_eq!(
+                    (ok, wait),
+                    (signs && i == 2, !(signs && i == 2)),
+                    "member {i}, {short} short: {e:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The whole path, from the judge through the challenge watch to the accusation: a node that keeps the
 /// watch challenges a spend it cannot judge, and accuses nobody when that lapses (it accused every
 /// honest signer, found 2026-12-16). A spend no way of judging it builds is still proven.
@@ -2189,7 +2231,11 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     s.mine(6); // the arm window closes
-    let marked = || s.ms.iter().filter(|m| m.node.lottery_completed(&s.id)).count();
+    let marked = || {
+        s.ms.iter()
+            .filter(|m| m.node.lottery_completed(&s.id))
+            .count()
+    };
     let claim_pass = async || {
         for m in &s.ms {
             m.node.auto_reveal_on_confiscation().await;
@@ -2205,7 +2251,12 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
         s.ms[0].node.collect_confiscation_signatures().await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    let confiscation = s.net.chain.spender(s.vault).expect("confiscated").compute_txid();
+    let confiscation = s
+        .net
+        .chain
+        .spender(s.vault)
+        .expect("confiscated")
+        .compute_txid();
     for _ in 0..3 {
         claim_pass().await;
     }
@@ -2226,7 +2277,10 @@ async fn a_lottery_is_over_by_the_chain_and_a_lost_claim_is_sent_again() {
     }
     let claim = claim.expect("somebody won").compute_txid();
     let path = format!("lottery_claim_{claim}.hex");
-    let w = s.ms.iter().find(|m| m.node.data_dir.join(&path).exists()).unwrap();
+    let w =
+        s.ms.iter()
+            .find(|m| m.node.data_dir.join(&path).exists())
+            .unwrap();
     assert!(w.node.lottery_completed(&s.id));
     w.node.auto_post_win_cleanup().await;
     s.net.chain.evict(claim);

@@ -4493,6 +4493,49 @@ impl Node {
         Some(entered + super::rearm::arm_window_of(named))
     }
 
+    /// How many blocks before the arm window closes, as a voter counts it, it signs: a builder that
+    /// proposes at the close may be a block or two ahead of us.
+    pub(crate) const VOTER_WINDOW_SLACK: u32 = 2;
+
+    /// Why we sign no confiscation of `ledger_id` yet, or `None`. DEP-03 §Signing: a voter signs only
+    /// after the arm window closes. Its builder waits for that in its own drive; a hostile one does
+    /// not (found 2026-12-22: entered members that had not armed signed early, in cl, a lottery of
+    /// the accomplice alone). Counted from the entries we hold ([`Self::arm_window_closes`]), and
+    /// never closed before our own entry's window has passed: an entry's signer chooses its date, so
+    /// a colluder's backdated one would close it early; one we have not read only closes it later.
+    /// (cl's `arm-window-open`.)
+    pub(crate) fn arm_window_open(
+        &self,
+        ledger_id: &str,
+        updates: &[deposits_core::SignedLedgerUpdate],
+    ) -> Option<String> {
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::TlvDecode;
+        let by_entries = self.arm_window_closes(ledger_id, updates).unwrap_or(0);
+        let own = deposits_core::rotation_order::dispute_scope(updates)
+            .iter()
+            .filter(|u| u.operator_id == self.node_id)
+            .filter(|u| {
+                matches!(
+                    LedgerOperation::tlv_decode(&u.message),
+                    Ok(LedgerOperation::DisputeEnter { .. })
+                )
+            })
+            .map(|u| u.block_height)
+            .min()
+            .and_then(|h| {
+                let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+                let l = arc.read().unwrap();
+                let named = l.state.disputing_quorum().iter().map(|m| m.dispute_arm_blocks);
+                Some(h + super::rearm::arm_window_of(named))
+            })
+            .unwrap_or(0);
+        let closes = by_entries.max(own);
+        let tip = self.fresh_height();
+        (tip + Self::VOTER_WINDOW_SLACK < closes)
+            .then(|| format!("not yet: the arm window closes at {closes}, we are at {tip}"))
+    }
+
     /// The height from which one member's signature spends `ledger_id`'s vault.
     pub(crate) fn one_signature_opens(&self, ledger_id: &str) -> Option<u32> {
         let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
