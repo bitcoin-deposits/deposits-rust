@@ -50,3 +50,21 @@ test('a file without a seed, and a directory that is there, are refused', () => 
   const r = convert({ seed: '11'.repeat(32), deposits: [] });
   assert.notEqual(spawnSync('python3', [SCRIPT, r.file, join(r.dir, 'out')]).status, 0);
 });
+
+// What the steps tell an owner to do (review, 2026-12-22).
+const steps = page.match(/<ol>([^]*)<\/ol>/)[1].split('<li>').slice(1);
+test('each new deposit gets a name of its own: an alias is refused the second time', () => {
+  const open = steps.find(s => s.includes('deposits-wallet open'));
+  assert.match(open, /a name of its own \(<code>new-1<\/code>, then <code>new-2<\/code>/);
+});
+test('nothing is deleted while an old deposit can still be paid, and the phrase is kept whatever is deleted', () => {
+  const last = steps[steps.length - 1];
+  assert.match(last, /Write down the recovery phrase and keep it, whatever you delete/);
+  assert.match(last, /only way back to the old key/);
+  assert.match(last, /only when every old deposit reads 0 sats with nothing pending and nothing more can arrive/);
+  assert.ok(steps.slice(0, -1).every(s => !/[Dd]elete/.test(s)), 'no earlier step deletes anything');
+  assert.match(steps[steps.length - 2], /comes back when its lock times out[^]*still be confirming[^]*for the fee/);
+});
+test('the page says what becomes of the offers and invoices the web wallet kept', () => {
+  assert.match(page, /holds what the web wallet kept of the offers and invoices[^<]*prove nothing by themselves/);
+});
