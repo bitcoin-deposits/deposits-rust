@@ -10,28 +10,36 @@ use deposits_core::messages::LedgerOperation as Op;
 use deposits_core::types::DescriptorWitness;
 use deposits_core::TlvEncode;
 
+/// After a window of looks: the height the requests are made at.
+const T: u32 = H + 144;
+
 /// The depositor's signed TransferLock `n` of `amount`, as the request event its operator ignored.
 fn ignored_lock(c: &Chain, n: u8, amount: u64) -> (nostr_sdk::Event, Op) {
+    lock_of(c, VICTIM, n, amount, T + 144)
+}
+
+/// Depositor `seed`'s signed TransferLock `n`, servable until `expiry`.
+fn lock_of(c: &Chain, seed: u8, n: u8, amount: u64, expiry: u32) -> (nostr_sdk::Event, Op) {
     let lock = Op::TransferLock {
         transfer_nonce: [n; 32],
-        source_deposit_id: deposit_of(VICTIM).1,
+        source_deposit_id: deposit_of(seed).1,
         destination_deposit_id: deposit_of(VICTIM + 1).1,
         amount,
         fee: 0,
         completion_script: format!("sha256({})", hex::encode([0u8; 32])),
-        timeout_height: H + 100,
+        timeout_height: T + 100,
         transfer_id: [n; 32],
         nonce: u64::from(n),
-        expiry: H + 144,
+        expiry,
         witness: DescriptorWitness { stack: Vec::new() },
         commitment: None,
     };
-    let lock = deposits_core::signing::sign_op(lock, &kp(VICTIM).secret_key()).unwrap();
+    let lock = deposits_core::signing::sign_op(lock, &kp(seed).secret_key()).unwrap();
     let content = serde_json::json!({
         "operation": base64::engine::general_purpose::STANDARD.encode(lock.tlv_encode()),
     })
     .to_string();
-    let keys = nostr_sdk::Keys::new(nostr_sdk::SecretKey::from_slice(&[VICTIM; 32]).unwrap());
+    let keys = nostr_sdk::Keys::new(nostr_sdk::SecretKey::from_slice(&[seed; 32]).unwrap());
     let event = nostr_sdk::EventBuilder::new(nostr_sdk::Kind::Custom(20101), content)
         .tags([
             nostr_sdk::Tag::parse(["l", &id(c)]).unwrap(),
@@ -69,6 +77,10 @@ async fn a_member_embeds_a_servable_request_once_and_within_budgets() {
     );
     m.hold(&own);
     m.hold(&c);
+    m.node.embed_ceiling_percent.store(100, std::sync::atomic::Ordering::Relaxed);
+    // a window of our looks: the depositor's deposit held the floor for it
+    assert!(m.node.note_aged(None), "a first look notes the funded deposit");
+    net.mine(T - H, &[&m]);
     let judge = |own: &Chain, target: &Chain, event: Option<&nostr_sdk::Event>, hash: Option<[u8; 32]>| {
         let r = asked(own, target, event, hash);
         let h: [u8; 32] = hex::decode(r.params["request_hash"].as_str().unwrap()).unwrap().try_into().unwrap();
@@ -81,7 +93,7 @@ async fn a_member_embeds_a_servable_request_once_and_within_budgets() {
             target_ledger_id: c.id,
             target_operator: kp(OP).public_key(),
         };
-        own.push(&m.kp, embed, H, &[]);
+        own.push(&m.kp, embed, T, &[]);
         m.hold(own);
         m.node.note_embed_source(&h, &source);
     };
@@ -100,10 +112,14 @@ async fn a_member_embeds_a_servable_request_once_and_within_budgets() {
     take(&mut own, second);
     let (r3, _) = ignored_lock(&c, 3, 1000);
     let third = judge(&own, &c, Some(&r3), None).unwrap_err();
-    assert!(third.contains("EmbedBudget") && third.contains(&format!("room from block {}", H + 144)), "{third}");
+    assert!(third.contains("EmbedBudget") && third.contains(&format!("room from block {}", T + 144)), "{third}");
     // the sources are on disk: a node started again counts the same
     assert_eq!(m.node.embed_sources().len(), 2);
 
+    // servable through the response window (72 blocks by default), or nothing is owed
+    let (short, _) = lock_of(&c, VICTIM, 6, 1000, T + 71);
+    let why = judge(&own, &c, Some(&short), None).unwrap_err();
+    assert!(why.contains("EmbedExpiry") && why.contains(&format!("before block {}", T + 72)), "{why}");
     let (r4, _) = ignored_lock(&c, 4, 99_000_000_000);
     assert!(refused(judge(&own, &c, Some(&r4), None), "EmbedNotConforming").is_some(), "one it could not serve");
     // served meanwhile
@@ -113,6 +129,55 @@ async fn a_member_embeds_a_servable_request_once_and_within_budgets() {
     m.hold(&c);
     let served = judge(&own, &c, Some(&r5), None);
     assert!(refused(served.clone(), "EmbedNotConforming").is_some(), "a request its operator served: {served:?}");
+}
+
+/// The reviewer's censor (el-censor, against 00bff47 / 57102e1): sock deposits of 1 sat fill no
+/// pool, there is none, and under the floor they are embedded nowhere; the depositor's is, and a
+/// deposit's first embed of a window passes the ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_censor_cannot_fill_a_members_room_for_the_depositor_it_censors() {
+    let net = TestNet::new(H).await;
+    let (mut c, ms) = vector_chain(&net);
+    let socks = [VICTIM + 2, VICTIM + 3, VICTIM + 4];
+    for s in socks {
+        for op in [super::batch_rules_tests::open(s), super::batch_rules_tests::credit(s, 1000, &format!("sock {s}"))] {
+            let op = super::batch_rules_tests::declared(&c, op);
+            c.push(&kp(OP), op, H, &[&ms[0], &ms[1], &ms[2]]);
+        }
+    }
+    let m = net.node(10).await;
+    let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+    own.push(
+        &m.kp,
+        Op::QuorumJoin { operator_id: kp(OP).public_key(), ledger_id: id(&c), membership_expires: 9500 },
+        H,
+        &[],
+    );
+    m.hold(&own);
+    m.hold(&c);
+    m.node.note_aged(None);
+    net.mine(T - H, &[&m]);
+    let judge = |own: &Chain, event: &nostr_sdk::Event| {
+        let r = asked(own, &c, Some(event), None);
+        let h: [u8; 32] = hex::decode(r.params["request_hash"].as_str().unwrap()).unwrap().try_into().unwrap();
+        m.node.embed_refusal(&id(own), &r, &h, &id(&c), &kp(OP).public_key()).map(|s| (h, s))
+    };
+    for (i, s) in socks.into_iter().enumerate() {
+        for k in 0..2u8 {
+            let (r, _) = lock_of(&c, s, 20 + 2 * i as u8 + k, 1, T + 144);
+            let why = judge(&own, &r).unwrap_err();
+            assert!(why.contains("EmbedFloor") && why.contains("1000 sats"), "a sock of 1 sat: {why}");
+        }
+    }
+    let (r, _) = ignored_lock(&c, 1, 1000);
+    let (h, source) = judge(&own, &r).expect("the censored depositor's request is embedded");
+    own.push(&m.kp, Op::DeliveryEmbed { request_hash: h, target_ledger_id: c.id, target_operator: kp(OP).public_key() }, T, &[]);
+    m.hold(&own);
+    m.node.note_embed_source(&h, &source);
+    // the ceiling (10%): our own ledger is three updates long, so the deposit's second waits
+    let (r2, _) = ignored_lock(&c, 2, 1000);
+    let why = judge(&own, &r2).unwrap_err();
+    assert!(why.contains("EmbedCeiling"), "{why}");
 }
 
 /// DEP-08 §A budget for opening: counted from the ledger's chain, the refusal names the block.

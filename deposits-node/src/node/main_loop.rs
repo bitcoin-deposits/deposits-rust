@@ -1840,6 +1840,7 @@ impl Node {
         self.one_at_a_time(4, async move {
             node.read_missed_proofs().await;
             node.mend_manifests(false).await;
+            node.note_aged(None);
         });
     }
 

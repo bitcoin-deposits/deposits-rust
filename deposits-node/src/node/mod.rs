@@ -788,6 +788,11 @@ pub struct Node {
     recent_verified_proofs: Mutex<inbound::RecentVerified>,
     /// Proofs whose verification takes long, and how long the loop rests from judging.
     aside: Mutex<judge_aside::Aside>,
+    /// "target deposit" (hex) -> the height from which our every look found it at the embed floor
+    /// (DEP-12 §What a member embeds); `None` until read from `embed_aged.txt`.
+    embed_aged: Mutex<Option<HashMap<String, u32>>>,
+    /// The ceiling on our own embeds, in percent of our updates ([`deposits_core::request_budgets::EMBED_CEILING_PERCENT`]).
+    pub(crate) embed_ceiling_percent: std::sync::atomic::AtomicU64,
     readings: Mutex<source_reading::Readings>,
     watches_running: [std::sync::atomic::AtomicBool; 6],
     /// This node, for work that goes on past whoever asked for it. Set once it is shared.

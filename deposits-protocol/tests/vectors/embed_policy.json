@@ -1,0 +1,263 @@
+{
+ "description": "DEP-12 \u00a7What a member embeds, the floor and the ceiling (member policy). aged_since: a deposit looked at at HEIGHT holding HELD_MSATS; SINCE the height from which every look found it at FLOOR_SATS or more (null: none); RESULT the new one: null under the floor, else SINCE, else HEIGHT. aged: SINCE is at most TIP - WINDOW. ceiling: unless FIRST (the deposit's first embed of the budget window), refused when 100 * (E + 1) > PERCENT * (N + 1), N and E the heights of OUR_HEIGHTS and EMBED_HEIGHTS above TIP - WINDOW.",
+ "aged_since": [
+  {
+   "name": "first look at the floor starts the window",
+   "since": null,
+   "held_msats": 1000000,
+   "floor_sats": 1000,
+   "height": 500,
+   "result": 500
+  },
+  {
+   "name": "a later look at the floor keeps its start",
+   "since": 400,
+   "held_msats": 2000000,
+   "floor_sats": 1000,
+   "height": 500,
+   "result": 400
+  },
+  {
+   "name": "a look under the floor forgets it",
+   "since": 400,
+   "held_msats": 999999,
+   "floor_sats": 1000,
+   "height": 500,
+   "result": null
+  },
+  {
+   "name": "under the floor, never seen",
+   "since": null,
+   "held_msats": 0,
+   "floor_sats": 1000,
+   "height": 500,
+   "result": null
+  },
+  {
+   "name": "the floor is in sats, the balance in msats",
+   "since": null,
+   "held_msats": 999999,
+   "floor_sats": 999,
+   "height": 500,
+   "result": 500
+  },
+  {
+   "name": "a floor of zero: every deposit, from its first look",
+   "since": null,
+   "held_msats": 0,
+   "floor_sats": 0,
+   "height": 500,
+   "result": 500
+  }
+ ],
+ "aged": [
+  {
+   "name": "never seen",
+   "since": null,
+   "tip": 1000,
+   "window": 144,
+   "result": false
+  },
+  {
+   "name": "a window to the block",
+   "since": 856,
+   "tip": 1000,
+   "window": 144,
+   "result": true
+  },
+  {
+   "name": "a block short",
+   "since": 857,
+   "tip": 1000,
+   "window": 144,
+   "result": false
+  },
+  {
+   "name": "long held",
+   "since": 10,
+   "tip": 1000,
+   "window": 144,
+   "result": true
+  }
+ ],
+ "ceiling": [
+  {
+   "name": "a first of the window passes, whatever the share",
+   "our_heights": [
+    990,
+    990,
+    990,
+    990,
+    990
+   ],
+   "embed_heights": [
+    990,
+    990,
+    990,
+    990,
+    990
+   ],
+   "first": true,
+   "tip": 1000,
+   "window": 1008,
+   "percent": 10,
+   "refused": false
+  },
+  {
+   "name": "under the share",
+   "our_heights": [
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900
+   ],
+   "embed_heights": [
+    900
+   ],
+   "first": false,
+   "tip": 1000,
+   "window": 1008,
+   "percent": 10,
+   "refused": false
+  },
+  {
+   "name": "at the share exactly",
+   "our_heights": [
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900
+   ],
+   "embed_heights": [
+    900
+   ],
+   "first": false,
+   "tip": 1000,
+   "window": 1008,
+   "percent": 10,
+   "refused": false
+  },
+  {
+   "name": "one past the share",
+   "our_heights": [
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900,
+    900
+   ],
+   "embed_heights": [
+    900
+   ],
+   "first": false,
+   "tip": 1000,
+   "window": 1008,
+   "percent": 10,
+   "refused": true
+  },
+  {
+   "name": "what left the window counts for nothing",
+   "our_heights": [
+    900,
+    1,
+    1,
+    1
+   ],
+   "embed_heights": [
+    1,
+    1,
+    1
+   ],
+   "first": false,
+   "tip": 1000,
+   "window": 1008,
+   "percent": 10,
+   "refused": true
+  },
+  {
+   "name": "a quiet member: a second of the window is refused",
+   "our_heights": [
+    990,
+    995
+   ],
+   "embed_heights": [
+    995
+   ],
+   "first": false,
+   "tip": 1000,
+   "window": 1008,
+   "percent": 10,
+   "refused": true
+  },
+  {
+   "name": "all of them may be embeds at 100",
+   "our_heights": [
+    990,
+    995
+   ],
+   "embed_heights": [
+    990,
+    995
+   ],
+   "first": false,
+   "tip": 1000,
+   "window": 1008,
+   "percent": 100,
+   "refused": false
+  }
+ ]
+}

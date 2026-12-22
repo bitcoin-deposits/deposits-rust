@@ -1299,9 +1299,10 @@ impl Node {
             target_operator,
         };
 
+        // on disk first: an embed whose source we lost would count for no deposit
+        self.note_embed_source(&request_hash, &source);
         match self.commit_operation(&ledger_id, operation).await {
             Ok(event_id) => {
-                self.note_embed_source(&request_hash, &source);
                 // Look up the new sequence + tip hash so the wallet
                 // can pin causal evidence to a specific point on our
                 // chain. commit_operation has already advanced the
@@ -1353,10 +1354,95 @@ impl Node {
             .create(true)
             .append(true)
             .open(self.embed_sources_path())
-            .and_then(|mut f| f.write_all(line.as_bytes()))
+            .and_then(|mut f| f.write_all(line.as_bytes()).and_then(|_| f.sync_all()))
         {
             tracing::warn!("embed sources not kept: {e}");
         }
+    }
+
+    /// The floor a member sets (`DEPOSITS_EMBED_FLOOR_SATS`), else [`rb::EMBED_FLOOR_SATS`].
+    pub(crate) fn embed_floor_sats() -> u64 {
+        std::env::var("DEPOSITS_EMBED_FLOOR_SATS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(deposits_core::request_budgets::EMBED_FLOOR_SATS)
+    }
+
+    fn embed_aged_path(&self) -> std::path::PathBuf {
+        self.data_dir.join("embed_aged.txt")
+    }
+
+    /// "target deposit" (hex) -> the height from which our every look found it at the floor, as
+    /// kept on disk with the floor it is of (another floor: none).
+    fn read_embed_aged(&self) -> HashMap<String, u32> {
+        let text = std::fs::read_to_string(self.embed_aged_path()).unwrap_or_default();
+        let mut lines = text.lines();
+        if lines.next() != Some(format!("floor {}", Self::embed_floor_sats()).as_str()) {
+            return HashMap::new();
+        }
+        lines
+            .filter_map(|l| l.rsplit_once(' ').and_then(|(k, v)| Some((k.to_string(), v.parse().ok()?))))
+            .collect()
+    }
+
+    /// Since when `deposit` of `target` held the floor at our every look.
+    pub(crate) fn embed_aged_since(&self, target: &str, deposit: &str) -> Option<u32> {
+        let mut aged = self.embed_aged.lock().unwrap();
+        aged.get_or_insert_with(|| self.read_embed_aged()).get(&format!("{target} {deposit}")).copied()
+    }
+
+    /// Look at every deposit of the ledgers we cosign (`only`: of that one) at our tip: which hold
+    /// the floor, and since when. Each look is a sample: the same sats are at one deposit at a time,
+    /// so the deposits that held the floor at every look of a window are funded by capital held that
+    /// long. What changed is written (fsync) before anything is embedded on it. Mirrors cl-deposits'
+    /// `note-aged`.
+    pub(crate) fn note_aged(&self, only: Option<&str>) -> bool {
+        use deposits_core::request_budgets as rb;
+        let tip = self.wallet.get_block_height().unwrap_or(0);
+        let floor = Self::embed_floor_sats();
+        let ids: Vec<String> = match only {
+            Some(t) => vec![t.to_string()],
+            None => self.cosigned_replicas().into_iter().filter(|l| l.len() == 64).collect(),
+        };
+        let mut guard = self.embed_aged.lock().unwrap();
+        let old = guard.get_or_insert_with(|| self.read_embed_aged()).clone();
+        // a whole look forgets what is no longer there (a deposit closed, a ledger we left)
+        let mut new = if only.is_some() { old.clone() } else { HashMap::new() };
+        for id in &ids {
+            let Some(arc) = self.handler.ledgers.lock().unwrap().get(id).cloned() else { continue };
+            let l = arc.read().unwrap();
+            for (d, dep) in l.state.deposits.iter() {
+                let k = format!("{id} {}", hex::encode(d));
+                new.remove(&k);
+                if let Some(s) = rb::aged_since(old.get(&k).copied(), dep.balance, floor, tip) {
+                    new.insert(k, s);
+                }
+            }
+        }
+        if new == old {
+            return false;
+        }
+        let mut text = format!("floor {floor}\n");
+        for (k, v) in &new {
+            text.push_str(&format!("{k} {v}\n"));
+        }
+        let tmp = self.data_dir.join("embed_aged.txt.tmp");
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, self.embed_aged_path())?;
+            if let Ok(d) = std::fs::File::open(&self.data_dir) {
+                let _ = d.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(e) = written {
+            tracing::warn!("embed floor looks not kept: {e}");
+        }
+        *guard = Some(new);
+        true
     }
 
     /// DEP-12 §What a member embeds: why we do not embed `request_hash` on `our_ledger`, or the
@@ -1462,19 +1548,48 @@ impl Node {
             .unwrap_or_else(|| "-".into())
         };
 
-        // once, and within the budgets, counted from our own chain
-        let embeds: Vec<([u8; 32], [u8; 32], u32, u64)> = ours
-            .read()
-            .unwrap()
-            .history
-            .iter()
-            .filter_map(|u| match Op::tlv_decode(&u.message).ok()? {
-                Op::DeliveryEmbed { request_hash, target_ledger_id, .. } => {
-                    Some((request_hash, target_ledger_id, u.block_height, u.sequence_number))
-                }
+        // servable for the whole response window, or the operator lets it lapse unserved and owes nothing
+        {
+            let l = target.read().unwrap();
+            let deadline = tip.saturating_add(crate::node::expiry_watch::seated_service_response_blocks(&l.state.quorum_members));
+            let until = match &operation {
+                Op::TransferComplete { transfer_id, .. } => l.state.pending_transfers.get(transfer_id).map(|p| p.timeout_height),
+                Op::TransferLock { expiry, .. }
+                | Op::InvoiceLock { expiry, .. }
+                | Op::ExitRequest { expiry, .. }
+                | Op::ExitCancel { expiry, .. } => Some(*expiry),
                 _ => None,
-            })
-            .collect();
+            };
+            if let Some(until) = until.filter(|u| *u < deadline) {
+                return Err(format!(
+                    "EmbedExpiry: the request is servable until block {until}, before block {deadline}, the end of the response window; a fresh request is to be signed"
+                ));
+            }
+        }
+
+        // once, and within the budgets, counted from our own chain (inside a Batch too)
+        let (embeds, our_heights): (Vec<([u8; 32], [u8; 32], u32, u64)>, Vec<u32>) = {
+            let o = ours.read().unwrap();
+            let floor = i64::from(tip) - i64::from(rb::EMBED_CEILING_WINDOW);
+            let ours = o.history.iter().rev().take_while(|u| i64::from(u.block_height) > floor).map(|u| u.block_height).collect();
+            let embeds = o
+                .history
+                .iter()
+                .filter_map(|u| Some((u, Op::tlv_decode(&u.message).ok()?)))
+                .flat_map(|(u, op)| {
+                    op.leaves()
+                        .into_iter()
+                        .filter_map(|leaf| match leaf {
+                            Op::DeliveryEmbed { request_hash, target_ledger_id, .. } => {
+                                Some((*request_hash, *target_ledger_id, u.block_height, u.sequence_number))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            (embeds, ours)
+        };
         if let Some(e) = embeds.iter().find(|e| &e.0 == request_hash) {
             return Err(format!(
                 "EmbedAgain: request {} is embedded at our seq {}",
@@ -1483,14 +1598,6 @@ impl Node {
             ));
         }
         let about: Vec<_> = embeds.iter().filter(|e| hex::encode(e.1) == target_hex).collect();
-        let heights: Vec<u32> = about.iter().map(|e| e.2).collect();
-        if let Some(room) = rb::budget_room(&heights, rb::EMBEDS_PER_TARGET, rb::WINDOW, tip) {
-            return Err(format!(
-                "EmbedBudget: {} embeds about ledger {short} in {} blocks; room from block {room}",
-                rb::EMBEDS_PER_TARGET,
-                rb::WINDOW
-            ));
-        }
         let sources = self.embed_sources();
         let theirs: Vec<u32> = about
             .iter()
@@ -1502,6 +1609,27 @@ impl Node {
                 "EmbedBudget: {} embeds for deposit {source} in {} blocks; room from block {room}",
                 rb::EMBEDS_PER_DEPOSIT,
                 rb::WINDOW
+            ));
+        }
+        // the floor: capital the deposit held at our every look for a window
+        self.note_aged(Some(target_hex));
+        let floor = Self::embed_floor_sats();
+        let since = self.embed_aged_since(target_hex, &source);
+        if !rb::aged(since, tip, rb::WINDOW) {
+            let when = since.map(|s| format!("; it has since block {s}, room from block {}", s + rb::WINDOW)).unwrap_or_default();
+            return Err(format!(
+                "EmbedFloor: deposit {source} has not held {floor} sats at our every look for {} blocks{when}",
+                rb::WINDOW
+            ));
+        }
+        // the ceiling: our own ledger stays mostly ours; a deposit's first embed of the window passes it
+        let first = !theirs.iter().any(|h| i64::from(*h) > i64::from(tip) - i64::from(rb::WINDOW));
+        let embed_heights: Vec<u32> = embeds.iter().map(|e| e.2).collect();
+        if rb::embed_ceiling(&our_heights, &embed_heights, first, tip, rb::EMBED_CEILING_WINDOW, self.embed_ceiling_percent.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(format!(
+                "EmbedCeiling: our embeds are {}% of our updates in {} blocks; deposit {source} has had its first of this window",
+                self.embed_ceiling_percent.load(std::sync::atomic::Ordering::Relaxed),
+                rb::EMBED_CEILING_WINDOW
             ));
         }
         Ok(source)
@@ -1534,8 +1662,13 @@ impl Node {
             .iter()
             .rev()
             .take_while(|u| i64::from(u.block_height) > floor)
-            .filter(|u| matches!(Op::tlv_decode(&u.message), Ok(Op::DepositOpen { .. })))
-            .map(|u| u.block_height)
+            .flat_map(|u| {
+                // inside a Batch too
+                let opens = Op::tlv_decode(&u.message)
+                    .map(|op| op.leaves().into_iter().filter(|l| matches!(l, Op::DepositOpen { .. })).count())
+                    .unwrap_or(0);
+                std::iter::repeat_n(u.block_height, opens)
+            })
             .collect();
         rb::budget_room(&heights, limit, rb::WINDOW, tip).map(|room| {
             format!("DepositOpenBudget: {limit} deposits opened in {} blocks; room from block {room}", rb::WINDOW)

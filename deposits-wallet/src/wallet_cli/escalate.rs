@@ -127,7 +127,7 @@ pub async fn escalate(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
                 eprintln!("  {}...: {e}", &member_ledger[..16.min(member_ledger.len())]);
                 // only a member out of room, not ours, or silent sends us to the next; another
                 // refusal is the request's, and the next would say the same
-                let next = ["EmbedBudget", "EmbedNotOurs", "No response"].iter().any(|w| e.contains(w));
+                let next = ["EmbedBudget", "EmbedCeiling", "EmbedNotOurs", "No response"].iter().any(|w| e.contains(w));
                 said.push(e);
                 if !next {
                     break;

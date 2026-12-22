@@ -371,6 +371,8 @@ impl Node {
             proof_visitors: Mutex::new(Vec::new()),
             recent_verified_proofs: Mutex::new(Default::default()),
             aside: Mutex::new(Default::default()),
+            embed_aged: Mutex::new(None),
+            embed_ceiling_percent: std::sync::atomic::AtomicU64::new(deposits_core::request_budgets::EMBED_CEILING_PERCENT),
             readings: Mutex::new(Default::default()),
             watches_running: Default::default(),
             me: Default::default(),

@@ -1,5 +1,5 @@
 //! `request_budgets.json`, shared with cl-deposits and the spec.
-use deposits_protocol::request_budgets::budget_room;
+use deposits_protocol::request_budgets::{aged, aged_since, budget_room, embed_ceiling};
 
 #[test]
 fn the_shared_budget_vector() {
@@ -15,5 +15,28 @@ fn the_shared_budget_vector() {
             c["tip"].as_u64().unwrap() as u32,
         );
         assert_eq!(got.map(u64::from), c["room_from"].as_u64(), "{}", c["name"]);
+    }
+}
+
+/// `embed_policy.json`, shared with cl-deposits and the spec: the floor and the ceiling.
+#[test]
+fn the_shared_floor_and_ceiling_vector() {
+    let v: serde_json::Value = serde_json::from_str(include_str!("vectors/embed_policy.json")).unwrap();
+    let n = |x: &serde_json::Value| x.as_u64().map(|v| v as u32);
+    let hs = |x: &serde_json::Value| x.as_array().unwrap().iter().map(|h| h.as_u64().unwrap() as u32).collect::<Vec<_>>();
+    for c in v["aged_since"].as_array().unwrap() {
+        let got = aged_since(n(&c["since"]), c["held_msats"].as_u64().unwrap(), c["floor_sats"].as_u64().unwrap(), n(&c["height"]).unwrap());
+        assert_eq!(got, n(&c["result"]), "{}", c["name"]);
+    }
+    for c in v["aged"].as_array().unwrap() {
+        let got = aged(n(&c["since"]), n(&c["tip"]).unwrap(), n(&c["window"]).unwrap());
+        assert_eq!(got, c["result"].as_bool().unwrap(), "{}", c["name"]);
+    }
+    let cases = v["ceiling"].as_array().unwrap();
+    assert!(cases.len() >= 7);
+    for c in cases {
+        let got = embed_ceiling(&hs(&c["our_heights"]), &hs(&c["embed_heights"]), c["first"].as_bool().unwrap(),
+                                n(&c["tip"]).unwrap(), n(&c["window"]).unwrap(), c["percent"].as_u64().unwrap());
+        assert_eq!(got, c["refused"].as_bool().unwrap(), "{}", c["name"]);
     }
 }
