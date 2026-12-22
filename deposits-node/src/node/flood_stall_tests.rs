@@ -100,7 +100,7 @@ async fn the_next_round(by_a_member: bool) {
     while s.net.chain.spender(lottery).is_none() && Instant::now() < until {
         for i in (0..3).filter(|i| *i != w) {
             let _ = s.ms[i].node.drive_rearm(&s.id).await;
-            super::rearm::rearm_done().lock().unwrap().clear();
+            s.ms[i].node.rearm.done.lock().unwrap().clear();
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         s.mine(1);

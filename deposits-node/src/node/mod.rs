@@ -493,6 +493,9 @@ struct PendingConfiscation {
     /// DEP-03 §Confiscation ladder: a floor for the height the broadcast schedule counts from,
     /// which is our first broadcast of the ladder.
     h_c: u32,
+    /// The latest close a refusing voter named ("not yet: the arm window closes at C"): we propose
+    /// again once we are there.
+    again_at: Option<u32>,
 }
 
 /// A confiscation built and signed before the tier that one signature opens.
@@ -758,6 +761,8 @@ pub struct Node {
     outbox_weeded: Mutex<Option<std::time::Instant>>,
     manifests_mended: Mutex<Option<std::time::Instant>>,
 
+    /// Later arm rounds of the lotteries we are in.
+    rearm: rearm::RearmDriver,
     /// Ledger id -> the spend we hold ready for the height at which one signature is enough.
     prepared_confiscations: Mutex<HashMap<String, PreparedConfiscation>>,
 

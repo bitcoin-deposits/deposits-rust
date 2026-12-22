@@ -30,6 +30,12 @@ pub(crate) fn ladder_rung_due(n: usize, h_c: u32, height: u32) -> usize {
     (((height - h_c) / 6) as usize).min(n - 1)
 }
 
+/// The height a voter's "not yet: the arm window closes at C, …" refusal names ([`crate::Node::arm_window_open`]).
+pub(crate) fn window_closes_named(error: &str) -> Option<u32> {
+    let rest = error.split("the arm window closes at ").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
 /// Blocks before the tier one signature opens at which a member builds and signs its spend there.
 pub(crate) const PREPARE_BLOCKS: u32 = 6;
 
@@ -4347,10 +4353,14 @@ impl Node {
             {
                 let pending = self.pending_confiscations.lock().unwrap();
                 if let Some(pc) = pending.get(&prefix) {
-                    if pc.created_at.elapsed() > std::time::Duration::from_secs(120) {
+                    // a voter that said when it signs: propose again then, not two minutes on
+                    let due = (pc.again_at)
+                        .is_some_and(|c| self.fresh_height() + Self::VOTER_WINDOW_SLACK >= c);
+                    if due || pc.created_at.elapsed() > std::time::Duration::from_secs(120) {
                         tracing::warn!(
-                            "Confiscation request for {} timed out, will re-initiate",
-                            prefix
+                            "Confiscation request for {} {}, will re-initiate",
+                            prefix,
+                            if due { "is due again: the voters' arm window closes" } else { "timed out" }
                         );
                         drop(pending);
                         self.pending_confiscations.lock().unwrap().remove(&prefix);
@@ -4414,6 +4424,9 @@ impl Node {
                     if let Ok(response) =
                         serde_json::from_str::<crate::nostr::LedgerResponse>(&event.content)
                     {
+                        if let Some(c) = response.error.as_deref().and_then(window_closes_named) {
+                            pc.again_at = Some(pc.again_at.map_or(c, |a| a.max(c)));
+                        }
                         if response.success {
                             if let Some(result) = &response.result {
                                 if let Some((signer, sigs)) =
@@ -4596,6 +4609,60 @@ impl Node {
         let l = arc.read().unwrap();
         let named = l.state.disputing_quorum().iter().map(|m| m.dispute_arm_blocks);
         Some(entered + super::rearm::arm_window_of(named))
+    }
+
+    /// How many blocks before the arm window closes, as a voter counts it, it signs: a builder that
+    /// proposes at the close may be a block or two ahead of us.
+    pub(crate) const VOTER_WINDOW_SLACK: u32 = 2;
+
+    /// Why we sign no confiscation of `ledger_id` yet, or `None`. DEP-03 §Signing: a voter signs only
+    /// after the arm window closes. Its builder waits for that in its own drive; a hostile one does
+    /// not (found 2026-12-22: entered members that had not armed signed early, in cl, a lottery of
+    /// the accomplice alone). Counted from the entries we hold ([`Self::arm_window_closes`]), and
+    /// never closed before our own entry's window has passed: an entry's signer chooses its date, so
+    /// a colluder's backdated one would close it early; one we have not read only closes it later.
+    /// (cl's `arm-window-open`.)
+    pub(crate) fn arm_window_open(
+        &self,
+        ledger_id: &str,
+        updates: &[deposits_core::SignedLedgerUpdate],
+    ) -> Option<String> {
+        let closes = self.arm_window_closes_for_us(ledger_id, updates);
+        let tip = self.fresh_height();
+        (tip + Self::VOTER_WINDOW_SLACK < closes)
+            .then(|| format!("not yet: the arm window closes at {closes}, we are at {tip}"))
+    }
+
+    /// When the arm window closes as we count it ([`Self::arm_window_open`]): from the entries we
+    /// hold, and never before our own entry's window has passed. The proposer waits for it too, or
+    /// its voters, which count the same, refuse it and it waits two minutes to propose again.
+    pub(crate) fn arm_window_closes_for_us(
+        &self,
+        ledger_id: &str,
+        updates: &[deposits_core::SignedLedgerUpdate],
+    ) -> u32 {
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::TlvDecode;
+        let by_entries = self.arm_window_closes(ledger_id, updates).unwrap_or(0);
+        let own = deposits_core::rotation_order::dispute_scope(updates)
+            .iter()
+            .filter(|u| u.operator_id == self.node_id)
+            .filter(|u| {
+                matches!(
+                    LedgerOperation::tlv_decode(&u.message),
+                    Ok(LedgerOperation::DisputeEnter { .. })
+                )
+            })
+            .map(|u| u.block_height)
+            .min()
+            .and_then(|h| {
+                let arc = self.handler.ledgers.lock().unwrap().get(ledger_id).cloned()?;
+                let l = arc.read().unwrap();
+                let named = l.state.disputing_quorum().iter().map(|m| m.dispute_arm_blocks);
+                Some(h + super::rearm::arm_window_of(named))
+            })
+            .unwrap_or(0);
+        by_entries.max(own)
     }
 
     /// The height from which one member's signature spends `ledger_id`'s vault.
@@ -4876,7 +4943,8 @@ impl Node {
             // DEP-03 §"The dispute": only the current dispute's DisputeEnters and arms count.
             // Of those, the ones our own arm set chains to give the fork point (§Arm manifests): what
             // every voter checks and every judge rebuilds from the manifest we send.
-            let closes = self.arm_window_closes(&ledger_id, &paginated_updates);
+            let closes = Some(self.arm_window_closes_for_us(&ledger_id, &paginated_updates))
+                .filter(|c| *c > 0);
             let (paginated_updates, grounds, manifest) =
                 match self.dispute_to_confiscate(&paginated_updates).await {
                     Ok(dispute) => dispute,
@@ -5446,6 +5514,7 @@ impl Node {
                     ledger_prefix: ledger_prefix.to_string(),
                     created_at: std::time::Instant::now(),
                     h_c,
+                    again_at: None,
                 };
                 if ahead {
                     let rungs = self.assemble_confiscation(&pc);
@@ -5543,6 +5612,7 @@ impl Node {
                 ledger_prefix: ledger_prefix.to_string(),
                 created_at: std::time::Instant::now(),
                 h_c,
+                again_at: None,
             };
 
             {
