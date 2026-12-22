@@ -832,6 +832,7 @@ const PROPOSAL_CL: &str = include_str!("../../tests/vectors/confiscation_proposa
 const PROPOSAL_UNPROVED: &str =
     include_str!("../../tests/vectors/confiscation_unproved_entry.json");
 const PROPOSAL_BEFORE: &str = include_str!("../../tests/vectors/confiscation_proposal_before.json");
+const PROPOSAL_UNARMED: &str = include_str!("../../tests/vectors/confiscation_unarmed_voter.json");
 
 /// The accused signs a `QuorumBegin` of its own keys beside its chain, cosigned by nobody, while its
 /// members dispute it, and one of those keys enters on it. It governed: one message stopped the
@@ -1254,11 +1255,15 @@ async fn write_proposal(file: &str, entries: Entries) {
     let s = Spread::new().await;
     match entries {
         Entries::OneUnproved => enter_unproved(&s, 0, s.low).await,
+        Entries::OneUnarmed => s.dispute(0, s.tip).await,
         _ => s.dispute(0, s.low).await,
     }
     if entries == Entries::OneBackdated {
         s.dispute(1, s.low).await;
         enter_backdated(&s, 2).await;
+    } else if entries == Entries::OneUnarmed {
+        s.dispute(1, s.tip).await;
+        enter_unarmed(&s, 2).await;
     } else {
         for i in [1, 2] {
             s.dispute(i, s.tip).await;
@@ -1266,7 +1271,7 @@ async fn write_proposal(file: &str, entries: Entries) {
     }
     s.settle().await;
     let again: &[usize] = match entries {
-        Entries::OneUnproved => &[],
+        Entries::OneUnproved | Entries::OneUnarmed => &[],
         Entries::OneAgain => &[0],
         Entries::OneBackdated => &[0, 1],
     };
@@ -1275,6 +1280,13 @@ async fn write_proposal(file: &str, entries: Entries) {
     }
     s.settle().await;
     s.mine(6);
+    // DEP-03 §Signing: asked once the arm window has closed, as every voter counts it (the proposals
+    // recorded before this were made four blocks short of it, and are asked at 1018 now)
+    if entries == Entries::OneUnarmed {
+        let whole = s.ms[1].node.fetch_dispute_whole(&s.id).await.unwrap();
+        let closes = s.ms[1].node.arm_window_closes(&s.id, &whole).unwrap();
+        s.mine((closes + 1).saturating_sub(s.net.chain.tip()));
+    }
     let ear = s.net.node(78).await;
     let client = ear.node.nostr.client();
     let requests = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_LEDGER_REQUEST));
@@ -1309,7 +1321,12 @@ async fn write_proposal(file: &str, entries: Entries) {
         s.ms.iter()
             .map(|m| hex::encode(m.kp.secret_bytes()))
             .collect();
-    let note = if entries == Entries::OneBackdated {
+    let note = if entries == Entries::OneUnarmed {
+        "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): of a lapsed \
+         quorum of three, two entered at 8 and armed; the third entered at 8 and did not arm. Proposed \
+         by the second once the arm window had closed. Every member signs it, the one that did not arm \
+         too (DEP-03 §Signing, ruling 50)."
+    } else if entries == Entries::OneBackdated {
         "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): of a lapsed \
          quorum of three two entered at 6, and the third at 8 on an entry dated below the update it \
          follows, which a replica may refuse and a judge counts. The two entered again at 8; proposed \
@@ -1337,6 +1354,45 @@ enum Entries {
     OneAgain,
     OneUnproved,
     OneBackdated,
+    OneUnarmed,
+}
+
+/// Member `i`'s `DisputeEnter` at the chain's last update, at the tip, and no arm.
+async fn enter_unarmed(s: &Spread, i: usize) {
+    let mut c = s.chain.clone();
+    let enter = LedgerOperation::DisputeEnter {
+        last_valid_sequence: s.tip,
+        reason: "quorum_expired".into(),
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof_hash: None,
+        fraud_proof: None,
+    };
+    c.push(&s.ms[i].kp, enter, s.net.chain.tip(), &[]);
+    s.publish(&s.ms[i], c.updates.last().unwrap()).await;
+}
+
+/// DEP-03 §Signing, ruling 50 (2026-12-22): a member that entered and did not arm signs a confiscation,
+/// as cl-deposits' does; ours refused it ("Not armed for this dispute"), so where a tier needs every
+/// member, as tier 0 of three does, nothing was confiscated until + 720. `confiscation_unarmed_voter.json`
+/// (both repositories; `WRITE_UNARMED=<file>` records it); cl-deposits' gate votes on it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_entered_and_did_not_arm_signs() {
+    if let Ok(file) = std::env::var("WRITE_UNARMED") {
+        return write_proposal(&file, Entries::OneUnarmed).await;
+    }
+    for i in [0, 2] {
+        let r = Recorded::read(PROPOSAL_UNARMED).await;
+        let (ok, result, e) = r.vote(i).await;
+        assert!(ok, "member {i}: {e:?}");
+        let v: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+        assert_eq!(
+            v["rung_signatures"].as_array().unwrap().len(),
+            r.rungs().len()
+        );
+    }
+    let r = Recorded::read(PROPOSAL_UNARMED).await;
+    assert!(r.excused(false).await);
 }
 
 /// Member `i`'s `DisputeEnter` at the chain's last update, dated below that update.

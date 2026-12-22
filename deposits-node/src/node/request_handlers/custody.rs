@@ -31,25 +31,30 @@ impl Node {
             _ => return (false, None, Some("Invalid sighash format".to_string())),
         };
 
-        // Check that we have a fork in Armed state for this ledger
-        // (meaning we're participating in the dispute). The fork's
-        // `dispute_state == Armed` is the authoritative signal.
+        // DEP-03 §Signing: a voter signs only for a dispute it holds, its own `DisputeEnter`; armed
+        // or not (ruling 50, 2026-12-22). Refusing one that had not armed (as this did) let a member
+        // with no coin to pledge hold every confiscation that needs it until + 720, and signed other
+        // confiscations than cl-deposits. The arm window (below) is what protects one that will arm.
         let ledger_prefix = &request.ledger_id[..16.min(request.ledger_id.len())];
-        let armed = match self.handler.find_our_fork(&request.ledger_id) {
+        let entered = match self.handler.find_our_fork(&request.ledger_id) {
             Some(key) => {
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 ledgers
                     .get(&key)
                     .map(|arc| {
                         arc.read().unwrap().state.dispute_state
-                            == deposits_core::types::DisputeState::Armed
+                            != deposits_core::types::DisputeState::Normal
                     })
                     .unwrap_or(false)
             }
             None => false,
         };
-        if !armed {
-            return (false, None, Some("Not armed for this dispute".to_string()));
+        if !entered {
+            return (
+                false,
+                None,
+                Some("we hold no fork of this dispute".to_string()),
+            );
         }
         // DEP-05 §"After a late rotation", whatever the proposer says.
         if self.our_dispute_is_expiry(&request.ledger_id) {
