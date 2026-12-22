@@ -1855,6 +1855,121 @@ async fn a_theft_is_proven_against_the_ledger_its_signer_was_seated_with() {
     assert!(!complete && published.is_empty());
 }
 
+/// What a theft costs a member whose own vault's quorum has lapsed, the usual case on signet (where the
+/// ledger a member is seated with has no quorum at all, and the vaults it operates are found by their
+/// advertisements). The proof reaches that vault's members, who still hold keys in its script: alive, joined
+/// and with a coin to pledge each, they confiscate it. Nothing else makes a theft cost its signer anything
+/// (a member's stake is not checked when it is seated: docs/ADVERSARIAL.md).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_theft_costs_its_signer_the_vault_its_lapsed_quorum_confiscates() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    // member 0's own vault, guarded by three others; its quorum lapsed ten blocks ago
+    let mut guards = Vec::new();
+    for seed in 150..153 {
+        guards.push(s.net.node(seed).await);
+    }
+    let quorum: Vec<(Keypair, String)> = (guards.iter())
+        .map(|g| (g.kp, hex::encode(Chain::open(&g.kp, "bcrt1qown", 0, 0).id)))
+        .collect();
+    let thief = &s.ms[0];
+    let lapsed = s.net.chain.tip() - 10;
+    let own = with_vault(&s.net, &thief.kp, "bcrt1qthief", &quorum, lapsed, RES, COL);
+    let own_id = hex::encode(own.id);
+    for g in &guards {
+        g.hold(&own);
+        let join = LedgerOperation::QuorumJoin {
+            operator_id: own.opener,
+            ledger_id: own_id.clone(),
+            membership_expires: 9000,
+        };
+        let mut theirs = Chain::open(&g.kp, "bcrt1qown", 0, 0);
+        theirs.push(&g.kp, join, 1000, &[]);
+        g.hold(&theirs);
+    }
+    for g in guards.iter_mut() {
+        g.start().await;
+    }
+    let ad = crate::nostr::LedgerAdvertisement::new(
+        own_id.clone(),
+        thief.pk().to_string(),
+        String::new(),
+        "regtest".into(),
+    );
+    (thief.node.nostr.publish_ledger_advertisement(&ad).await).unwrap();
+    // the theft, and a watcher that holds the vault it took
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    s.net.chain.swap(&tx, &theft);
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(h - 1);
+    let mut nodes: Vec<&TestNode> = s.ms.iter().chain([&w]).collect();
+    nodes.extend(guards.iter());
+    for _ in 0..3 {
+        s.net.mine(10, &nodes);
+        w.node.drive_vault_watch().await;
+    }
+    use nostr_sdk::{Filter, Kind};
+    let proofs = Filter::new().kind(Kind::Custom(deposits_nostr::KIND_FRAUD_PROOF));
+    let wait = Some(std::time::Duration::from_secs(5));
+    let got = w
+        .node
+        .nostr
+        .client()
+        .fetch_events(vec![proofs], wait)
+        .await
+        .unwrap();
+    let against_own: Vec<deposits_core::fraud::FraudBroadcast> = got
+        .iter()
+        .filter_map(|e| {
+            serde_json::from_str::<deposits_core::fraud::FraudBroadcast>(&e.content).ok()
+        })
+        .filter(|b| b.proof.ledger_id == own_id)
+        .collect();
+    assert_eq!(
+        against_own.len(),
+        1,
+        "one proof against the thief's own vault"
+    );
+    // its guards take the proof, enter and arm on it, and confiscate
+    for g in &guards {
+        s.net.chain.fund(g.script(), 70_000_000);
+    }
+    s.net.mine(1, &nodes);
+    for g in &guards {
+        g.node
+            .handle_fraud_proof(crate::nostr::FraudProofEvent {
+                broadcast: against_own[0].clone(),
+                event_id: "0".repeat(64),
+                sender: "0".repeat(64),
+            })
+            .await;
+    }
+    let entered = (guards.iter())
+        .filter(|g| g.node.handler.find_our_fork(&own_id).is_some())
+        .count();
+    s.net.mine(7, &nodes);
+    let vault = super::vault_watch::current_vault(&own.updates).unwrap().0;
+    assert_eq!(entered, 3);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while s.net.chain.spender(vault).is_none() && std::time::Instant::now() < until {
+        for g in &guards {
+            g.node.initiate_confiscations().await;
+            g.node.collect_confiscation_signatures().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let spent = s.net.chain.spender(vault);
+    assert!(
+        spent.is_some(),
+        "its lapsed quorum confiscates the thief's own vault"
+    );
+}
+
 /// The whole path, from the judge through the challenge watch to the accusation: a node that keeps the
 /// watch challenges a spend it cannot judge, and accuses nobody when that lapses (it accused every
 /// honest signer, found 2026-12-16). A spend no way of judging it builds is still proven.
