@@ -532,3 +532,103 @@ async fn write_batch_rules_vector() {
     );
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
 }
+
+/// The theft committed by the rest of the quorum, on `c` held by a started `m`.
+fn committed_theft(c: &Chain) -> Chain {
+    let theft = declared(
+        c,
+        Op::Batch(vec![
+            lock(4_000_000, [7; 32], 1),
+            fulfill(4_000_000, [7; 32]),
+        ]),
+    );
+    let mut stolen = c.clone();
+    stolen.push(&kp(OP), theft, H, &[&kp(11), &kp(12)]);
+    stolen
+}
+
+/// Every way a cosigned non-conforming update reaches the ledger's actor starts the dispute, not only
+/// the one where `handle_ledger_update` reads the ledger before the actor applies it. Here the actor
+/// applies it first, as a busy node may: the check that read the ledger afterwards found the update
+/// already applied, skipped it, and the member never disputed (found 2026-12-22, the batch_rules and
+/// fault_search flakes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_the_actor_applied_first_is_still_disputed() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    m.hold(&c);
+    m.start().await;
+    let stolen = committed_theft(&c);
+    let fault = last(&stolen);
+    assert!(m.node.deliver_update(&id(&c), fault.clone()));
+    let at = fault.sequence_number;
+    assert!(until(20, || m.ledger(&id(&c)).state.sequence == at).await);
+    m.node.handle_ledger_update(arrived(&fault)).await;
+    assert!(until(20, || disputed(&m, &c)).await);
+}
+
+/// The same fault read off the relay (catch-up, a cosign request's history): no `handle_ledger_update`
+/// at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_delivered_from_the_relay_is_disputed() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    m.hold(&c);
+    m.start().await;
+    let stolen = committed_theft(&c);
+    assert!(m.node.deliver_update(&id(&c), last(&stolen)));
+    assert!(until(20, || disputed(&m, &c)).await);
+}
+
+/// The fault arrives before the update ahead of it and waits for the gap to close: it is disputed
+/// once the gap closes and the actor applies it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_applied_when_a_gap_closes_is_disputed() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let mut short = c.clone();
+    let credit = short.updates.pop().unwrap();
+    m.hold(&short);
+    m.start().await;
+    let stolen = committed_theft(&c);
+    let fault = last(&stolen);
+    m.node.handle_ledger_update(arrived(&fault)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!disputed(&m, &c), "nothing to judge it on yet");
+    m.node.handle_ledger_update(arrived(&credit)).await;
+    assert!(until(20, || m.ledger(&id(&c)).state.sequence == fault.sequence_number).await);
+    assert!(until(20, || disputed(&m, &c)).await);
+}
+
+/// The fault fetched by a catch-up (`apply_updates_to_ledger`, a re-import after the actor dropped
+/// what it could not take): applied without the actor, and disputed all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_a_catch_up_applies_is_disputed() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    m.hold(&c);
+    m.start().await;
+    let stolen = committed_theft(&c);
+    let applied = m.node.handler.apply_updates_to_ledger(&id(&c), vec![last(&stolen)]);
+    assert_eq!(applied, Ok(1));
+    assert_eq!(m.node.handler.flagged_non_conforming(&id(&c)), Some(last(&stolen).sequence_number));
+    assert!(until(20, || disputed(&m, &c)).await);
+}
+
+/// A fault noted before a restart and never disputed (the node stopped between the two): the
+/// replica is past it, so nothing applies it again; the node disputes it when it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_noted_before_a_restart_is_disputed_when_the_node_starts() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    m.hold(&stolen);
+    m.node.handler.note_non_conforming(&id(&c), last(&stolen).sequence_number);
+    m.start().await;
+    assert!(until(20, || disputed(&m, &c)).await);
+}

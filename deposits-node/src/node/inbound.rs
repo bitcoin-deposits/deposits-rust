@@ -931,152 +931,9 @@ impl Node {
         // meets it (`LedgerOutbound::Conflict`).
         self.report_conflict(&inbound.ledger_id, &inbound.update);
 
-        // ── Non-conforming-cosignature detection ────────────────────────
-        // A quorum-cosigned update from the operator that FAILS our conformance
-        // check means the quorum colluded (or a cosigner is faulty) — honest
-        // cosigners refuse non-conforming updates at cosign time, so a cosigned
-        // one reaching us is the collusion signal. Arm a dispute; the
-        // confiscation grounds via `fetch_non_conforming_cosig_inline_evidence`
-        // (self-verifying replay over relay history). Only meaningful at the next
-        // sequence, where `check_speculative` applies cleanly onto our tip; an
-        // update WE cosigned passes (we checked it), so honest flow never arms.
-        // Never accuse ourselves.
-        if inbound.update.operator_id != self.node_id && !inbound.update.cosignatures.is_empty() {
-            // `Some(governing QuorumBegin seq)` when non-conforming: the
-            // contagion proofs below name it (None if the history we hold
-            // shows none, and then there are no proofs to build).
-            let non_conforming: Option<Option<u64>> = {
-                let l = ledger_arc.read().unwrap();
-                // A replica replayed across a hole in its JSONL holds wrong
-                // balances; it does not judge (ref3 disputed C at 67860 so).
-                if inbound.update.operator_id == l.state.parent_pubkey
-                    && inbound.update.sequence_number == l.next_sequence()
-                    && !self.handler.is_damaged(&inbound.ledger_id)
-                    && l.protocol.under_cosigned.is_none()
-                {
-                    deposits_core::messages::LedgerOperation::tlv_decode(&inbound.update.message)
-                        .ok()
-                        .filter(|op| {
-                            // DEP-02: judged at the update's signed block_height, as its
-                            // cosigners checked it and as a proof verifier will; our tip
-                            // may lag or lead it (an exit cutoff "outside the window").
-                            let h = inbound.update.block_height;
-                            let violations = l.state.check_speculative_at(
-                                op,
-                                &deposits_core::dep16::Dep16Authorizer::new(),
-                                h,
-                                h,
-                            );
-                            if !violations.is_empty() {
-                                tracing::warn!(
-                                    "conformance of {}... seq {} at height {}: {}",
-                                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
-                                    inbound.update.sequence_number,
-                                    h,
-                                    violations
-                                        .iter()
-                                        .map(|v| v.to_string())
-                                        .collect::<Vec<_>>()
-                                        .join("; ")
-                                );
-                            }
-                            // Only a violation the signed evidence proves arms
-                            // a dispute; the others were grounds to refuse.
-                            violations
-                                .iter()
-                                .any(deposits_core::fraud::proves_non_conformance)
-                        })
-                        .map(|_| {
-                            deposits_core::fraud::governing_quorum_begin_seq(
-                                &l.history,
-                                &inbound.update,
-                            )
-                        })
-                } else {
-                    None
-                }
-            };
-            if let Some(governing_qb) = non_conforming {
-                let last_valid = inbound.update.sequence_number.saturating_sub(1);
-                tracing::warn!(
-                    "NON-CONFORMING COSIGNED update on {}... seq {}: quorum cosigned an update that fails conformance — arming dispute",
-                    &inbound.ledger_id[..16.min(inbound.ledger_id.len())],
-                    inbound.update.sequence_number,
-                );
-                let node = std::sync::Arc::clone(self);
-                let ledger_id = inbound.ledger_id.clone();
-                let fault = inbound.update.clone();
-                tokio::spawn(async move {
-                    // DEP-06 "Verify before publishing": the verdict above came from our
-                    // replica's state, which can be wrong. Verify the fault as any verifier
-                    // would, from the history, before disputing or publishing anything; a
-                    // history that accepts the update means the fault is our replica's.
-                    let ncu = deposits_core::fraud::FraudBroadcast {
-                        proof: deposits_core::fraud::FraudProof {
-                            proof_type: deposits_core::fraud::FraudProofType::NonConformingUpdate,
-                            accused: hex::encode(fault.operator_id.serialize()),
-                            ledger_id: ledger_id.clone(),
-                            evidence: deposits_core::fraud::FraudEvidence::NonConformingUpdate {
-                                fault_sequence: fault.sequence_number,
-                                fault_update_hex: {
-                                    use deposits_core::TlvEncode;
-                                    hex::encode(fault.tlv_encode())
-                                },
-                            },
-                        },
-                        embedding: None,
-                        causal_chain: Vec::new(),
-                    };
-                    if let Err(e) = node.verify_fraud_broadcast_locally(&ncu).await {
-                        tracing::warn!(
-                            "Non-conforming-cosig on {}... seq {}: the history does not prove it \
-                             ({}); our replica's state is suspect — repairing it, accusing no one",
-                            &ledger_id[..16.min(ledger_id.len())],
-                            fault.sequence_number,
-                            e
-                        );
-                        node.repair_replica(&ledger_id);
-                        return;
-                    }
-                    // The proof itself, for whoever does not hold the history to find the
-                    // fault in: until now only the dispute and the proofs against the signers'
-                    // other ledgers went out, and the fault on this ledger was left for each
-                    // reader to work out (cl-deposits publishes it).
-                    if let Err(e) = node.publish_fraud_proof(&ncu).await {
-                        tracing::error!(
-                            "Non-conforming-cosig on {}... seq {}: could not publish the proof: {}",
-                            &ledger_id[..16.min(ledger_id.len())],
-                            fault.sequence_number,
-                            e
-                        );
-                    }
-                    if let Err(e) = node
-                        .auto_arm_for_dispute_on_proof(
-                            &ledger_id,
-                            last_valid,
-                            ncu.proof.proof_hash(),
-                            "non_conforming_update",
-                        )
-                        .await
-                    {
-                        tracing::error!(
-                            "Non-conforming-cosig: failed to arm dispute on {}...: {}",
-                            &ledger_id[..16.min(ledger_id.len())],
-                            e
-                        );
-                    }
-                    match governing_qb {
-                        Some(qb) => node.broadcast_contagion(&fault, qb).await,
-                        None => tracing::warn!(
-                            "Non-conforming-cosig on {}... seq {}: no QuorumBegin at or before \
-                             it in our history — no contagion proofs",
-                            &ledger_id[..16.min(ledger_id.len())],
-                            fault.sequence_number
-                        ),
-                    }
-                });
-            }
-        }
+        // A cosigned non-conforming update is disputed where the replica applies it, however it
+        // came (`DepositsHandler::found_cosigned_fault`), not here: the actor may have applied it
+        // before this reads the ledger.
 
         // Previously: skip if it's our own ledger ("stale in-memory state
         // causes the daemon to dispute itself"). Auditing the post-skip
@@ -4441,5 +4298,120 @@ mod cosign_freshness_tests {
     fn a_request_past_the_requesters_wait_is_dropped() {
         assert!(cosign_request_expired(30.0));
         assert!(cosign_request_expired(3600.0));
+    }
+}
+
+impl Node {
+    /// Dispute every cosigned non-conforming update the replica finds from now on, and those it
+    /// noted before this start and never disputed (a restart between the two).
+    pub(crate) fn dispute_faults(self: &std::sync::Arc<Self>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        self.handler.report_faults_to(tx);
+        for f in self.handler.faults_not_disputed() {
+            tracing::info!(
+                "{}... seq {}: a fault noted before this start and not disputed",
+                &f.ledger_id[..16.min(f.ledger_id.len())],
+                f.update.sequence_number
+            );
+            self.dispute_cosigned_fault(f);
+        }
+        let node = std::sync::Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                let Some(node) = node.upgrade() else { return };
+                node.dispute_cosigned_fault(f);
+            }
+        });
+    }
+
+    /// DEP-06: dispute `f`, a quorum-cosigned update of the operator that fails conformance. The
+    /// quorum colluded (or a cosigner is faulty): honest cosigners refuse non-conforming updates at
+    /// cosign time, so a cosigned one is the collusion signal. An update WE cosigned passes (we
+    /// checked it), so honest flow never arms; and we never accuse ourselves.
+    pub(crate) fn dispute_cosigned_fault(self: &std::sync::Arc<Self>, f: crate::handler::CosignedFault) {
+        if f.update.operator_id == self.node_id {
+            return;
+        }
+        let crate::handler::CosignedFault {
+            ledger_id,
+            update: fault,
+            governing_qb,
+        } = f;
+        let last_valid = fault.sequence_number.saturating_sub(1);
+        tracing::warn!(
+            "NON-CONFORMING COSIGNED update on {}... seq {}: quorum cosigned an update that fails conformance — arming dispute",
+            &ledger_id[..16.min(ledger_id.len())],
+            fault.sequence_number,
+        );
+        let node = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            // DEP-06 "Verify before publishing": the verdict above came from our
+            // replica's state, which can be wrong. Verify the fault as any verifier
+            // would, from the history, before disputing or publishing anything; a
+            // history that accepts the update means the fault is our replica's.
+            let ncu = deposits_core::fraud::FraudBroadcast {
+                proof: deposits_core::fraud::FraudProof {
+                    proof_type: deposits_core::fraud::FraudProofType::NonConformingUpdate,
+                    accused: hex::encode(fault.operator_id.serialize()),
+                    ledger_id: ledger_id.clone(),
+                    evidence: deposits_core::fraud::FraudEvidence::NonConformingUpdate {
+                        fault_sequence: fault.sequence_number,
+                        fault_update_hex: {
+                            use deposits_core::TlvEncode;
+                            hex::encode(fault.tlv_encode())
+                        },
+                    },
+                },
+                embedding: None,
+                causal_chain: Vec::new(),
+            };
+            if let Err(e) = node.verify_fraud_broadcast_locally(&ncu).await {
+                tracing::warn!(
+                    "Non-conforming-cosig on {}... seq {}: the history does not prove it \
+                     ({}); our replica's state is suspect — repairing it, accusing no one",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    fault.sequence_number,
+                    e
+                );
+                node.repair_replica(&ledger_id);
+                return;
+            }
+            // The proof itself, for whoever does not hold the history to find the
+            // fault in: until now only the dispute and the proofs against the signers'
+            // other ledgers went out, and the fault on this ledger was left for each
+            // reader to work out (cl-deposits publishes it).
+            if let Err(e) = node.publish_fraud_proof(&ncu).await {
+                tracing::error!(
+                    "Non-conforming-cosig on {}... seq {}: could not publish the proof: {}",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    fault.sequence_number,
+                    e
+                );
+            }
+            if let Err(e) = node
+                .auto_arm_for_dispute_on_proof(
+                    &ledger_id,
+                    last_valid,
+                    ncu.proof.proof_hash(),
+                    "non_conforming_update",
+                )
+                .await
+            {
+                tracing::error!(
+                    "Non-conforming-cosig: failed to arm dispute on {}...: {}",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    e
+                );
+            }
+            match governing_qb {
+                Some(qb) => node.broadcast_contagion(&fault, qb).await,
+                None => tracing::warn!(
+                    "Non-conforming-cosig on {}... seq {}: no QuorumBegin at or before \
+                     it in our history — no contagion proofs",
+                    &ledger_id[..16.min(ledger_id.len())],
+                    fault.sequence_number
+                ),
+            }
+        });
     }
 }
