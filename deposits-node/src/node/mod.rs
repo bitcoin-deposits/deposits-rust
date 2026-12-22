@@ -712,6 +712,8 @@ pub struct Node {
     outbox_weeded: Mutex<Option<std::time::Instant>>,
     manifests_mended: Mutex<Option<std::time::Instant>>,
 
+    /// Later arm rounds of the lotteries we are in.
+    rearm: rearm::RearmDriver,
     /// Ledger id -> the spend we hold ready for the height at which one signature is enough.
     prepared_confiscations: Mutex<HashMap<String, PreparedConfiscation>>,
 
