@@ -966,6 +966,7 @@ impl TestNode {
     /// Start answering: what `Node::run` does with messages, without its periodic work.
     pub async fn start(&mut self) {
         self.node.start().await.unwrap();
+        self.node.dispute_faults();
         let mut rx = self.node.actor_outbox_rx.lock().unwrap().take().unwrap();
         let node = self.node.clone();
         self.pumps.push(tokio::spawn(async move {

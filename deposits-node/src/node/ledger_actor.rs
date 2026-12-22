@@ -347,6 +347,7 @@ impl LedgerActor {
             self.handler
                 .note_non_conforming(&self.ledger_id, update.sequence_number);
         }
+        let before = (ledger.state.parent_pubkey, ledger.protocol.under_cosigned);
         match ledger.apply_and_check_at(
             &op,
             update.block_height,
@@ -360,18 +361,13 @@ impl LedgerActor {
                     "Conformance violations on inbound apply: {:?}",
                     violations
                 );
-                // The replica still applies it (and so follows the chain past
-                // it); record where it went wrong so a dispute forks before
-                // it, not at our tip. Only violations the signed evidence
-                // proves (under v2 signing, all of them; see
-                // `proves_non_conformance`).
-                if violations
-                    .iter()
-                    .any(deposits_core::fraud::proves_non_conformance)
-                {
-                    self.handler
-                        .note_non_conforming(&self.ledger_id, update.sequence_number);
-                }
+                // The replica still applies it (and so follows the chain past it); where the
+                // signed evidence proves a violation (under v2 signing, all of them; see
+                // `proves_non_conformance`) the fault is noted, so a dispute forks before it, not
+                // at our tip, and a cosigned one is disputed.
+                let history = &ledger.history;
+                self.handler
+                    .found_cosigned_fault(&self.ledger_id, before, history, &update, &violations);
             }
             Err(e) => {
                 tracing::warn!(
