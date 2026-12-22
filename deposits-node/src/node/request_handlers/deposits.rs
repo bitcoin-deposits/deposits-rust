@@ -67,24 +67,16 @@ pub(super) fn verify_receive_witness(
     chain_tip: u32,
     readings: &deposits_core::types::Readings,
 ) -> Result<(), String> {
-    let witness_value = request
-        .params
-        .get("receive_witness")
-        .ok_or_else(|| "Deposit requires receive_witness".to_string())?;
-    let witness: deposits_core::dep16::ReceiveWitness =
-        serde_json::from_value(witness_value.clone())
-            .map_err(|e| format!("Invalid receive_witness shape: {}", e))?;
-    if witness.expiry < chain_tip {
-        return Err(format!(
-            "receive_witness expired (expiry={} < chain_tip={})",
-            witness.expiry, chain_tip
-        ));
-    }
-    let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-    if authorizer.authorize_receive_reading(descriptor, deposit_id, None, &witness, readings) {
-        Ok(())
-    } else {
-        Err("receive_witness does not satisfy deposit descriptor".to_string())
+    match deposits_core::dep16::receive_refusal(
+        descriptor,
+        deposit_id,
+        None,
+        request.params.get("receive_witness"),
+        chain_tip,
+        readings,
+    ) {
+        None => Ok(()),
+        Some(why) => Err(why),
     }
 }
 

@@ -142,6 +142,50 @@ impl Dep16Authorizer {
     }
 }
 
+/// DEP-08 §Receive authorization: why the `receive_witness` a request carries (`None`: it carries none)
+/// does not let the deposit of `descriptor` and `deposit_id` receive at `tip`, or `None` when it does: an
+/// offer or an invoice with `transfer_id = None`, that incoming transfer with `Some`. Refused when it is
+/// missing, has not the shape of a [`ReceiveWitness`], has expired (`expiry < tip`), or does not satisfy the
+/// descriptor reading `readings`. The one judgement every request handler makes, pinned by the shared
+/// vector `receive_witness.json` (cl-deposits `cf:receive-refusal` passes the same file).
+pub fn receive_refusal(
+    descriptor: &str,
+    deposit_id: &deposits_protocol::types::DepositId,
+    transfer_id: Option<&[u8]>,
+    receive_witness: Option<&serde_json::Value>,
+    tip: u32,
+    readings: &Readings,
+) -> Option<String> {
+    let Some(value) = receive_witness else {
+        return Some("the deposit requires a receive_witness".to_string());
+    };
+    let witness: ReceiveWitness = match serde_json::from_value(value.clone()) {
+        Ok(w) => w,
+        Err(e) => {
+            return Some(format!(
+                "the receive_witness has not the shape {{nonce, expiry, signatures}}: {e}"
+            ))
+        }
+    };
+    if witness.expiry < tip {
+        return Some(format!(
+            "the receive_witness expired (expiry {} < tip {})",
+            witness.expiry, tip
+        ));
+    }
+    if Dep16Authorizer::new().authorize_receive_reading(
+        descriptor,
+        deposit_id,
+        transfer_id,
+        &witness,
+        readings,
+    ) {
+        None
+    } else {
+        Some("the receive_witness does not satisfy the deposit's descriptor".to_string())
+    }
+}
+
 /// The verdict of an evaluation of strangers' text, which must not take the process down: what it
 /// could not evaluate, and a fault of the evaluator itself, is no verdict. (In a build that aborts on
 /// a panic, the browser's, only the first half holds.)

@@ -425,56 +425,16 @@ impl Node {
                         // The destination's descriptor must authorize this transfer-release
                         // via a dep-16 receive witness; `transfer_id` is bound into the op
                         // preimage so the signature is replay-proof across transfers.
-                        let recv_witness_value = match request.params.get("receive_witness") {
-                            Some(v) => v,
-                            None => {
-                                return (
-                                    false,
-                                    None,
-                                    Some(
-                                        "Destination deposit requires receive_witness".to_string(),
-                                    ),
-                                )
-                            }
-                        };
-                        let recv_witness: deposits_core::dep16::ReceiveWitness =
-                            match serde_json::from_value(recv_witness_value.clone()) {
-                                Ok(w) => w,
-                                Err(e) => {
-                                    return (
-                                        false,
-                                        None,
-                                        Some(format!("Invalid receive_witness shape: {}", e)),
-                                    )
-                                }
-                            };
                         let tip = self.wallet.get_block_height().unwrap_or(0);
-                        if recv_witness.expiry < tip {
-                            return (
-                                false,
-                                None,
-                                Some(format!(
-                                    "receive_witness expired (expiry={} < tip={})",
-                                    recv_witness.expiry, tip
-                                )),
-                            );
-                        }
-                        let authorizer = deposits_core::dep16::Dep16Authorizer::new();
-                        if !authorizer.authorize_receive_reading(
+                        if let Some(why) = deposits_core::dep16::receive_refusal(
                             &dest_deposit.descriptor,
                             &destination_deposit_id,
                             Some(&transfer_id),
-                            &recv_witness,
+                            request.params.get("receive_witness"),
+                            tip,
                             &deposits_core::types::Readings::of_deposit(dest_deposit, tip),
                         ) {
-                            return (
-                                false,
-                                None,
-                                Some(
-                                    "receive_witness does not satisfy destination descriptor"
-                                        .to_string(),
-                                ),
-                            );
+                            return (false, None, Some(why));
                         }
                     }
                 }
