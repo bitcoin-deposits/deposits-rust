@@ -590,12 +590,13 @@ async fn re_sent_arms_hide_no_senders_own_entry() {
     assert_eq!(own, 1, "the member's own DisputeEnter is read: {own} of its own, {others} re-sent");
 }
 
-/// What a member heaps under its own key as its acts, copies of another's tagged as its own (a hostile
-/// member's), hides only its own: the judge answers, without the member's entry below them, and none
-/// of the copies counts as the member's. Beside it, an honest member that armed in many rounds: each
-/// kind is read on its own, and its entry is found below a hundred of its own arms.
+/// Another's updates under a member's key with the plain label (an operator republishing its chain
+/// publishes those) are read past, and none counts as the member's: its entry below 600 is found.
+/// Past COPIES_READ what it heaps there hides only its own: the judge answers without it. Beside it,
+/// an honest member that armed in many rounds: each kind is read on its own, and its entry is found
+/// below a hundred of its own arms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_members_own_heap_hides_only_its_own_and_an_honest_one_is_read() {
+async fn others_updates_under_a_key_are_read_past_and_a_heap_hides_only_its_own() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvEncode;
@@ -637,7 +638,14 @@ async fn a_members_own_heap_hides_only_its_own_and_an_honest_one_is_read() {
     let reader = net.node(11).await;
     let k = |kp: &bitcoin::secp256k1::Keypair| Keys::new(kp.secret_key().into()).public_key().to_bytes();
     let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)]).await.expect("an answer");
-    assert!(acts.iter().all(|u| u.operator_id != member.public_key()), "its heap hid its own entry, and only its own");
+    let own = |acts: &[deposits_core::SignedLedgerUpdate]| acts.iter().filter(|u| u.operator_id == member.public_key()).count();
+    assert_eq!(own(&acts), 1, "its entry, read past 600 of another's under its key");
+    // 2,100 more: past what a judge reads, at its own loss
+    let (_, more) = entered_and_others(&me, &member, &other, 2_100);
+    let more: Vec<Event> = more.updates[2..].iter().enumerate().map(|(i, u)| as_event(&member, u, "54", 9_000 + i as u64)).collect();
+    super::test_net::give(&net.relay, more);
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)]).await.expect("an answer");
+    assert_eq!(own(&acts), 0, "its heap hid its own entry, and only its own");
     let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&honest)]).await.expect("an answer");
     assert!(acts.iter().any(|u| u.operator_id == honest.public_key() && entry(u)), "the honest member's entry, below its hundred arms");
 }

@@ -384,6 +384,26 @@ mod tests {
         b.sign_with_keys(&Keys::generate()).unwrap()
     }
 
+    /// A re-sent entry or arm goes first, as its signer's own does: `urgency` in the shared vector
+    /// resent_update_tags.json (cl-deposits' outbox reads the same).
+    #[test]
+    fn a_re_sent_act_goes_first_as_its_signers_own() {
+        use deposits_protocol::tlv::TlvDecode;
+        let text = include_str!("../../deposits-node/tests/vectors/resent_update_tags.json");
+        let v: serde_json::Value = serde_json::from_str(text).unwrap();
+        for c in v["cases"].as_array().unwrap() {
+            let hex = c["update"].as_str().unwrap();
+            let u = deposits_protocol::types::SignedLedgerUpdate::tlv_decode(&hex::decode(hex).unwrap()).unwrap();
+            for (k, resent) in [("own", false), ("resent", true)] {
+                let e = EventBuilder::new(Kind::Custom(9100), "")
+                    .tags(crate::update_event_tags(&u, resent))
+                    .sign_with_keys(&Keys::generate())
+                    .unwrap();
+                assert_eq!(urgency(&e) as u64, c["urgency"][k].as_u64().unwrap(), "{k}");
+            }
+        }
+    }
+
     #[test]
     fn what_is_not_confirmed_is_sent_again_after_growing_waits() {
         let (mut q, now) = (Queues::default(), Instant::now());
