@@ -352,6 +352,18 @@ impl Signer for RemoteSigner {
         self.xonly
     }
 
+    fn operator_mark(&self, ledger_id: &[u8; 32]) -> Result<Option<u64>, SignerError> {
+        let ctx = SignContext::no_ledger(SigPurpose::Bip340Untagged);
+        match self.rpc(&ctx, SignOp::OperatorMark { ledger_id: *ledger_id })? {
+            SignResult::OperatorMark { seq } => Ok(seq),
+            SignResult::Error { kind, message } => Err(map_sign_result_to_error(kind, message)),
+            other => Err(SignerError::Transport(format!(
+                "OperatorMark returned unexpected variant: {:?}",
+                other
+            ))),
+        }
+    }
+
     fn issue_nostr_secret(&self) -> Result<[u8; 32], SignerError> {
         let ctx = SignContext::no_ledger(SigPurpose::Bip340Untagged);
         match self.rpc(&ctx, SignOp::IssueNostrSecret)? {

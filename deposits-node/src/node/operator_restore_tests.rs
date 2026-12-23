@@ -348,3 +348,196 @@ async fn an_operator_signs_nothing_on_its_ledger_before_it_has_read_it_back() {
         assert!(third.0, "{third:?}");
     }
 }
+
+/// The ledger not yet begun, three updates of the operator's alone on it and on the relay
+/// (sequences 1 to 3 after the open): the net, the operator (running), its id and history.
+async fn alone(op_signer: bool) -> (super::test_net::TestNet, TestNode, String, Vec<SignedLedgerUpdate>) {
+    let net = super::test_net::TestNet::new(100).await;
+    let mut op = match op_signer {
+        true => net.node_with_signer(1).await,
+        false => net.node(1).await,
+    };
+    let c = Chain::open(&op.kp, "bcrt1qopen", 1_000_000_000, 1_000_000_000);
+    op.hold(&c);
+    op.start().await;
+    let id = hex::encode(c.id);
+    for u in &op.ledger(&id).history {
+        op.node.nostr.broadcast_ledger_update_at(u, None).await.unwrap();
+    }
+    for n in [1, 2, 3] {
+        let r = remove(&net, &op, &id, n, 20).await;
+        assert!(r.0, "{}", r.1);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let full = op.ledger(&id).history;
+    (net, op, id, full)
+}
+
+/// Ask the operator for a `quorum_remove`, which it signs alone: (done, the error).
+async fn remove(net: &super::test_net::TestNet, op: &TestNode, id: &str, n: u8, secs: u64) -> (bool, String) {
+    let params = serde_json::json!({"member_pubkey": kp(60 + n).public_key().to_string()});
+    ask(net, &op.kp.secret_key(), id, "quorum_remove", params, secs)
+        .await
+        .map_or((false, "no answer".to_string()), |r| (r.success, r.error.unwrap_or_default()))
+}
+
+/// The pairs among `signed` and `full` that the operator signed at one sequence, each with the
+/// verdict on it as an Equivocation proof.
+fn signed_twice(id: &str, full: &[SignedLedgerUpdate], signed: &[SignedLedgerUpdate]) -> Vec<(u64, Result<(), String>)> {
+    let mut out = Vec::new();
+    for a in full {
+        for b in signed.iter().filter(|b| {
+            b.operator_id == a.operator_id
+                && b.verify_operator_signature().is_ok()
+                && b.sequence_number == a.sequence_number
+                && b.content_hash != a.content_hash
+        }) {
+            let proof = deposits_core::fraud::FraudProof {
+                proof_type: deposits_core::fraud::FraudProofType::Equivocation,
+                accused: hex::encode(a.operator_id.serialize()),
+                ledger_id: id.to_string(),
+                evidence: deposits_core::fraud::FraudEvidence::Equivocation {
+                    sequence: a.sequence_number,
+                    update_a_hex: hex::encode(a.tlv_encode()),
+                    update_b_hex: hex::encode(b.tlv_encode()),
+                },
+            };
+            out.push((a.sequence_number, deposits_core::fraud::verify_equivocation(&proof, full)));
+        }
+    }
+    out
+}
+
+/// (Set the relay as the second machine is to find it first: a node subscribes as it is made.)
+/// A second machine for the operator's key on `net`'s relay, started from a data dir that holds
+/// its ledger less the last `short` updates; with `signer`, its deposits-signer's record
+/// (`anti_equivocation.json`) as the first machine left it.
+async fn from_backup(
+    net: &super::test_net::TestNet,
+    old: TestNode,
+    id: &str,
+    full: &[SignedLedgerUpdate],
+    short: usize,
+    signer: bool,
+) -> (super::test_net::TestNet, TestNode) {
+    let net2 = net.on(net.relay.clone());
+    let l = old.ledger(id);
+    let dir = net2.config(1).data_dir;
+    std::fs::create_dir_all(&dir).unwrap();
+    if signer {
+        std::fs::copy(old.node.data_dir.join("anti_equivocation.json"), dir.join("anti_equivocation.json"))
+            .unwrap();
+    }
+    // the first machine is gone before the second exists: one that still ran would answer it
+    let gone = std::sync::Arc::downgrade(&old.node);
+    drop(old);
+    for n in 0.. {
+        if gone.upgrade().is_none() {
+            eprintln!("the first machine was gone after {n} x 100 ms");
+            break;
+        }
+        assert!(n < 300, "the first machine is still there");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    {
+        let backup = net2.node(1).await;
+        backup.hold(&Chain {
+            id: hex::decode(id).unwrap().try_into().unwrap(),
+            opener: l.state.operator_key,
+            reserves: l.state.reserves_key.clone(),
+            updates: full[..full.len() - short].to_vec(),
+        });
+    }
+    let op2 = match signer {
+        true => net2.node_with_signer(1).await,
+        false => net2.node(1).await,
+    };
+    (net2, op2)
+}
+
+/// The relays hold nothing of the ledger any more (wiped, or new ones). What says the data dir is
+/// whole is the signer's mark, the highest sequence it signed as this ledger's operator, kept
+/// where the data dir is not: equal to our tip, nothing newer exists, and the operator signs
+/// and sends its ledger to the relays again. A dir behind the mark, or no mark at all (the key in
+/// the daemon's own process): not signing, each with its own words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_relays_that_hold_nothing_the_signers_mark_says_whether_the_dir_is_whole() {
+    // the mark is our tip
+    let (net, op, id, full) = alone(true).await;
+    super::test_net::lose(&net.relay, |_| true);
+    let (net2, mut op2) = from_backup(&net, op, &id, &full, 0, true).await;
+    op2.start().await;
+    let mut said = (false, String::new());
+    for _ in 0..6 {
+        said = remove(&net, &op2, &id, 4, 10).await;
+        if said.0 {
+            break;
+        }
+    }
+    eprintln!("RELAYS HOLD NOTHING, mark at the tip: {said:?}");
+    assert!(said.0, "{said:?}");
+    let judge = net.node(77).await;
+    let back = judge.node.fetch_all_ledger_updates_paginated(&id).await;
+    assert_eq!(back.len(), full.len() + 1, "the ledger is on the relays again");
+    drop(net2);
+
+    // the dir is behind the mark
+    let (net, op, id, full) = alone(true).await;
+    super::test_net::lose(&net.relay, |_| true);
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 1, true).await;
+    op2.start_unread().await;
+    let _ = op2.node.catch_up_owned_ledger(&id).await;
+    let said = remove(&net, &op2, &id, 4, 10).await;
+    eprintln!("RELAYS HOLD NOTHING, dir behind the mark: {said:?}");
+    assert!(!said.0 && said.1.contains("is behind its signed mark (seq 3)"), "{said:?}");
+    assert!(signed_twice(&id, &full, &op2.ledger(&id).history).is_empty());
+
+    // no mark
+    let (net, op, id, full) = alone(false).await;
+    super::test_net::lose(&net.relay, |_| true);
+    let (_net2, mut op2) = from_backup(&net, op, &id, &full, 0, false).await;
+    op2.start_unread().await;
+    let _ = op2.node.catch_up_owned_ledger(&id).await;
+    let said = remove(&net, &op2, &id, 4, 10).await;
+    eprintln!("RELAYS HOLD NOTHING, no mark: {said:?}");
+    assert!(!said.0 && said.1.contains("there is no signed mark for it"), "{said:?}");
+}
+
+fn is_the_third(e: &nostr_sdk::Event) -> bool {
+    use base64::Engine as _;
+    use deposits_core::tlv::TlvDecode;
+    base64::engine::general_purpose::STANDARD
+        .decode(&e.content)
+        .ok()
+        .and_then(|b| SignedLedgerUpdate::tlv_decode(&b).ok())
+        .is_some_and(|u| u.sequence_number == 3)
+}
+
+/// A read cut short: the backup is at sequence 1, the ledger at 3, and the relay gives up to 2
+/// and never ends its answer. A prefix reads as a whole ledger: the node follows it to 2 and
+/// takes itself for read back.
+/// With the signer's mark (3) it signs nothing: the dir is behind the mark, whatever the relays
+/// say. Without a mark nothing it can read says 3 is used, it signs 3 again, and the pair is a
+/// valid Equivocation: what remains for a key held in the daemon's own process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_cut_short_is_caught_by_the_signers_mark_and_by_nothing_else() {
+    for signer in [true, false] {
+        let (net, op, id, full) = alone(signer).await;
+        super::test_net::stall(&net.relay, Some(is_the_third), false);
+        let (_net2, mut op2) = from_backup(&net, op, &id, &full, 2, signer).await;
+        op2.start_unread().await;
+        let _ = op2.node.catch_up_owned_ledger(&id).await;
+        assert_eq!(op2.ledger(&id).state.sequence, 2, "it followed the prefix");
+        let said = remove(&net, &op2, &id, 4, 12).await;
+        let twice = signed_twice(&id, &full, &op2.ledger(&id).history);
+        eprintln!("A READ CUT SHORT, signer {signer}: {said:?}; signed twice {twice:?}");
+        super::test_net::stall(&net.relay, None, false);
+        if signer {
+            assert!(!said.0 && said.1.contains("is behind its signed mark (seq 3)"), "{said:?}");
+            assert!(twice.is_empty(), "{twice:?}");
+        } else {
+            assert!(said.0, "{said:?}");
+            assert_eq!(twice, vec![(3, Ok(()))], "without a mark: a valid Equivocation");
+        }
+    }
+}

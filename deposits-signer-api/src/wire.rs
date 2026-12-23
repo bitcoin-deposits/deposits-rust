@@ -202,6 +202,13 @@ pub enum SignOp {
         ledger_id: String,
         last_valid_sequence: u64,
     },
+    /// The signer's anti-equivocation mark for a ledger we operate: the highest sequence it has
+    /// signed as its operator, if any. Read-only. A daemon restored from a backup asks it what
+    /// its disk cannot know: whether anything was signed past its tip.
+    OperatorMark {
+        #[serde(with = "hexarray")]
+        ledger_id: [u8; 32],
+    },
 }
 
 /// Server response to a [`SignRequest`]. Sent inside an AEAD-sealed frame.
@@ -257,6 +264,8 @@ pub enum SignResult {
         #[serde(with = "hexarray")]
         preimage: [u8; 32],
     },
+    /// Result of [`SignOp::OperatorMark`]: the highest sequence signed as that ledger's operator.
+    OperatorMark { seq: Option<u64> },
     /// Result of `WalletAccountXpub`. The serialized xpub (Base58Check
     /// encoded). Daemon parses with `bitcoin::bip32::Xpub::from_str`.
     WalletAccountXpub { xpub_str: String },
@@ -377,6 +386,7 @@ mod tests {
                 ledger_id: "abc123".to_string(),
                 last_valid_sequence: 42,
             },
+            SignOp::OperatorMark { ledger_id: [5u8; 32] },
         ];
         for op in cases {
             let req = SignRequest {

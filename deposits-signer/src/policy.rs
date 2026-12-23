@@ -140,6 +140,12 @@ impl SeqPolicy {
         }
     }
 
+    /// The highest sequence signed as the operator of `ledger_id`, if any.
+    pub fn operator_mark(&self, ledger_id: &[u8; 32]) -> Option<u64> {
+        let guard = self.state.lock().expect("policy mutex poisoned");
+        guard.operator.get(&hex::encode(ledger_id)).copied()
+    }
+
     fn persist_unlocked(&self, state: &SeqState) -> Result<(), PolicyError> {
         let body = serde_json::to_vec_pretty(state)?;
         // Atomic-ish write: tmp + rename. Important so a torn write doesn't

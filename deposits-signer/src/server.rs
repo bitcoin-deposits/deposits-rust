@@ -288,6 +288,9 @@ fn handle_request(signer: &dyn Signer, policy: &SeqPolicy, req: SignRequest) -> 
             pubkey: signer.pubkey(),
             xonly: signer.xonly_pubkey(),
         },
+        SignOp::OperatorMark { ledger_id } => SignResult::OperatorMark {
+            seq: policy.operator_mark(&ledger_id),
+        },
         SignOp::IssueNostrSecret => match signer.issue_nostr_secret() {
             Ok(sk) => SignResult::IssuedSecret { sk },
             Err(e) => signer_error_to_result(e),
