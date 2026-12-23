@@ -1167,3 +1167,125 @@ async fn a_stranger_neither_opens_nor_settles_a_dispute() {
     assert!(!disputed.contains("changed hands"), "{disputed}");
     assert!(says(&c.updates[1..]).contains("UNKNOWN"), "without its beginning nothing is said");
 }
+
+const FORK_COSIGN: &str = include_str!("../../tests/vectors/fork_cosign.json");
+
+/// What a fork's update must carry: `fork_cosign.json`, shared with cl-deposits and the spec. A
+/// member's fork has no active quorum and nothing staged (DEP-06 §Phase 4), so after its entry, armed
+/// or yielded, nothing it does needs a cosignature, whatever the height, and a cosignature by the
+/// quorum the dispute ended is one by an outsider. deposits-rust kept that quorum active until the
+/// acquire, so a fork state asked the old majority before the expiry and refused value-moving
+/// operations past it (7,082 recorded (update, height) pairs, 2026-12-22); cl-deposits never did.
+#[test]
+fn fork_cosign_vector() {
+    use deposits_core::cosign_threshold::cosign_requirement;
+    let v: serde_json::Value = serde_json::from_str(FORK_COSIGN).unwrap();
+    let update = |h: &serde_json::Value| {
+        SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
+    };
+    let chain: Vec<SignedLedgerUpdate> = v["chain"].as_array().unwrap().iter().map(update).collect();
+    let cases = v["cases"].as_array().unwrap();
+    for c in cases {
+        let state = state_of(&chain[..c["after"].as_u64().unwrap() as usize]);
+        let op = LedgerOperation::tlv_decode(&hex::decode(c["op"].as_str().unwrap()).unwrap()).unwrap();
+        let r = cosign_requirement(&state, &op, c["height"].as_u64().unwrap() as u32);
+        assert_eq!(
+            (r.required_sigs as u64, r.allowed),
+            (c["required"].as_u64().unwrap(), c["allowed"].as_bool().unwrap()),
+            "{}",
+            c["name"]
+        );
+    }
+    assert_eq!(cases.len(), 14);
+}
+
+/// Write the vector: `cargo test -p deposits-node --lib write_fork_cosign -- --ignored`. The
+/// requirements are stated here, by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "writes tests/vectors/fork_cosign.json"]
+async fn write_fork_cosign_vector() {
+    let net = TestNet::new(2000).await;
+    let ms = [kp(10), kp(11), kp(12)];
+    let mut f = ledger(&net, &ms, 1);
+    f.updates.pop();
+    let active = f.updates.len() as u64;
+    let lvs = active - 1;
+    let d = &ms[1];
+    f.push(
+        d,
+        LedgerOperation::DisputeEnter {
+            last_valid_sequence: lvs,
+            reason: "quorum_expired".into(),
+            anchor_block_hash: None,
+            anchor_block_height: None,
+            fraud_proof_hash: None,
+            fraud_proof: None,
+        },
+        1100,
+        &[],
+    );
+    let entered = f.updates.len() as u64;
+    let seat = add(&f, d, &kp(30), &hex::encode(Chain::open(&kp(30), "bcrt1qown", 0, 0).id), None);
+    f.push(d, seat.clone(), 1101, &[]);
+    f.push(
+        d,
+        LedgerOperation::DisputeArmed {
+            armed_block: 1102,
+            commitment_hash: [1; 20],
+            target_reserves: "t".into(),
+            replacement_collateral: None,
+            rearm_round: None,
+        },
+        1102,
+        &[],
+    );
+    let armed = f.updates.len() as u64;
+    f.push(
+        d,
+        LedgerOperation::DisputeYield {
+            lost_to: Some([2; 32]),
+            reestablished: None,
+            excluded_by: None,
+            superseded_by: None,
+        },
+        1110,
+        &[],
+    );
+    let yielded = f.updates.len() as u64;
+    let probe_seat = add(&f, d, &kp(31), &hex::encode(Chain::open(&kp(31), "bcrt1qown", 0, 0).id), None);
+    // what a requirement reads of it is its kind (value-moving), not its deposit
+    let fee = LedgerOperation::FeeCollect { deposit_id: [7; 16], amount: 1, block_height: 1100, commitment: None };
+    // (name, after, op, height, required, allowed): a quorum of three expiring at 1000
+    let cases: Vec<(&str, u64, &LedgerOperation, u32, u64, bool)> = vec![
+        ("the chain, a QuorumAddMember before the expiry: its majority", active, &probe_seat, 500, 2, true),
+        ("the chain, a FeeCollect before the expiry: its majority", active, &fee, 500, 2, true),
+        ("the chain, a FeeCollect 720 past the expiry: not cosignable", active, &fee, 1720, 0, false),
+        ("entered, a QuorumAddMember before the expiry: none", entered, &probe_seat, 500, 0, true),
+        ("entered, a FeeCollect before the expiry: none", entered, &fee, 500, 0, true),
+        ("entered, a FeeCollect 720 past the expiry: none", entered, &fee, 1720, 0, true),
+        ("entered, a QuorumAddMember 8064 past the expiry: none", entered, &probe_seat, 9064, 0, true),
+        ("entered and seating, a QuorumAddMember: none", entered + 1, &probe_seat, 1101, 0, true),
+        ("armed, a QuorumAddMember before the expiry: none", armed, &probe_seat, 500, 0, true),
+        ("armed, a FeeCollect 720 past the expiry: none", armed, &fee, 1720, 0, true),
+        ("yielded, a QuorumAddMember before the expiry: none", yielded, &probe_seat, 500, 0, true),
+        ("yielded, a FeeCollect before the expiry: none", yielded, &fee, 500, 0, true),
+        ("yielded, a FeeCollect 720 past the expiry: none", yielded, &fee, 1720, 0, true),
+        ("yielded, a QuorumAddMember 8064 past the expiry: none", yielded, &probe_seat, 9064, 0, true),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(name, after, op, height, required, allowed)| {
+            serde_json::json!({
+                "name": name, "after": after, "op": hex::encode(op.tlv_encode()), "height": height,
+                "required": required, "allowed": allowed,
+            })
+        })
+        .collect();
+    let v = serde_json::json!({
+        "_doc": "DEP-06 §Phase 4, DEP-05 §Lifecycle: how many cosignatures an operation needs on a member's fork. Shared cl-deposits / deposits-rust vector. `chain`: the updates (TLV hex) of a ledger whose quorum of three expires at height 1000, then a member's DisputeEnter, a QuorumAddMember seating one of its own, its DisputeArmed and its DisputeYield. `cases`: the state after the first `after` updates, an operation `op` (TLV hex) at `height`, and its requirement: `required` cosignatures, `allowed` whether any threshold cosigns it. A fork has no active quorum, so after the entry nothing needs one. Requirements stated by hand.",
+        "chain": f.updates.iter().map(|u| hex::encode(u.tlv_encode())).collect::<Vec<_>>(),
+        "cases": cases,
+    });
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/fork_cosign.json");
+    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+}

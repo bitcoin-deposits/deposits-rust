@@ -1900,10 +1900,13 @@ impl Node {
                         // QuorumBegin to promote them to the active set, so
                         // skip-if-already must consult both lists or every
                         // periodic re-appends the same member forever.
+                        // The quorum the dispute ended is `quorum_at_fork` (the entry folds the
+                        // active set there, DEP-06 §Phase 4), as it was `quorum_members` before.
                         let already_known = fork_ledger
                             .state
                             .quorum_members
                             .iter()
+                            .chain(fork_ledger.state.quorum_at_fork.iter())
                             .chain(fork_ledger.state.next_quorum_members.iter())
                             .any(|m| m.pubkey == *member);
                         if already_known {

@@ -2447,8 +2447,11 @@ impl LedgerState {
                 last_valid_sequence,
                 ..
             } => {
+                // DEP-06 §Phase 4: a fork has no active quorum and nothing staged. The quorum the
+                // dispute ended is `quorum_at_fork`; what follows the entry is cosigned by the set its
+                // operator stages (as cl-deposits folds it; a fork's cosign requirement is then none).
                 if !next.quorum_members.is_empty() {
-                    next.quorum_at_fork = next.quorum_members.clone();
+                    next.quorum_at_fork = std::mem::take(&mut next.quorum_members);
                 }
                 // DEP-05 §Dispute: what the deposed operator staged never seats on the fork.
                 next.next_quorum_members.clear();
