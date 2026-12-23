@@ -103,6 +103,19 @@ fn signet_c_rescue_answers_by_its_recorded_threshold() {
         tier_cosignatures(&ans, &members) as u64,
         e["member_cosignatures"].as_u64().unwrap()
     );
+    // one party's cosignature under both parity forms is one cosignature (review 2026-12-23: a
+    // QuorumBegin seating a member in both forms made one signature count twice toward a tier)
+    let mut two = ans.clone();
+    let mut twin = two.cosignatures[0].clone();
+    let mut b = twin.cosigner_pubkey.serialize();
+    b[0] ^= 1;
+    twin.cosigner_pubkey = bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap();
+    two.cosignatures.insert(0, twin);
+    assert_eq!(
+        tier_cosignatures(&two, &members),
+        tier_cosignatures(&ans, &members),
+        "a member's cosignature under both parity forms counts once"
+    );
     assert!(recorded_threshold_met(&ans, &ans_op, &history, gseq));
 
     let anchor = anchor_of(&spend).expect("an anchored spend");
