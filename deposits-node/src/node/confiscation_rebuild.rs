@@ -14,7 +14,7 @@ use deposits_core::fork_support::{
 };
 use deposits_core::manifest_scope::{manifest_scope, NamedArm};
 use deposits_core::messages::LedgerOperation;
-use deposits_core::{SignedLedgerUpdate, TlvDecode};
+use deposits_core::{SignedLedgerUpdate, TlvDecode, TlvEncode};
 
 use super::armers::UNREAD;
 use super::armers::{
@@ -1319,21 +1319,24 @@ impl crate::node::Node {
         if !reaches_the_start(&updates, replica.first()) {
             replica = self.whole_replica(ledger_id).await;
         }
-        // Dedup by chain hash through a set (was a pairwise scan: quadratic in the history).
-        let mut seen: std::collections::HashSet<[u8; 32]> =
-            updates.iter().map(|h| h.chain_hash()).collect();
+        // Dedup by whole encoding through a set (was a pairwise scan: quadratic in the history);
+        // by chain hash, a parity copy on the relay stood in for our replica's update (review
+        // 2026-12-22), so copies are kept once afterwards, the one the ledger's records name.
+        let mut seen: std::collections::HashSet<Vec<u8>> =
+            updates.iter().map(|h| h.tlv_encode()).collect();
         for u in replica {
-            if seen.insert(u.chain_hash()) {
+            if seen.insert(u.tlv_encode()) {
                 updates.push(u);
             }
         }
         // DEP-06 §Spend challenge: the dispute updates published as Challenge Answers (Kind
         // 9112) count too, for a judge whose relay view lacks them.
         for u in self.handler.spend_answers_for(ledger_id) {
-            if seen.insert(u.chain_hash()) {
+            if seen.insert(u.tlv_encode()) {
                 updates.push(u);
             }
         }
+        let updates = deposits_core::acceptance::one_per_update(updates);
         self.settled_updates(ledger_id, updates).await
     }
 
@@ -1787,6 +1790,16 @@ mod tests {
         assert_eq!(owed, [(true, Ok(8000)), (false, Ok(2000))]);
     }
 
+    /// A parity copy of any update (the operator key's, or one cosigner key's), alone or all at
+    /// once, before the updates or after them, changes no verdict: a key is its x-coordinate, and
+    /// a copy is the update it copies (DEP-02; shared with cl-deposits, review 2026-12-22).
+    #[test]
+    fn confiscation_parity_vector() {
+        let text = include_str!("../../tests/vectors/confiscation_parity.txt");
+        assert_eq!(text.lines().filter(|l| l.starts_with("sibling ")).count(), 19);
+        authorised_confiscation_cases(text, 6);
+    }
+
     /// What the accused signs beside its chain, whenever and wherever, changes no verdict.
     #[test]
     fn confiscation_sibling_vector() {
@@ -2133,6 +2146,17 @@ mod tests {
         })
     }
 
+    /// `v` in another order: the xorshift Fisher-Yates of the recorded harness (SHUFFLE=).
+    fn shuffle<T>(v: &mut [T], seed: u64) {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        for i in (1..v.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+    }
+
     fn authorised_confiscation_cases(text: &str, expected_cases: usize) {
         use bitcoin::hashes::Hash;
         let mut kv: HashMap<&str, &str> = HashMap::new();
@@ -2294,10 +2318,15 @@ mod tests {
             for (which, sibling) in &siblings {
                 assert!(sibling[0].operator_id == origin || which.starts_with("parity"));
                 assert!(sibling.iter().all(|u| u.verify_authentic().is_ok()));
-                for first in [true, false] {
+                // before the updates, after them, and three orders more (review 2026-12-22: a
+                // judge gives the same verdict in any order)
+                for order in 0..5u64 {
                     let mut with = updates.clone();
-                    let at = if first { 0 } else { with.len() };
+                    let at = if order == 0 { 0 } else { with.len() };
                     with.splice(at..at, sibling.iter().cloned());
+                    if order > 1 {
+                        shuffle(&mut with, order);
+                    }
                     let p = rebuild_matching(
                         &chain,
                         &lid,

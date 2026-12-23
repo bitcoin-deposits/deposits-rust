@@ -185,7 +185,9 @@ impl Node {
         narrow: impl Fn(Filter) -> Filter,
         limits: impl Into<Limits>,
         into: &mut Vec<SignedLedgerUpdate>,
-        seen: &mut HashSet<([u8; 33], [u8; 32])>,
+        // by whole encoding: by (operator, content hash) a newer copy with a cosigner key's parity
+        // byte flipped dropped the update itself (review 2026-12-22); copies are kept once after
+        seen: &mut HashSet<Vec<u8>>,
     ) -> Walk {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let base = narrow(
@@ -209,7 +211,7 @@ impl Node {
                     return;
                 };
                 if crate::nostr::update_is_of(&u, ledger_id)
-                    && seen.insert((u.operator_id.serialize(), u.content_hash))
+                    && seen.insert(deposits_core::TlvEncode::tlv_encode(&u))
                 {
                     into.push(u);
                 }
@@ -319,6 +321,7 @@ impl Node {
                     Timestamp::from(since).to_human_datetime()
                 );
             }
+            let all = deposits_core::acceptance::one_per_update(all);
             return Ok(self.settled_updates(ledger_id, all).await);
         }
         let since = *self
