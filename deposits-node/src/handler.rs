@@ -385,11 +385,11 @@ pub struct DepositsHandler {
     /// replica flagged as non-conforming when applying it (the replica still
     /// applies it and follows the chain, so its tip can be past the fault).
     /// See [`Handler::first_non_conforming`].
-    flagged_non_conforming: Mutex<HashMap<String, u64>>,
+    flagged_non_conforming: Mutex<HashMap<String, std::collections::BTreeMap<u64, Option<[u8; 32]>>>>,
 
     /// Where a cosigned non-conforming update the replica finds as it applies one goes, to be
     /// disputed ([`Self::found_cosigned_fault`]); `None` until the node listens.
-    faults: Mutex<Option<tokio::sync::mpsc::UnboundedSender<CosignedFault>>>,
+    faults: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Fault>>>,
 
     /// DEP-03 §"Rotation ordering": per ledger we operate, the signed rotation
     /// awaiting its QuorumBegin (carried in that update's cosign request).
@@ -2952,47 +2952,100 @@ impl DepositsHandler {
             .collect()
     }
 
-    /// Record that the replica flagged the update at `seq` on `ledger_id` as
-    /// non-conforming while applying it. Takes no ledger lock, so the ledger
-    /// actor can call it while holding the ledger's write lock.
+    /// Record that the replica found the update at `seq` on `ledger_id` (whose content hash is
+    /// `hash`, where known) non-conforming while applying it. Every fault found is kept, not only
+    /// the lowest: one note that turned out wrong hid every later fault and stopped our cosigning
+    /// for good (found in review, 2026-12-22). A note stands until the node has judged it from the
+    /// history ([`Self::drop_fault`] when that does not prove it). Takes no ledger lock, so the
+    /// ledger actor can call it while holding the ledger's write lock.
     ///
-    /// The flag is kept on disk too (`ledgers/<id>.rulebreak`, the sequence as text): the
+    /// The notes are kept on disk too (`ledgers/<id>.rulebreak`, a line `seq [hash]` each): the
     /// replica's tip is past the fault, so after a restart nothing else says the chain it holds
-    /// is one a member must not cosign on (DEP-05 §Co-signing).
+    /// is one a member must not cosign on (DEP-05 §Co-signing), and a start judges them again.
     pub(crate) fn note_non_conforming(&self, ledger_id: &str, seq: u64) {
+        self.note_fault(ledger_id, seq, None)
+    }
+
+    pub(crate) fn note_fault(&self, ledger_id: &str, seq: u64, hash: Option<[u8; 32]>) {
         let mut flagged = self.flagged_non_conforming.lock().unwrap();
-        let known = flagged.get(ledger_id).copied();
-        if known.is_some_and(|k| k <= seq) {
+        let notes = flagged.entry(ledger_id.to_string()).or_default();
+        if notes.get(&seq).is_some_and(|h| h.is_some() || hash.is_none()) {
             return;
         }
-        flagged.insert(ledger_id.to_string(), seq);
+        notes.insert(seq, hash);
+        self.write_faults(ledger_id, notes);
+    }
+
+    /// The note of `seq` on `ledger_id` is not a fault: a replay of the history accepts the update.
+    pub(crate) fn drop_fault(&self, ledger_id: &str, seq: u64) {
+        let mut flagged = self.flagged_non_conforming.lock().unwrap();
+        let Some(notes) = flagged.get_mut(ledger_id) else {
+            return;
+        };
+        if notes.remove(&seq).is_none() {
+            return;
+        }
+        tracing::warn!(
+            "{}... seq {}: noted as a fault, but the history accepts it: the note is dropped",
+            &ledger_id[..16.min(ledger_id.len())],
+            seq
+        );
+        self.write_faults(ledger_id, notes);
+        if notes.is_empty() {
+            flagged.remove(ledger_id);
+        }
+        self.scanned_non_conforming.lock().unwrap().remove(ledger_id);
+    }
+
+    fn write_faults(&self, ledger_id: &str, notes: &std::collections::BTreeMap<u64, Option<[u8; 32]>>) {
         let path = Self::flagged_path(&self.data_dir, ledger_id);
-        let written = path
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::write(&path, seq.to_string()));
+        let written = if notes.is_empty() {
+            fs::remove_file(&path).or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            })
+        } else {
+            let text: String = (notes.iter())
+                .map(|(seq, h)| match h {
+                    Some(h) => format!("{seq} {}\n", hex::encode(h)),
+                    None => format!("{seq}\n"),
+                })
+                .collect();
+            path.parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::write(&path, text))
+        };
         if let Err(e) = written {
             tracing::error!(
-                "could not record the rule break at seq {} of {}: {} (it is forgotten on restart)",
-                seq,
+                "could not record the rule breaks of {}: {} (they are forgotten on restart)",
                 ledger_id,
                 e
             );
         }
     }
 
-    /// Every cosigned non-conforming update found from now on is sent to `to`.
-    pub(crate) fn report_faults_to(&self, to: tokio::sync::mpsc::UnboundedSender<CosignedFault>) {
+    /// The faults noted on `ledger_id`, by sequence, with the content hash of each where known.
+    pub(crate) fn noted_faults(&self, ledger_id: &str) -> Vec<(u64, Option<[u8; 32]>)> {
+        (self.flagged_non_conforming.lock().unwrap().get(ledger_id))
+            .map(|n| n.iter().map(|(s, h)| (*s, *h)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Every fault found from now on is sent to `to`, to be judged and, if cosigned, disputed.
+    pub(crate) fn report_faults_to(&self, to: tokio::sync::mpsc::UnboundedSender<Fault>) {
         *self.faults.lock().unwrap() = Some(to);
     }
 
     /// `update`, which the signed evidence proves breaks a rule (its header, or a violation
     /// `proves_non_conformance` names), applied onto a ledger whose operator and under-cosigned
     /// mark were `before` and whose history (not yet holding `update`) is `history`: the fault is
-    /// noted, and where the quorum cosigned it, the operator's, it goes to be disputed (DEP-06). Every way an update is applied meets here: the
+    /// noted and sent to the node, which judges it from the history and, where the quorum cosigned
+    /// it, the operator's, disputes it (DEP-06). Every way an update is applied meets here: the
     /// ledger actor, catch-up and a gap that closes (`apply_updates_to_ledger`). Only reading what
-    /// the replica found here, after the actor was handed the update, missed every fault the actor
-    /// applied first (found 2026-12-22). Takes no ledger lock: the caller holds the write lock.
+    /// the replica found in `handle_ledger_update`, after the actor was handed the update, missed
+    /// every fault the actor applied first (found 2026-12-22). A replica replayed across a hole in
+    /// its JSONL holds wrong balances: it notes nothing (ref3 disputed C at 67860 so). Takes no
+    /// ledger lock: the caller holds the write lock.
     pub(crate) fn found_cosigned_fault(
         &self,
         ledger_id: &str,
@@ -3000,58 +3053,68 @@ impl DepositsHandler {
         history: &[SignedLedgerUpdate],
         update: &SignedLedgerUpdate,
     ) {
-        self.note_non_conforming(ledger_id, update.sequence_number);
-        // A replica replayed across a hole in its JSONL holds wrong balances; it does not judge
-        // (ref3 disputed C at 67860 so). Nor one past a quorum's own under-cosigned update.
-        if update.cosignatures.is_empty()
-            || update.operator_id != before.0
-            || before.1.is_some()
-            || self.is_damaged(ledger_id)
-        {
+        if self.is_damaged(ledger_id) {
+            tracing::warn!(
+                "{}... seq {}: found non-conforming on a damaged replica: not noted",
+                &ledger_id[..16.min(ledger_id.len())],
+                update.sequence_number
+            );
             return;
         }
-        let fault = CosignedFault {
+        self.note_fault(ledger_id, update.sequence_number, Some(update.content_hash));
+        let fault = Fault {
             ledger_id: ledger_id.to_string(),
             update: update.clone(),
             governing_qb: deposits_core::fraud::governing_quorum_begin_seq(history, update),
+            cosigned: !update.cosignatures.is_empty()
+                && update.operator_id == before.0
+                && before.1.is_none(),
         };
         if let Some(to) = self.faults.lock().unwrap().as_ref() {
             let _ = to.send(fault);
         }
     }
 
-    /// The faults noted before this start ([`Self::note_non_conforming`]) on ledgers with no
-    /// dispute of ours: each as [`Self::found_cosigned_fault`] would have sent it, where the update
-    /// at its sequence was cosigned. A restart between noting a fault and disputing it left the
-    /// replica past the update and nobody to find it again.
-    pub(crate) fn faults_not_disputed(&self) -> Vec<CosignedFault> {
-        let flagged: Vec<(String, u64)> = (self.flagged_non_conforming.lock().unwrap().iter())
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
+    /// Every fault noted (before this start, or since) as [`Self::found_cosigned_fault`] sends it,
+    /// where the update at its sequence is in the replica's history (by its hash, where the note
+    /// has one); with whether a dispute fork of ours exists for the ledger. A restart between
+    /// noting a fault and disputing it left the replica past the update and nobody to find it
+    /// again; notes from builds that only noted have no hash and are judged the same way.
+    pub(crate) fn noted_faults_to_judge(&self) -> Vec<(Fault, bool)> {
+        let flagged: Vec<(String, Vec<(u64, Option<[u8; 32]>)>)> =
+            (self.flagged_non_conforming.lock().unwrap().iter())
+                .map(|(k, v)| (k.clone(), v.iter().map(|(s, h)| (*s, *h)).collect()))
+                .collect();
         let ledgers = self.ledgers.lock().unwrap().clone();
         let mut out = Vec::new();
-        for (id, seq) in flagged {
+        for (id, notes) in flagged {
             let fork = format!("{id}_");
-            if ledgers.keys().any(|k| k.starts_with(&fork)) || self.is_damaged(&id) {
-                continue;
-            }
+            let forked = ledgers.keys().any(|k| k.starts_with(&fork));
             let Some(l) = ledgers.get(&id) else { continue };
             let l = l.read().unwrap();
-            let Some(at) = l.history.iter().position(|u| u.sequence_number == seq) else {
-                continue;
-            };
-            let update = &l.history[at];
-            if update.cosignatures.is_empty() {
-                continue;
+            for (seq, hash) in notes {
+                let Some(at) = l.history.iter().position(|u| {
+                    u.sequence_number == seq && hash.is_none_or(|h| h == u.content_hash)
+                }) else {
+                    continue;
+                };
+                let update = &l.history[at];
+                let (before, after) = l.history.split_at(at);
+                let _ = after;
+                // the operator then: the one before the update's, or the opener
+                let operator = before.last().map_or(update.operator_id, |u| u.operator_id);
+                out.push((
+                    Fault {
+                        ledger_id: id.clone(),
+                        update: update.clone(),
+                        governing_qb: deposits_core::fraud::governing_quorum_begin_seq(
+                            before, update,
+                        ),
+                        cosigned: !update.cosignatures.is_empty() && update.operator_id == operator,
+                    },
+                    forked,
+                ));
             }
-            out.push(CosignedFault {
-                ledger_id: id.clone(),
-                update: update.clone(),
-                governing_qb: deposits_core::fraud::governing_quorum_begin_seq(
-                    &l.history[..at],
-                    update,
-                ),
-            });
         }
         out
     }
@@ -3060,8 +3123,11 @@ impl DepositsHandler {
         data_dir.join("ledgers").join(format!("{ledger_id}.rulebreak"))
     }
 
-    /// What [`Self::note_non_conforming`] recorded before this start.
-    fn load_flagged_non_conforming(data_dir: &std::path::Path) -> HashMap<String, u64> {
+    /// What [`Self::note_non_conforming`] recorded before this start: `seq [hash]` lines, or one
+    /// sequence alone as older builds wrote it.
+    fn load_flagged_non_conforming(
+        data_dir: &std::path::Path,
+    ) -> HashMap<String, std::collections::BTreeMap<u64, Option<[u8; 32]>>> {
         let Ok(entries) = fs::read_dir(data_dir.join("ledgers")) else {
             return HashMap::new();
         };
@@ -3072,8 +3138,20 @@ impl DepositsHandler {
                 if path.extension()? != "rulebreak" {
                     return None;
                 }
-                let seq = fs::read_to_string(&path).ok()?.trim().parse().ok()?;
-                Some((path.file_stem()?.to_str()?.to_string(), seq))
+                let text = fs::read_to_string(&path).ok()?;
+                let notes: std::collections::BTreeMap<u64, Option<[u8; 32]>> = (text.lines())
+                    .filter_map(|line| {
+                        let mut w = line.split_whitespace();
+                        let seq = w.next()?.parse().ok()?;
+                        let hash = w
+                            .next()
+                            .and_then(|h| hex::decode(h).ok())
+                            .and_then(|b| <[u8; 32]>::try_from(b).ok());
+                        Some((seq, hash))
+                    })
+                    .collect();
+                let id = path.file_stem()?.to_str()?.to_string();
+                (!notes.is_empty()).then_some((id, notes))
             })
             .collect()
     }
@@ -3081,7 +3159,8 @@ impl DepositsHandler {
     /// The lowest sequence this replica flagged while applying `ledger_id`'s chain, since it
     /// started: no scan, so it is cheap enough to ask on every cosign request.
     pub(crate) fn flagged_non_conforming(&self, ledger_id: &str) -> Option<u64> {
-        self.flagged_non_conforming.lock().unwrap().get(ledger_id).copied()
+        (self.flagged_non_conforming.lock().unwrap().get(ledger_id))
+            .and_then(|n| n.keys().next().copied())
     }
 
     /// The first sequence on `ledger_id`'s original operator chain known to be
@@ -3090,12 +3169,7 @@ impl DepositsHandler {
     /// replica applies flagged updates and follows the fraudulent chain, so
     /// its tip is not a valid base.
     pub(crate) fn first_non_conforming(&self, ledger_id: &str) -> Option<u64> {
-        let flagged = self
-            .flagged_non_conforming
-            .lock()
-            .unwrap()
-            .get(ledger_id)
-            .copied();
+        let flagged = self.flagged_non_conforming(ledger_id);
         let cached = self
             .scanned_non_conforming
             .lock()
@@ -5758,6 +5832,21 @@ mod tests {
         drop(handler);
         assert_eq!(start().flagged_non_conforming("aa"), Some(4));
         assert_eq!(start().flagged_non_conforming("cc"), None);
+        // every note is kept, with its hash where known, and one dropped is gone after a restart
+        let handler = start();
+        handler.note_fault("aa", 7, Some([7; 32]));
+        drop(handler);
+        let handler = start();
+        assert_eq!(
+            handler.noted_faults("aa"),
+            vec![(4, None), (7, Some([7; 32])), (9, None), (12, None)]
+        );
+        handler.drop_fault("aa", 4);
+        drop(handler);
+        assert_eq!(start().flagged_non_conforming("aa"), Some(7));
+        // as a build that kept only the lowest wrote it
+        std::fs::write(temp_dir.path().join("ledgers").join("dd.rulebreak"), "5").unwrap();
+        assert_eq!(start().noted_faults("dd"), vec![(5, None)]);
     }
 
     #[test]
@@ -6609,11 +6698,13 @@ mod fsync_bench {
 #[path = "recorded_histories.rs"]
 mod recorded_histories;
 
-/// A cosigned update of a ledger's operator that the replica found non-conforming as it applied it,
-/// with the QuorumBegin that governs it (the contagion proofs name it).
+/// An update of a ledger that the replica found non-conforming as it applied it, with the
+/// QuorumBegin that governs it (the contagion proofs name it, and its members are the quorum the
+/// fault is a member's to dispute), and whether its quorum cosigned it, the operator's.
 #[derive(Clone, Debug)]
-pub(crate) struct CosignedFault {
+pub(crate) struct Fault {
     pub ledger_id: String,
     pub update: SignedLedgerUpdate,
     pub governing_qb: Option<u64>,
+    pub cosigned: bool,
 }

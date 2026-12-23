@@ -4308,124 +4308,158 @@ mod cosign_freshness_tests {
 }
 
 impl Node {
-    /// Dispute every cosigned non-conforming update the replica finds from now on, and those it
-    /// noted before this start and never disputed (a restart between the two).
+    /// Judge every fault the replica finds from now on, and every one noted before this start, and
+    /// dispute the cosigned ones that are ours to dispute.
     pub(crate) fn dispute_faults(self: &std::sync::Arc<Self>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         self.handler.report_faults_to(tx);
         let node = std::sync::Arc::clone(self);
         tokio::spawn(async move {
-            for (f, skip) in node.faults_to_dispute_at_start().await {
+            for (f, at_start) in node.faults_to_judge_at_start().await {
                 let id = &f.ledger_id[..16.min(f.ledger_id.len())];
                 let seq = f.update.sequence_number;
-                match skip {
-                    Some(why) => tracing::info!("{id}... seq {seq}: a fault noted before this start, not disputed now: {why}"),
-                    None => {
-                        tracing::info!("{id}... seq {seq}: a fault noted before this start and not disputed: disputing it");
-                        node.dispute_cosigned_fault(f);
-                    }
-                }
+                tracing::info!("{id}... seq {seq}: a fault noted before this start: {at_start:?}");
+                node.judge_fault(f, at_start).await;
             }
         });
         let node = std::sync::Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(f) = rx.recv().await {
                 let Some(node) = node.upgrade() else { return };
-                node.dispute_cosigned_fault(f);
+                tokio::spawn(async move { node.judge_fault(f, AtStart::Dispute).await });
             }
         });
     }
 
-    /// The faults noted before this start with no dispute of ours (`faults_not_disputed`), each
-    /// with why it is not disputed now, if it is not. Only one whose dispute could still be ours
-    /// is: a fault on a ledger whose vault we are no member of, whose custody has changed since,
-    /// whose lottery is over, or whose vault is spent on the chain is a dispute somebody else had
-    /// or nobody can have, and a start must not open a pile of them (publishing proofs, arming,
-    /// pledging) for ledgers long gone.
-    pub(crate) async fn faults_to_dispute_at_start(
+    /// Every fault noted, each with what a start does with it. Each is judged again from the
+    /// history (a note that does not hold is dropped). Its dispute is ours only if we were a
+    /// member of the quorum the fault was signed under (its governing QuorumBegin, not the one
+    /// our replica has followed the chain to since: colluders who cosign a theft and then a
+    /// rotation that leaves us out must not leave it undisputed). Where custody has changed since,
+    /// the lottery is over, or the vault is spent, the proof and the contagion still go out, which
+    /// need no vault unspent, but nothing is armed or pledged: a start must not open a pile of
+    /// disputes for ledgers long gone.
+    pub(crate) async fn faults_to_judge_at_start(
         &self,
-    ) -> Vec<(crate::handler::CosignedFault, Option<&'static str>)> {
+    ) -> Vec<(crate::handler::Fault, AtStart)> {
         let mut out = Vec::new();
-        for f in self.handler.faults_not_disputed() {
+        for (f, forked) in self.handler.noted_faults_to_judge() {
+            let seq = f.update.sequence_number;
             let (member, start) = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
                 ledgers.get(&f.ledger_id).map_or((false, 0), |l| {
                     let l = l.read().unwrap();
-                    let member = l.state.quorum_members.iter().any(|m| m.pubkey == self.node_id);
+                    let member = f.governing_qb.is_some_and(|qb| {
+                        (l.history.iter())
+                            .find(|u| u.sequence_number == qb && u.operator_id == f.update.operator_id)
+                            .or_else(|| l.history.iter().find(|u| u.sequence_number == qb))
+                            .and_then(|u| {
+                                <deposits_core::messages::LedgerOperation as deposits_core::TlvDecode>::tlv_decode(&u.message).ok()
+                            })
+                            .is_some_and(|op| match op {
+                                deposits_core::messages::LedgerOperation::QuorumBegin {
+                                    quorum_members,
+                                    ..
+                                } => quorum_members.iter().any(|m| m.pubkey == self.node_id),
+                                _ => false,
+                            })
+                    });
                     (member, l.state.custody_start())
                 })
             };
-            let seq = f.update.sequence_number;
-            let skip = if !member {
-                Some("we are no member of its quorum")
+            let at_start = if !f.cosigned {
+                AtStart::JudgeOnly("not cosigned")
+            } else if forked {
+                AtStart::JudgeOnly("we have disputed it")
+            } else if !member {
+                AtStart::JudgeOnly("we were no member of the quorum it was signed under")
             } else if start > seq {
-                Some("its custody has changed since")
+                AtStart::ProveOnly("its custody has changed since")
             } else if self.lottery_completed(&f.ledger_id) {
-                Some("its lottery is over")
+                AtStart::ProveOnly("its lottery is over")
             } else if self.dispute_vault_spent(&f.ledger_id, seq.saturating_sub(1)).await
                 == Some(true)
             {
-                Some("its vault is spent")
+                AtStart::ProveOnly("its vault is spent")
             } else {
-                None
+                AtStart::Dispute
             };
-            out.push((f, skip));
+            out.push((f, at_start));
         }
         out
     }
 
-    /// DEP-06: dispute `f`, a quorum-cosigned update of the operator that fails conformance. The
-    /// quorum colluded (or a cosigner is faulty): honest cosigners refuse non-conforming updates at
-    /// cosign time, so a cosigned one is the collusion signal. An update WE cosigned passes (we
-    /// checked it), so honest flow never arms; and we never accuse ourselves.
-    pub(crate) fn dispute_cosigned_fault(self: &std::sync::Arc<Self>, f: crate::handler::CosignedFault) {
-        if f.update.operator_id == self.node_id {
-            return;
+    /// The notes of `ledger_id` judged again, after its replica was repaired.
+    pub(crate) async fn rejudge_faults(self: &std::sync::Arc<Self>, ledger_id: &str) {
+        for (f, _) in self.handler.noted_faults_to_judge() {
+            if f.ledger_id == ledger_id {
+                Box::pin(self.judge_fault(f, AtStart::JudgeOnly("its replica was repaired"))).await;
+            }
         }
-        let crate::handler::CosignedFault {
+    }
+
+    /// DEP-06: judge `f` from the history, as any verifier would: a note the history does not
+    /// prove is dropped, and the replica it came from is repaired. A proven fault the quorum
+    /// cosigned (it colluded, or a cosigner is faulty: honest cosigners refuse non-conforming
+    /// updates at cosign time) is disputed as `what` says: its proof published, our dispute armed,
+    /// and the contagion proofs against its cosigners. An update WE cosigned passes (we checked
+    /// it), so honest flow never arms; and we never accuse ourselves.
+    pub(crate) async fn judge_fault(self: &std::sync::Arc<Self>, f: crate::handler::Fault, what: AtStart) {
+        let crate::handler::Fault {
             ledger_id,
             update: fault,
             governing_qb,
+            cosigned,
         } = f;
+        let node = self;
         let last_valid = fault.sequence_number.saturating_sub(1);
-        tracing::warn!(
-            "NON-CONFORMING COSIGNED update on {}... seq {}: quorum cosigned an update that fails conformance — arming dispute",
-            &ledger_id[..16.min(ledger_id.len())],
-            fault.sequence_number,
-        );
-        let node = std::sync::Arc::clone(self);
-        tokio::spawn(async move {
-            // DEP-06 "Verify before publishing": the verdict above came from our
-            // replica's state, which can be wrong. Verify the fault as any verifier
-            // would, from the history, before disputing or publishing anything; a
-            // history that accepts the update means the fault is our replica's.
-            let ncu = deposits_core::fraud::FraudBroadcast {
-                proof: deposits_core::fraud::FraudProof {
-                    proof_type: deposits_core::fraud::FraudProofType::NonConformingUpdate,
-                    accused: hex::encode(fault.operator_id.serialize()),
-                    ledger_id: ledger_id.clone(),
-                    evidence: deposits_core::fraud::FraudEvidence::NonConformingUpdate {
-                        fault_sequence: fault.sequence_number,
-                        fault_update_hex: {
-                            use deposits_core::TlvEncode;
-                            hex::encode(fault.tlv_encode())
-                        },
+        let ncu = deposits_core::fraud::FraudBroadcast {
+            proof: deposits_core::fraud::FraudProof {
+                proof_type: deposits_core::fraud::FraudProofType::NonConformingUpdate,
+                accused: hex::encode(fault.operator_id.serialize()),
+                ledger_id: ledger_id.clone(),
+                evidence: deposits_core::fraud::FraudEvidence::NonConformingUpdate {
+                    fault_sequence: fault.sequence_number,
+                    fault_update_hex: {
+                        use deposits_core::TlvEncode;
+                        hex::encode(fault.tlv_encode())
                     },
                 },
-                embedding: None,
-                causal_chain: Vec::new(),
-            };
-            if let Err(e) = node.verify_fraud_broadcast_locally(&ncu).await {
-                tracing::warn!(
-                    "Non-conforming-cosig on {}... seq {}: the history does not prove it \
-                     ({}); our replica's state is suspect — repairing it, accusing no one",
-                    &ledger_id[..16.min(ledger_id.len())],
-                    fault.sequence_number,
-                    e
-                );
+            },
+            embedding: None,
+            causal_chain: Vec::new(),
+        };
+        // DEP-06 "Verify before publishing": the replica's verdict can be wrong.
+        if let Err(e) = node.verify_fraud_broadcast_locally(&ncu).await {
+            tracing::warn!(
+                "{}... seq {}: the history does not prove the fault noted ({}); our replica's \
+                 state is suspect: dropping the note, repairing it, accusing no one",
+                &ledger_id[..16.min(ledger_id.len())],
+                fault.sequence_number,
+                e
+            );
+            node.handler.drop_fault(&ledger_id, fault.sequence_number);
+            if !matches!(what, AtStart::JudgeOnly("its replica was repaired")) {
                 node.repair_replica(&ledger_id);
-                return;
+                Box::pin(node.rejudge_faults(&ledger_id)).await;
             }
+            return;
+        }
+        if !cosigned || fault.operator_id == node.node_id {
+            return;
+        }
+        let arm = match what {
+            AtStart::JudgeOnly(_) => return,
+            AtStart::ProveOnly(_) => false,
+            AtStart::Dispute => true,
+        };
+        tracing::warn!(
+            "NON-CONFORMING COSIGNED update on {}... seq {}: quorum cosigned an update that fails conformance — {}",
+            &ledger_id[..16.min(ledger_id.len())],
+            fault.sequence_number,
+            if arm { "arming dispute" } else { "proving it, arming nothing" }
+        );
+        {
             // The proof itself, for whoever does not hold the history to find the
             // fault in: until now only the dispute and the proofs against the signers'
             // other ledgers went out, and the fault on this ledger was left for each
@@ -4438,7 +4472,8 @@ impl Node {
                     e
                 );
             }
-            if let Err(e) = node
+            if !arm {
+            } else if let Err(e) = node
                 .auto_arm_for_dispute_on_proof(
                     &ledger_id,
                     last_valid,
@@ -4462,6 +4497,17 @@ impl Node {
                     fault.sequence_number
                 ),
             }
-        });
+        }
     }
+}
+
+/// What a node does with a fault it judges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtStart {
+    /// Judge it, and dispute it if cosigned.
+    Dispute,
+    /// Judge it and publish its proofs, but arm nothing: why.
+    ProveOnly(&'static str),
+    /// Judge it only: why.
+    JudgeOnly(&'static str),
 }
