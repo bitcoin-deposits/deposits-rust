@@ -26,7 +26,11 @@ use std::sync::{Mutex, Once, OnceLock};
 
 pub const MODES: [&str; 5] = ["op", "cos", "mix1", "mix2", "all"];
 
-thread_local! { static INSIDE: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+    /// Why the last call judged on this thread refused, for the table.
+    static WHY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
 
 /// Held by the outermost call of a wrapped verifier on this thread.
 pub struct Outermost(());
@@ -68,7 +72,7 @@ extern "C" fn table() {
     };
     let mut out = String::new();
     for (name, n) in &s.0 {
-        let k = s.1.keys().filter(|k| k.0 == *name).count();
+        let k = s.1.keys().filter(|k| k.0 == *name && k.1 != "accused").count();
         out.push_str(&format!("TWINS {name} calls {n} differing {k}\n"));
         for ((v, what, mode, dir), (count, first)) in &s.1 {
             if v == name {
@@ -84,7 +88,7 @@ extern "C" fn table() {
             let _ = f.write_all(format!("BINARY {}\n{out}", exe.unwrap_or_default()).as_bytes());
         }
     }
-    if !s.1.is_empty() && std::env::var("DEPOSITS_TWINS_FAIL").as_deref() != Ok("0") {
+    if s.1.keys().any(|k| k.1 != "accused") && std::env::var("DEPOSITS_TWINS_FAIL").as_deref() != Ok("0") {
         unsafe { _exit(101) }
     }
 }
@@ -98,7 +102,8 @@ fn count(name: &'static str) {
 }
 
 fn note(name: &'static str, what: &'static str, mode: &'static str, base: &str, got: &str) {
-    let first = std::thread::current().name().unwrap_or("?").to_string();
+    let why: String = WHY.with(|w| w.borrow().chars().take(160).collect());
+    let first = format!("{} ({why})", std::thread::current().name().unwrap_or("?"));
     let mut s = stats().lock().unwrap();
     let e = s.1.entry((name, what, mode, format!("{base} -> {got}"))).or_insert((0, first));
     e.0 += 1;
@@ -226,8 +231,14 @@ impl LedgerProvider for Copies<'_> {
 
 /// What a `Result` says, as far as a verdict goes. "No verdict" errors are refusals here too: a
 /// judge that could say something of the updates must be able to say it of their copies.
-pub fn verdict<T, E>(r: &Result<T, E>) -> String {
-    if r.is_ok() { "accepts".into() } else { "refuses".into() }
+pub fn verdict<T, E: std::fmt::Debug>(r: &Result<T, E>) -> String {
+    match r {
+        Ok(_) => "accepts".into(),
+        Err(e) => {
+            WHY.with(|w| *w.borrow_mut() = format!("{e:?}"));
+            "refuses".into()
+        }
+    }
 }
 
 /// Make the call `f` again in every variant and note where it says something else than `base`.
@@ -241,6 +252,24 @@ pub fn again(
     f: &dyn Fn(Option<&FraudProof>, Option<&'static str>) -> String,
 ) {
     count(name);
+    // the proof's own `accused` in its other form: under proof_hash, so only its maker writes it.
+    // Reported (what = accused), never counted as a difference that fails the run.
+    if let Some(p) = p {
+        let mut q = p.clone();
+        let flip = match q.accused.get(..2) {
+            Some("02") => Some("03"),
+            Some("03") => Some("02"),
+            _ => None,
+        };
+        if let Some(form) = flip {
+            q.accused.replace_range(..2, form);
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(Some(&q), None)))
+                .unwrap_or_else(|_| "panics".into());
+            if got != base {
+                note(name, "accused", "flip", base, &got);
+            }
+        }
+    }
     for mode in MODES {
         let carried = p.map(|p| proof(p, mode));
         if handed {

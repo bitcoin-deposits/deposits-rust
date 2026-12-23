@@ -911,6 +911,28 @@ pub fn offer_address_script(address: &str) -> Result<Vec<u8>, String> {
 /// while it has operated the ledger, up to `seq`: the one it inherited with a `DisputeAcquire`,
 /// and each it began, at a signed height at or below `height` when given. A quorum since replaced
 /// counts, as an offer outlives the quorum that cosigned it. `None` without the chain's start.
+/// Whether two keys are one party's (DEP-02 "Keys are compared by x"): the parity byte of an
+/// update's header keys is under no hash and no signature, and the verifiers here are handed, and
+/// carry, sets nobody need have restored (review 2026-12-23, condition 92). Never for the proof's
+/// own `accused`, which is under `proof_hash` and stays exact against what the ledger names.
+pub fn same_x(a: &bitcoin::secp256k1::PublicKey, b: &bitcoin::secp256k1::PublicKey) -> bool {
+    a.x_only_public_key().0 == b.x_only_public_key().0
+}
+
+/// The key a `LedgerOpen` names inside its hash where that is its signer's (by x): the opener in
+/// the form the ledger gives it, whatever the header's parity byte says; else the header's.
+fn opener_of(open: &crate::types::SignedLedgerUpdate) -> bitcoin::secp256k1::PublicKey {
+    use crate::tlv::TlvDecode;
+    match crate::messages::LedgerOperation::tlv_decode(&open.message) {
+        Ok(crate::messages::LedgerOperation::LedgerOpen { operator_id, .. })
+            if same_x(&operator_id, &open.operator_id) =>
+        {
+            operator_id
+        }
+        _ => open.operator_id,
+    }
+}
+
 fn cosigners_of_operator(
     history: &[crate::types::SignedLedgerUpdate],
     seq: u64,
@@ -927,7 +949,7 @@ fn cosigners_of_operator(
         .collect();
     chain.sort_by_key(|u| u.sequence_number);
     let first = chain.first().filter(|u| u.sequence_number == 0)?;
-    let mut operator = first.operator_id;
+    let mut operator = opener_of(first);
     let mut quorum = Vec::new();
     let mut seats = Vec::new();
     for u in &chain {
@@ -969,7 +991,7 @@ fn check_cosigner(
     if !proof
         .accused
         .eq_ignore_ascii_case(&hex::encode(operator.serialize()))
-        || pu.operator_id != operator
+        || !same_x(&pu.operator_id, &operator)
     {
         return Err("the accused did not operate the ledger at proof_sequence".into());
     }
@@ -1552,7 +1574,7 @@ fn verify_inactive_quorum_member_rooted_plain(
     // ledger's id says who opened it: anybody signs an update at sequence 0.
     let acquired = defrauded_updates
         .iter()
-        .any(|u| u.operator_id != accused_op && update_opens_ledger(u, &d_id));
+        .any(|u| !same_x(&u.operator_id, &accused_op) && update_opens_ledger(u, &d_id));
     let mut by_seq: std::collections::BTreeMap<u64, SignedLedgerUpdate> = Default::default();
     if acquired {
         let by_hash: std::collections::HashMap<[u8; 32], &SignedLedgerUpdate> = defrauded_updates
@@ -1572,7 +1594,7 @@ fn verify_inactive_quorum_member_rooted_plain(
     let reached = by_seq.keys().next_back().copied();
     for u in defrauded_updates {
         if u.ledger_id == d_id
-            && u.operator_id == accused_op
+            && same_x(&u.operator_id, &accused_op)
             && reached.is_none_or(|r| u.sequence_number > r)
             && u.verify_operator_signature().is_ok()
         {
@@ -1645,12 +1667,17 @@ fn verify_inactive_quorum_member_rooted_plain(
     };
     let qb_in_chain = chain
         .iter()
-        .any(|u| u.sequence_number == qb.sequence_number && u.tlv_encode() == qb.tlv_encode());
+        // the same update, by its hashes: the chain may hold its parity copy (DEP-02)
+        .any(|u| {
+            u.sequence_number == qb.sequence_number
+                && u.content_hash == qb.content_hash
+                && u.chain_hash() == qb.chain_hash()
+        });
     let later_qb = chain
         .iter()
         .any(|u| u.sequence_number > qb.sequence_number && u.sequence_number <= lvs && is_qb(u));
     if qb.ledger_id != d_id
-        || qb.operator_id != accused_op
+        || !same_x(&qb.operator_id, &accused_op)
         || !qb_in_chain
         || qb.sequence_number > lvs
         || later_qb
@@ -1662,17 +1689,17 @@ fn verify_inactive_quorum_member_rooted_plain(
     if !quorum_members.iter().any(|m| m.pubkey == mk) {
         return Err("the accused held no seat on the defrauded ledger's quorum".into());
     }
-    if !quorum_members.iter().any(|m| m.pubkey == disc.operator_id) {
+    if !quorum_members.iter().any(|m| same_x(&m.pubkey, &disc.operator_id)) {
         return Err("the disclosure is not by a member of that quorum".into());
     }
     // by x: the proof's carrier writes the carried update's header byte
-    if disc.operator_id.x_only_public_key().0 == mk.x_only_public_key().0 {
+    if same_x(&disc.operator_id, &mk) {
         return Err("the accused disclosed it: it acted".into());
     }
 
     let (vis, _) = decode(visibility_update, "visibility")?;
     let cosigned = vis.cosignatures.iter().any(|c| {
-        c.cosigner_pubkey == mk && {
+        same_x(&c.cosigner_pubkey, &mk) && {
             let digest = vis.cosign_digest(&c.member_ledger_hash);
             bitcoin::secp256k1::schnorr::Signature::from_slice(&c.cosign_signature)
                 .ok()
@@ -1698,7 +1725,7 @@ fn verify_inactive_quorum_member_rooted_plain(
         .iter()
         .find(|u| u.sequence_number == *member_active_sequence)
         .ok_or("member-active update not in the member's history")?;
-    if active.operator_id != mk
+    if !same_x(&active.operator_id, &mk)
         || active.verify_operator_signature().is_err()
         || !confirmed_at(active)
     {
@@ -1974,7 +2001,7 @@ fn verify_equivocation_rooted_plain(
         .map_err(|e| format!("update_b TLV decode: {:?}", e))?;
 
     // (2) Same operator_id.
-    if update_a.operator_id != update_b.operator_id {
+    if !same_x(&update_a.operator_id, &update_b.operator_id) {
         return Err(format!(
             "update_a.operator_id {} ≠ update_b.operator_id {} — not the \
              same operator double-signing",
@@ -2833,7 +2860,7 @@ impl<'a> OperatorIndex<'a> {
     ) -> Self {
         if history
             .iter()
-            .any(|u| u.sequence_number == 0 && u.operator_id == *operator)
+            .any(|u| u.sequence_number == 0 && same_x(&u.operator_id, operator))
         {
             Self::new(history, operator, u64::MAX)
         } else {
@@ -2859,7 +2886,7 @@ impl<'a> OperatorIndex<'a> {
         let mut by_seq: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
         for u in history {
             if u.sequence_number < below_seq
-                && operator.is_none_or(|o| u.operator_id == *o)
+                && operator.is_none_or(|o| same_x(&u.operator_id, o))
                 && u.content_hash == u.compute_hash()
             {
                 by_hash.entry(u.chain_hash()).or_insert(u);
@@ -3052,7 +3079,7 @@ pub fn update_opens_ledger(
         && matches!(
             LedgerOperation::tlv_decode(&update.message),
             Ok(LedgerOperation::LedgerOpen { operator_id, ref reserves_id, genesis_block, .. })
-                if operator_id == update.operator_id
+                if same_x(&operator_id, &update.operator_id)
                     && crate::types::LedgerState::compute_ledger_id(
                         &operator_id, reserves_id, genesis_block,
                     ) == *ledger_id
@@ -3313,7 +3340,7 @@ pub fn find_non_conforming_update(
     let mut breaks: Vec<&crate::types::SignedLedgerUpdate> = history
         .iter()
         .filter(|u| {
-            u.operator_id == *operator
+            same_x(&u.operator_id, operator)
                 && u.sequence_number >= 1
                 && index
                     .by_hash
@@ -3358,13 +3385,14 @@ fn first_rule_break<'a>(
     eligible: impl Fn(&crate::types::SignedLedgerUpdate) -> bool,
     confirm: impl Fn(&crate::types::SignedLedgerUpdate) -> bool,
 ) -> Option<(&'a crate::types::SignedLedgerUpdate, String)> {
-    let eligible = |u: &crate::types::SignedLedgerUpdate| u.operator_id == *operator && eligible(u);
+    let eligible =
+        |u: &crate::types::SignedLedgerUpdate| same_x(&u.operator_id, operator) && eligible(u);
     let signed = |u: &&crate::types::SignedLedgerUpdate| u.verify_operator_signature().is_ok();
     let mut tips: Vec<&crate::types::SignedLedgerUpdate> = index
         .by_hash
         .values()
         .copied()
-        .filter(|u| u.operator_id == *operator)
+        .filter(|u| same_x(&u.operator_id, operator))
         .collect();
     tips.sort_by_key(|u| std::cmp::Reverse(u.sequence_number));
     let chain = tips
@@ -3478,7 +3506,7 @@ pub fn find_equivocation(
     for seq in index.seqs() {
         let mut distinct: Vec<&crate::types::SignedLedgerUpdate> = Vec::new();
         for u in index.at_seq(seq) {
-            if u.operator_id == *operator
+            if same_x(&u.operator_id, operator)
                 && update_binds_to_ledger(u, &ledger_id, &bound)
                 && !distinct
                     .iter()
@@ -3528,7 +3556,7 @@ pub fn find_non_conforming_cosignature(
     // fault's own chain.
     let mut qb_seqs: Vec<u64> = history
         .iter()
-        .filter(|u| u.operator_id == *operator)
+        .filter(|u| same_x(&u.operator_id, operator))
         .filter(|u| {
             matches!(
                 LedgerOperation::tlv_decode(&u.message),
@@ -4677,7 +4705,7 @@ pub fn noted_payments(
     let members = confiscated_quorum(history, acquired).map_or(Vec::new(), |(_, m)| m);
     forks
         .iter()
-        .filter(|u| members.contains(&u.operator_id))
+        .filter(|u| members.iter().any(|m| same_x(m, &u.operator_id)))
         .filter_map(|u| recorded_payment(u).map(|json| (u, json)))
         .filter(|(u, _)| u.verify_operator_signature().is_ok())
         .map(|(_, json)| json)
@@ -4714,7 +4742,7 @@ pub fn recorded_payments(
     for (key, commitment) in counted {
         let own: std::collections::HashMap<[u8; 32], &SignedLedgerUpdate> = forks
             .iter()
-            .filter(|u| members.contains(&u.operator_id))
+            .filter(|u| members.iter().any(|m| same_x(m, &u.operator_id)))
             .filter(|u| u.operator_id.x_only_public_key().0 == *key)
             .map(|u| (u.chain_hash(), u))
             .collect();
@@ -5264,7 +5292,7 @@ fn verify_uncredited_migration_plain(
         .map_err(|e| format!("proof update: {e:?}"))?;
     pu.verify_operator_signature()
         .map_err(|e| format!("proof update: {e}"))?;
-    if pu.operator_id != au.operator_id || pu.ledger_id != au.ledger_id {
+    if !same_x(&pu.operator_id, &au.operator_id) || pu.ledger_id != au.ledger_id {
         return Err("the proof update is not the accused's signed update on its ledger".into());
     }
     if !ours(&pu) {

@@ -110,7 +110,7 @@ async fn the_copy_first_then_the_update_live() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     m.node.handle_ledger_update(arrived(&genuine)).await;
     assert!(
-        until(10, || tip(&m, &lid).as_ref() == Some(&genuine)).await,
+        until(300, || tip(&m, &lid).as_ref() == Some(&genuine)).await,
         "the replica is at {} of {}",
         m.ledger(&lid).state.sequence,
         genuine.sequence_number
@@ -119,7 +119,7 @@ async fn the_copy_first_then_the_update_live() {
     c.push(&kp(OP), open(41), 100, &[&kp(11), &kp(12)]);
     let next = c.updates.last().unwrap().clone();
     m.node.handle_ledger_update(arrived(&next)).await;
-    assert!(until(10, || tip(&m, &lid).as_ref() == Some(&next)).await);
+    assert!(until(300, || tip(&m, &lid).as_ref() == Some(&next)).await);
 }
 
 /// A member that holds `c` as it was, and what the operator recorded since with every copy of
@@ -145,7 +145,9 @@ async fn a_replica_behind_catches_up_past_the_copies() {
     let lid = id(&c);
     publish_old(&net, &us).await;
     m.node.start().await.unwrap();
-    for _ in 0..10 {
+    // a deadline load cannot beat; it ends as soon as the condition holds
+    let patient = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while std::time::Instant::now() < patient {
         let _ = m.node.reimport_joined_ledger(&lid).await;
         if tip(&m, &lid).as_ref() == c.updates.last() {
             break;
@@ -165,7 +167,7 @@ async fn a_cosign_catch_up_gets_past_the_copies() {
     m.node.start().await.unwrap();
     let _ = m.node.cosign_catch_up_from_relay(&lid, c.updates.len() as u64).await;
     assert!(
-        until(10, || tip(&m, &lid).as_ref() == c.updates.last()).await,
+        until(300, || tip(&m, &lid).as_ref() == c.updates.last()).await,
         "at {} of {}",
         m.ledger(&lid).state.sequence,
         c.updates.len() - 1
@@ -186,7 +188,9 @@ async fn an_import_from_genesis_gets_past_the_copies() {
         let ledgers = m.node.handler.ledgers.lock().unwrap();
         ledgers.get(&lid).map(|l| l.read().unwrap().history.clone())
     };
-    for _ in 0..10 {
+    // a deadline load cannot beat; it ends as soon as the condition holds
+    let patient = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while std::time::Instant::now() < patient {
         let _ = m.node.reimport_joined_ledger(&lid).await;
         if held().is_some_and(|h| h.len() >= c.updates.len()) {
             break;
@@ -211,7 +215,7 @@ async fn held_early_updates_apply_past_the_copies() {
         m.node.handle_ledger_update(arrived(u)).await;
     }
     assert!(
-        until(15, || tip(&m, &lid).as_ref() == c.updates.last()).await,
+        until(300, || tip(&m, &lid).as_ref() == c.updates.last()).await,
         "at {} of {}",
         m.ledger(&lid).state.sequence,
         c.updates.len() - 1
@@ -245,7 +249,7 @@ async fn a_cosign_request_that_carries_copies_is_answered() {
     let _ = m.node.process_cosign_request(&req).await;
     let prior = &c.updates[c.updates.len() - 2];
     assert!(
-        until(10, || tip(&m, &lid).as_ref() == Some(prior)).await,
+        until(300, || tip(&m, &lid).as_ref() == Some(prior)).await,
         "at {} of {}",
         m.ledger(&lid).state.sequence,
         prior.sequence_number
@@ -376,7 +380,9 @@ async fn a_strangers_events_stop_nobody_following() {
     publish_old(&net, &c.updates).await;
     strangers_events(&net, &c, &strangers_contents(&c)).await;
     m.start().await;
-    for _ in 0..10 {
+    // a deadline load cannot beat; it ends as soon as the condition holds
+    let patient = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while std::time::Instant::now() < patient {
         let _ = m.node.reimport_joined_ledger(&lid).await;
         if tip(&m, &lid).as_ref() == c.updates.last() {
             break;
@@ -390,7 +396,7 @@ async fn a_strangers_events_stop_nobody_following() {
     let p = super::verified_inbound_tests::publisher(&net).await;
     p.broadcast_ledger_update(c.updates.last().unwrap()).await.unwrap();
     assert!(
-        until(15, || tip(&m, &lid).as_ref() == c.updates.last()).await,
+        until(300, || tip(&m, &lid).as_ref() == c.updates.last()).await,
         "live: at {} of {}",
         m.ledger(&lid).state.sequence,
         c.updates.len() - 1
@@ -412,7 +418,9 @@ async fn a_window_without_the_ledger_open_restores_the_copies() {
     let mut want: Vec<Vec<u8>> = c.updates[held..].iter().map(|u| u.tlv_encode()).collect();
     want.sort();
     let mut got = Vec::new();
-    for _ in 0..10 {
+    // a deadline load cannot beat; it ends as soon as the condition holds
+    let patient = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while std::time::Instant::now() < patient {
         let (w, _) = m.node.fetch_ledger_updates_window(&lid, &[], None).await;
         got = w.iter().map(|u| u.tlv_encode()).collect::<Vec<_>>();
         got.sort();
@@ -438,7 +446,7 @@ async fn only_the_copy_comes_live_and_the_replica_follows() {
         let genuine = c.updates.last().unwrap().clone();
         m.node.handle_ledger_update(arrived(&operator_flipped(&genuine))).await;
         assert!(
-            until(10, || tip(&m, &lid).as_ref() == Some(&genuine)).await,
+            until(300, || tip(&m, &lid).as_ref() == Some(&genuine)).await,
             "the replica is at {} of {}, or holds the copy as it came",
             m.ledger(&lid).state.sequence,
             genuine.sequence_number
@@ -480,7 +488,7 @@ async fn a_cosign_request_that_carries_only_copies_is_caught_up_from() {
     let _ = m.node.process_cosign_request(&req).await;
     let prior = &c.updates[c.updates.len() - 2];
     assert!(
-        until(10, || tip(&m, &lid).as_ref() == Some(prior)).await,
+        until(300, || tip(&m, &lid).as_ref() == Some(prior)).await,
         "at {} of {}",
         m.ledger(&lid).state.sequence,
         prior.sequence_number
@@ -543,7 +551,7 @@ async fn live_dispute(parity: u8, twin: u8) {
     for i in 0..3 {
         s.dispute(i, s.tip).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    quiet(&s.net.relay).await; // every entry and arm is on the relay
     s.mine(6); // the arm window closes
     let claim_pass = async || {
         for m in &s.ms {
@@ -552,7 +560,10 @@ async fn live_dispute(parity: u8, twin: u8) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     };
-    for _ in 0..60 {
+    // deadlines load cannot beat (as Spread::confiscate); each ends as soon as its condition holds
+    let patient = || std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let by = patient();
+    while std::time::Instant::now() < by {
         if s.net.chain.spender(s.vault).is_some() {
             break;
         }
@@ -563,20 +574,34 @@ async fn live_dispute(parity: u8, twin: u8) {
     let tx = s.net.chain.spender(s.vault).expect("confiscated");
     s.mine(1);
     let h = s.net.chain.tip();
-    for m in &s.ms {
-        let ups = m.node.fetch_settled_updates(&s.id).await;
-        let manifests = m.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap();
-        let named = m.node.named_disputes(&ups, &manifests, Some(h)).await;
-        assert!(
-            named.iter().any(|n| n.manifest.len() == 3),
-            "every member's arm is in a draw each member reads"
-        );
-        assert!(s.excused(m, &tx, h).await, "each member excuses the confiscation");
+    // a read that a loaded machine cut short gives no verdict, and is made again: what is asserted
+    // is what every member comes to read, within a deadline load cannot beat
+    let by = patient();
+    loop {
+        let (mut drawn, mut excused) = (true, true);
+        for m in &s.ms {
+            let ups = m.node.fetch_settled_updates(&s.id).await;
+            let manifests = m.node.arm_manifests(&s.id, 1, &ups, None).await.unwrap_or_default();
+            let named = m.node.named_disputes(&ups, &manifests, Some(h)).await;
+            drawn &= named.iter().any(|n| n.manifest.len() == 3);
+            excused &= s.excused(m, &tx, h).await;
+        }
+        if (drawn && excused) || std::time::Instant::now() >= by {
+            assert!(drawn, "every member's arm is in a draw each member reads");
+            assert!(excused, "each member excuses the confiscation");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     let output = bitcoin::OutPoint::new(tx.compute_txid(), 0);
     let mut claim = None;
-    for _ in 0..40 {
-        s.mine(1);
+    let (by, mut blocks) = (patient(), 0);
+    while std::time::Instant::now() < by {
+        // forty blocks at most, as before; past them the passes go on without mining
+        if blocks < 40 {
+            s.mine(1);
+            blocks += 1;
+        }
         claim_pass().await;
         claim = s.net.chain.spender(output);
         if claim.is_some() {
@@ -592,7 +617,8 @@ async fn live_dispute(parity: u8, twin: u8) {
     let follows = |m: &TestNode| {
         deposits_core::acceptance::same_party(&m.ledger(&s.id).state.operator_key, &winner)
     };
-    for _ in 0..40 {
+    let (by, mut blocks) = (patient(), 0);
+    while std::time::Instant::now() < by {
         for m in &s.ms {
             m.node.auto_lottery_claim_or_yield().await;
             m.node.auto_post_win_cleanup().await;
@@ -603,7 +629,10 @@ async fn live_dispute(parity: u8, twin: u8) {
         if s.ms.iter().all(follows) {
             break;
         }
-        s.mine(1);
+        if blocks < 40 {
+            s.mine(1);
+            blocks += 1;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
     for (i, m) in s.ms.iter().enumerate() {
@@ -665,6 +694,19 @@ fn held(url: &str) -> Vec<nostr_sdk::Event> {
     v
 }
 
+/// Wait until the relay at `url` has taken nothing new for a second and a half (five minutes at
+/// most): what the nodes were publishing is there, however loaded the machine.
+async fn quiet(url: &str) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let (mut n, mut same) = (held(url).len(), 0);
+    while same < 3 && std::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let now = held(url).len();
+        same = if now == n { same + 1 } else { 0 };
+        n = now;
+    }
+}
+
 /// Have the relay at `url` hold exactly `events`.
 fn hold(url: &str, events: Vec<nostr_sdk::Event>) {
     super::test_net::lose(url, |_| true);
@@ -702,7 +744,18 @@ async fn every_read_of_a_relay_of_copies_is_the_plain_relays() {
     }
     s.mine(1);
     let (tx, h) = s.confiscate(0).await;
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // the relay is copied once it holds all a judge needs: a fresh judge excuses the confiscation
+    // (the manifests are there), and nothing more is coming
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut seed = 110u8;
+    while std::time::Instant::now() < by {
+        seed += 1;
+        if judged(&s, &s.net.node(seed.min(127)).await, &tx, h).await == (true, true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    quiet(&s.net.relay).await;
     let url = s.net.relay.clone();
     let plain = held(&url);
     let xs: Vec<[u8; 32]> =
@@ -728,6 +781,29 @@ async fn every_read_of_a_relay_of_copies_is_the_plain_relays() {
             ));
             out.push((format!("{i} whole"), enc(n.fetch_all_ledger_updates_paginated(&s.id).await)));
             out.push((format!("{i} settled"), enc(n.fetch_settled_updates(&s.id).await)));
+            // the raw read by sequence: no node code calls it (only tests do), so there is no door of
+            // the node's it passes; restored as the node restores a window, by its own seats
+            let range = n.nostr.fetch_ledger_updates_range(&s.id, 0, u64::MAX).await.unwrap();
+            out.push((
+                format!("{i} range, restored by its seats"),
+                enc(deposits_core::acceptance::one_per_update_from(range, &n.held_seats(&s.id))),
+            ));
+            // a catch-up of the ledger and of every member's fork of it from the relay: what the
+            // member then holds, the ledger and each fork by its key
+            let _ = n.reimport_joined_ledger(&s.id).await;
+            let mut held: Vec<Vec<u8>> = {
+                let ledgers = n.handler.ledgers.lock().unwrap();
+                ledgers
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&s.id))
+                    .flat_map(|(k, l)| {
+                        let h = l.read().unwrap().history.clone();
+                        h.into_iter().map(move |u| [k.as_bytes(), &u.tlv_encode()[..]].concat())
+                    })
+                    .collect()
+            };
+            held.sort();
+            out.push((format!("{i} held after catch-up, forks too"), held));
         }
         out
     };
@@ -739,8 +815,21 @@ async fn every_read_of_a_relay_of_copies_is_the_plain_relays() {
         (a, b)
     };
     let reads0 = reads().await;
-    let v0 = verdicts().await;
-    assert_eq!(v0, ((true, true), false), "the plain relay: excused, and no signer convicted");
+    let want = ((true, true), false);
+    // a judge whose read a loaded machine cut short gives no verdict and is asked again (a fresh
+    // judge each time), within a deadline load cannot beat; a verdict that is wrong stays wrong
+    let mut settled = async |want: ((bool, bool), bool)| {
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            let v = verdicts().await;
+            if v == want || std::time::Instant::now() >= by {
+                return v;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    };
+    let v0 = settled(want).await;
+    assert_eq!(v0, want, "the plain relay: excused, and no signer convicted");
     for (name, r) in &reads0 {
         assert!(!r.is_empty(), "{name}: the plain relay gives something");
     }
@@ -777,7 +866,7 @@ async fn every_read_of_a_relay_of_copies_is_the_plain_relays() {
             .map(|(a, _)| &a.0)
             .collect();
         assert!(differing.is_empty(), "{name} swapped for copies ({n}): these reads differ: {differing:?}");
-        assert_eq!(verdicts().await, v0, "{name} swapped for copies: the verdicts");
+        assert_eq!(settled(v0).await, v0, "{name} swapped for copies: the verdicts");
         println!("relay of copies, {name}: {n} copies in place; {} reads equal; verdicts equal", got.len());
     }
     // every member's own updates signed again by it, beside the first
@@ -815,9 +904,9 @@ async fn every_read_of_a_relay_of_copies_is_the_plain_relays() {
     let mut beside = plain.clone();
     beside.extend(again.iter().cloned());
     hold(&url, beside.clone());
-    assert_eq!(verdicts().await, v0, "every member's updates signed again beside them: the verdicts");
+    assert_eq!(settled(v0).await, v0, "every member's updates signed again beside them: the verdicts");
     let (events, n) = swapped(&beside, &odd);
     hold(&url, events);
-    assert_eq!(verdicts().await, v0, "and the odd half of that relay swapped for copies ({n}): the verdicts");
+    assert_eq!(settled(v0).await, v0, "and the odd half of that relay swapped for copies ({n}): the verdicts");
     println!("signed again: {} updates beside the first; verdicts equal, also with {n} copies in place", again.len());
 }

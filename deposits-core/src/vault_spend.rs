@@ -142,6 +142,32 @@ pub fn rotation_answer<'a>(
     plain
 }
 
+/// `history` with every header key in its party's one form (`acceptance::key_forms`), borrowed
+/// when it already is: what the relay funnels hand a judge, for a verifier handed a set nobody
+/// restored. Custody is read from header keys, so a spent ledger held as parity copies named no
+/// custodian's vault (review 2026-12-23, condition 92).
+fn in_form(history: &[SignedLedgerUpdate]) -> std::borrow::Cow<'_, [SignedLedgerUpdate]> {
+    let forms = crate::acceptance::key_forms(history);
+    let form = |k: &bitcoin::secp256k1::PublicKey| {
+        let x = k.x_only_public_key().0;
+        forms.get(&x).copied().unwrap_or_else(|| x.public_key(bitcoin::secp256k1::Parity::Even))
+    };
+    let is = |u: &SignedLedgerUpdate| {
+        form(&u.operator_id) == u.operator_id
+            && u.cosignatures.iter().all(|c| form(&c.cosigner_pubkey) == c.cosigner_pubkey)
+    };
+    if history.iter().all(is) {
+        std::borrow::Cow::Borrowed(history)
+    } else {
+        std::borrow::Cow::Owned(
+            history
+                .iter()
+                .map(|u| crate::acceptance::restored_update(u.clone(), &forms))
+                .collect(),
+        )
+    }
+}
+
 fn rotation_answer_plain<'a>(
     updates: &'a [SignedLedgerUpdate],
     spent_history: &[SignedLedgerUpdate],
@@ -150,6 +176,7 @@ fn rotation_answer_plain<'a>(
     txid: &[u8; 32],
     tier_index: usize,
 ) -> Option<&'a SignedLedgerUpdate> {
+    let spent_history = &in_form(spent_history)[..];
     let (builder, config, operator) = governing_reserves(spent_history, governing_seq).ok()?;
     let tier = config.tiers.get(tier_index)?;
     let (keys, needed) = answer_cosign_need(&builder, tier, &operator)?;
@@ -159,7 +186,8 @@ fn rotation_answer_plain<'a>(
         };
         matches!(op, LedgerOperation::QuorumBegin { .. })
             && u.previous_hash == *anchor
-            && u.operator_id == operator
+            // by x: a parity copy of the answer is the answer (DEP-02 "Keys are compared by x")
+            && deposits_protocol::fraud::same_x(&u.operator_id, &operator)
             && quorum_begin_rungs(&op).contains(txid)
             && u.verify_operator_signature().is_ok()
             && (tier_cosignatures(u, &keys) >= needed
