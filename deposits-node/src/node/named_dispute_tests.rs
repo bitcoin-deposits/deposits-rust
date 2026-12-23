@@ -3000,6 +3000,57 @@ async fn a_theft_deep_in_a_long_catch_up_is_found_in_one_pass() {
     );
 }
 
+/// A chain backend that gives its blocks, empty, and has no answer on an output: a theft goes
+/// unreported, and until 2026-12-23 behind a line in the log alone. The vault is unheard: a verdict
+/// not reached, in the node's status, for as long as it lasts. And when the backend answers again,
+/// the vault is one we know, never saw unspent, and whose blocks were read (empty): it is found
+/// confirmed, spent and unread, and its blocks are read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backend_silent_on_our_vaults_leaves_them_unheard_and_the_theft_is_found_after() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let theft = resigned_as(&s, &tx, |t| t.output.truncate(1));
+    s.net.chain.swap(&tx, &theft);
+    let w = s.net.node(79).await;
+    w.hold(&s.chain);
+    *w.node.vault_scanned.lock().unwrap() = Some(h - 5);
+    s.net.mine(20, &[&w]);
+    let deaf = &s.net.chain.deaf;
+    deaf.store(true, std::sync::atomic::Ordering::Relaxed);
+    let unheard = |w: &TestNode| -> Vec<(String, u64, String)> {
+        (w.node.awaited().into_iter()).filter(|(what, _, _)| what.starts_with("the vault ")).collect()
+    };
+    let key = super::vault_watch::vault_spend_key(&s.id, &theft);
+    for pass in 0..40 {
+        w.node.drive_vault_watch().await;
+        assert!(!unheard(&w).is_empty(), "pass {pass}: no vault is held as unheard: {:?}", w.node.awaited());
+        if w.node.vault_scan_marks.lock().unwrap().readback.is_none() {
+            break;
+        }
+    }
+    println!("UNHEARD {:?}", unheard(&w));
+    assert!(unheard(&w)[0].2.contains("no answer"), "{:?}", unheard(&w));
+    assert!(w.node.vault_scan_marks.lock().unwrap().readback.is_none(), "the first read-back is over");
+    assert!(w.node.vault_scanned.lock().unwrap().unwrap() > h, "the theft's block was read, empty");
+    assert!(w.node.owed_vault_spends.lock().unwrap().is_empty());
+    // it answers again
+    deaf.store(false, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..6 {
+        s.net.mine(1, &[&w]);
+        w.node.drive_vault_watch().await;
+    }
+    assert!(
+        w.node.owed_vault_spends.lock().unwrap().contains_key(&key),
+        "the theft is owed once the backend answers: awaited {:?}",
+        w.node.awaited()
+    );
+    assert!(unheard(&w).is_empty(), "and nothing is unheard: {:?}", unheard(&w));
+}
+
 /// Behind by hundreds of blocks with every vault unspent, the watch moves to the tip without reading
 /// a block: the vaults themselves say nothing in them is ours. Shown on a chain that gives no block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

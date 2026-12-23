@@ -74,6 +74,8 @@ pub(crate) struct FakeChain {
     pub short: std::sync::atomic::AtomicBool,
     /// Whether it scans no block for spends, as esplora and electrum do not.
     pub no_scans: std::sync::atomic::AtomicBool,
+    /// Whether it gives every block empty of spends and has no answer on an output.
+    pub deaf: std::sync::atomic::AtomicBool,
     /// What it names, once, as the spender of an output once that is spent: a wrong answer.
     pub wrong_spender: Mutex<Option<(OutPoint, Transaction)>>,
 }
@@ -337,6 +339,9 @@ impl ChainBackend for FakeChain {
     }
     fn is_output_unspent(&self, txid: &Txid, vout: u32) -> Result<Option<bool>, Error> {
         self.answers()?;
+        if self.deaf.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Wallet("no answer on outputs".into()));
+        }
         if self.get_tx(txid)?.is_none() {
             return Ok(None);
         }
@@ -396,6 +401,9 @@ impl ChainBackend for FakeChain {
         let missing = self.missing.load(std::sync::atomic::Ordering::Relaxed);
         if missing != 0 && (from..=to).contains(&missing) {
             return Err(Error::Wallet(format!("block {missing} was not given")));
+        }
+        if self.deaf.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Vec::new());
         }
         let s = self.state.lock().unwrap();
         let lied: std::collections::HashSet<u32> = {
@@ -842,6 +850,7 @@ impl TestNet {
             lies: Default::default(),
             short: Default::default(),
             no_scans: Default::default(),
+            deaf: Default::default(),
             wrong_spender: Default::default(),
         });
         let chain_url = format!(

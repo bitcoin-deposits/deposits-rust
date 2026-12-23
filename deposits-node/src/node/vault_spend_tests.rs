@@ -285,6 +285,86 @@ fn rotated_long_ago(
     (tx, prevouts, seq, answer)
 }
 
+/// An honest rotation's spend is read before its `QuorumBegin` reaches us (the watch, 2026-12-23).
+/// Anchored, as every authorised spend is: it is challenged, not reported; while nothing answers, a
+/// lapse proof convicts its signers (the rule: they had the window to answer in); once the
+/// `QuorumBegin` is here, late, the spend is answered and the same proof is refused. Without an
+/// anchor it is theft on its face, whether or not a `QuorumBegin` names it: an honest rotation is
+/// never without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_honest_rotation_whose_quorum_begin_comes_late() {
+    use super::confiscation_rebuild::Asker::Watch;
+    for anchored in [true, false] {
+        let mut w = World::new().await;
+        let anchor = w.chain.tip();
+        let (tx, prevouts, seq) = spend(&w, anchored.then_some(anchor));
+        let first = w.chain.updates[0].clone();
+        w.m.node.nostr.broadcast_ledger_update_at(&first, None).await.unwrap();
+        w.net.chain.confirm(tx.clone());
+        let at = w.net.chain.tip();
+        let theft = super::vault_watch::VaultTheft {
+            ledger_id: hex::encode(w.chain.id),
+            governing_seq: seq,
+            spend: crate::chain_backend::ScannedSpend {
+                outpoint: tx.input[0].previous_output,
+                height: at,
+                block_hash: bitcoin::BlockHash::from_byte_array(FakeChain::hash_at(at)),
+                prevouts: vec![],
+                tx: tx.clone(),
+            },
+            signers: vec![],
+            tier: 0,
+        };
+        // the proof a watcher publishes: at once without an anchor, after a lapsed challenge with one
+        let challenger = kp(55);
+        let mut own = super::test_net::Chain::open(&challenger, "bcrt1qlate", 0, 0);
+        let op = LedgerOperation::QuorumChallenge {
+            challenged_ledger_id: w.chain.id,
+            challenged_txid: tx.compute_txid().to_byte_array(),
+            challenged_anchor: anchor,
+        };
+        own.push(&challenger, op, at, &[]);
+        w.net.mine(200, &[&w.m]);
+        let mut b = proof(&w, &tx, &prevouts, seq, at);
+        if anchored {
+            if let FraudEvidence::UnauthorizedVaultSpend { challenge_update, lapse_block_hash, .. } = &mut b.proof.evidence {
+                use deposits_core::TlvEncode;
+                *challenge_update = Some(hex::encode(own.updates.last().unwrap().tlv_encode()));
+                *lapse_block_hash = Some(FakeChain::hash_at(at + 190));
+            }
+        }
+        // before the QuorumBegin is here
+        let relay = vec![first.clone()];
+        let before = w.m.node.spend_answered_read(&theft, &anchor, relay.clone(), Watch).await;
+        let early = w.m.node.verify_fraud_grounds(&b, u64::MAX).await;
+        println!("LATE anchored {anchored}: before the QuorumBegin: answered {before:?}, the proof: {early:?}");
+        assert!(!before.0, "nothing answers it yet");
+        assert!(early.is_ok(), "unanswered, its signers are convicted: {early:?}");
+        // the rotation's QuorumBegin, late
+        let mut op = (w.chain.ops().into_iter()).find(|o| matches!(o, LedgerOperation::QuorumBegin { .. })).unwrap();
+        if let LedgerOperation::QuorumBegin { spending_txid, new_outpoint_txid, new_outpoint_vout, ledger_hash, .. } = &mut op {
+            *spending_txid = tx.compute_txid().to_byte_array();
+            *new_outpoint_txid = tx.compute_txid().to_byte_array();
+            *new_outpoint_vout = 0;
+            *ledger_hash = anchor;
+        }
+        let seats = [w.m.kp, kp(11), kp(12)];
+        let seats: Vec<&Keypair> = seats.iter().collect();
+        w.chain.push(&kp(1), op, 190, &seats);
+        w.m.hold(&w.chain);
+        let after = w.m.node.spend_answered_read(&theft, &anchor, relay, Watch).await;
+        let late = w.m.node.verify_fraud_grounds(&b, u64::MAX).await;
+        println!("LATE anchored {anchored}: with the QuorumBegin: answered {after:?}, the proof: {late:?}");
+        if anchored {
+            assert!(after.0, "the QuorumBegin answers it");
+            let e = late.unwrap_err();
+            assert!(e.contains("the spend is answered"), "{e}");
+        } else {
+            assert!(late.is_ok(), "no anchor: theft on its face, whatever names it: {late:?}");
+        }
+    }
+}
+
 /// A challenged spend is an honest rotation whose `QuorumBegin` we hold in the log only, and the
 /// relay has lost it: it is answered all the same. (Read from memory, nothing answered it: the watch
 /// let its challenge lapse into proofs against the rotation's honest signers.)

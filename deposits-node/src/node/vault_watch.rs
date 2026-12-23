@@ -204,6 +204,7 @@ pub(crate) type Checked = (
     Option<(u32, String)>,
     std::collections::BTreeMap<String, Seen>,
     Vec<String>,
+    Vec<(String, String)>,
 );
 
 /// The watch's truth is the outpoint, not the scan (review 2026-12-22): a reorganisation deeper than
@@ -218,6 +219,14 @@ pub(crate) type Checked = (
 /// spend is one of its rungs; a vault we saw that the chain no longer gives is spent unread. The walk
 /// stops below a QuorumBegin only where its vault is the read spend of the one before (the rotation,
 /// authorised): a vault funded otherwise leaves the one before it still to be asked about.
+///
+/// The last of what is given back is the unheard (2026-12-23): each vault the backend gave no answer
+/// on, and each that is spent with no spend of it read, with why. A backend that answers its blocks
+/// (empty) and is silent on outpoints left a theft unreported behind a line in the log; the caller
+/// holds these as verdicts not reached, which the node's status shows. And a vault that is known,
+/// was never seen unspent, and whose first read-back is over (it read blocks such a backend gave
+/// empty) is asked for by its transaction: confirmed, spent and unread, its blocks are read again
+/// from its confirmation.
 pub(crate) fn outpoint_check(
     chain: &dyn crate::chain_backend::ChainBackend,
     begins: &HashMap<String, Vec<SignedLedgerUpdate>>,
@@ -228,6 +237,7 @@ pub(crate) fn outpoint_check(
     let mut first: Option<(u32, String)> = None;
     let mut seen = marks.seen.clone();
     let mut learned = Vec::new();
+    let unheard = std::cell::RefCell::new(Vec::<(String, String)>::new());
     let hash = |h: u32| block_at(chain, h).ok();
     let mut tip_hash: Option<String> = None;
     let mut from = |h: u32, why: String| {
@@ -265,6 +275,7 @@ pub(crate) fn outpoint_check(
             Ok(a) => Some(a == Some(true)),
             Err(e) => {
                 tracing::warn!("VAULT WATCH: {}'s vault {} was not read ({e}); asked again next pass", &id[..8.min(id.len())], outpoint_key(o));
+                unheard.borrow_mut().push((outpoint_key(o), format!("the chain backend gave no answer on it ({e})")));
                 None
             }
         };
@@ -305,7 +316,9 @@ pub(crate) fn outpoint_check(
             } else if spender(&rungs).is_some() {
                 // its spend was read and judged
             } else if let Some((by, h, k)) = &made {
-                from(*h, format!("{by}'s vault was made by the spend of {k}, and is spent, and no spend of it was read"));
+                let why = format!("{by}'s vault was made by the spend of {k}, and is spent, and no spend of it was read");
+                unheard.borrow_mut().push((outpoint_key(&rungs[0]), why.clone()));
+                from(*h, why);
             } else if let Some((k, e)) = rungs.iter().map(outpoint_key).find_map(|k| marks.seen.get(&k).map(|e| (k, e))) {
                 // just above the tip we saw it unspent at, if that block is still the chain's; else from
                 // its confirmation, if that one is; else further back than any reorganisation we wait for
@@ -316,7 +329,19 @@ pub(crate) fn outpoint_check(
                 } else {
                     e.confirmed.as_ref().map_or(e.at.0, |(c, _)| *c).saturating_sub(VAULT_UNREAD_BLOCKS)
                 };
+                unheard.borrow_mut().push((k.clone(), "it is spent, and no spend of it was read".into()));
                 from(h, format!("{k} is spent, and no spend of it was read"));
+            } else if marks.readback.is_none() && !rungs.iter().any(|o| learned.contains(&outpoint_key(o))) {
+                // known, never seen unspent, no spend read, the read-back of its first look over
+                let confirmed = |o: &OutPoint| Some((*o, chain.get_tx_block_height(&o.txid).ok().flatten()?));
+                if let Some((o, h)) = rungs.iter().find_map(confirmed) {
+                    let k = outpoint_key(&o);
+                    let why = format!("{k} confirmed in block {h} and is spent, and no spend of it was read");
+                    unheard.borrow_mut().push((k, "it is spent, and no spend of it was read".into()));
+                    if first.as_ref().is_none_or(|(b, _)| h < *b) {
+                        first = Some((h, why));
+                    }
+                }
             }
             // below this one only if it is the read rotation of the one before
             if made.is_some() {
@@ -325,7 +350,7 @@ pub(crate) fn outpoint_check(
         }
     }
     seen.retain(|k, _| !marks.settled.contains_key(k));
-    Ok((back, first, seen, learned))
+    Ok((back, first, seen, learned, unheard.into_inner()))
 }
 
 /// Mark each of `spends` but the `unjudged` as settled: its vault's spender is known and judged.
@@ -849,7 +874,18 @@ impl crate::Node {
             tokio::task::spawn_blocking(move || outpoint_check(&*backend, &begins, &m, tip)).await
         };
         match checked {
-            Ok(Ok((back, first, seen, learned))) => {
+            Ok(Ok((back, first, seen, learned, unheard))) => {
+                // what the outpoints did not tell is a verdict not reached, shown in the node's status
+                self.verdict_reached("the vaults' outputs");
+                let name = |k: &str| format!("the vault {k}");
+                for (what, _, _) in self.awaited() {
+                    if what.starts_with("the vault ") && !unheard.iter().any(|(k, _)| name(k) == what) {
+                        self.verdict_reached(&what);
+                    }
+                }
+                for (k, why) in &unheard {
+                    self.await_verdict(&name(k), why);
+                }
                 marks.seen = seen;
                 marks.known.extend(learned);
                 // a backend that scans no block asks for each vault's spender, whatever its age
@@ -869,7 +905,10 @@ impl crate::Node {
                     }
                 }
             }
-            Ok(Err(e)) => tracing::warn!("VAULT WATCH: the vaults' outputs were not read ({e})"),
+            Ok(Err(e)) => {
+                tracing::warn!("VAULT WATCH: the vaults' outputs were not read ({e})");
+                self.await_verdict("the vaults' outputs", &e.to_string());
+            }
             Err(_) => {}
         }
         let from = match *self.vault_scanned.lock().unwrap() {
@@ -2618,7 +2657,7 @@ mod tests {
             let mut marks = ScanMarks::default();
             for pass in 0..3 {
                 let t = std::time::Instant::now();
-                let (_, _, seen, learned) = outpoint_check(&chain, &begins, &marks, tip).unwrap();
+                let (_, _, seen, learned, _) = outpoint_check(&chain, &begins, &marks, tip).unwrap();
                 println!("TIMING {n} ledgers x {qbs} QuorumBegins, pass {pass}: {:?} ({} seen)", t.elapsed(), seen.len());
                 marks.seen = seen;
                 marks.known.extend(learned);
@@ -2637,7 +2676,7 @@ mod tests {
         let known = [v1, v2, v3].iter().map(outpoint_key).collect();
         let marks = ScanMarks { known, ..Default::default() };
         let c = Outputs { tip: 1000, fork: 2000, unspent: vec![(v1, 900), (v3, 950)], fails: vec![v3] };
-        let (_, _, seen, _) = outpoint_check(&c, &begins, &marks, 1000).unwrap();
+        let (_, _, seen, _, _) = outpoint_check(&c, &begins, &marks, 1000).unwrap();
         assert!(seen.contains_key(&outpoint_key(&v1)), "the other ledger's vault is read");
         assert!(!seen.contains_key(&outpoint_key(&v3)), "the unanswered one is not seen unspent");
     }
@@ -2666,10 +2705,10 @@ mod tests {
         // healthy: unspent, and seen at the tip
         let c = Outputs { tip: 1000, fork: 2000, unspent: vec![(v3, 900)], fails: vec![] };
         let quiet = ScanMarks { known: known.clone(), ..Default::default() };
-        let (b, _, seen, _) = outpoint_check(&c, &begins, &quiet, 1000).unwrap();
+        let (b, _, seen, _, _) = outpoint_check(&c, &begins, &quiet, 1000).unwrap();
         assert_eq!((b, seen.get(&outpoint_key(&v3)).map(|e| e.confirmed.clone())), (None, Some(Some((900, main_hash(900))))));
         // learned of now: read from its QuorumBegin's height, less the slack, beside the live watch
-        let (live, b, _, learned) = outpoint_check(&c, &begins, &ScanMarks::default(), 1000).unwrap();
+        let (live, b, _, learned, _) = outpoint_check(&c, &begins, &ScanMarks::default(), 1000).unwrap();
         assert_eq!(live, None, "the live watch does not go back for it");
         let qb_at = begins["l"][1].block_height;
         assert_eq!((b.map(|(h, _)| h), learned.len()), (Some(qb_at - HEADER_SLACK), 3), "learned");
