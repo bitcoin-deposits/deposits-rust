@@ -1537,6 +1537,20 @@ impl LedgerState {
                         ),
                     });
                 }
+                // DEP-05 §"Born expired", in the fold (DEP-02 §"No successor state"), as cl-deposits
+                // folds it: judged under the ruleset this QuorumBegin names, at its own height.
+                if ruleset_forbids_born_expired(&chosen_ruleset)
+                    && crate::types::quorum_born_expired(*quorum_expiry, apply_ctx().height)
+                {
+                    return Err(crate::DepositsError::ProtocolViolation {
+                        violation_type: "quorum_expiry_not_after_block".to_string(),
+                        details: format!(
+                            "quorum_expiry {} is not after the QuorumBegin's block_height {}",
+                            quorum_expiry,
+                            apply_ctx().height
+                        ),
+                    });
+                }
 
                 // Promote the subset of staged members that the operation
                 // declared (validated upstream to be ⊆ next_quorum_members).

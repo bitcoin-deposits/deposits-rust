@@ -80,3 +80,46 @@ fn a_quorum_born_expired_is_refused() {
     };
     assert!(ledger.check_quorum_begin_at(&open, 9341).is_ok());
 }
+
+/// DEP-02 §"No successor state": the fold itself refuses a QuorumBegin born expired, as
+/// cl-deposits folds it, so a replica replaying a recorded one stops there (it was refused only
+/// when staging and cosigning; replays went on past it).
+#[test]
+fn the_fold_refuses_a_quorum_born_expired() {
+    use deposits_core::types::{with_apply_ctx, ApplyCtx, LedgerState};
+    let mut s = LedgerState::new(pk(1), "x".into(), 0);
+    s.next_quorum_members = [2u8, 3, 4]
+        .iter()
+        .map(|i| deposits_core::types::QuorumMember {
+            min_collateral_bps: None,
+            dormancy_blocks: None,
+            dormancy_notice_blocks: None,
+            pubkey: pk(*i),
+            ledger_id: String::new(),
+            min_fee_bps: None,
+            min_fee_fixed: None,
+            max_fee_period: None,
+            membership_until: None,
+            dispute_response_blocks: None,
+            dispute_arm_blocks: None,
+            service_response_blocks: None,
+            max_transfer_timeout_blocks: None,
+            max_descriptor_bytes: None,
+            compensation_bps: None,
+            compensation_deposit_id: None,
+            compensation_frequency_blocks: None,
+            supported_rulesets: vec!["anchor-ladder-v5".to_string(), "cltv-offset-v2".to_string()],
+        })
+        .collect();
+    let at = |op: &LedgerOperation, h: u32| {
+        with_apply_ctx(ApplyCtx { height: h, seq: 5, hash: [0; 32] }, || s.apply(op))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    };
+    assert!(at(&qb(7181), 9341).contains("quorum_expiry_not_after_block"), "{}", at(&qb(7181), 9341));
+    assert!(at(&qb(9341), 9341).contains("quorum_expiry_not_after_block"), "at the block is lapsed");
+    assert!(!at(&qb(9342), 9341).contains("quorum_expiry_not_after_block"), "one block after");
+    assert!(!at(&qb_under(7181, "cltv-offset-v2"), 9341).contains("quorum_expiry_not_after_block"), "not a rule before v5");
+    assert!(!at(&qb(1), 0).contains("quorum_expiry_not_after_block"), "an unsigned header judges nothing");
+}
