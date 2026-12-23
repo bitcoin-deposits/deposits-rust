@@ -254,9 +254,8 @@ async fn a_flood_makes_no_member_lapsed_or_idle() {
     let nostr = &m.node.nostr;
     let acts = nostr.fetch_dispute_acts(&id, &of(key(&member).public_key())).await.unwrap();
     assert!(acts.iter().any(|u| u.operator_id == member.public_key()), "the member acted");
-    // what it heaps on its own key, too large to be read, is no answer on it (review 2026-12-22: a
-    // read cut short is never "it sat the dispute out"); it holds off a verdict on itself, at that cost
-    assert!(nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.is_err());
+    // it holds off no verdict on itself
+    nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.unwrap();
     m.node.nostr.fetch_client().disconnect().await.unwrap();
     assert_eq!(m.node.behind_operator(&id, &me.public_key(), 0).await, None);
     assert!(nostr.fetch_dispute_acts(&id, &of(idle.public_key())).await.is_err());
@@ -567,16 +566,20 @@ async fn re_sent_arms_hide_no_senders_own_entry() {
     assert_eq!(own, 1, "the member's own DisputeEnter is read: {own} of its own, {others} re-sent");
 }
 
-/// What a member publishes as its own acts past what a judge reads of it (DISPUTE_ACTS_OF_ONE), copies
-/// of another's tagged as its own (a hostile member's), leaves the judge no answer: never "it sat the
-/// dispute out". Seventy, beyond the newest 64 a judge used to read, are read to the end.
+/// What a member heaps under its own key as its acts, copies of another's tagged as its own (a hostile
+/// member's), hides only its own: the judge answers, without the member's entry below them, and none
+/// of the copies counts as the member's. Beside it, an honest member that armed in many rounds: each
+/// kind is read on its own, and its entry is found below a hundred of its own arms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_members_acts_read_cut_short_are_no_answer() {
+async fn a_members_own_heap_hides_only_its_own_and_an_honest_one_is_read() {
     use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvEncode;
     let mut net = TestNet::new(100).await;
     let (me, member, other) = (net.node(10).await.kp, net.node(12).await.kp, net.node(13).await.kp);
-    let (c, theirs) = entered_and_others(&me, &member, &other, 2_100);
+    let honest = net.node(14).await.kp;
+    // more than a judge reads of it by name, and of everyone
+    let (c, theirs) = entered_and_others(&me, &member, &other, 600);
     let id = hex::encode(c.id);
     let as_event = |by: &bitcoin::secp256k1::Keypair, u: &deposits_core::SignedLedgerUpdate, t: &str, at: u64| {
         EventBuilder::new(Kind::Custom(9100), STANDARD.encode(u.tlv_encode()))
@@ -587,19 +590,32 @@ async fn a_members_acts_read_cut_short_are_no_answer() {
             .sign_with_keys(&Keys::new(by.secret_key().into()))
             .unwrap()
     };
+    let entry = |u: &deposits_core::SignedLedgerUpdate| deposits_core::vault_spend::op_is(&u.message, 54);
     let mut held = vec![as_event(&me, &c.updates[1], "1", 1_000), as_event(&member, &c.updates[2], "54", 1_001)];
-    let copies: Vec<Event> =
-        theirs.updates[2..].iter().enumerate().map(|(i, u)| as_event(&member, u, "54", 2_000 + i as u64)).collect();
-    held.extend(copies[..70].iter().cloned());
+    held.extend(theirs.updates[2..].iter().enumerate().map(|(i, u)| as_event(&member, u, "54", 2_000 + i as u64)));
+    // the honest one: its entry, then an arm in each of a hundred rounds, all its own
+    let (h, _) = entered_and_others(&me, &honest, &other, 0);
+    let mut h = h;
+    let armed = |i: u32| LedgerOperation::DisputeArmed {
+        armed_block: 100,
+        commitment_hash: [7; 20],
+        target_reserves: "bcrt1qhonest".into(),
+        replacement_collateral: None,
+        rearm_round: Some(i + 1),
+    };
+    for i in 0..100 {
+        h.push(&honest, armed(i), 100, &[]);
+    }
+    assert_eq!(hex::encode(h.id), id, "one ledger");
+    held.push(as_event(&honest, &h.updates[2], "54", 1_002));
+    held.extend(h.updates[3..].iter().enumerate().map(|(i, u)| as_event(&honest, u, "57", 3_000 + i as u64)));
     net.relay = spawn_slow_relay(held, 10 * RATE).await;
     let reader = net.node(11).await;
-    let k = Keys::new(member.secret_key().into()).public_key();
-    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k.to_bytes()]).await;
-    let acts = acts.expect("seventy are read to the end");
-    assert!(acts.iter().any(|u| u.operator_id == member.public_key()), "and its own entry is among them");
-    super::test_net::give(&net.relay, copies[70..].to_vec());
-    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k.to_bytes()]).await;
-    assert!(acts.is_err(), "2,100 newer than its entry under its key: no answer, not {:?} acts", acts.map(|a| a.len()));
+    let k = |kp: &bitcoin::secp256k1::Keypair| Keys::new(kp.secret_key().into()).public_key().to_bytes();
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&member)]).await.expect("an answer");
+    assert!(acts.iter().all(|u| u.operator_id != member.public_key()), "its heap hid its own entry, and only its own");
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k(&honest)]).await.expect("an answer");
+    assert!(acts.iter().any(|u| u.operator_id == honest.public_key() && entry(u)), "the honest member's entry, below its hundred arms");
 }
 
 /// DEP-03 "A re-sent update is labelled": the tags of an update's event, published by its signer and

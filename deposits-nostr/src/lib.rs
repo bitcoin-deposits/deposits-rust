@@ -439,11 +439,6 @@ pub fn delegation_names_at(
 pub const ANSWERS_PER_MEMBER: usize = 64;
 /// How many are read of everyone who is not a member, together.
 pub const ANSWERS_OF_OTHERS: usize = 32;
-/// How many of one member's own dispute acts (`DisputeEnter`, `DisputeArmed`) a judge reads, newest
-/// first, before it says it cannot tell whether the member acted: an honest one publishes one entry
-/// and an arm a round in each dispute of the ledger; whoever publishes more under its own key holds
-/// off a verdict on itself, at that cost.
-pub const DISPUTE_ACTS_OF_ONE: usize = 2_000;
 /// And at most about this much of one member's. The longest on record, all the pieces of one spend's
 /// answer together, are 98 KB.
 pub const ANSWER_BYTES_PER_MEMBER: usize = 16 * 1024 * 1024;
@@ -5752,11 +5747,14 @@ impl NostrTransport {
     /// The `DisputeEnter`s and `DisputeArmed`s of `ledger_id` the relays hold. `Err` when they did
     /// not finish giving those published under the keys of `members`, whose absence is held against
     /// them: an honest member's are under its own ([`Self::broadcast_ledger_update`]), labelled as
-    /// its own acts, and what it re-sent of others' is labelled apart ([`RESENT`]). Of each the
-    /// newest [`DISPUTE_ACTS_OF_ONE`] or [`ANSWER_BYTES_PER_MEMBER`], and only those it signed; more
-    /// than that is no answer: never "it sat the dispute out" (review 2026-12-22). Everyone else's,
-    /// re-sent ones too, are read as far as they come, or any friend of the accused's could hold the
-    /// verdict off.
+    /// its own acts, and what it re-sent of others' is labelled apart ([`RESENT`]). Of each, each
+    /// kind on its own: the newest [`ANSWERS_PER_MEMBER`] `DisputeEnter`s and as many
+    /// `DisputeArmed`s, or [`ANSWER_BYTES_PER_MEMBER`], and only those it signed. Nothing honest
+    /// fills either: a member enters a dispute once and arms once a round, and one act is enough. So
+    /// what fills them under its key, junk or copies, is its own doing and hides only its own: a
+    /// read that reached the bound is read for an answer; only one a relay did not give is none.
+    /// Everyone else's, re-sent ones too, are read as far as they come, or any friend of the
+    /// accused's could hold the verdict off.
     pub async fn fetch_dispute_acts(
         &self,
         ledger_id: &str,
@@ -5774,18 +5772,13 @@ impl NostrTransport {
         let mut out = Vec::new();
         for m in members {
             let key = nostr_sdk::PublicKey::from_slice(m).map_err(|e| Error::Nostr(e.to_string()))?;
-            let own = filter.clone().custom_tag(TAG_OP_TYPE, DISPUTE_ACTS.map(|t| t.to_string()));
-            let got = read_whole(&self.history_client, &own.author(key), DISPUTE_ACTS_OF_ONE, ANSWER_BYTES_PER_MEMBER)
-                .await?;
-            if !got.finished {
-                return Err(Error::Nostr(format!(
-                    "relay read not finished: more acts under {} than a judge reads of one member",
-                    &hex::encode(m)[..16]
-                )));
-            }
             // its own: what else it published there, as its acts, is no act of its
             let signed = |u: &deposits_protocol::types::SignedLedgerUpdate| u.operator_id.x_only_public_key().0.serialize() == *m;
-            out.extend(got.events.iter().filter_map(decode).filter(signed));
+            for kind in DISPUTE_ACTS {
+                let own = filter.clone().custom_tag(TAG_OP_TYPE, [kind.to_string()]).author(key);
+                let got = read_whole(&self.history_client, &own, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
+                out.extend(got.events.iter().filter_map(decode).filter(signed));
+            }
         }
         let everyone = filter.custom_tag(TAG_OP_TYPE, labels_with_resent(&DISPUTE_ACTS)).limit(500);
         let others = self
