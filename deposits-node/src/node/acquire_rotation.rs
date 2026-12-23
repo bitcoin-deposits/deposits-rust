@@ -747,14 +747,28 @@ impl Node {
             })
     }
 
-    /// The staged members whose commitment runs past the margin.
+    /// The staged members whose commitment runs past the margin and whose stage carries their own
+    /// consent, verified ([`deposits_core::seat_consent::seat_consented`]): the answers we took, in
+    /// this pass or an earlier one, kept on the chain with what they were verified against. A stage
+    /// with a membership and no consent (written by us, or carried on our chain) is no consent at
+    /// all: such a stranger was seated (2026-12-23, `run_a_winner_that_staged_its_own_keys`).
     fn live_consents(&self, ledger_id: &str, height: u32) -> Result<Vec<PublicKey>, Error> {
         let l = self.ledger_state(ledger_id)?;
         let stale = without_consent(&l, height);
+        let held = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            let arc = ledgers
+                .get(ledger_id)
+                .ok_or_else(|| Error::Protocol("ledger gone".into()))?;
+            let h = arc.read().unwrap().history.clone();
+            h
+        };
+        let history = self.handler.complete_history(ledger_id, held);
         Ok(l.next_quorum_members
             .iter()
             .map(|m| m.pubkey)
             .filter(|p| !stale.contains(p))
+            .filter(|p| super::acquisition_checks::stage_consented(&history, ledger_id, p, None, false))
             .collect())
     }
 

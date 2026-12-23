@@ -194,8 +194,11 @@ impl Node {
         else {
             return Err("not a QuorumBegin".into());
         };
-        let script = declared_vault_script(op, &state.operator_key, self.wallet.network())?;
         let acquire = open_acquire(history);
+        if let Some(why) = acquire.and_then(|(_, seq)| acquired_begin_seat_refusal(history, seq, op)) {
+            return Err(why);
+        }
+        let script = declared_vault_script(op, &state.operator_key, self.wallet.network())?;
         if let Some((_, seq)) = acquire {
             self.check_chain_since(state, history, seq)?;
         }
@@ -442,4 +445,70 @@ impl Node {
         })
         .to_string())
     }
+}
+
+/// The latest `QuorumAddMember` of `member` in `history` above sequence `since`, by its writer:
+/// whether it carries the member's consent ([`deposits_core::seat_consent::seat_consented`]).
+pub(crate) fn stage_consented(
+    history: &[SignedLedgerUpdate],
+    ledger_id: &str,
+    member: &bitcoin::secp256k1::PublicKey,
+    since: Option<u64>,
+    require_blob: bool,
+) -> bool {
+    history
+        .iter()
+        .rev()
+        .filter(|u| since.is_none_or(|s| u.sequence_number > s))
+        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::QuorumAddMember {
+                quorum_member,
+                quorum_member_signature,
+                member_response,
+                member_signature,
+                ..
+            }) if quorum_member == *member => Some(deposits_core::seat_consent::seat_consented(
+                &u.operator_id,
+                ledger_id,
+                member,
+                &quorum_member_signature,
+                member_response.as_deref(),
+                member_signature.as_ref(),
+                require_blob,
+            )),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// What a member asked to cosign a custodian's first `QuorumBegin` `op` checks of whom it seats
+/// (node behaviour, DEP-06 §Phase 4 "Whom it seats"; awaits decision 62 for any rule of validity):
+/// each is of the quorum at the fork point, or its stage since the acquire at `seq` carries its
+/// consent and member-response, verified for this operator and ledger. The quorum at the fork point
+/// is the one of the `QuorumBegin` in force below the acquire, as cl's `acquired-begin-seat-refusal`.
+pub(crate) fn acquired_begin_seat_refusal(
+    history: &[SignedLedgerUpdate],
+    seq: u64,
+    op: &LedgerOperation,
+) -> Option<String> {
+    let LedgerOperation::QuorumBegin { quorum_members, .. } = op else {
+        return None;
+    };
+    let former: Vec<_> = history
+        .iter()
+        .rev()
+        .filter(|u| u.sequence_number < seq)
+        .find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::QuorumBegin { quorum_members, .. }) => {
+                Some(quorum_members.iter().map(|m| m.pubkey).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let seated: Vec<_> = quorum_members.iter().map(|m| m.pubkey).collect();
+    let id = history.first().map(|u| hex::encode(u.ledger_id)).unwrap_or_default();
+    let custodian = history.iter().find(|u| u.sequence_number == seq)?.operator_id;
+    deposits_core::seat_consent::acquisition_seat_refusal(&custodian, &former, &seated, |m| {
+        stage_consented(history, &id, m, Some(seq), true)
+    })
 }

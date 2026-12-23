@@ -3361,94 +3361,84 @@ async fn run_a_winner_that_staged_its_own_keys() {
             .map(|m| m.pk().to_string()[..10].to_string())
             .collect::<Vec<_>>()
     );
-    let got = w.settle(8).await;
-    if let Some(plan) = w.w.node.load_acquisition(&w.id) {
-        let keys: Vec<String> = plan
-            .vault
-            .keys()
-            .unwrap_or_default()
-            .iter()
-            .map(|k| k.to_string()[..10].to_string())
-            .collect();
-        println!("RUN the winner's plan funds a vault for {keys:?}");
-    }
-    println!(
-        "RUN the claim is spent by {:?}",
-        w.net.chain.spender(w.claim).map(|t| t.compute_txid())
-    );
-    if let (Err(_), Some(tx)) = (&got, w.net.chain.spender(w.claim)) {
+    let mut got = w.settle(8).await;
+    if got.is_err() {
         in_step(&w).await;
-        let op = drafted(
-            &w,
-            OutPoint::new(tx.compute_txid(), 0),
-            tx.output[0].value.to_sat(),
-        );
-        println!(
-            "RUN a former member asked to cosign that QuorumBegin: {:?}",
-            cosign_refusal(&w, &op).await
-        );
-        // the members caught up: the winner's own rotation again
-        match w.settle(4).await {
-            Ok(qb) => {
-                let (_, _, _, members) = w.vault_of(&qb);
-                println!(
-                    "RUN then the winner's QuorumBegin seats {:?}",
-                    members
-                        .iter()
-                        .map(|m| m.to_string()[..10].to_string())
-                        .collect::<Vec<_>>()
-                );
-                let held = w.w.ledger(&w.id).history;
-                let all = w.w.node.handler.complete_history(&w.id, held);
-                if let Some(u) = all.iter().rev().find(|u| {
-                    matches!(
-                        LedgerOperation::tlv_decode(&u.message),
-                        Ok(LedgerOperation::QuorumBegin { .. })
-                    )
-                }) {
-                    println!(
-                        "RUN cosigned by {:?}",
-                        u.cosignatures
-                            .iter()
-                            .map(|c| c.cosigner_pubkey.to_string()[..10].to_string())
-                            .collect::<Vec<_>>()
-                    );
-                }
-            }
-            Err(e) => println!("RUN still no QuorumBegin: {e}"),
-        }
+        got = w.settle(4).await;
     }
-    match &got {
-        Ok(qb) => {
-            let (_, _, _, members) = w.vault_of(qb);
-            let names: Vec<String> = members
-                .iter()
-                .map(|m| m.to_string()[..10].to_string())
-                .collect();
-            println!("RUN the winner's QuorumBegin seats {names:?}");
-            println!(
-                "RUN former members: {:?}",
-                w.ms.iter()
-                    .map(|m| m.pk().to_string()[..10].to_string())
-                    .collect::<Vec<_>>()
-            );
-            let held = w.w.ledger(&w.id).history;
-            let all = w.w.node.handler.complete_history(&w.id, held);
-            if let Some(u) = all.iter().rev().find(|u| {
-                matches!(
-                    LedgerOperation::tlv_decode(&u.message),
-                    Ok(LedgerOperation::QuorumBegin { .. })
-                )
-            }) {
-                println!(
-                    "RUN cosigned by {:?}",
-                    u.cosignatures
-                        .iter()
-                        .map(|c| c.cosigner_pubkey.to_string()[..10].to_string())
-                        .collect::<Vec<_>>()
-                );
-            }
-        }
-        Err(e) => println!("RUN no QuorumBegin: {e}"),
+    let qb = got.expect("the winner's rotation completes over its former members");
+    let held = w.w.ledger(&w.id).history;
+    let all = w.w.node.handler.complete_history(&w.id, held);
+    let (_, _, _, members) = w.vault_of(&qb);
+    let former: Vec<_> = w.ms.iter().map(|m| m.pk()).collect();
+    // DEP-06 §Phase 4, "Whom it seats" (node behaviour): only the fork point's quorum and those whose
+    // own consent it collected and verified. Before the fix it seated 0373d4811e, never asked.
+    // Read here, not through the node's own `stage_consented`: the latest stage of each seat, by
+    // the core check alone.
+    let verified = |m: &PublicKey| {
+        all.iter().rev().find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+            Ok(LedgerOperation::QuorumAddMember {
+                quorum_member,
+                quorum_member_signature,
+                member_response,
+                member_signature,
+                ..
+            }) if quorum_member == *m => Some(deposits_core::seat_consent::seat_consented(
+                &u.operator_id,
+                &w.id,
+                m,
+                &quorum_member_signature,
+                member_response.as_deref(),
+                member_signature.as_ref(),
+                false,
+            )),
+            _ => None,
+        }) == Some(true)
+    };
+    println!(
+        "RUN the winner's QuorumBegin seats {:?}",
+        members.iter().map(|m| m.to_string()[..10].to_string()).collect::<Vec<_>>()
+    );
+    for m in &members {
+        assert!(
+            former.iter().any(|f| f.x_only_public_key().0 == m.x_only_public_key().0) || verified(m),
+            "the winner seated {m}, of neither its former quorum nor a consent it verified"
+        );
     }
+    let flipped_me = flipped(me.public_key());
+    assert!(!members.contains(&flipped_me), "the winner seated its own twin");
+    // The cosigning side: the chain before that QuorumBegin, and one seating the key the winner
+    // staged for itself, is refused before its vault is read; the one it recorded is not.
+    let at = all
+        .iter()
+        .rposition(|u| LedgerOperation::tlv_decode(&u.message).ok().as_ref() == Some(&qb))
+        .unwrap_or(all.len());
+    let before = &all[..at];
+    let (_, seq) = super::acquisition_checks::open_acquire(before).expect("an open acquire");
+    let LedgerOperation::QuorumBegin { mut quorum_members, .. } = qb.clone() else {
+        panic!("not a QuorumBegin")
+    };
+    assert_eq!(super::acquisition_checks::acquired_begin_seat_refusal(before, seq, &qb.clone()), None);
+    quorum_members.pop();
+    quorum_members.push(QuorumMemberRef::new(flipped_me, String::new()));
+    let mut forged = qb.clone();
+    if let LedgerOperation::QuorumBegin { quorum_members: q, .. } = &mut forged {
+        *q = quorum_members;
+    }
+    let state = w.ms[0].ledger(&w.id).state;
+    // the winner sat in the quorum at the fork point, so its twin passes by x-only key: it never
+    // seats itself
+    let why = w.ms[0].node.check_new_vault(&forged, &state, before).unwrap_err();
+    assert!(why.contains("the custodian's own key"), "{why}");
+    // and a stranger the winner staged with no consent of its own
+    let mut forged = qb.clone();
+    if let LedgerOperation::QuorumBegin { quorum_members: q, .. } = &mut forged {
+        q.pop();
+        q.push(QuorumMemberRef::new(s2.public_key(), String::new()));
+    }
+    let consented =
+        super::acquisition_checks::stage_consented(before, &w.id, &s2.public_key(), Some(seq), true);
+    println!("RUN the stranger {} consented on the chain: {consented}", &s2.public_key().to_string()[..10]);
+    let why = w.ms[0].node.check_new_vault(&forged, &state, before).err().unwrap_or_default();
+    assert_eq!(why.contains("not of the quorum at the fork point"), !consented, "{why}");
 }
