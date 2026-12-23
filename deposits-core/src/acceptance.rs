@@ -237,8 +237,11 @@ fn named_key_forms(updates: &[SignedLedgerUpdate]) -> std::collections::HashSet<
         .collect();
     let mut named: HashSet<PublicKey> = HashSet::new();
     for (u, o) in updates.iter().zip(&ops) {
-        if let (0, Some(LedgerOperation::LedgerOpen { operator_id, .. })) = (u.sequence_number, o) {
-            if *operator_id == u.operator_id {
+        // only the LedgerOpen the ledger's id derives from: a stranger's own, under the id, names
+        // itself but derives nothing (review 2026-12-23: its QuorumAddMembers then named every
+        // key's flipped form, and those copies stood in for the updates)
+        if let (0, Some(LedgerOperation::LedgerOpen { .. })) = (u.sequence_number, o) {
+            if deposits_protocol::fraud::update_opens_ledger(u, &u.ledger_id) {
                 named.insert(u.operator_id);
             }
         }
