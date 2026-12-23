@@ -962,3 +962,61 @@ async fn the_update_signed_and_never_kept_is_completed_after_a_restart_a_block_l
         }
     }
 }
+
+/// What the signing draft costs: 500 updates an operator signs alone (no quorum), end to end
+/// through its requests, with the draft and without, two runs each. Run alone, with TMPDIR on
+/// the disk to be measured:
+/// `TMPDIR=/mnt/lisp/... cargo test -p deposits-node --lib measure_the_signing_draft -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn measure_the_signing_draft() {
+    for off in [true, false, true, false] {
+        super::write_ahead::DRAFTS_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+        let net = super::test_net::TestNet::new(100).await;
+        let mut op = net.node(1).await;
+        let c = Chain::open(&op.kp, "bcrt1qopen", 1_000_000_000, 1_000_000_000);
+        op.hold(&c);
+        op.start().await;
+        let id = hex::encode(c.id);
+        for u in &op.ledger(&id).history {
+            op.node.nostr.broadcast_ledger_update_at(u, None).await.unwrap();
+        }
+        let r = remove(&net, &op, &id, 0, 30).await;
+        assert!(r.0, "{}", r.1);
+        let t = std::time::Instant::now();
+        for n in 0..500u32 {
+            let r = remove(&net, &op, &id, 1 + (n % 190) as u8, 30).await;
+            assert!(r.0, "{}", r.1);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / 500.0;
+        assert_eq!(op.ledger(&id).state.sequence, 501);
+        eprintln!(
+            "MEASURED 500 operator updates, the draft {}: {ms:.1} ms an update, in {}",
+            if off { "off" } else { "kept" },
+            op.node.handler.data_dir.display()
+        );
+    }
+    super::write_ahead::DRAFTS_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The draft's write alone: 500 of them (file, fsync, rename, directory fsync), on TMPDIR's disk.
+#[test]
+#[ignore = "a measurement"]
+fn measure_the_draft_write_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let kp = kp(1);
+    let c = Chain::open(&kp, "bcrt1qopen", 1, 1);
+    let u = c.updates[0].clone();
+    let id = hex::encode(c.id);
+    for run in 0..2 {
+        let t = std::time::Instant::now();
+        for _ in 0..500 {
+            super::write_ahead::write_draft(dir.path(), &id, &u).unwrap();
+        }
+        eprintln!(
+            "MEASURED the draft's write alone, run {run}: {:.2} ms each, in {}",
+            t.elapsed().as_secs_f64() * 1000.0 / 500.0,
+            dir.path().display()
+        );
+    }
+}

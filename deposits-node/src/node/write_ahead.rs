@@ -49,6 +49,10 @@ fn journal_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("signed")
 }
 
+/// Only for the measurement of what the draft costs (`operator_restore_tests`, ignored test).
+#[cfg(test)]
+pub(crate) static DRAFTS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn drafts_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("signing_drafts")
 }
@@ -65,6 +69,10 @@ pub(crate) fn draft_path(data_dir: &Path, ledger_id: &str) -> PathBuf {
 /// and is refused for good; this one is what the mark names, and is completed
 /// (`DepositsHandler::complete_signed_draft`). One file a ledger: the next draft replaces it.
 pub(crate) fn write_draft(data_dir: &Path, ledger_id: &str, draft: &SignedLedgerUpdate) -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if DRAFTS_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(draft_path(data_dir, ledger_id));
+    }
     write_durable(&drafts_dir(data_dir), &format!("{ledger_id}.json"), draft, true)
 }
 
