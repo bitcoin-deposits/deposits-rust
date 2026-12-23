@@ -2184,47 +2184,62 @@ async fn the_same_send_run_again_after_a_lost_answer_is_one_payment() {
     answers.store(2, Relaxed);
     // How near its timeout is goes by the chain, not by the ledger's newest update (review, 2026-12-22): with
     // no height said, or one within 6 blocks of it, the secret is not given.
-    let secrets_before = of("transfer_complete").len();
-    // The operator's advertisement, really signed, saying a block far from the timeout: made two hours ago, then
-    // just now. A relay that serves an old one told an old block, and the wallet went on with 2 blocks left
-    // (review, 2026-12-22): an advertisement counts only within the hour, and never over the operator's answer.
-    let ad = |at: u64| {
+    // The operator's advertisement, really signed, made `age` seconds ago, saying `block`. A relay that served an old
+    // one told an old block, and the wallet went on with 2 blocks left (review, 2026-12-22): an advertisement counts
+    // only within 20 minutes, never over the operator's answer, and with 12 blocks to spare, not 6 (ruled,
+    // coordinator, 2026-12-22). A relay keeps an operator's newest advertisement only: they go oldest first.
+    let ad = |age: u64, block: u64| {
         let content = serde_json::json!({
             "ledger_id": lid, "operator_pubkey": kp(OP).public_key().to_string(),
             "reserves_address": "", "annual_fee_bps": 0, "deposit_fee_bps": 0, "withdrawal_fee_bps": 0,
             "invoice_fee_bps": 0, "fee_period_blocks": 0, "min_deposit_msats": 0, "max_deposit_msats": 0,
-            "reserves_amount_msats": 0, "network": "regtest", "current_block": timeout - 100,
+            "reserves_amount_msats": 0, "network": "regtest", "current_block": block,
         });
         EventBuilder::new(Kind::Custom(crate::nostr::KIND_LEDGER_ADVERTISE), content.to_string())
             .tag(Tag::identifier(lid.clone()))
             .tag(Tag::parse(["n", "regtest"]).unwrap())
             .tag(Tag::parse(["o", &kp(OP).public_key().to_string()]).unwrap())
-            .custom_created_at(at.into())
+            .custom_created_at((nostr_sdk::Timestamp::now().as_u64() - age).into())
             .sign_with_keys(&Keys::new(kp(OP).secret_key().into()))
             .unwrap()
     };
     let relay = Client::new(Keys::generate());
     relay.add_relay(&net.relay).await.unwrap();
     relay.connect().await;
-    let now = nostr_sdk::Timestamp::now().as_u64();
-    relay.send_event(ad(now - 7200)).await.unwrap();
-    for (height, why, fresh) in
-        [(0, "no height, an advertisement two hours old", false), (timeout - 2, "two blocks left, a fresh advertisement older", true)]
-    {
-        if fresh {
-            relay.send_event(ad(now)).await.unwrap();
-        }
-        *word.lock().unwrap() = at(height);
-        pause(1100).await;
-        assert!(!run_of("6", &[]), "{why}");
-        pause(300).await;
-        assert_eq!(of("transfer_complete").len(), secrets_before, "{why}: the secret was given");
-    }
-    *word.lock().unwrap() = at(timeout - 7);
-    pause(1100).await;
+    let said_of = |sats: &str| {
+        let args = ["a", sats, "--to", &to, "--seed", &seed, "--network", "regtest", "--data-dir",
+            dir.path().to_str().unwrap(), "--relay", &net.relay];
+        let args = serde_json::to_string(&args).unwrap();
+        let name = "wallet_verify_tests::the_same_send_run_again_after_a_lost_answer_is_one_payment";
+        let out = alone(name, &args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    // (the advertisement's age and block, if one is published; the operator's answer's block, 0 for none;
+    // whether it goes on; what the refusal names)
+    let cases: [(Option<(u64, u64)>, u64, bool, &str, &str); 8] = [
+        (None, 0, false, "cannot be told", "no height"),
+        (Some((7200, timeout - 100)), 0, false, "cannot be told", "an advertisement two hours old"),
+        (Some((1230, timeout - 100)), 0, false, "cannot be told", "an advertisement 20 minutes and a half old"),
+        (Some((1170, timeout - 13)), 0, true, "", "an advertisement 19 and a half minutes old, 13 blocks left by it"),
+        (Some((1, timeout - 12)), 0, false, "advertisement", "a fresh advertisement, 12 blocks left by it"),
+        (None, timeout - 2, false, "answer", "two blocks left by the operator's answer, a fresh advertisement older"),
+        (None, timeout - 6, false, "answer", "six blocks left by the operator's answer"),
+        (None, timeout - 7, true, "", "seven blocks left by the operator's answer"),
+    ];
     let locks_before = of("transfer_lock").len();
-    assert!(run_of("6", &[]), "it goes on");
-    pause(300).await;
+    for (advertised, answer, goes_on, names, why) in cases {
+        if let Some((age, block)) = advertised {
+            relay.send_event(ad(age, block)).await.unwrap();
+        }
+        *word.lock().unwrap() = at(answer);
+        pause(1100).await;
+        let secrets_before = of("transfer_complete").len();
+        let (went, said) = said_of("6");
+        assert_eq!(went, goes_on, "{why}: {said}");
+        assert!(said.contains(names), "{why}: {said}");
+        pause(300).await;
+        assert_eq!(of("transfer_complete").len(), secrets_before + usize::from(goes_on), "{why}: secrets given");
+    }
     assert_eq!(of("transfer_lock").len(), locks_before, "nothing more is locked");
     let last = of("transfer_complete").pop().unwrap();
     assert_eq!(last["transfer_id"], lock["transfer_id"], "the ledger's lock is the one revealed for");
