@@ -477,3 +477,120 @@ async fn answer_parties_vector() {
         }
     }
 }
+
+/// A ledger closed by `me`, one `DisputeEnter` of `member` on it, and another ledger of the same id
+/// with `n` entries of `other`'s: what a member re-sends in a long dispute (the arms exchange).
+fn entered_and_others(
+    me: &bitcoin::secp256k1::Keypair,
+    member: &bitcoin::secp256k1::Keypair,
+    other: &bitcoin::secp256k1::Keypair,
+    n: usize,
+) -> (Chain, Chain) {
+    use deposits_core::messages::LedgerOperation;
+    let enter = || LedgerOperation::DisputeEnter {
+        last_valid_sequence: 0,
+        anchor_block_hash: None,
+        anchor_block_height: None,
+        fraud_proof: None,
+        reason: "quorum_expired".into(),
+        fraud_proof_hash: None,
+    };
+    let mut c = Chain::open(me, "bcrt1qlapse", 0, 0);
+    c.push(me, LedgerOperation::LedgerClose, 100, &[]);
+    c.push(member, enter(), 100, &[]);
+    let mut theirs = Chain::open(me, "bcrt1qlapse", 0, 0);
+    theirs.push(me, LedgerOperation::LedgerClose, 100, &[]);
+    for _ in 0..n {
+        theirs.push(other, enter(), 100, &[]);
+    }
+    (c, theirs)
+}
+
+/// Review 2026-12-22 (`review_re_sent_arms_hide_the_senders_own_entry`): what a member re-sends of
+/// another's under its own key (the arms exchange) was tagged as its own acts, and a judge that asks
+/// for a member's newest 64 found only the re-sent: "102 acts, 0 the member's own". A re-sent update
+/// is labelled apart (DEP-03 §"When builder and voter hold different arms"), and a read by author is of
+/// that author's own acts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn re_sent_arms_hide_no_senders_own_entry() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    let mut net = TestNet::new(100).await;
+    let (me, other) = (net.node(10).await.kp, net.node(13).await.kp);
+    net.relay = spawn_slow_relay(Vec::new(), RATE).await;
+    let member = net.node(12).await;
+    let (c, theirs) = entered_and_others(&me, &member.kp, &other, 300);
+    let id = hex::encode(c.id);
+    assert_eq!(id, hex::encode(theirs.id), "one ledger");
+    // a stranger's 500 small events under the tag, newer than any of the dispute's
+    let stranger = Keys::generate();
+    let junk: Vec<Event> = (0..500u64)
+        .map(|i| {
+            EventBuilder::new(Kind::Custom(9100), format!("{i}"))
+                .tag(Tag::parse(["d", &id[..16]]).unwrap())
+                .tag(Tag::parse(["t", "54"]).unwrap())
+                .custom_created_at((3_000 + i).into())
+                .sign_with_keys(&stranger)
+                .unwrap()
+        })
+        .collect();
+    let close = EventBuilder::new(Kind::Custom(9100), STANDARD.encode(c.updates[1].tlv_encode()))
+        .tag(Tag::parse(["d", &id[..16]]).unwrap())
+        .tag(Tag::parse(["n", "1"]).unwrap())
+        .tag(Tag::parse(["t", "1"]).unwrap())
+        .custom_created_at(1_000u64.into())
+        .sign_with_keys(&Keys::new(me.secret_key().into()))
+        .unwrap();
+    super::test_net::give(&net.relay, vec![close]);
+    super::test_net::give(&net.relay, junk);
+    // the member's own entry, then the 300 of another's it re-sends, as the exchange sends them
+    member.node.nostr.broadcast_ledger_update_at(&c.updates[2], Some(1_001)).await.unwrap();
+    for u in &theirs.updates[2..] {
+        member.node.nostr.broadcast_update_of_another(u).await.unwrap();
+    }
+    let k = Keys::new(member.kp.secret_key().into()).public_key();
+    let reader = net.node(11).await;
+    let mut held = 0;
+    for _ in 0..50 {
+        held = reader.node.nostr.client().fetch_events(vec![Filter::new().author(k)], Some(std::time::Duration::from_secs(5))).await.unwrap().len();
+        if held > 300 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(held, 301, "the relay holds the member's entry and its 300 re-sent");
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k.to_bytes()]).await;
+    let acts = acts.expect("the member's own acts are read to their end");
+    let own = acts.iter().filter(|u| u.operator_id == member.pk()).count();
+    let others = acts.iter().filter(|u| u.operator_id == other.public_key()).count();
+    assert_eq!(own, 1, "the member's own DisputeEnter is read: {own} of its own, {others} re-sent");
+}
+
+/// What a member publishes as its own acts past the newest 64 a judge reads of it, re-sent copies of
+/// another's tagged as its own (an old build's re-send, or a hostile member's), leaves the judge no
+/// answer: never "it sat the dispute out".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_acts_read_cut_short_are_no_answer() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    let mut net = TestNet::new(100).await;
+    let (me, member, other) = (net.node(10).await.kp, net.node(12).await.kp, net.node(13).await.kp);
+    let (c, theirs) = entered_and_others(&me, &member, &other, 70);
+    let id = hex::encode(c.id);
+    let as_event = |by: &bitcoin::secp256k1::Keypair, u: &deposits_core::SignedLedgerUpdate, t: &str, at: u64| {
+        EventBuilder::new(Kind::Custom(9100), STANDARD.encode(u.tlv_encode()))
+            .tag(Tag::parse(["d", &id[..16]]).unwrap())
+            .tag(Tag::parse(["n", &u.sequence_number.to_string()]).unwrap())
+            .tag(Tag::parse(["t", t]).unwrap())
+            .custom_created_at(at.into())
+            .sign_with_keys(&Keys::new(by.secret_key().into()))
+            .unwrap()
+    };
+    let mut held = vec![as_event(&me, &c.updates[1], "1", 1_000), as_event(&member, &c.updates[2], "54", 1_001)];
+    held.extend(theirs.updates[2..].iter().enumerate().map(|(i, u)| as_event(&member, u, "54", 2_000 + i as u64)));
+    net.relay = spawn_slow_relay(held, RATE).await;
+    let reader = net.node(11).await;
+    let k = Keys::new(member.secret_key().into()).public_key();
+    let acts = reader.node.nostr.fetch_dispute_acts(&id, &[k.to_bytes()]).await;
+    assert!(acts.is_err(), "70 newer than its entry under its key: no answer, not {:?} acts", acts.map(|a| a.len()));
+}
