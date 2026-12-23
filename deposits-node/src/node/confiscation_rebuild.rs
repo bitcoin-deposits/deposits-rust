@@ -1980,6 +1980,39 @@ mod tests {
         authorised_confiscation_cases(text, 1);
     }
 
+    /// The middle form's accused set is decided by WHOSE entries count: the manifest's armers'. A
+    /// party is its x-only key (DEP-02), so an armer named in the other parity form is the same armer
+    /// and the view must not change. Today both programs compare full keys (the parity family);
+    /// fixed when `judge-undecodable` lands (`acceptance::same_party`, cl `nd::same-party-p`).
+    #[test]
+    #[ignore = "waiting: judge-undecodable's same_party (armers compared by full key)"]
+    fn a_manifest_naming_an_armer_in_the_other_parity_judges_the_same() {
+        let text = include_str!("../../tests/vectors/confiscation_late_accused.txt");
+        let flip = |k: &str| match &k[..2] {
+            "02" => format!("03{}", &k[2..]),
+            "03" => format!("02{}", &k[2..]),
+            _ => k.to_string(),
+        };
+        let other: String = (text.lines())
+            .map(|l| match l.strip_prefix("arms ") {
+                Some(rest) => {
+                    let (case, arms) = rest.split_once(' ').unwrap();
+                    let arms: Vec<String> = (arms.split(','))
+                        .map(|a| {
+                            let (k, tail) = a.split_once(':').unwrap();
+                            format!("{}:{tail}", flip(k))
+                        })
+                        .collect();
+                    format!("arms {case} {}", arms.join(","))
+                }
+                None => l.to_string(),
+            })
+            .map(|l| l + "\n")
+            .collect();
+        assert_ne!(other, text, "the manifest names its armers in the other form");
+        authorised_confiscation_cases(&other, 1);
+    }
+
     /// A stranger's entry on a proof about a ledger nobody holds (DEP-03 "Only a member's entry
     /// counts"): no judge has a verdict on it, ever, and every verdict on the confiscation holds.
     #[test]
