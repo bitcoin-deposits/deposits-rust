@@ -1513,6 +1513,7 @@ impl Node {
                 operator_ledger_id_bytes,
                 sequence_number,
                 member_ledger_hash,
+                deposits_signer_api::restage_digest(&cosign_data),
             ),
             &hash,
         ) {

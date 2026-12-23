@@ -712,3 +712,90 @@ async fn a_refund_is_refused_unless_the_reserves_are_seen_empty() {
     assert!(judge(addr(&kp(5)).to_string()).is_err());
     assert!(judge("not an address".into()).is_err());
 }
+
+/// Decision 57: an operator asks for one draft and its re-stage (the same update re-dated) and for
+/// a draft of another operation at that sequence, then signs what it got. In-process, every member
+/// cosigns all three; behind deposits-signer, each cosigns the draft and its re-stage (the same
+/// restage digest) and refuses the other operation. Either way the Equivocation the operator can
+/// build convicts it alone. (The adversarial review's double cosign, 2026-12-22, made a test.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_stage_is_cosigned_again_and_its_equivocation_convicts_the_operator_alone() {
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    use deposits_core::fraud::{verify_equivocation, FraudEvidence, FraudProof, FraudProofType};
+    use deposits_core::types::CosignEntry;
+    use deposits_core::TlvEncode;
+    for signers in [false, true] {
+        let q = Quorum::with(signers).await;
+        let ledger = q.op.ledger(&q.id);
+        let tip = q.net.chain.tip();
+        let op = |seed| ledger.state.fill_balance_commitments_at(super::super::batch_rules_tests::open(seed), tip);
+        let draft = |o, h: u32| {
+            let mut c = Chain {
+                id: ledger.history[0].ledger_id,
+                opener: ledger.operator_key(),
+                reserves: String::new(),
+                updates: ledger.history.clone(),
+            };
+            c.push(&q.op.kp, o, h, &[]);
+            c.updates.last().unwrap().clone()
+        };
+        let (mut d1, mut d2, mut d3) = (draft(op(77), tip - 1), draft(op(77), tip), draft(op(78), tip));
+        let opx = hex::encode(q.op.kp.x_only_public_key().0.serialize());
+        let mut signed = Vec::new();
+        for (name, d) in [("d1", &mut d1), ("d2", &mut d2), ("d3", &mut d3)] {
+            let params = serde_json::json!({
+                "sequence_number": d.sequence_number,
+                "cosign_data_hex": hex::encode(d.cosign_data()),
+                "content_hash_hex": hex::encode(d.content_hash),
+                "message_type": d.message_type,
+            });
+            for (i, m) in q.ms.iter().enumerate() {
+                let request = LedgerRequest {
+                    action: "cosign_update".into(),
+                    ledger_id: q.id.clone(),
+                    params: params.clone(),
+                    event_id: format!("{:02x}{}", i, name).repeat(16)[..64].to_string(),
+                    sender: opx.clone(),
+                    timestamp: now(),
+                    gift_wrap_sender: None,
+                    subkey_account: None,
+                    subkey_attestation: None,
+                    addressee: None,
+                };
+                let (ok, res, why) = m.node.process_cosign_request(&request).await;
+                signed.push((name, ok, why));
+                if let (true, Some(r)) = (ok, res) {
+                    let v: serde_json::Value = serde_json::from_str(&r).unwrap();
+                    let h = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+                    d.cosignatures.push(CosignEntry {
+                        cosigner_pubkey: m.kp.public_key(),
+                        cosign_signature: h("cosign_signature_hex").try_into().unwrap(),
+                        member_ledger_hash: h("member_ledger_hash_hex").try_into().unwrap(),
+                    });
+                }
+            }
+            d.operator_signature = Secp256k1::new()
+                .sign_schnorr_no_aux_rand(&Message::from_digest(d.operator_digest()), &q.op.kp)
+                .serialize();
+            d.content_hash = d.compute_hash();
+        }
+        let n = q.ms.len();
+        let count = |which| signed.iter().filter(|(w, ok, _)| *w == which && *ok).count();
+        assert_eq!((count("d1"), count("d2")), (n, n), "signers={signers}: the draft and its re-stage: {signed:?}");
+        assert_eq!(count("d3"), if signers { 0 } else { n }, "signers={signers}: another operation: {signed:?}");
+        for other in [&d2, &d3] {
+            let proof = FraudProof {
+                proof_type: FraudProofType::Equivocation,
+                accused: hex::encode(q.op.kp.public_key().serialize()),
+                ledger_id: q.id.clone(),
+                evidence: FraudEvidence::Equivocation {
+                    sequence: d1.sequence_number,
+                    update_a_hex: hex::encode(d1.tlv_encode()),
+                    update_b_hex: hex::encode(other.tlv_encode()),
+                },
+            };
+            assert_eq!(verify_equivocation(&proof, &ledger.history), Ok(()));
+            assert_eq!(proof.accused_keys(), vec![q.op.kp.x_only_public_key().0], "signers={signers}");
+        }
+    }
+}

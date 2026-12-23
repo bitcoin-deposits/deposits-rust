@@ -63,6 +63,10 @@ pub(crate) struct SeqState {
     /// `operator_ledger_id (hex) → max seq we've ever cosigned for it`.
     #[serde(default)]
     cosigner: HashMap<String, u64>,
+    /// `operator_ledger_id (hex) → restage digest (hex) of the draft cosigned at that max seq`:
+    /// a re-stage of it (the same digest) is signed again; nothing else at that seq is.
+    #[serde(default)]
+    cosigner_restage: HashMap<String, String>,
 }
 
 pub struct SeqPolicy {
@@ -121,10 +125,20 @@ impl SeqPolicy {
             SigRole::CosignUpdate {
                 operator_ledger_id,
                 seq,
+                restage_digest,
                 ..
             } => {
                 let key = hex::encode(operator_ledger_id);
+                let digest = (*restage_digest != [0u8; 32]).then(|| hex::encode(restage_digest));
                 if let Some(&prev) = guard.cosigner.get(&key) {
+                    // decision 57: the draft cosigned at `prev`, re-dated, is the same statement;
+                    // every other update at a sequence already cosigned is refused
+                    let restage = *seq == prev
+                        && digest.is_some()
+                        && guard.cosigner_restage.get(&key) == digest.as_ref();
+                    if restage {
+                        return Ok(());
+                    }
                     if *seq <= prev {
                         return Err(PolicyError::SeqRegression {
                             role: "cosigner",
@@ -134,6 +148,10 @@ impl SeqPolicy {
                         });
                     }
                 }
+                match digest {
+                    Some(d) => guard.cosigner_restage.insert(key.clone(), d),
+                    None => guard.cosigner_restage.remove(&key),
+                };
                 guard.cosigner.insert(key, *seq);
                 self.persist_unlocked(&guard)
             }
@@ -273,6 +291,7 @@ mod tests {
             operator_ledger_id: lid,
             seq: 1,
             member_ledger_hash: [0; 32],
+            restage_digest: [0; 32],
         })
         .unwrap();
         // But cosigning at seq=1 again *is* blocked.
@@ -281,6 +300,7 @@ mod tests {
                 operator_ledger_id: lid,
                 seq: 1,
                 member_ledger_hash: [0; 32],
+                restage_digest: [0; 32],
             })
             .unwrap_err();
         assert!(matches!(dup, PolicyError::SeqRegression { .. }));
@@ -354,4 +374,34 @@ mod tests {
 
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn a_re_stage_of_the_draft_cosigned_is_signed_again_and_nothing_else() {
+        // decision 57: the same draft re-dated (the same restage digest) at the sequence last
+        // cosigned is signed again; another update there is not, nor one with no digest; a
+        // lower sequence never is; and it holds across a restart.
+        let path = tmpfile();
+        let lid = [0x44; 32];
+        let at = |seq, d: u8| SigRole::CosignUpdate {
+            operator_ledger_id: lid,
+            seq,
+            member_ledger_hash: [0; 32],
+            restage_digest: [d; 32],
+        };
+        {
+            let p = SeqPolicy::load(&path).unwrap();
+            p.check_and_record(&at(6, 1)).unwrap();
+            p.check_and_record(&at(6, 1)).unwrap();
+            assert!(p.check_and_record(&at(6, 2)).is_err(), "another update at 6");
+            assert!(p.check_and_record(&at(6, 0)).is_err(), "no digest: unknown");
+        }
+        let p = SeqPolicy::load(&path).unwrap();
+        p.check_and_record(&at(6, 1)).unwrap();
+        assert!(p.check_and_record(&at(6, 2)).is_err());
+        p.check_and_record(&at(7, 3)).unwrap();
+        assert!(p.check_and_record(&at(6, 1)).is_err(), "below the last cosigned");
+        p.check_and_record(&at(7, 3)).unwrap();
+        let _ = fs::remove_file(&path);
+    }
+
 }

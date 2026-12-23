@@ -61,13 +61,18 @@ pub enum SigRole {
     /// We are signing a cosignature on *another operator's* ledger at `seq`,
     /// committing to our own ledger head `member_ledger_hash`.
     ///
-    /// Anti-equivocation policy: refuse `seq <= last_cosign_seq[op_ledger_id]`,
-    /// and (later) refuse a `member_ledger_hash` that's older than our last
-    /// commitment.
+    /// Anti-equivocation policy: refuse `seq < last_cosign_seq[op_ledger_id]`, and refuse
+    /// `seq == last_cosign_seq` unless it is a re-stage of the draft cosigned there: the same
+    /// `restage_digest`, the same update but for its block height and hash (decision 57). Later:
+    /// refuse a `member_ledger_hash` that's older than our last commitment.
     CosignUpdate {
         operator_ledger_id: [u8; 32],
         seq: u64,
         member_ledger_hash: [u8; 32],
+        /// [`restage_digest`] of the cosign_data. All zero (a request from before it): unknown,
+        /// and a second signature at the sequence is refused as before.
+        #[serde(default)]
+        restage_digest: [u8; 32],
     },
 }
 
@@ -195,12 +200,14 @@ impl SignContext {
         operator_ledger_id: [u8; 32],
         seq: u64,
         member_ledger_hash: [u8; 32],
+        restage_digest: [u8; 32],
     ) -> Self {
         Self {
             role: SigRole::CosignUpdate {
                 operator_ledger_id,
                 seq,
                 member_ledger_hash,
+                restage_digest,
             },
             purpose: SigPurpose::Bip340Untagged,
             key: KeyPath::Operator,
@@ -387,4 +394,20 @@ impl Bip340Sig {
     pub fn as_bytes(&self) -> &[u8; 64] {
         &self.0
     }
+}
+
+/// What a re-stage keeps of a cosign draft (decision 57): SHA-256 over its DEP-02 `cosign_data`
+/// without `block_height` and `block_hash` (sequence, ledger id, previous hash, message). A
+/// re-stage re-dates an unsigned draft, so its digest is the draft's; any other update at that
+/// sequence differs. All zero when `cosign_data` is shorter than its header.
+pub fn restage_digest(cosign_data: &[u8]) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash};
+    // sequence 8, ledger id 32 | block height 4, block hash 32 | previous hash 32, length 4, message
+    if cosign_data.len() < 8 + 32 + 4 + 32 + 32 + 4 {
+        return [0; 32];
+    }
+    let mut kept = Vec::with_capacity(cosign_data.len() - 36);
+    kept.extend_from_slice(&cosign_data[..40]);
+    kept.extend_from_slice(&cosign_data[76..]);
+    sha256::Hash::hash(&kept).to_byte_array()
 }
