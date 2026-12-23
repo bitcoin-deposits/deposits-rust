@@ -798,7 +798,6 @@ impl Node {
             a.dedup();
             a
         };
-        let mut heard = true;
 
         let mut revealed: Vec<Vec<u8>> = Vec::new();
         let mut add = |p: Vec<u8>, revealed: &mut Vec<Vec<u8>>| {
@@ -808,9 +807,8 @@ impl Node {
         };
 
         // Durable Kind 9106 reveals.
-        let (reveals, finished) = self.nostr.read_custody_lottery_reveals(ledger_id, &authors).await;
-        heard &= finished;
-        for r in reveals {
+        let read = self.nostr.read_custody_lottery_reveals(ledger_id, &authors).await;
+        for r in read.reveals {
             if let Ok(p) = hex::decode(&r.preimage_hex) {
                 add(p, &mut revealed);
             }
@@ -828,14 +826,14 @@ impl Node {
             .kind(Kind::Custom(crate::nostr::KIND_LEDGER_REQUEST))
             .custom_tag(crate::nostr::TAG_LEDGER_REQ, [ledger_id])
             .limit(100);
-        let (events, finished) = crate::nostr::fetch_best_effort(
+        // Ephemeral requests, anyone's: a courtesy that can only add a preimage.
+        let (events, _) = crate::nostr::fetch_best_effort(
             self.nostr.fetch_client(),
             vec![reveal_filter],
             std::time::Duration::from_secs(5),
             3,
         )
         .await;
-        heard &= finished;
         {
             for event in events.iter() {
                 let is_lottery_reveal = event.tags.iter().any(|tag| {
@@ -868,20 +866,27 @@ impl Node {
             }
         }
 
-        // Every armer's reveal is in hand: whatever the tag-wide reads did, nothing is missing.
-        // Else one of them did not finish, and an absent reveal from it is no answer, not "not
-        // revealed" (a non-revealer, or anyone for it, can hold this off with one second of junk
-        // under the tag: decision 69).
+        // An armer whose reveal is not in hand, while everyone's read is not whole either: unheard
+        // if its read by name failed, or while older deposits-rust nodes' messaging-key reveals are
+        // honoured (`DEPOSITS_LEGACY_REVEALS`, on unless "0"; per ruleset on member-fill). Else it
+        // did not reveal: its read by name decides, and a stranger's burst under the tag holds
+        // nothing (the coordinator's rule, 2026-12-23; vectors/reveals_read.json on member-fill).
         use bitcoin::hashes::{hash160, Hash as _};
-        let missing = armed
+        let legacy = std::env::var("DEPOSITS_LEGACY_REVEALS").map_or(true, |v| v != "0");
+        let unheard: Vec<_> = armed
             .iter()
             .filter(|(_, c)| !revealed.iter().any(|r| hash160::Hash::hash(r).to_byte_array() == *c))
-            .count();
-        if missing > 0 && !heard {
+            .filter_map(|(k, _)| {
+                let k = nostr_sdk::PublicKey::from_slice(&k.x_only_public_key().0.serialize()).ok()?;
+                let cut = read.unheard.contains(&k);
+                (!read.everyone_whole && (cut || legacy)).then_some(k)
+            })
+            .collect();
+        if !unheard.is_empty() {
             return Err(format!(
-                "cannot tell who revealed in {}: {missing} armer(s) unrevealed and a tag-wide read \
-                 did not finish (unheard)",
-                &ledger_id[..16.min(ledger_id.len())]
+                "cannot tell who revealed in {}: {} armer(s) unrevealed and unheard",
+                &ledger_id[..16.min(ledger_id.len())],
+                unheard.len()
             ));
         }
         Ok(revealed)

@@ -25,7 +25,6 @@ const POOL_FETCH: &[&str] = &[
 /// (file under the workspace, enclosing fn, why a short read is harmless there)
 const ALLOWED: &[(&str, &str, &str)] = &[
     ("deposits-nostr/src/lib.rs", "publish_ledger_update_confirmed", "reads back what we sent: a miss is an error to the caller"),
-    ("deposits-nostr/src/lib.rs", "publish_subkey_list", "only our own previous date, to date the new one after it"),
     ("deposits-nostr/src/lib.rs", "fetch_recovery_agreements", "agreements are counted toward a threshold: a miss delays"),
     ("deposits-nostr/src/lib.rs", "delete_ledger_advertisement", "best effort by Nostr's nature; the `a` tag covers a miss"),
     ("deposits-nostr/src/lib.rs", "get_advertisement_timestamp", "our own ad's date, to date the next after it"),
@@ -170,11 +169,14 @@ fn every_pool_fetch_is_one_whose_short_read_is_harmless() {
 const MOVED: &[(&str, &str, &str, &str)] = &[
     ("deposits-nostr/src/lib.rs", "updates_held_by", "by author when `ours`",
      "our own read by our keys; of everyone's, a short page is an Err and the probe says nothing"),
-    ("deposits-nostr/src/lib.rs", "fetch_subkey_list", "by author (the account), whole",
+    ("deposits-nostr/src/lib.rs", "fetch_subkey_list", "by author (the account), replaceable: EOSE is all",
      "no answer, never \"no list\": the request waits (cut_read_tests::no_subkey_list_from_a_read_that_did_not_finish)"),
-    ("deposits-nostr/src/lib.rs", "read_custody_lottery_reveals", "each disputant by author, then everyone's best effort",
-     "whole once every armer's reveal is in hand; else an unfinished tag-wide read is no answer: a \
-      non-revealer, or anyone for it, holds the answer off with one second of junk (decision 69)"),
+    ("deposits-nostr/src/lib.rs", "publish_subkey_list", "our own previous list, by author, replaceable",
+     "unread: not published, so never dated into a tie (cut_read_tests::a_subkey_list_is_dated_past_the_previous_one)"),
+    ("deposits-nostr/src/lib.rs", "read_custody_lottery_reveals", "each disputant by name (operator key, and delegates its ads name); everyone's best effort",
+     "the read by name decides: a stranger's burst holds nothing; only an armer not in hand whose read by \
+      name failed, or (DEPOSITS_LEGACY_REVEALS, messaging-key reveals of older nodes) while everyone's \
+      read is not whole, is unheard (cut_read_tests::a_rust_reveal_is_read_by_its_disputants_name_below_a_flood)"),
     ("deposits-nostr/src/lib.rs", "fetch_rotation_txs", "best effort",
      "a rotation missed is a candidate not tried this pass; it is signed by the vault's keys and checked"),
     ("deposits-nostr/src/lib.rs", "fetch_ledger_ids_operated_by", "best effort",
@@ -195,7 +197,7 @@ const MOVED: &[(&str, &str, &str, &str)] = &[
     ("deposits-node/src/node/main_loop.rs", "catch_up_owned_ledger", "tag-wide, by time (author-scoped-reads)",
      "catch-up resumes next pass, as merge9"),
     ("deposits-node/src/node/dispute.rs", "fetch_uncredited_payment_proofs", "best effort (decision 69)",
-     "asked again 3 times, then taken as it came and logged: a flood can hide a depositor's proof from the arm"),
+     "read whole within 15 s, then taken as it came and logged: a flood can hide a depositor's proof from the arm"),
     ("deposits-node/src/node/dispute.rs", "fetch_fraud_proof_type_for_ledger", "best effort (decision 69)",
      "asked again, then taken as it came: the shape then rests on the evidence the dispute carries, \
       read by its members' keys; that read unfinished is no fault (the builder waits)"),

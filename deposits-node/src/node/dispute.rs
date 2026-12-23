@@ -2595,25 +2595,25 @@ impl Node {
                 return true;
             }
         }
-        // Once the ledger has changed hands a reveal of ours may be an earlier dispute's: only one
-        // of this dispute's preimage counts.
-        let this_dispute = (start > 0)
-            .then(|| self.own_lottery_preimage(ledger_id))
-            .map(|p| p.map(hex::encode));
+        // Our durable Kind 9106 reveal (the request below is ephemeral and a relay that drops
+        // ephemerals never returns it), read by our own names. Only ours counts: under our operator
+        // or delegate key, signed by us, of this dispute's preimage. Anyone can publish a 9106 that
+        // names us; one that counted stopped us revealing (the reviewer, 2026-12-23).
+        let Some(preimage) = self.own_lottery_preimage(ledger_id) else {
+            return false;
+        };
+        let this_dispute = (start > 0).then_some(());
+        let me = self.node_id;
+        let mut names: Vec<nostr_sdk::PublicKey> = Vec::new();
+        names.extend(nostr_sdk::PublicKey::from_slice(&me.x_only_public_key().0.serialize()).ok());
+        if let Some(d) = self.nostr.delegate_pubkey() {
+            names.extend(nostr_sdk::PublicKey::from_slice(&d.x_only_public_key().0.serialize()).ok());
+        }
         use nostr_sdk::{Filter, Kind, TagKind};
-        // Our durable Kind 9106 reveal (the request below is ephemeral and
-        // a relay that drops ephemerals never returns it).
-        let our_member = hex::encode(self.node_id.serialize());
-        if let Ok(reveals) = self.nostr.fetch_custody_lottery_reveals(ledger_id).await {
-            if reveals.iter().any(|r| {
-                r.member_pubkey == our_member
-                    && this_dispute.as_ref().is_none_or(|p| {
-                        p.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(&r.preimage_hex))
-                    })
-            }) {
-                self.revealed_ledgers.lock().unwrap().insert(dispute);
-                return true;
-            }
+        let (reveals, _) = self.nostr.read_custody_lottery_reveals_by(ledger_id, &names).await;
+        if reveals.iter().any(|r| r.is_own(&me, &names, ledger_id, &preimage)) {
+            self.revealed_ledgers.lock().unwrap().insert(dispute);
+            return true;
         }
         // The requests below do not say which dispute they were for.
         if this_dispute.is_some() {
