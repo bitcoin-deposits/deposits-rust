@@ -262,21 +262,11 @@ pub fn key_forms(
     key_forms_from(updates, &[])
 }
 
-/// [`key_forms`] for a read that need not hold the `LedgerOpen` (a window, a catch-up from a
-/// mark): `seed`, the keys the reader's own state seats ([`seated_keys`]), are known first and keep
-/// their forms; the window adds only what they and the id's `LedgerOpen`, where present, seat. A
-/// whole read and a windowed one so restore alike.
-pub fn key_forms_from(
-    updates: &[SignedLedgerUpdate],
-    seed: &[PublicKey],
-) -> std::collections::HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey> {
-    use std::collections::{HashMap, HashSet};
-    let x = |k: &PublicKey| k.x_only_public_key().0;
-    let mut forms: HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey> = HashMap::new();
-    // the LedgerOpen whose fields derive the id, by its signer as a party: a copy with the header's
-    // parity byte flipped is that LedgerOpen (a relay holding only the copy of a 03 opener's lost
-    // the origin); its form is the operator_id inside the hash
-    let open = crate::custody::origin_of(updates).or_else(|| {
+/// The opener of the ledger `updates` belong to, in the form its `LedgerOpen` names, where the set
+/// holds that `LedgerOpen` (or its parity copy); `None` for a part of a ledger read without it.
+pub fn opener(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
+    use deposits_protocol::tlv::TlvDecode;
+    crate::custody::origin_of(updates).or_else(|| {
         updates
             .iter()
             .filter(|u| u.sequence_number == 0)
@@ -291,7 +281,24 @@ pub fn key_forms_from(
                 }
                 _ => None,
             })
-    });
+    })
+}
+
+/// [`key_forms`] for a read that need not hold the `LedgerOpen` (a window, a catch-up from a
+/// mark): `seed`, the keys the reader's own state seats ([`seated_keys`]), are known first and keep
+/// their forms; the window adds only what they and the id's `LedgerOpen`, where present, seat. A
+/// whole read and a windowed one so restore alike.
+pub fn key_forms_from(
+    updates: &[SignedLedgerUpdate],
+    seed: &[PublicKey],
+) -> std::collections::HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey> {
+    use std::collections::{HashMap, HashSet};
+    let x = |k: &PublicKey| k.x_only_public_key().0;
+    let mut forms: HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey> = HashMap::new();
+    // the LedgerOpen whose fields derive the id, by its signer as a party: a copy with the header's
+    // parity byte flipped is that LedgerOpen (a relay holding only the copy of a 03 opener's lost
+    // the origin); its form is the operator_id inside the hash
+    let open = opener(updates);
     let mut roots: Vec<PublicKey> = Vec::new();
     if let Some(o) = open {
         roots.push(o);
@@ -351,19 +358,29 @@ pub fn key_forms_from(
     forms
 }
 
-/// `u` with each header key in its party's one form: the form `forms` gives its x, else the even
-/// one. The operator key is under no hash; a cosigner key only through the cosignatures' order, so
+/// `u` with each header key in its party's one form: the form `forms` gives its x, else (`whole`)
+/// the even one. The operator key is under no hash; a cosigner key only through the cosignatures' order, so
 /// those are restored only where that order stays as it is. Mirrors cl-deposits' `restored-update`.
 pub fn restored_update(
     u: SignedLedgerUpdate,
     forms: &std::collections::HashMap<bitcoin::secp256k1::XOnlyPublicKey, PublicKey>,
+    whole: bool,
 ) -> SignedLedgerUpdate {
+    // `whole`: the set the forms were read from holds its `LedgerOpen`. Only then is a key nobody
+    // names even; in a part of a ledger (a window, a page, one update) it stays as it is written,
+    // until a reading that holds the `LedgerOpen` restores it. Evened in a part, an odd-keyed
+    // opener's updates 1.. were rewritten to a key the ledger does not seat and fell off its
+    // custody (recorded ledger 2fea4c6b8c2082dc, 2026-12-23; cl-deposits `restored-update`
+    // `:unnamed`).
     let form = |k: &PublicKey| {
         let x = k.x_only_public_key().0;
-        forms
-            .get(&x)
-            .copied()
-            .unwrap_or_else(|| x.public_key(bitcoin::secp256k1::Parity::Even))
+        forms.get(&x).copied().unwrap_or_else(|| {
+            if whole {
+                x.public_key(bitcoin::secp256k1::Parity::Even)
+            } else {
+                *k
+            }
+        })
     };
     let mut u = u;
     u.operator_id = form(&u.operator_id);
@@ -407,10 +424,11 @@ pub fn one_per_update_from(
     seed: &[PublicKey],
 ) -> Vec<SignedLedgerUpdate> {
     let forms = key_forms_from(&updates, seed);
+    let whole = opener(&updates).is_some();
     let mut seen = std::collections::HashSet::new();
     updates
         .into_iter()
-        .map(|u| restored_update(u, &forms))
+        .map(|u| restored_update(u, &forms, whole))
         .filter(|u| seen.insert(deposits_protocol::tlv::TlvEncode::tlv_encode(u)))
         .collect()
 }

@@ -98,7 +98,9 @@ fn enter_lvs(u: &SignedLedgerUpdate) -> Option<u64> {
 /// vector `reader_poison.json`). The signature is not asked for here: a copy of that
 /// `LedgerOpen` with a forged one names the same operator.
 pub(crate) fn origin_of(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
-    genuine_origin(updates).or_else(|| {
+    let genuine = genuine_origin(updates);
+    #[cfg(feature = "synthetic-origin")]
+    let genuine = genuine.or_else(|| {
         if SYNTHETIC_ORIGIN.load(std::sync::atomic::Ordering::Relaxed) {
             updates
                 .iter()
@@ -107,17 +109,28 @@ pub(crate) fn origin_of(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
         } else {
             None
         }
-    })
+    });
+    genuine
 }
 
-/// For tests only, and never set outside them: fixtures written before 2026-12-16 (shared
-/// vectors re-signed with test keys, chains built with arbitrary ledger ids) open with an update
-/// that does not derive the id it carries. With this set, a list that holds NO `LedgerOpen`
-/// deriving its id is read as it used to be, from its first update at sequence 0. A list that
-/// holds one is always read from that one. To be removed with those fixtures.
+/// For tests only: fixtures written before 2026-12-16 (shared vectors re-signed with test keys,
+/// chains built with arbitrary ledger ids) open with an update that does not derive the id it
+/// carries. With this set, a list that holds NO `LedgerOpen` deriving its id is read as it used to
+/// be, from its first update at sequence 0. A list that holds one is always read from that one. To
+/// be removed with those fixtures.
+///
+/// It says who a ledger's operator is, for the whole process: it exists only under the
+/// `synthetic-origin` feature, which test builds alone ask for (the dev-dependencies of this
+/// crate and of deposits-node), and which does not compile in a release build.
+#[cfg(feature = "synthetic-origin")]
 #[doc(hidden)]
 pub static SYNTHETIC_ORIGIN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(feature = "synthetic-origin", not(debug_assertions)))]
+compile_error!(
+    "deposits-core's `synthetic-origin` feature is for tests: it lets a process-wide switch say who a ledger's operator is, and must not be in a release build"
+);
 
 fn genuine_origin(updates: &[SignedLedgerUpdate]) -> Option<PublicKey> {
     updates

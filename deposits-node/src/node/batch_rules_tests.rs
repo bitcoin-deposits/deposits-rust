@@ -886,6 +886,24 @@ async fn hashless_and_gone(net: &TestNet) -> (super::test_net::TestNode, Chain, 
     (m, c, fault)
 }
 
+/// How many events the relay holds.
+fn on_the_relay(net: &TestNet) -> usize {
+    let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let m = n.clone();
+    super::test_net::lose(&net.relay, move |_| {
+        m.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    });
+    n.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Wait until the relay holds `more` events than the `before` it held: sent is not stored, and a
+/// member that starts before the relay holds the update finds nothing there and drops its note
+/// (a whole-lib run under load, 2026-12-23).
+async fn stored(net: &TestNet, before: usize, more: usize) {
+    assert!(until(300, || on_the_relay(net) >= before + more).await, "the relay holds what was sent");
+}
+
 async fn publisher(net: &TestNet) -> crate::nostr::NostrTransport {
     crate::nostr::NostrTransport::new(kp(77).secret_key(), vec![net.relay.clone()]).await.unwrap()
 }
@@ -894,10 +912,12 @@ async fn publisher(net: &TestNet) -> crate::nostr::NostrTransport {
 async fn a_newer_parity_copy_on_the_relays_hides_no_noted_fault() {
     let net = TestNet::new(H).await;
     let (mut m, c, fault) = noted_and_gone(&net).await;
+    let before = on_the_relay(&net);
     let p = publisher(&net).await;
     let now = nostr_sdk::Timestamp::now().as_u64();
     p.broadcast_ledger_update_at(&fault, Some(now - 60)).await.unwrap();
     p.broadcast_ledger_update_at(&parity_copy(&fault), Some(now - 30)).await.unwrap();
+    stored(&net, before, 2).await;
     m.start().await;
     assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed");
     assert_eq!(m.node.handler.noted_faults(&id(&c)), vec![(fault.sequence_number, Some(fault.content_hash))]);
@@ -907,10 +927,12 @@ async fn a_newer_parity_copy_on_the_relays_hides_no_noted_fault() {
 async fn an_older_parity_copy_on_the_relays_hides_no_noted_fault() {
     let net = TestNet::new(H).await;
     let (mut m, c, fault) = noted_and_gone(&net).await;
+    let before = on_the_relay(&net);
     let p = publisher(&net).await;
     let now = nostr_sdk::Timestamp::now().as_u64();
     p.broadcast_ledger_update_at(&parity_copy(&fault), Some(now - 60)).await.unwrap();
     p.broadcast_ledger_update_at(&fault, Some(now - 30)).await.unwrap();
+    stored(&net, before, 2).await;
     m.start().await;
     assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed");
 }
@@ -919,7 +941,9 @@ async fn an_older_parity_copy_on_the_relays_hides_no_noted_fault() {
 async fn only_the_parity_copy_on_the_relays_is_the_noted_fault() {
     let net = TestNet::new(H).await;
     let (mut m, c, fault) = noted_and_gone(&net).await;
+    let before = on_the_relay(&net);
     publisher(&net).await.broadcast_ledger_update(&parity_copy(&fault)).await.unwrap();
+    stored(&net, before, 1).await;
     m.start().await;
     assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed from its copy");
     assert_eq!(m.node.handler.noted_faults(&id(&c)), vec![(fault.sequence_number, Some(fault.content_hash))]);
@@ -932,10 +956,12 @@ async fn only_the_parity_copy_on_the_relays_is_the_noted_fault() {
 async fn a_newer_parity_copy_on_the_relays_hides_no_fault_of_a_hashless_note() {
     let net = TestNet::new(H).await;
     let (mut m, c, fault) = hashless_and_gone(&net).await;
+    let before = on_the_relay(&net);
     let p = publisher(&net).await;
     let now = nostr_sdk::Timestamp::now().as_u64();
     p.broadcast_ledger_update_at(&fault, Some(now - 60)).await.unwrap();
     p.broadcast_ledger_update_at(&parity_copy(&fault), Some(now - 30)).await.unwrap();
+    stored(&net, before, 2).await;
     m.start().await;
     assert!(until(300, || disputed(&m, &c)).await, "the fault is disputed");
     assert_eq!(m.node.handler.noted_faults(&id(&c)), vec![(fault.sequence_number, Some(fault.content_hash))]);

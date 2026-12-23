@@ -881,6 +881,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "bitcoin",
+ "deposits-core",
  "deposits-protocol",
  "hex",
  "miniscript",
