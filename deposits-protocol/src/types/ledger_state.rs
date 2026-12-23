@@ -3870,6 +3870,21 @@ impl LedgerState {
         let room = self
             .reserves_amount
             .saturating_sub(self.total_deposit_balance());
+        // DEP-05 §Obligation Limits, in the fold (DEP-02 §"No successor state"): a credit that takes
+        // obligations over the reserves has no successor state, as cl-deposits folds it. Not judged
+        // on a ledger that has begun no quorum and declared no reserves: nothing is bonded there.
+        let binds = !(self.quorum_state == QuorumState::PreQuorum && self.reserves_amount == 0);
+        if binds && self.total_deposit_balance().saturating_add(amount) > self.reserves_amount {
+            return Err(crate::DepositsError::ProtocolViolation {
+                violation_type: "over_obligation".to_string(),
+                details: format!(
+                    "credit {} would take obligations {} over reserves {}",
+                    amount,
+                    self.total_deposit_balance(),
+                    self.reserves_amount
+                ),
+            });
+        }
         if let Some(a) = self
             .dormancy_accept
             .as_ref()

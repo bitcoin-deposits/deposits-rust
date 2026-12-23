@@ -3105,12 +3105,15 @@ pub(crate) fn fork_state_at(
         };
     let mut state = LedgerState::new(operator_id, reserves_id, genesis_block);
     for update in chain.iter().filter(|u| u.sequence_number <= last_valid_seq) {
+        // DEP-02 §"No successor state": past an update the fold refuses there is no state, so
+        // a fork point at or past it has none either (it used to skip the update and go on).
         if let Err(e) = state.apply_update_in_place(update) {
             tracing::warn!(
-                "Fork replay seq {}: failed to apply: {}",
+                "Fork replay seq {}: no state past it: {}",
                 update.sequence_number,
                 e
             );
+            return None;
         }
     }
     state.reserves_outpoint = current.reserves_outpoint.clone();

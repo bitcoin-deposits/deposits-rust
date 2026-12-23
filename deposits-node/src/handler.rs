@@ -1569,12 +1569,15 @@ impl DepositsHandler {
             if let Err(e) =
                 deposits_core::types::with_apply_ctx(ctx, || ledger.apply_state_changes(operation))
             {
+                // DEP-02 §"No successor state": the state is the fold up to the update before; the
+                // history is kept whole (it is evidence), and nothing past it is folded.
                 tracing::warn!(
-                    "Ledger {} seq {}: failed to replay state change: {}",
+                    "Ledger {} seq {}: no state past it ({}); the history is kept",
                     ledger_id,
                     seq,
                     e
                 );
+                break;
             } else {
                 // As LedgerState::apply_update_in_place does after a QuorumBegin.
                 if matches!(
@@ -6513,3 +6516,99 @@ mod fsync_bench {
 #[cfg(test)]
 #[path = "recorded_histories.rs"]
 mod recorded_histories;
+
+/// What a replica holding a recorded rule-breaking update does with it, caller by caller (fold-stops):
+/// regtest 02c9179406f80c6b, whose operator's OnchainCredit at 7 credits over the reserves
+/// (`tests/vectors/over_reserves_seq7.json`). Each test states today's behaviour and what it must stay.
+#[cfg(test)]
+mod over_reserves_tests {
+    use super::{DepositsHandler, LedgerLogRow, LedgerRole};
+    use deposits_core::{SignedLedgerUpdate, TlvDecode};
+    use std::io::Write;
+
+    fn chain() -> Vec<SignedLedgerUpdate> {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/over_reserves_seq7.json")).unwrap();
+        (v["updates"].as_array().unwrap().iter())
+            .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+            .collect()
+    }
+
+    fn fresh(chain: &[SignedLedgerUpdate]) -> deposits_core::types::LedgerState {
+        use deposits_core::messages::LedgerOperation;
+        let Ok(LedgerOperation::LedgerOpen { operator_id, reserves_id, genesis_block, .. }) =
+            LedgerOperation::tlv_decode(&chain[0].message)
+        else {
+            panic!("no LedgerOpen")
+        };
+        deposits_core::types::LedgerState::new(operator_id, reserves_id, genesis_block)
+    }
+
+    /// The replica loads, holds and serves all eight updates; its state is the fold through 6.
+    #[test]
+    fn a_replica_holding_it_loads_and_serves_its_history() {
+        let c = chain();
+        let dir = tempfile::tempdir().unwrap();
+        let id = c[0].ledger_id_hex();
+        std::fs::create_dir_all(dir.path().join("ledgers")).unwrap();
+        let path = dir.path().join("ledgers").join(format!("{id}.jsonl"));
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&LedgerLogRow::Role { role: LedgerRole::Partner }).unwrap()).unwrap();
+        for u in &c {
+            writeln!(f, "{}", serde_json::to_string(&LedgerLogRow::Update(u.clone())).unwrap()).unwrap();
+        }
+        drop(f);
+        let l = DepositsHandler::load_single_ledger_from_jsonl(&id, &path).expect("it loads");
+        assert_eq!(l.history.len(), 8, "every update is held");
+        let served = DepositsHandler::read_persisted_history_at(dir.path(), &id);
+        assert_eq!(served.map(|s| s.len()), Some(8), "and serves them");
+        // the state is the fold through 6: the credit at 7 is not in it (it was, before fold-stops,
+        // with obligations 50,020,000,000 over reserves 25,000,000,000)
+        assert!(l.state.total_deposit_balance() <= l.state.reserves_amount, "{} over {}",
+                l.state.total_deposit_balance(), l.state.reserves_amount);
+    }
+
+    /// The NonConformingUpdate against 7 is found and verifies.
+    #[test]
+    fn its_non_conforming_update_is_found_at_7() {
+        let c = chain();
+        let found = deposits_core::fraud::find_non_conforming_update(
+            &c,
+            &c[0].operator_id,
+            &deposits_core::dep16::Dep16Authorizer::new(),
+        );
+        assert_eq!(found.map(|(s, _)| s), Some(7), "the proof against the credit stands");
+    }
+
+    /// A fork entered naming 6 starts from the fold through 6; one naming 7 has no state.
+    #[test]
+    fn a_fork_state_from_it() {
+        let c = chain();
+        let now = {
+            let mut s = fresh(&c);
+            for u in &c[..7] {
+                s.apply_update_in_place(u).unwrap();
+            }
+            s
+        };
+        let at6 = crate::node::inbound::fork_state_at(&now, &c, 6).expect("a state at 6");
+        assert_eq!(at6.sequence, 6);
+        // past 7 there is no state (before fold-stops: the credit folded in, 50,020,000,000 over
+        // reserves 25,000,000,000)
+        assert!(crate::node::inbound::fork_state_at(&now, &c, 7).is_none());
+    }
+
+    /// Folding 7 onto 6 is refused, and changes nothing.
+    #[test]
+    fn apply_at_7() {
+        let c = chain();
+        let mut s = fresh(&c);
+        for u in &c[..7] {
+            s.apply_update_in_place(u).unwrap();
+        }
+        let before = s.clone();
+        let r = s.apply_update_in_place(&c[7]);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("over_obligation")), "{r:?}");
+        assert_eq!(s, before, "a refused update leaves the state as it was");
+    }
+}
