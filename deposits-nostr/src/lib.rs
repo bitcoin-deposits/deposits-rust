@@ -4239,9 +4239,20 @@ impl NostrTransport {
     /// against its `member_pubkey`, or match each preimage to a
     /// participant's commitment hash, before passing the preimages to
     /// `LotteryOutput::calculate_winner`.
+    ///
+    /// `disputants` (x-only: whoever entered or armed, known from the dispute's updates) are each
+    /// read by name, and those reads decide: a disputant's reveal is found whatever anyone else
+    /// published under the ledger's tag, and what a disputant heaps under its own key hides only its
+    /// own. The read of everyone's is then best effort (it finds a reveal somebody else published
+    /// for a member), and nothing waits for it: read alone it was held for good by one burst of a
+    /// stranger's (600 events of the kind dated into one second on a relay that gives 500: a
+    /// relay's pages are by time, and no page gets past such a second; review 2026-12-23,
+    /// `one_second_of_a_strangers_events_does_not_hold_the_reveals`). With no disputant named the
+    /// read of everyone's is all there is, and `Err` when it did not reach the end.
     pub async fn fetch_custody_lottery_reveals(
         &self,
         ledger_id: &str,
+        disputants: &[[u8; 32]],
     ) -> Result<Vec<CustodyLotteryReveal>, Error> {
         let filters = vec![
             Filter::new()
@@ -4252,17 +4263,32 @@ impl NostrTransport {
                 .custom_tag(TAG_LEDGER_REQ, [ledger_id]),
         ];
 
-        // Read to the end, page by page (read_whole): one capped answer (a relay's default 500)
-        // behind a stranger's events under the tag left a member's reveal unread, and an unread
-        // reveal counts against the member (review 2026-12-23). Not finished is Err: no answer.
         let mut events: Vec<Event> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for f in filters {
-            let got = read_whole(&self.history_client, &f, 20_000, 64 << 20).await?;
-            if !got.finished {
-                return Err(Error::Nostr("reveals: the read did not reach the end".into()));
+        // Each disputant's own, by name. A cut read is no answer; one that is full is its
+        // publisher's own heap, and at its own loss.
+        for d in disputants {
+            let Ok(key) = nostr_sdk::PublicKey::from_slice(d) else { continue };
+            for f in &filters {
+                let own = f.clone().author(key);
+                let got = read_whole(&self.history_client, &own, ANSWERS_PER_MEMBER, ANSWER_BYTES_PER_MEMBER).await?;
+                events.extend(got.events.into_iter().filter(|e| seen.insert(e.id)));
             }
-            events.extend(got.events.into_iter().filter(|e| seen.insert(e.id)));
+        }
+        // Everyone's, page by page (read_whole): one capped answer (a relay's default 500) behind
+        // a stranger's events under the tag left a member's reveal unread, and an unread reveal
+        // counts against the member (review 2026-12-23).
+        for f in filters {
+            match read_whole(&self.history_client, &f, 20_000, 64 << 20).await {
+                Ok(got) => {
+                    if !got.finished && disputants.is_empty() {
+                        return Err(Error::Nostr("reveals: the read did not reach the end".into()));
+                    }
+                    events.extend(got.events.into_iter().filter(|e| seen.insert(e.id)));
+                }
+                Err(e) if disputants.is_empty() => return Err(e),
+                Err(_) => {}
+            }
         }
 
         let mut reveals = Vec::new();

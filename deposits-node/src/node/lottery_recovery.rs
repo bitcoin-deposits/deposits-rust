@@ -770,7 +770,14 @@ impl Node {
         };
 
         // Durable Kind 9106 reveals.
-        match self.nostr.fetch_custody_lottery_reveals(ledger_id).await {
+        // Whoever entered or armed: their reveals are read by name.
+        let mut disputants: Vec<[u8; 32]> = (updates.iter())
+            .filter(|u| u.message.get(2).is_some_and(|op| crate::nostr::DISPUTE_ACTS.contains(op)))
+            .map(|u| u.operator_id.x_only_public_key().0.serialize())
+            .collect();
+        disputants.sort_unstable();
+        disputants.dedup();
+        match self.nostr.fetch_custody_lottery_reveals(ledger_id, &disputants).await {
             Ok(reveals) => {
                 for r in reveals {
                     if let Ok(p) = hex::decode(&r.preimage_hex) {

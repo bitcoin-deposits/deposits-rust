@@ -725,8 +725,47 @@ async fn a_reveal_is_read_behind_a_strangers_flood() {
     publisher.node.nostr.publish_custody_lottery_reveal(&id, &preimage, &member.kp).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let reader = net.node(11).await;
-    let reveals = reader.node.nostr.fetch_custody_lottery_reveals(&id).await.expect("read to the end");
+    let reveals = reader.node.nostr.fetch_custody_lottery_reveals(&id, &[]).await.expect("read to the end");
     assert!(reveals.iter().any(|r| r.preimage_hex == hex::encode(preimage)), "the member's reveal, behind 600 newer");
+}
+
+/// The reviewer's break (2026-12-23): a relay that gives 500, a stranger's 600 events of the reveal
+/// kind under the ledger's tag all dated into ONE second, the member's reveal newer. A relay's pages
+/// are by time and no page gets past such a second: the read of everyone's says so, for as long as
+/// the relay keeps the events, and read alone that left the lottery without an answer for good. The
+/// disputants are read by name: the stranger's burst costs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_second_of_a_strangers_events_does_not_hold_the_reveals() {
+    let mut net = TestNet::new(100).await;
+    let member = net.node(12).await;
+    let id = hex::encode([0x5bu8; 32]);
+    let stranger = Keys::generate();
+    let junk: Vec<Event> = (0..600u64)
+        .map(|i| {
+            EventBuilder::new(Kind::Custom(crate::nostr::KIND_CUSTODY_LOTTERY_REVEAL), format!("{{\"junk\":{i}}}"))
+                .tag(Tag::parse(["d", &id[..16]]).unwrap())
+                .custom_created_at(1_000_000u64.into())
+                .sign_with_keys(&stranger)
+                .unwrap()
+        })
+        .collect();
+    net.relay = super::test_net::spawn_relay_with(junk).await;
+    super::test_net::cap(&net.relay, 500);
+    let publisher = net.node(13).await;
+    let preimage = [9u8; 20];
+    publisher.node.nostr.publish_custody_lottery_reveal(&id, &preimage, &member.kp).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let reader = net.node(11).await;
+    let has = |r: &[crate::nostr::CustodyLotteryReveal]| r.iter().any(|r| r.preimage_hex == hex::encode(preimage));
+    // nobody named: the read of everyone's is all there is, and it cannot say it saw everything
+    let unnamed = reader.node.nostr.fetch_custody_lottery_reveals(&id, &[]).await;
+    println!("REVEALS nobody named: {:?}", unnamed.as_ref().map(|r| has(r)).map_err(|e| e.to_string()));
+    assert!(unnamed.is_err(), "600 in one second on a relay that gives 500: not read to the end");
+    // the disputant named: its reveal is read, and the burst holds nothing
+    let disputant = [member.kp.x_only_public_key().0.serialize()];
+    let named = reader.node.nostr.fetch_custody_lottery_reveals(&id, &disputant).await;
+    println!("REVEALS the disputant named: {:?}", named.as_ref().map(|r| has(r)).map_err(|e| e.to_string()));
+    assert!(named.is_ok_and(|r| has(&r)), "the member's reveal is read by its name, whatever a stranger dated into one second");
 }
 
 /// DEP-03 "A re-sent update is labelled": the tags of an update's event, published by its signer and

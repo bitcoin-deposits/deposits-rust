@@ -537,38 +537,51 @@ pub type ActsHeld = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 /// if it then authenticates. A copy of an act under the other parity byte is another encoding with
 /// the same sequence and chain hash, and authenticates too: kept beside the act it pushed the
 /// signer's entry out, and sent in its place it is an act no judge that compares 33 bytes counts
-/// (review 2026-12-23). `None`: no party's, or not authentic in its seated form.
+/// (review 2026-12-23). Empty: no party's, or not authentic in its seated form.
 /// To be reconciled with `acceptance::same_party` / `restored_at_the_door` (branch judge-undecodable)
 /// when the lines meet.
-pub(crate) fn in_seated_form(u: &SignedLedgerUpdate, forms: &[bitcoin::secp256k1::PublicKey]) -> Option<SignedLedgerUpdate> {
+///
+/// A ledger may seat one party under both parity bytes (one in a quorum, the other as operator or
+/// in the next): then the act is kept and sent in each, since a judge counts it in the form the
+/// quorum it judges by seats the accused in, and which that is cannot be told here. So whichever
+/// the judge expects is there, and the fill and the judge cannot disagree.
+pub(crate) fn in_seated_form(u: &SignedLedgerUpdate, forms: &[bitcoin::secp256k1::PublicKey]) -> Vec<SignedLedgerUpdate> {
     let x = u.operator_id.x_only_public_key().0;
-    let form = forms.iter().find(|k| k.x_only_public_key().0 == x)?;
-    let mut seated = u.clone();
-    seated.operator_id = *form;
-    (seated.chain_hash() == u.chain_hash() && seated.verify_authentic().is_ok()).then_some(seated)
+    let mut of_it: Vec<bitcoin::secp256k1::PublicKey> = forms.iter().filter(|k| k.x_only_public_key().0 == x).copied().collect();
+    of_it.sort_by_key(|k| k.serialize());
+    of_it.dedup();
+    let seated = of_it.into_iter().map(|form| {
+        let mut seated = u.clone();
+        seated.operator_id = form;
+        seated
+    });
+    seated.filter(|s| s.chain_hash() == u.chain_hash() && s.verify_authentic().is_ok()).collect()
 }
 
-/// `held` with `u` (authentic, in its seated form) added: one of each (sequence, chain hash); the
-/// newest [`ENTRIES_PER_SIGNER`] entries by sequence and the newest [`ARMS_PER_SIGNER`] other acts,
-/// the lower chain hash first among equals. `false`: nothing changed.
+/// `held` with `u` (authentic, in a seated form) added: one of each (form, sequence, chain hash);
+/// of each form the newest [`ENTRIES_PER_SIGNER`] entries by sequence and the newest
+/// [`ARMS_PER_SIGNER`] other acts, the lower chain hash first among equals. `false`: nothing changed.
 pub(crate) fn act_kept(held: &mut Vec<String>, u: &SignedLedgerUpdate) -> bool {
     use deposits_core::tlv::TlvEncode;
     // (what is held was authentic when it was taken; what is sent is checked again: `acts_kept`)
     let decode = |e: &String| <SignedLedgerUpdate as deposits_core::tlv::TlvDecode>::tlv_decode(&hex::decode(e).ok()?).ok();
     let mut all: Vec<SignedLedgerUpdate> = held.iter().filter_map(decode).collect();
-    if all.iter().any(|h| h.sequence_number == u.sequence_number && h.chain_hash() == u.chain_hash()) {
+    let same = |h: &SignedLedgerUpdate| {
+        h.operator_id == u.operator_id && h.sequence_number == u.sequence_number && h.chain_hash() == u.chain_hash()
+    };
+    if all.iter().any(same) {
         return false;
     }
     all.push(u.clone());
     all.sort_by(|a, b| (b.sequence_number, a.chain_hash()).cmp(&(a.sequence_number, b.chain_hash())));
     let entry = |u: &SignedLedgerUpdate| u.message.get(2) == Some(&54);
-    let (mut entries, mut arms) = (0, 0);
+    let mut counts: HashMap<(bitcoin::secp256k1::PublicKey, bool), usize> = HashMap::new();
     all.retain(|h| {
-        let n = if entry(h) { &mut entries } else { &mut arms };
+        let n = counts.entry((h.operator_id, entry(h))).or_default();
         *n += 1;
         *n <= if entry(h) { ENTRIES_PER_SIGNER } else { ARMS_PER_SIGNER }
     });
-    let kept = all.iter().any(|h| h.sequence_number == u.sequence_number && h.chain_hash() == u.chain_hash());
+    let kept = all.iter().any(same);
     *held = all.iter().map(|h| hex::encode(h.tlv_encode())).collect();
     kept
 }
@@ -615,10 +628,11 @@ impl Node {
             if !crate::nostr::update_is_of(u, base) || (custody_start != 0 && u.sequence_number <= custody_start) {
                 continue;
             }
-            let Some(u) = in_seated_form(u, &forms) else { continue };
-            let signer = u.operator_id.x_only_public_key().0.serialize();
-            let of_signer = held.entry(base.to_string()).or_default().entry(hex::encode(signer)).or_default();
-            changed |= act_kept(of_signer, &u);
+            for u in in_seated_form(u, &forms) {
+                let signer = u.operator_id.x_only_public_key().0.serialize();
+                let of_signer = held.entry(base.to_string()).or_default().entry(hex::encode(signer)).or_default();
+                changed |= act_kept(of_signer, &u);
+            }
         }
         if changed {
             let kept = serde_json::to_vec(&*held).map_err(std::io::Error::from);
@@ -1140,7 +1154,7 @@ mod gap_tests {
         assert!(held.iter().all(|e| dec(e).operator_id == forms[0]), "a flipped copy is kept, and would be sent");
         // a key that is no party's has no seated form
         let stranger = bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).unwrap().public_key(&bitcoin::secp256k1::Secp256k1::new());
-        assert!(in_seated_form(&us[0], &[stranger]).is_none());
+        assert!(in_seated_form(&us[0], &[stranger]).is_empty());
     }
 
     /// Two acts of one signer at one sequence (two forks) are both its signatures: both are kept,

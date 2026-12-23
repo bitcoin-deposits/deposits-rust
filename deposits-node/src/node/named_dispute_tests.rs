@@ -3098,8 +3098,16 @@ async fn a_forks_dispute_acts_a_relay_lost_are_sent_again_by_the_signer_or_a_mem
     assert!(flipped.verify_authentic().is_ok() && flipped.chain_hash() == entry.chain_hash() && flipped != entry);
     s.ms[1].node.keep_acts(&s.id, &[flipped.clone()]);
     assert_eq!(kept(), before, "the flipped copy of an act kept was kept as another");
-    let restored = super::heal::in_seated_form(&flipped, &[s.ms[0].kp.public_key()]).expect("restored");
-    assert!(restored == entry, "restored, it is the entry as its signer is seated");
+    let restored = super::heal::in_seated_form(&flipped, &[s.ms[0].kp.public_key()]);
+    assert!(restored == [entry.clone()], "restored, it is the entry as its signer is seated");
+    // A ledger that seats the party under both parity bytes (the other one first): the act is kept
+    // and sent in each, so whichever form a judge's quorum seats the accused in is there.
+    let both = super::heal::in_seated_form(&entry, &[flipped.operator_id, s.ms[0].kp.public_key(), flipped.operator_id]);
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&entry) && both.contains(&flipped), "seated in both forms, both go");
+    let mut of_both = Vec::new();
+    assert!(both.iter().all(|u| super::heal::act_kept(&mut of_both, u)) && of_both.len() == 2);
+    assert!(!super::heal::act_kept(&mut of_both, &entry) && !super::heal::act_kept(&mut of_both, &flipped));
     let held = s.ms[1].node.handler.acts_held.lock().unwrap().clone().unwrap();
     {
         use deposits_core::TlvDecode;

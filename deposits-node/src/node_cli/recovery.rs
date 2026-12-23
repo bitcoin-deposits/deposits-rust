@@ -3958,8 +3958,18 @@ pub async fn recovery_lottery_claim(args: &[String]) -> Result<(), Box<dyn std::
         .relay(&relay_url)
         .build()
         .await?;
+    // Whoever entered or armed, off the updates just read: their reveals are read by name.
+    let mut disputants: Vec<[u8; 32]> = {
+        use base64::Engine;
+        let contents = update_events.iter().filter_map(|e| base64::engine::general_purpose::STANDARD.decode(&e.content).ok());
+        let updates = contents.filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok());
+        let acts = updates.filter(|u| u.message.get(2).is_some_and(|op| crate::nostr::DISPUTE_ACTS.contains(op)));
+        acts.map(|u| u.operator_id.x_only_public_key().0.serialize()).collect()
+    };
+    disputants.sort_unstable();
+    disputants.dedup();
     let reveals = reveal_transport
-        .fetch_custody_lottery_reveals(&ledger_id)
+        .fetch_custody_lottery_reveals(&ledger_id, &disputants)
         .await
         .map_err(|e| format!("Failed to fetch reveals: {:?}", e))?;
 
