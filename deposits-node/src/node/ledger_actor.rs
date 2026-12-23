@@ -509,6 +509,70 @@ impl LedgerActor {
         tier_floor: Option<(Vec<bitcoin::secp256k1::XOnlyPublicKey>, usize)>,
         not_after: Option<u32>,
     ) -> Result<CommitResult, String> {
+        self.commit_held_draft().await?;
+        self.commit_one(operation, block_height, block_hash, tier_floor, not_after)
+            .await
+    }
+
+    /// The operator rule of DEP-03 decision 57 (f): a partly cosigned draft holds its sequence
+    /// (`held_draft`). Before anything else is staged, the held draft is re-staged at our tip and
+    /// asked for again; until it commits, nothing else is committed on this ledger.
+    async fn commit_held_draft(&mut self) -> Result<(), String> {
+        use deposits_core::tlv::TlvDecode;
+        let dir = self.handler.data_dir.clone();
+        let Some(held) = super::held_draft::held(&dir, &self.ledger_id)? else {
+            return Ok(());
+        };
+        let next = self.ledger.read().unwrap().next_sequence();
+        if held.sequence < next {
+            // an update is recorded at its sequence (ours committed, or the relay's)
+            return super::held_draft::release(&dir, &self.ledger_id);
+        }
+        let operation = hex::decode(&held.message_hex)
+            .map_err(|e| e.to_string())
+            .and_then(|m| LedgerOperation::tlv_decode(&m).map_err(|e| e.to_string()))
+            .map_err(|e| format!("held draft at seq {}: {e}", held.sequence))?;
+        let tier_floor = match &held.tier_floor {
+            None => None,
+            Some((keys, need)) => Some((
+                keys.iter()
+                    .map(|k| k.parse::<bitcoin::secp256k1::XOnlyPublicKey>().map_err(|e| e.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?,
+                *need,
+            )),
+        };
+        let Some((h, hash)) = (self.chain_tip)() else {
+            return Err(format!(
+                "seq {} is held by a partly cosigned draft, and our chain tip is unknown",
+                held.sequence
+            ));
+        };
+        tracing::warn!(
+            "LedgerActor[{}…] seq {} is held by a partly cosigned draft: re-staging it at {} before anything else",
+            &self.ledger_id[..16.min(self.ledger_id.len())],
+            held.sequence,
+            h
+        );
+        self.commit_one(operation, h, hash, tier_floor, held.not_after)
+            .await
+            .and_then(|_| super::held_draft::release(&dir, &self.ledger_id))
+            .map_err(|e| {
+                format!(
+                    "seq {} is held by a partly cosigned draft until it commits (members that \
+                     cosigned it cosign nothing else there): {e}",
+                    held.sequence
+                )
+            })
+    }
+
+    async fn commit_one(
+        &mut self,
+        operation: LedgerOperation,
+        block_height: u32,
+        block_hash: [u8; 32],
+        tier_floor: Option<(Vec<bitcoin::secp256k1::XOnlyPublicKey>, usize)>,
+        not_after: Option<u32>,
+    ) -> Result<CommitResult, String> {
         use bitcoin::hashes::{sha256, Hash};
 
         // 1+2. Stage, then cosign. A draft that falls behind the cosigners' window before its
@@ -633,6 +697,27 @@ impl LedgerActor {
                     restages += 1;
                     block_height = h;
                     block_hash = hash;
+                }
+                Err(super::cosign_restage::CosignFailure::Partial(m)) => {
+                    // Some members cosigned this draft: they cosign nothing else at its sequence
+                    // but its re-stage, so the sequence is held for it (`held_draft`).
+                    use deposits_core::tlv::TlvEncode;
+                    super::held_draft::hold(
+                        &self.handler.data_dir,
+                        &self.ledger_id,
+                        &super::held_draft::HeldDraft {
+                            sequence: staged.update.sequence_number,
+                            message_hex: hex::encode(staged.operation.tlv_encode()),
+                            tier_floor: tier_floor.as_ref().map(|(keys, need)| {
+                                (keys.iter().map(|k| k.to_string()).collect(), *need)
+                            }),
+                            not_after,
+                        },
+                    )?;
+                    return Err(format!(
+                        "{m}; seq {} is held for this draft, re-staged until it commits",
+                        staged.update.sequence_number
+                    ));
                 }
                 Err(e) => return Err(e.to_string()),
             }

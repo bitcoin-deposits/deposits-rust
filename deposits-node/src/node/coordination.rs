@@ -819,12 +819,18 @@ impl Node {
                     reason
                 )));
             }
-            return Err(CosignFailure::Failed(format!(
+            let m = format!(
                 "Cosign timeout: got {}/{} cosigs in {}ms",
                 results.len(),
                 threshold,
                 cosign_rtt.as_millis()
-            )));
+            );
+            // Members that cosigned this draft cosign nothing else at its sequence: it is held.
+            return Err(if results.is_empty() {
+                CosignFailure::Failed(m)
+            } else {
+                CosignFailure::Partial(m)
+            });
         }
 
         tracing::info!(

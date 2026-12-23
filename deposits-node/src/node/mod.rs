@@ -892,6 +892,7 @@ pub(crate) mod consent_bounds;
 pub mod coordination;
 pub mod cosign_policy;
 pub mod cosign_restage;
+pub mod held_draft;
 #[cfg(test)]
 mod cosign_restage_tests;
 #[cfg(test)]

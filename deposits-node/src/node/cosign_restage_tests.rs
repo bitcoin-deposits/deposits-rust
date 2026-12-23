@@ -500,3 +500,202 @@ fn write_ahead_refuses_to_redate_what_we_signed_or_recorded() {
         "a sequence the signed journal holds"
     );
 }
+
+/// The operator rule of DEP-03 decision 57 (f): a draft some members cosigned holds its sequence.
+/// Its first round ends with some cosignatures but too few (`CosignFailure::Partial`); the actor
+/// is then stopped (a restart), and the next commit, of another operation, on a new actor first
+/// re-stages and commits the held draft at that sequence, then its own at the next. Without the
+/// rule the next operation took the sequence, and the members that cosigned the dropped draft
+/// (which cosign nothing else there, `cosign_memory`) refused it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partly_cosigned_draft_holds_its_sequence_until_it_commits() {
+    use deposits_core::tlv::TlvEncode;
+    let temp = TempDir::new().unwrap();
+    let secp = Secp256k1::new();
+    let local = LocalSigner::new(SecretKey::from_slice(&[0x11; 32]).unwrap());
+    let op_pk = local.pubkey();
+    let signer = Arc::new(CountingSigner {
+        inner: local,
+        by_seq: Mutex::new(Default::default()),
+    });
+    let wallet = Arc::new(Wallet::new_mock(temp.path().to_path_buf()));
+    let handler = Arc::new(
+        DepositsHandler::new(signer.clone() as Arc<dyn Signer>, wallet, temp.path().to_path_buf(), false).0,
+    );
+    let cosigners: Vec<SecretKey> = (1u8..=3)
+        .map(|i| SecretKey::from_slice(&[0x20 + i; 32]).unwrap())
+        .collect();
+    let ledger_arc = handler.get_or_create_ledger(op_pk, "test:held".to_string());
+    let (ledger_id, seq) = {
+        let mut l = ledger_arc.write().unwrap();
+        l.state.parent_pubkey = op_pk;
+        l.state.quorum_state = deposits_core::QuorumState::Active;
+        l.state.quorum_members = cosigners
+            .iter()
+            .map(|sk| member(PublicKey::from_secret_key(&secp, sk)))
+            .collect();
+        l.state.quorum_expiry = Some(H + 10_000);
+        (l.state.ledger_id, l.next_sequence())
+    };
+    let ledger_hex = hex::encode(ledger_id);
+    let height = Arc::new(AtomicU32::new(H));
+
+    // The drainer: the first round gets one cosignature of the two needed; every later one all three.
+    // Each member keeps its cosign memory (deposits-signer's SeqPolicy, as request_handlers/cosign.rs
+    // does) and cosigns only what it allows: the first member cosigned the draft in the first round.
+    let memories: Arc<Vec<deposits_signer::policy::SeqPolicy>> = Arc::new(
+        (0..3)
+            .map(|i| deposits_signer::policy::SeqPolicy::load(temp.path().join(format!("member{i}.json"))).unwrap())
+            .collect(),
+    );
+    let remember = |m: &deposits_signer::policy::SeqPolicy, update: &SignedLedgerUpdate, i: usize| {
+        let mlh = [0x70 + i as u8; 32];
+        m.check_and_record_signing(
+            &deposits_signer_api::SigRole::CosignUpdate {
+                operator_ledger_id: update.ledger_id,
+                seq: update.sequence_number,
+                member_ledger_hash: mlh,
+                cosign_data: update.cosign_data(),
+            },
+            Some(&update.cosign_digest(&mlh)),
+        )
+    };
+    let (outbox_tx, mut outbox_rx) = mpsc::unbounded_channel::<(String, LedgerOutbound)>();
+    let asked = Arc::new(Mutex::new(Vec::<SignedLedgerUpdate>::new()));
+    {
+        let (asked, height, memories) = (asked.clone(), height.clone(), memories.clone());
+        tokio::spawn(async move {
+            while let Some((_lid, ev)) = outbox_rx.recv().await {
+                match ev {
+                    LedgerOutbound::Broadcast { reply, .. } => {
+                        if let Some(r) = reply {
+                            let _ = r.send(Ok("event".to_string()));
+                        }
+                    }
+                    LedgerOutbound::RequestCosig { update, reply, .. } => {
+                        let n = {
+                            let mut a = asked.lock().unwrap();
+                            a.push((*update).clone());
+                            a.len()
+                        };
+                        let result = if n == 1 {
+                            remember(&memories[0], &update, 0).expect("a first cosign at its sequence");
+                            // the round ends; blocks arrive meanwhile, so the held draft is re-dated
+                            height.fetch_add(3, Ordering::SeqCst);
+                            Err(CosignFailure::Partial("Cosign timeout: got 1/2 cosigs".to_string()))
+                        } else {
+                            for (i, m) in memories.iter().enumerate() {
+                                remember(m, &update, i).expect("each member allows what it is asked");
+                            }
+                            let secp = Secp256k1::new();
+                            Ok(cosigners
+                                .iter()
+                                .enumerate()
+                                .map(|(i, sk)| {
+                                    let mlh = [0x70 + i as u8; 32];
+                                    let sig = secp.sign_schnorr_no_aux_rand(
+                                        &Message::from_digest(update.cosign_digest(&mlh)),
+                                        &Keypair::from_secret_key(&secp, sk),
+                                    );
+                                    CosignEntry {
+                                        cosigner_pubkey: PublicKey::from_secret_key(&secp, sk),
+                                        cosign_signature: sig.serialize(),
+                                        member_ledger_hash: mlh,
+                                    }
+                                })
+                                .collect())
+                        };
+                        let _ = reply.send(result);
+                    }
+                    LedgerOutbound::MaybeConfiscate { .. } | LedgerOutbound::Conflict { .. } => {}
+                }
+            }
+        });
+    }
+    let actor = |inbox| {
+        let tip = height.clone();
+        LedgerActor {
+            inbox,
+            outbox: outbox_tx.clone(),
+            ledger: Arc::clone(&ledger_arc),
+            ledger_id: ledger_hex.clone(),
+            signer: signer.clone() as Arc<dyn Signer>,
+            handler: Arc::clone(&handler),
+            apply_wakeup: Arc::new(tokio::sync::Notify::new()),
+            chain_tip: Arc::new(move || {
+                let h = tip.load(Ordering::SeqCst);
+                Some((h, hash_at(h)))
+            }),
+        }
+    };
+    let commit = |inbox: &mpsc::Sender<LedgerEvent>, op: LedgerOperation| {
+        let inbox = inbox.clone();
+        let h = height.load(Ordering::SeqCst);
+        async move {
+            let (reply, rx) = oneshot::channel();
+            inbox
+                .send(LedgerEvent::Commit {
+                    operation: op,
+                    block_height: h,
+                    block_hash: hash_at(h),
+                    tier_floor: None,
+                    not_after: None,
+                    reply,
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(20), rx)
+                .await
+                .expect("the commit answered")
+                .expect("the actor replied")
+        }
+    };
+    let pk = |b: u8| PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[b; 32]).unwrap());
+    let (a, b) = (add_member_op(pk(0x42), ledger_id), add_member_op(pk(0x43), ledger_id));
+
+    let (tx1, rx1) = mpsc::channel::<LedgerEvent>(8);
+    let first = tokio::spawn(actor(rx1).run());
+    let r = commit(&tx1, a.clone()).await;
+    let e = r.expect_err("one cosignature of two: nothing is committed");
+    assert!(e.contains(&format!("seq {seq} is held")), "{e}");
+    assert!(
+        super::held_draft::held(temp.path(), &ledger_hex).unwrap().is_some(),
+        "the hold is on disk"
+    );
+    // a restart: the first actor is gone, the hold is not
+    drop(tx1);
+    first.await.unwrap();
+
+    let (tx2, rx2) = mpsc::channel::<LedgerEvent>(8);
+    tokio::spawn(actor(rx2).run());
+    let r = commit(&tx2, b.clone()).await.expect("the held draft, then ours");
+    assert_eq!(r.update.sequence_number, seq + 1, "ours takes the next sequence");
+    let history = ledger_arc.read().unwrap().history.clone();
+    let at = |s: u64| history.iter().find(|u| u.sequence_number == s).map(|u| u.message.clone());
+    assert_eq!(at(seq), Some(a.tlv_encode()), "the held draft's message is recorded at its sequence");
+    assert_eq!(at(seq + 1), Some(b.tlv_encode()), "the next operation at the next");
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3, "the draft, its re-stage, then ours");
+    assert_eq!(
+        (asked[0].sequence_number, asked[0].message.clone(), asked[0].block_height),
+        (seq, a.tlv_encode(), H)
+    );
+    assert_eq!(
+        (asked[1].sequence_number, asked[1].message.clone(), asked[1].block_height),
+        (seq, a.tlv_encode(), H + 3),
+        "the re-stage: the same message at our tip"
+    );
+    assert_eq!(signer.by_seq.lock().unwrap().get(&seq).copied(), Some(1), "signed once at the held sequence");
+    assert!(
+        super::held_draft::held(temp.path(), &ledger_hex).unwrap().is_none(),
+        "released once it committed"
+    );
+    // The member that cosigned the first round refuses another message at that sequence: had the next
+    // operation taken it, that member could not have cosigned it.
+    let mut other = asked[1].clone();
+    other.message = b.tlv_encode();
+    assert!(
+        remember(&memories[0], &other, 0).is_err(),
+        "a member that cosigned the draft refuses another message at its sequence"
+    );
+}

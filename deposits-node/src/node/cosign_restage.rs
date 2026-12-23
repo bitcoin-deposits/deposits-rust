@@ -52,6 +52,10 @@ pub enum CosignFailure {
     /// A cosigner refused the draft's height as too old (one attempt's outcome; the round loop
     /// decides whether that makes the draft [`CosignFailure::Stale`]).
     StaleRefused(String),
+    /// The round ended with some cosignatures but too few. The members that gave them cosign
+    /// nothing else at this sequence but its re-stage, so the draft is held until it commits
+    /// (`held_draft`, the operator rule of DEP-03 decision 57 (f)).
+    Partial(String),
     /// Anything else (timeout, too few members): re-staging would not help.
     Failed(String),
 }
@@ -64,7 +68,7 @@ impl std::fmt::Display for CosignFailure {
                 "cosign draft at block_height {draft_height} is stale against our tip {current_height}: {reason}"
             ),
             CosignFailure::StaleRefused(m) => write!(f, "cosign refused as stale: {m}"),
-            CosignFailure::Failed(m) => write!(f, "{m}"),
+            CosignFailure::Partial(m) | CosignFailure::Failed(m) => write!(f, "{m}"),
         }
     }
 }
@@ -160,7 +164,7 @@ where
                     ))
                 });
             }
-            Err(CosignFailure::Failed(m))
+            Err(CosignFailure::Failed(m) | CosignFailure::Partial(m))
                 if is_quorum_begin && m.contains("Cosign timeout") && attempts < 4 =>
             {
                 tracing::warn!(
