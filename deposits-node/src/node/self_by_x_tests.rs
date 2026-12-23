@@ -360,12 +360,8 @@ async fn disputes(odd: bool) {
     );
 }
 
-/// (d) with nothing kept: a new process of the member's key that holds the ledger and none of its
-/// fork. A deposits-rust node does not read its own fork back from the relay: seated as it names
-/// itself it enters and arms again (the last test here; not a matter of key forms). The member
-/// seated under its other form does what that one does, no more, and what it signs again is under
-/// the key the ledger names for it. (its entries, its arms, the keys they are under)
-async fn with_nothing_kept(odd: bool, flipped: bool) -> (usize, usize, Vec<PublicKey>) {
+/// The world at the point where every member has entered and armed once, and a judge on its relay.
+async fn armed(odd: bool, flipped: bool) -> (Seated, TestNode) {
     let s = Seated::with(odd, flipped).await;
     let me = s.ms[0].pk();
     s.net.chain.mine(EXPIRY + 145 - s.net.chain.tip());
@@ -380,9 +376,14 @@ async fn with_nothing_kept(odd: bool, flipped: bool) -> (usize, usize, Vec<Publi
     let judge = s.net.node(77).await;
     let ups = judge.node.fetch_settled_updates(&s.id).await;
     assert_eq!((count(&ups, &me, enters), count(&ups, &me, arms)), (1, 1), "it entered and armed");
-    let elsewhere = s.net.on(s.net.relay.clone());
-    let mut fresh = elsewhere.node(s.seeds[0]).await;
-    assert_eq!(fresh.pk(), me);
+    (s, judge)
+}
+
+/// A new process of member 0's key on `net`, with an empty data dir: it holds its own ledger and
+/// the disputed one, and none of its fork. Three passes of its own work on the lapsed quorum.
+async fn restored(s: &Seated, net: &TestNet) -> TestNode {
+    let mut fresh = net.node(s.seeds[0]).await;
+    assert_eq!(fresh.pk(), s.ms[0].pk());
     fresh.hold(&Chain::open(&fresh.kp, "bcrt1qown", 0, 0));
     fresh.hold(&s.chain);
     fresh.start().await;
@@ -392,31 +393,127 @@ async fn with_nothing_kept(odd: bool, flipped: bool) -> (usize, usize, Vec<Publi
         fresh.node.auto_rearm_disputes().await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    let ups = judge.node.fetch_settled_updates(&s.id).await;
-    assert!(s.fork(&fresh).is_some(), "(d) it holds a fork of its own again");
-    let mut under: Vec<PublicKey> = ups.iter().map(|u| u.operator_id).filter(|k| x(k) == x(&me)).collect();
-    under.dedup();
-    assert_eq!(under, [s.seat], "(d) all it signed is under the key the ledger names for it");
-    (count(&ups, &me, enters), count(&ups, &me, arms), under)
+    fresh
+}
+
+/// Every update member 0 signed that the relay holds, by (sequence, previous hash).
+async fn acts(s: &Seated, judge: &TestNode) -> Vec<SignedLedgerUpdate> {
+    let me = s.ms[0].pk();
+    let mut all = judge.node.fetch_all_ledger_updates_paginated(&s.id).await;
+    all.retain(|u| x(&u.operator_id) == x(&me));
+    all.sort_by_key(|u| (u.sequence_number, u.content_hash));
+    all
+}
+
+/// (d) with nothing kept: a member whose machine is restored with an empty data dir, on the relay
+/// that holds its DisputeEnter and its DisputeArmed. Before it enters or arms it reads its own
+/// acts back from the relay, by x, and takes its fork from them (`adopt_own_dispute`). It used to
+/// enter again at the same sequence on the same parent and arm again: two updates of one key at
+/// one sequence. Seated as it names itself, and under either other form.
+async fn with_nothing_kept(odd: bool, flipped: bool) {
+    let (s, judge) = armed(odd, flipped).await;
+    let me = s.ms[0].pk();
+    let before = acts(&s, &judge).await;
+    let fresh = restored(&s, &s.net.on(s.net.relay.clone())).await;
+    let after = acts(&s, &judge).await;
+    assert_eq!(
+        after.iter().map(|u| u.content_hash).collect::<Vec<_>>(),
+        before.iter().map(|u| u.content_hash).collect::<Vec<_>>(),
+        "(d) it signed nothing again: no second entry, no second arm"
+    );
+    let f = s.fork(&fresh).expect("(d) it holds its fork again, read back from the relay");
+    assert_eq!((count(&f.history, &me, enters), count(&f.history, &me, arms)), (1, 1));
+    assert_eq!(f.state.parent_pubkey, s.seat, "under the key the ledger names it by");
+    assert_eq!(f.state.dispute_state, deposits_core::types::DisputeState::Armed);
+    assert_eq!(f.history.last().unwrap().content_hash, before.last().unwrap().content_hash);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn with_nothing_kept_a_member_seated_under_its_other_form_does_as_any_member() {
-    let plain = with_nothing_kept(false, false).await;
-    for odd in [false, true] {
-        let flipped = with_nothing_kept(odd, true).await;
-        assert_eq!((flipped.0, flipped.1), (plain.0, plain.1), "odd {odd}");
+async fn with_nothing_kept_a_member_reads_its_dispute_back_from_the_relay() {
+    with_nothing_kept(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_nothing_kept_a_02_member_seated_as_03_reads_its_dispute_back() {
+    with_nothing_kept(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_nothing_kept_a_03_member_seated_as_02_reads_its_dispute_back() {
+    with_nothing_kept(true, true).await;
+}
+
+/// What cannot be helped: the restored machine is on a relay that holds the ledger and none of
+/// its acts. It enters and arms again, and its second DisputeEnter is at the SAME sequence on the
+/// same parent as the first. What that pair is, once both relays' updates are in one place:
+/// - no Equivocation: the proof is refused, a disputant does not operate the ledger at that
+///   sequence (DEP-06 proof 3 is the operator's);
+/// - one armer: the draw counts the member once, with one of its two arms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn where_the_relay_lacks_its_acts_a_restored_member_signs_one_sequence_twice() {
+    let (s, judge) = armed(false, false).await;
+    let me = s.ms[0].pk();
+    let first = acts(&s, &judge).await;
+    // a relay with the ledger's own chain and nothing of the dispute
+    let elsewhere = s.net.beside(Vec::new()).await;
+    let seeder = elsewhere.node(78).await;
+    for u in &s.chain.updates {
+        seeder.node.nostr.broadcast_ledger_update_at(u, None).await.unwrap();
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_02_member_seated_as_03_disputes_arms_and_knows_its_fork_again() {
-    disputes(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_03_member_seated_as_02_disputes_arms_and_knows_its_fork_again() {
-    disputes(true).await;
+    let fresh = restored(&s, &elsewhere).await;
+    let f = s.fork(&fresh).expect("it entered again");
+    let second: Vec<SignedLedgerUpdate> =
+        f.history.iter().filter(|u| x(&u.operator_id) == x(&me)).cloned().collect();
+    let enter = |us: &[SignedLedgerUpdate]| {
+        us.iter()
+            .find(|u| LedgerOperation::tlv_decode(&u.message).is_ok_and(|o| enters(&o)))
+            .cloned()
+            .expect("an entry")
+    };
+    let (a, b) = (enter(&first), enter(&second));
+    assert_ne!(a.content_hash, b.content_hash, "a second entry");
+    assert_eq!(
+        (a.sequence_number, a.previous_hash),
+        (b.sequence_number, b.previous_hash),
+        "at the same sequence on the same parent"
+    );
+    // both in one place: the first relay gets what the restored machine signed
+    for u in &second {
+        s.ms[1].node.nostr.broadcast_ledger_update_at(u, None).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let proof = deposits_core::fraud::FraudProof {
+        proof_type: deposits_core::fraud::FraudProofType::Equivocation,
+        accused: hex::encode(a.operator_id.serialize()),
+        ledger_id: s.id.clone(),
+        evidence: deposits_core::fraud::FraudEvidence::Equivocation {
+            sequence: a.sequence_number,
+            update_a_hex: hex::encode(a.tlv_encode()),
+            update_b_hex: hex::encode(b.tlv_encode()),
+        },
+    };
+    let verdict = deposits_core::fraud::verify_equivocation(&proof, &s.chain.updates);
+    eprintln!("the pair as an Equivocation proof: {verdict:?}");
+    assert!(verdict.is_err(), "the pair convicts nobody of equivocation");
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    assert_eq!((count(&ups, &me, enters), count(&ups, &me, arms)), (2, 2), "a judge reads both");
+    let armers = super::armers::collect_armers(&ups);
+    let mine: Vec<_> = armers.iter().filter(|r| x(&r.key) == x(&me)).collect();
+    assert_eq!((armers.len(), mine.len()), (3, 1), "and counts the member once");
+    let pledged = |us: &[SignedLedgerUpdate]| -> Vec<[u8; 32]> {
+        us.iter()
+            .filter_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+                Ok(LedgerOperation::DisputeArmed { replacement_collateral: Some(c), .. }) => Some(c.txid),
+                _ => None,
+            })
+            .collect()
+    };
+    eprintln!(
+        "its two arms pledge {:?} and {:?}; the draw takes the arm that pledges {:?}",
+        pledged(&first).iter().map(|t| hex::encode(&t[..4])).collect::<Vec<_>>(),
+        pledged(&second).iter().map(|t| hex::encode(&t[..4])).collect::<Vec<_>>(),
+        mine[0].collateral.as_ref().map(|c| hex::encode(&c.txid[..4])),
+    );
 }
 
 /// The member seated under its other form through the whole dispute: it reveals, wins the draw (a
