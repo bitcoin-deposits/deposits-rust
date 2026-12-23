@@ -4467,11 +4467,14 @@ impl Node {
         out
     }
 
-    /// Notes whose update has left the replica's history, in memory and on disk: each looked for
-    /// on the relays by its sequence (and hash, where the note has one), a few times. One found is
-    /// judged as any other; one the relays answered for and did not hold is dropped, and logged: a
-    /// note nobody can judge must not stop our cosigning on the ledger for good. Where the relays
-    /// did not answer, it is kept for the next start.
+    /// Notes whose update has left the replica's history, in memory and on disk, and of which we
+    /// kept no copy: each looked for on the relays at its sequence, a few times. A note with a hash
+    /// takes the update of that hash. A note without one (older builds) takes every authentic
+    /// update the relays hold there that proves a fault, each kept as a note of its own: where the
+    /// operator signed two at one sequence, the honest one hides nothing. A note the relays
+    /// answered for, whole, and that nothing there proves is dropped, and logged: a note nobody
+    /// can judge must not stop our cosigning on the ledger for good. Where the relays did not
+    /// answer, it is kept for the next start.
     pub(crate) async fn noted_faults_off_the_relays(
         &self,
         missing: Vec<(String, u64, Option<[u8; 32]>)>,
@@ -4480,8 +4483,16 @@ impl Node {
         let mut out = Vec::new();
         for (id, seq, hash) in missing {
             let short = &id[..16.min(id.len())];
+            // what we hold before it, for the QuorumBegin that governs it
+            let before = {
+                let l = self.handler.ledgers.lock().unwrap().get(&id).cloned();
+                let held = l.map(|l| l.read().unwrap().history.clone()).unwrap_or_default();
+                let mut whole = self.handler.complete_history(&id, held);
+                whole.retain(|w| w.sequence_number < seq);
+                whole
+            };
             let mut answered = false;
-            let mut found = None;
+            let mut found = Vec::new();
             for i in 0..TRIES {
                 if i > 0 {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -4489,40 +4500,53 @@ impl Node {
                 match self.nostr.fetch_ledger_updates_at_seq(&id, seq).await {
                     Ok(at) => {
                         answered = true;
-                        found = at.into_iter().find(|u| {
-                            hash.is_none_or(|h| h == u.content_hash) && u.verify_authentic().is_ok()
-                        });
-                        if found.is_some() {
+                        let mut seen = std::collections::HashSet::new();
+                        found = at
+                            .into_iter()
+                            .filter(|u| {
+                                u.sequence_number == seq
+                                    && u.ledger_id_hex() == id.split('_').next().unwrap_or(&id)
+                                    && hash.is_none_or(|h| h == u.content_hash)
+                                    && u.verify_authentic().is_ok()
+                                    && seen.insert(u.content_hash)
+                            })
+                            .collect();
+                        if !found.is_empty() {
                             break;
                         }
                     }
                     Err(e) => tracing::debug!("{short}... seq {seq}: the relays did not answer ({e})"),
                 }
             }
-            match found {
-                Some(u) => {
-                    // what we hold before it, for the QuorumBegin that governs it
-                    let before = {
-                        let l = self.handler.ledgers.lock().unwrap().get(&id).cloned();
-                        let held = l.map(|l| l.read().unwrap().history.clone()).unwrap_or_default();
-                        let mut whole = self.handler.complete_history(&id, held);
-                        whole.retain(|w| w.sequence_number < seq);
-                        whole
-                    };
-                    let fork = format!("{id}_");
-                    let forked = (self.handler.ledgers.lock().unwrap().keys()).any(|k| k.starts_with(&fork));
-                    tracing::info!("{short}... seq {seq}: the update noted as a fault, read off the relays");
-                    out.push((crate::handler::Fault::at(&id, &before, &u), forked));
+            if hash.is_none() {
+                let mut proving = Vec::new();
+                for u in found {
+                    if self.verify_fraud_broadcast_locally(&ncu_of(&id, &u)).await.is_ok() {
+                        proving.push(u);
+                    }
                 }
-                None if answered => {
+                found = proving;
+            }
+            let fork = format!("{id}_");
+            let forked = (self.handler.ledgers.lock().unwrap().keys()).any(|k| k.starts_with(&fork));
+            if found.is_empty() {
+                if answered {
                     tracing::warn!(
                         "{short}... seq {seq}: noted as a fault, but the update is in neither our history nor the relays': the note is dropped"
                     );
-                    self.handler.drop_fault(&id, seq);
+                    self.handler.drop_fault(&id, seq, hash);
+                } else {
+                    tracing::warn!(
+                        "{short}... seq {seq}: noted as a fault, the update is not in our history, and the relays did not answer: kept for the next start"
+                    );
                 }
-                None => tracing::warn!(
-                    "{short}... seq {seq}: noted as a fault, the update is not in our history, and the relays did not answer: kept for the next start"
-                ),
+                continue;
+            }
+            for u in found {
+                tracing::info!("{short}... seq {seq}: the update noted as a fault, read off the relays");
+                // our own copy from now on, a note of its own (it replaces one without a hash)
+                self.handler.note_fault_kept(&id, &u);
+                out.push((crate::handler::Fault::at(&id, &before, &u, Some(u.content_hash)), forked));
             }
         }
         out
@@ -4549,25 +4573,11 @@ impl Node {
             update: fault,
             governing_qb,
             cosigned,
+            note,
         } = f;
         let node = self;
         let last_valid = fault.sequence_number.saturating_sub(1);
-        let ncu = deposits_core::fraud::FraudBroadcast {
-            proof: deposits_core::fraud::FraudProof {
-                proof_type: deposits_core::fraud::FraudProofType::NonConformingUpdate,
-                accused: hex::encode(fault.operator_id.serialize()),
-                ledger_id: ledger_id.clone(),
-                evidence: deposits_core::fraud::FraudEvidence::NonConformingUpdate {
-                    fault_sequence: fault.sequence_number,
-                    fault_update_hex: {
-                        use deposits_core::TlvEncode;
-                        hex::encode(fault.tlv_encode())
-                    },
-                },
-            },
-            embedding: None,
-            causal_chain: Vec::new(),
-        };
+        let ncu = ncu_of(&ledger_id, &fault);
         // DEP-06 "Verify before publishing": the replica's verdict can be wrong.
         if let Err(e) = node.verify_fraud_broadcast_locally(&ncu).await {
             tracing::warn!(
@@ -4577,7 +4587,7 @@ impl Node {
                 fault.sequence_number,
                 e
             );
-            node.handler.drop_fault(&ledger_id, fault.sequence_number);
+            node.handler.drop_fault(&ledger_id, fault.sequence_number, note);
             if !matches!(what, AtStart::JudgeOnly("its replica was repaired")) {
                 node.repair_replica(&ledger_id);
                 Box::pin(node.rejudge_faults(&ledger_id)).await;
@@ -4649,4 +4659,22 @@ pub(crate) enum AtStart {
     ProveOnly(&'static str),
     /// Judge it only: why.
     JudgeOnly(&'static str),
+}
+
+/// The non-conforming-update proof of `fault` on `ledger_id` (DEP-06).
+fn ncu_of(ledger_id: &str, fault: &deposits_core::types::SignedLedgerUpdate) -> deposits_core::fraud::FraudBroadcast {
+    use deposits_core::TlvEncode;
+    deposits_core::fraud::FraudBroadcast {
+        proof: deposits_core::fraud::FraudProof {
+            proof_type: deposits_core::fraud::FraudProofType::NonConformingUpdate,
+            accused: hex::encode(fault.operator_id.serialize()),
+            ledger_id: ledger_id.to_string(),
+            evidence: deposits_core::fraud::FraudEvidence::NonConformingUpdate {
+                fault_sequence: fault.sequence_number,
+                fault_update_hex: hex::encode(fault.tlv_encode()),
+            },
+        },
+        embedding: None,
+        causal_chain: Vec::new(),
+    }
 }
