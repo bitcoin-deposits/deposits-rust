@@ -772,8 +772,11 @@ impl Node {
         // fork point, carry the same content and differ only in who signed them; deduplicated
         // by content alone, all but one vanished and the rebuild lost their arms (DEP-06
         // authorised confiscation, CI 2026-10-14).
-        let mut seen: std::collections::HashSet<([u8; 33], [u8; 32])> =
-            std::collections::HashSet::new();
+        // By whole encoding: a copy with a cosigner key's parity byte flipped has the operator and
+        // content hash of the update, and a newer one read first dropped the update itself, so every
+        // judge had no verdict (review 2026-12-22); copies are kept once at the end
+        // (`one_per_update`), the one the ledger's records name.
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         // Page created_at BACKWARDS so the ENTIRE chain comes back, including
         // the genesis / QuorumBegin (the OLDEST events). The old forward
         // `.since` cursor against a newest-first relay only ever returned the
@@ -831,7 +834,7 @@ impl Node {
                 if let Ok(tlv) = BASE64.decode(&event.content) {
                     if let Ok(u) = deposits_core::types::SignedLedgerUpdate::decode_authentic(&tlv) {
                         if crate::nostr::update_is_of(&u, ledger_id)
-                            && seen.insert((u.operator_id.serialize(), u.content_hash))
+                            && seen.insert(deposits_core::TlvEncode::tlv_encode(&u))
                         {
                             all.push(u);
                             fresh += 1;
@@ -851,7 +854,8 @@ impl Node {
                 ReimportPage::Continue { until_ts: next } => until_ts = Some(next),
             }
         }
-        (all, newest_ts)
+        // a parity copy is the update it copies: no reader picks the copy
+        (deposits_core::acceptance::one_per_update(all), newest_ts)
     }
 
     /// Whether a backward reimport walk of `ledger_id` holds, whole, the branch of a winner that
@@ -1197,7 +1201,11 @@ impl Node {
             tokio::task::yield_now().await;
         }
         let pages = walk.pages();
-        let (mut all_fetched, dropped_unverified) = walk.finish();
+        let (all_fetched, dropped_unverified) = walk.finish();
+        // a parity copy is the update it copies: of a set, the one the ledger's records name, so an
+        // import never takes the copy for the update (review 2026-12-22: a newer copy with a
+        // cosigner key flipped left a fault ledger's history without its update)
+        let mut all_fetched = deposits_core::acceptance::one_per_update(all_fetched);
 
         if dropped_unverified > 0 {
             tracing::warn!(
@@ -1765,8 +1773,11 @@ impl Node {
         // fix/pattern as `fetch_all_ledger_updates_paginated` /
         // `reimport_joined_ledger`; terminate on a stall, not on page size.
         let mut all_fetched: Vec<deposits_core::SignedLedgerUpdate> = Vec::new();
-        let mut seen: std::collections::HashSet<([u8; 33], [u8; 32])> =
-            std::collections::HashSet::new();
+        // By whole encoding: a copy with a cosigner key's parity byte flipped has the operator and
+        // content hash of the update, and a newer one read first dropped the update itself, so every
+        // judge had no verdict (review 2026-12-22); copies are kept once at the end
+        // (`one_per_update`), the one the ledger's records name.
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut until_ts: Option<u64> = None;
         let mut pages = 0u32;
         let mut stalls = 0u32;
@@ -1800,7 +1811,7 @@ impl Node {
                 if let Ok(b) = BASE64.decode(&event.content) {
                     if let Ok(u) = deposits_core::SignedLedgerUpdate::decode_authentic(&b) {
                         if crate::nostr::update_is_of(&u, ledger_id)
-                            && seen.insert((u.operator_id.serialize(), u.content_hash))
+                            && seen.insert(deposits_core::TlvEncode::tlv_encode(&u))
                         {
                             all_fetched.push(u);
                             fresh += 1;
@@ -1822,7 +1833,7 @@ impl Node {
             tokio::task::yield_now().await;
         }
 
-        Ok(self.handler.adopt_owned_updates(ledger_id, all_fetched))
+        Ok(self.handler.adopt_owned_updates(ledger_id, deposits_core::acceptance::one_per_update(all_fetched)))
     }
 
     /// Route requests the background poll found (the subscription missed them) to the same

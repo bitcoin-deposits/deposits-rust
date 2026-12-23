@@ -3326,3 +3326,44 @@ async fn parity_copies_dated(dated: Option<u64>) {
     }
     assert!(found.is_empty(), "copies that changed the verdict: {found:?}");
 }
+
+/// An update whose operation does not decode is no entry, arm, QuorumBegin or anything else: one a
+/// member signs at the sequence of its own arm, beside another member's entry, left that member's arm
+/// out of cl-deposits' rebuild (review 2026-12-23). Here: one of each member's, beside each update
+/// of the dispute's kinds, and the verdict and the lapsed challenge are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_that_does_not_decode_is_nothing_to_a_judge() {
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    let judge = s.net.node(77).await;
+    assert_eq!(settled(&s, &judge, &tx, h).await, Some(true), "excused, with nothing added");
+    let ups = judge.node.fetch_settled_updates(&s.id).await;
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let mut n = 0u8;
+    for like in ups.iter().filter(|u| {
+        use deposits_core::vault_spend::{op_is, DISPUTE_ACQUIRE, DISPUTE_ENTER, QUORUM_BEGIN};
+        op_is(&u.message, DISPUTE_ENTER) || op_is(&u.message, QUORUM_BEGIN) || op_is(&u.message, DISPUTE_ACQUIRE) || op_is(&u.message, 57)
+    }) {
+        for m in &s.ms {
+            let mut u = like.clone();
+            u.operator_id = m.pk();
+            u.cosignatures.clear();
+            u.message.truncate(6.min(u.message.len() - 1));
+            assert!(deposits_core::TlvDecode::tlv_decode(&u.message).map(|_: LedgerOperation| ()).is_err());
+            u.content_hash = u.compute_hash();
+            u.operator_signature = secp
+                .sign_schnorr_no_aux_rand(&bitcoin::secp256k1::Message::from_digest(u.operator_digest()), &m.kp)
+                .serialize();
+            s.publish(m, &u).await;
+            n += 1;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let j = s.net.node(120).await;
+    assert_eq!(settled(&s, &j, &tx, h).await, Some(true), "excused, with {n} that do not decode");
+    assert!(!convicts(&s, &j, &tx, h, &s.ms[0]).await, "and no signer convicted");
+}

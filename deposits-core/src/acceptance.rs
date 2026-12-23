@@ -182,7 +182,9 @@ pub fn decode_authentic_all<B: AsRef<[u8]> + Sync>(encoded: &[B]) -> Vec<SignedL
             .chunks(encoded.len().div_ceil(threads))
             .map(|part| s.spawn(move || of(part)))
             .collect();
-        let checked = parts.into_iter().map(|p| p.join().expect("signature check panicked"));
+        let checked = parts
+            .into_iter()
+            .map(|p| p.join().expect("signature check panicked"));
         checked.flatten().collect()
     })
 }
@@ -217,4 +219,119 @@ pub fn seated_keys(state: &LedgerState) -> Vec<PublicKey> {
 /// [`parity_copy_among`] the keys `state` seats.
 pub fn parity_copy(state: &LedgerState, update: &SignedLedgerUpdate) -> bool {
     parity_copy_among(&seated_keys(state), update)
+}
+
+/// Whether `a` and `b` are one party's key: the same x-coordinate, whatever their parity bytes
+/// (DEP-02 "A hash does not name one update"). Every comparison of who signed goes through it.
+pub fn same_party(a: &PublicKey, b: &PublicKey) -> bool {
+    a.x_only_public_key().0 == b.x_only_public_key().0
+}
+
+/// The forms of the keys a ledger's own records give, among `updates`: the operator a sequence-0
+/// `LedgerOpen` names for itself, and every key named by an operation of a party already known.
+fn named_key_forms(updates: &[SignedLedgerUpdate]) -> std::collections::HashSet<PublicKey> {
+    use std::collections::HashSet;
+    let ops: Vec<Option<LedgerOperation>> = updates
+        .iter()
+        .map(|u| LedgerOperation::tlv_decode(&u.message).ok())
+        .collect();
+    let mut named: HashSet<PublicKey> = HashSet::new();
+    for (u, o) in updates.iter().zip(&ops) {
+        if let (0, Some(LedgerOperation::LedgerOpen { operator_id, .. })) = (u.sequence_number, o) {
+            if *operator_id == u.operator_id {
+                named.insert(u.operator_id);
+            }
+        }
+    }
+    let keys_of = |o: &LedgerOperation| -> Vec<PublicKey> {
+        match o {
+            LedgerOperation::LedgerOpen { operator_id, .. }
+            | LedgerOperation::QuorumJoin { operator_id, .. } => vec![*operator_id],
+            LedgerOperation::QuorumAddMember { quorum_member, .. }
+            | LedgerOperation::QuorumRemoveMember { quorum_member, .. } => vec![*quorum_member],
+            LedgerOperation::QuorumBegin {
+                quorum_members,
+                migration_receiver,
+                ..
+            } => quorum_members
+                .iter()
+                .map(|m| m.pubkey)
+                .chain(*migration_receiver)
+                .collect(),
+            LedgerOperation::DisputeAcquire { new_custodian, .. } => vec![*new_custodian],
+            _ => Vec::new(),
+        }
+    };
+    loop {
+        let known: HashSet<_> = named.iter().map(|k| k.x_only_public_key().0).collect();
+        let before = named.len();
+        for (u, o) in updates.iter().zip(&ops) {
+            if let Some(o) = o {
+                if known.contains(&u.operator_id.x_only_public_key().0) {
+                    named.extend(keys_of(o));
+                }
+            }
+        }
+        if named.len() == before {
+            return named;
+        }
+    }
+}
+
+/// `updates` with each set of parity copies of one update kept once: the same x-only operator and
+/// chain hash, differing only in a parity byte that no hash covers. Of a set the one kept names its
+/// keys as the ledger's records do ([`named_key_forms`]), between equals the least encoding; where
+/// the records name none of them (no `LedgerOpen` in the set) all are kept. The order is kept, and
+/// the choice never turns on it. A copy
+/// is the update it copies, never a second author or a second update: the relay read and every
+/// judge's set go through this (review 2026-12-22; one copy beside each recorded update changed two
+/// recorded verdicts in each program). Mirrors cl-deposits' `one-per-update`.
+pub fn one_per_update(updates: Vec<SignedLedgerUpdate>) -> Vec<SignedLedgerUpdate> {
+    use std::collections::HashMap;
+    let key = |u: &SignedLedgerUpdate| {
+        (
+            u.operator_id.x_only_public_key().0.serialize(),
+            u.chain_hash(),
+        )
+    };
+    let mut groups: HashMap<([u8; 32], [u8; 32]), Vec<usize>> = HashMap::new();
+    for (i, u) in updates.iter().enumerate() {
+        groups.entry(key(u)).or_default().push(i);
+    }
+    if groups.len() == updates.len() {
+        return updates;
+    }
+    let named = named_key_forms(&updates);
+    let score = |u: &SignedLedgerUpdate| {
+        2 * usize::from(named.contains(&u.operator_id))
+            + u.cosignatures
+                .iter()
+                .filter(|c| named.contains(&c.cosigner_pubkey))
+                .count()
+    };
+    let encoding = |i: usize| deposits_protocol::tlv::TlvEncode::tlv_encode(&updates[i]);
+    let mut keep = vec![false; updates.len()];
+    for idx in groups.values() {
+        // nothing the records name tells the copies apart: all are kept, as before, for whoever
+        // knows the seated keys (a replica) to judge, and the choice turns on no order
+        if idx.iter().all(|&i| score(&updates[i]) == 0) {
+            idx.iter().for_each(|&i| keep[i] = true);
+            continue;
+        }
+        // the one naming most keys as the records do; between equals, the least encoding
+        let best = idx.iter().copied().fold(idx[0], |a, b| {
+            let (sa, sb) = (score(&updates[a]), score(&updates[b]));
+            if sb > sa || (sb == sa && encoding(b) < encoding(a)) {
+                b
+            } else {
+                a
+            }
+        });
+        keep[best] = true;
+    }
+    updates
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(u, k)| k.then_some(u))
+        .collect()
 }
