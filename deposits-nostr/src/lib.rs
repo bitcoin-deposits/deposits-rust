@@ -1254,30 +1254,50 @@ impl AdvertisedCapabilities {
     }
 }
 
+/// What one relay did with an advertisement's retraction.
+#[derive(Debug, Clone)]
+pub struct RelayRetraction {
+    pub relay: String,
+    /// Its answer to the deletion: taken, or its refusal or silence.
+    pub taken: Result<(), String>,
+    /// Whether it serves the advertisement afterwards. `None`: it did not finish the read-back
+    /// (its answer never reached its end), so nothing shows the advertisement gone there.
+    pub served: Option<bool>,
+}
+
 /// What became of an advertisement's retraction ([`NostrTransport::delete_ledger_advertisement`]).
 #[derive(Debug, Clone)]
 pub struct Retraction {
     /// The deletion event's id.
     pub deletion_event: String,
-    /// Each relay it was sent to, and that relay's refusal or silence.
-    pub relays: Vec<(String, Result<(), String>)>,
-    /// Whether a relay still serves the advertisement afterwards; `None`: not read.
-    pub served: Option<bool>,
+    /// Every relay the advertisement is published to, the durable ones too, and what each did.
+    pub relays: Vec<RelayRetraction>,
 }
 
 impl Retraction {
-    /// Whether the ledger must still be taken for advertised: a relay refused the deletion or did
-    /// not answer, one still serves the advert, or what they serve was not read.
+    /// Whether the ledger must still be taken for advertised: there is no relay that both took the
+    /// deletion and was read to the end without the advertisement, for every relay it was sent to.
     pub fn advertised(&self) -> bool {
-        self.relays.is_empty() || self.relays.iter().any(|(_, r)| r.is_err()) || self.served != Some(false)
+        self.relays.is_empty() || self.relays.iter().any(|r| r.taken.is_err() || r.served != Some(false))
+    }
+
+    /// Whether some relay still serves it; `None` when none was seen to and one was not read to the end.
+    pub fn served(&self) -> Option<bool> {
+        if self.relays.iter().any(|r| r.served == Some(true)) {
+            Some(true)
+        } else if self.relays.is_empty() || self.relays.iter().any(|r| r.served.is_none()) {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     /// The admin reply: `advertised` as above, and each relay's word.
     pub fn reply(&self, ledger_id: &str) -> serde_json::Value {
         let relays: Vec<serde_json::Value> = (self.relays.iter())
-            .map(|(url, r)| match r {
-                Ok(()) => serde_json::json!({"relay": url, "taken": true}),
-                Err(why) => serde_json::json!({"relay": url, "taken": false, "why": why}),
+            .map(|r| match &r.taken {
+                Ok(()) => serde_json::json!({"relay": r.relay, "taken": true, "still_served": r.served}),
+                Err(why) => serde_json::json!({"relay": r.relay, "taken": false, "why": why, "still_served": r.served}),
             })
             .collect();
         serde_json::json!({
@@ -1285,7 +1305,7 @@ impl Retraction {
             "advertised": self.advertised(),
             "deletion_event": self.deletion_event,
             "relays": relays,
-            "still_served": self.served,
+            "still_served": self.served(),
         })
     }
 }
@@ -4581,24 +4601,38 @@ impl NostrTransport {
         // Each relay's own word: one that refuses the deletion still serves the advert, and whoever
         // asked must not be told it is gone (a relay that takes no deletion of anything else, as
         // cl-deposits' devnet relay, 2026-12-23).
+        // The durable relays too: adverts are copied there, and one that refuses keeps serving.
+        let mut targets = Vec::new();
+        for client in std::iter::once(&self.client).chain(self.slow_client.as_ref()) {
+            for (url, relay) in client.relays().await {
+                if !targets.iter().any(|(u, _): &(String, _)| *u == url.to_string()) {
+                    targets.push((url.to_string(), relay));
+                }
+            }
+        }
         let mut relays = Vec::new();
-        for (url, relay) in self.client.relays().await {
+        for (url, relay) in &targets {
             let took = tokio::time::timeout(Self::SEND_TIMEOUT, relay.send_event(event.clone())).await;
-            relays.push((
-                url.to_string(),
-                match took {
+            relays.push(RelayRetraction {
+                relay: url.clone(),
+                taken: match took {
                     Ok(Ok(_)) => Ok(()),
                     Ok(Err(e)) => Err(e.to_string()),
                     Err(_) => Err("no answer".to_string()),
                 },
-            ));
+                served: None,
+            });
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        // and what they serve now: a relay may take a deletion and keep the event (NIP-09 asks, no more)
-        let served = self.client.fetch_events(vec![filter], Some(std::time::Duration::from_secs(5))).await;
-        let served = served.map(|evs| evs.iter().any(|e| e.pubkey == author));
-        if let Some(ref tx) = self.mirror_tx {
-            let _ = tx.send(event);
+        // And what each serves now: a relay may take a deletion and keep the event (NIP-09 asks, no
+        // more). Each relay is asked itself and must finish its answer (EOSE): the pool's own
+        // fetch says Ok with whatever came, and a relay that never finished would pass for one
+        // that holds nothing (review 2026-12-23).
+        for ((_, relay), word) in targets.iter().zip(relays.iter_mut()) {
+            let read = relay
+                .fetch_events(vec![filter.clone()], std::time::Duration::from_secs(5), nostr_sdk::FilterOptions::ExitOnEOSE)
+                .await;
+            word.served = read.ok().map(|evs| evs.iter().any(|e| e.pubkey == author));
         }
         tracing::info!(
             "Retracted ledger advertisement: ledger={}, deletion={}, e-tags={}",
@@ -4606,11 +4640,7 @@ impl NostrTransport {
             &event_id[..16],
             matched
         );
-        Ok(Retraction {
-            deletion_event: event_id,
-            relays,
-            served: served.ok(),
-        })
+        Ok(Retraction { deletion_event: event_id, relays })
     }
 
     /// Publish a price oracle event (BTC/USD rate).

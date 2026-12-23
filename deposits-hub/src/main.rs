@@ -1498,6 +1498,23 @@ fn cmd_advertise(args: &[String]) -> Result<(), String> {
             )
             .await
             {
+                // A retraction is done only where every relay shows the advertisement gone: the
+                // node's reply says what each did, and anything less is an error here (review
+                // 2026-12-23: all refused, one of three accepted, none reachable all printed
+                // "retracted" and exited 0).
+                Ok(result) if action == "advertise_retract" => {
+                    let (lines, gone) = deposits_hub::admin_client::retraction_report(&result);
+                    let short = &ledger[..16.min(ledger.len())];
+                    if gone {
+                        println!("advertisement retracted on {} (ledger {})", node, short);
+                        println!("{}", lines.join("\n"));
+                        Ok::<(), String>(())
+                    } else {
+                        println!("advertisement NOT retracted on {} (ledger {}): still advertised", node, short);
+                        println!("{}", lines.join("\n"));
+                        Err(format!("the advertisement of {} is still advertised, or is not shown gone", short))
+                    }
+                }
                 Ok(_) => {
                     println!(
                         "advertisement {} on {} (ledger {})",
