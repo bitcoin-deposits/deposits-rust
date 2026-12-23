@@ -689,26 +689,62 @@ pub async fn may_reveal_by_hand(
         .map_err(|why| format!("{why} --unchecked reveals it all the same."))
 }
 
-/// The height the ledger's operator gives: what it advertises, else its answer to a balance query.
-/// 0 if it says nothing. Only the custodian the verified chain names is heard.
-/// The chain's height as an explorer, or else the ledger's operator in its signed advertisement or answer,
-/// says it; 0 if neither does. Not the ledger's own newest update, which can be far behind the chain.
-pub async fn told_tip(transport: &deposits_nostr::NostrTransport, ledger_id: &str, deposit_id: &[u8; 16]) -> u32 {
-    match explorer_tip().await {
-        Some(tip) => tip,
-        None => operator_tip(transport, ledger_id, deposit_id).await,
+/// Who said the height a wallet goes by, for how near a lock's timeout is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    /// an explorer or node the user named
+    Explorer,
+    /// the operator, in its signed answer to a question of our own
+    Answer,
+    /// the operator's advertisement, up to [`AD_FRESH_SECS`] old
+    Advertisement,
+}
+
+impl Told {
+    /// The blocks a lock must still have past the height, to give its secret: an advertisement's height is up
+    /// to [`AD_FRESH_SECS`] old, and the blocks mined since come on top.
+    pub fn margin(self) -> u32 {
+        match self {
+            Told::Advertisement => ADVERTISED_MARGIN,
+            _ => locks::LEG2_MIN_BLOCKS_LEFT,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Told::Explorer => "the explorer's",
+            Told::Answer => "the operator's answer to our question",
+            Told::Advertisement => "the operator's advertisement, up to 20 minutes old",
+        }
     }
 }
 
+/// The blocks a lock must have left past a height that only an advertisement told.
+pub const ADVERTISED_MARGIN: u32 = 12;
+
+/// The chain's height, and who said it: an explorer, else the ledger's operator ([`operator_told`]). `None`
+/// if nobody does. Not the ledger's own newest update, which can be far behind the chain.
+pub async fn told_tip(transport: &deposits_nostr::NostrTransport, ledger_id: &str, deposit_id: &[u8; 16]) -> Option<(u32, Told)> {
+    match explorer_tip().await {
+        Some(tip) => Some((tip, Told::Explorer)),
+        None => operator_told(transport, ledger_id, deposit_id).await,
+    }
+}
+
+/// [`operator_told`]'s height, 0 if it says none.
+async fn operator_tip(transport: &deposits_nostr::NostrTransport, ledger_id: &str, deposit_id: &[u8; 16]) -> u32 {
+    operator_told(transport, ledger_id, deposit_id).await.map_or(0, |(h, _)| h)
+}
+
 /// The block the operator tells: in its signed answer to a balance query of our own (a random `ask` makes it
-/// a request no earlier answer fits), else in an advertisement made within [`AD_FRESH_SECS`], else 0. An
+/// a request no earlier answer fits), else in an advertisement made within [`AD_FRESH_SECS`]. An
 /// advertisement went first, of any age: a relay that served an old one, really signed, told an old block
 /// (review, 2026-12-22).
-async fn operator_tip(
+async fn operator_told(
     transport: &deposits_nostr::NostrTransport,
     ledger_id: &str,
     deposit_id: &[u8; 16],
-) -> u32 {
+) -> Option<(u32, Told)> {
     use bitcoin::secp256k1::rand::{rngs::OsRng, RngCore};
     let mut ask = [0u8; 16];
     OsRng.fill_bytes(&mut ask);
@@ -718,17 +754,17 @@ async fn operator_tip(
             .and_then(|r| r.result?.get("block_height")?.as_u64())
             .and_then(|h| u32::try_from(h).ok());
         if let Some(h) = told.filter(|h| *h > 0) {
-            return h;
+            return Some((h, Told::Answer));
         }
     }
     match operator_ad(transport, ledger_id).await {
-        Ok(Some(ad)) => fresh_block(&ad, unix_now()),
-        _ => 0,
+        Ok(Some(ad)) => Some(fresh_block(&ad, unix_now())).filter(|h| *h > 0).map(|h| (h, Told::Advertisement)),
+        _ => None,
     }
 }
 
 /// How long after it was made, by our clock, an advertisement's `current_block` counts.
-pub const AD_FRESH_SECS: u64 = 3600;
+pub const AD_FRESH_SECS: u64 = 1200;
 
 /// The block `ad` says, if it was made within [`AD_FRESH_SECS`] of `now` (unix seconds), either way; else 0.
 pub fn fresh_block(ad: &deposits_nostr::LedgerAdvertisement, now: u64) -> u32 {
