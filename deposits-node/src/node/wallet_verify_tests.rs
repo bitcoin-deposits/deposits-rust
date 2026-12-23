@@ -2377,6 +2377,20 @@ async fn a_wallet_restored_from_its_phrase_takes_what_the_ledgers_opened() {
     };
     let rotate = deposits_core::signing::sign_op(rotate, &derive_secret_key_at_index(&seed, regtest, rotated).unwrap()).unwrap();
     real.push(&kp(OP), rotate, 31, &all);
+    // and one rotated to another key of this seed: still ours, under that key (review, 2026-12-22: it was told
+    // "this seed alone does not sign for" it). That key opened nothing of its own for a relay to show, and is the
+    // one a restored directory's next deposit would get.
+    let (moved, to) = (first_of(regtest) + 5, far + 2 + UNSEEN);
+    real.push(&kp(OP), opened(moved), 31, &all);
+    let rotate = LedgerOperation::DepositKeyRotate {
+        deposit_id: ours(moved).0,
+        new_descriptor: ours(to).1,
+        nonce: 1,
+        expiry: 200,
+        witness: DescriptorWitness::new(),
+    };
+    let rotate = deposits_core::signing::sign_op(rotate, &derive_secret_key_at_index(&seed, regtest, moved).unwrap()).unwrap();
+    real.push(&kp(OP), rotate, 31, &all);
     publish_old(&net, &real.updates).await;
     let mut other = funded_at(&net, "bcrt1qrestore2");
     publish_old(&net, &other.updates).await;
@@ -2400,10 +2414,12 @@ async fn a_wallet_restored_from_its_phrase_takes_what_the_ledgers_opened() {
     let kept: Vec<serde_json::Value> = serde_json::from_str(&read("deposits.json")).unwrap();
     let mut got: Vec<(String, u64)> = kept.iter().map(|d| (d["ledger_id"].as_str().unwrap().to_string(), d["key_index"].as_u64().unwrap())).collect();
     got.sort_by_key(|(_, n)| *n);
-    assert_eq!(got, [(id(&real), 0), (id(&real), u64::from(first_of(regtest))), (id(&real), u64::from(far))], "{said}");
+    assert_eq!(got, [(id(&real), 0), (id(&real), u64::from(first_of(regtest))), (id(&real), u64::from(far)), (id(&real), u64::from(to))], "{said}");
+    let it = kept.iter().find(|d| d["key_index"] == to).unwrap();
+    assert_eq!((it["deposit_id"].as_str().unwrap(), it["descriptor"].as_str().unwrap()), (hex::encode(ours(moved).0).as_str(), ours(to).1.as_str()));
     assert!(kept.iter().all(|d| d["status"] == "open"), "what it holds is the ledger's to say");
     assert!(said.contains("Looked for: deposits of one key"), "{said}");
-    let told = format!("opened with key {rotated}, and its descriptor is {} now, which this seed alone does not sign for", descriptor(9));
+    let told = format!("opened with key {rotated}, and its descriptor is {} now, which no key of this seed looked for signs for alone", descriptor(9));
     assert!(said.contains(&told), "{said}");
     assert!(said.contains(&format!("Relays asked: {}", net.relay)) && said.contains("relay not asked is missed"), "{said}");
     assert!(said.contains("Not taken") && said.contains("verified chain does not"), "{said}");
@@ -2417,6 +2433,7 @@ async fn a_wallet_restored_from_its_phrase_takes_what_the_ledgers_opened() {
     let out = String::from_utf8_lossy(&out.stdout).to_string();
     let n: u32 = out.lines().find_map(|l| l.strip_prefix("NEXT ")).unwrap().parse().unwrap();
     assert!(n > far + 1 + UNSEEN - 1, "{out}");
+    assert_ne!(n, to, "the key the rotated deposit signs with: {out}");
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&new), 0o700);
     for f in ["seed.hex", "deposits.json"] {

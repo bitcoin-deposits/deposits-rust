@@ -157,12 +157,21 @@ pub async fn restore(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     // 0, this one from its network's first.
     let mut used = BTreeSet::new();
     let mut opened = Vec::new();
+    // every key looked for, by its descriptor: a deposit rotated to one of them is still this seed's
+    let mut looked = std::collections::HashMap::new();
     let starts: BTreeSet<u32> = [0, first_of(config.network)].into_iter().chain(restored.hints.iter().copied()).collect();
     for start in starts {
         let mut from = start;
         loop {
             let numbers: Vec<u32> = (from..from.saturating_add(MOST_SKIPPED + 1)).filter(|n| !used.contains(n)).collect();
-            let ids: Vec<(String, u32)> = numbers.iter().filter_map(|n| Some((id_of(*n)?.0, *n))).collect();
+            let ids: Vec<(String, u32)> = numbers
+                .iter()
+                .filter_map(|n| {
+                    let (id, descriptor) = id_of(*n)?;
+                    looked.insert(descriptor, *n);
+                    Some((id, *n))
+                })
+                .collect();
             let names: Vec<String> = ids.iter().map(|(id, _)| id.clone()).collect();
             let found = transport.deposits_opened(&names).await?;
             let last = found.iter().filter_map(|(d, _)| ids.iter().find(|(id, _)| id == d).map(|(_, n)| *n)).max();
@@ -188,22 +197,28 @@ pub async fn restore(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let what = format!("{deposit} on ledger {short}...");
         match view.opened(&transport, &id).await {
             Ok(Some(o)) if o.at_open != descriptor => refused.push(format!("{what}: opened there with another descriptor, {}", o.at_open)),
-            // Rotated: it is ours no more to sign for with this seed alone.
-            Ok(Some(o)) if o.now.as_ref().is_some_and(|now| *now != descriptor) => refused.push(format!(
-                "{what}: opened with key {n}, and its descriptor is {} now, which this seed alone does not sign for",
+            // Rotated: to another key of this seed, it is ours under that key; else not ours to sign for alone.
+            Ok(Some(o)) if o.now.as_ref().is_some_and(|now| *now != descriptor && !looked.contains_key(now)) => refused.push(format!(
+                "{what}: opened with key {n}, and its descriptor is {} now, which no key of this seed looked for signs for alone",
                 o.now.unwrap_or_default()
             )),
-            Ok(Some(o)) => deposits.push((
-                serde_json::json!({
-                    "alias": format!("restored-{}", deposits.len() + 1),
-                    "ledger_id": ledger,
-                    "descriptor": descriptor,
-                    "deposit_id": deposit,
-                    "key_index": n,
-                    "status": "open",
-                }),
-                o.held,
-            )),
+            Ok(Some(o)) => {
+                let (descriptor, n) = match &o.now {
+                    Some(now) if *now != descriptor => (now.clone(), looked[now]),
+                    _ => (descriptor, *n),
+                };
+                deposits.push((
+                    serde_json::json!({
+                        "alias": format!("restored-{}", deposits.len() + 1),
+                        "ledger_id": ledger,
+                        "descriptor": descriptor,
+                        "deposit_id": deposit,
+                        "key_index": n,
+                        "status": "open",
+                    }),
+                    o.held,
+                ))
+            }
             Ok(None) => refused.push(format!("{what}: a relay names it, and the ledger's verified chain does not")),
             Err(why) => refused.push(format!("{what}: {why}; run restore again later")),
         }
