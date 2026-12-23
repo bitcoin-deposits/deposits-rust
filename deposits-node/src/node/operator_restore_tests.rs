@@ -344,7 +344,7 @@ async fn an_operator_signs_nothing_on_its_ledger_before_it_has_read_it_back() {
     for members in [0, 3] {
         let [first, second, third] = asked_before_the_read(members).await;
         assert!(!first.0 && first.1.contains("has not read it back from its relays"), "{first:?}");
-        assert!(!second.0 && second.1.contains("its relays returned nothing of it"), "{second:?}");
+        assert!(!second.0 && second.1.contains("its relays gave nothing of it"), "{second:?}");
         assert!(third.0, "{third:?}");
     }
 }

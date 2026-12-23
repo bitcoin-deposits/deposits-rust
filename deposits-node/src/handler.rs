@@ -4248,24 +4248,54 @@ impl DepositsHandler {
         }
     }
 
-    /// A read of our own ledger `ledger_id` from the relays came back whole (`fetched`, what they
-    /// hold of it) and what we could follow of it has been adopted: we sign on it again unless
-    /// they hold nothing of it, hold an update of ours beyond our tip, or hold another update of
-    /// ours than the one we hold at a sequence (same parent, other content).
-    pub fn own_ledger_read(&self, ledger_id: &str, fetched: &[SignedLedgerUpdate]) {
+    /// A read of our own ledger `ledger_id` from the relays has ended (`fetched`, what they gave of
+    /// it) and what we could follow of it has been adopted. We sign on it again unless:
+    /// - the signer's mark (the highest sequence it signed as this ledger's operator, kept where
+    ///   the data dir is not, [`Signer::operator_mark`]) is beyond our tip, whatever the relays
+    ///   gave: a read cut short looks like a whole one;
+    /// - the relays gave nothing of it, and no mark equal to our tip says the data dir is whole
+    ///   (with one, we sign, and `true` is returned: the ledger is to be sent to the relays again);
+    /// - they hold an update of ours beyond our tip, or another update of ours than the one we
+    ///   hold at a sequence (same parent, other content).
+    pub fn own_ledger_read(&self, ledger_id: &str, fetched: &[SignedLedgerUpdate]) -> bool {
         if !self.own_unread.lock().unwrap().contains_key(ledger_id) {
-            return;
+            return false;
         }
+        let mut resend = false;
         let verdict = (|| {
             let ledgers = self.ledgers.lock().unwrap();
             let l = ledgers.get(ledger_id)?.read().unwrap();
-            if fetched.is_empty() {
-                return Some(
-                    "its relays returned nothing of it (unreachable, or they do not hold it)"
-                        .to_string(),
-                );
-            }
             let tip = l.state.sequence;
+            let mark = self.signer.operator_mark(&l.ledger_id());
+            if let Ok(Some(n)) = mark {
+                if tip < n {
+                    return Some(format!(
+                        "this data dir (seq {tip}) is behind its signed mark (seq {n}): not signing"
+                    ));
+                }
+            }
+            if fetched.is_empty() {
+                return match mark {
+                    Ok(Some(n)) if n == tip => {
+                        tracing::warn!(
+                            "the relays hold nothing of our ledger {}; the signed mark is our tip (seq {n}): signing, and sending the ledger to the relays again",
+                            &ledger_id[..16.min(ledger_id.len())]
+                        );
+                        resend = true;
+                        None
+                    }
+                    Ok(Some(n)) => Some(format!(
+                        "its relays gave nothing of it (unreachable, or they do not hold it), and its signed mark (seq {n}) is not this data dir's tip (seq {tip}): nothing says this data dir is whole, not signing"
+                    )),
+                    Ok(None) | Err(deposits_signer_api::SignerError::Unsupported(_)) => Some(
+                        "its relays gave nothing of it (unreachable, or they do not hold it), and there is no signed mark for it: nothing says this data dir is whole, not signing"
+                            .to_string(),
+                    ),
+                    Err(e) => Some(format!(
+                        "its relays gave nothing of it (unreachable, or they do not hold it), and the signer could not be asked for its mark ({e}): not signing"
+                    )),
+                };
+            }
             let ours = || {
                 fetched.iter().filter(|u| {
                     deposits_core::acceptance::same_party(&u.operator_id, &self.our_node_id)
@@ -4307,6 +4337,7 @@ impl DepositsHandler {
                 unread.remove(ledger_id);
             }
         }
+        resend
     }
 
     /// Adopt the relay's newer cosigned updates for a ledger we operate, IN

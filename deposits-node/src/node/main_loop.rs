@@ -1858,7 +1858,22 @@ impl Node {
         let read = deposits_core::acceptance::one_per_update_from(all_fetched, &seats);
         let adopted = self.handler.adopt_owned_updates(ledger_id, read.clone());
         // and only now is anything signed on it
-        self.handler.own_ledger_read(ledger_id, &read);
+        if self.handler.own_ledger_read(ledger_id, &read) {
+            // the relays hold nothing of it and the data dir is whole: what we hold, to them
+            let ours: Vec<deposits_core::SignedLedgerUpdate> = self
+                .get_ledger(ledger_id)
+                .map(|l| l.history)
+                .unwrap_or_default();
+            for u in &ours {
+                if let Err(e) = self.nostr.broadcast_ledger_update_at(u, None).await {
+                    tracing::warn!(
+                        "our ledger {}: seq {} not sent to the relays again: {e}",
+                        &ledger_id[..16.min(ledger_id.len())],
+                        u.sequence_number
+                    );
+                }
+            }
+        }
         Ok(adopted)
     }
 
