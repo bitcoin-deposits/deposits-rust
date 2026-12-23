@@ -3077,46 +3077,45 @@ impl DepositsHandler {
 
     /// Every fault noted (before this start, or since) as [`Self::found_cosigned_fault`] sends it,
     /// where the update at its sequence is in the replica's history (by its hash, where the note
-    /// has one); with whether a dispute fork of ours exists for the ledger. A restart between
-    /// noting a fault and disputing it left the replica past the update and nobody to find it
-    /// again; notes from builds that only noted have no hash and are judged the same way.
-    pub(crate) fn noted_faults_to_judge(&self) -> Vec<(Fault, bool)> {
+    /// has one), the in-memory part or, past [`Self::history_retain`], the log on disk; with
+    /// whether a dispute fork of ours exists for the ledger. A restart between noting a fault and
+    /// disputing it left the replica past the update and nobody to find it again; notes from
+    /// builds that only noted have no hash and are judged the same way. Second: the notes whose
+    /// update is in neither (a ledger we no longer hold, a log rewritten since), to be looked for
+    /// on the relays.
+    pub(crate) fn noted_faults_to_judge(&self) -> (Vec<(Fault, bool)>, Vec<(String, u64, Option<[u8; 32]>)>) {
         let flagged: Vec<(String, Vec<(u64, Option<[u8; 32]>)>)> =
             (self.flagged_non_conforming.lock().unwrap().iter())
                 .map(|(k, v)| (k.clone(), v.iter().map(|(s, h)| (*s, *h)).collect()))
                 .collect();
         let ledgers = self.ledgers.lock().unwrap().clone();
-        let mut out = Vec::new();
+        let (mut out, mut missing) = (Vec::new(), Vec::new());
         for (id, notes) in flagged {
             let fork = format!("{id}_");
             let forked = ledgers.keys().any(|k| k.starts_with(&fork));
-            let Some(l) = ledgers.get(&id) else { continue };
-            let l = l.read().unwrap();
+            let Some(l) = ledgers.get(&id) else {
+                missing.extend(notes.into_iter().map(|(s, h)| (id.clone(), s, h)));
+                continue;
+            };
+            let held = l.read().unwrap().history.clone();
+            let mut whole: Option<Vec<SignedLedgerUpdate>> = None;
             for (seq, hash) in notes {
-                let Some(at) = l.history.iter().position(|u| {
+                let is = |u: &SignedLedgerUpdate| {
                     u.sequence_number == seq && hash.is_none_or(|h| h == u.content_hash)
-                }) else {
+                };
+                let history = if held.iter().any(is) {
+                    &held
+                } else {
+                    whole.get_or_insert_with(|| self.complete_history(&id, held.clone()))
+                };
+                let Some(at) = history.iter().position(is) else {
+                    missing.push((id.clone(), seq, hash));
                     continue;
                 };
-                let update = &l.history[at];
-                let (before, after) = l.history.split_at(at);
-                let _ = after;
-                // the operator then: the one before the update's, or the opener
-                let operator = before.last().map_or(update.operator_id, |u| u.operator_id);
-                out.push((
-                    Fault {
-                        ledger_id: id.clone(),
-                        update: update.clone(),
-                        governing_qb: deposits_core::fraud::governing_quorum_begin_seq(
-                            before, update,
-                        ),
-                        cosigned: !update.cosignatures.is_empty() && update.operator_id == operator,
-                    },
-                    forked,
-                ));
+                out.push((Fault::at(&id, &history[..at], &history[at]), forked));
             }
         }
-        out
+        (out, missing)
     }
 
     fn flagged_path(data_dir: &std::path::Path, ledger_id: &str) -> PathBuf {
@@ -6707,4 +6706,18 @@ pub(crate) struct Fault {
     pub update: SignedLedgerUpdate,
     pub governing_qb: Option<u64>,
     pub cosigned: bool,
+}
+
+impl Fault {
+    /// `update` of `ledger_id` after `before`, the history up to it.
+    pub(crate) fn at(ledger_id: &str, before: &[SignedLedgerUpdate], update: &SignedLedgerUpdate) -> Self {
+        // the operator then: the one before the update's, or the opener
+        let operator = before.last().map_or(update.operator_id, |u| u.operator_id);
+        Fault {
+            ledger_id: ledger_id.to_string(),
+            update: update.clone(),
+            governing_qb: deposits_core::fraud::governing_quorum_begin_seq(before, update),
+            cosigned: !update.cosignatures.is_empty() && update.operator_id == operator,
+        }
+    }
 }

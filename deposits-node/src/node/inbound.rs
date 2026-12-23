@@ -4342,8 +4342,10 @@ impl Node {
     pub(crate) async fn faults_to_judge_at_start(
         &self,
     ) -> Vec<(crate::handler::Fault, AtStart)> {
+        let (mut noted, missing) = self.handler.noted_faults_to_judge();
+        noted.extend(self.noted_faults_off_the_relays(missing).await);
         let mut out = Vec::new();
-        for (f, forked) in self.handler.noted_faults_to_judge() {
+        for (f, forked) in noted {
             let seq = f.update.sequence_number;
             let (member, start) = {
                 let ledgers = self.handler.ledgers.lock().unwrap();
@@ -4389,9 +4391,70 @@ impl Node {
         out
     }
 
+    /// Notes whose update has left the replica's history, in memory and on disk: each looked for
+    /// on the relays by its sequence (and hash, where the note has one), a few times. One found is
+    /// judged as any other; one the relays answered for and did not hold is dropped, and logged: a
+    /// note nobody can judge must not stop our cosigning on the ledger for good. Where the relays
+    /// did not answer, it is kept for the next start.
+    pub(crate) async fn noted_faults_off_the_relays(
+        &self,
+        missing: Vec<(String, u64, Option<[u8; 32]>)>,
+    ) -> Vec<(crate::handler::Fault, bool)> {
+        const TRIES: usize = 3;
+        let mut out = Vec::new();
+        for (id, seq, hash) in missing {
+            let short = &id[..16.min(id.len())];
+            let mut answered = false;
+            let mut found = None;
+            for i in 0..TRIES {
+                if i > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                match self.nostr.fetch_ledger_updates_at_seq(&id, seq).await {
+                    Ok(at) => {
+                        answered = true;
+                        found = at.into_iter().find(|u| {
+                            hash.is_none_or(|h| h == u.content_hash) && u.verify_authentic().is_ok()
+                        });
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    Err(e) => tracing::debug!("{short}... seq {seq}: the relays did not answer ({e})"),
+                }
+            }
+            match found {
+                Some(u) => {
+                    // what we hold before it, for the QuorumBegin that governs it
+                    let before = {
+                        let l = self.handler.ledgers.lock().unwrap().get(&id).cloned();
+                        let held = l.map(|l| l.read().unwrap().history.clone()).unwrap_or_default();
+                        let mut whole = self.handler.complete_history(&id, held);
+                        whole.retain(|w| w.sequence_number < seq);
+                        whole
+                    };
+                    let fork = format!("{id}_");
+                    let forked = (self.handler.ledgers.lock().unwrap().keys()).any(|k| k.starts_with(&fork));
+                    tracing::info!("{short}... seq {seq}: the update noted as a fault, read off the relays");
+                    out.push((crate::handler::Fault::at(&id, &before, &u), forked));
+                }
+                None if answered => {
+                    tracing::warn!(
+                        "{short}... seq {seq}: noted as a fault, but the update is in neither our history nor the relays': the note is dropped"
+                    );
+                    self.handler.drop_fault(&id, seq);
+                }
+                None => tracing::warn!(
+                    "{short}... seq {seq}: noted as a fault, the update is not in our history, and the relays did not answer: kept for the next start"
+                ),
+            }
+        }
+        out
+    }
+
     /// The notes of `ledger_id` judged again, after its replica was repaired.
     pub(crate) async fn rejudge_faults(self: &std::sync::Arc<Self>, ledger_id: &str) {
-        for (f, _) in self.handler.noted_faults_to_judge() {
+        for (f, _) in self.handler.noted_faults_to_judge().0 {
             if f.ledger_id == ledger_id {
                 Box::pin(self.judge_fault(f, AtStart::JudgeOnly("its replica was repaired"))).await;
             }

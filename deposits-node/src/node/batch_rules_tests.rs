@@ -757,3 +757,41 @@ async fn a_wrong_note_below_a_real_fault_hides_nothing() {
         m.node.handler.noted_faults(&id(&c))
     );
 }
+
+/// The noted update as the replica no longer holds it, in memory or on disk (past the in-memory
+/// cap, a log rewritten since): a start reads it off the relays and judges it.
+async fn noted_and_gone(net: &TestNet) -> (super::test_net::TestNode, Chain, SignedLedgerUpdate) {
+    let (m, mut c) = member(net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    m.hold(&stolen);
+    let fault = last(&stolen);
+    m.node.handler.note_fault(&id(&c), fault.sequence_number, Some(fault.content_hash));
+    let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+    l.write().unwrap().history.pop();
+    (m, c, fault)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_noted_fault_gone_from_the_history_is_judged_off_the_relays() {
+    let net = TestNet::new(H).await;
+    let (mut m, c, fault) = noted_and_gone(&net).await;
+    let p = crate::nostr::NostrTransport::new(kp(77).secret_key(), vec![net.relay.clone()])
+        .await
+        .unwrap();
+    p.broadcast_ledger_update(&fault).await.unwrap();
+    m.start().await;
+    assert!(until(20, || disputed(&m, &c)).await);
+}
+
+/// The same with no relay holding it: the note is dropped, so it does not stop our cosigning on the
+/// ledger for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_noted_fault_nobody_holds_is_dropped() {
+    let net = TestNet::new(H).await;
+    let (mut m, c, fault) = noted_and_gone(&net).await;
+    assert_eq!(m.node.handler.flagged_non_conforming(&id(&c)), Some(fault.sequence_number));
+    m.start().await;
+    assert!(until(20, || m.node.handler.flagged_non_conforming(&id(&c)).is_none()).await);
+    assert!(!disputed(&m, &c));
+}
