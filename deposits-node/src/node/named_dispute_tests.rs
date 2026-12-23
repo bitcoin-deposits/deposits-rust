@@ -3111,6 +3111,79 @@ async fn a_forks_dispute_acts_a_relay_lost_are_sent_again_by_the_signer_or_a_mem
     assert!(held[&s.id].keys().all(|k| parties.iter().any(|p| hex::encode(p) == *k)), "only parties of the ledger");
 }
 
+/// One world (review 2026-12-23): a member enters, then arms forty rounds more; a fellow member reads
+/// all of it as it comes; the signer goes; the relay loses the entry. The fellow still has the entry
+/// (no number of arms pushes it out of what it keeps) and sends it again at its turn, and a judge's
+/// read by name gives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_forty_arm_rounds_a_member_still_sends_the_entry_a_relay_lost() {
+    use super::test_net::{held_by, lose};
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    let s = Spread::new().await;
+    s.dispute(0, s.tip).await;
+    let url = s.net.relay.clone();
+    let signer = s.ms[0].kp.x_only_public_key().0.serialize();
+    let other = s.ms[1].kp.x_only_public_key().0.serialize();
+    let fork: Vec<SignedLedgerUpdate> = {
+        let ledgers = s.ms[0].node.handler.ledgers.lock().unwrap();
+        let fork = ledgers.iter().find(|(k, _)| k.len() > 64 && k.starts_with(&s.id)).expect("the signer's fork");
+        let history = fork.1.read().unwrap().history.clone();
+        history
+    };
+    let entry = fork.iter().find(|u| u.message.get(2) == Some(&54)).unwrap().clone();
+    let arm = fork.iter().rev().find(|u| u.message.get(2) == Some(&57)).expect("an arm").clone();
+    // forty rounds more: the signer's own arms, each after the last, each signed
+    let secp = Secp256k1::new();
+    let mut arms = vec![arm.clone()];
+    for _ in 0..40 {
+        let last = arms.last().unwrap();
+        let mut u = arm.clone();
+        u.sequence_number = last.sequence_number + 1;
+        u.previous_hash = last.chain_hash();
+        u.cosignatures.clear();
+        u.operator_signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(u.operator_digest()), &s.ms[0].kp).serialize();
+        u.content_hash = u.compute_hash();
+        assert!(u.verify_authentic().is_ok(), "the round's arm is its signer's");
+        arms.push(u);
+    }
+    // the fellow reads the entry and every arm, as they come
+    s.ms[1].node.handle_ledger_update(super::verified_inbound_tests::arrived(&entry)).await;
+    for u in &arms {
+        s.ms[1].node.handle_ledger_update(super::verified_inbound_tests::arrived(u)).await;
+    }
+    let kept: Vec<SignedLedgerUpdate> = {
+        use deposits_core::TlvDecode;
+        let held = s.ms[1].node.handler.acts_held.lock().unwrap();
+        let of_signer = held.as_ref().and_then(|h| h.get(&s.id)).and_then(|l| l.get(&hex::encode(signer))).cloned();
+        (of_signer.unwrap_or_default().iter()).map(|e| SignedLedgerUpdate::tlv_decode(&hex::decode(e).unwrap()).unwrap()).collect()
+    };
+    let (entries, armed) = (kept.iter().filter(|u| *u == &entry).count(), kept.iter().filter(|u| u.message.get(2) == Some(&57)).count());
+    println!("ROUNDS the fellow keeps {entries} entry and {armed} arms after {} arms read", arms.len());
+    assert_eq!((entries, armed), (1, super::heal::ARMS_PER_SIGNER), "the entry is kept, and the newest arms");
+    // the signer is gone; the relay loses everything of its
+    lose(&url, |e| e.kind.as_u16() == 9100 && e.pubkey.to_bytes() == signer);
+    let parties: Vec<[u8; 32]> = (s.ms.iter()).map(|m| m.kp.x_only_public_key().0.serialize()).collect();
+    assert_eq!(s.ms[2].node.nostr.update_read_by_name(&url, &entry, &parties).await.ok(), Some(false), "lost");
+    s.ms[1].node.handler.relay_checks.lock().await.member_wait = Some((1, 1));
+    let resent = || {
+        use base64::Engine;
+        let mine = held_by(&url).into_iter().filter(|e| e.kind.as_u16() == 9100 && e.pubkey.to_bytes() == other);
+        let decoded = mine.filter_map(|e| base64::engine::general_purpose::STANDARD.decode(&e.content).ok());
+        decoded.filter_map(|b| SignedLedgerUpdate::decode_authentic(&b).ok()).collect::<Vec<_>>()
+    };
+    for _ in 0..10 {
+        s.ms[1].node.fill_relay_gaps().await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if resent().contains(&entry) {
+            break;
+        }
+    }
+    let sent = resent();
+    println!("ROUNDS the fellow sent {} acts again, the entry among them: {}", sent.len(), sent.contains(&entry));
+    assert!(sent.contains(&entry), "after forty arm rounds nobody has the entry to send");
+    assert_eq!(s.ms[2].node.nostr.update_read_by_name(&url, &entry, &parties).await.ok(), Some(true), "a judge's read by name gives the entry");
+}
+
 /// A chain backend that gives its blocks, empty, and has no answer on an output: a theft goes
 /// unreported, and until 2026-12-23 behind a line in the log alone. The vault is unheard: a verdict
 /// not reached, in the node's status, for as long as it lasts. And when the backend answers again,
