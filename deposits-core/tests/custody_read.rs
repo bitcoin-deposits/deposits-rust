@@ -168,7 +168,7 @@ fn custody_read_vector() {
     let v: serde_json::Value =
         serde_json::from_str(include_str!("vectors/custody_read.json")).unwrap();
     let cases = v["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 15);
+    assert_eq!(cases.len(), 17);
     for c in cases {
         assert_eq!(deposits_core::custody_read::vector_result(c), c["expect"], "{}", c["name"]);
         let mut back = c.clone();

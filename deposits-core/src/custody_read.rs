@@ -515,7 +515,12 @@ impl<'a> Reader<'a> {
             }
             match may_follow(&ledger.state, Some(at.u.operator_id), u) {
                 Ok(()) => newest.push((*u).clone()),
-                Err(why) if newest.is_empty() && strangers_signed(&ledger.state, u) => {
+                // a copy of a seated key's update with its parity byte flipped is no stranger's: absent
+                Err(why)
+                    if newest.is_empty()
+                        && strangers_signed(&ledger.state, u)
+                        && !crate::acceptance::parity_copy(&ledger.state, u) =>
+                {
                     unknown.get_or_insert(why);
                 }
                 // not committed, or not shown to be: absent

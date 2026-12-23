@@ -417,6 +417,20 @@ async fn write_custody_read_vector() {
     let all = few(&c);
     let hiding = |seq: u64| all.iter().filter(|u| u.sequence_number != seq).collect::<Vec<_>>();
     case("two quorums, and the newest updates", all.iter().collect(), &[]);
+    // A copy of the tip with a cosigner key's parity byte flipped verifies and has its hashes, and its key
+    // is seated by nobody: it made the reading refuse the ledger (merging merge9's reader-poison, 2026-12-22).
+    let tip = all.last().unwrap();
+    for i in 0..tip.cosignatures.len() {
+        let mut copy = tip.clone();
+        let mut key = copy.cosignatures[i].cosigner_pubkey.serialize();
+        key[0] ^= 1;
+        copy.cosignatures[i].cosigner_pubkey = bitcoin::secp256k1::PublicKey::from_slice(&key).unwrap();
+        case(
+            &format!("the same, with a copy of its tip whose cosigner key {i} has its parity byte flipped, first"),
+            std::iter::once(&copy).chain(all.iter()).collect(),
+            &[],
+        );
+    }
     case("without its LedgerOpen", hiding(0), &[]);
     case("without its second QuorumBegin", hiding(begun), &[]);
     case(
