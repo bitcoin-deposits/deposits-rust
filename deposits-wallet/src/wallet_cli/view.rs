@@ -1186,6 +1186,39 @@ fn line_hash(encoded: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    /// Decisions 1 and 2 (the user's): behind a switch, off until ruled, a view refuses to pay into a
+    /// quorum in force that seats one party twice, the custodian's own key, or a seat nobody consented to;
+    /// an exit is never refused, and winner_strangers stays a warning.
+    #[test]
+    fn a_flagged_quorum_is_refused_to_pay_into_only_with_the_switch() {
+        use deposits_core::TlvDecode;
+        let path = format!("{}/../deposits-core/tests/vectors/seat_warnings.json", env!("CARGO_MANIFEST_DIR"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let view_of = |name: &str| {
+            let c = v["cases"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap();
+            let us: Vec<SignedLedgerUpdate> = (c["updates"].as_array().unwrap().iter())
+                .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+                .collect();
+            LedgerView::of(c["ledger_id"].as_str().unwrap(), &us)
+        };
+        assert!(!refuse_flagged_quorum(), "off unless asked");
+        let run5 = view_of("a dispute winner seats its own second key and two strangers it holds");
+        for what in [Paying::Deposit, Paying::Offer, Paying::Invoice, Paying::Exit] {
+            assert_eq!(run5.flagged_refusal(what, false), None, "off: {what:?}");
+        }
+        for what in [Paying::Deposit, Paying::Offer, Paying::Invoice] {
+            let why = run5.flagged_refusal(what, true).expect("on");
+            assert!(why.contains("seq 13") && why.contains("its own key"), "{why}");
+        }
+        assert_eq!(run5.flagged_refusal(Paying::Exit, true), None, "an exit is still signed");
+        let twin = view_of("one party seated twice, 02x and 03x, the second seat never asked");
+        assert!(twin.flagged_refusal(Paying::Deposit, true).is_some());
+        let stranger = view_of("a dispute winner seats a stranger its chain staged without consent, beside former members");
+        assert!(stranger.flagged_refusal(Paying::Offer, true).is_some());
+        let honest = view_of("a dispute winner seats former members and an outsider that consented");
+        assert_eq!(honest.flagged_refusal(Paying::Deposit, true), None);
+    }
+
     /// A view of each of seat_warnings.json's chains says the warnings the vector gives, as sentences.
     #[test]
     fn a_view_says_what_the_quorums_it_holds_give_cause_to_think_about() {
