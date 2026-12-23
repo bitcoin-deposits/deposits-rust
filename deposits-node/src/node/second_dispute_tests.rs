@@ -696,3 +696,46 @@ fn the_winners_acquire_is_not_hidden_by_a_losers() {
     assert_eq!(binds_round(&vault, &found[0].0), None, "the thief's");
     assert_eq!(binds_round(&vault, &found[1].0), Some(1), "the winner's");
 }
+
+/// A stranger's parity copy of every arm, beside the arms and before them: as the CLI reads a
+/// dispute ([`super::armers::cli_dispute`]) each disputant is one armer, under the key its arm is
+/// signed with, which is the key its replacement collateral's script is made of
+/// (`recovery refund`).
+#[test]
+fn a_copy_of_an_arm_is_no_second_armer() {
+    let f = Fixture::load();
+    let copy = |u: &SignedLedgerUpdate| {
+        let mut c = u.clone();
+        let mut k = c.operator_id.serialize();
+        k[0] ^= 1;
+        c.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&k).unwrap();
+        assert!(c.verify_authentic().is_ok());
+        c
+    };
+    for which in ["first", "second"] {
+        let arms = f.arms(which);
+        let mut want: Vec<String> = arms.iter().map(|u| u.operator_id.to_string()).collect();
+        want.sort();
+        let mut ups: Vec<SignedLedgerUpdate> = arms.iter().map(copy).collect();
+        ups.extend(f.then(which));
+        let chain = f.at(u32::MAX);
+        let read = super::armers::cli_dispute(&chain, ups, None).updates;
+        let mut got: Vec<String> =
+            collect_armers(&read).iter().map(|a| a.key.to_string()).collect();
+        got.sort();
+        assert_eq!(got, want, "{which}");
+
+        // An arm that is on the relays only under the other form of its signer's key (a member
+        // seated under one form whose node signs under the other is nothing else to a reader): the
+        // armer is the member as the ledger seats it.
+        let hashes: Vec<[u8; 32]> = arms.iter().map(|u| u.chain_hash()).collect();
+        let only: Vec<SignedLedgerUpdate> = (f.then(which).iter())
+            .map(|u| if hashes.contains(&u.chain_hash()) { copy(u) } else { u.clone() })
+            .collect();
+        let read = super::armers::cli_dispute(&chain, only, None).updates;
+        let mut got: Vec<String> =
+            collect_armers(&read).iter().map(|a| a.key.to_string()).collect();
+        got.sort();
+        assert_eq!(got, want, "{which}, only the other form");
+    }
+}

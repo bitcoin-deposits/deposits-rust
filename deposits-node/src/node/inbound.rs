@@ -2143,7 +2143,7 @@ impl Node {
     /// `broadcast` verifies, and rests on somebody's silence: no verdict while a relay that may hold
     /// its answer is gone.
     async fn nobody_unheard(&self, broadcast: &deposits_core::fraud::FraudBroadcast) -> Result<(), String> {
-        let hash = broadcast.proof.proof_hash();
+        let hash = broadcast.proof.same_fault();
         let what = super::parked_proofs::parked_name(&broadcast.proof.ledger_id, &hash);
         match self.unheard(&what).await {
             Some(why) => Err(format!("{}{why}", deposits_core::fraud::NO_VERDICT)),
@@ -2298,7 +2298,7 @@ impl Node {
             // DEP-06 §The payment: our chain did not answer, or is not there yet. Not a verdict.
             if deposits_core::fraud::is_no_verdict(&e) {
                 self.await_verdict(
-                    &super::parked_proofs::parked_name(ledger_id, &broadcast.proof.proof_hash()),
+                    &super::parked_proofs::parked_name(ledger_id, &broadcast.proof.same_fault()),
                     &e,
                 );
                 let outcome = self.parked_fraud_proofs.lock().unwrap().park_for_chain(
@@ -2449,7 +2449,7 @@ impl Node {
         // proof made us enter 12bc96d2 at 34763, 10 767 blocks after its confiscation, and that
         // DisputeEnter's grounds convicted the only armer of its round 2 (regtest 2026-11-21).
         {
-            let armed_on_it = self.armed_on_proof(ledger_id, &broadcast.proof.proof_hash());
+            let armed_on_it = self.armed_on_proof(ledger_id, &broadcast.proof);
             let confiscated = !armed_on_it
                 && !matches!(
                     broadcast.proof.evidence,
@@ -2684,7 +2684,11 @@ impl Node {
     }
 
     /// [`armed_on_proof_in`] over the forks of `ledger_id` we hold.
-    pub(crate) fn armed_on_proof(&self, ledger_id: &str, proof_hash: &[u8; 32]) -> bool {
+    pub(crate) fn armed_on_proof(
+        &self,
+        ledger_id: &str,
+        proof: &deposits_core::fraud::FraudProof,
+    ) -> bool {
         let histories: Vec<Vec<deposits_core::SignedLedgerUpdate>> = {
             let ledgers = self.handler.ledgers.lock().unwrap();
             ledgers
@@ -2696,7 +2700,8 @@ impl Node {
         armed_on_proof_in(
             histories.iter().map(|h| h.as_slice()),
             &self.node_id,
-            proof_hash,
+            &proof.proof_hash(),
+            Some(proof.same_fault()),
         )
     }
 
@@ -3120,15 +3125,29 @@ pub(crate) fn armed_on_proof_in<'a>(
     forks: impl IntoIterator<Item = &'a [deposits_core::SignedLedgerUpdate]>,
     me: &bitcoin::secp256k1::PublicKey,
     proof_hash: &[u8; 32],
+    fault: Option<[u8; 32]>,
 ) -> bool {
+    use deposits_core::fraud::{FraudBroadcast, FraudProof};
     use deposits_core::messages::LedgerOperation;
     use deposits_core::TlvDecode;
+    // The proof our entry carries is `fault`'s: the same proof under the other form of its
+    // accused's key, or with an update it carries as a parity copy (DEP-06 `same_fault`).
+    let same = |body: &Option<String>| {
+        let carried = body.as_deref().and_then(|j| {
+            serde_json::from_str::<FraudBroadcast>(j)
+                .map(|b| b.proof)
+                .or_else(|_| serde_json::from_str::<FraudProof>(j))
+                .ok()
+        });
+        fault.is_some() && carried.map(|p| p.same_fault()) == fault
+    };
     forks.into_iter().any(|h| {
         let enter = h.iter().find(|u| {
             u.operator_id == *me
                 && matches!(
                     LedgerOperation::tlv_decode(&u.message),
-                    Ok(LedgerOperation::DisputeEnter { fraud_proof_hash: Some(p), .. }) if p == *proof_hash
+                    Ok(LedgerOperation::DisputeEnter { fraud_proof_hash: Some(p), fraud_proof, .. })
+                        if p == *proof_hash || same(&fraud_proof)
                 )
         });
         enter.is_some_and(|e| {
@@ -3341,9 +3360,9 @@ mod late_proof_tests {
     #[test]
     fn a_fork_entered_and_armed_on_the_proof_is_found() {
         let (fork, me, hash, _) = ref6_fork();
-        assert!(armed_on_proof_in([fork.as_slice()], &me, &hash));
+        assert!(armed_on_proof_in([fork.as_slice()], &me, &hash, None));
         assert!(
-            !armed_on_proof_in([fork.as_slice()], &me, &[7u8; 32]),
+            !armed_on_proof_in([fork.as_slice()], &me, &[7u8; 32], None),
             "another proof"
         );
         let other: bitcoin::secp256k1::PublicKey =
@@ -3351,7 +3370,7 @@ mod late_proof_tests {
                 .parse()
                 .unwrap();
         assert!(
-            !armed_on_proof_in([fork.as_slice()], &other, &hash),
+            !armed_on_proof_in([fork.as_slice()], &other, &hash, None),
             "another member's fork"
         );
         // Entered but not armed yet: the proof may still arm it.
@@ -3365,7 +3384,7 @@ mod late_proof_tests {
             })
             .cloned()
             .collect();
-        assert!(!armed_on_proof_in([entered.as_slice()], &me, &hash));
+        assert!(!armed_on_proof_in([entered.as_slice()], &me, &hash, None));
     }
 
     /// DEP-03 §When the set is final, locally: the re-sent proof opens no dispute of the

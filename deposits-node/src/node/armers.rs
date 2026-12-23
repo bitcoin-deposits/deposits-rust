@@ -1632,6 +1632,10 @@ pub fn cli_dispute(
         let tx = chain.get_tx(t).ok().flatten()?;
         Some((tx, matches!(chain.get_tx_block_height(t), Ok(Some(_)))))
     };
+    // What a relay sent: a parity copy is the update it copies, under the key the ledger's records
+    // name. Read as it came, a stranger's copy of an arm was a second armer under the other form
+    // of its key (two lottery participants, two inputs for one replacement collateral).
+    let updates = deposits_core::acceptance::one_per_update(updates);
     let updates =
         deposits_core::custody::settled(&updates, |a| super::acquire_binding::acquired(tx, a))
             .into_owned();

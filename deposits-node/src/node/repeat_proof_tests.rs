@@ -210,3 +210,78 @@ async fn a_proof_sent_again_draws_no_second_entry() {
     }
     assert_eq!(signed(&net, &m, &c).await, after, "all in turn");
 }
+
+/// `p` with its accused named by the other parity byte (`accused`), its carried updates as
+/// operator-flipped parity copies (`carried`), or both: the same proof of the same fault against
+/// the same party, for every purpose except its hash (DEP-06 "The accused is a party, not 33 bytes").
+fn in_form(p: &FraudBroadcast, accused: bool, carried: bool) -> FraudBroadcast {
+    let other = |k: &str| {
+        let mut b = hex::decode(k).unwrap();
+        b[0] ^= 1;
+        hex::encode(b)
+    };
+    let copy = |h: &str| {
+        let mut u = SignedLedgerUpdate::tlv_decode(&hex::decode(h).unwrap()).unwrap();
+        let mut k = u.operator_id.serialize();
+        k[0] ^= 1;
+        u.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&k).unwrap();
+        assert!(u.verify_authentic().is_ok());
+        hex::encode(u.tlv_encode())
+    };
+    let mut q = p.clone();
+    if accused {
+        q.proof.accused = other(&q.proof.accused);
+    }
+    if carried {
+        if let FraudEvidence::Equivocation { update_a_hex, update_b_hex, .. } = &mut q.proof.evidence {
+            *update_a_hex = copy(update_a_hex);
+            *update_b_hex = copy(update_b_hex);
+        }
+    }
+    q
+}
+
+/// One fault, delivered in every form of its proof, the forms that are not "as made" first: one
+/// `DisputeEnter`, one arm. (Before the accused was known by x a member did not act on the other
+/// forms at all: the first three deliveries here drew no entry.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_fault_in_every_form_of_its_proof_draws_one_entry() {
+    let net = TestNet::new(100).await;
+    let mut m = net.node(10).await;
+    let members = [m.kp, kp(11), kp(12)];
+    let mut c = ledger(&net, &members, 3);
+    let fault = c.updates.len() - 1;
+    rotated(&net, &mut c, &members, 40);
+    m.hold(&c);
+    let mut own = Chain::open(&m.kp, "bcrt1qown", 0, 0);
+    let joined = LedgerOperation::QuorumJoin {
+        operator_id: c.opener,
+        ledger_id: id(&c),
+        membership_expires: 90_000,
+    };
+    own.push(&m.kp, joined, 20, &[]);
+    m.hold(&own);
+    net.chain.fund(m.script(), 1_000_000_000);
+    let made = proof(&c, fault, 0);
+    let forms = [in_form(&made, true, true), in_form(&made, true, false), in_form(&made, false, true), made.clone()];
+    let hashes: std::collections::HashSet<_> = forms.iter().map(|f| f.proof.proof_hash()).collect();
+    let faults: std::collections::HashSet<_> = forms.iter().map(|f| f.proof.same_fault()).collect();
+    assert_eq!((hashes.len(), faults.len()), (4, 1), "four proof hashes, one fault");
+
+    m.start().await;
+    from_a_stranger(&net, &m, &forms[0], 81).await;
+    assert_eq!(signed(&net, &m, &c).await, (1, 1), "the proof with its accused and its updates in their other forms");
+    for f in forms.iter().chain(forms.iter().rev()) {
+        again(&net, &m, f).await;
+    }
+    assert_eq!(signed(&net, &m, &c).await, (1, 1), "every form, twice over");
+
+    drop(m);
+    let mut m = net.node(10).await;
+    m.start().await;
+    assert!(until(5, || m.node.is_quorum_member_of_ledger(&id(&c))).await);
+    for f in &forms {
+        again(&net, &m, f).await;
+    }
+    assert_eq!(signed(&net, &m, &c).await, (1, 1), "after a restart");
+}

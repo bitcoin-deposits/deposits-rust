@@ -36,7 +36,7 @@ pub(crate) struct Accusation {
 /// accused signs a new one of those with each update: one unpaid migration had a window for each.
 fn fault_key(b: &FraudBroadcast) -> String {
     use bitcoin::hashes::{sha256, Hash, HashEngine};
-    let whole = || hex::encode(b.proof.proof_hash());
+    let whole = || hex::encode(b.proof.same_fault());
     let FraudEvidence::UncreditedMigration {
         source_notice_update,
         source_qb_update,

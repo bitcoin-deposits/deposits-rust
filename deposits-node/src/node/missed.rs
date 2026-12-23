@@ -387,7 +387,8 @@ impl Node {
                 if !self.is_quorum_member_of_ledger(&p.broadcast.proof.ledger_id) {
                     continue;
                 }
-                let key = hex::encode(p.broadcast.proof.proof_hash());
+                // by the fault it proves: its other forms were handled with it
+                let key = hex::encode(p.broadcast.proof.same_fault());
                 if !self.missed_proofs_handled.lock().unwrap().insert(key) {
                     continue;
                 }

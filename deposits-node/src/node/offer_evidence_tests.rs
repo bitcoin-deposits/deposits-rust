@@ -943,3 +943,91 @@ async fn a_payment_named_as_the_watch_reads_it_is_credited_once() {
         ]))
         .is_some());
 }
+
+/// One uncredited payment, its proof on the relays under both forms of the accused's key (DEP-06
+/// "The accused is a party, not 33 bytes") and with its txid in capitals, the form that is not as
+/// made heard first: one `DisputeEnter`, one `ObligationRecord`, one arm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_payment_proven_in_every_form_is_owed_once() {
+    let mut w = World::new().await;
+    w.net.chain.fund(w.m.script(), 1_000_000_000);
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    let made = w.proof(&kp(11), paid, 9000);
+    let mut other = made.clone();
+    other.accused = {
+        let mut k = hex::decode(&made.accused).unwrap();
+        k[0] ^= 1;
+        hex::encode(k)
+    };
+    let mut capitals = made.clone();
+    if let FraudEvidence::UncreditedOnchain { txid, .. } = &mut capitals.evidence {
+        *txid = txid.to_uppercase();
+    }
+    assert_ne!(made.proof_hash(), other.proof_hash());
+    assert_eq!(made.same_fault(), other.same_fault());
+
+    w.m.start().await;
+    let stranger = crate::nostr::NostrTransport::new(kp(81).secret_key(), vec![w.net.relay.clone()])
+        .await
+        .unwrap();
+    for p in [&other, &capitals, &made] {
+        let b = FraudBroadcast { embedding: None, causal_chain: vec![], proof: p.clone() };
+        stranger.broadcast_fraud_proof(&b).await.unwrap();
+    }
+    assert!(w.receives(&other).await, "the member disputes on the other form of the accused");
+    for p in [&made, &capitals, &other, &made] {
+        w.m.node.auto_rearm_disputes().await;
+        w.net.mine(1, &[&w.m]);
+        w.receives(p).await;
+    }
+    let id = hex::encode(w.chain.id);
+    let forks: Vec<String> = {
+        let ledgers = w.m.node.handler.ledgers.lock().unwrap();
+        ledgers.keys().filter(|k| k.starts_with(&id) && **k != id).cloned().collect()
+    };
+    assert_eq!(forks.len(), 1, "one fork");
+    let count = |want: fn(&LedgerOperation) -> bool| {
+        use deposits_core::TlvDecode;
+        w.m.ledger(&forks[0])
+            .history
+            .iter()
+            .filter(|u| u.operator_id == w.m.pk())
+            .filter(|u| LedgerOperation::tlv_decode(&u.message).is_ok_and(|o| want(&o)))
+            .count()
+    };
+    assert_eq!(
+        (
+            count(|o| matches!(o, LedgerOperation::DisputeEnter { .. })),
+            count(|o| matches!(o, LedgerOperation::ObligationRecord { .. })),
+            count(|o| matches!(o, LedgerOperation::DisputeArmed { .. })),
+        ),
+        (1, 1, 1),
+        "entries, records, arms"
+    );
+}
+
+/// While the chain cannot show the payment, the proof under both forms of the accused's key waits
+/// in one place: one thing awaits a verdict, and both leave when the chain answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_forms_of_a_proof_wait_in_one_place() {
+    let w = World::new().await;
+    let paid = w.pay(9000);
+    w.net.mine(80, &[&w.m]);
+    let made = w.proof(&kp(11), paid, 9000);
+    let mut other = made.clone();
+    other.accused = {
+        let mut k = hex::decode(&made.accused).unwrap();
+        k[0] ^= 1;
+        hex::encode(k)
+    };
+    w.net.chain.blind.store(true, Ordering::Relaxed);
+    assert!(!w.receives(&other).await);
+    assert!(!w.receives(&made).await);
+    let waiting: Vec<String> = (w.m.node.awaited().into_iter())
+        .map(|(what, _, _)| what)
+        .filter(|what| what.starts_with("fraud proof"))
+        .collect();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(w.parked(), 2, "two texts in that place");
+}
