@@ -51,6 +51,11 @@ impl Node {
     /// `collateral_bps` is reserved for callers that supply a pre-known
     /// split; under the genesis-only flow the first `quorum begin` is
     /// authoritative, so this is currently unused.
+    /// [`Self::open_ledger`] as a running node does it (stub).
+    pub(crate) async fn open_ledger_read(&self, collateral_bps: Option<u16>) -> Result<Ledger, Error> {
+        self.open_ledger(collateral_bps)
+    }
+
     pub fn open_ledger(&self, _collateral_bps: Option<u16>) -> Result<Ledger, Error> {
         let used_addresses: std::collections::HashSet<String> = {
             let ledgers = self.handler.ledgers.lock().unwrap();

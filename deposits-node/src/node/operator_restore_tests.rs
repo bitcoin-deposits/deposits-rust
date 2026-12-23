@@ -851,7 +851,7 @@ async fn a_mark_with_no_ledger_signs_nothing_on_it() {
         assert!(op2.node.get_ledger(&id).is_none());
         let first = remove(&net, &op2, &id, 4, 8).await;
         // its operator opens a ledger again, at the same block
-        let again = op2.node.open_ledger(None).map(|l| l.ledger_id_hex()).map_err(|e| e.to_string());
+        let again = op2.node.open_ledger_read(None).await.map(|l| l.ledger_id_hex()).map_err(|e| e.to_string());
         let opened = op2.node.get_ledger(&id).map(|l| {
             l.history.iter().map(|u| (u.sequence_number, u.verify_operator_signature().is_ok())).collect::<Vec<_>>()
         });
@@ -871,6 +871,9 @@ async fn a_mark_with_no_ledger_signs_nothing_on_it() {
             );
             assert!(op2.node.get_ledger(&id).is_none(), "the refused ledger is not held");
             assert!(!second.0, "{second:?}");
+            assert!(twice.is_empty(), "{twice:?}");
+        } else {
+            // no mark: the relays hold the ledger, and it is read back before anything is signed
             assert!(twice.is_empty(), "{twice:?}");
             assert!(
                 held.iter().all(|u| u.verify_operator_signature().is_err()
