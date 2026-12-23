@@ -976,7 +976,7 @@ pub async fn route_transfer(args: &[String]) -> Result<(), Box<dyn std::error::E
     let mut to_view = super::ledger_view(&transport, to_ledger).await;
     to_view.require("reveal against a lock on it")?;
     // The source operator's word for the height would let a lock about to lapse pass for leg 2.
-    let seen = |v: &super::view::LedgerView| v.ops().last().map_or(0, |(u, _)| u.block_height);
+    let seen = |v: &super::view::LedgerView| v.last().map_or(0, |u| u.block_height);
     let dest_height = match super::operator_ad(&transport, to_ledger).await {
         Ok(Some(ad)) => ad.current_block,
         _ => 0,
@@ -1765,14 +1765,13 @@ pub async fn show_history(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let view = super::ledger_view(&transport, &ledger_id).await;
     view.require("show a history of it")?;
     println!("Ledger {}...: {}", &ledger_id[..16], view.standing());
-    let updates: Vec<&deposits_core::SignedLedgerUpdate> = view
-        .ops()
-        .into_iter()
-        .filter(|(_, op)| {
+    let updates: Vec<deposits_core::SignedLedgerUpdate> = view
+        .updates_where(|op| {
             op.affected_deposit_ids()
                 .iter()
                 .any(|d| hex::encode(d) == deposit_id_hex)
-        })
+        })?
+        .into_iter()
         .map(|(u, _)| u)
         .collect();
 

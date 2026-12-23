@@ -1,7 +1,7 @@
 {
   "note": "A confiscation_sign request a deposits-rust node sent (named_dispute_tests.rs): a lapsed quorum of three that entered naming sequences 6, 8 and 8, proposed by the second member. A voter of either implementation signs it, and builds the same.",
   "ledger": "0eab7109bc6e616af5434512dcb4bf1d2e3b6a572a8733d5dd5580b6c27eb9df",
-  "height": 1012,
+  "height": 1018,
   "proposer": 1,
   "member_keys": [
     "8ede7fe38d295718ee56e6f8c9f6eeef23f80f2267210bc28c0bacdda1de20d3",

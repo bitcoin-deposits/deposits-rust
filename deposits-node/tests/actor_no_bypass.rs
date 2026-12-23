@@ -59,6 +59,8 @@ const FORBIDDEN_PATTERNS: &[(&str, &[&str])] = &[
             "node/ledger_actor.rs",
             "handler.rs",
             "node/named_dispute_tests.rs",
+            // a rotation's QuorumBegin put in the history of nodes that have not started
+            "node/outcome_queue_tests.rs",
         ],
     ),
     (

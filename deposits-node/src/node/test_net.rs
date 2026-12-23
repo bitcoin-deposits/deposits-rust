@@ -494,6 +494,22 @@ pub(crate) async fn spawn_relay_with(events: Vec<nostr_sdk::Event>) -> String {
     spawn_relay_that(events, |_, _| true).await.0
 }
 
+/// What a relay does with an event it is sent.
+pub(crate) enum Rule {
+    Take,
+    /// Nobody is told.
+    Lose,
+    Refuse,
+}
+
+/// A relay that holds `stored` and does with each event what `rule` says.
+pub(crate) async fn spawn_relay_ruled(
+    stored: Arc<Mutex<Vec<nostr_sdk::Event>>>,
+    rule: impl Fn(&nostr_sdk::Event) -> Rule + Send + Sync + 'static,
+) -> String {
+    spawn_relay_full(stored, rule, u64::MAX, |_, _| true).await
+}
+
 type Store = Arc<Mutex<Vec<nostr_sdk::Event>>>;
 fn stores() -> &'static Mutex<HashMap<String, Store>> {
     static M: OnceLock<Mutex<HashMap<String, Store>>> = OnceLock::new();
@@ -527,6 +543,22 @@ pub(crate) fn cap(url: &str, n: usize) {
 /// compares what is judged of a whole ledger, not how much of it a reader gets.
 pub(crate) fn uncap(url: &str) {
     cap(url, usize::MAX);
+}
+
+type Balks = (fn(&nostr_sdk::Event) -> bool, std::collections::HashSet<nostr_sdk::EventId>);
+/// Relays, by url, that refuse the first time some events come ([`balk`]).
+fn balking() -> &'static Mutex<HashMap<String, Balks>> {
+    static M: OnceLock<Mutex<HashMap<String, Balks>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Have the relay at `url` refuse each event `at` says so of, the first time it comes.
+pub(crate) fn balk(url: &str, at: fn(&nostr_sdk::Event) -> bool) {
+    balking().lock().unwrap().insert(url.into(), (at, Default::default()));
+}
+/// How many it has refused so.
+pub(crate) fn balked(url: &str) -> usize {
+    balking().lock().unwrap().get(url).map_or(0, |b| b.1.len())
 }
 
 /// Relays, by url, that answer no request for now ([`mute`]).
@@ -570,28 +602,41 @@ pub(crate) async fn spawn_relay_that(
     events: Vec<nostr_sdk::Event>,
     answers: impl Fn(usize, &[nostr_sdk::Filter]) -> bool + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<nostr_sdk::Event>>>) {
-    spawn_relay_full(events, u64::MAX, answers).await
+    let stored = Arc::new(Mutex::new(events));
+    (spawn_relay_full(stored.clone(), |_| Rule::Take, u64::MAX, answers).await, stored)
 }
 
 /// One that holds `events` and sends `rate` bytes a second on each connection.
 pub(crate) async fn spawn_slow_relay(events: Vec<nostr_sdk::Event>, rate: u64) -> String {
-    spawn_relay_full(events, rate, |_, _| true).await.0
+    spawn_relay_full(Arc::new(Mutex::new(events)), |_| Rule::Take, rate, |_, _| true).await
+}
+
+/// One that also gives no more than `page` events for a filter.
+pub(crate) async fn spawn_small_relay(
+    events: Vec<nostr_sdk::Event>,
+    rate: u64,
+    page: usize,
+) -> String {
+    let url = spawn_slow_relay(events, rate).await;
+    cap(&url, page);
+    url
 }
 
 async fn spawn_relay_full(
-    events: Vec<nostr_sdk::Event>,
+    stored: Arc<Mutex<Vec<nostr_sdk::Event>>>,
+    rule: impl Fn(&nostr_sdk::Event) -> Rule + Send + Sync + 'static,
     rate: u64,
     answers: impl Fn(usize, &[nostr_sdk::Filter]) -> bool + Send + Sync + 'static,
-) -> (String, Arc<Mutex<Vec<nostr_sdk::Event>>>) {
+) -> String {
     use futures_util::{SinkExt, StreamExt};
     use nostr_sdk::{ClientMessage, Event, Filter, JsonUtil, RelayMessage, SubscriptionId};
     use tokio_tungstenite::tungstenite::Message as Ws;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(events));
+    let rule = Arc::new(rule);
     let (live, _) = tokio::sync::broadcast::channel::<Event>(65536);
-    let (kept, name) = (stored.clone(), url.clone());
+    let name = url.clone();
     stores().lock().unwrap().insert(url.clone(), stored.clone());
     let (answers, asked) = (
         Arc::new(answers),
@@ -599,7 +644,7 @@ async fn spawn_relay_full(
     );
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            let (stored, live) = (stored.clone(), live.clone());
+            let (stored, live, rule) = (stored.clone(), live.clone(), rule.clone());
             let (answers, asked, name) = (answers.clone(), asked.clone(), name.clone());
             tokio::spawn(async move {
                 let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
@@ -615,6 +660,21 @@ async fn spawn_relay_full(
                             let Ws::Text(text) = m else { continue };
                             match ClientMessage::from_json(text.as_str()) {
                                 Ok(ClientMessage::Event(e)) => {
+                                    let first = balking().lock().unwrap().get_mut(&name)
+                                        .is_some_and(|b| (b.0)(&e) && b.1.insert(e.id));
+                                    let refused = match rule(&e) {
+                                        _ if first => true,
+                                        Rule::Take => false,
+                                        Rule::Lose => continue,
+                                        Rule::Refuse => true,
+                                    };
+                                    let known = stored.lock().unwrap().iter().any(|s| s.id == e.id);
+                                    if refused || known {
+                                        let why = if refused { "blocked: for now" } else { "duplicate:" };
+                                        let ok = RelayMessage::ok(e.id, !refused, why);
+                                        if out.send(Ws::Text(ok.as_json().into())).await.is_err() { return }
+                                        continue;
+                                    }
                                     // Requests are ephemeral; answers are kept, for an asker
                                     // that subscribes after they were sent (as the CLI polls).
                                     if e.kind.as_u16() != 20101 {
@@ -683,7 +743,7 @@ async fn spawn_relay_full(
             });
         }
     });
-    (url, kept)
+    url
 }
 
 /// One relay and one chain, and the nodes on them.
@@ -699,6 +759,16 @@ impl TestNet {
     pub async fn beside(&self, events: Vec<nostr_sdk::Event>) -> Self {
         Self {
             relay: spawn_relay_with(events).await,
+            chain: self.chain.clone(),
+            chain_url: self.chain_url.clone(),
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// This net's chain, with another relay.
+    pub fn on(&self, relay: String) -> Self {
+        Self {
+            relay,
             chain: self.chain.clone(),
             chain_url: self.chain_url.clone(),
             dir: tempfile::tempdir().unwrap(),
@@ -807,7 +877,7 @@ impl TestNet {
         self.node_of(self.config(seed)).await
     }
 
-    async fn node_of(&self, config: NodeConfig) -> TestNode {
+    pub(crate) async fn node_of(&self, config: NodeConfig) -> TestNode {
         std::fs::create_dir_all(&config.data_dir).unwrap();
         let secret = crate::node_cli::derive_operator_secret(&config.seed, config.network).unwrap();
         let node = Arc::new(Node::new(config).await.unwrap());

@@ -345,8 +345,6 @@ impl LedgerActor {
                 "Header violation on inbound apply: {}",
                 v
             );
-            self.handler
-                .note_non_conforming(&self.ledger_id, update.sequence_number);
         }
         let before = (ledger.state.parent_pubkey, ledger.protocol.under_cosigned);
         // Whether the signed evidence proves the update breaks a rule: its header, or a violation

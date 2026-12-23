@@ -65,22 +65,20 @@ impl Node {
             return None;
         }
         let guard = Paying(key.0, key.1);
-        let ledgers: Vec<_> = self
-            .handler
-            .ledgers
-            .lock()
-            .unwrap()
-            .values()
+        let open = self.invoice_lock_holder(payment_id).is_some();
+        (!open).then_some(guard)
+    }
+
+    /// The deposit with an open lock for `payment_id`, on any ledger we hold.
+    pub(crate) fn invoice_lock_holder(&self, payment_id: [u8; 32]) -> Option<DepositId> {
+        let ledgers: Vec<_> = (self.handler.ledgers.lock().unwrap().values())
             .cloned()
             .collect();
-        let open = ledgers.iter().any(|l| {
-            l.read()
-                .unwrap()
-                .state
-                .open_invoice_locks
-                .contains_key(&payment_id)
-        });
-        (!open).then_some(guard)
+        ledgers.iter().find_map(|l| {
+            let l = l.read().unwrap();
+            let lock = l.state.open_invoice_locks.get(&payment_id)?;
+            Some(lock.deposit_id)
+        })
     }
 
     fn ln_marks_file(&self) -> std::path::PathBuf {
@@ -163,8 +161,15 @@ impl Node {
 
     /// Whether a payment to our own invoice `payment_id` can be settled on `ledger_id` now:
     /// the invoice is for a deposit of that ledger and the backend holds its preimage. Asked
-    /// before anything is locked, so that a lock for our own invoice is one we can settle.
-    pub(crate) fn self_pay_refusal(&self, ledger_id: &str, payment_id: [u8; 32]) -> Option<String> {
+    /// before anything is locked, so that a lock for our own invoice is one we can settle. And
+    /// `amount` is what it asks: anyone can make an invoice with its payment hash for 1 msat, and
+    /// got its preimage for that while its payee was credited 1 msat (found 2026-12-17).
+    pub(crate) fn self_pay_refusal(
+        &self,
+        ledger_id: &str,
+        payment_id: [u8; 32],
+        amount: u64,
+    ) -> Option<String> {
         use bitcoin::hashes::{sha256, Hash};
         let pending = self
             .pending_invoices
@@ -174,6 +179,12 @@ impl Node {
             .cloned()?;
         if pending.ledger_id != ledger_id {
             return Some("this invoice is for a deposit on another ledger of this operator; pay it from a deposit there, or over Lightning from elsewhere".to_string());
+        }
+        if pending.amount_msat != amount {
+            return Some(format!(
+                "this payment hash is the operator's own invoice for {} msat, not {amount}",
+                pending.amount_msat
+            ));
         }
         match crate::lightning_backend::from_env().own_invoice_preimage(&hex::encode(payment_id)) {
             Ok(Some(p)) if sha256::Hash::hash(&p).to_byte_array() == payment_id => None,
@@ -267,8 +278,9 @@ impl Node {
             };
             let ledger = arc.read().unwrap();
             match ledger.state.open_invoice_locks.get(&payment_id) {
-                Some(l) => l.clone(),
-                None => return Ok(None),
+                // (a lock from before `self_pay_refusal` looked at the amount stays until its timeout)
+                Some(l) if l.amount == pending.amount_msat => l.clone(),
+                _ => return Ok(None),
             }
         };
         let payment_hex = hex::encode(payment_id);

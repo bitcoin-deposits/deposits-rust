@@ -1191,10 +1191,9 @@ fn answers_for(responders: &[PublicKey], by: &PublicKey) -> bool {
 /// Whether the ledger's verified chain holds an `InvoiceCredit` for `payment_hash` (hex): the
 /// only thing a zap receipt may be published for.
 fn credited(view: &deposits_wallet::wallet_cli::view::LedgerView, payment_hash: &str) -> bool {
-    use deposits_core::messages::LedgerOperation;
-    view.ops().iter().any(|(_, op)| {
-        matches!(op, LedgerOperation::InvoiceCredit { payment_hash: h, .. } if hex::encode(h) == payment_hash)
-    })
+    let hash = hex::decode(payment_hash).ok();
+    let hash = hash.and_then(|h| <[u8; 32]>::try_from(h).ok());
+    hash.is_some_and(|h| view.credited(&h))
 }
 
 #[cfg(test)]
@@ -1294,17 +1293,24 @@ async fn handle_ledger_update_event(state: &AppState, event: &Event) {
     };
     // The tag is anyone's to put on a Kind 9100 event. A receipt says the invoice was paid and
     // credited: that is an InvoiceCredit for this hash on the ledger's verified chain.
-    use deposits_wallet::wallet_cli::view::LedgerView;
-    let view = LedgerView::read(&state.reader, &ledger_id, None).await;
-    if !credited(&view, &ph) {
+    // (It was read when the invoice was asked for: only what is new is read now. A long ledger
+    // takes minutes, and anyone can have us look.)
+    discover_ledger_info(state, &ledger_id).await;
+    let slot = state.ledger_info.lock().await.get(&ledger_id).cloned();
+    let Some(slot) = slot else { return };
+    let mut slot = slot.lock().await;
+    let Some(known) = slot.as_mut() else { return };
+    known.view.refresh(&state.reader).await;
+    if !credited(&known.view, &ph) {
         log::warn!(
             "a kind-9100 tagged payment_hash={}… is no credit on the chain of {}… ({}); no receipt",
             &ph[..16.min(ph.len())],
             &ledger_id[..16.min(ledger_id.len())],
-            view.standing()
+            known.view.standing()
         );
         return;
     }
+    drop(slot);
     let zap = state.pending_zaps.lock().await.remove(&ph);
     let Some(zap) = zap else { return };
     log::info!(

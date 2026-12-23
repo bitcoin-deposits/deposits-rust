@@ -648,3 +648,172 @@ async fn a_header_fault_is_disputed() {
     m.node.handle_ledger_update(arrived(&last(&late))).await;
     assert!(until(20, || disputed(&m, &c)).await);
 }
+
+/// What a start does with faults noted long ago: a ledger it no longer holds is left; one whose
+/// quorum it was no member of is judged and nothing more; one whose vault is spent is proven (its
+/// proof and the contagion need no vault unspent) but nothing is armed or pledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_faults_noted_before_a_restart_are_proven_and_not_armed() {
+    use super::inbound::AtStart;
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    let at = last(&stolen).sequence_number;
+    m.hold(&stolen);
+    m.node.handler.note_non_conforming(&id(&c), at);
+    // a ledger long gone from this node
+    m.node.handler.note_non_conforming(&"ab".repeat(32), 9);
+    // the vault of the disputed ledger, spent on the chain since
+    let (vault, _) = super::vault_watch::current_vault(&stolen.updates).unwrap();
+    net.chain.confirm(bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: vault,
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::new(),
+        }],
+    });
+    // and a node that holds the ledger but was no member of its quorum
+    let reader = net.node(13).await;
+    reader.hold(&stolen);
+    reader.node.handler.note_non_conforming(&id(&c), at);
+
+    let found = m.node.faults_to_judge_at_start().await;
+    let why: Vec<_> = found.iter().map(|(f, w)| (f.ledger_id.clone(), *w)).collect();
+    assert_eq!(why, vec![(id(&c), AtStart::ProveOnly("its vault is spent"))]);
+    let found = reader.node.faults_to_judge_at_start().await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, AtStart::JudgeOnly("we were no member of the quorum it was signed under"));
+
+    m.start().await;
+    // the proof goes out; no dispute is entered or armed
+    let client = m.node.nostr.fetch_client();
+    let proofs = || {
+        let f = nostr_sdk::Filter::new().kind(nostr_sdk::Kind::Custom(9101));
+        let client = client.clone();
+        async move {
+            let wait = Some(std::time::Duration::from_secs(5));
+            client.fetch_events(vec![f], wait).await.unwrap().len()
+        }
+    };
+    let mut n = 0;
+    for _ in 0..40 {
+        n = proofs().await;
+        if n > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(n > 0, "the proof of the fault is published");
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(!disputed(&m, &c));
+}
+
+/// Membership is judged at the fault, not now: colluders who cosign a theft and then a rotation that
+/// leaves us out (here: our replica's quorum without us, as such a rotation leaves it) must not leave
+/// it undisputed by a member that restarts in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_left_out_after_the_fault_still_disputes_it_at_start() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    m.hold(&stolen);
+    m.node.handler.note_non_conforming(&id(&c), last(&stolen).sequence_number);
+    {
+        let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+        let me = m.node.node_id;
+        l.write().unwrap().state.quorum_members.retain(|q| q.pubkey != me);
+    }
+    m.start().await;
+    assert!(until(20, || disputed(&m, &c)).await);
+}
+
+/// One note that turned out wrong, at an honest sequence, below the real fault: the start judges every
+/// note, drops the wrong one and disputes the fault (the reviewer's
+/// `review_a_stale_low_flag_masks_a_real_fault_at_start`: the sweep saw only the lowest note, and the
+/// flag stayed at it, so the member also refused to cosign the ledger for good).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_note_below_a_real_fault_hides_nothing() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let honest = last(&c).sequence_number;
+    let stolen = committed_theft(&c);
+    let at = last(&stolen).sequence_number;
+    m.hold(&stolen);
+    m.node.handler.note_non_conforming(&id(&c), honest);
+    m.node.handler.note_non_conforming(&id(&c), at);
+    m.start().await;
+    assert!(until(20, || disputed(&m, &c)).await, "the real fault is disputed");
+    assert!(
+        until(20, || m.node.handler.flagged_non_conforming(&id(&c)) == Some(at)).await,
+        "the wrong note is dropped: {:?}",
+        m.node.handler.noted_faults(&id(&c))
+    );
+}
+
+/// The noted update as the replica no longer holds it, in memory or on disk (past the in-memory
+/// cap, a log rewritten since): a start reads it off the relays and judges it.
+async fn noted_and_gone(net: &TestNet) -> (super::test_net::TestNode, Chain, SignedLedgerUpdate) {
+    let (m, mut c) = member(net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    m.hold(&stolen);
+    let fault = last(&stolen);
+    m.node.handler.note_fault(&id(&c), fault.sequence_number, Some(fault.content_hash));
+    let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+    l.write().unwrap().history.pop();
+    (m, c, fault)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_noted_fault_gone_from_the_history_is_judged_off_the_relays() {
+    let net = TestNet::new(H).await;
+    let (mut m, c, fault) = noted_and_gone(&net).await;
+    let p = crate::nostr::NostrTransport::new(kp(77).secret_key(), vec![net.relay.clone()])
+        .await
+        .unwrap();
+    p.broadcast_ledger_update(&fault).await.unwrap();
+    m.start().await;
+    assert!(until(20, || disputed(&m, &c)).await);
+}
+
+/// The same with no relay holding it: the note is dropped, so it does not stop our cosigning on the
+/// ledger for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_noted_fault_nobody_holds_is_dropped() {
+    let net = TestNet::new(H).await;
+    let (mut m, c, fault) = noted_and_gone(&net).await;
+    assert_eq!(m.node.handler.flagged_non_conforming(&id(&c)), Some(fault.sequence_number));
+    m.start().await;
+    assert!(until(20, || m.node.handler.flagged_non_conforming(&id(&c)).is_none()).await);
+    assert!(!disputed(&m, &c));
+}
+
+/// A fault found, then its update taken from our history and our log (a repair that rewrites it from
+/// relays the colluders run), and relays that answer without it: the copy kept beside the note still
+/// proves it, and the restarted member disputes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_whose_update_is_gone_from_history_and_relays_is_still_disputed() {
+    let net = TestNet::new(H).await;
+    let (mut m, mut c) = member(&net, 0, 0).await;
+    funded(&mut c, &[&m.kp, &kp(11), &kp(12)]);
+    let stolen = committed_theft(&c);
+    let fault = last(&stolen);
+    m.hold(&stolen);
+    // found as the actor finds it: noted, the update kept
+    m.node.handler.note_fault_kept(&id(&c), &fault);
+    // the log rewritten without it, and no relay holds it
+    let l = m.node.handler.ledgers.lock().unwrap()[&id(&c)].clone();
+    l.write().unwrap().history.pop();
+    super::test_net::lose(&net.relay, |_| true);
+    m.start().await;
+    assert!(until(20, || disputed(&m, &c)).await);
+    assert_eq!(m.node.handler.flagged_non_conforming(&id(&c)), Some(fault.sequence_number));
+}

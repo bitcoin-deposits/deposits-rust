@@ -449,6 +449,9 @@ struct PendingConfiscation {
     /// DEP-03 §Confiscation ladder: a floor for the height the broadcast schedule counts from,
     /// which is our first broadcast of the ladder.
     h_c: u32,
+    /// The latest close a refusing voter named ("not yet: the arm window closes at C"): we propose
+    /// again once we are there.
+    again_at: Option<u32>,
 }
 
 /// A confiscation built and signed before the tier that one signature opens.
@@ -708,8 +711,12 @@ pub struct Node {
     missed_proofs_handled: Mutex<std::collections::HashSet<String>>,
     /// The arm manifests we published, on disk too, and when we last looked for them on the relays.
     kept_manifests: Mutex<Vec<manifests::KeptManifest>>,
+    relays_gone: Mutex<relays_gone::RelaysGone>,
+    outbox_weeded: Mutex<Option<std::time::Instant>>,
     manifests_mended: Mutex<Option<std::time::Instant>>,
 
+    /// Later arm rounds of the lotteries we are in.
+    rearm: rearm::RearmDriver,
     /// Ledger id -> the spend we hold ready for the height at which one signature is enough.
     prepared_confiscations: Mutex<HashMap<String, PreparedConfiscation>>,
 
@@ -900,6 +907,10 @@ mod huge_sequence_tests;
 #[cfg(test)]
 mod named_dispute_tests;
 #[cfg(test)]
+mod outcome_queue_tests;
+#[cfg(test)]
+mod pending_ids_tests;
+#[cfg(test)]
 mod recovery_command_tests;
 #[cfg(test)]
 mod deposit_depth_tests;
@@ -909,6 +920,8 @@ mod recorded_spends;
 mod offer_evidence_tests;
 #[cfg(test)]
 mod signed_offer_tests;
+#[cfg(test)]
+mod unjudged_tests;
 #[cfg(test)]
 mod vault_spend_tests;
 #[cfg(test)]
@@ -924,7 +937,11 @@ mod wallet_verify_tests;
 #[cfg(test)]
 mod rule_break_tests;
 #[cfg(test)]
+mod fork_point_read_tests;
+#[cfg(test)]
 mod whole_read_tests;
+#[cfg(test)]
+mod lasting_events_tests;
 #[cfg(test)]
 mod reader_poison_tests;
 #[cfg(test)]
@@ -988,7 +1005,9 @@ pub mod vault_watch;
 pub mod write_ahead;
 #[cfg(test)]
 mod hidden_challenge_tests;
+mod lasting_events;
 mod manifests;
+mod relays_gone;
 #[cfg(test)]
 mod manifests_tests;
 mod missed;

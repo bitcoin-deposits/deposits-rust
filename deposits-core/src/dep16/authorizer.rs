@@ -21,13 +21,15 @@
 
 use bitcoin::PublicKey;
 use deposits_protocol::messages::LedgerOperation;
+use deposits_protocol::types::Authority;
 use deposits_protocol::types::DescriptorWitness;
 use deposits_protocol::Authorizer;
 
 use super::{
-    operations, EcdsaVerifier, Obligation, Verifier as Dep16Verifier, Witness as Dep16Witness,
+    operations, Descriptor, EcdsaVerifier, HashValue, Obligation, OperationData, Value,
+    Verifier as Dep16Verifier, Witness as Dep16Witness,
 };
-use miniscript::calculus::ast::BTerm;
+use miniscript::calculus::ast::{BTerm, Scheme, VTerm};
 use miniscript::calculus::Signature as Dep16Signature;
 
 /// dep-16-backed `Authorizer`. Holds a single ECDSA verifier; produces verdicts by
@@ -52,7 +54,11 @@ impl Dep16Authorizer {
 
 impl Authorizer for Dep16Authorizer {
     fn authorize(&self, descriptor: &str, operation: &LedgerOperation) -> bool {
-        authorize_inner(&self.verifier, descriptor, operation).unwrap_or(false)
+        self.judge(descriptor, operation) == Authority::Granted
+    }
+
+    fn judge(&self, descriptor: &str, operation: &LedgerOperation) -> Authority {
+        contained(|| authorize_inner(&self.verifier, descriptor, operation))
     }
 
     fn validate_descriptor(&self, descriptor: &str) -> Option<String> {
@@ -96,15 +102,47 @@ impl Dep16Authorizer {
         transfer_id: Option<&[u8]>,
         receive_witness: &ReceiveWitness,
     ) -> bool {
-        authorize_receive_inner(
-            &self.verifier,
-            descriptor,
-            deposit_id,
-            transfer_id,
-            receive_witness,
-        )
-        .unwrap_or(false)
+        contained(|| {
+            authorize_receive_inner(
+                &self.verifier,
+                descriptor,
+                deposit_id,
+                transfer_id,
+                receive_witness,
+            )
+        }) == Authority::Granted
     }
+}
+
+/// The verdict of an evaluation of strangers' text, which must not take the process down: what it
+/// could not evaluate, and a fault of the evaluator itself, is no verdict. (In a build that aborts on
+/// a panic, the browser's, only the first half holds.)
+fn contained(evaluate: impl FnOnce() -> Option<Authority>) -> Authority {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(evaluate)) {
+        Ok(verdict) => verdict.unwrap_or(Authority::Denied),
+        Err(_) => Authority::Unjudged("the evaluator failed".into()),
+    }
+}
+
+/// Evaluate `d`. `None`: an evaluation error, which every implementation meets alike, so a refusal.
+fn verdict(
+    d: &Descriptor<PublicKey>,
+    op: &OperationData<PublicKey>,
+    witness: &Dep16Witness<PublicKey>,
+    verifier: &EcdsaVerifier,
+) -> Option<Authority> {
+    let state = super::ProtocolLedgerState::empty();
+    let result = super::arity::evaluate(d, op, &state, witness, verifier);
+    if let Some(what) = state.unread() {
+        return Some(Authority::Unjudged(format!(
+            "the descriptor reads {what}, which this node does not record"
+        )));
+    }
+    Some(if result.ok()? {
+        Authority::Granted
+    } else {
+        Authority::Denied
+    })
 }
 
 fn authorize_receive_inner(
@@ -113,7 +151,7 @@ fn authorize_receive_inner(
     deposit_id: &deposits_protocol::types::DepositId,
     transfer_id: Option<&[u8]>,
     receive_witness: &ReceiveWitness,
-) -> Option<bool> {
+) -> Option<Authority> {
     let d = miniscript::calculus::parse::<PublicKey>(descriptor).ok()?;
     let op = super::operations::receive_op(
         deposit_id,
@@ -134,8 +172,7 @@ fn authorize_receive_inner(
         }
         witness = witness.with_signature(key, Dep16Signature(sig_bytes));
     }
-    let state = super::ProtocolLedgerState::empty();
-    miniscript::calculus::evaluate(&d, &op, &state, &witness, verifier).ok()
+    verdict(&d, &op, &witness, verifier)
 }
 
 /// The actual authorization logic, factored out so the trait method can `unwrap_or(false)`
@@ -146,7 +183,7 @@ fn authorize_inner(
     verifier: &EcdsaVerifier,
     descriptor: &str,
     operation: &LedgerOperation,
-) -> Option<bool> {
+) -> Option<Authority> {
     // 1. Parse descriptor as dep-16 source.
     let d = miniscript::calculus::parse::<PublicKey>(descriptor).ok()?;
 
@@ -161,13 +198,10 @@ fn authorize_inner(
     //    for pk(K) leaves; for each (signature, key) pair, tests verification; binds
     //    matches into the dep-16 witness.
     let byte_witness = extract_witness(operation)?;
-    let dep16_witness = stack_to_keyed(verifier, &d, &byte_witness.stack, &preimage);
+    let dep16_witness = stack_to_keyed(verifier, &d, &byte_witness.stack, &preimage)?;
 
-    // 5. Evaluate. ProtocolLedgerState::empty() is fine for now: DepositKeyRotate
-    //    (the only variant currently routed here) doesn't read ledger state. Phase 5
-    //    will plumb a real adapter when the spend-side variants start needing it.
-    let state = super::ProtocolLedgerState::empty();
-    miniscript::calculus::evaluate(&d, &dep16_op, &state, &dep16_witness, verifier).ok()
+    // 5. Evaluate.
+    verdict(&d, &dep16_op, &dep16_witness, verifier)
 }
 
 /// Pull the `witness` (or `script_witness`) field out of a `LedgerOperation` variant.
@@ -188,140 +222,147 @@ fn extract_witness(op: &LedgerOperation) -> Option<&DescriptorWitness> {
     }
 }
 
-/// Convert a positional byte-stack witness (the legacy `DescriptorWitness` shape) into
-/// the dep-16 keyed `Witness`. Three parallel walks over the descriptor's body collect
-/// the obligation targets, then each stack entry is tried against each unbound target:
-///
-/// - **Signatures** (`pk` / `pk_any` / `pk_threshold`): 64-byte entries, bound to a key
-///   when ECDSA verification against the operation preimage succeeds.
-/// - **Preimages** (`hashlock(H)`): any-length entries, bound to `H` when hashing the
-///   entry with `H`'s hash function reproduces `H`. This is what makes HTLC
-///   `TransferComplete` (courier hops, the Lightning bridge) actually *evaluate* —
-///   before this walk existed, every hashlock obligation was unsatisfiable through
-///   the byte-stack path and lock completion went cryptographically unenforced.
-/// - **Scalars** (`pointlock(P)`): 32-byte entries, bound to `P` when the verifier
-///   confirms `G·s == P` (the PTLC analog; same enforcement story).
-///
-/// An entry that matches multiple targets (theoretically impossible for signatures,
-/// merely improbable for hashes) is bound to whichever target the walk met first —
-/// the evaluator only needs *some* satisfying entry per obligation, so duplicate
-/// bindings can't change a verdict.
+/// How many times an item of a stack may be tried against a target before the witness authorizes
+/// nothing: a trial of a signature costs a verification. A consensus rule (DEP-16 §The stack).
+pub const MAX_WITNESS_TRIALS: usize = 1000;
+
+/// Bind a ledger witness, a stack of byte strings, to `descriptor`'s obligations (DEP-16 §The stack).
+/// Each item, in the stack's order, goes to the first target it fits that has none yet: of 64 bytes, a
+/// key whose signature over `preimage` it is; then, of any length, a hash it hashes to; then, of 32
+/// bytes, a point whose scalar it is. `None` past [`MAX_WITNESS_TRIALS`].
 fn stack_to_keyed(
     verifier: &EcdsaVerifier,
-    descriptor: &miniscript::calculus::Descriptor<PublicKey>,
+    descriptor: &Descriptor<PublicKey>,
     stack: &[Vec<u8>],
     preimage: &[u8],
-) -> Dep16Witness<PublicKey> {
-    use miniscript::calculus::HashValue;
-
+) -> Option<Dep16Witness<PublicKey>> {
+    let targets = Targets::of(descriptor);
     let mut witness = Dep16Witness::empty();
-    let body = match descriptor.body() {
-        Some(b) => b,
-        None => return witness, // tr(K) with no body
-    };
-    let keys = collect_pk_keys(body);
-    let hash_targets = collect_hashlock_targets(body);
-    let point_targets = collect_pointlock_targets(body);
-
-    /// Hash `bytes` with the function `target` is tagged with and compare.
-    fn preimage_matches(target: &HashValue, bytes: &[u8]) -> bool {
-        use bitcoin::hashes::{hash160, ripemd160, sha256, sha256d, Hash};
-        match target {
-            HashValue::Sha256(h) => sha256::Hash::hash(bytes).to_byte_array() == *h,
-            HashValue::Hash256(h) => sha256d::Hash::hash(bytes).to_byte_array() == *h,
-            HashValue::Ripemd160(h) => ripemd160::Hash::hash(bytes).to_byte_array() == *h,
-            HashValue::Hash160(h) => hash160::Hash::hash(bytes).to_byte_array() == *h,
+    let mut trials = 0;
+    // The first of `targets` not `bound` that `fits`.
+    fn bind<'t, T>(
+        trials: &mut usize,
+        targets: &'t [T],
+        bound: impl Fn(&T) -> bool,
+        fits: impl Fn(&T) -> bool,
+    ) -> Option<Option<&'t T>> {
+        for target in targets.iter().filter(|t| !bound(t)) {
+            *trials += 1;
+            if *trials > MAX_WITNESS_TRIALS {
+                return None;
+            }
+            if fits(target) {
+                return Some(Some(target));
+            }
         }
+        Some(None)
     }
-
-    for stack_bytes in stack {
-        // Signature binding: 64-byte compact ECDSA only.
-        if stack_bytes.len() == 64 {
-            let sig = Dep16Signature(stack_bytes.clone());
-            let mut bound = false;
-            for key in &keys {
-                if witness.signatures.contains_key(key) {
-                    continue;
-                }
-                if verifier.verify_signature(key, &sig, preimage) {
-                    witness = witness.with_signature(*key, sig.clone());
-                    bound = true;
-                    break;
-                }
-            }
-            if bound {
+    for item in stack {
+        if item.len() == 64 {
+            let sig = Dep16Signature(item.clone());
+            let key = bind(
+                &mut trials,
+                &targets.keys,
+                |k| witness.signatures.contains_key(k),
+                |k| verifier.verify_signature(k, &sig, preimage),
+            )?;
+            if let Some(key) = key {
+                witness = witness.with_signature(*key, sig);
                 continue;
             }
-            // A 64-byte entry that isn't a valid signature for any key falls
-            // through to the preimage walk — hashlock preimages may legally
-            // be 64 bytes.
         }
-
-        // Preimage binding: any length.
-        let mut bound = false;
-        for target in &hash_targets {
-            if witness.preimages.contains_key(target) {
-                continue;
-            }
-            if preimage_matches(target, stack_bytes) {
-                witness = witness.with_preimage(target.clone(), stack_bytes.clone());
-                bound = true;
-                break;
-            }
-        }
-        if bound {
+        let hash = bind(
+            &mut trials,
+            &targets.hashes,
+            |h| witness.preimages.contains_key(h),
+            |h| hashes_to(h, item),
+        )?;
+        if let Some(hash) = hash {
+            witness = witness.with_preimage(hash.clone(), item.clone());
             continue;
         }
-
-        // Scalar binding: exactly 32 bytes, and the verifier must confirm
-        // the point relation (invalid scalars and non-matching points are
-        // both just "no match" — the witness lacks an entry and the
-        // obligation evaluates false).
-        if stack_bytes.len() == 32 {
-            let mut scalar = [0u8; 32];
-            scalar.copy_from_slice(stack_bytes);
-            for point in &point_targets {
-                if witness.scalars.contains_key(point) {
-                    continue;
-                }
-                if verifier.point_is_scalar_image(point, &scalar) {
-                    witness = witness.with_scalar(*point, scalar);
-                    break;
-                }
+        if let Ok(scalar) = <[u8; 32]>::try_from(item.as_slice()) {
+            let point = bind(
+                &mut trials,
+                &targets.points,
+                |p| witness.scalars.contains_key(p),
+                |p| verifier.point_is_scalar_image(p, &scalar),
+            )?;
+            if let Some(point) = point {
+                witness = witness.with_scalar(*point, scalar);
             }
         }
     }
-    witness
+    Some(witness)
 }
 
-/// Collect every literal hash referenced by a `hashlock(H)` obligation.
-fn collect_hashlock_targets(t: &BTerm<PublicKey>) -> Vec<miniscript::calculus::HashValue> {
-    use miniscript::calculus::ast::VTerm;
-    use miniscript::calculus::Value;
-    let mut out = Vec::new();
-    walk_obligations(t, &mut |ob| {
-        if let Obligation::Hashlock(VTerm::Lit(Value::Hash(h))) = ob {
-            if !out.contains(h) {
-                out.push(h.clone());
-            }
-        }
-    });
-    out
+/// Whether `bytes` hashes to `target` with the function it is tagged with.
+fn hashes_to(target: &HashValue, bytes: &[u8]) -> bool {
+    use bitcoin::hashes::{hash160, ripemd160, sha256, sha256d, Hash};
+    match target {
+        HashValue::Sha256(h) => sha256::Hash::hash(bytes).to_byte_array() == *h,
+        HashValue::Hash256(h) => sha256d::Hash::hash(bytes).to_byte_array() == *h,
+        HashValue::Ripemd160(h) => ripemd160::Hash::hash(bytes).to_byte_array() == *h,
+        HashValue::Hash160(h) => hash160::Hash::hash(bytes).to_byte_array() == *h,
+    }
 }
 
-/// Collect every literal point referenced by a `pointlock(P)` obligation.
-fn collect_pointlock_targets(t: &BTerm<PublicKey>) -> Vec<PublicKey> {
-    use miniscript::calculus::ast::VTerm;
-    use miniscript::calculus::Value;
-    let mut out = Vec::new();
-    walk_obligations(t, &mut |ob| {
-        if let Obligation::Pointlock(VTerm::Lit(Value::Key(k))) = ob {
-            if !out.contains(k) {
-                out.push(*k);
+/// What a stack's items can be bound to, each once, in the order they stand in the text: the keys of
+/// `pk`, `pk_any` and `multi`, with `tr`'s internal key before them, the hashes of `hashlock` and the
+/// points of `pointlock`. A name stands for the constant it is bound to; a computed value is no
+/// target. `pk_h` and `attest` have none: a stack has no item for them, and a `pk_h` is satisfied
+/// only by a signature that another obligation's key was bound to.
+#[derive(Default)]
+struct Targets {
+    keys: Vec<PublicKey>,
+    hashes: Vec<HashValue>,
+    points: Vec<PublicKey>,
+}
+
+impl Targets {
+    fn of(d: &Descriptor<PublicKey>) -> Self {
+        let mut t = Targets::default();
+        if let Scheme::Tr { internal_key, .. } = &d.scheme {
+            t.keys.push(*internal_key);
+        }
+        if let Some(body) = d.body() {
+            walk_obligations(body, &mut |o| t.add(d, o));
+        }
+        t
+    }
+
+    fn add(&mut self, d: &Descriptor<PublicKey>, o: &Obligation<PublicKey>) {
+        fn push<T: PartialEq + Clone>(out: &mut Vec<T>, v: &T) {
+            if !out.contains(v) {
+                out.push(v.clone());
             }
         }
-    });
-    out
+        let value = match o {
+            Obligation::Pk(v)
+            | Obligation::PkAny(v)
+            | Obligation::Multi(_, v)
+            | Obligation::Hashlock(v)
+            | Obligation::Pointlock(v) => match v {
+                VTerm::Lit(v) => Some(v),
+                VTerm::Var(name) => d.constants.get(name),
+                VTerm::Op(..) => None,
+            },
+            Obligation::PkH(_) | Obligation::Attest(..) => None,
+        };
+        match (o, value) {
+            (Obligation::Pk(_), Some(Value::Key(k))) => push(&mut self.keys, k),
+            (Obligation::PkAny(_) | Obligation::Multi(..), Some(Value::List(items))) => {
+                for item in items {
+                    if let Value::Key(k) = item {
+                        push(&mut self.keys, k);
+                    }
+                }
+            }
+            (Obligation::Hashlock(_), Some(Value::Hash(h))) => push(&mut self.hashes, h),
+            (Obligation::Pointlock(_), Some(Value::Key(k))) => push(&mut self.points, k),
+            _ => {}
+        }
+    }
 }
 
 /// Visit every `Prove(obligation)` leaf in a body term.
@@ -344,80 +385,6 @@ fn walk_obligations<F: FnMut(&Obligation<PublicKey>)>(t: &BTerm<PublicKey>, f: &
                 walk_obligations(body, f);
             }
             walk_obligations(default, f);
-        }
-        BTerm::Const(_) | BTerm::Cmp(..) | BTerm::State(..) => {}
-    }
-}
-
-/// Recursively walk a body term and collect every key referenced by a signature-bearing
-/// obligation (`pk(K)`, `pk_any([K, ...])`, `pk_threshold(k, [K, ...])`). The collected
-/// keys are the universe of candidates for signature binding; `hashlock` and
-/// `pointlock` targets have their own collectors above. `pk_h` and `attest` remain
-/// unfed by the byte-stack path (key-hash reveals and attestations need richer wire
-/// shapes than bare stack entries) — they'll grow dedicated request fields when a
-/// lock-side descriptor first uses them.
-fn collect_pk_keys(t: &BTerm<PublicKey>) -> Vec<PublicKey> {
-    let mut keys = Vec::new();
-    collect_pk_keys_into(t, &mut keys);
-    keys
-}
-
-fn collect_pk_keys_into(t: &BTerm<PublicKey>, out: &mut Vec<PublicKey>) {
-    use miniscript::calculus::ast::VTerm;
-    use miniscript::calculus::Value;
-    // Helper: pull a single literal key out of a VTerm if it is one.
-    fn lit_key(v: &VTerm<PublicKey>) -> Option<PublicKey> {
-        match v {
-            VTerm::Lit(Value::Key(k)) => Some(*k),
-            _ => None,
-        }
-    }
-    // Helper: pull a literal list of keys out of a VTerm if it is one.
-    fn lit_key_list(v: &VTerm<PublicKey>) -> Vec<PublicKey> {
-        match v {
-            VTerm::Lit(Value::List(items)) => items
-                .iter()
-                .filter_map(|item| match item {
-                    Value::Key(k) => Some(*k),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-    fn push_unique(out: &mut Vec<PublicKey>, k: PublicKey) {
-        if !out.contains(&k) {
-            out.push(k);
-        }
-    }
-    match t {
-        BTerm::Prove(Obligation::Pk(v)) => {
-            if let Some(k) = lit_key(v) {
-                push_unique(out, k);
-            }
-        }
-        BTerm::Prove(Obligation::PkAny(v)) | BTerm::Prove(Obligation::Multi(_, v)) => {
-            for k in lit_key_list(v) {
-                push_unique(out, k);
-            }
-        }
-        BTerm::Prove(_) => {} // pk_h / hashlock / attest — see fn doc.
-        BTerm::And(bs) | BTerm::Or(bs) | BTerm::Thresh(_, bs) => {
-            for b in bs {
-                collect_pk_keys_into(b, out);
-            }
-        }
-        BTerm::Not(b) => collect_pk_keys_into(b, out),
-        BTerm::If(c, t, e) => {
-            collect_pk_keys_into(c, out);
-            collect_pk_keys_into(t, out);
-            collect_pk_keys_into(e, out);
-        }
-        BTerm::Match { arms, default, .. } => {
-            for (_, body) in arms {
-                collect_pk_keys_into(body, out);
-            }
-            collect_pk_keys_into(default, out);
         }
         BTerm::Const(_) | BTerm::Cmp(..) | BTerm::State(..) => {}
     }
@@ -789,5 +756,101 @@ mod tests {
             !auth.authorize(&script, &only_preimage),
             "preimage alone must NOT satisfy and(hashlock, pk)"
         );
+    }
+}
+
+#[cfg(test)]
+mod unjudged_tests {
+    use super::*;
+    use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+
+    /// No text a stranger can put in a descriptor panics the evaluator, whatever it is given.
+    #[test]
+    fn what_cannot_be_evaluated_is_no_verdict() {
+        let k =
+            Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[9; 32]).unwrap())
+                .public_key();
+        let op = LedgerOperation::ExitCancel {
+            deposit_id: [1; 16],
+            exit_request_id: [2; 32],
+            nonce: 1,
+            expiry: 9,
+            witness: DescriptorWitness { stack: vec![] },
+        };
+        let names = [
+            "older",
+            "after",
+            "amount_at_most",
+            "amount_in_range",
+            "amount_at_most_pct",
+            "destination_is",
+            "destination_in",
+            "balance_at_least",
+            "balance_at_most",
+            "blocks_since_activity_at_least",
+            "blocks_since_open_below",
+            "blocks_since_open_at_least",
+            "blocks_since_received_at_least",
+            "rolling_amount_below",
+            "rolling_amount_below_pct",
+            "subtree_at",
+        ];
+        let values = [
+            "add",
+            "sub",
+            "mul",
+            "div",
+            "min",
+            "max",
+            "pct",
+            "bps",
+            "operation_type",
+            "operation_arg",
+            "operation_path",
+            "operation_subtree",
+            "blocks_since_activity",
+            "blocks_since_open",
+            "deposit_balance",
+            "rolling_window",
+            "cumulative_spent_via",
+            "ast_ref",
+            "ast_shape_at",
+            "path",
+            "blocks_since_received",
+        ];
+        let lists = [
+            "",
+            "1",
+            "1,2",
+            "1,2,3",
+            "path(),1",
+            "path(-1)",
+            "amount_out,1",
+        ];
+        let mut terms: Vec<String> = Vec::new();
+        for a in lists {
+            terms.extend(names.iter().map(|n| format!("{n}({a})")));
+            terms.extend(values.iter().map(|n| format!("cmp(=,{n}({a}),{n}({a}))")));
+        }
+        let auth = Dep16Authorizer::new();
+        let (mut parsed, mut unjudged) = (0, 0);
+        for t in &terms {
+            for d in [t.clone(), format!("not({t})"), format!("and({t},pk({k}))")] {
+                parsed += usize::from(super::super::parse::<PublicKey>(&d).is_ok());
+                match auth.judge(&d, &op) {
+                    Authority::Unjudged(why) => {
+                        assert!(why.contains("does not record"), "{d}: {why}");
+                        unjudged += 1;
+                    }
+                    Authority::Granted => assert!(!d.contains("pk("), "{d}"),
+                    Authority::Denied => {}
+                }
+            }
+        }
+        assert!(parsed > 300 && unjudged > 50, "{parsed} {unjudged}");
+        let reads = |d: &str| matches!(auth.judge(d, &op), Authority::Unjudged(_));
+        assert!(reads("older(1)") && reads("after(1)") && reads("balance_at_least(1)"));
+        assert_eq!(auth.judge("older()", &op), Authority::Denied);
+        assert_eq!(auth.judge("not(older())", &op), Authority::Denied);
     }
 }

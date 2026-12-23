@@ -425,7 +425,7 @@ impl Node {
         Ok(Some((r, conf)))
     }
 
-    fn acquired_chain(
+    pub(super) fn acquired_chain(
         &self,
         ledger_id: &str,
     ) -> Result<(LedgerState, Vec<SignedLedgerUpdate>), Error> {
