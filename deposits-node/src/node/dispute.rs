@@ -1664,29 +1664,24 @@ impl Node {
         let Some(arc) = self.handler.ledgers.lock().unwrap().get(&fork_key).cloned() else {
             return;
         };
-        let taken = {
+        {
             let mut fork = arc.write().unwrap();
             if fork.history.last().map(|u| u.sequence_number) != Some(lvs) {
                 return; // a fork we already hold
             }
+            // the header's key is the fork's operator while it applies, as when we signed it
             fork.state.parent_pubkey = enter.operator_id;
-            let mut taken = 0;
-            for u in &chain {
-                // the header's key is the fork's operator while it applies, as when we signed it
-                if let Err(e) = fork.state.apply_update_in_place(u) {
-                    tracing::warn!(
-                        "our dispute of {} on the relays: seq {} does not apply: {e:?}",
-                        &ledger_id[..16],
-                        u.sequence_number
-                    );
-                    break;
-                }
-                fork.history.push(u.clone());
-                taken += 1;
+        }
+        // through the one writer beside the actor (`apply_updates_to_ledger`: under the ledger's
+        // lock, continuity checked), not a write of our own to the fork's history
+        let taken = match self.handler.apply_updates_to_ledger(&fork_key, chain.clone()) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("our dispute of {} on the relays does not apply: {e}", &ledger_id[..16]);
+                0
             }
-            fork.state.parent_pubkey = enter.operator_id;
-            taken
         };
+        arc.write().unwrap().state.parent_pubkey = enter.operator_id;
         if taken == 0 {
             // an empty fork enters nothing; it is entered anew below
             return;
