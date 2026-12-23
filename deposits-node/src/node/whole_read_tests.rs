@@ -531,17 +531,24 @@ async fn spawn_dropping_relay(held: Vec<Event>, how: Drop) -> String {
                 }
                 while let Some(Ok(m)) = inp.next().await {
                     let Ws::Text(text) = m else { continue };
-                    let Ok(ClientMessage::Req { subscription_id, .. }) =
+                    let Ok(ClientMessage::Req { subscription_id, filters }) =
                         ClientMessage::from_json(text.as_str())
                     else {
                         continue;
                     };
+                    // What it holds of the filters, newest first, at most their limit (NIP-01): a
+                    // relay that gave everything whatever was asked showed a reader that asks below
+                    // a page something there.
+                    let mut hits: Vec<&Event> =
+                        held.iter().filter(|e| filters.iter().any(|f| f.match_event(e))).collect();
+                    hits.sort_by_key(|e| (std::cmp::Reverse(e.created_at), e.id));
+                    hits.truncate(filters.iter().filter_map(|f| f.limit).max().unwrap_or(usize::MAX));
                     let n = match how {
                         Drop::AtRequest => 0,
-                        Drop::MidStream => held.len() / 2,
-                        _ => held.len(),
+                        Drop::MidStream => hits.len() / 2,
+                        _ => hits.len(),
                     };
-                    for e in held.iter().take(n) {
+                    for e in hits.into_iter().take(n) {
                         let m = RelayMessage::event(subscription_id.clone(), e.clone());
                         if out.send(Ws::Text(m.as_json().into())).await.is_err() {
                             return;

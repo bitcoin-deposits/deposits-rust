@@ -479,11 +479,12 @@ pub struct RevealRead {
 
 /// The fewest events a relay a node reads MUST give in one answer to any filter (DEP-04, "A read
 /// that must be whole is by name"; decision 72, cl-deposits `*least-cap*`): a page shorter than
-/// asked and shorter than this is all the relay holds there. A relay seen giving fewer where more
-/// existed cannot be read whole, for the rest of the process.
+/// asked and shorter than this is all the relay holds there. A read that sees a relay give fewer
+/// where more existed is not whole (that read only: an event dated in the past that arrives
+/// mid-read, or one its author deletes, looks the same, and anyone can send one).
 pub const RELAY_GIVES_AT_LEAST: usize = 20;
 
-/// Relays (by URL) seen giving fewer than [`RELAY_GIVES_AT_LEAST`] where more existed.
+/// Relays (by URL) seen giving fewer than [`RELAY_GIVES_AT_LEAST`] where more existed: logged once.
 fn too_small() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
@@ -494,7 +495,7 @@ fn seen_too_small(url: &str, gave: usize) {
     if too_small().lock().unwrap().insert(url.to_string()) {
         tracing::warn!(
             "relay {url} gave {gave} where more existed, fewer than the {RELAY_GIVES_AT_LEAST} a \
-             relay must give at once: its reads are not whole from now on"
+             relay must give at once (or an event arrived or went mid-read): that read not whole"
         );
     }
 }
@@ -532,9 +533,6 @@ pub async fn read_whole(
         let url = relay.url().to_string();
         // A relay gives at least RELAY_GIVES_AT_LEAST at once; beyond that nothing is assumed, nor
         // the same to every filter or every time, and nothing it gave before decides "whole".
-        if too_small().lock().unwrap().contains(&url) {
-            out.finished = false;
-        }
         // Requests to this relay in this read, and the most it may take: one too small to read
         // whole says so soon, not after thousands of pages.
         let (mut reqs, most_reqs) = (0usize, 16 + 3 * max_events.div_ceil(32));
@@ -611,7 +609,8 @@ pub async fn read_whole(
                 if older.is_empty() {
                     break;
                 }
-                // What it holds cannot be read whole from it: said at once, not after a page an event.
+                // Not whole: the relay gave fewer than it must, or that event arrived since. Said at
+                // once, not after a page an event; the next read asks again.
                 seen_too_small(&url, n);
                 out.finished = false;
                 take!(older);
