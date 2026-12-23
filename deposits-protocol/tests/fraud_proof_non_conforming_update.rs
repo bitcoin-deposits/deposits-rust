@@ -1455,6 +1455,63 @@ fn a_custodians_derelict_member_matches_cl() {
     }
 }
 
+/// Review 2026-12-23, as cl-deposits' check on the same vector: every update the accused signed on
+/// the defrauded ledger held only as its parity copy (the header key's first byte flipped, under no
+/// hash: the copy verifies). A copy is the update it copies, so the verdicts are the vector's: the
+/// member that disputed the custodian too is not convicted.
+#[test]
+fn a_custodians_member_whose_acts_are_held_as_copies_matches_cl() {
+    use deposits_protocol::fraud::verify_inactive_quorum_member;
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/custodian_dereliction.json")).unwrap();
+    let updates = |v: &serde_json::Value| -> Vec<SignedLedgerUpdate> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap()
+            })
+            .collect()
+    };
+    let mut copies = 0;
+    for c in v["cases"].as_array().unwrap() {
+        let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
+        let accused: bitcoin::secp256k1::PublicKey = proof.accused.parse().unwrap();
+        let defrauded: Vec<SignedLedgerUpdate> = updates(&c["defrauded_updates"])
+            .into_iter()
+            .map(|u| {
+                if u.operator_id.x_only_public_key().0 != accused.x_only_public_key().0 {
+                    return u;
+                }
+                let mut k = u.operator_id.serialize();
+                k[0] ^= 1;
+                let mut t = u.clone();
+                t.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&k).unwrap();
+                if t.verify_authentic().is_ok() {
+                    copies += 1;
+                    t
+                } else {
+                    u
+                }
+            })
+            .collect();
+        let verdict = verify_inactive_quorum_member(
+            &proof,
+            &updates(&c["member_ledger"]),
+            &defrauded,
+            &no_blocks,
+            &AllowAll,
+        );
+        assert_eq!(
+            verdict.is_ok(),
+            c["expect"] == "ok",
+            "{}, the accused's updates as copies: {verdict:?}",
+            c["name"]
+        );
+    }
+    assert!(copies >= 4, "the accused's updates have copies that verify ({copies})");
+}
+
 /// After a DisputeAcquire the operator is the new custodian, by the replayed
 /// prefix: its faults are proof (they could not be proved before: the index
 /// held only its updates, which do not reach the genesis), and the former

@@ -1580,7 +1580,8 @@ pub fn verify_inactive_quorum_member_rooted(
     if !quorum_members.iter().any(|m| m.pubkey == disc.operator_id) {
         return Err("the disclosure is not by a member of that quorum".into());
     }
-    if disc.operator_id == mk {
+    // by x: the proof's carrier writes the carried update's header byte
+    if disc.operator_id.x_only_public_key().0 == mk.x_only_public_key().0 {
         return Err("the accused disclosed it: it acted".into());
     }
 
@@ -1646,8 +1647,12 @@ pub fn verify_inactive_quorum_member_rooted(
             required
         ));
     }
+    // by x (DEP-02 "Keys are compared by x"): the parity byte of an update's header key is under
+    // no hash, and a relay that kept the copy in place of the accused's dispute convicted a member
+    // that acted (review 2026-12-23)
+    let mx = mk.x_only_public_key().0;
     let acted = defrauded_updates.iter().any(|u| {
-        u.operator_id == mk
+        u.operator_id.x_only_public_key().0 == mx
             && u.ledger_id == d_id
             // not in a dispute of an operator before the one this fraud is of
             && (!acquired || u.sequence_number > qb.sequence_number)

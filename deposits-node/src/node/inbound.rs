@@ -752,6 +752,26 @@ impl Node {
         deposits_core::acceptance::restored_update(update, &forms)
     }
 
+    /// The dispute acts the relays hold of `ledger_id` (`fetch_dispute_acts`: by name for
+    /// `members`, the rest as far as they come), each restored as an update that enters singly
+    /// ([`Self::restored_at_the_door`]) and then once: a narrow read holds no `LedgerOpen` to name
+    /// the forms from, and a member whose act the relay held only as its copy read as one that
+    /// had not acted (review 2026-12-23).
+    pub(crate) async fn dispute_acts(
+        &self,
+        ledger_id: &str,
+        members: &[[u8; 32]],
+    ) -> Result<Vec<deposits_core::SignedLedgerUpdate>, deposits_nostr::Error> {
+        use deposits_core::TlvEncode;
+        let acts = self.nostr.fetch_dispute_acts(ledger_id, members).await?;
+        let mut seen = std::collections::HashSet::new();
+        Ok(acts
+            .into_iter()
+            .map(|u| self.restored_at_the_door(ledger_id, u))
+            .filter(|u| seen.insert(u.tlv_encode()))
+            .collect())
+    }
+
     /// Hand an update read off the relay or out of a request to the ledger's event store and
     /// actor, if it is authentic. Whether it was delivered; a ledger whose actor could not take it
     /// is marked stale, so the relay fills what that leaves missing.
@@ -2193,7 +2213,7 @@ impl Node {
             let accused = (broadcast.proof.accused.parse::<PublicKey>())
                 .map_err(|e| format!("DisputeDereliction: the accused's key: {e}"))?;
             let accused = [accused.x_only_public_key().0.serialize()];
-            let acts = self.nostr.fetch_dispute_acts(&original_proof.ledger_id, &accused).await;
+            let acts = self.dispute_acts(&original_proof.ledger_id, &accused).await;
             pool.extend(acts.map_err(|e| {
                 format!("DisputeDereliction: {}who acted: {e}", deposits_core::fraud::NO_VERDICT)
             })?);

@@ -800,6 +800,8 @@ impl Node {
             .get("tier_index")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
+        // as every update that enters singly (cl-deposits restores here too): a copy is the update
+        let qb = self.restored_at_the_door(&request.ledger_id, qb);
         let Ok(op @ LedgerOperation::QuorumBegin { .. }) = LedgerOperation::tlv_decode(&qb.message)
         else {
             return refuse("quorum_begin is not a QuorumBegin".into());

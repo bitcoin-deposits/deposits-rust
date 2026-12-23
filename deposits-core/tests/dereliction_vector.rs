@@ -123,3 +123,51 @@ fn a_strangers_first_update_takes_no_answer_away() {
         assert_eq!(got.is_ok(), convicts, "{beside:?}: {got:?}");
     }
 }
+
+/// Review 2026-12-23: the accused's dispute held only as its parity copy (the header key's first
+/// byte flipped: under no hash, so the copy verifies) is that dispute. A judge whose relay kept
+/// the copy in place of the update convicts no member that acted.
+#[test]
+fn the_copy_of_the_accuseds_act_answers_as_the_act() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/dereliction.json")).unwrap();
+    let more: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/dereliction_open.json")).unwrap();
+    let blocks = v["blocks"].as_object().unwrap().iter();
+    let oracle = Oracle(
+        blocks
+            .map(|(k, h)| {
+                let hash = hex::decode(k).unwrap().try_into().unwrap();
+                (hash, h.as_u64().unwrap() as u32)
+            })
+            .collect(),
+    );
+    let all = |u: &serde_json::Value| u.as_array().unwrap().iter().map(decode).collect::<Vec<_>>();
+    let c = &v["cases"][0];
+    let proof: FraudProof = serde_json::from_value(c["proof"].clone()).unwrap();
+    let FraudEvidence::DisputeDereliction { original_proof, .. } = &proof.evidence else {
+        panic!("not a dereliction");
+    };
+    let act = decode(&more["early_act"]);
+    let mut copy = act.clone();
+    let mut k = copy.operator_id.serialize();
+    k[0] ^= 1;
+    copy.operator_id = bitcoin::secp256k1::PublicKey::from_slice(&k).unwrap();
+    assert!(copy.verify_authentic().is_ok(), "the copy verifies");
+    assert_eq!(copy.chain_hash(), act.chain_hash(), "and has the update's hashes");
+    for (name, beside, convicts) in [
+        ("neither", vec![], true),
+        ("the act", vec![act.clone()], false),
+        ("only its copy", vec![copy.clone()], false),
+        ("both", vec![copy, act], false),
+    ] {
+        let mut defrauded = beside;
+        defrauded.extend(all(&v["defrauded_updates"]));
+        let ledgers = Ledgers(HashMap::from([
+            (proof.ledger_id.clone(), all(&c["member_ledger"])),
+            (original_proof.ledger_id.clone(), defrauded),
+        ]));
+        let got = verify_fraud_evidence(&proof, &ledgers, &oracle, &Dep16Authorizer::new());
+        assert_eq!(got.is_ok(), convicts, "{name}: {got:?}");
+    }
+}

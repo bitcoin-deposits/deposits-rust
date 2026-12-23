@@ -652,3 +652,172 @@ async fn a_live_dispute_of_odd_keys_on_a_relay_of_copies_runs_as_on_the_plain_on
 async fn a_live_dispute_of_odd_keys_on_a_relay_of_nothing_but_copies_runs_as_on_the_plain_one() {
     live_dispute(3, 2).await;
 }
+
+/// What the relay at `url` holds.
+fn held(url: &str) -> Vec<nostr_sdk::Event> {
+    let all = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let a = all.clone();
+    super::test_net::lose(url, move |e| {
+        a.lock().unwrap().push(e.clone());
+        false
+    });
+    let v = all.lock().unwrap().clone();
+    v
+}
+
+/// Have the relay at `url` hold exactly `events`.
+fn hold(url: &str, events: Vec<nostr_sdk::Event>) {
+    super::test_net::lose(url, |_| true);
+    super::test_net::give(url, events);
+}
+
+/// The update `e` carries, if it carries one.
+fn update_of(e: &nostr_sdk::Event) -> Option<SignedLedgerUpdate> {
+    use base64::Engine as _;
+    use deposits_core::tlv::TlvDecode;
+    if e.kind.as_u16() != 9100 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&e.content).ok()?;
+    SignedLedgerUpdate::tlv_decode(&bytes).ok()
+}
+
+/// "Windowed vs whole" (review 2026-12-23). After a dispute and its confiscation the relay's update
+/// events are swapped, in place, for their operator-flipped copies (those whose sha256(chain hash)
+/// is odd, the others, all of them). Every read a member makes of that relay gives, restored as the
+/// node restores it, exactly what it gave of the plain relay: the dispute acts by name and by page
+/// (`dispute_acts`), a window, the whole paged walk, the settled set. A fresh judge excuses the
+/// confiscation and convicts no signer, as on the plain relay. Then each member's updates signed
+/// again by the member (another nonce: a second encoding of one update, which only its signer can
+/// make) stand beside the first, and half of that relay is swapped: the same verdicts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_read_of_a_relay_of_copies_is_the_plain_relays() {
+    use super::named_dispute_tests::{convicts, judged, Spread};
+    use bitcoin::hashes::{sha256, Hash};
+    use deposits_core::tlv::TlvEncode;
+    let _one = LIVE.lock().await;
+    let s = Spread::new().await;
+    for i in 0..3 {
+        s.dispute(i, s.tip).await;
+    }
+    s.mine(1);
+    let (tx, h) = s.confiscate(0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let url = s.net.relay.clone();
+    let plain = held(&url);
+    let xs: Vec<[u8; 32]> =
+        s.ms.iter().map(|m| m.pk().x_only_public_key().0.serialize()).collect();
+    let enc = |us: Vec<SignedLedgerUpdate>| {
+        let mut v: Vec<Vec<u8>> = us.iter().map(|u| u.tlv_encode()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let reads = async || {
+        let mut out: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
+        for (i, m) in s.ms.iter().enumerate() {
+            let n = &m.node;
+            out.push((format!("{i} acts"), enc(n.dispute_acts(&s.id, &xs).await.unwrap())));
+            out.push((
+                format!("{i} window"),
+                enc(n.fetch_ledger_updates_window(&s.id, &[], None).await.0),
+            ));
+            out.push((
+                format!("{i} window of acts"),
+                enc(n.fetch_ledger_updates_window(&s.id, &[54, 57], None).await.0),
+            ));
+            out.push((format!("{i} whole"), enc(n.fetch_all_ledger_updates_paginated(&s.id).await)));
+            out.push((format!("{i} settled"), enc(n.fetch_settled_updates(&s.id).await)));
+        }
+        out
+    };
+    let mut seed = 130u8;
+    let mut verdicts = async || {
+        seed += 2;
+        let a = judged(&s, &s.net.node(seed).await, &tx, h).await;
+        let b = convicts(&s, &s.net.node(seed + 1).await, &tx, h, &s.ms[0]).await;
+        (a, b)
+    };
+    let reads0 = reads().await;
+    let v0 = verdicts().await;
+    assert_eq!(v0, ((true, true), false), "the plain relay: excused, and no signer convicted");
+    for (name, r) in &reads0 {
+        assert!(!r.is_empty(), "{name}: the plain relay gives something");
+    }
+    assert!(reads0[0].1.len() >= 6, "each member's entry and arm are among the acts");
+    let odd = |u: &SignedLedgerUpdate| sha256::Hash::hash(&u.chain_hash()).to_byte_array()[0] & 1 == 1;
+    let swapped = |base: &[nostr_sdk::Event], pick: &dyn Fn(&SignedLedgerUpdate) -> bool| {
+        let mut n = 0;
+        let v: Vec<nostr_sdk::Event> = base
+            .iter()
+            .map(|e| match update_of(e).filter(|u| pick(u)).and_then(|_| twin_event(e, true)) {
+                Some(t) => {
+                    n += 1;
+                    t
+                }
+                None => e.clone(),
+            })
+            .collect();
+        (v, n)
+    };
+    let picks: [(&str, Box<dyn Fn(&SignedLedgerUpdate) -> bool>); 3] = [
+        ("the odd half", Box::new(odd)),
+        ("the other half", Box::new(move |u| !odd(u))),
+        ("every update", Box::new(|_| true)),
+    ];
+    for (name, pick) in &picks {
+        let (events, n) = swapped(&plain, pick.as_ref());
+        assert!(n > 0, "{name}: copies were put in");
+        hold(&url, events);
+        let got = reads().await;
+        let differing: Vec<&String> = reads0
+            .iter()
+            .zip(got.iter())
+            .filter(|(a, b)| a.1 != b.1)
+            .map(|(a, _)| &a.0)
+            .collect();
+        assert!(differing.is_empty(), "{name} swapped for copies ({n}): these reads differ: {differing:?}");
+        assert_eq!(verdicts().await, v0, "{name} swapped for copies: the verdicts");
+        println!("relay of copies, {name}: {n} copies in place; {} reads equal; verdicts equal", got.len());
+    }
+    // every member's own updates signed again by it, beside the first
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let stranger = nostr_sdk::Keys::parse(&hex::encode([0x5e; 32])).unwrap();
+    let mut again = Vec::new();
+    for e in &plain {
+        let Some(u) = update_of(e) else { continue };
+        let Some(m) = s.ms.iter().find(|m| deposits_core::acceptance::same_party(&m.pk(), &u.operator_id))
+        else {
+            continue;
+        };
+        let mut r = u.clone();
+        r.operator_signature = *secp
+            .sign_schnorr_with_aux_rand(
+                &bitcoin::secp256k1::Message::from_digest(u.operator_digest()),
+                &m.kp,
+                &[7; 32],
+            )
+            .as_ref();
+        assert!(r.verify_authentic().is_ok() && r != u, "signed again, another signature");
+        use base64::Engine as _;
+        again.push(
+            nostr_sdk::EventBuilder::new(
+                e.kind,
+                base64::engine::general_purpose::STANDARD.encode(r.tlv_encode()),
+            )
+            .tags(e.tags.clone())
+            .custom_created_at(e.created_at)
+            .sign_with_keys(&stranger)
+            .unwrap(),
+        );
+    }
+    assert!(again.len() >= 6, "each member's entry and arm were signed again");
+    let mut beside = plain.clone();
+    beside.extend(again.iter().cloned());
+    hold(&url, beside.clone());
+    assert_eq!(verdicts().await, v0, "every member's updates signed again beside them: the verdicts");
+    let (events, n) = swapped(&beside, &odd);
+    hold(&url, events);
+    assert_eq!(verdicts().await, v0, "and the odd half of that relay swapped for copies ({n}): the verdicts");
+    println!("signed again: {} updates beside the first; verdicts equal, also with {n} copies in place", again.len());
+}
