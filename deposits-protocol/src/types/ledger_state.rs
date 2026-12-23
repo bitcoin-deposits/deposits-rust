@@ -1193,7 +1193,40 @@ impl LedgerState {
             seq: update.sequence_number,
             hash: update.chain_hash(),
         };
-        with_apply_ctx(ctx, || self.apply_in_place(&op))?;
+        // DEP-02 §"No successor state": a declared balance commitment that is not the state after
+        // its operation, or none where the ruleset asks for one, is refused here, as cl-deposits'
+        // fold refuses it (each inner operation of a Batch against the state right after it).
+        let saved = self.clone();
+        with_apply_ctx(ctx, || -> crate::DepositsResult<()> {
+            let ops: Vec<&LedgerOperation> = match &op {
+                LedgerOperation::Batch(inner) => inner.iter().collect(),
+                _ => vec![&op],
+            };
+            if ops.len() == 1 && !matches!(op, LedgerOperation::Batch(_)) {
+                let before = self.before(&op);
+                self.apply_in_place(&op)?;
+                if let Some(v) = self.commitment_violations(&op, &before).into_iter().next() {
+                    *self = saved.clone();
+                    return Err(crate::DepositsError::ProtocolViolation {
+                        violation_type: "balance_commitment".to_string(),
+                        details: format!("seq {}: {:?}", update.sequence_number, v),
+                    });
+                }
+                return Ok(());
+            }
+            let mut scratch = self.clone();
+            for inner in &ops {
+                let before = scratch.before(inner);
+                scratch.apply_in_place(inner)?;
+                if let Some(v) = scratch.commitment_violations(inner, &before).into_iter().next() {
+                    return Err(crate::DepositsError::ProtocolViolation {
+                        violation_type: "balance_commitment".to_string(),
+                        details: format!("seq {}: {:?}", update.sequence_number, v),
+                    });
+                }
+            }
+            self.apply_in_place(&op)
+        })?;
         if matches!(op, LedgerOperation::QuorumBegin { .. }) {
             self.note_quorum_begin(
                 update.block_height,
@@ -3651,6 +3684,21 @@ impl LedgerState {
         // TransferComplete/TransferFail resolve their deposit_id(s) from the
         // pending-transfer entry in `before` (apply() has already removed it
         // from post-state).
+        violations.extend(self.commitment_violations(operation, before));
+
+        violations
+    }
+
+    /// DEP-02 §Balance Commitments: what `operation`'s declarations say against this, the state
+    /// after it (`before`, the entries it is judged by from the state before). Judged by
+    /// [`Self::check_conformance`], and by the fold of a signed update ([`Self::apply_update_in_place`],
+    /// DEP-02 §"No successor state"), as cl-deposits folds it.
+    pub fn commitment_violations(
+        &self,
+        operation: &crate::messages::LedgerOperation,
+        before: &Before,
+    ) -> Vec<ConformanceViolation> {
+        let mut violations = Vec::new();
         {
             use crate::messages::{BalanceCommitment, LedgerOperation as Op};
 
@@ -3775,7 +3823,6 @@ impl LedgerState {
                 }
             }
         }
-
         violations
     }
 

@@ -6598,6 +6598,43 @@ mod over_reserves_tests {
         assert!(crate::node::inbound::fork_state_at(&now, &c, 7).is_none());
     }
 
+    /// A declared balance commitment that is not the state after its operation, or none where the
+    /// ruleset asks for one, has no successor state (fold-stops (c)), as cl-deposits folds it: the
+    /// recorded credit at 6 with its declaration one msat off, and with none.
+    #[test]
+    fn a_commitment_that_is_not_the_fold_is_refused() {
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::TlvEncode;
+        let c = chain();
+        let mut s = fresh(&c);
+        for u in &c[..6] {
+            s.apply_update_in_place(u).unwrap();
+        }
+        let with = |f: &dyn Fn(&mut Option<deposits_core::messages::BalanceCommitment>)| {
+            let mut u = c[6].clone();
+            let mut op = LedgerOperation::tlv_decode(&u.message).unwrap();
+            let LedgerOperation::OnchainCredit { commitment, .. } = &mut op else {
+                panic!("6 is an OnchainCredit")
+            };
+            f(commitment);
+            u.message = op.tlv_encode();
+            u
+        };
+        assert!(s.clone().apply_update_in_place(&c[6]).is_ok(), "as recorded it folds");
+        let off = with(&|c| {
+            let k = c.as_mut().expect("6 declares its commitment");
+            k.balance_after += 1;
+        });
+        let before = s.clone();
+        let r = s.apply_update_in_place(&off);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("BalanceCommitmentMismatch")), "{r:?}");
+        assert_eq!(s, before, "and changes nothing");
+        let none = with(&|c| *c = None);
+        let r = s.clone().apply_update_in_place(&none);
+        // strict-lottery-v8 asks every balance-touching operation for its declaration
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("MissingBalanceCommitment")), "{r:?}");
+    }
+
     /// Folding 7 onto 6 is refused, and changes nothing.
     #[test]
     fn apply_at_7() {
