@@ -426,6 +426,14 @@ async fn with_nothing_kept(odd: bool, flipped: bool) {
     assert_eq!(f.state.parent_pubkey, s.seat, "under the key the ledger names it by");
     assert_eq!(f.state.dispute_state, deposits_core::types::DisputeState::Armed);
     assert_eq!(f.history.last().unwrap().content_hash, before.last().unwrap().content_hash);
+    // the arm it reads back is one it can answer: the preimage is derived, not kept
+    use bitcoin::hashes::{hash160, Hash};
+    let committed = f.history.iter().find_map(|u| match LedgerOperation::tlv_decode(&u.message) {
+        Ok(LedgerOperation::DisputeArmed { commitment_hash, .. }) => Some(commitment_hash),
+        _ => None,
+    });
+    let preimage = fresh.node.own_lottery_preimage(&s.id).expect("its preimage");
+    assert_eq!(committed, Some(hash160::Hash::hash(&preimage).to_byte_array()), "(d) and can reveal");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

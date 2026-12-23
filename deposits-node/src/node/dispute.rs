@@ -1566,6 +1566,143 @@ impl Node {
         .await
     }
 
+    /// Before we enter or arm: where we hold no fork of `ledger_id`, our own acts in its current
+    /// dispute as the relays hold them, read by our key (by x), become our fork again, and nothing
+    /// is signed. A node restored with an empty data dir entered a second time at the same
+    /// sequence on the same parent and armed again: two updates of one key at one sequence, and
+    /// which of the two entries counts is by content hash (`dispute_scope`), not the one the
+    /// node went on with. The arm's preimage is derived from the key and the fork point
+    /// (`own_lottery_preimage`), so the fork read back can reveal. Where no relay we read holds
+    /// our acts there is nothing to adopt, and we enter anew: that cannot be helped. As
+    /// cl-deposits' fork-from-relays.
+    pub(crate) async fn adopt_own_dispute(&self, ledger_id: &str) {
+        use deposits_core::messages::LedgerOperation;
+        use deposits_core::TlvDecode;
+        static LOOKED: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<(std::path::PathBuf, String, u64)>>,
+        > = std::sync::OnceLock::new();
+        if ledger_id.len() != 64 || !self.our_fork_kinds(ledger_id).is_empty() {
+            return;
+        }
+        let start = self.custody_start(ledger_id);
+        // once per data dir and dispute: a restored machine is a new data dir
+        let looked = (self.data_dir.clone(), ledger_id.to_string(), start);
+        if LOOKED.get_or_init(Default::default).lock().unwrap().contains(&looked) {
+            return;
+        }
+        let all = self.fetch_all_ledger_updates_paginated(ledger_id).await;
+        if all.is_empty() {
+            return; // nothing read: look again
+        }
+        LOOKED.get_or_init(Default::default).lock().unwrap().insert(looked);
+        let base: Vec<deposits_core::SignedLedgerUpdate> = {
+            let ledgers = self.handler.ledgers.lock().unwrap();
+            match ledgers.get(ledger_id) {
+                Some(a) => a.read().unwrap().history.clone(),
+                None => return,
+            }
+        };
+        let ours: Vec<&deposits_core::SignedLedgerUpdate> = all
+            .iter()
+            .filter(|u| self.is_me(&u.operator_id) && u.verify_authentic().is_ok())
+            .collect();
+        let entry = |u: &deposits_core::SignedLedgerUpdate| {
+            matches!(LedgerOperation::tlv_decode(&u.message), Ok(LedgerOperation::DisputeEnter { .. }))
+        };
+        // our entries that fork off the chain we hold, in the dispute in force; each with what we
+        // signed after it
+        let chain_from = |e: &deposits_core::SignedLedgerUpdate| {
+            let mut chain = vec![e.clone()];
+            loop {
+                let tip = chain.last().expect("the entry");
+                let next = ours
+                    .iter()
+                    .filter(|u| {
+                        u.sequence_number == tip.sequence_number + 1
+                            && u.previous_hash == tip.chain_hash()
+                            && !entry(u)
+                    })
+                    .min_by_key(|u| u.content_hash);
+                match next {
+                    Some(u) => chain.push((*u).clone()),
+                    None => return chain,
+                }
+            }
+        };
+        let forks: Vec<Vec<deposits_core::SignedLedgerUpdate>> = ours
+            .iter()
+            .filter(|e| entry(e) && e.sequence_number > start)
+            .filter(|e| {
+                base.iter().any(|b| {
+                    b.sequence_number + 1 == e.sequence_number && b.chain_hash() == e.previous_hash
+                })
+            })
+            .map(|e| chain_from(e))
+            .collect();
+        // the entry that counts (DEP-03 §"The dispute"): the highest sequence; at one sequence a
+        // punitive one before an expiry one, then the lower content hash
+        let Some(chain) = forks.into_iter().min_by_key(|c| {
+            let e = &c[0];
+            (
+                std::cmp::Reverse(e.sequence_number),
+                crate::handler::fork_enters_on_expiry(std::slice::from_ref(e)),
+                e.content_hash,
+            )
+        }) else {
+            return;
+        };
+        let enter = chain[0].clone();
+        let lvs = enter.sequence_number - 1;
+        let punitive = !crate::handler::fork_enters_on_expiry(std::slice::from_ref(&enter));
+        let fork_key = match self.create_dispute_fork(ledger_id, lvs, punitive) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::warn!("our dispute of {} on the relays: no fork for it: {e}", &ledger_id[..16]);
+                return;
+            }
+        };
+        let Some(arc) = self.handler.ledgers.lock().unwrap().get(&fork_key).cloned() else {
+            return;
+        };
+        let taken = {
+            let mut fork = arc.write().unwrap();
+            if fork.history.last().map(|u| u.sequence_number) != Some(lvs) {
+                return; // a fork we already hold
+            }
+            fork.state.parent_pubkey = enter.operator_id;
+            let mut taken = 0;
+            for u in &chain {
+                // the header's key is the fork's operator while it applies, as when we signed it
+                if let Err(e) = fork.state.apply_update_in_place(u) {
+                    tracing::warn!(
+                        "our dispute of {} on the relays: seq {} does not apply: {e:?}",
+                        &ledger_id[..16],
+                        u.sequence_number
+                    );
+                    break;
+                }
+                fork.history.push(u.clone());
+                taken += 1;
+            }
+            fork.state.parent_pubkey = enter.operator_id;
+            taken
+        };
+        if taken == 0 {
+            // an empty fork enters nothing; it is entered anew below
+            return;
+        }
+        if let Err(e) = self.handler.persist_ledger_to_disk(&fork_key) {
+            tracing::warn!("our dispute of {} read back, not written: {e}", &ledger_id[..16]);
+        }
+        tracing::info!(
+            "Our dispute of {} read back from the relays: {} of {} updates of ours from seq {}; nothing signed again",
+            &ledger_id[..16],
+            taken,
+            chain.len(),
+            enter.sequence_number
+        );
+    }
+
     /// Enter and arm. `Ok(false)`: we declined, and hold no dispute for having been asked (it is
     /// logged why); a caller says or does nothing that presumes one. `Ok(true)`: a fork of ours
     /// carries it, one already open included.
@@ -1595,6 +1732,10 @@ impl Node {
                 &ledger_id[..16.min(ledger_id.len())]
             )));
         }
+
+        // A machine restored without its data dir: what we signed in this dispute is on the
+        // relays, and we take our fork from there before we sign anything.
+        self.adopt_own_dispute(ledger_id).await;
 
         // Whoever asks (our sweep, a peer's entry, a QuorumExpired proof anyone can broadcast): an
         // expiry dispute needs a quorum of the operator's own that lapsed (DEP-06 §Phase 4).
