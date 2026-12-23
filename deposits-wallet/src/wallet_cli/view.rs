@@ -825,6 +825,14 @@ impl LedgerView {
         self.ledger().ok()
     }
 
+    /// What the quorums the chain it holds seats give cause to think about, as sentences (DEP-04 "What a
+    /// wallet warns of in a quorum", [`deposits_core::seat_warnings`]): said, nothing refused.
+    pub fn seat_warnings(&self) -> Vec<String> {
+        self.verified().map_or_else(Vec::new, |l| {
+            (deposits_core::seat_warnings::seat_warnings(&l.history, &self.ledger_id).iter()).map(|w| w.line()).collect()
+        })
+    }
+
     /// Whether only the updates that decide whose ledger it is were read.
     pub fn of_custody(&self) -> bool {
         self.custody.is_some()
@@ -1177,6 +1185,23 @@ fn line_hash(encoded: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view of each of seat_warnings.json's chains says the warnings the vector gives, as sentences.
+    #[test]
+    fn a_view_says_what_the_quorums_it_holds_give_cause_to_think_about() {
+        use deposits_core::TlvDecode;
+        let path = format!("{}/../deposits-core/tests/vectors/seat_warnings.json", env!("CARGO_MANIFEST_DIR"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for c in v["cases"].as_array().unwrap() {
+            let us: Vec<SignedLedgerUpdate> = (c["updates"].as_array().unwrap().iter())
+                .map(|h| SignedLedgerUpdate::tlv_decode(&hex::decode(h.as_str().unwrap()).unwrap()).unwrap())
+                .collect();
+            let view = LedgerView::of(c["ledger_id"].as_str().unwrap(), &us);
+            assert!(view.verified().is_some(), "{}", c["name"]);
+            let lines = view.seat_warnings();
+            assert_eq!(lines.len(), c["warnings"].as_array().unwrap().len(), "{}: {lines:?}", c["name"]);
+        }
+    }
 
     /// What reading a long ledger costs: the first time, when it starts again, for each update more,
     /// and to ask for a lock it never had. Only when asked: `RECORDED=<updates in base64, one a

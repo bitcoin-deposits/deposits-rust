@@ -863,6 +863,9 @@ pub async fn whole_ledger_view(
 
 fn said(v: view::LedgerView) -> view::LedgerView {
     let ledger_id = &v.ledger_id;
+    for why in v.seat_warnings() {
+        eprintln!("WARNING: ledger {}... {why}", &ledger_id[..16.min(ledger_id.len())]);
+    }
     if v.verified().is_none() {
         eprintln!(
             "WARNING: ledger {}... {}",
