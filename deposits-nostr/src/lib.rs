@@ -495,10 +495,7 @@ pub async fn read_whole(
                 f = f.until(t);
             }
             let asked_at = std::time::Instant::now();
-            let Ok(got) = relay
-                .fetch_events(vec![f], PAGE_TIME, nostr_sdk::FilterOptions::ExitOnEOSE)
-                .await
-            else {
+            let Ok(got) = fetch_page(&relay, f, PAGE_TIME).await else {
                 // What we gave up on is still on its way, and the next page waits behind it.
                 starved += usize::from(limit <= 1);
                 if starved == 3 || !relay.is_connected() {
@@ -553,6 +550,70 @@ pub async fn read_whole(
         Ok(out)
     } else {
         Err(cut("no relay is connected"))
+    }
+}
+
+/// One page of what `relay` stores for `filter`: `Ok` only once the relay said that was all (EOSE).
+/// The pool's own `Relay::fetch_events` (nostr-relay-pool 0.37) stops reading when its notification
+/// channel lags or closes and then says `Ok` with whatever had come, as if the relay had finished:
+/// a reader that fell 2048 notifications behind, on a busy host or beside other reads on the same
+/// relay, took part of a page, or none of it, for all.
+async fn fetch_page(
+    relay: &nostr_sdk::Relay,
+    filter: Filter,
+    timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    let mut rx = relay.notifications();
+    if !relay.is_connected() {
+        return Err(Error::Nostr("relay read not finished: not connected".into()));
+    }
+    let id = SubscriptionId::generate();
+    relay
+        .send_msg(nostr_sdk::ClientMessage::req(id.clone(), vec![filter]))
+        .map_err(|e| Error::Nostr(format!("relay read not finished: {e}")))?;
+    let got = read_page(&mut rx, &id, timeout).await;
+    let _ = relay.send_msg(nostr_sdk::ClientMessage::close(id));
+    got
+}
+
+/// The events of subscription `id` from `rx` until its EOSE: `Err` if the relay closed it, the
+/// connection went, `rx` lagged or closed, or `timeout` passed first.
+async fn read_page(
+    rx: &mut tokio::sync::broadcast::Receiver<nostr_sdk::pool::RelayNotification>,
+    id: &SubscriptionId,
+    timeout: std::time::Duration,
+) -> Result<Vec<Event>, Error> {
+    use nostr_sdk::{pool::RelayNotification, RelayMessage, RelayStatus};
+    use tokio::sync::broadcast::error::RecvError;
+    let cut = |why: String| Error::Nostr(format!("relay read not finished: {why}"));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut events = Vec::new();
+    loop {
+        let n = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Err(_) => return Err(cut("timed out before EOSE".into())),
+            Ok(Err(RecvError::Lagged(n))) => return Err(cut(format!("{n} notifications lost"))),
+            Ok(Err(RecvError::Closed)) => return Err(cut("the relay's notifications ended".into())),
+            Ok(Ok(n)) => n,
+        };
+        match n {
+            RelayNotification::Message { message } => match message {
+                RelayMessage::Event { subscription_id, event } if subscription_id == *id => {
+                    events.push(*event)
+                }
+                RelayMessage::EndOfStoredEvents(s) if s == *id => return Ok(events),
+                RelayMessage::Closed { subscription_id, message } if subscription_id == *id => {
+                    return Err(cut(format!("the relay closed it: {message}")))
+                }
+                _ => (),
+            },
+            RelayNotification::RelayStatus { status } => {
+                if matches!(status, RelayStatus::Disconnected | RelayStatus::Terminated) {
+                    return Err(cut("the connection went".into()));
+                }
+            }
+            RelayNotification::Shutdown => return Err(cut("shut down".into())),
+            _ => (),
+        }
     }
 }
 
@@ -7449,5 +7510,77 @@ mod ledger_req_filter_tests {
             got.sort();
             assert_eq!(got, want, "n={}", n);
         }
+    }
+}
+
+#[cfg(test)]
+mod read_page_tests {
+    use super::*;
+    use nostr_sdk::{pool::RelayNotification, RelayMessage, RelayStatus};
+    use tokio::sync::broadcast;
+
+    fn event(n: u64) -> Event {
+        EventBuilder::new(Kind::Custom(KIND_LEDGER_UPDATE), n.to_string())
+            .sign_with_keys(&Keys::generate())
+            .unwrap()
+    }
+    fn of(id: &SubscriptionId, e: Event) -> RelayNotification {
+        RelayNotification::Message { message: RelayMessage::event(id.clone(), e) }
+    }
+    fn eose(id: &SubscriptionId) -> RelayNotification {
+        RelayNotification::Message { message: RelayMessage::eose(id.clone()) }
+    }
+    const T: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// A page is what came before its EOSE; another subscription's EOSE ends nothing.
+    #[tokio::test]
+    async fn a_page_ends_at_its_own_eose() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let (id, other) = (SubscriptionId::generate(), SubscriptionId::generate());
+        tx.send(of(&id, event(1))).unwrap();
+        tx.send(eose(&other)).unwrap();
+        tx.send(of(&other, event(9))).unwrap();
+        tx.send(of(&id, event(2))).unwrap();
+        tx.send(eose(&id)).unwrap();
+        let got = read_page(&mut rx, &id, T).await.unwrap();
+        assert_eq!(got.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+    }
+
+    /// Each way a page can end without its EOSE is no answer. Lagging was the pool's: its fetch
+    /// said Ok with what had come.
+    #[tokio::test]
+    async fn a_page_without_its_eose_is_no_answer() {
+        let id = SubscriptionId::generate();
+        let cases: Vec<(&str, Vec<RelayNotification>)> = vec![
+            ("nothing came", vec![]),
+            ("events, no EOSE", vec![of(&id, event(1)), of(&id, event(2))]),
+            ("disconnected", vec![of(&id, event(1)), RelayNotification::RelayStatus { status: RelayStatus::Disconnected }]),
+            ("terminated", vec![RelayNotification::RelayStatus { status: RelayStatus::Terminated }]),
+            ("shut down", vec![of(&id, event(1)), RelayNotification::Shutdown]),
+            ("closed by the relay", vec![RelayNotification::Message {
+                message: RelayMessage::closed(id.clone(), "error: too many"),
+            }]),
+        ];
+        for (what, sent) in cases {
+            let (tx, mut rx) = broadcast::channel(64);
+            for n in sent {
+                tx.send(n).unwrap();
+            }
+            let got = read_page(&mut rx, &id, T).await;
+            assert!(got.is_err(), "{what}: {:?}", got.map(|v| v.len()));
+        }
+        // lagged: more came than the channel holds, EOSE among them
+        let (tx, mut rx) = broadcast::channel(4);
+        for i in 0..10 {
+            tx.send(of(&id, event(i))).unwrap();
+        }
+        tx.send(eose(&id)).unwrap();
+        let got = read_page(&mut rx, &id, T).await;
+        assert!(got.is_err(), "lagged: {:?}", got.map(|v| v.len()));
+        // the channel closed
+        let (tx, mut rx) = broadcast::channel(4);
+        tx.send(of(&id, event(1))).unwrap();
+        drop(tx);
+        assert!(read_page(&mut rx, &id, T).await.is_err(), "closed");
     }
 }

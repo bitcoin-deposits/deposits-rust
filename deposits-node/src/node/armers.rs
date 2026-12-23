@@ -1758,6 +1758,15 @@ pub(crate) struct Merged {
     pub overlapped: bool,
 }
 
+/// No later than now: an event is dated by whoever publishes it, and one dated next year would
+/// have the next fetch ask for nothing before then (as the wallet's reader does).
+fn not_ahead(ts: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |d| d.as_secs());
+    ts.min(now)
+}
+
 impl LotteryUpdates {
     pub(crate) fn new(updates: Vec<SignedLedgerUpdate>, newest_ts: Option<u64>) -> Self {
         let mut keys = std::collections::HashSet::with_capacity(updates.len());
@@ -1771,7 +1780,7 @@ impl LotteryUpdates {
         Self {
             updates: std::sync::Arc::new(kept),
             keys,
-            newest_ts: newest_ts.unwrap_or(0),
+            newest_ts: not_ahead(newest_ts.unwrap_or(0)),
             full_at: now,
             swept_at: now,
         }
@@ -1833,7 +1842,7 @@ impl LotteryUpdates {
             })
             .collect();
         if let Some(ts) = newest_ts {
-            self.newest_ts = self.newest_ts.max(ts);
+            self.newest_ts = self.newest_ts.max(not_ahead(ts));
         }
         let n = fresh.len();
         if n > 0 {
@@ -2738,6 +2747,25 @@ mod lottery_updates_cache_tests {
         assert!(c.full_allowed(now + LOTTERY_FULL_REFETCH));
         c.mark_full(now + LOTTERY_FULL_REFETCH);
         assert!(!c.full_allowed(now + LOTTERY_FULL_REFETCH));
+    }
+
+    /// An event says itself when it was made, and anyone can publish one under a ledger's tag
+    /// dated next year (a copy of an authentic update, so the overlap check passes). The next
+    /// incremental fetch started from there, and read nothing newer until that day came: only
+    /// the 30-minute sweep of the armer operations still reached the ledger.
+    #[test]
+    fn an_event_dated_ahead_does_not_move_the_next_fetch_past_now() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ahead = now + 365 * 86_400;
+        let c = LotteryUpdates::new((0..10).map(|s| upd(s, 1)).collect(), Some(ahead));
+        assert!(c.since() <= now, "since {} is past now {now}", c.since());
+        let mut c = LotteryUpdates::new((0..10).map(|s| upd(s, 1)).collect(), Some(now - 100));
+        let m = c.merge_checked(vec![upd(9, 1)], Some(ahead));
+        assert!(m.overlapped);
+        assert!(c.since() <= now, "since {} is past now {now}", c.since());
     }
 
     /// A merge extends in place when no caller holds the previous updates, and leaves a

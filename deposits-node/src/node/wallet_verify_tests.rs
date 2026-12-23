@@ -407,6 +407,19 @@ async fn a_ledger_without_its_genesis_is_unverified() {
     assert!(view.is_member(&kp(11).public_key()) && !view.is_member(&kp(67).public_key()));
 }
 
+/// Until the relay holds `u`, as `p` sent it.
+async fn stored(p: &crate::nostr::NostrTransport, u: &SignedLedgerUpdate) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !p
+        .fetch_ledger_updates_at_seq(&u.ledger_id_hex(), u.sequence_number)
+        .await
+        .is_ok_and(|at| at.iter().any(|v| v.chain_hash() == u.chain_hash()))
+    {
+        assert!(std::time::Instant::now() < end, "the relay never stored seq {}", u.sequence_number);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// An event says itself when it was made. One dated ahead of now (a stranger's, for nothing) had
 /// the reader ask from then on, so that it read nothing newer until that day came.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -423,21 +436,32 @@ async fn an_event_dated_ahead_does_not_deafen_a_reader() {
     let seat = super::acquisition_tests::add(&c, &kp(66), &kp(67), &"ab".repeat(32), None);
     strangers.push(&kp(66), seat, 100, &[]);
     let ahead = nostr_sdk::Timestamp::now().as_u64() + 600;
-    publisher(&net)
-        .await
-        .broadcast_ledger_update_at(&strangers.updates[next], Some(ahead))
-        .await
-        .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let q = publisher(&net).await;
+    q.broadcast_ledger_update_at(&strangers.updates[next], Some(ahead)).await.unwrap();
+    stored(&q, &strangers.updates[next]).await;
     view.refresh(&w).await;
-    publisher(&net)
-        .await
-        .broadcast_ledger_update(&c.updates[next])
-        .await
-        .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    view.refresh(&w).await;
-    assert_eq!(view.verified().unwrap().state.sequence, next as u64);
+    // Kept until the relay holds it: a publisher dropped at once took its unconfirmed event
+    // with it (the outbox resends; a dropped one cannot), one run in eight.
+    let p = publisher(&net).await;
+    p.broadcast_ledger_update(&c.updates[next]).await.unwrap();
+    stored(&p, &c.updates[next]).await;
+    // Not one refresh after a fixed while: until it is read, with a deadline far beyond any
+    // relay's delay. A reader deafened by the dated event never gets there.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut tries = Vec::new();
+    loop {
+        view.refresh(&w).await;
+        let at = view.verified().unwrap().state.sequence;
+        if at == next as u64 {
+            break;
+        }
+        tries.push((at, view.unanswered.clone()));
+        assert!(std::time::Instant::now() < deadline, "still behind: {tries:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    if !tries.is_empty() {
+        eprintln!("an_event_dated_ahead: caught up after {} more refreshes: {tries:?}", tries.len());
+    }
 }
 
 const CHAIN_VECTOR: &str = include_str!("../../tests/vectors/verified_chain.json");
@@ -1596,11 +1620,9 @@ async fn a_relay_that_is_away_is_not_one_with_nothing_new() {
 
     open.send(false).unwrap();
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    publisher(&net)
-        .await
-        .broadcast_ledger_update(&c.updates[next])
-        .await
-        .unwrap();
+    let p = publisher(&net).await;
+    p.broadcast_ledger_update(&c.updates[next]).await.unwrap();
+    stored(&p, &c.updates[next]).await;
     view.refresh(&t).await;
     assert!(view.unanswered.is_some(), "no answer passed for an empty one");
     assert!(view.verified().is_some(), "what it had read stands");

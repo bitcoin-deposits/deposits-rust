@@ -355,11 +355,15 @@ async fn what_we_signed_is_found_below_a_flood_or_nothing_is_signed() {
     draft.sequence_number = 2;
     draft.previous_hash = [9; 32];
     guard(&client, &l, &draft).await.unwrap();
-    // no relay to ask
+    // no relay to ask. `disconnect` only asks the relay's task to stop: until it has, the relay
+    // is connected and answers, and a read that finished then is an answer (it failed this way
+    // once in a loaded run). Drops at every point of a read: `a_dropped_read_is_no_answer_...`.
     client.disconnect().await.unwrap();
+    gone(&client).await;
     let no = guard(&client, &l, &draft).await.unwrap_err();
     assert!(no.contains("cannot tell"), "{no}");
     m.node.nostr.fetch_client().disconnect().await.unwrap();
+    gone(m.node.nostr.fetch_client()).await;
     assert!(m.node.nostr.fetch_ledger_updates_at_seq(&l, 1).await.is_err());
 }
 
@@ -477,4 +481,129 @@ async fn answer_parties_vector() {
             assert!(got.iter().any(|(by, _)| *by == member.public_key()), "{}", c["name"]);
         }
     }
+}
+
+/// Until no relay of `client` is connected.
+async fn gone(client: &nostr_sdk::Client) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while client.relays().await.values().any(|r| r.is_connected()) {
+        assert!(std::time::Instant::now() < end, "still connected");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// How a scripted relay drops a read of what we signed.
+#[derive(Clone, Copy, Debug)]
+enum Drop {
+    /// Closes as soon as it is connected, before a request comes.
+    OnConnect,
+    /// Takes the request, answers nothing, closes.
+    AtRequest,
+    /// Sends some of what it holds, closes.
+    MidStream,
+    /// Sends all it holds, closes before saying that was all.
+    BeforeEose,
+    /// Sends all it holds and never says that was all.
+    NoEose,
+    /// Drops nothing: sends all it holds, then EOSE.
+    Never,
+}
+
+/// A relay that holds `held` (our signed update the oldest), answers every request on every
+/// connection with all of it, newest first, whatever was asked, and drops each read as `how`.
+async fn spawn_dropping_relay(held: Vec<Event>, how: Drop) -> String {
+    use futures_util::{SinkExt, StreamExt};
+    use nostr_sdk::{ClientMessage, JsonUtil, RelayMessage};
+    use tokio_tungstenite::tungstenite::Message as Ws;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let held = std::sync::Arc::new(held);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let held = held.clone();
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                let (mut out, mut inp) = ws.split();
+                if let Drop::OnConnect = how {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let _ = out.close().await;
+                    return;
+                }
+                while let Some(Ok(m)) = inp.next().await {
+                    let Ws::Text(text) = m else { continue };
+                    let Ok(ClientMessage::Req { subscription_id, .. }) =
+                        ClientMessage::from_json(text.as_str())
+                    else {
+                        continue;
+                    };
+                    let n = match how {
+                        Drop::AtRequest => 0,
+                        Drop::MidStream => held.len() / 2,
+                        _ => held.len(),
+                    };
+                    for e in held.iter().take(n) {
+                        let m = RelayMessage::event(subscription_id.clone(), e.clone());
+                        if out.send(Ws::Text(m.as_json().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    match how {
+                        Drop::NoEose => continue,
+                        Drop::Never => {
+                            let m = RelayMessage::eose(subscription_id.clone());
+                            if out.send(Ws::Text(m.as_json().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ => {
+                            let _ = out.close().await;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+/// A read the relay never finished is no answer, wherever the connection went: before the
+/// request, after it, in the middle of the events, after the last and before EOSE, or never
+/// EOSE. Each time the guard says it cannot tell, and does not let us sign.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_read_is_no_answer_wherever_it_drops() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use deposits_core::TlvEncode;
+    let me = bitcoin::secp256k1::Keypair::new(
+        &bitcoin::secp256k1::Secp256k1::new(),
+        &mut bitcoin::secp256k1::rand::thread_rng(),
+    );
+    let mut c = Chain::open(&me, "bcrt1qsigndrop", 0, 0);
+    c.push(&me, deposits_core::messages::LedgerOperation::LedgerClose, 100, &[]);
+    let ours = c.updates[1].clone();
+    let l = hex::encode(c.id);
+    let stranger = Keys::generate();
+    let mut held: Vec<_> =
+        (0..6).map(|i| dated(&stranger, 9100, &l, 1, 5_000 - i, "x".repeat(100))).collect();
+    held.push(dated(&stranger, 9100, &l, 1, 1_000, STANDARD.encode(ours.tlv_encode())));
+    let mut draft = ours.clone();
+    draft.block_height += 1;
+    let guard = crate::node_cli::recovery::not_signed_on_relay;
+    for how in [Drop::OnConnect, Drop::AtRequest, Drop::MidStream, Drop::BeforeEose, Drop::NoEose] {
+        let url = spawn_dropping_relay(held.clone(), how).await;
+        let client = nostr_sdk::Client::new(Keys::generate());
+        client.add_relay(&url).await.unwrap();
+        client.connect().await;
+        let got = guard(&client, &l, &draft).await;
+        let no = got.expect_err(&format!("{how:?}: the guard let us sign"));
+        assert!(no.contains("cannot tell"), "{how:?}: {no}");
+        let _ = client.disconnect().await;
+    }
+    // and one that finishes is an answer: we signed there
+    let url = spawn_dropping_relay(held.clone(), Drop::Never).await;
+    let client = nostr_sdk::Client::new(Keys::generate());
+    client.add_relay(&url).await.unwrap();
+    client.connect().await;
+    let no = guard(&client, &l, &draft).await.unwrap_err();
+    assert!(no.contains("we already signed seq 1"), "{no}");
 }
