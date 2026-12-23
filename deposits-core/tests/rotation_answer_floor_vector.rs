@@ -190,6 +190,58 @@ fn signet_c_rescue_answers_by_its_recorded_threshold() {
         se["answer2_answers"].as_bool().unwrap(),
         "one cosignature below it, it answers nothing"
     );
+    // The operator adds the flipped twin of one member's cosignature to that answer and signs it
+    // again: three entries, two parties. Counted by the whole key, the one signature answered a
+    // spend challenge the tier floor refuses (review 2026-12-23; fixed: one per x).
+    let mut a2x = a2.clone();
+    let mut twin = a2x.cosignatures[0].clone();
+    let mut b = twin.cosigner_pubkey.serialize();
+    b[0] ^= 1;
+    twin.cosigner_pubkey = bitcoin::secp256k1::PublicKey::from_slice(&b).unwrap();
+    a2x.cosignatures.insert(0, twin);
+    a2x.cosignatures.sort_by(|x, y| {
+        x.cosigner_pubkey
+            .serialize()
+            .cmp(&y.cosigner_pubkey.serialize())
+    });
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let mut sk = [0u8; 32];
+    sk[30..].copy_from_slice(&9001u16.to_be_bytes());
+    let op = bitcoin::secp256k1::Keypair::from_seckey_slice(&secp, &sk).unwrap();
+    a2x.operator_signature = secp
+        .sign_schnorr_no_aux_rand(
+            &bitcoin::secp256k1::Message::from_digest(a2x.operator_digest()),
+            &op,
+        )
+        .serialize();
+    a2x.content_hash = a2x.compute_hash();
+    a2x.operator_signature = secp
+        .sign_schnorr_no_aux_rand(
+            &bitcoin::secp256k1::Message::from_digest(a2x.operator_digest()),
+            &op,
+        )
+        .serialize();
+    assert!(
+        a2x.verify_operator_signature().is_ok(),
+        "the operator signs it again"
+    );
+    assert_eq!(
+        tier_cosignatures(&a2x, &smembers),
+        2,
+        "still 2 member cosignatures"
+    );
+    assert!(
+        rotation_answer(
+            std::slice::from_ref(&a2x),
+            &shist,
+            gseq,
+            &anchor,
+            &txid,
+            tier
+        )
+        .is_none(),
+        "a cosignature's twin answers nothing"
+    );
     assert!(deposits_protocol::types::ruleset_recorded_threshold_answer(
         "strict-lottery-v8"
     ));
